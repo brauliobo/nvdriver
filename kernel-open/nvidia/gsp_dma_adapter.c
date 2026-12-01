@@ -191,6 +191,9 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		((u64 *)r->lvl0_cpu)[i] = (u64)r->lvl1_dmas[i];
 
 	dma_wmb();
+	nv_rs_gsp_log(pci, 125, (u32)((u64)r->data_dmas[0] >> 32), (u32)r->data_dmas[0]);
+	nv_rs_gsp_log(pci, 126, (u32)((u64)r->data_dmas[num_pages - 1] >> 32),
+		      (u32)r->data_dmas[num_pages - 1]);
 	*out_lvl0_dma = (u64)r->lvl0_dma;
 	*out_handle = r;
 	return 0;
@@ -318,6 +321,10 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
 					   DMA_BIDIRECTIONAL);
 	dma_wmb();
+
+	nv_rs_gsp_log(pci, 123, (u32)((u64)q->dmas[1] >> 32), (u32)q->dmas[1]);
+	nv_rs_gsp_log(pci, 124, (u32)((u64)q->dmas[total_pages - 1] >> 32),
+		      (u32)q->dmas[total_pages - 1]);
 
 	*out_pt_dma = (u64)q->dmas[0];
 	*out_vmap = q->vmap_ptr;

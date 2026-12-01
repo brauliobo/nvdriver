@@ -2674,10 +2674,24 @@ fn run_fwsec_sb_ga102(
         pkc_data_offset: desc.pkc_data_offset,
         engine_id_mask: u32::from(desc.engine_id_mask),
         ucode_id: desc.ucode_id,
-        mailbox0_in: 0,
+        mailbox0_in: flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
         mailbox1_in: 0,
         max_poll_iters: 200_000,
     };
+    let pre_s234 = regs.read32(0x0011_8234).unwrap_or(0);
+    let pre_s1454 = regs.read32(0x0000_1454).unwrap_or(0);
+    unsafe { nv_rs_gsp_log(pci, 48, pre_s234, pre_s1454) };
+    let _ = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    });
+    let pre_gsp_dbg = regs.read32(0x0011_0094).unwrap_or(0);
+    let pre_gsp_exci = regs.read32(0x0011_00d0).unwrap_or(0);
+    let pre_gsp_sctl = regs.read32(0x0011_0240).unwrap_or(0);
+    let pre_gsp_b190 = regs.read32(0x0011_1190).unwrap_or(0);
+    unsafe {
+        nv_rs_gsp_log(pci, 73, pre_gsp_exci, pre_gsp_dbg);
+        nv_rs_gsp_log(pci, 74, pre_gsp_sctl, pre_gsp_b190);
+    }
     let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| unsafe {
         nv_rs_os_busy_us(us);
     });
@@ -2686,6 +2700,8 @@ fn run_fwsec_sb_ga102(
     let s128 = regs.read32(0x0011_8128).unwrap_or(0);
     let s234 = regs.read32(0x0011_8234).unwrap_or(0);
     let s1454 = regs.read32(0x0000_1454).unwrap_or(0);
+    let gsp_cpuctl = regs.read32(0x0011_0100).unwrap_or(0);
+    let gsp_sctl = regs.read32(0x0011_0240).unwrap_or(0);
     unsafe {
         nv_rs_gsp_log(
             pci,
@@ -2693,6 +2709,20 @@ fn run_fwsec_sb_ga102(
             out.mailbox0,
             (s1454 << 16) | (s234 & 0xff) | ((s128 & 1) << 8),
         );
+        if (s234 & 0xff) != 0xff {
+            nv_rs_gsp_log(pci, 49, gsp_cpuctl, gsp_sctl);
+            let exci = regs.read32(0x0011_00d0).unwrap_or(0);
+            let dbginfo = regs.read32(0x0011_0094).unwrap_or(0);
+            let bvec = regs.read32(0x0011_0104).unwrap_or(0);
+            let brom_180 = regs.read32(0x0011_1180).unwrap_or(0);
+            let brom_190 = regs.read32(0x0011_1190).unwrap_or(0);
+            let brom_194 = regs.read32(0x0011_1194).unwrap_or(0);
+            let s1450 = regs.read32(0x0000_1450).unwrap_or(0);
+            nv_rs_gsp_log(pci, 75, exci, dbginfo);
+            nv_rs_gsp_log(pci, 76, bvec, brom_180);
+            nv_rs_gsp_log(pci, 77, brom_190, brom_194);
+            nv_rs_gsp_log(pci, 78, s1450, u32::from(desc.engine_id_mask) | (u32::from(desc.ucode_id) << 16));
+        }
     }
     Ok(())
 }
@@ -3105,12 +3135,18 @@ fn stage_wpr_and_init_rpcs(
         }
     };
 
-    let crash_report_addr = session
-        .crash_report_dma
-        .as_ref()
-        .ok_or(-12)?
-        .mapping
-        .address;
+    let (crash_report_addr, crash_report_size) =
+        if matches!(session.family, ArchFamily::Blackwell2 | ArchFamily::Rubin) {
+            let addr = session
+                .crash_report_dma
+                .as_ref()
+                .ok_or(-12)?
+                .mapping
+                .address;
+            (addr, MSG_PAGE_BYTES as u32)
+        } else {
+            (0, 0)
+        };
     let wpr_inp = Tu102WprInputs {
         fb_size,
         vga_workspace_offset,
@@ -3129,7 +3165,7 @@ fn stage_wpr_and_init_rpcs(
         non_wpr_heap_size: 0x10_0000,
         gsp_fw_heap_size,
         sysmem_addr_of_crash_report: crash_report_addr,
-        size_of_crash_report: MSG_PAGE_BYTES as u32,
+        size_of_crash_report: crash_report_size,
         vgpu_host: false,
         boost_clocks: true,
     };
@@ -3390,15 +3426,85 @@ fn stage_execute_and_wait_gsp(
         .unwrap_or(0)
         >> 4;
     let frts_lo_4k = (state.wpr_meta.frts_offset >> 12) as u32;
+    unsafe { nv_rs_gsp_log(pci, 57, pre_wlo, pre_whi) };
     if pre_whi != 0 && pre_wlo < frts_lo_4k {
         if let Some(ul_params) = session.booter_unload_params {
             let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
                 nv_rs_os_busy_us(us);
             });
             let _ = run_fwsec_sb_ga102(pci, dma, guard);
-            let _ = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| unsafe {
+            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_SEC2, 200_000, |us| unsafe {
                 nv_rs_os_busy_us(us);
             });
+            let pre_sec_rm = guard.read32(0x0084_0084).unwrap_or(0);
+            let pre_sec_sctl = guard.read32(0x0084_0240).unwrap_or(0);
+            let pre_sec_exci = guard.read32(0x0084_00d0).unwrap_or(0);
+            let pre_sec_dbg = guard.read32(0x0084_0094).unwrap_or(0);
+            let pre_sec_b190 = guard.read32(0x0084_1190).unwrap_or(0);
+            let pre_sec_hw2 = guard.read32(0x0084_00f4).unwrap_or(0);
+            let sec_rplm = guard.read32(0x0084_03c4).unwrap_or(0);
+            let gsp_rplm = guard.read32(0x0011_03c4).unwrap_or(0);
+            let pmc_en = guard.read32(0x0000_0200).unwrap_or(0);
+            let mmu_wpr_ctrl = guard.read32(0x001f_a82c).unwrap_or(0);
+            unsafe {
+                nv_rs_gsp_log(pci, 67, pre_sec_rm, pre_sec_sctl);
+                nv_rs_gsp_log(pci, 70, pre_sec_exci, pre_sec_dbg);
+                nv_rs_gsp_log(pci, 71, pre_sec_b190, pre_sec_hw2);
+                nv_rs_gsp_log(pci, 79, sec_rplm, gsp_rplm);
+                nv_rs_gsp_log(pci, 81, pmc_en, mmu_wpr_ctrl);
+            }
+            for idx in 0..24u32 {
+                let v = guard.read32(0x0000_1400 + idx * 4).unwrap_or(0);
+                if v != 0 {
+                    unsafe { nv_rs_gsp_log(pci, 82, idx, v) };
+                }
+            }
+            for idx in 0..16u32 {
+                let v = guard.read32(0x0011_8200 + idx * 4).unwrap_or(0);
+                if v != 0 {
+                    unsafe { nv_rs_gsp_log(pci, 83, idx, v) };
+                }
+            }
+            let ul_res = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| unsafe {
+                nv_rs_os_busy_us(us);
+            });
+            match ul_res {
+                Ok(o) => {
+                    unsafe { nv_rs_gsp_log(pci, 58, o.mailbox0, o.mailbox1) };
+                    if o.mailbox0 != 0 {
+                        let s234 = guard.read32(0x0011_8234).unwrap_or(0);
+                        let s0f8 = guard.read32(0x0011_80f8).unwrap_or(0);
+                        let gsp_ctl = guard.read32(0x0011_1388).unwrap_or(0);
+                        let gsp_bcr = guard.read32(0x0011_1668).unwrap_or(0);
+                        let sec_rm = guard.read32(0x0084_0084).unwrap_or(0);
+                        let gsp_rm = guard.read32(0x0011_0084).unwrap_or(0);
+                        let wlo = guard.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO).unwrap_or(0);
+                        let whi = guard.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI).unwrap_or(0);
+                        let sec_cpuctl = guard.read32(0x0084_0100).unwrap_or(0);
+                        let sec_sctl = guard.read32(0x0084_0240).unwrap_or(0);
+                        let sec_exci = guard.read32(0x0084_00d0).unwrap_or(0);
+                        let sec_bvec = guard.read32(0x0084_0104).unwrap_or(0);
+                        let sec_b190 = guard.read32(0x0084_1190).unwrap_or(0);
+                        let sec_b194 = guard.read32(0x0084_1194).unwrap_or(0);
+                        let sec_dbg = guard.read32(0x0084_0094).unwrap_or(0);
+                        let s238 = guard.read32(0x0011_8238).unwrap_or(0);
+                        let gsp_perr = guard.read32(0x0011_141c).unwrap_or(0);
+                        let s1438 = guard.read32(0x0000_1438).unwrap_or(0);
+                        unsafe {
+                            nv_rs_gsp_log(pci, 59, s234, s0f8);
+                            nv_rs_gsp_log(pci, 62, gsp_ctl, gsp_bcr);
+                            nv_rs_gsp_log(pci, 63, sec_rm, gsp_rm);
+                            nv_rs_gsp_log(pci, 64, wlo, whi);
+                            nv_rs_gsp_log(pci, 65, sec_cpuctl, sec_sctl);
+                            nv_rs_gsp_log(pci, 66, gsp_perr, s1438);
+                            nv_rs_gsp_log(pci, 68, sec_exci, sec_bvec);
+                            nv_rs_gsp_log(pci, 69, sec_b190, sec_b194);
+                            nv_rs_gsp_log(pci, 72, sec_dbg, s238);
+                        }
+                    }
+                }
+                Err(e) => unsafe { nv_rs_gsp_log(pci, 58, 0x8000_0000 | e.0, 0) },
+            }
         }
     }
 
@@ -3532,12 +3638,16 @@ fn stage_execute_and_wait_gsp(
                 nv_rs_os_busy_us(us);
             });
             let _ = run_fwsec_sb_ga102(pci, dma, host.regs);
-            let _ = execute_hs_falcon_ga102(
+            let ul_res = execute_hs_falcon_ga102(
                 host.regs,
                 FalconRegs::GA102_SEC2,
                 &ul_params,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
+            match ul_res {
+                Ok(o) => unsafe { nv_rs_gsp_log(pci, 91, o.mailbox0, o.mailbox1) },
+                Err(er) => unsafe { nv_rs_gsp_log(pci, 91, 0x8000_0000 | er.0, 0) },
+            }
         }
         return Err(e);
     }

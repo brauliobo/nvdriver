@@ -99,6 +99,7 @@ pub mod flcn_off {
     pub const MAILBOX0: u32 = 0x040;
     pub const MAILBOX1: u32 = 0x044;
     pub const FALCON_OS: u32 = 0x080;
+    pub const FALCON_RM: u32 = 0x084;
     pub const HWCFG2: u32 = 0x0f4;
     pub const CPUCTL: u32 = 0x100;
     pub const BOOTVEC: u32 = 0x104;
@@ -649,6 +650,9 @@ pub fn reset_falcon_ga102(
             }
         }
     }
+    // `kflcnReset_TU102` writes `NV_PFALCON_FALCON_RM = chipId0` (`NV_PMC_BOOT_0`).
+    let chip_id0 = io.read32(0)?;
+    io.write32(regs.reg_base + flcn_off::FALCON_RM, chip_id0)?;
     Ok(())
 }
 
@@ -802,8 +806,7 @@ pub fn execute_hs_falcon_ga102(
         regs.fbif_base + flcn_off::FBIF_TRANSCFG0,
         (transcfg & !7) | 5, // TARGET_COHERENT_SYSMEM (1) | MEM_TYPE_PHYSICAL (4)
     )?;
-    let dmactl = io.read32(regs.reg_base + flcn_off::DMACTL)?;
-    io.write32(regs.reg_base + flcn_off::DMACTL, dmactl & !1)?;
+    io.write32(regs.reg_base + flcn_off::DMACTL, 0)?;
 
     let imem_base = params
         .image_dma

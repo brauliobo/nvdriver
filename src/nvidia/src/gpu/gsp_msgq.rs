@@ -3,7 +3,7 @@
 //! `LIBOS_ARGS` (`LibosMemoryRegionInitArgument[]`), `GSP_SET_SYSTEM_INFO`, and
 //! GSP CPU sequencer core ops.
 //!
-//! Verified directly against `/usr/src/nvidia-620.73.04/src/nvidia/`:
+//! Wire layouts match NVIDIA open-gpu-kernel-modules 620.73.04 (MIT) `src/nvidia/`:
 //! - `src/libraries/msgq/msgq.c` & `inc/libraries/msgq/msgq_priv.h` (`msgq` v2.0)
 //! - `src/kernel/gpu/gsp/message_queue_cpu.c` & `inc/kernel/gpu/gsp/message_queue_priv.h`
 //! - `inc/kernel/gpu/gsp/gsp_init_args.h` (`sizeof(GSP_ARGUMENTS_CACHED) == 200`)
