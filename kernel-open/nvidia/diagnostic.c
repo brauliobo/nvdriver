@@ -15,6 +15,7 @@
 #endif
 #include "ioctl_policy.h"
 #include "pci_driver.h"
+#include "sriov_reveal.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -225,11 +226,13 @@ static int __init nvidia_rs_init(void)
     if (status) goto fail_software_manager;
     status = nv_rs_uvm_node_init();
     if (status) { nv_rs_rmapi_node_exit(); goto fail_software_manager; }
-    status = nv_rs_pci_driver_register();
+    status = nv_rs_sriov_reveal_init();
     if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    status = nv_rs_pci_driver_register();
+    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u; GPU/CUDA unsupported\n", protocol_version);
     return 0;
 fail_software_manager:
@@ -244,6 +247,7 @@ static void __exit nvidia_rs_exit(void)
 {
     misc_deregister(&nv_rs_control);
     nv_rs_pci_driver_unregister();
+    nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
     nv_rs_rmapi_node_exit();
     nv_rs_event_workqueue_destroy();
