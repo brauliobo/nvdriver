@@ -68,6 +68,7 @@ extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *va
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
+extern void nv_rs_rmapi_set_gsp_boot_fw(const char *path, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
@@ -270,6 +271,11 @@ static char *driver_version = "580.178.04";
 module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
                  "Reported NVIDIA userspace driver version string for NVML/libcuda matching (default 580.178.04, independent of gsp_abi; set e.g. 620.73.04 on 620 userspace hosts)");
+
+static char *gsp_boot_fw = "";
+module_param(gsp_boot_fw, charp, 0444);
+MODULE_PARM_DESC(gsp_boot_fw,
+                 "Optional request_firmware relative path override for the packed NVRSGB01 HS boot firmware (default: auto-select nvidia/nvdriver/<chip>_boot.fw)");
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 static LIST_HEAD(nv_rs_sysmem_pool);
@@ -1885,6 +1891,8 @@ int nv_rs_rmapi_node_init(void)
                     gsp_abi);
         if (driver_version && *driver_version)
             nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
+        if (gsp_boot_fw && *gsp_boot_fw)
+            nv_rs_rmapi_set_gsp_boot_fw(gsp_boot_fw, strlen(gsp_boot_fw));
     }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);

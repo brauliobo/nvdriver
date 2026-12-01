@@ -2488,8 +2488,11 @@ pub struct GpuFacts {
     pub temp_celsius: i32,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
-    /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`).
+    /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
+    /// or populated from GSP-RM static config.
     pub uuid: [u8; 16],
+    /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
+    pub gpu_name: [u8; 64],
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -2666,6 +2669,7 @@ impl GpuFacts {
             temp_celsius: 30,
             gpu_initialized: false,
             uuid: [0; 16],
+            gpu_name: [0; 64],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             live_gpc_khz: 0x0013_af10,  // 1290 MHz
@@ -2863,13 +2867,22 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
 /// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes).
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 0);
-    let name: &[u8] = match gpu.pci_device_id >> 16 {
-        0x1db5 => b"Tesla V100-SXM2-32GB",
-        0x1db1 => b"Tesla V100-SXM2-16GB",
-        0x1db4 => b"Tesla V100-PCIE-16GB",
-        0x1db6 => b"Tesla V100-PCIE-32GB",
-        0x1db8 => b"Tesla V100-SXM3-32GB",
-        _ => b"Tesla V100",
+    let gsp_name_len = gpu
+        .gpu_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(gpu.gpu_name.len());
+    let name: &[u8] = if gsp_name_len > 0 {
+        &gpu.gpu_name[..gsp_name_len]
+    } else {
+        match gpu.pci_device_id >> 16 {
+            0x1db5 => b"Tesla V100-SXM2-32GB",
+            0x1db1 => b"Tesla V100-SXM2-16GB",
+            0x1db4 => b"Tesla V100-PCIE-16GB",
+            0x1db6 => b"Tesla V100-PCIE-32GB",
+            0x1db8 => b"Tesla V100-SXM3-32GB",
+            _ => b"Tesla V100",
+        }
     };
     for byte in &mut params[4..132] {
         *byte = core::hint::black_box(0);
@@ -3867,9 +3880,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
+            .is_some_and(|facts| facts.is_gv100() || facts.arch()[0] >= 0x160)
         {
-            // The format constants of `vaspace` are a GV100's (GA10x shares MMU v2).
             return status::NOT_SUPPORTED;
         }
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
@@ -4063,7 +4075,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.is_gv100() || facts.arch()[0] >= 0x160)
         {
             return status::NOT_SUPPORTED;
         }
@@ -4094,7 +4106,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() || facts.is_ga10x() => facts.video,
+            Some(facts) if facts.is_gv100() || facts.arch()[0] >= 0x160 => facts.video,
             _ => None,
         };
         let Some(region) = region else {
@@ -4431,7 +4443,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.is_gv100() || facts.arch()[0] >= 0x160)
         {
             return Err(status::NOT_SUPPORTED);
         }
@@ -4852,10 +4864,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
+            // Turing / Ampere / Hopper usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
+            memory::CLASS_TURING_USERMODE | 0xc561 | memory::CLASS_HOPPER_USERMODE => {
+                self.register_window(object, 0xbb_0000, 0x1_0000, true)
+            }
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
-            0xde => {
+            memory::CLASS_USER_SHARED_DATA => {
                 let mut synth = [0u8; memory::PARAMS];
                 put(&mut synth, 0, 0x4e56_5253);
                 put(&mut synth, 24, 0x2a00_0000);

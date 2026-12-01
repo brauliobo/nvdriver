@@ -111,6 +111,48 @@ pub const fn firmware_filename_for_abi(
     }
 }
 
+/// Returns the NUL-terminated `ucodes_*.bin` firmware path for `(family, release)` (R620 only).
+pub const fn ucodes_filename_cstr_for_release(
+    family: GspFirmwareChipFamily,
+    release: GspFwRelease,
+) -> Option<&'static [u8]> {
+    match (family, release) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V620_70_06,
+        ) => Some(b"nvidia/620.70.06/ucodes_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V620_73_04,
+        ) => Some(b"nvidia/620.73.04/ucodes_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V620_70_06,
+        ) => Some(b"nvidia/620.70.06/ucodes_ga10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V620_73_04,
+        ) => Some(b"nvidia/620.73.04/ucodes_ga10x.bin\0"),
+        _ => None,
+    }
+}
+
 /// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI.
 pub const fn firmware_filename_cstr_for_abi(
     family: GspFirmwareChipFamily,

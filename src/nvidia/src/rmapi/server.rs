@@ -279,6 +279,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+
+    /// Collects the handles of all clients allocated through `owner` into `out`,
+    /// returning the number written (capped at `out.len()`).
+    pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
+        let mut count = 0usize;
+        for client in self.clients.iter().flatten() {
+            if client.owner == owner && count < out.len() {
+                out[count] = client.handle;
+                count += 1;
+            }
+        }
+        count
+    }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;

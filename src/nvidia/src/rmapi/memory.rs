@@ -37,8 +37,13 @@ pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
 /// 0xc361 `VOLTA_USERMODE_A`: BAR0+0x810000 (64 KiB write-only doorbell region; `_nv059710rm`).
 pub const CLASS_USERMODE: u32 = 0xc361;
+/// 0xc461 `TURING_USERMODE_A` / 0xc661 `HOPPER_USERMODE_A`: BAR0+0xbb0000 (64 KiB).
+pub const CLASS_TURING_USERMODE: u32 = 0xc461;
+pub const CLASS_HOPPER_USERMODE: u32 = 0xc661;
 /// 0x90e6 `GF100_SUBDEVICE_MASTER`: BAR0+0 (4 KiB read-only PMC page; `_nv029257rm`).
 pub const CLASS_SUBDEVICE_MASTER: u32 = 0x90e6;
+/// 0xde `RM_USER_SHARED_DATA`: shared-data sysmem page (`gpushareddataConstruct_IMPL`).
+pub const CLASS_USER_SHARED_DATA: u32 = 0xde;
 /// `NV_MEMORY_ALLOCATION_PARAMS`.
 pub const PARAMS: usize = 128;
 /// `NV_OS_DESC_MEMORY_ALLOCATION_PARAMS`.
