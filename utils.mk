@@ -2,6 +2,19 @@
 KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
 KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
+NV_RS_KCONFIG := $(KERNEL_OUTPUT)/.config
+ifeq ($(origin LLVM),undefined)
+ifeq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(NV_RS_KCONFIG) 2>/dev/null && echo y),y)
+LLVM := 1
+export LLVM
+endif
+endif
+ifeq ($(LLVM),1)
+OBJCOPY := llvm-objcopy
+ifeq ($(origin LD),default)
+LD := ld.lld
+endif
+endif
 OBJCOPY ?= objcopy
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
@@ -26,9 +39,25 @@ RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARG
 # -C jump-tables=no avoids .rodata.<fn> switch tables that objtool rejects with CONFIG_OBJTOOL_WERROR=y.
 # Export RUSTC_BOOTSTRAP=1 so stable/distro rustc (and rust-toolchain.toml 1.100.0) accepts
 # -Z cf-protection=branch without requiring users to install a nightly toolchain.
-NV_RS_KERNEL_IBT ?= $(if $(shell grep -q '^CONFIG_X86_KERNEL_IBT=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_IBT ?= $(if $(shell grep -q '^CONFIG_X86_KERNEL_IBT=y$$' $(NV_RS_KCONFIG) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_IBT),1)
 RUST_KERNEL_FLAGS += -Z cf-protection=branch -C jump-tables=no
+export RUSTC_BOOTSTRAP := 1
+endif
+ifeq ($(shell grep -q '^CONFIG_MITIGATION_RETPOLINE=y$$' $(NV_RS_KCONFIG) 2>/dev/null && echo y),y)
+RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -Z indirect-branch-cs-prefix -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk,indirect-branch-cs-prefix
+export RUSTC_BOOTSTRAP := 1
+endif
+ifeq ($(shell grep -q '^CONFIG_MITIGATION_RETHUNK=y$$' $(NV_RS_KCONFIG) 2>/dev/null && echo y),y)
+RUST_KERNEL_FLAGS += -Z function-return=thunk-extern
+export RUSTC_BOOTSTRAP := 1
+endif
+ifeq ($(shell grep -q '^CONFIG_MITIGATION_SLS=y$$' $(NV_RS_KCONFIG) 2>/dev/null && echo y),y)
+RUST_KERNEL_FLAGS += -C target-feature=+harden-sls-ret,+harden-sls-ijmp
+endif
+NV_RS_FUNCTION_ALIGNMENT := $(shell sed -n 's/^CONFIG_FUNCTION_ALIGNMENT=\([1-9][0-9]*\)$$/\1/p' $(NV_RS_KCONFIG) 2>/dev/null)
+ifneq ($(NV_RS_FUNCTION_ALIGNMENT),)
+RUST_KERNEL_FLAGS += -Z min-function-alignment=$(NV_RS_FUNCTION_ALIGNMENT)
 export RUSTC_BOOTSTRAP := 1
 endif
 endif

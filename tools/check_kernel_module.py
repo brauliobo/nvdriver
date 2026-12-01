@@ -4,7 +4,7 @@ import hashlib,json,os,re,subprocess
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 obj=root/'kernel-open/nvidia/nv-rust.o_binary';module=root/'kernel-open/nvidia_rs.ko'
-def run(*args):return subprocess.check_output(args,text=True)
+def run(*args):return subprocess.check_output(args,text=True,env={**os.environ,'LC_ALL':'C'})
 assembly=run('objdump','-dr',str(obj));relocs=run('readelf','-rW',str(module));sections=run('readelf','-SW',str(obj));symbols=run('nm','--defined-only',str(obj));undefined=run('nm','-u',str(module));frames={};fn='';first_instr={};instr_at={};fn_entries=set();cur='';entry=False;machine=run('readelf','-h',str(obj));x86_64='X86-64' in machine
 for line in assembly.splitlines():
  m=re.match(r'^Disassembly of section (\S+):',line)
