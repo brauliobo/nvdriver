@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Disposable QEMU/KVM Linux VM test harness for SR-IOV/vGPU + stock nvidia + vulkaninfo + vkpeak.
+"""Disposable QEMU/KVM Linux VM test harness for SR-IOV/vGPU + Vulkan + OpenGL/EGL.
 
 Boots the host kernel with a minimal busybox initramfs and read-only virtio-9p-pci
 shares of host /usr (providing stock nvidia.ko, firmware, nvidia-smi, vulkaninfo,
-and glibc/Vulkan libraries) plus a cached vkpeak binary.
+vkmark, eglinfo, glmark2, and glibc/Vulkan/EGL/GBM libraries) plus a cached vkpeak binary.
 
 Uses `-cpu host,kvm=off` so `bIsHVMGuest == FALSE` in nvidia-open 620.73.04's
 `rm_is_vgpu_supported_device()` and `/lib/firmware/nvidia/<ver>/` remains accessible
@@ -250,6 +250,15 @@ def build_init_script(
     extra_modules: list[str],
     vkpeak_args: str,
     vkpeak_timeout: int,
+    run_gl: bool = False,
+    run_vkmark: bool = False,
+    eglinfo_timeout: int = 15,
+    glmark2_bin: str = "auto",
+    glmark2_args: str = "-b build:use-vbo=true:duration=4 -b texture:duration=4 -b shading:shading=phong:duration=4 -b shadow:duration=4 -b refract:duration=4",
+    glmark2_timeout: int = 45,
+    vkmark_winsys: str = "auto",
+    vkmark_args: str = "-b vertex:duration=3 -b texture:duration=3 -b shading:shading=phong:duration=3 -b cube:duration=3",
+    vkmark_timeout: int = 30,
 ) -> str:
     kmod_lines = "\n".join(f"/bin/busybox insmod /kmods/{m}" for m in kmods)
 
@@ -258,7 +267,7 @@ def build_init_script(
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /tmp /var/tmp /run
+mkdir -p /dev/pts /dev/shm /dev/dri /tmp /var/tmp /run
 mount -t devpts devpts /dev/pts
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs tmpfs /tmp
@@ -310,12 +319,25 @@ echo "=== SECTION:WHICH ==="
 NVIDIA_SMI_BIN=$(command -v nvidia-smi || true)
 VULKANINFO_BIN=$(command -v vulkaninfo || true)
 VKPEAK_BIN=$(command -v vkpeak || true)
+VKMARK_BIN=$(command -v vkmark || true)
+EGLINFO_BIN=$(command -v eglinfo || true)
+GLMARK2_BIN=$(command -v glmark2 || true)
+GLMARK2_DRM_BIN=$(command -v glmark2-drm || true)
+GLMARK2_ES2_DRM_BIN=$(command -v glmark2-es2-drm || true)
 echo "NVIDIA_SMI_BIN=$NVIDIA_SMI_BIN"
 echo "VULKANINFO_BIN=$VULKANINFO_BIN"
 echo "VKPEAK_BIN=$VKPEAK_BIN"
+echo "VKMARK_BIN=$VKMARK_BIN"
+echo "EGLINFO_BIN=$EGLINFO_BIN"
+echo "GLMARK2_BIN=$GLMARK2_BIN"
+echo "GLMARK2_DRM_BIN=$GLMARK2_DRM_BIN"
+echo "GLMARK2_ES2_DRM_BIN=$GLMARK2_ES2_DRM_BIN"
 [ -n "$NVIDIA_SMI_BIN" ] || FAIL=1
 [ -n "$VULKANINFO_BIN" ] || FAIL=1
 [ -x "$VKPEAK_BIN" ] || FAIL=1
+[ -n "$VKMARK_BIN" ] || FAIL=1
+[ -n "$EGLINFO_BIN" ] || FAIL=1
+[ -n "$GLMARK2_BIN" ] || FAIL=1
 
 echo "=== SECTION:NVIDIA_SMI_HELP ==="
 if /usr/bin/nvidia-smi -h > /tmp/smi_help.txt 2>&1; then
@@ -360,6 +382,63 @@ else
     FAIL=1
 fi
 
+echo "=== SECTION:VKMARK_HELP ==="
+/usr/bin/vkmark --help > /tmp/vkmark_help.txt 2>&1 || true
+head -n 8 /tmp/vkmark_help.txt
+if grep -q "A benchmark for Vulkan" /tmp/vkmark_help.txt && grep -q -- "--winsys" /tmp/vkmark_help.txt; then
+    echo "VKMARK_HELP_OK=1"
+else
+    cat /tmp/vkmark_help.txt
+    echo "VKMARK_HELP_OK=0"
+    FAIL=1
+fi
+if [ -d /usr/lib/vkmark ]; then
+    ls -la --color=never /usr/lib/vkmark 2>/dev/null || ls -la /usr/lib/vkmark 2>&1 || true
+    echo "VKMARK_WINSYS_DIR_OK=1"
+else
+    echo "VKMARK_WINSYS_DIR_OK=0"
+fi
+
+echo "=== SECTION:EGLINFO_HELP ==="
+if /usr/bin/eglinfo -h > /tmp/eglinfo_help.txt 2>&1; then
+    head -n 8 /tmp/eglinfo_help.txt
+    if grep -q "Usage: eglinfo" /tmp/eglinfo_help.txt; then
+        echo "EGLINFO_HELP_OK=1"
+    else
+        echo "EGLINFO_HELP_OK=0"
+        FAIL=1
+    fi
+else
+    cat /tmp/eglinfo_help.txt
+    echo "EGLINFO_HELP_OK=0"
+    FAIL=1
+fi
+
+echo "=== SECTION:GLMARK2_HELP ==="
+if /usr/bin/glmark2 --help > /tmp/glmark2_help.txt 2>&1; then
+    head -n 8 /tmp/glmark2_help.txt
+    if grep -q -- "--off-screen" /tmp/glmark2_help.txt; then
+        echo "GLMARK2_HELP_OK=1"
+    else
+        echo "GLMARK2_HELP_OK=0"
+        FAIL=1
+    fi
+else
+    cat /tmp/glmark2_help.txt
+    echo "GLMARK2_HELP_OK=0"
+    FAIL=1
+fi
+GLMARK2_DRM_CHECK_BIN="${GLMARK2_ES2_DRM_BIN:-$GLMARK2_DRM_BIN}"
+if [ -n "$GLMARK2_DRM_CHECK_BIN" ] && "$GLMARK2_DRM_CHECK_BIN" --help > /tmp/glmark2_drm_help.txt 2>&1; then
+    if grep -q -- "--off-screen" /tmp/glmark2_drm_help.txt; then
+        echo "GLMARK2_DRM_HELP_OK=1"
+    else
+        echo "GLMARK2_DRM_HELP_OK=0"
+    fi
+else
+    echo "GLMARK2_DRM_HELP_OK=0"
+fi
+
 if [ "$FAIL" -eq 0 ]; then
     echo "VGPU_VKPEAK_NO_GPU_PASS"
 else
@@ -391,6 +470,101 @@ else
 fi"""
         vk_args = vkpeak_args.strip()
         vk_invoke = f"/mnt/vkpeak/vkpeak {vk_args}" if vk_args else "/mnt/vkpeak/vkpeak"
+
+        vkmark_block = ""
+        if run_vkmark:
+            vkm_args = vkmark_args.strip()
+            vkm_extra = f" {vkm_args}" if vkm_args else ""
+            if vkmark_winsys == "auto":
+                vkm_ws_candidates = "headless display"
+            else:
+                vkm_ws_candidates = vkmark_winsys
+            vkmark_block = f"""
+echo "=== SECTION:VKMARK ==="
+VKMARK_RC=1
+VKMARK_WINSYS_USED=""
+VKMARK_SUPPORTED=0
+VKMARK_UNSUPPORTED=0
+if [ ! -x /usr/bin/vkmark ]; then
+    echo "VKMARK_MISSING=1"
+    VKMARK_RC=127
+else
+    for ws in {vkm_ws_candidates}; do
+        if [ -d /usr/lib/vkmark ] && [ ! -e "/usr/lib/vkmark/${{ws}}.so" ]; then
+            echo "VKMARK_WINSYS_MISSING=$ws"
+            continue
+        fi
+        echo "VKMARK_TRY_WINSYS=$ws"
+        /usr/bin/timeout {vkmark_timeout} /usr/bin/vkmark --winsys-dir /usr/lib/vkmark --winsys "$ws"{vkm_extra} > /tmp/vkmark_out.txt 2>&1
+        rc=$?
+        cat /tmp/vkmark_out.txt
+        VKMARK_RC=$rc
+        VKMARK_WINSYS_USED="$ws"
+        if [ "$rc" -eq 0 ]; then
+            VKMARK_SUPPORTED=1
+            VKMARK_UNSUPPORTED=0
+            break
+        fi
+        if grep -qiE "ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|Failed to find usable window system|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
+            VKMARK_UNSUPPORTED=1
+            continue
+        fi
+        break
+    done
+fi
+echo "VKMARK_WINSYS_USED=$VKMARK_WINSYS_USED"
+echo "VKMARK_SUPPORTED=$VKMARK_SUPPORTED"
+echo "VKMARK_UNSUPPORTED=$VKMARK_UNSUPPORTED"
+echo "VKMARK_RC=$VKMARK_RC"
+"""
+
+        gl_block = ""
+        if run_gl:
+            gm_args = glmark2_args.strip()
+            gm_extra = f" {gm_args}" if gm_args else ""
+            if glmark2_bin == "auto":
+                gm_candidates = "/usr/bin/glmark2-drm /usr/bin/glmark2-es2-drm"
+            else:
+                gm_candidates = f"/usr/bin/{glmark2_bin}"
+            gl_block = f"""
+echo "=== SECTION:EGLINFO ==="
+if [ -x /usr/bin/eglinfo ]; then
+    /usr/bin/timeout {eglinfo_timeout} /usr/bin/eglinfo -B 2>&1
+    EGLINFO_RC=$?
+else
+    echo "EGLINFO_MISSING=1"
+    EGLINFO_RC=127
+fi
+echo "EGLINFO_RC=$EGLINFO_RC"
+
+echo "=== SECTION:GLMARK2 ==="
+GLMARK2_RC=1
+GLMARK2_BIN_USED=""
+GLMARK2_DRM_DEV=""
+if [ -e /dev/dri/card0 ]; then
+    GLMARK2_DRM_DEV="/dev/dri/card0"
+elif [ -e /dev/dri/renderD128 ]; then
+    GLMARK2_DRM_DEV="/dev/dri/renderD128"
+fi
+echo "GLMARK2_DRM_DEV=$GLMARK2_DRM_DEV"
+for gm_bin in {gm_candidates}; do
+    [ -x "$gm_bin" ] || continue
+    GLMARK2_BIN_USED="$gm_bin"
+    echo "GLMARK2_TRY_BIN=$gm_bin"
+    if [ -n "$GLMARK2_DRM_DEV" ]; then
+        /usr/bin/timeout {glmark2_timeout} "$gm_bin" --off-screen --winsys-options "drm-device=$GLMARK2_DRM_DEV"{gm_extra} > /tmp/glmark2_out.txt 2>&1
+    else
+        /usr/bin/timeout {glmark2_timeout} "$gm_bin" --off-screen{gm_extra} > /tmp/glmark2_out.txt 2>&1
+    fi
+    GLMARK2_RC=$?
+    cat /tmp/glmark2_out.txt
+    if [ "$GLMARK2_RC" -eq 0 ]; then
+        break
+    fi
+done
+echo "GLMARK2_BIN_USED=$GLMARK2_BIN_USED"
+echo "GLMARK2_RC=$GLMARK2_RC"
+"""
 
         body = f"""
 echo "=== SECTION:LSPCI ==="
@@ -441,8 +615,27 @@ if [ -n "$UVM_MAJ" ]; then
     [ -e /dev/nvidia-uvm ] || mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJ" 0 2>/dev/null || true
     [ -e /dev/nvidia-uvm-tools ] || mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1 2>/dev/null || true
 fi
-chmod 666 /dev/nvidia* 2>/dev/null || true
-ls -la /dev/nvidia* 2>&1 || true
+mkdir -p /dev/dri
+if [ -d /sys/class/drm ]; then
+    for d in /sys/class/drm/card[0-9]* /sys/class/drm/renderD[0-9]*; do
+        [ -e "$d/dev" ] || continue
+        name=$(basename "$d")
+        dev_mm=$(cat "$d/dev" 2>/dev/null || true)
+        maj=${{dev_mm%%:*}}
+        min=${{dev_mm#*:}}
+        if [ -n "$maj" ] && [ -n "$min" ] && [ ! -e "/dev/dri/$name" ]; then
+            mknod -m 666 "/dev/dri/$name" c "$maj" "$min" 2>/dev/null || true
+        fi
+    done
+fi
+if grep -q "drm" /proc/devices 2>/dev/null && [ -d /sys/module/nvidia_drm ]; then
+    DRM_MAJ=$(awk '$2=="drm"{{print $1}}' /proc/devices 2>/dev/null | head -n 1 || true)
+    [ -n "$DRM_MAJ" ] || DRM_MAJ=226
+    [ -e /dev/dri/card0 ] || mknod -m 666 /dev/dri/card0 c "$DRM_MAJ" 0 2>/dev/null || true
+    [ -e /dev/dri/renderD128 ] || mknod -m 666 /dev/dri/renderD128 c "$DRM_MAJ" 128 2>/dev/null || true
+fi
+chmod 666 /dev/nvidia* /dev/dri/* 2>/dev/null || true
+ls -la /dev/nvidia* /dev/dri/* 2>&1 || true
 
 echo "=== SECTION:NVIDIA_SMI ==="
 /usr/bin/timeout 15 /usr/bin/nvidia-smi 2>&1
@@ -458,7 +651,8 @@ echo "=== SECTION:VKPEAK ==="
 /usr/bin/timeout {vkpeak_timeout} {vk_invoke} 2>&1
 VKPEAK_RC=$?
 echo "VKPEAK_RC=$VKPEAK_RC"
-
+{vkmark_block}
+{gl_block}
 echo "=== SECTION:UNLOAD ==="
 {unload_lines}
 
@@ -546,7 +740,12 @@ def extract_sections(serial_log: str) -> dict[str, str]:
             current = m.group(1)
             sections.setdefault(current, [])
         elif current is not None:
-            if line.strip().startswith("reboot: Power down") or line.strip().startswith("ACPI: "):
+            stripped = line.strip()
+            if (
+                stripped.startswith("VGPU_VKPEAK_")
+                or "reboot: Power down" in stripped
+                or stripped.startswith("ACPI: ")
+            ):
                 current = None
                 continue
             sections[current].append(line)
@@ -563,15 +762,215 @@ def parse_kv_str(text: str, key: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
+    device: str | None = None
+    gflops: dict[str, float] = {}
+    bandwidth_gbps: dict[str, float] = {}
+    for line in section_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m_dev = re.match(r"^\[0\]\s+(.+)$", s)
+        if m_dev and device is None:
+            device = m_dev.group(1).strip()
+            continue
+        m = re.match(
+            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GB/s)\b",
+            s,
+        )
+        if m:
+            metric, val_str, unit = m.group(1), m.group(2), m.group(3)
+            val = float(val_str)
+            if unit == "GFLOPS":
+                gflops[metric] = val
+            else:
+                bandwidth_gbps[metric] = val
+    return {
+        "device": device,
+        "gflops": gflops,
+        "bandwidth_gbps": bandwidth_gbps,
+    }
+
+
+def parse_eglinfo(section_text: str) -> dict[str, object]:
+    platforms: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    for raw_line in section_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("EGLINFO_RC="):
+            continue
+        m_plat = re.match(r"^([A-Za-z0-9_ #.-]+ platform|Device #\d+):$", line)
+        if m_plat:
+            cur = {"platform": m_plat.group(1)}
+            platforms.append(cur)
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if cur is None:
+                cur = {"platform": "default"}
+                platforms.append(cur)
+            key_map = {
+                "EGL API version": "egl_api_version",
+                "EGL vendor string": "egl_vendor",
+                "EGL version string": "egl_version",
+                "EGL client APIs": "egl_client_apis",
+                "OpenGL core profile vendor": "opengl_core_vendor",
+                "OpenGL core profile renderer": "opengl_core_renderer",
+                "OpenGL core profile version": "opengl_core_version",
+                "OpenGL compatibility profile vendor": "opengl_compat_vendor",
+                "OpenGL compatibility profile renderer": "opengl_compat_renderer",
+                "OpenGL compatibility profile version": "opengl_compat_version",
+                "OpenGL vendor": "opengl_vendor",
+                "OpenGL renderer": "opengl_renderer",
+                "OpenGL version": "opengl_version",
+                "OpenGL ES profile vendor": "opengl_es_vendor",
+                "OpenGL ES profile renderer": "opengl_es_renderer",
+                "OpenGL ES profile version": "opengl_es_version",
+                "OpenGL ES vendor": "opengl_es_vendor",
+                "OpenGL ES renderer": "opengl_es_renderer",
+                "OpenGL ES version": "opengl_es_version",
+            }
+            if k in key_map:
+                cur[key_map[k]] = v
+
+    def _pick_summary(blocks: list[dict[str, str]]) -> dict[str, str | None]:
+        ranked = sorted(
+            blocks,
+            key=lambda b: (
+                0 if "nvidia" in b.get("egl_vendor", "").lower() else 1,
+                0 if (b.get("opengl_core_renderer") or b.get("opengl_renderer") or b.get("opengl_es_renderer")) else 1,
+            ),
+        )
+        best = ranked[0] if ranked else {}
+        return {
+            "egl_vendor": best.get("egl_vendor"),
+            "egl_version": best.get("egl_version"),
+            "opengl_vendor": (
+                best.get("opengl_core_vendor")
+                or best.get("opengl_compat_vendor")
+                or best.get("opengl_vendor")
+            ),
+            "opengl_renderer": (
+                best.get("opengl_core_renderer")
+                or best.get("opengl_compat_renderer")
+                or best.get("opengl_renderer")
+            ),
+            "opengl_version": (
+                best.get("opengl_core_version")
+                or best.get("opengl_compat_version")
+                or best.get("opengl_version")
+            ),
+            "opengl_es_renderer": best.get("opengl_es_renderer"),
+            "opengl_es_version": best.get("opengl_es_version"),
+        }
+
+    summary = _pick_summary(platforms)
+    return {
+        **summary,
+        "platforms": platforms,
+    }
+
+
+def parse_glmark2(section_text: str) -> dict[str, object]:
+    gl_vendor: str | None = None
+    gl_renderer: str | None = None
+    gl_version: str | None = None
+    score: int | None = None
+    scenes: list[dict[str, object]] = []
+    for raw_line in section_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("GL_VENDOR:"):
+            gl_vendor = line.split(":", 1)[1].strip()
+        elif line.startswith("GL_RENDERER:"):
+            gl_renderer = line.split(":", 1)[1].strip()
+        elif line.startswith("GL_VERSION:"):
+            gl_version = line.split(":", 1)[1].strip()
+        else:
+            m_scene = re.match(
+                r"^\[([^\]]+)\]\s*(.*?):\s*FPS:\s*([0-9]+(?:\.[0-9]+)?)\s*FrameTime:\s*([0-9]+(?:\.[0-9]+)?)\s*ms",
+                line,
+            )
+            if m_scene:
+                scenes.append(
+                    {
+                        "scene": m_scene.group(1).strip(),
+                        "options": m_scene.group(2).strip(),
+                        "fps": float(m_scene.group(3)),
+                        "frame_time_ms": float(m_scene.group(4)),
+                    }
+                )
+            m_score = re.search(r"glmark2 Score:\s*([0-9]+)", line)
+            if m_score:
+                score = int(m_score.group(1))
+    return {
+        "bin": parse_kv_str(section_text, "GLMARK2_BIN_USED"),
+        "drm_device": parse_kv_str(section_text, "GLMARK2_DRM_DEV"),
+        "gl_vendor": gl_vendor,
+        "gl_renderer": gl_renderer,
+        "gl_version": gl_version,
+        "score": score,
+        "scenes": scenes,
+    }
+
+
+def parse_vkmark(section_text: str) -> dict[str, object]:
+    vendor_id: str | None = None
+    device_id: str | None = None
+    device_name: str | None = None
+    driver_version: str | None = None
+    score: int | None = None
+    scenes: list[dict[str, object]] = []
+    for raw_line in section_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Vendor ID:"):
+            vendor_id = line.split(":", 1)[1].strip()
+        elif line.startswith("Device ID:"):
+            device_id = line.split(":", 1)[1].strip()
+        elif line.startswith("Device Name:"):
+            device_name = line.split(":", 1)[1].strip()
+        elif line.startswith("Driver Version:"):
+            driver_version = line.split(":", 1)[1].strip()
+        else:
+            m_scene = re.match(
+                r"^\[([^\]]+)\]\s*(.*?):\s*FPS:\s*([0-9]+(?:\.[0-9]+)?)\s*FrameTime:\s*([0-9]+(?:\.[0-9]+)?)\s*ms",
+                line,
+            )
+            if m_scene:
+                scenes.append(
+                    {
+                        "scene": m_scene.group(1).strip(),
+                        "options": m_scene.group(2).strip(),
+                        "fps": float(m_scene.group(3)),
+                        "frame_time_ms": float(m_scene.group(4)),
+                    }
+                )
+            m_score = re.search(r"vkmark Score:\s*([0-9]+)", line)
+            if m_score:
+                score = int(m_score.group(1))
+    return {
+        "winsys": parse_kv_str(section_text, "VKMARK_WINSYS_USED"),
+        "supported": parse_kv_int(section_text, "VKMARK_SUPPORTED") == 1,
+        "unsupported": parse_kv_int(section_text, "VKMARK_UNSUPPORTED") == 1,
+        "vendor_id": vendor_id,
+        "device_id": device_id,
+        "device_name": device_name,
+        "driver_version": driver_version,
+        "score": score,
+        "scenes": scenes,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Run a disposable QEMU/KVM VM to validate SR-IOV/vGPU VF with stock nvidia + vulkaninfo + vkpeak"
+        description="Run a disposable QEMU/KVM VM to validate SR-IOV/vGPU VF with Vulkan (vulkaninfo, vkpeak, vkmark) + OpenGL/EGL (eglinfo, glmark2)"
     )
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument(
         "--no-gpu",
         action="store_true",
-        help="Boot without VFIO GPU passthrough; verify 9p mount, modinfo nvidia, nvidia-smi, vulkaninfo, and vkpeak",
+        help="Boot without VFIO GPU passthrough; verify 9p mount, modinfo nvidia, nvidia-smi, vulkaninfo, vkpeak, vkmark, eglinfo, and glmark2",
     )
     mode_grp.add_argument(
         "--vfio-bdf",
@@ -599,18 +998,57 @@ def main() -> int:
         default=[],
         help="Module parameter for nvidia.ko (repeatable, e.g. --nv-modparam NVreg_EnableGpuFirmware=1)",
     )
+    ap.add_argument(
+        "--suite",
+        choices=["quick", "full"],
+        default="quick",
+        help="Validation suite preset in GPU mode: 'quick' (nvidia-smi + vulkaninfo + vkpeak) or 'full' (all modules + eglinfo + glmark2 + vkmark)",
+    )
     ap.add_argument("--with-uvm", action="store_true", help="Also load nvidia_uvm in GPU mode")
     ap.add_argument("--with-modeset", action="store_true", help="Also load nvidia_modeset in GPU mode")
-    ap.add_argument("--with-drm", action="store_true", help="Also load nvidia_drm (implies --with-modeset) in GPU mode")
-    ap.add_argument("--with-all-modules", action="store_true", help="Load nvidia_uvm, nvidia_modeset, and nvidia_drm")
+    ap.add_argument("--with-drm", action="store_true", help="Also load nvidia_drm (implies --with-modeset and enables OpenGL/EGL checks) in GPU mode")
+    ap.add_argument("--with-all-modules", action="store_true", help="Load nvidia_uvm, nvidia_modeset, and nvidia_drm (also enables OpenGL/EGL checks)")
+    ap.add_argument("--with-gl", action="store_true", help="Run OpenGL/EGL checks (eglinfo -B and glmark2 off-screen; implies --with-drm) in GPU mode")
+    ap.add_argument("--with-vkmark", action="store_true", help="Run vkmark benchmark in GPU mode (uses headless/display winsys if supported)")
+    ap.add_argument("--require-vkmark", action="store_true", help="Fail if vkmark winsys is unsupported in GPU mode")
     ap.add_argument("--bind-vfio", action="store_true", help="Bind --vfio-bdf to vfio-pci if not already bound")
     ap.add_argument("--sudo", action="store_true", help="Run qemu-system-x86_64 via sudo -n")
     ap.add_argument("--kernel", help="Guest vmlinuz path (default: auto-detect matching uname -r)")
     ap.add_argument("--smp", type=int, default=4, help="Guest vCPU count (default: 4)")
     ap.add_argument("--mem", default="4G", help="Guest memory size (default: 4G)")
-    ap.add_argument("--timeout", type=int, default=120, help="Overall QEMU wall-clock timeout in seconds (default: 120)")
+    ap.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Overall QEMU wall-clock timeout in seconds (default: 120 for quick, 180 when GL/vkmark enabled)",
+    )
     ap.add_argument("--vkpeak-args", default="", help="Arguments passed to vkpeak in GPU mode")
     ap.add_argument("--vkpeak-timeout", type=int, default=60, help="Guest timeout for vkpeak in seconds (default: 60)")
+    ap.add_argument("--eglinfo-timeout", type=int, default=15, help="Guest timeout for eglinfo -B in seconds (default: 15)")
+    ap.add_argument(
+        "--glmark2-bin",
+        choices=["auto", "glmark2-drm", "glmark2-es2-drm"],
+        default="auto",
+        help="glmark2 DRM binary to use in GPU mode (default: auto, tries glmark2-drm then glmark2-es2-drm)",
+    )
+    ap.add_argument(
+        "--glmark2-args",
+        default="-b build:use-vbo=true:duration=4 -b texture:duration=4 -b shading:shading=phong:duration=4 -b shadow:duration=4 -b refract:duration=4",
+        help="Curated benchmark arguments passed to glmark2 --off-screen in GPU mode",
+    )
+    ap.add_argument("--glmark2-timeout", type=int, default=45, help="Guest timeout for glmark2 in seconds (default: 45)")
+    ap.add_argument(
+        "--vkmark-winsys",
+        choices=["auto", "headless", "display"],
+        default="auto",
+        help="vkmark winsys plugin in GPU mode (default: auto, tries headless then display)",
+    )
+    ap.add_argument(
+        "--vkmark-args",
+        default="-b vertex:duration=3 -b texture:duration=3 -b shading:shading=phong:duration=3 -b cube:duration=3",
+        help="Curated benchmark arguments passed to vkmark in GPU mode",
+    )
+    ap.add_argument("--vkmark-timeout", type=int, default=30, help="Guest timeout for vkmark in seconds (default: 30)")
     ap.add_argument("--log-out", type=Path, help="Optional path for raw serial log")
     ap.add_argument("--json-out", type=Path, help="Optional path for structured JSON report")
     args = ap.parse_args()
@@ -633,15 +1071,23 @@ def main() -> int:
     log_out = args.log_out or (out_dir / "serial.log")
     json_out = args.json_out or (out_dir / "result.json")
 
+    run_gl = (mode == "vfio") and (
+        args.suite == "full" or args.with_gl or args.with_drm or args.with_all_modules
+    )
+    run_vkmark = (mode == "vfio") and (
+        args.suite == "full" or args.with_vkmark or args.with_all_modules
+    )
+    qemu_timeout = args.timeout if args.timeout is not None else (180 if (run_gl or run_vkmark) else 120)
+
     extra_modules: list[str] = []
-    if args.with_all_modules:
+    if args.suite == "full" or args.with_all_modules:
         extra_modules = ["nvidia_uvm", "nvidia_modeset", "nvidia_drm"]
     else:
         if args.with_uvm:
             extra_modules.append("nvidia_uvm")
-        if args.with_modeset or args.with_drm:
+        if args.with_modeset or args.with_drm or args.with_gl:
             extra_modules.append("nvidia_modeset")
-        if args.with_drm:
+        if args.with_drm or args.with_gl:
             extra_modules.append("nvidia_drm")
 
     # Collect 9p modules list once so init script matches exactly
@@ -659,6 +1105,15 @@ def main() -> int:
         extra_modules=extra_modules,
         vkpeak_args=args.vkpeak_args,
         vkpeak_timeout=args.vkpeak_timeout,
+        run_gl=run_gl,
+        run_vkmark=run_vkmark,
+        eglinfo_timeout=args.eglinfo_timeout,
+        glmark2_bin=args.glmark2_bin,
+        glmark2_args=args.glmark2_args,
+        glmark2_timeout=args.glmark2_timeout,
+        vkmark_winsys=args.vkmark_winsys,
+        vkmark_args=args.vkmark_args,
+        vkmark_timeout=args.vkmark_timeout,
     )
     initramfs_path = build_initramfs(out_dir, kver, init_script)
 
@@ -729,7 +1184,7 @@ def main() -> int:
     t0 = time.monotonic()
     timed_out = False
     try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
+        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=qemu_timeout)
         serial = proc.stdout + proc.stderr
         qemu_rc = proc.returncode
     except subprocess.TimeoutExpired as exc:
@@ -749,6 +1204,7 @@ def main() -> int:
 
     report: dict[str, object] = {
         "mode": mode,
+        "suite": args.suite,
         "vfio_bdf": args.vfio_bdf,
         "kernel": str(kernel_path),
         "vkpeak_bin": str(vkpeak_bin),
@@ -766,6 +1222,11 @@ def main() -> int:
         vkinfo_ok = parse_kv_int(serial, "VULKANINFO_HELP_OK") == 1
         vkpeak_usage_ok = parse_kv_int(serial, "VKPEAK_USAGE_OK") == 1
         vkpeak_link_ok = parse_kv_int(serial, "VKPEAK_VULKAN_LINK_OK") == 1
+        vkmark_ok = parse_kv_int(serial, "VKMARK_HELP_OK") == 1
+        vkmark_winsys_dir_ok = parse_kv_int(serial, "VKMARK_WINSYS_DIR_OK") == 1
+        eglinfo_ok = parse_kv_int(serial, "EGLINFO_HELP_OK") == 1
+        glmark2_ok = parse_kv_int(serial, "GLMARK2_HELP_OK") == 1
+        glmark2_drm_ok = parse_kv_int(serial, "GLMARK2_DRM_HELP_OK") == 1
         guest_pass = "VGPU_VKPEAK_NO_GPU_PASS" in serial
 
         passed = (
@@ -778,6 +1239,9 @@ def main() -> int:
             and vkinfo_ok
             and vkpeak_usage_ok
             and vkpeak_link_ok
+            and vkmark_ok
+            and eglinfo_ok
+            and glmark2_ok
         )
         report.update(
             {
@@ -786,10 +1250,20 @@ def main() -> int:
                 "nvidia_smi_bin": parse_kv_str(serial, "NVIDIA_SMI_BIN"),
                 "vulkaninfo_bin": parse_kv_str(serial, "VULKANINFO_BIN"),
                 "vkpeak_guest_bin": parse_kv_str(serial, "VKPEAK_BIN"),
+                "vkmark_guest_bin": parse_kv_str(serial, "VKMARK_BIN"),
+                "eglinfo_guest_bin": parse_kv_str(serial, "EGLINFO_BIN"),
+                "glmark2_guest_bin": parse_kv_str(serial, "GLMARK2_BIN"),
+                "glmark2_drm_guest_bin": parse_kv_str(serial, "GLMARK2_DRM_BIN"),
+                "glmark2_es2_drm_guest_bin": parse_kv_str(serial, "GLMARK2_ES2_DRM_BIN"),
                 "nvidia_smi_help_ok": smi_ok,
                 "vulkaninfo_help_ok": vkinfo_ok,
                 "vkpeak_usage_ok": vkpeak_usage_ok,
                 "vkpeak_vulkan_link_ok": vkpeak_link_ok,
+                "vkmark_help_ok": vkmark_ok,
+                "vkmark_winsys_dir_ok": vkmark_winsys_dir_ok,
+                "eglinfo_help_ok": eglinfo_ok,
+                "glmark2_help_ok": glmark2_ok,
+                "glmark2_drm_help_ok": glmark2_drm_ok,
                 "sections": sections,
             }
         )
@@ -801,24 +1275,70 @@ def main() -> int:
         rmmod_rc = parse_kv_int(serial, "RMMOD_NVIDIA_RC")
         done_marker = "VGPU_VKPEAK_GPU_DONE" in serial
 
+        vkpeak_parsed = parse_vkpeak_metrics(sections.get("VKPEAK", ""))
+
+        extra_mod_rcs = {
+            mod: parse_kv_int(serial, f"MODPROBE_{mod.upper()}_RC")
+            for mod in extra_modules
+        }
+        extra_mods_ok = all(rc == 0 for rc in extra_mod_rcs.values())
+
+        eglinfo_rc: int | None = None
+        eglinfo_parsed: dict[str, object] | None = None
+        glmark2_rc: int | None = None
+        glmark2_parsed: dict[str, object] | None = None
+        gl_ok = True
+        if run_gl:
+            eglinfo_rc = parse_kv_int(serial, "EGLINFO_RC")
+            eglinfo_parsed = parse_eglinfo(sections.get("EGLINFO", ""))
+            glmark2_rc = parse_kv_int(serial, "GLMARK2_RC")
+            glmark2_parsed = parse_glmark2(sections.get("GLMARK2", ""))
+            gl_ok = (eglinfo_rc == 0) and (glmark2_rc == 0)
+
+        vkmark_rc: int | None = None
+        vkmark_parsed: dict[str, object] | None = None
+        vkmark_ok = True
+        if run_vkmark:
+            vkmark_rc = parse_kv_int(serial, "VKMARK_RC")
+            vkmark_parsed = parse_vkmark(sections.get("VKMARK", ""))
+            if vkmark_rc == 0:
+                vkmark_ok = True
+            elif vkmark_parsed.get("unsupported") and not args.require_vkmark:
+                vkmark_ok = True
+            else:
+                vkmark_ok = False
+
         passed = (
             not timed_out
             and qemu_rc == 0
             and boot_ok
             and done_marker
             and modprobe_rc == 0
+            and extra_mods_ok
             and smi_rc == 0
             and vkinfo_rc == 0
             and vkpeak_rc == 0
+            and gl_ok
+            and vkmark_ok
             and rmmod_rc == 0
         )
         report.update(
             {
                 "passed": passed,
                 "modprobe_nvidia_rc": modprobe_rc,
+                "extra_module_rcs": extra_mod_rcs,
                 "nvidia_smi_rc": smi_rc,
                 "vulkaninfo_rc": vkinfo_rc,
                 "vkpeak_rc": vkpeak_rc,
+                "vkpeak": vkpeak_parsed,
+                "run_gl": run_gl,
+                "eglinfo_rc": eglinfo_rc,
+                "eglinfo": eglinfo_parsed,
+                "glmark2_rc": glmark2_rc,
+                "glmark2": glmark2_parsed,
+                "run_vkmark": run_vkmark,
+                "vkmark_rc": vkmark_rc,
+                "vkmark": vkmark_parsed,
                 "rmmod_nvidia_rc": rmmod_rc,
                 "sections": sections,
             }
