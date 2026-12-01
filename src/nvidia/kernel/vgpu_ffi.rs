@@ -71,7 +71,14 @@ fn forward_pf_escape(
     #[cfg(not(nv_rs_edu_guest))]
     {
         if crate::gsp_bringup::has_session_for(pf_gpu_id) {
-            return crate::gsp_bringup::forward_escape(pf_gpu_id, escape, top, params);
+            return crate::gsp_bringup::forward_escape(
+                pf_gpu_id,
+                escape,
+                true,
+                top,
+                params,
+                &mut [],
+            );
         }
     }
     None
