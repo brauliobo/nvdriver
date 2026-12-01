@@ -3684,6 +3684,22 @@ pub struct MemoryMapperEntry {
     pub h_notif_mem: u32,
     pub notif_offset: u64,
     pub b_error: bool,
+    pub next_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryMapperOp {
+    pub client: u32,
+    pub mapper: u32,
+    pub seq: u64,
+    pub op_type: u32,
+    pub h_virt: u32,
+    pub virt_off: u64,
+    pub h_phys_or_sem_idx: u64,
+    pub phys_off_or_val: u64,
+    pub size: u64,
+    pub dma_flags: u32,
+    pub kind_override: u32,
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
@@ -3694,6 +3710,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     sem_surfs: Slab<SemaphoreSurfaceEntry, 0, A>,
     mem_mappers: Slab<MemoryMapperEntry, 0, A>,
+    mem_mapper_ops: Slab<MemoryMapperOp, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -3720,6 +3737,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             p2p_links: Slab::new(),
             sem_surfs: Slab::new(),
             mem_mappers: Slab::new(),
+            mem_mapper_ops: Slab::new(),
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -3816,6 +3834,40 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .and_then(|entry| entry.directory)
+    }
+    /// Resolves the SplitVAS/default page directory for `(client, va_space_handle)`,
+    /// falling back to the device default directory when `va_space_handle == 0` or names
+    /// a `Constructed::DeviceDefault` (`0x90f1` index 3) handle.
+    pub fn resolve_space_pdb(
+        &self,
+        client: u32,
+        va_space_handle: u32,
+        device_handle: u32,
+        virt_or_dma_handle: u32,
+    ) -> u64 {
+        if va_space_handle != 0 {
+            if let Some(dir) = self.space_directory(client, va_space_handle) {
+                return dir.address;
+            }
+            let is_device_default = self.spaces.iter().flatten().any(|entry| {
+                entry.client == client
+                    && entry.handle == va_space_handle
+                    && matches!(entry.space, Constructed::DeviceDefault)
+            });
+            if !is_device_default {
+                return 0;
+            }
+        }
+        self.device_default_directory(client, device_handle)
+            .or_else(|| {
+                self.ancestor_device(client, virt_or_dma_handle)
+                    .and_then(|d| d.default_pdb)
+            })
+            .or_else(|| {
+                self.ancestor_device(client, va_space_handle)
+                    .and_then(|d| d.default_pdb)
+            })
+            .map_or(0, |d| d.address)
     }
     /// Records the page directory for any `0x90f1` space (including GSP-RM SplitVAS).
     pub fn set_split_vas_directory(
@@ -3985,6 +4037,41 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
     }
+    pub fn has_pending_mem_mapper_ops(&self) -> bool {
+        self.mem_mapper_ops.iter().flatten().next().is_some()
+    }
+    fn queued_mem_mapper_op_count(&self, client: u32, mapper: u32) -> usize {
+        self.mem_mapper_ops
+            .iter()
+            .flatten()
+            .filter(|op| op.client == client && op.mapper == mapper)
+            .count()
+    }
+    fn peek_next_mem_mapper_op(&self, client: u32, mapper: u32) -> Option<MemoryMapperOp> {
+        let mut best: Option<MemoryMapperOp> = None;
+        for op in self.mem_mapper_ops.iter().flatten() {
+            if op.client == client && op.mapper == mapper && best.is_none_or(|b| op.seq < b.seq) {
+                best = Some(*op);
+            }
+        }
+        best
+    }
+    fn pop_mem_mapper_op(&mut self, client: u32, mapper: u32, seq: u64) {
+        for slot in self.mem_mapper_ops.iter_mut() {
+            if slot.is_some_and(|op| op.client == client && op.mapper == mapper && op.seq == seq) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+    fn push_mem_mapper_op(&mut self, op: MemoryMapperOp) -> Result<(), NvStatus> {
+        let slot = self
+            .mem_mapper_ops
+            .ensure_slot()
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        *slot = Some(op);
+        Ok(())
+    }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
         match entry.kind {
@@ -4016,6 +4103,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         for slot in self.mem_mappers.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
+                *slot = None;
+            }
+        }
+        for slot in self.mem_mapper_ops.iter_mut() {
+            if slot.is_some_and(|op| op.client == client && op.mapper == handle) {
                 *slot = None;
             }
         }
@@ -4451,9 +4543,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() || facts.arch()[0] >= 0x160 => facts.video,
-            _ => None,
+        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
+            Some(facts) if facts.is_gv100() || facts.arch()[0] >= 0x160 => {
+                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
+            }
+            _ => (None, false),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -4462,11 +4556,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let granted = match self
-            .classes
-            .memory
-            .video_alloc(device.gpu_id, params, &region)
-        {
+        let granted = match self.classes.memory.video_alloc_for_arch(
+            device.gpu_id,
+            params,
+            &region,
+            turing_plus,
+        ) {
             Ok(granted) => granted,
             Err(status) => return status,
         };
@@ -4595,6 +4690,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let turing_plus = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        // GSP-RM split-VAS clients (`gpu_vaspace.c:302-335`) reserve `[0x1_0000_0000 ..
+        // 0x1_1fff_ffff]` (`SPLIT_VAS_SERVER_RM_MANAGED_VA_*`) exclusively for GSP-RM.
+        let server_reserved = (turing_plus && !space.externally_owned).then_some(memory::Extent {
+            base: 0x1_0000_0000,
+            last: 0x1_1fff_ffff,
+        });
         let heap = memory::Heap {
             start: space.start,
             limit: space.limit,
@@ -4603,15 +4708,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let range =
-            match self
-                .classes
-                .memory
-                .virtual_alloc(object.client, handle, &mut reply, &heap)
-            {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let range = match self.classes.memory.virtual_alloc_for_arch(
+            object.client,
+            handle,
+            &mut reply,
+            &heap,
+            server_reserved,
+            turing_plus,
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
+        let virt_kind = get(&reply, 32) as u8;
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -4625,6 +4733,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     backing: Backing::Virtual {
                         space: handle,
                         range: Some(range),
+                        pte_kind: virt_kind,
                     },
                     p2p: 0,
                     duped: false,
@@ -4643,6 +4752,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 backing: Backing::Virtual {
                     space: handle,
                     range,
+                    pte_kind: virt_kind,
                 },
                 p2p: 0,
                 duped: false,
@@ -5392,6 +5502,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             h_notif_mem,
             notif_offset,
             b_error: false,
+            next_seq: 1,
         });
         let st = self.child(object, Kind::MemoryMapper);
         if st != status::OK {
@@ -5417,125 +5528,266 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    fn turing_plus_gpu(&mut self, gpu_id: u32) -> bool {
+        self.gpus
+            .facts_mut(gpu_id)
+            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160)
+    }
+
     #[inline(never)]
-    fn memory_mapper_map(&mut self, mapper: MemoryMapperEntry, op: &[u8]) -> NvStatus {
+    fn sem_surf_validate_slot(&self, client: u32, handle: u32, index: u64) -> NvStatus {
+        let Some(sem) = self.classes.sem_surf(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(mem) = self.classes.memory.find(sem.client, sem.h_sem_mem) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let slot_off = index.saturating_mul(32);
+        if slot_off.saturating_add(32) > mem.size {
+            return NvStatus(0x2c); // NV_ERR_INVALID_INDEX
+        }
+        status::OK
+    }
+
+    #[inline(never)]
+    fn memory_mapper_map_op(&mut self, mapper: MemoryMapperEntry, op: &MemoryMapperOp) -> NvStatus {
         let client = mapper.client;
-        let h_virt = get(op, 8);
-        let virt_off = quad(op, 16);
-        let h_phys = get(op, 24);
-        let phys_off = quad(op, 32);
-        let size = quad(op, 40);
-        let dma_flags = get(op, 48);
-        let kind_override = get(op, 52);
+        let h_virt = op.h_virt;
+        let virt_off = op.virt_off;
+        let h_phys = op.h_phys_or_sem_idx as u32;
+        let phys_off = op.phys_off_or_val;
+        let size = op.size;
+        let dma_flags = op.dma_flags;
+        let kind_override = op.kind_override;
 
         let Some(virt_mem) = self.classes.memory.find(client, h_virt) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Backing::Virtual { space, range } = virt_mem.backing else {
+        let Backing::Virtual {
+            space,
+            range,
+            pte_kind: virt_kind,
+        } = virt_mem.backing
+        else {
             return status::INVALID_ARGUMENT;
         };
         if virt_mem.gpu != mapper.gpu_id {
             return status::INVALID_ARGUMENT;
         }
-        let space_pdb = if space != 0 {
-            self.classes
-                .space_directory(client, space)
-                .map_or(0, |d| d.address)
-        } else {
-            self.classes
-                .device_default_directory(client, mapper.device)
-                .map_or(0, |d| d.address)
-        };
-        let va = range.map_or(0, |r| r.base).wrapping_add(virt_off);
+        let space_pdb = self
+            .classes
+            .resolve_space_pdb(client, space, mapper.device, h_virt);
+        let pte_adjust = phys_off & 0xfff;
+        let phys_off_aligned = phys_off & !0xfff;
+        let va = range
+            .map_or(0, |r| r.base)
+            .wrapping_add(virt_off)
+            .saturating_sub(pte_adjust)
+            & !0xfff;
         let Some(phys_mem) = self.classes.memory.find(client, h_phys) else {
             return status::OBJECT_NOT_FOUND;
         };
         let avail = phys_mem.size.saturating_sub(phys_off);
-        let map_len = if size != 0 { size.min(avail) } else { avail };
+        let req_len = if size != 0 { size.min(avail) } else { avail };
+        let map_len = req_len.saturating_add(pte_adjust);
+        let turing_plus = self.turing_plus_gpu(mapper.gpu_id);
         match phys_mem.backing {
-            Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
-                if space_pdb != 0 {
-                    self.engine.map_space_sysmem(
-                        mapper.gpu_id,
-                        space_pdb,
-                        va,
-                        pages,
-                        phys_off / 0x1000,
-                        map_len.div_ceil(0x1000),
-                    )
-                } else {
-                    self.engine.map_default_sysmem(
-                        mapper.gpu_id,
-                        va,
-                        pages,
-                        phys_off / 0x1000,
-                        map_len.div_ceil(0x1000),
-                    )
-                }
+            Backing::System {
+                pages,
+                gpu_cacheable,
+                ..
+            } => {
+                let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                    turing_plus,
+                    dma_flags,
+                    kind_override,
+                    true,
+                    gpu_cacheable,
+                    0,
+                    virt_kind,
+                ) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                self.engine.map_space_sysmem_with_flags(
+                    mapper.gpu_id,
+                    space_pdb,
+                    va,
+                    pages,
+                    phys_off_aligned / 0x1000,
+                    map_len.div_ceil(0x1000),
+                    pte_kind,
+                    read_only,
+                    volatile,
+                )
+            }
+            Backing::UserPages { pages, .. } => {
+                let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                    turing_plus,
+                    dma_flags,
+                    kind_override,
+                    true,
+                    false,
+                    0,
+                    virt_kind,
+                ) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                self.engine.map_space_sysmem_with_flags(
+                    mapper.gpu_id,
+                    space_pdb,
+                    va,
+                    pages,
+                    phys_off_aligned / 0x1000,
+                    map_len.div_ceil(0x1000),
+                    pte_kind,
+                    read_only,
+                    volatile,
+                )
             }
             Backing::Video {
                 offset, pte_kind, ..
             } => {
-                let kind = if (dma_flags & 0x8_0000) != 0 {
-                    kind_override as u8
-                } else {
-                    pte_kind
+                let Ok((resolved_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                    turing_plus,
+                    dma_flags,
+                    kind_override,
+                    false,
+                    true,
+                    pte_kind,
+                    virt_kind,
+                ) else {
+                    return status::INVALID_ARGUMENT;
                 };
-                if space_pdb != 0 {
-                    self.engine.map_space_vram(
-                        mapper.gpu_id,
-                        space_pdb,
-                        va,
-                        offset.saturating_add(phys_off),
-                        map_len,
-                        kind,
-                    )
-                } else {
-                    self.engine.map_default_vram(
-                        mapper.gpu_id,
-                        va,
-                        offset.saturating_add(phys_off),
-                        map_len,
-                        kind,
-                    )
-                }
+                self.engine.map_space_vram_with_flags(
+                    mapper.gpu_id,
+                    space_pdb,
+                    va,
+                    offset.saturating_add(phys_off_aligned),
+                    map_len,
+                    resolved_kind,
+                    read_only,
+                    volatile,
+                )
             }
             _ => status::INVALID_ARGUMENT,
         }
     }
 
     #[inline(never)]
-    fn memory_mapper_unmap(&mut self, mapper: MemoryMapperEntry, op: &[u8]) -> NvStatus {
+    fn memory_mapper_unmap_op(
+        &mut self,
+        mapper: MemoryMapperEntry,
+        op: &MemoryMapperOp,
+    ) -> NvStatus {
         let client = mapper.client;
-        let h_virt = get(op, 8);
-        let virt_off = quad(op, 16);
-        let size = quad(op, 24);
+        let h_virt = op.h_virt;
+        let virt_off = op.virt_off;
+        let size = op.size;
         let Some(virt_mem) = self.classes.memory.find(client, h_virt) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Backing::Virtual { space, range } = virt_mem.backing else {
+        let Backing::Virtual { space, range, .. } = virt_mem.backing else {
             return status::INVALID_ARGUMENT;
         };
         if virt_mem.gpu != mapper.gpu_id {
             return status::INVALID_ARGUMENT;
         }
-        let space_pdb = if space != 0 {
-            self.classes
-                .space_directory(client, space)
-                .map_or(0, |d| d.address)
-        } else {
-            self.classes
-                .device_default_directory(client, mapper.device)
-                .map_or(0, |d| d.address)
-        };
-        let va = range.map_or(0, |r| r.base).wrapping_add(virt_off);
-        let unmap_len = if size != 0 { size } else { virt_mem.size };
+        let space_pdb = self
+            .classes
+            .resolve_space_pdb(client, space, mapper.device, h_virt);
+        let va = range.map_or(0, |r| r.base).wrapping_add(virt_off) & !0xfff;
+        let avail = virt_mem.size.saturating_sub(virt_off);
+        let unmap_len = if size != 0 { size } else { avail };
         if space_pdb != 0 && unmap_len != 0 {
             self.engine
                 .unmap_space(mapper.gpu_id, space_pdb, va, unmap_len)
         } else {
             status::OK
         }
+    }
+
+    #[inline(never)]
+    fn memory_mapper_exec_op(
+        &mut self,
+        mapper: MemoryMapperEntry,
+        op: &MemoryMapperOp,
+    ) -> NvStatus {
+        match op.op_type {
+            1 => self.memory_mapper_map_op(mapper, op),
+            2 => self.memory_mapper_unmap_op(mapper, op),
+            3 => {
+                let idx = op.h_phys_or_sem_idx;
+                let wait_val = op.phys_off_or_val;
+                match self.sem_surf_slot_read(mapper.client, mapper.h_sem_surf, idx) {
+                    None => NvStatus(0x2c),
+                    Some(cur) if cur >= wait_val => status::OK,
+                    Some(_) => {
+                        for _ in 0..128 {
+                            core::hint::spin_loop();
+                            if self
+                                .sem_surf_slot_read(mapper.client, mapper.h_sem_surf, idx)
+                                .is_some_and(|v| v >= wait_val)
+                            {
+                                return status::OK;
+                            }
+                        }
+                        NvStatus(0x03) // NV_ERR_BUSY_RETRY
+                    }
+                }
+            }
+            4 => self.sem_surf_slot_write(
+                mapper.client,
+                mapper.h_sem_surf,
+                op.h_phys_or_sem_idx,
+                op.phys_off_or_val,
+            ),
+            _ => status::INVALID_ARGUMENT,
+        }
+    }
+
+    #[inline(never)]
+    fn drain_one_mapper(&mut self, client: u32, handle: u32) -> NvStatus {
+        loop {
+            let Some(mapper) = self.classes.mem_mapper(client, handle).copied() else {
+                return status::OK;
+            };
+            if mapper.b_error {
+                return status::INVALID_STATE;
+            }
+            let Some(op) = self.classes.peek_next_mem_mapper_op(client, handle) else {
+                return status::OK;
+            };
+            let st = self.memory_mapper_exec_op(mapper, &op);
+            if st == NvStatus(0x03) {
+                return status::OK;
+            }
+            self.classes.pop_mem_mapper_op(client, handle, op.seq);
+            if st != status::OK {
+                self.memory_mapper_set_error(mapper, st);
+                return st;
+            }
+        }
+    }
+
+    /// Drains ready queued operations on all active `NV_MEMORY_MAPPER` objects.
+    /// Returns `true` when at least one mapper still has operations blocked on a semaphore wait.
+    #[inline(never)]
+    pub fn drain_pending_mappers(&mut self) -> bool {
+        let len = self.classes.mem_mappers.len();
+        for idx in 0..len {
+            let entry = self.classes.mem_mappers.get(idx);
+            if let Some(m) = entry {
+                if !m.b_error
+                    && self
+                        .classes
+                        .peek_next_mem_mapper_op(m.client, m.handle)
+                        .is_some()
+                {
+                    let _ = self.drain_one_mapper(m.client, m.handle);
+                }
+            }
+        }
+        self.classes.has_pending_mem_mapper_ops()
     }
 
     /// Controls `0x00fe_0101` (`SUBMIT_OPERATIONS`) and `0x00fe_0102` (`RESIZE_QUEUE`).
@@ -5546,6 +5798,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         cmd: u32,
         params: &mut [u8],
     ) -> NvStatus {
+        let _ = self.drain_one_mapper(object.client, object.handle);
         let Some(mapper) = self
             .classes
             .mem_mapper(object.client, object.handle)
@@ -5559,7 +5812,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return status::INVALID_PARAM_STRUCT;
                 }
                 let new_size = get(params, 0);
-                if new_size == 0 {
+                let queued = self
+                    .classes
+                    .queued_mem_mapper_op_count(object.client, object.handle);
+                if new_size == 0 || queued >= new_size as usize {
                     return status::INVALID_ARGUMENT;
                 }
                 if let Some(m) = self.classes.mem_mapper_mut(object.client, object.handle) {
@@ -5578,67 +5834,107 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 if mapper.b_error {
                     return status::INVALID_STATE;
                 }
+                let mut enqueued_mode = self
+                    .classes
+                    .peek_next_mem_mapper_op(mapper.client, mapper.handle)
+                    .is_some();
+                let mut next_seq = mapper.next_seq;
                 let mut processed = 0usize;
                 let mut status_out = status::OK;
                 for i in 0..count {
                     let off = 8 + i * 56;
                     let op_type = get(params, off);
-                    let st = match op_type {
-                        1 => {
-                            let mut op_copy = [0u8; 56];
-                            copy_block(&mut op_copy, &params[off..off + 56]);
-                            self.memory_mapper_map(mapper, &op_copy)
+                    if op_type == 0 {
+                        processed += 1;
+                        continue;
+                    }
+                    let op = if op_type == 1 {
+                        MemoryMapperOp {
+                            client: mapper.client,
+                            mapper: mapper.handle,
+                            seq: next_seq,
+                            op_type,
+                            h_virt: get(params, off + 8),
+                            virt_off: quad(params, off + 16),
+                            h_phys_or_sem_idx: u64::from(get(params, off + 24)),
+                            phys_off_or_val: quad(params, off + 32),
+                            size: quad(params, off + 40),
+                            dma_flags: get(params, off + 48),
+                            kind_override: get(params, off + 52),
                         }
-                        2 => {
-                            let mut op_copy = [0u8; 56];
-                            copy_block(&mut op_copy, &params[off..off + 56]);
-                            self.memory_mapper_unmap(mapper, &op_copy)
+                    } else if op_type == 2 {
+                        MemoryMapperOp {
+                            client: mapper.client,
+                            mapper: mapper.handle,
+                            seq: next_seq,
+                            op_type,
+                            h_virt: get(params, off + 8),
+                            virt_off: quad(params, off + 16),
+                            h_phys_or_sem_idx: 0,
+                            phys_off_or_val: 0,
+                            size: quad(params, off + 24),
+                            dma_flags: get(params, off + 32),
+                            kind_override: 0,
                         }
-                        3 => {
-                            let idx = u64::from(get(params, off + 8));
-                            let wait_val = quad(params, off + 16);
-                            match self.sem_surf_slot_read(mapper.client, mapper.h_sem_surf, idx) {
-                                None => NvStatus(0x2c),
-                                Some(cur) if cur >= wait_val => status::OK,
-                                Some(_) => {
-                                    // Synchronous execution: briefly spin if GPU is about to land it,
-                                    // otherwise fail rather than silently dropping subsequent ops.
-                                    let mut settled = false;
-                                    for _ in 0..10_000 {
-                                        core::hint::spin_loop();
-                                        if self
-                                            .sem_surf_slot_read(
-                                                mapper.client,
-                                                mapper.h_sem_surf,
-                                                idx,
-                                            )
-                                            .is_some_and(|v| v >= wait_val)
-                                        {
-                                            settled = true;
-                                            break;
-                                        }
-                                    }
-                                    if settled {
-                                        status::OK
-                                    } else {
-                                        NvStatus(0x03) // NV_ERR_BUSY_RETRY
-                                    }
-                                }
-                            }
+                    } else if matches!(op_type, 3 | 4) {
+                        let idx = u64::from(get(params, off + 8));
+                        let vst =
+                            self.sem_surf_validate_slot(mapper.client, mapper.h_sem_surf, idx);
+                        if vst != status::OK {
+                            self.memory_mapper_set_error(mapper, vst);
+                            status_out = vst;
+                            break;
                         }
-                        4 => {
-                            let idx = u64::from(get(params, off + 8));
-                            let sig_val = quad(params, off + 16);
-                            self.sem_surf_slot_write(mapper.client, mapper.h_sem_surf, idx, sig_val)
+                        MemoryMapperOp {
+                            client: mapper.client,
+                            mapper: mapper.handle,
+                            seq: next_seq,
+                            op_type,
+                            h_virt: 0,
+                            virt_off: 0,
+                            h_phys_or_sem_idx: idx,
+                            phys_off_or_val: quad(params, off + 16),
+                            size: 0,
+                            dma_flags: 0,
+                            kind_override: 0,
                         }
-                        _ => status::INVALID_ARGUMENT,
+                    } else {
+                        self.memory_mapper_set_error(mapper, status::INVALID_ARGUMENT);
+                        status_out = status::INVALID_ARGUMENT;
+                        break;
                     };
-                    if st != status::OK {
+                    if !enqueued_mode {
+                        let st = self.memory_mapper_exec_op(mapper, &op);
+                        if st == NvStatus(0x03) {
+                            // Unmet SEMAPHORE_WAIT: queue this op and subsequent ops without
+                            // poisoning `b_error`, matching OpenRM `mem_mapper.c:275,606`.
+                            enqueued_mode = true;
+                        } else if st != status::OK {
+                            self.memory_mapper_set_error(mapper, st);
+                            status_out = st;
+                            break;
+                        } else {
+                            processed += 1;
+                            continue;
+                        }
+                    }
+                    let queued = self
+                        .classes
+                        .queued_mem_mapper_op_count(mapper.client, mapper.handle);
+                    if queued >= mapper.max_queue_size as usize {
+                        status_out = status::NOT_READY;
+                        break;
+                    }
+                    next_seq = next_seq.wrapping_add(1);
+                    if let Err(st) = self.classes.push_mem_mapper_op(op) {
                         self.memory_mapper_set_error(mapper, st);
                         status_out = st;
                         break;
                     }
                     processed += 1;
+                }
+                if let Some(m) = self.classes.mem_mapper_mut(object.client, object.handle) {
+                    m.next_seq = next_seq;
                 }
                 put(params, 0x38008, processed as u32);
                 status_out

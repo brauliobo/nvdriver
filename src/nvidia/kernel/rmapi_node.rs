@@ -1778,7 +1778,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 && gsp_st == nv_rs_abi::NvStatus::OK
                                 && matches!(
                                     u32::from_le_bytes([top[12], top[13], top[14], top[15]]),
-                                    0x80 | 0x2080 | 0x90f1 | 0xc361 | 0xc461 | 0xc561 | 0xc661 | 0x90e6 | 0xde
+                                    0x80 | 0x2080
+                                        | 0x90f1
+                                        | 0xc361
+                                        | 0xc461
+                                        | 0xc561
+                                        | 0xc661
+                                        | 0xc761
+                                        | 0x90e6
+                                        | 0xde
                                 );
                             let mirror_free = escape == 0x29 && top.len() >= 0x10;
                             let mirror_dup = escape == 0x34
@@ -1848,23 +1856,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
                     _ => 0,
                 };
-                let space_pdb = if va_space_handle != 0 {
-                    (&*node)
-                        .classes
-                        .space_directory(client, va_space_handle)
-                        .map_or(0, |d| d.address)
-                } else {
-                    (&*node)
-                        .classes
-                        .device_default_directory(client, dev_handle)
-                        .or_else(|| {
-                            (&*node)
-                                .classes
-                                .ancestor_device(client, dma)
-                                .and_then(|d| d.default_pdb)
-                        })
-                        .map_or(0, |d| d.address)
-                };
+                let space_pdb = (&*node).classes.resolve_space_pdb(
+                    client,
+                    va_space_handle,
+                    dev_handle,
+                    dma,
+                );
                 let va = if let Some(nv_rs_core::rmapi::memory::Backing::Virtual {
                     range: Some(range),
                     ..
@@ -2272,6 +2269,35 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         return EINVAL;
     }
     (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32
+}
+
+/// Drains queued operations on any `NV_MEMORY_MAPPER` (`0x00fe`) whose semaphore wait has
+/// completed. Returns `true` if any operations remain pending.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node) -> bool {
+    if !valid(node) {
+        return false;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        (&mut *node).drain_memory_mappers(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES))
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        (&mut *node).drain_memory_mappers(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine)
+    }
+}
+
+/// Returns `true` if any `NV_MEMORY_MAPPER` (`0x00fe`) object has pending queued operations.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_rmapi_has_pending_mappers(node: *mut Node) -> bool {
+    valid(node) && (&*node).has_pending_memory_mappers()
 }
 
 /// The NV status of `NV_ESC_REGISTER_FD` for a calling file and the file its descriptor

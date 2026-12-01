@@ -4,6 +4,7 @@
  * (src/nvidia/src/rmapi). */
 #include <linux/capability.h>
 #include <linux/cdev.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/sysfs.h>
 #include <linux/dma-mapping.h>
@@ -26,6 +27,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
@@ -82,11 +84,34 @@ extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
+extern bool nv_rs_rmapi_drain_mappers(void *node);
+extern bool nv_rs_rmapi_has_pending_mappers(void *node);
 
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
 static void *nv_rs_rmapi_state;
+static atomic_t nv_rs_mapper_stopping = ATOMIC_INIT(0);
+static void nv_rs_mapper_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_mapper_work, nv_rs_mapper_work_fn);
+
+static void nv_rs_mapper_work_fn(struct work_struct *work)
+{
+    bool pending = false;
+    int iter;
+    (void)work;
+
+    for (iter = 0; iter < 64 && !atomic_read(&nv_rs_mapper_stopping); iter++) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        pending = nv_rs_rmapi_state ? nv_rs_rmapi_drain_mappers(nv_rs_rmapi_state) : false;
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (!pending)
+            break;
+        usleep_range(50, 150);
+    }
+    if (pending && !atomic_read(&nv_rs_mapper_stopping))
+        schedule_delayed_work(&nv_rs_mapper_work, 1);
+}
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_REGISTER_FD 0xc9
 #define NV_RS_ESC_ALLOC_OS_EVENT 0xce
@@ -1397,6 +1422,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_rmapi_access access = { 0 };
     u32 gpu_access;
     int result, step;
+    bool schedule_mapper = false;
 
     result = nv_rs_plan(command, argument, NULL, &request);
     if (result == 1) {
@@ -1503,7 +1529,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
+    schedule_mapper = nv_rs_rmapi_has_pending_mappers(nv_rs_rmapi_state);
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (schedule_mapper && !atomic_read(&nv_rs_mapper_stopping))
+        schedule_delayed_work(&nv_rs_mapper_work, 0);
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
                             request.command, request.size, result);
@@ -1968,6 +1997,7 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return result;
     }
+    atomic_set(&nv_rs_mapper_stopping, 0);
     {
         /* The chipset input of the host capabilities: the first host bridge the PCI core
          * lists (configuration ids only; nothing of a GPU is touched). */
@@ -2049,6 +2079,8 @@ void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
         return;
+    atomic_set(&nv_rs_mapper_stopping, 1);
+    cancel_delayed_work_sync(&nv_rs_mapper_work);
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */

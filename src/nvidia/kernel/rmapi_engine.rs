@@ -5015,6 +5015,40 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn map_space_sysmem_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => {
+                if pdb_phys != 0 {
+                    e.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
+                } else {
+                    e.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+                }
+            }
+            None => crate::gsp_bringup::map_sysmem_in_pdb_full(
+                gpu,
+                pdb_phys,
+                va,
+                os_token,
+                start_page,
+                page_count,
+                pte_kind,
+                read_only,
+                volatile,
+            ),
+        }
+    }
+
     fn map_space_vram(
         &mut self,
         gpu: u32,
@@ -5027,6 +5061,38 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind),
             None => crate::gsp_bringup::map_vram_in_pdb(gpu, pdb_phys, va, vram_phys, size, pte_kind),
+        }
+    }
+
+    fn map_space_vram_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => {
+                if pdb_phys != 0 {
+                    e.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind)
+                } else {
+                    e.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+                }
+            }
+            None => crate::gsp_bringup::map_vram_in_pdb_full(
+                gpu,
+                pdb_phys,
+                va,
+                vram_phys,
+                size,
+                pte_kind,
+                read_only,
+                volatile,
+            ),
         }
     }
 

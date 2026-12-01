@@ -2301,33 +2301,48 @@ fn host_flush_tlb_ga102(host: &mut GspPciHost, pde3: u64) {
     }
 }
 
-#[inline(never)]
-fn session_walk_or_alloc_v2_pte4k(
-    session: &mut LiveGspSession,
-    host: &mut GspPciHost,
-    pde3: u64,
-    va: u64,
-) -> Option<u64> {
-    let mut read_or_alloc = |entry_addr: u64, bytes: u64| -> Option<u64> {
-        let existing = u64::from(host_pramin_read32(host, entry_addr))
-            | (u64::from(host_pramin_read32(host, entry_addr + 4)) << 32);
-        if (existing & 0x6) == 2 {
-            Some(((existing >> 8) & 0x0fff_ffff) << 12)
-        } else {
-            let page = session.alloc_vram(bytes, 0x1000)?;
-            host_pramin_zero(host, page, bytes);
-            host_pramin_write64(host, entry_addr, ((page >> 12) << 8) | 2);
-            Some(page)
-        }
-    };
-    let i3 = (va >> 47) & 0x3;
-    let pde2 = read_or_alloc(pde3 + i3 * 8, 0x1000)?;
-    let i2 = (va >> 38) & 0x1ff;
-    let pde1 = read_or_alloc(pde2 + i2 * 8, 0x1000)?;
-    let i1 = (va >> 29) & 0x1ff;
-    let pde0 = read_or_alloc(pde1 + i1 * 8, 0x2000)?;
-    let i0 = (va >> 21) & 0xff;
-    read_or_alloc(pde0 + i0 * 16 + 8, 0x1000)
+struct SessionV2Host<'a> {
+    session: &'a mut LiveGspSession,
+    host: GspPciHost,
+    gpu_id: u32,
+    os_token: u64,
+}
+
+impl nv_rs_core::mmu::v2_map::V2TableHost for SessionV2Host<'_> {
+    fn read32(&mut self, phys: u64) -> u32 {
+        host_pramin_read32(&mut self.host, phys)
+    }
+
+    fn write32(&mut self, phys: u64, val: u32) {
+        host_pramin_write32(&mut self.host, phys, val);
+    }
+
+    fn zero(&mut self, phys: u64, bytes: u64) {
+        host_pramin_zero(&mut self.host, phys, bytes);
+    }
+
+    fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        self.session.alloc_vram(bytes, align)
+    }
+
+    fn sysmem_dma(&mut self, page_index: u64) -> Option<u64> {
+        let mut phys = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let st = unsafe {
+            nv_rs_rmapi_os_page_dma(self.gpu_id, self.os_token, page_index, &mut phys)
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let st = {
+            let _ = page_index;
+            1u32
+        };
+        (st == 0).then_some(phys)
+    }
+
+    fn flush_and_invalidate(&mut self, pde3: u64) {
+        host_flush_bus(&mut self.host);
+        host_flush_tlb_ga102(&mut self.host, pde3);
+    }
 }
 
 #[inline(never)]
@@ -2429,6 +2444,11 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
             }
         };
 
+    let bar1_kind = if session.family.uses_gsp_rm() {
+        nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY
+    } else {
+        nv_rs_core::mmu::v2_map::KIND_PITCH
+    };
     let mut dir_va = id_base & !((1u64 << 29) - 1);
     while dir_va < end_va {
         let i3 = (dir_va >> 47) & 0x3;
@@ -2452,7 +2472,7 @@ fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
                 break;
             }
             let phys = va - id_base;
-            let pte_lo = ((phys >> 12) << 8) | 0x01;
+            let pte_lo = nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 0, bar1_kind, false, false);
             host_pramin_write64(&mut host, pde0 + slot * 16, pte_lo);
             host_pramin_write64(&mut host, pde0 + slot * 16 + 8, 0);
         }
@@ -2480,6 +2500,21 @@ pub(crate) fn map_vram_in_pdb(
     size: u64,
     pte_kind: u8,
 ) -> NvStatus {
+    map_vram_in_pdb_full(gpu_id, pde3, va_base, vram_phys, size, pte_kind, false, false)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_vram_in_pdb_full(
+    gpu_id: u32,
+    pde3: u64,
+    va_base: u64,
+    vram_phys: u64,
+    size: u64,
+    pte_kind: u8,
+    read_only: bool,
+    volatile: bool,
+) -> NvStatus {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -2487,33 +2522,23 @@ pub(crate) fn map_vram_in_pdb(
     if !session.active || session.pci.is_null() || pde3 == 0 {
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
-    let page_count = size.div_ceil(0x1000);
-    if page_count == 0 {
-        return NvStatus::OK;
-    }
-    let mut host = GspPciHost::new(session.pci);
-    let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
-    let mut idx = 0u64;
-    while idx < page_count {
-        let va = va_base + idx * 0x1000;
-        let Some(pte4k) = session_walk_or_alloc_v2_pte4k(session, &mut host, pde3, va) else {
-            return nv_rs_core::rmapi::status::NO_MEMORY;
-        };
-        let pte_start = (va >> 12) & 0x1ff;
-        let chunk = (512 - pte_start).min(page_count - idx);
-        for i in 0..chunk {
-            let phys = vram_phys + (idx + i) * 0x1000;
-            host_pramin_write64(
-                &mut host,
-                pte4k + (pte_start + i) * 8,
-                kind_bits | ((phys >> 12) << 8) | 0x01,
-            );
-        }
-        idx += chunk;
-    }
-    host_flush_bus(&mut host);
-    host_flush_tlb_ga102(&mut host, pde3);
-    NvStatus::OK
+    let pci = session.pci;
+    let mut adapter = SessionV2Host {
+        session,
+        host: GspPciHost::new(pci),
+        gpu_id,
+        os_token: 0,
+    };
+    nv_rs_core::mmu::v2_map::map_vram_range(
+        &mut adapter,
+        pde3,
+        va_base,
+        vram_phys,
+        size,
+        pte_kind,
+        read_only,
+        volatile,
+    )
 }
 
 #[inline(never)]
@@ -2525,6 +2550,45 @@ pub(crate) fn map_sysmem_in_pdb(
     start_page: u64,
     page_count: u64,
 ) -> NvStatus {
+    let default_kind = {
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+        let is_turing_plus = pool
+            .sessions
+            .iter()
+            .find(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
+            .is_some_and(|s| s.family.uses_gsp_rm());
+        if is_turing_plus {
+            nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY
+        } else {
+            nv_rs_core::mmu::v2_map::KIND_PITCH
+        }
+    };
+    map_sysmem_in_pdb_full(
+        gpu_id,
+        pde3,
+        va_base,
+        os_token,
+        start_page,
+        page_count,
+        default_kind,
+        false,
+        true,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_sysmem_in_pdb_full(
+    gpu_id: u32,
+    pde3: u64,
+    va_base: u64,
+    os_token: u64,
+    start_page: u64,
+    page_count: u64,
+    pte_kind: u8,
+    read_only: bool,
+    volatile: bool,
+) -> NvStatus {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -2532,68 +2596,23 @@ pub(crate) fn map_sysmem_in_pdb(
     if !session.active || session.pci.is_null() || pde3 == 0 {
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
-    if page_count == 0 {
-        return NvStatus::OK;
-    }
-    let mut host = GspPciHost::new(session.pci);
-    let mut idx = 0u64;
-    while idx < page_count {
-        let va = va_base + idx * 0x1000;
-        let Some(pte4k) = session_walk_or_alloc_v2_pte4k(session, &mut host, pde3, va) else {
-            return nv_rs_core::rmapi::status::NO_MEMORY;
-        };
-        let pte_start = (va >> 12) & 0x1ff;
-        let chunk = (512 - pte_start).min(page_count - idx);
-        for i in 0..chunk {
-            let mut phys = 0u64;
-            #[cfg(not(nv_rs_edu_guest))]
-            let st = unsafe {
-                nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + idx + i, &mut phys)
-            };
-            #[cfg(nv_rs_edu_guest)]
-            let st = {
-                let _ = (os_token, start_page);
-                1u32
-            };
-            if st != 0 {
-                return nv_rs_core::rmapi::status::INVALID_ADDRESS;
-            }
-            host_pramin_write64(
-                &mut host,
-                pte4k + (pte_start + i) * 8,
-                ((phys >> 12) << 8) | 0x0d,
-            );
-        }
-        idx += chunk;
-    }
-    host_flush_bus(&mut host);
-    host_flush_tlb_ga102(&mut host, pde3);
-    NvStatus::OK
-}
-
-#[inline(never)]
-fn session_walk_v2_pte4k_existing(
-    host: &mut GspPciHost,
-    pde3: u64,
-    va: u64,
-) -> Option<u64> {
-    let mut read_existing = |entry_addr: u64| -> Option<u64> {
-        let existing = u64::from(host_pramin_read32(host, entry_addr))
-            | (u64::from(host_pramin_read32(host, entry_addr + 4)) << 32);
-        if (existing & 0x6) == 2 {
-            Some(((existing >> 8) & 0x0fff_ffff) << 12)
-        } else {
-            None
-        }
+    let pci = session.pci;
+    let mut adapter = SessionV2Host {
+        session,
+        host: GspPciHost::new(pci),
+        gpu_id,
+        os_token,
     };
-    let i3 = (va >> 47) & 0x3;
-    let pde2 = read_existing(pde3 + i3 * 8)?;
-    let i2 = (va >> 38) & 0x1ff;
-    let pde1 = read_existing(pde2 + i2 * 8)?;
-    let i1 = (va >> 29) & 0x1ff;
-    let pde0 = read_existing(pde1 + i1 * 8)?;
-    let i0 = (va >> 21) & 0xff;
-    read_existing(pde0 + i0 * 16 + 8)
+    nv_rs_core::mmu::v2_map::map_sysmem_range(
+        &mut adapter,
+        pde3,
+        va_base,
+        start_page,
+        page_count,
+        pte_kind,
+        read_only,
+        volatile,
+    )
 }
 
 #[inline(never)]
@@ -2605,26 +2624,14 @@ pub(crate) fn unmap_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64) -> N
     if !session.active || session.pci.is_null() || pde3 == 0 {
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
-    let page_count = size.div_ceil(0x1000);
-    if page_count == 0 {
-        return NvStatus::OK;
-    }
-    let mut host = GspPciHost::new(session.pci);
-    let mut idx = 0u64;
-    while idx < page_count {
-        let va = va_base + idx * 0x1000;
-        let pte_start = (va >> 12) & 0x1ff;
-        let chunk = (512 - pte_start).min(page_count - idx);
-        if let Some(pte4k) = session_walk_v2_pte4k_existing(&mut host, pde3, va) {
-            for i in 0..chunk {
-                host_pramin_write64(&mut host, pte4k + (pte_start + i) * 8, 0);
-            }
-        }
-        idx += chunk;
-    }
-    host_flush_bus(&mut host);
-    host_flush_tlb_ga102(&mut host, pde3);
-    NvStatus::OK
+    let pci = session.pci;
+    let mut adapter = SessionV2Host {
+        session,
+        host: GspPciHost::new(pci),
+        gpu_id,
+        os_token: 0,
+    };
+    nv_rs_core::mmu::v2_map::unmap_range(&mut adapter, pde3, va_base, size)
 }
 
 struct GspSessionPool {

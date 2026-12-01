@@ -19,12 +19,12 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      712
-    ],
-    [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
       616
+    ],
+    [
+      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
+      600
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -35,15 +35,15 @@
       440
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      424
-    ],
-    [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
-      392
+      376
     ],
     [
       "nv_rs_codegen_audit::native_program::qmd",
+      328
+    ],
+    [
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       328
     ],
     [
@@ -57,10 +57,6 @@
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
       296
-    ],
-    [
-      "nv_rs_core::gpu::firmware_unpack::unpack",
-      280
     ],
     [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
@@ -79,6 +75,10 @@
       248
     ],
     [
+      "nv_rs_core::gpu::firmware_unpack::unpack",
+      232
+    ],
+    [
       "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       232
     ],
@@ -87,26 +87,18 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::pci::LinuxPci>::submit_pmu_command",
+      "<nv_rs_codegen_audit::device_software::Stored>::construct::{closure#0}::{closure#1}",
       216
     ]
   ],
-  "object_sha256": "6b257bc081d20fe581c3c6b0a7f4692d7cd80c0c2d4ac6799a12fb6825364087",
+  "object_sha256": "12d885de6de7c9e91854420452648daf21f8ba7560c741377ca24494220563d1",
   "undefined_symbols": [
-    "                 U nv_rs_bringup_bar1",
-    "                 U nv_rs_bringup_level",
-    "                 U nv_rs_bringup_note",
-    "                 U nv_rs_clock_monotonic_ns",
     "                 U nv_rs_clock_store_alloc",
     "                 U nv_rs_clock_store_free",
     "                 U nv_rs_clock_store_process_context",
-    "                 U nv_rs_clock_system_time",
-    "                 U nv_rs_clock_tick_resolution_ns",
-    "                 U nv_rs_copy_owned",
     "                 U nv_rs_dma_allocate",
     "                 U nv_rs_dma_context_close",
     "                 U nv_rs_dma_context_create",
-    "                 U nv_rs_dma_context_force_close",
     "                 U nv_rs_dma_context_leaked",
     "                 U nv_rs_dma_flush_sysmem",
     "                 U nv_rs_dma_map",
@@ -116,50 +108,22 @@
     "                 U nv_rs_dma_sync_device",
     "                 U nv_rs_dma_unmap",
     "                 U nv_rs_dma_write",
-    "                 U nv_rs_firmware_release",
-    "                 U nv_rs_firmware_request",
     "                 U nv_rs_gpu_module_get",
     "                 U nv_rs_gpu_module_put",
-    "                 U nv_rs_gpu_registry_lock",
-    "                 U nv_rs_gpu_registry_unlock",
-    "                 U nv_rs_hardware_inventory",
-    "                 U nv_rs_hardware_inventory_firmware",
-    "                 U nv_rs_hardware_inventory_log",
-    "                 U nv_rs_irq_arm",
-    "                 U nv_rs_irq_bind",
-    "                 U nv_rs_irq_close",
     "                 U nv_rs_irq_cold_capabilities",
     "                 U nv_rs_irq_msix_boot_timeout",
-    "                 U nv_rs_irq_quiesce",
-    "                 U nv_rs_irq_register_cold_pci",
-    "                 U nv_rs_live_pci_irq",
     "                 U nv_rs_os_busy_ms",
-    "                 U nv_rs_os_busy_us",
     "                 U nv_rs_os_context",
     "                 U nv_rs_pci_bar0_info",
-    "                 U nv_rs_pci_bar1_bytes",
-    "                 U nv_rs_pci_bar1_map",
-    "                 U nv_rs_pci_bar1_read32",
-    "                 U nv_rs_pci_bar1_unmap",
-    "                 U nv_rs_pci_bar1_write32",
-    "                 U nv_rs_pci_bar2_map",
-    "                 U nv_rs_pci_bar2_read32",
-    "                 U nv_rs_pci_bar2_unmap",
-    "                 U nv_rs_pci_bar2_write32",
-    "                 U nv_rs_pci_bus_master",
     "                 U nv_rs_pci_context_irq_lock",
     "                 U nv_rs_pci_context_irq_unlock",
     "                 U nv_rs_pci_context_wc_flush",
     "                 U nv_rs_pci_fifo_irq_lock",
     "                 U nv_rs_pci_fifo_irq_unlock",
-    "                 U nv_rs_pci_gpu_id",
-    "                 U nv_rs_pci_pdev",
     "                 U nv_rs_pci_pmu_dmem_lock",
     "                 U nv_rs_pci_pmu_dmem_unlock",
     "                 U nv_rs_pci_pmu_mutex_lock",
     "                 U nv_rs_pci_pmu_mutex_unlock",
-    "                 U nv_rs_pci_power_get",
-    "                 U nv_rs_pci_power_put",
     "                 U nv_rs_pci_read32",
     "                 U nv_rs_pci_read32_irq",
     "                 U nv_rs_pci_timer_irq_lock",
@@ -170,57 +134,10 @@
     "                 U nv_rs_registry_msi_options",
     "                 U nv_rs_registry_open",
     "                 U nv_rs_registry_read",
-    "                 U nv_rs_rmapi_kernel_close_gpu",
-    "                 U nv_rs_rmapi_kernel_open_gpu",
-    "                 U nv_rs_rmapi_kvfree",
-    "                 U nv_rs_rmapi_kvzalloc",
-    "                 U nv_rs_rm_api_lock",
-    "                 U nv_rs_rmapi_os_add_context",
-    "                 U nv_rs_rmapi_os_alloc_pages",
-    "                 U nv_rs_rmapi_os_ctl_fd_owner",
-    "                 U nv_rs_rmapi_os_flush_gpu_cache",
-    "                 U nv_rs_rmapi_os_free_pages",
-    "                 U nv_rs_rmapi_os_kernel_map",
-    "                 U nv_rs_rmapi_os_kernel_unmap",
-    "                 U nv_rs_rmapi_os_kernel_write",
-    "                 U nv_rs_rmapi_os_lock_user_pages",
-    "                 U nv_rs_rmapi_os_map_register",
-    "                 U nv_rs_rmapi_os_map_video",
-    "                 U nv_rs_rmapi_os_match_offset",
-    "                 U nv_rs_rmapi_os_page_phys",
-    "                 U nv_rs_rmapi_os_unlock_user_pages",
-    "                 U nv_rs_rmapi_os_user_map",
-    "                 U nv_rs_rm_api_unlock",
-    "                 U nv_rs_runtime_engines",
-    "                 U nv_rs_runtime_gr_reset_complete",
-    "                 U nv_rs_runtime_park_wait",
-    "                 U nv_rs_runtime_request_gr_reset",
     "                 U nv_rs_software_manager_lock",
     "                 U nv_rs_software_manager_unlock",
-    "                 U nv_rs_thread_cpu_id_limit",
-    "                 U nv_rs_thread_current",
-    "                 U nv_rs_thread_lock",
-    "                 U nv_rs_thread_lock_create",
-    "                 U nv_rs_thread_lock_destroy",
-    "                 U nv_rs_thread_process_context",
-    "                 U nv_rs_thread_storage_alloc",
-    "                 U nv_rs_thread_storage_free",
-    "                 U nv_rs_thread_task_current",
-    "                 U nv_rs_thread_task_get",
-    "                 U nv_rs_thread_task_put",
-    "                 U nv_rs_thread_unlock",
-    "                 U nv_rs_uvm_alloc_fault_ring",
-    "                 U nv_rs_uvm_alloc_pt_page",
-    "                 U nv_rs_uvm_cpu_to_phys",
-    "                 U nv_rs_uvm_fault_poll_start",
-    "                 U nv_rs_uvm_fault_poll_stop",
-    "                 U nv_rs_uvm_free_fault_ring",
-    "                 U nv_rs_uvm_free_pt_page",
-    "                 U nv_rs_uvm_insert_page",
-    "                 U nv_rs_uvm_kvfree",
-    "                 U nv_rs_uvm_kvzalloc",
-    "                 U nv_rs_uvm_write32",
-    "                 U nv_rs_uvm_write64"
+    "                 U __x86_indirect_thunk_r11",
+    "                 U __x86_return_thunk"
   ],
   "scope": "Compile-only retained production SmallVm prepare/freeze/close and native payload composition/writers plus VRAM owner methods firmware unpack/close, and native WPR policy/gather and selected LSF image construction/headers/boot descriptors and concrete shared BAR2 prepare/close/freeze/bind/retire/reference/insert/remove and its actual fault prepare/default/close/retire, and actual canonical timeout field reads/commits and named DWORD base/complete registry composition and cold PCI IRQ policy and GV100 stall programming/routing and engine discovery, with utils.mk production flags and no guest memcpy/memset threshold overrides. Conservative per-function frame accounting is not a complete call-chain stack proof. This object must never be loaded or executed.",
   "required_entrypoints": [

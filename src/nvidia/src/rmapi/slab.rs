@@ -172,6 +172,14 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     }
 
     #[inline]
+    pub fn get(&self, index: usize) -> Option<T>
+    where
+        T: Copy,
+    {
+        self.slots.as_slice().get(index).copied().flatten()
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.slots.as_slice().is_empty()
     }
