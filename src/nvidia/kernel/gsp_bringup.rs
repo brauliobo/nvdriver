@@ -65,6 +65,8 @@ const GSP_DEFAULT_FB_SIZE: u64 = 12u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 1_500_000;
 const GSP_RPC_POLL_ITERS: u32 = 600_000;
 const REG_PFB_CSTATUS: u32 = 0x0010_0ce0;
+const REG_PFB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x0010_0c10;
+const REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI: u32 = 0x0010_0c40;
 const REG_PDISP_VGA_WORKSPACE_BASE: u32 = 0x0062_5f04;
 const MAX_GSP_SESSIONS: usize = 8;
 const VBIOS_MAX_BYTES: usize = 0x10_0000;
@@ -1494,6 +1496,7 @@ pub struct LiveGspSession {
     rm_state_monitor_dma: Option<DmaBuffer>,
     notify_op_dma: Option<DmaBuffer>,
     crash_report_dma: Option<DmaBuffer>,
+    sysmem_flush_dma: Option<DmaBuffer>,
     booter_unload_dma: Option<DmaBuffer>,
     booter_unload_params: Option<HsFalconExecParams>,
     pub has_static_info: bool,
@@ -1542,6 +1545,7 @@ impl LiveGspSession {
             rm_state_monitor_dma: None,
             notify_op_dma: None,
             crash_report_dma: None,
+            sysmem_flush_dma: None,
             booter_unload_dma: None,
             booter_unload_params: None,
             has_static_info: false,
@@ -2065,6 +2069,9 @@ impl LiveGspSession {
         self.shared.free_now();
         if let Some(mut dma) = self.dma.take() {
             if let Some(b) = self.booter_unload_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.sysmem_flush_dma.take() {
                 b.release(&mut dma);
             }
             if let Some(b) = self.crash_report_dma.take() {
@@ -4954,6 +4961,7 @@ fn allocate_session_dma_buffers(
     session.rm_state_monitor_dma = Some(DmaBuffer::allocate(dma, RM_STATE_MONITOR_BYTES as u64)?);
     session.notify_op_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
     session.crash_report_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
+    session.sysmem_flush_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
     Ok(())
 }
 
@@ -5068,6 +5076,16 @@ fn stage_wpr_and_init_rpcs(
     sig_len: u64,
 ) -> Result<(), i32> {
     let local_mem_range = guard.read(REG_PFB_CSTATUS).unwrap_or(0);
+    // Program a live 4 KiB sysmem flush page (`kmemsysProgramSysmemFlushBuffer_GA100`)
+    // before any Falcon/GSP boot so stale IOVAs left in `0x100c10`/`0x100c40` from a
+    // prior driver load cannot trigger periodic AMD-Vi/DMAR read faults on FB flushes.
+    if let Some(ref flush) = session.sysmem_flush_dma {
+        let shifted = flush.mapping.address >> 8;
+        let lo = shifted as u32;
+        let hi = ((shifted >> 32) as u32) & 0x7f;
+        let _ = guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, hi);
+        let _ = guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, lo);
+    }
     let decoded_fb = decode_usable_fb_size_gp102(local_mem_range);
     let fb_size = if decoded_fb >= (64u64 << 20) {
         decoded_fb
