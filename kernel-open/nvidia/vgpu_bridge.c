@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: MIT
 /*
  * Exported vGPU-GSP mediator bridge inside nvidia_rs.ko.
  *
@@ -108,7 +108,7 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return handle;
 }
-EXPORT_SYMBOL_GPL(nv_rs_vgpu_attach_vf);
+EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
 int nv_rs_vgpu_detach_vf(int vf_handle)
 {
@@ -126,7 +126,7 @@ int nv_rs_vgpu_detach_vf(int vf_handle)
 	kfree(ctx);
 	return rc;
 }
-EXPORT_SYMBOL_GPL(nv_rs_vgpu_detach_vf);
+EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
 
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out)
 {
@@ -137,7 +137,7 @@ int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out)
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return rc;
 }
-EXPORT_SYMBOL_GPL(nv_rs_vgpu_bar0_read);
+EXPORT_SYMBOL(nv_rs_vgpu_bar0_read);
 
 int nv_rs_vgpu_bar0_write(int vf_handle, u64 offset, u32 size, u64 val)
 {
@@ -148,7 +148,7 @@ int nv_rs_vgpu_bar0_write(int vf_handle, u64 offset, u32 size, u64 val)
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return rc;
 }
-EXPORT_SYMBOL_GPL(nv_rs_vgpu_bar0_write);
+EXPORT_SYMBOL(nv_rs_vgpu_bar0_write);
 
 int nv_rs_vgpu_handle_doorbell(int vf_handle, u32 token)
 {
@@ -159,7 +159,7 @@ int nv_rs_vgpu_handle_doorbell(int vf_handle, u32 token)
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return rc;
 }
-EXPORT_SYMBOL_GPL(nv_rs_vgpu_handle_doorbell);
+EXPORT_SYMBOL(nv_rs_vgpu_handle_doorbell);
 
 int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out)
 {
@@ -170,4 +170,4 @@ int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out)
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return rc;
 }
-EXPORT_SYMBOL_GPL(nv_rs_vgpu_bar1_info);
+EXPORT_SYMBOL(nv_rs_vgpu_bar1_info);

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_VFIO_VGPU_BRIDGE_H
 #define NV_RS_VFIO_VGPU_BRIDGE_H
 

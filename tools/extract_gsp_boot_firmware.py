@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Extract signed GSP-RM boot ucode payloads from NVIDIA 620.73.04 open-gpu-kernel-modules
-source (`--620-src`) or an unstripped `nv-kernel.o_binary` (`--rm-object`).
+"""Extract signed GSP-RM boot ucode payloads from MIT-licensed NVIDIA open-gpu-kernel-modules
+source (`--620-src`) or an unstripped open-gpu-kernel-modules `nv-kernel.o_binary` (`--rm-object`).
 
 Packs the decompressed per-chip GSP RISC-V bootloader (`GspRmBoot`), SEC2 HS booter
 load/unload (`BooterLoadUcode` / `BooterUnloadUcode`), and SEC2 generic bootloader
@@ -8,6 +8,11 @@ load/unload (`BooterLoadUcode` / `BooterUnloadUcode`), and SEC2 generic bootload
 via `request_firmware`.
 
 Only signed GPU ucode data payloads are copied; no x86_64 CPU code is extracted.
+Licensing note: the source `g_bindata_*.c` tables in NVIDIA open-gpu-kernel-modules carry
+NVIDIA's MIT copyright (`Copyright (c) 2016-2026 NVIDIA CORPORATION & AFFILIATES`). If any
+generated `*_boot.fw` pack is redistributed, preserve the MIT copyright and permission notice
+(see `licenses/gsp-rm-boot-620-mit.txt`). Do not use `--rm-object` on proprietary closed-source
+binaries if redistributing output.
 
 Container layout (little endian, all section payloads 8-byte aligned):
   0x00  magic[8]      = b"NVRSGB01"
