@@ -83,6 +83,8 @@ mod modeset_ffi;
 mod uvm_interface_ffi;
 mod uvm_node;
 #[allow(dead_code)]
+mod vgpu_ffi;
+#[allow(dead_code)]
 mod registry;
 #[allow(dead_code)]
 mod rm_device_controls;

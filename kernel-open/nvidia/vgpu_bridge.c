@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exported vGPU-GSP mediator bridge inside nvidia_rs.ko.
+ *
+ * Bridges the VFIO-PCI variant module (nvidia_rs_vfio_pci.ko) to the Rust
+ * VgpuMediator (src/nvidia/src/vgpu_mediator.rs + kernel/vgpu_ffi.rs) with
+ * mutex serialization and guest DMA/IRQ callbacks.
+ */
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/mm.h>
+#include "vgpu_bridge.h"
+
+extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
+				    u32 boot42_override, void *cb_ctx);
+extern int nv_rs_vgpu_ffi_detach_vf(int vf_handle);
+extern int nv_rs_vgpu_ffi_bar0_read(int vf_handle, u64 offset, u32 size,
+				    u64 *val_out);
+extern int nv_rs_vgpu_ffi_bar0_write(int vf_handle, u64 offset, u32 size,
+				     u64 val);
+extern int nv_rs_vgpu_ffi_handle_doorbell(int vf_handle, u32 token);
+extern int nv_rs_vgpu_ffi_bar1_info(int vf_handle, u64 *offset_out,
+				    u64 *size_out);
+
+void *nv_rs_vgpu_kvzalloc(size_t size);
+void nv_rs_vgpu_kvfree(void *ptr);
+int nv_rs_vgpu_cb_dma_read(void *ctx_ptr, u64 gpa, u8 *dst, size_t len);
+int nv_rs_vgpu_cb_dma_write(void *ctx_ptr, u64 gpa, const u8 *src, size_t len);
+void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector);
+
+struct nv_rs_vgpu_cb_ctx {
+	struct nv_rs_vgpu_host_callbacks ops;
+	void *opaque;
+};
+
+#define NV_RS_VGPU_MAX_SLOTS 16
+
+static DEFINE_MUTEX(nv_rs_vgpu_lock);
+static struct nv_rs_vgpu_cb_ctx *nv_rs_vgpu_ctxs[NV_RS_VGPU_MAX_SLOTS];
+
+void *nv_rs_vgpu_kvzalloc(size_t size)
+{
+	return kvzalloc(size, GFP_KERNEL);
+}
+
+void nv_rs_vgpu_kvfree(void *ptr)
+{
+	kvfree(ptr);
+}
+
+int nv_rs_vgpu_cb_dma_read(void *ctx_ptr, u64 gpa, u8 *dst, size_t len)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (!ctx || !ctx->ops.read_guest_dma)
+		return -EINVAL;
+	return ctx->ops.read_guest_dma(ctx->opaque, gpa, dst, len);
+}
+
+int nv_rs_vgpu_cb_dma_write(void *ctx_ptr, u64 gpa, const u8 *src, size_t len)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (!ctx || !ctx->ops.write_guest_dma)
+		return -EINVAL;
+	return ctx->ops.write_guest_dma(ctx->opaque, gpa, src, len);
+}
+
+void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (ctx && ctx->ops.inject_irq)
+		ctx->ops.inject_irq(ctx->opaque, vector);
+}
+
+int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
+			 u32 boot42_override,
+			 const struct nv_rs_vgpu_host_callbacks *cbs,
+			 void *opaque)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx;
+	int handle;
+
+	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma)
+		return -EINVAL;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	ctx->ops = *cbs;
+	ctx->opaque = opaque;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	handle = nv_rs_vgpu_ffi_attach_vf(pf_gpu_id, gfid, vram_bytes,
+					  boot42_override, ctx);
+	if (handle >= 0 && handle < NV_RS_VGPU_MAX_SLOTS) {
+		nv_rs_vgpu_ctxs[handle] = ctx;
+	} else {
+		if (handle >= 0) {
+			nv_rs_vgpu_ffi_detach_vf(handle);
+			handle = -ENOSPC;
+		}
+		kfree(ctx);
+	}
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return handle;
+}
+EXPORT_SYMBOL_GPL(nv_rs_vgpu_attach_vf);
+
+int nv_rs_vgpu_detach_vf(int vf_handle)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = NULL;
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
+	if (rc == 0 && vf_handle >= 0 && vf_handle < NV_RS_VGPU_MAX_SLOTS) {
+		ctx = nv_rs_vgpu_ctxs[vf_handle];
+		nv_rs_vgpu_ctxs[vf_handle] = NULL;
+	}
+	mutex_unlock(&nv_rs_vgpu_lock);
+
+	kfree(ctx);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(nv_rs_vgpu_detach_vf);
+
+int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out)
+{
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_bar0_read(vf_handle, offset, size, val_out);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(nv_rs_vgpu_bar0_read);
+
+int nv_rs_vgpu_bar0_write(int vf_handle, u64 offset, u32 size, u64 val)
+{
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_bar0_write(vf_handle, offset, size, val);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(nv_rs_vgpu_bar0_write);
+
+int nv_rs_vgpu_handle_doorbell(int vf_handle, u32 token)
+{
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_handle_doorbell(vf_handle, token);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(nv_rs_vgpu_handle_doorbell);
+
+int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out)
+{
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_bar1_info(vf_handle, offset_out, size_out);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(nv_rs_vgpu_bar1_info);
