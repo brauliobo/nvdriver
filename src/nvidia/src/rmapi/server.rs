@@ -1054,9 +1054,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        if control_info(request.cmd).is_some_and(|method| method.param_size != request.params_size)
-            || (request.params_size != 0) != request.pointer_nonnull
-        {
+        let valid_size = control_info(request.cmd).is_none_or(|method| {
+            method.param_size == request.params_size
+                || (request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
+                    && request.params_size == 68)
+        });
+        if !valid_size || (request.params_size != 0) != request.pointer_nonnull {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
         }
         ControlPlan::Copy(request.params_size as usize)

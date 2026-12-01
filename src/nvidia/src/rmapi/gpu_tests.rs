@@ -2859,3 +2859,183 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
 }
+
+#[test]
+fn r620_ga106_local_subdevice_controls_name_arch_and_fb_info() {
+    use super::node::{Call, Step};
+    use super::server::Caller;
+    use super::status;
+
+    let mut node: ControlNode<8, 32> = ControlNode::new();
+    let gpu_id = 0x0000_0700;
+    let mut facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x397d_1462, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0xf600_0000,
+        bar0_size: 16 << 20,
+        bar1: 0x40_0000_0000,
+        bar1_size: 256 << 20,
+        bar2: 0x44_0000_0000,
+        bar2_size: 32 << 20,
+    });
+    assert_eq!(
+        node.gpus.add(Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 7,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2504,
+                },
+                gpu_id,
+                interrupt_line: 16,
+                reg_address: 0xf600_0000,
+                reg_size: 16 << 20,
+                fb_address: 0x40_0000_0000,
+                fb_size: 256 << 20,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        }),
+        Ok(0)
+    );
+    assert_eq!(node.gpu_open(0), Ok(()));
+    let mut gsp_name = [0u8; 64];
+    gsp_name[..23].copy_from_slice(b"NVIDIA GeForce RTX 3060");
+    let mut gsp_short_name = [0u8; 64];
+    gsp_short_name[..12].copy_from_slice(b"GA106-300-A1");
+    let gsp_uuid = [0x11u8; 16];
+    node.set_gpu_gsp_static_info_by_id(gpu_id, gsp_uuid, gsp_name);
+    node.set_gpu_gsp_extended_info_by_id(gpu_id, gsp_short_name, 2);
+    if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+        facts.video = Some(crate::rmapi::memory::VideoRegion {
+            base: 0,
+            last: (12u64 << 30) - 0x2000_0001,
+        });
+    }
+
+    let caller = Caller {
+        owner: 1,
+        pid: 1000,
+        admin: true,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let exec_alloc =
+        |node: &mut ControlNode<8, 32>, parent: u32, h: u32, cls: u32, p: &mut [u8]| {
+            let mut top = [0u8; 0x20];
+            top[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+            top[4..8].copy_from_slice(&parent.to_le_bytes());
+            top[8..12].copy_from_slice(&h.to_le_bytes());
+            top[12..16].copy_from_slice(&cls.to_le_bytes());
+            if !p.is_empty() {
+                top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+            }
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute(
+                    &Call {
+                        caller,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    p,
+                    &mut writes,
+                ),
+                0
+            );
+            u32::from_le_bytes(top[28..32].try_into().unwrap())
+        };
+    assert_eq!(exec_alloc(&mut node, 0, 0xc1d0_0001, 0x0000, &mut []), 0);
+    let mut dev_p = [0u8; 0x38];
+    assert_eq!(
+        exec_alloc(&mut node, 0xc1d0_0001, 0x0001_0001, 0x0080, &mut dev_p),
+        0
+    );
+    let mut sub_p = [0u8; 4];
+    assert_eq!(
+        exec_alloc(&mut node, 0x0001_0001, 0x0002_0001, 0x2080, &mut sub_p),
+        0
+    );
+
+    let run_ctrl = |node: &mut ControlNode<8, 32>, cmd: u32, p: &mut [u8]| -> u32 {
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        top[4..8].copy_from_slice(&0x0002_0001u32.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        let call = Call {
+            caller,
+            escape: 0x2a,
+            control_node: true,
+        };
+        assert_eq!(
+            node.prepare(&call, &mut top),
+            Step::Copy {
+                address: 0x7ffe_2000,
+                len: p.len(),
+            }
+        );
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, p, &mut writes), 0);
+        u32::from_le_bytes(top[28..32].try_into().unwrap())
+    };
+
+    // 1. 0x2080_0110 R620 68-byte NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS
+    let mut name68 = [0u8; 68];
+    assert_eq!(run_ctrl(&mut node, 0x2080_0110, &mut name68), status::OK.0);
+    assert_eq!(&name68[4..27], b"NVIDIA GeForce RTX 3060");
+    assert_eq!(name68[27], 0);
+    // Non-ASCII flags rejected on 68-byte R620 struct
+    name68[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, 0x2080_0110, &mut name68),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // Also keep 132-byte R580 compat working
+    let mut name132 = [0u8; 132];
+    assert_eq!(run_ctrl(&mut node, 0x2080_0110, &mut name132), status::OK.0);
+    assert_eq!(&name132[4..27], b"NVIDIA GeForce RTX 3060");
+
+    // 2. 0x2080_1701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO on GA106 (0x170, 6, 0xa1, subrev=2)
+    let mut arch = [0u8; 16];
+    assert_eq!(run_ctrl(&mut node, 0x2080_1701, &mut arch), status::OK.0);
+    assert_eq!(u32::from_le_bytes(arch[0..4].try_into().unwrap()), 0x170);
+    assert_eq!(u32::from_le_bytes(arch[4..8].try_into().unwrap()), 6);
+    assert_eq!(u32::from_le_bytes(arch[8..12].try_into().unwrap()), 0xa1);
+    assert_eq!(arch[12], 2);
+
+    // 2b. 0x2080_0111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING from GSP static config
+    let mut short_name = [0u8; 64];
+    assert_eq!(
+        run_ctrl(&mut node, 0x2080_0111, &mut short_name),
+        status::OK.0
+    );
+    assert_eq!(&short_name[..13], b"GA106-300-A1\0");
+
+    // 3. 0x2080_1303 NV2080_CTRL_CMD_FB_GET_INFO_V2 with R620 indices (0x39, 0x0b, 0x0d, 0x08)
+    let mut fb = [0u8; 1028];
+    fb[0..4].copy_from_slice(&4u32.to_le_bytes());
+    fb[4..8].copy_from_slice(&0x39u32.to_le_bytes()); // ACCESS_COUNTER_BUFFER_COUNT
+    fb[12..16].copy_from_slice(&0x0bu32.to_le_bytes()); // BUS_WIDTH
+    fb[20..24].copy_from_slice(&0x0du32.to_le_bytes()); // RAM_TYPE
+    fb[28..32].copy_from_slice(&0x08u32.to_le_bytes()); // TOTAL_RAM_SIZE
+    assert_eq!(run_ctrl(&mut node, 0x2080_1303, &mut fb), status::OK.0);
+    assert_eq!(u32::from_le_bytes(fb[8..12].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(fb[16..20].try_into().unwrap()), 192);
+    assert_eq!(u32::from_le_bytes(fb[24..28].try_into().unwrap()), 0x11);
+    assert_eq!(
+        u32::from_le_bytes(fb[32..36].try_into().unwrap()),
+        12 * 1024 * 1024
+    );
+}

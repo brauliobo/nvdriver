@@ -643,6 +643,7 @@ pub struct R620GspStaticConfig {
     pub gpu_uuid: [u8; 16],
     pub gpu_name: [u8; 64],
     pub gpu_short_name: [u8; 64],
+    pub chip_sub_rev: u8,
     pub fb_length: u64,
     pub non_wpr_heap_offset: u64,
     pub frts_offset: u64,
@@ -666,6 +667,7 @@ impl R620GspStaticConfig {
             gpu_uuid: [0; 16],
             gpu_name: [0; 64],
             gpu_short_name: [0; 64],
+            chip_sub_rev: 0,
             fb_length: 0,
             non_wpr_heap_offset: 0,
             frts_offset: 0,
@@ -696,6 +698,7 @@ impl R620GspStaticConfig {
             out.gpu_short_name[i] = core::hint::black_box(0);
             i += 1;
         }
+        out.chip_sub_rev = 0;
         out.fb_length = 0;
         out.non_wpr_heap_offset = 0;
         out.frts_offset = 0;
@@ -726,6 +729,7 @@ impl R620GspStaticConfig {
                 (sc_key::GPU_SHORT_NAME_STRING, NvkvItem::Array8(b)) => {
                     copy_bytes_novec(&mut out.gpu_short_name, b);
                 }
+                (sc_key::CHIP_SUB_REV, NvkvItem::U32(v)) => out.chip_sub_rev = v as u8,
                 (sc_key::FB_LENGTH, NvkvItem::U64(v)) => out.fb_length = v,
                 (sc_key::WPR_LAYOUT_NON_WPR_HEAP_OFFSET, NvkvItem::U64(v)) => {
                     out.non_wpr_heap_offset = v;

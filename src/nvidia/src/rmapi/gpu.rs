@@ -2864,8 +2864,12 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes).
+/// `NV2080_CTRL_CMD_GPU_GET_NAME_STRING`: R580 132-byte (`ascii[64]`/`unicode[64]`) or
+/// R620 68-byte (`ascii[64]`) layout (`subdeviceCtrlCmdGpuGetNameString_IMPL`).
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() != 68 && params.len() != 132 {
+        return status::INVALID_ARGUMENT;
+    }
     let flags = get(params, 0);
     let gsp_name_len = gpu
         .gpu_name
@@ -2881,21 +2885,31 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
             0x1db4 => b"Tesla V100-PCIE-16GB",
             0x1db6 => b"Tesla V100-PCIE-32GB",
             0x1db8 => b"Tesla V100-SXM3-32GB",
+            0x2504 => b"NVIDIA GeForce RTX 3060",
             _ => b"Tesla V100",
         }
     };
-    for byte in &mut params[4..132] {
+    for byte in &mut params[4..] {
         *byte = core::hint::black_box(0);
+    }
+    if params.len() == 68 {
+        if flags != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        for (index, &byte) in name.iter().take(64).enumerate() {
+            params[4 + index] = byte;
+        }
+        return status::OK;
     }
     match flags {
         0 => {
-            for (index, &byte) in name.iter().enumerate() {
+            for (index, &byte) in name.iter().take(64).enumerate() {
                 params[4 + index] = byte;
             }
             status::OK
         }
         1 => {
-            for (index, &byte) in name.iter().enumerate() {
+            for (index, &byte) in name.iter().take(64).enumerate() {
                 params[4 + 2 * index] = byte;
                 params[4 + 2 * index + 1] = 0;
             }
@@ -2910,6 +2924,40 @@ pub fn gpu_short_name_string(params: &mut [u8]) -> NvStatus {
     clear(params);
     let short = b"GV100GL-A";
     for (index, &byte) in short.iter().enumerate() {
+        params[index] = byte;
+    }
+    status::OK
+}
+
+/// Architecture- and GSP-aware `0x20800111` `NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING` handler.
+pub fn gpu_short_name_string_for_gpu(
+    gpu: &GpuFacts,
+    gsp_short_name: &[u8; 64],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 64 {
+        return status::INVALID_ARGUMENT;
+    }
+    clear(params);
+    let gsp_len = gsp_short_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(gsp_short_name.len());
+    let short: &[u8] = if gsp_len > 0 {
+        &gsp_short_name[..gsp_len]
+    } else if gpu.is_ga10x() {
+        let [_, imp, _] = gpu.arch();
+        match imp {
+            6 => b"GA106",
+            2 => b"GA102",
+            4 => b"GA104",
+            7 => b"GA107",
+            _ => b"GA10x",
+        }
+    } else {
+        b"GV100GL-A"
+    };
+    for (index, &byte) in short.iter().take(params.len().min(64)).enumerate() {
         params[index] = byte;
     }
     status::OK
@@ -3044,6 +3092,63 @@ pub fn fb_info_v2_with_usable(
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
+    fb_info_v2_with_arch(
+        bars,
+        usable_vram_bytes,
+        allocated_vram_bytes,
+        0x1000,    // 4096-bit HBM2 bus width
+        0xf,       // NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2
+        8,         // FBP count
+        0xff,      // LTC mask
+        0x60_0000, // 6 MiB L2 cache
+        params,
+    )
+}
+
+/// Architecture-aware `0x20801303` handler using [`GpuFacts`] (GV100 HBM2 vs GA10x GDDR6).
+pub fn fb_info_v2_for_gpu(
+    gpu: &GpuFacts,
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    if gpu.is_ga10x() {
+        let [_, imp, _] = gpu.arch();
+        let (bus_width, ram_type, fbp_count, ltc_mask, l2_size) = if imp == 6 {
+            // GA106 (RTX 3060): 192-bit GDDR6, 3 FBPs, 3 MiB L2 cache
+            (192, 0x11, 3, 0x3f, 0x30_0000)
+        } else {
+            (256, 0x11, 4, 0xff, 0x40_0000)
+        };
+        fb_info_v2_with_arch(
+            bars,
+            usable_vram_bytes,
+            allocated_vram_bytes,
+            bus_width,
+            ram_type,
+            fbp_count,
+            ltc_mask,
+            l2_size,
+            params,
+        )
+    } else {
+        fb_info_v2_with_usable(bars, usable_vram_bytes, allocated_vram_bytes, params)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fb_info_v2_with_arch(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    bus_width: u32,
+    ram_type: u32,
+    fbp_count: u32,
+    ltc_mask: u32,
+    l2_size: u32,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
@@ -3063,23 +3168,51 @@ pub fn fb_info_v2_with_usable(
         0x200_0000
     };
     let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    let partition_mask = if fbp_count < 32 {
+        (1u32 << fbp_count) - 1
+    } else {
+        u32::MAX
+    };
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
         let val = match idx {
+            0x0
+            | 0x1
+            | 0x2
+            | 0x3
+            | 0x7
+            | 0xc
+            | 0xf
+            | 0x10
+            | 0x11
+            | 0x13
+            | 0x15
+            | 0x17
+            | 0x18
+            | 0x1c
+            | 0x1e
+            | 0x21
+            | 0x24..=0x29
+            | 0x2c..=0x38
+            | 0x39
+            | 0x3a
+            | 0x3c..=0x44 => 0,
+            0x4 | 0x19 => fbp_count,
             0x5 => bar1_kib,
-            0x6 | 0x1d => bar1_avail_kib,
-            0x7 => 0,
-            0x8 => ram_kib,
+            0x6 | 0x1d | 0x1f => bar1_avail_kib,
+            0x8 | 0x20 => ram_kib,
             0x9 => heap_kib,
-            0x16 => free_kib,
-            0xb => 0x1000, // 4096-bit HBM2 bus width
-            0xd => 0xf,    // HBM2
-            0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-            0x19 => 8,         // FBP / partition count
-            0x1a => 0xff,      // active LTC mask
-            0x1b => 0x60_0000, // 6 MiB L2 cache
-            0x22 => 0x10,      // compbit backing store
-            0x23 => 0x40,      // page size / stride
+            0xa => heap_kib.min(bar1_kib),
+            0xb => bus_width,
+            0xd => ram_type,
+            0xe => 1, // BANK_COUNT
+            0x12 | 0x16 => free_kib,
+            0x14 => partition_mask,
+            0x1a | 0x2b => ltc_mask,
+            0x1b => l2_size,
+            0x22 => 0x10, // compbit backing store
+            0x23 => 0x40, // page size / stride
+            0x2a => 1,    // ALLOW_PAGE_RETIREMENT
             0x3b => 0xffff_ffff,
             _ => return status::INVALID_ARGUMENT,
         };
@@ -5229,12 +5362,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
         }
+        let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
         };
-        if !gpu.is_gv100() {
-            // The bodies below were established for a GV100 only.
+        if !gpu.is_gv100() && gpu.arch()[0] < 0x160 {
+            // The bodies below were established for GV100 and Turing+ GSP-backed GPUs.
             return status::NOT_SUPPORTED;
         }
         match method.id {
@@ -5437,7 +5571,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let usable_vram = gpu
                         .video
                         .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
-                    fb_info_v2_with_usable(
+                    fb_info_v2_for_gpu(
+                        gpu,
                         bars,
                         usable_vram,
                         self.classes.memory.video_allocated_bytes(entry.gpu_id),
@@ -5881,7 +6016,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_GPU_NAME_STRING => gpu_name_string(gpu, params),
-            CMD_GPU_SHORT_NAME_STRING => gpu_short_name_string(params),
+            CMD_GPU_SHORT_NAME_STRING => {
+                gpu_short_name_string_for_gpu(gpu, &gsp_short_name, params)
+            }
             // 0x801307 `_nv022176rm` [A] -> `_nv043913rm` [D]: GV100 FB caps bytes.
             CMD_FB_CAPS_V2 => {
                 params[0] = 0x0b;

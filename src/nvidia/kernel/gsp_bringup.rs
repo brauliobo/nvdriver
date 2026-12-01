@@ -196,6 +196,13 @@ extern "C" {
 }
 
 #[inline]
+fn log_dma_addr(pci: *mut c_void, tag: u32, dma_addr: u64) {
+    unsafe {
+        nv_rs_gsp_log(pci, tag, (dma_addr >> 32) as u32, dma_addr as u32);
+    }
+}
+
+#[inline]
 fn zero_bytes_novec(dst: &mut [u8]) {
     let mut i = 0usize;
     while i < dst.len() {
@@ -312,8 +319,13 @@ impl LoadedFirmware {
         family: GspFirmwareChipFamily,
     ) -> Result<(Self, GspAbiVersion, GspFwRelease), i32> {
         let preferred = gsp_abi();
+        let mut ver_buf = [0u8; 64];
+        let ver_len = crate::rmapi_node::configured_driver_version(&mut ver_buf);
         let mut last = -95;
-        for &release in gsp_image::releases_for_abi(preferred) {
+        for release in gsp_image::releases_for_abi_with_hint(preferred, &ver_buf[..ver_len])
+            .into_iter()
+            .flatten()
+        {
             let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, release) else {
                 continue;
             };
@@ -1240,6 +1252,7 @@ pub struct LiveGspSession {
     oom_report_dma: Option<DmaBuffer>,
     rm_state_monitor_dma: Option<DmaBuffer>,
     notify_op_dma: Option<DmaBuffer>,
+    crash_report_dma: Option<DmaBuffer>,
     booter_unload_dma: Option<DmaBuffer>,
     booter_unload_params: Option<HsFalconExecParams>,
     pub has_static_info: bool,
@@ -1274,6 +1287,7 @@ impl LiveGspSession {
             oom_report_dma: None,
             rm_state_monitor_dma: None,
             notify_op_dma: None,
+            crash_report_dma: None,
             booter_unload_dma: None,
             booter_unload_params: None,
             has_static_info: false,
@@ -1569,6 +1583,9 @@ impl LiveGspSession {
             if let Some(b) = self.booter_unload_dma.take() {
                 b.release(&mut dma);
             }
+            if let Some(b) = self.crash_report_dma.take() {
+                b.release(&mut dma);
+            }
             if let Some(b) = self.notify_op_dma.take() {
                 b.release(&mut dma);
             }
@@ -1725,6 +1742,20 @@ pub fn static_info_name(gpu_id: u32) -> Option<[u8; 64]> {
     pool.by_gpu_mut(gpu_id)
         .filter(|s| s.has_static_info)
         .map(|s| s.static_info.gpu_name)
+}
+
+pub fn static_info_short_name(gpu_id: u32) -> Option<[u8; 64]> {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    pool.by_gpu_mut(gpu_id)
+        .filter(|s| s.has_static_info)
+        .map(|s| s.static_info.gpu_short_name)
+}
+
+pub fn static_info_subrevision(gpu_id: u32) -> Option<u8> {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    pool.by_gpu_mut(gpu_id)
+        .filter(|s| s.has_static_info)
+        .map(|s| s.static_info.chip_sub_rev)
 }
 
 #[inline(never)]
@@ -2553,6 +2584,7 @@ fn ensure_wpr2_frts_ga102(
     unsafe { nv_rs_gsp_log(pci, 54, fuse_ver, u32::from(desc.sig_versions)) };
 
     let fwsec_dma = DmaBuffer::allocate(dma, desc.image_size as u64)?;
+    log_dma_addr(pci, 118, fwsec_dma.mapping.address);
     if let Err(e) = fwsec_dma.write_all(dma, fwsec_tmp.as_mut_slice()) {
         fwsec_dma.release(dma);
         return Err(e);
@@ -2624,6 +2656,7 @@ fn run_fwsec_sb_ga102(
         .map_err(status_errno)?;
 
     let fwsec_dma = DmaBuffer::allocate(dma, desc.image_size as u64)?;
+    log_dma_addr(pci, 118, fwsec_dma.mapping.address);
     if let Err(e) = fwsec_dma.write_all(dma, fwsec_tmp.as_mut_slice()) {
         fwsec_dma.release(dma);
         return Err(e);
@@ -2777,6 +2810,7 @@ fn run_gsp_init_620_live(
                         &mut session.static_info.gpu_short_name,
                         &session.static_info_620.gpu_short_name,
                     );
+                    session.static_info.chip_sub_rev = session.static_info_620.chip_sub_rev;
                     session.has_static_info = true;
                     let uuid_w0 = rd_u32_le(&session.static_info.gpu_uuid, 0);
                     unsafe {
@@ -2923,7 +2957,71 @@ fn allocate_session_dma_buffers(
     session.oom_report_dma = Some(DmaBuffer::allocate(dma, GSP_OOM_REPORT_BYTES as u64)?);
     session.rm_state_monitor_dma = Some(DmaBuffer::allocate(dma, RM_STATE_MONITOR_BYTES as u64)?);
     session.notify_op_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
+    session.crash_report_dma = Some(DmaBuffer::allocate(dma, MSG_PAGE_BYTES as u64)?);
     Ok(())
+}
+
+#[inline(never)]
+fn log_session_dma_layout(
+    pci: *mut c_void,
+    session: &LiveGspSession,
+    radix3_lvl0_dma: u64,
+    ucodes_lvl0_dma: u64,
+    boot_dma_addr: u64,
+    sig_dma_addr: u64,
+) {
+    if let Some(ref b) = session.wpr_dma {
+        log_dma_addr(pci, 100, b.mapping.address);
+    }
+    if let Some(ref b) = session.rmargs_dma {
+        log_dma_addr(pci, 101, b.mapping.address);
+    }
+    if let Some(ref b) = session.libos_args_dma {
+        log_dma_addr(pci, 102, b.mapping.address);
+    }
+    log_dma_addr(pci, 103, session.shared.pt_dma);
+    if let Some(ref b) = session.loginit_dma {
+        log_dma_addr(pci, 104, b.mapping.address);
+    }
+    if let Some(ref b) = session.logintr_dma {
+        log_dma_addr(pci, 105, b.mapping.address);
+    }
+    if let Some(ref b) = session.logrm_dma {
+        log_dma_addr(pci, 106, b.mapping.address);
+    }
+    if let Some(ref b) = session.logmnoc_dma {
+        log_dma_addr(pci, 107, b.mapping.address);
+    }
+    if let Some(ref b) = session.logdbg_dma {
+        log_dma_addr(pci, 108, b.mapping.address);
+    }
+    if let Some(ref b) = session.logroot_dma {
+        log_dma_addr(pci, 109, b.mapping.address);
+    }
+    if let Some(ref b) = session.logrmon_dma {
+        log_dma_addr(pci, 110, b.mapping.address);
+    }
+    if let Some(ref b) = session.logkrnl_dma {
+        log_dma_addr(pci, 111, b.mapping.address);
+    }
+    if let Some(ref b) = session.oom_report_dma {
+        log_dma_addr(pci, 112, b.mapping.address);
+    }
+    if let Some(ref b) = session.rm_state_monitor_dma {
+        log_dma_addr(pci, 113, b.mapping.address);
+    }
+    if let Some(ref b) = session.notify_op_dma {
+        log_dma_addr(pci, 114, b.mapping.address);
+    }
+    if let Some(ref b) = session.crash_report_dma {
+        log_dma_addr(pci, 115, b.mapping.address);
+    }
+    log_dma_addr(pci, 116, radix3_lvl0_dma);
+    if ucodes_lvl0_dma != 0 {
+        log_dma_addr(pci, 117, ucodes_lvl0_dma);
+    }
+    log_dma_addr(pci, 119, boot_dma_addr);
+    log_dma_addr(pci, 120, sig_dma_addr);
 }
 
 #[inline(never)]
@@ -3007,6 +3105,12 @@ fn stage_wpr_and_init_rpcs(
         }
     };
 
+    let crash_report_addr = session
+        .crash_report_dma
+        .as_ref()
+        .ok_or(-12)?
+        .mapping
+        .address;
     let wpr_inp = Tu102WprInputs {
         fb_size,
         vga_workspace_offset,
@@ -3024,8 +3128,8 @@ fn stage_wpr_and_init_rpcs(
         size_of_signature: sig_len,
         non_wpr_heap_size: 0x10_0000,
         gsp_fw_heap_size,
-        sysmem_addr_of_crash_report: 0,
-        size_of_crash_report: 0,
+        sysmem_addr_of_crash_report: crash_report_addr,
+        size_of_crash_report: MSG_PAGE_BYTES as u32,
         vgpu_host: false,
         boost_clocks: true,
     };
@@ -3257,6 +3361,14 @@ fn stage_wpr_and_init_rpcs(
         nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2);
         nv_rs_gsp_log(pci, 20, fb_mb, (state.wpr_meta.frts_offset >> 20) as u32);
     }
+    log_session_dma_layout(
+        pci,
+        session,
+        radix3_lvl0_dma,
+        ucodes_lvl0_dma,
+        boot_dma_addr,
+        sig_dma_addr,
+    );
     Ok(())
 }
 
@@ -3527,6 +3639,12 @@ fn run_ga102_boot_sequence(
             &mut session.booter_unload_dma,
             &mut session.booter_unload_params,
         )?;
+        if let Some(ref b) = booter_load_dma {
+            log_dma_addr(pci, 121, b.mapping.address);
+        }
+        if let Some(ref b) = session.booter_unload_dma {
+            log_dma_addr(pci, 122, b.mapping.address);
+        }
 
         stage_wpr_and_init_rpcs(
             pci,
@@ -3755,6 +3873,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                             gpu_id,
                             session.static_info.gpu_uuid,
                             session.static_info.gpu_name,
+                        );
+                        crate::rmapi_node::set_gpu_gsp_extended_info_by_id(
+                            gpu_id,
+                            session.static_info.gpu_short_name,
+                            session.static_info.chip_sub_rev,
                         );
                     }
                     nv_rs_runtime_park(pci);

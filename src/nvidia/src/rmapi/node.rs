@@ -1731,6 +1731,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Updates a GPU's short name and chip subrevision from GSP-RM static config by `gpu_id`.
+    pub fn set_gpu_gsp_extended_info_by_id(
+        &mut self,
+        gpu_id: u32,
+        short_name: [u8; 64],
+        subrevision: u8,
+    ) {
+        if short_name[0] != 0 {
+            self.gpus.set_gpu_short_name(gpu_id, &short_name);
+        }
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            if subrevision != 0 {
+                facts.props.subrevision = subrevision;
+            }
+        }
+    }
+
     /// A file of the device node with this minor number was opened. The first open
     /// attaches the GPU; in the original that open has run the PreInit pass before any
     /// client can see the GPU, so the class database is the swept one from then on.

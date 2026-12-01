@@ -832,6 +832,20 @@ pub(crate) unsafe fn set_gpu_gsp_static_info_by_id(
     (&mut *node_ptr).set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
 }
 
+/// Populates a GPU's short name and chip subrevision in `ControlNode` after GSP-RM static config arrives.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_gpu_gsp_extended_info_by_id(
+    gpu_id: u32,
+    short_name: [u8; 64],
+    subrevision: u8,
+) {
+    let node_ptr = RMAPI_NODE_PTR;
+    if node_ptr.is_null() {
+        return;
+    }
+    (&mut *node_ptr).set_gpu_gsp_extended_info_by_id(gpu_id, short_name, subrevision);
+}
+
 /// Returns free CPU-RM VRAM in KiB for `gpu_id`, used to fill `HEAP_FREE` (0x16) in `0x2080_1303`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gsp_video_free_kib(gpu_id: u32) -> Option<u32> {
@@ -1814,6 +1828,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
                     let name = crate::gsp_bringup::static_info_name(gpu_id).unwrap_or([0u8; 64]);
                     (&mut *node).set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
                 }
+                if let Some(short_name) = crate::gsp_bringup::static_info_short_name(gpu_id) {
+                    let subrev =
+                        crate::gsp_bringup::static_info_subrevision(gpu_id).unwrap_or(0);
+                    (&mut *node).set_gpu_gsp_extended_info_by_id(gpu_id, short_name, subrev);
+                }
             }
             0
         }
@@ -1919,6 +1938,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
 
 static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
 static mut DRIVER_VERSION_Z_LEN: usize = 0;
+
+/// Copies the configured `driver_version` module parameter (or `"580.178.04"` default)
+/// into `out` and returns its byte length without trailing NUL.
+pub(crate) fn configured_driver_version(out: &mut [u8; 64]) -> usize {
+    let n = nv_rs_core::rmapi::client::copy_driver_version(out);
+    let len = n.min(63);
+    out[len] = 0;
+    len
+}
 
 /// Sets an optional runtime override for the reported NVIDIA driver version string
 /// (default `580.178.04`, e.g. `driver_version=580.196.07` on newer 580.x userspace).

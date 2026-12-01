@@ -41,6 +41,20 @@ impl GspFwRelease {
             Self::V620_73_04 => "620.73.04",
         }
     }
+
+    /// Parses an ASCII/NUL-terminated driver version string into a known [`GspFwRelease`].
+    pub fn from_version_bytes(version: &[u8]) -> Option<Self> {
+        let len = version
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(version.len());
+        match &version[..len] {
+            b"580.178.04" => Some(Self::V580_178_04),
+            b"620.70.06" => Some(Self::V620_70_06),
+            b"620.73.04" => Some(Self::V620_73_04),
+            _ => None,
+        }
+    }
 }
 
 /// The releases a session speaking `abi` may load, preferred first. R620 carries both
@@ -50,6 +64,28 @@ pub const fn releases_for_abi(abi: GspAbiVersion) -> &'static [GspFwRelease] {
     match abi {
         GspAbiVersion::R580 => &[GspFwRelease::V580_178_04],
         GspAbiVersion::R620 => &[GspFwRelease::V620_70_06, GspFwRelease::V620_73_04],
+    }
+}
+
+/// Returns the release probe order for `abi`, putting the release matching
+/// `preferred_version` (e.g. from the `driver_version` module parameter) first when it
+/// belongs to `abi` so `request_firmware` does not log spurious `-ENOENT` attempts.
+pub fn releases_for_abi_with_hint(
+    abi: GspAbiVersion,
+    preferred_version: &[u8],
+) -> [Option<GspFwRelease>; 2] {
+    match abi {
+        GspAbiVersion::R580 => [Some(GspFwRelease::V580_178_04), None],
+        GspAbiVersion::R620 => match GspFwRelease::from_version_bytes(preferred_version) {
+            Some(GspFwRelease::V620_73_04) => [
+                Some(GspFwRelease::V620_73_04),
+                Some(GspFwRelease::V620_70_06),
+            ],
+            _ => [
+                Some(GspFwRelease::V620_70_06),
+                Some(GspFwRelease::V620_73_04),
+            ],
+        },
     }
 }
 
@@ -698,6 +734,43 @@ mod tests {
         assert_eq!(
             signature_section_name(&gh100, true),
             Some(".fwsignature_cc_gh100")
+        );
+    }
+
+    #[test]
+    fn releases_for_abi_with_hint_prefers_configured_driver_version() {
+        use super::{releases_for_abi_with_hint, GspAbiVersion, GspFwRelease};
+        assert_eq!(
+            releases_for_abi_with_hint(GspAbiVersion::R620, b"620.73.04"),
+            [
+                Some(GspFwRelease::V620_73_04),
+                Some(GspFwRelease::V620_70_06),
+            ]
+        );
+        assert_eq!(
+            releases_for_abi_with_hint(GspAbiVersion::R620, b"620.73.04\0"),
+            [
+                Some(GspFwRelease::V620_73_04),
+                Some(GspFwRelease::V620_70_06),
+            ]
+        );
+        assert_eq!(
+            releases_for_abi_with_hint(GspAbiVersion::R620, b"620.70.06"),
+            [
+                Some(GspFwRelease::V620_70_06),
+                Some(GspFwRelease::V620_73_04),
+            ]
+        );
+        assert_eq!(
+            releases_for_abi_with_hint(GspAbiVersion::R620, b"580.178.04"),
+            [
+                Some(GspFwRelease::V620_70_06),
+                Some(GspFwRelease::V620_73_04),
+            ]
+        );
+        assert_eq!(
+            releases_for_abi_with_hint(GspAbiVersion::R580, b"620.73.04"),
+            [Some(GspFwRelease::V580_178_04), None]
         );
     }
 }

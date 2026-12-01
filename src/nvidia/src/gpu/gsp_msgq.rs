@@ -93,6 +93,7 @@ pub struct GspStaticInfo {
     pub gpu_uuid: [u8; 16],
     pub gpu_name: [u8; 64],
     pub gpu_short_name: [u8; 64],
+    pub chip_sub_rev: u8,
 }
 
 impl GspStaticInfo {
@@ -101,6 +102,7 @@ impl GspStaticInfo {
             gpu_uuid: [0; 16],
             gpu_name: [0; 64],
             gpu_short_name: [0; 64],
+            chip_sub_rev: 0,
         }
     }
 
@@ -111,6 +113,7 @@ impl GspStaticInfo {
         copy_bytes_novec(&mut out.gpu_uuid, &buf[0x24..0x34]);
         copy_bytes_novec(&mut out.gpu_name, &buf[0x56c..0x5ac]);
         copy_bytes_novec(&mut out.gpu_short_name, &buf[0x5ac..0x5ec]);
+        out.chip_sub_rev = 0;
         true
     }
 
@@ -147,7 +150,14 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
         0x2a if top.len() >= 0x20 => {
             let cmd = rd_u32_le(top, 8);
             let cls = cmd >> 16;
-            if cls == 0x0000 || cls == 0xcb33 {
+            // In R620 (`g_subdevice_nvoc.c`), `0x20800110` (`GPU_GET_NAME_STRING`),
+            // `0x20800111` (`GPU_GET_SHORT_NAME_STRING`), `0x20801701` (`MC_GET_ARCH_INFO`),
+            // and `0x20801303` (`FB_GET_INFO_V2`) lack `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (`0x40`)
+            // and are serviced locally in CPU-RM from cached GSP static config and BAR/PCI facts (`resource.c:264`).
+            if cls == 0x0000
+                || cls == 0xcb33
+                || matches!(cmd, 0x2080_0110 | 0x2080_0111 | 0x2080_1701 | 0x2080_1303)
+            {
                 GspEscapeRoute::LocalOnly
             } else {
                 GspEscapeRoute::ForwardGsp
@@ -1536,6 +1546,45 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(libos[10 * 32..10 * 32 + 8].try_into().unwrap()),
             0
+        );
+    }
+
+    #[test]
+    fn classify_gsp_escape_routes_cpu_rm_subdevice_controls_locally() {
+        let make_ctrl_top = |cmd: u32, size: u32| -> [u8; 0x20] {
+            let mut top = [0u8; 0x20];
+            wr_u32_le(&mut top, 0x00, 0xc1d0_0001);
+            wr_u32_le(&mut top, 0x04, 0x0002_0001);
+            wr_u32_le(&mut top, 0x08, cmd);
+            wr_u32_le(&mut top, 0x10, 0x7ffe_1000);
+            wr_u32_le(&mut top, 0x18, size);
+            top
+        };
+
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0110, 68)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0111, 64)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1701, 16)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1303, 1028)),
+            GspEscapeRoute::LocalOnly
+        );
+        // Physical GSP-RM controls keep forwarding over the sysmem command queue.
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0102, 564)),
+            GspEscapeRoute::ForwardGsp
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1803, 200)),
+            GspEscapeRoute::ForwardGsp
         );
     }
 }

@@ -261,6 +261,7 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 
 	q_pages = ((size_t)cmdq_bytes + (size_t)statq_bytes) >> PAGE_SHIFT;
 	pt_pages = ((q_pages * sizeof(u64)) + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	pt_pages = (((q_pages + pt_pages) * sizeof(u64)) + PAGE_SIZE - 1) >> PAGE_SHIFT;
 	total_pages = q_pages + pt_pages;
 	/* Note: `pt` maps `total_pages` entries (including the PT page itself at [0]),
 	 * matching GspMsgQueuesInit (`numPtes` fits in 1 page = 512 u64s for 256K+512K = 193). */
@@ -313,8 +314,9 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 	for (i = 0; i < total_pages; ++i)
 		pt[i] = (u64)q->dmas[i];
 
-	dma_sync_single_for_device(q->dev, q->dmas[0], PAGE_SIZE,
-				   DMA_BIDIRECTIONAL);
+	for (i = 0; i < total_pages; ++i)
+		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
+					   DMA_BIDIRECTIONAL);
 	dma_wmb();
 
 	*out_pt_dma = (u64)q->dmas[0];
