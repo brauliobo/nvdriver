@@ -3039,3 +3039,277 @@ fn r620_ga106_local_subdevice_controls_name_arch_and_fb_info() {
         12 * 1024 * 1024
     );
 }
+
+#[test]
+fn memory_mapper_alloc_and_controls_work() {
+    use super::memory::{MappingContext, OsMemory, OsToken};
+    use super::node::{Call, Step};
+    use nv_rs_abi::NvStatus;
+
+    struct FakeSysmemOs {
+        buf: [u8; 4096],
+    }
+    impl OsMemory for FakeSysmemOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Ok(1)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            let off = offset as usize;
+            self.buf[off..off + bytes.len()].copy_from_slice(bytes);
+            status::OK
+        }
+        fn kernel_read(&mut self, _: u32, _: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
+            let off = offset as usize;
+            bytes.copy_from_slice(&self.buf[off..off + bytes.len()]);
+            status::OK
+        }
+    }
+
+    let mut node: ControlNode<8, 32> = ControlNode::new();
+    let gpu_id = 0x0000_0700;
+    let mut facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x397d_1462, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0xf600_0000,
+        bar0_size: 16 << 20,
+        bar1: 0x40_0000_0000,
+        bar1_size: 256 << 20,
+        bar2: 0x44_0000_0000,
+        bar2_size: 32 << 20,
+    });
+    assert_eq!(
+        node.gpus.add(Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 7,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2504,
+                },
+                gpu_id,
+                interrupt_line: 16,
+                reg_address: 0xf600_0000,
+                reg_size: 16 << 20,
+                fb_address: 0x40_0000_0000,
+                fb_size: 256 << 20,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        }),
+        Ok(0)
+    );
+    assert_eq!(node.gpu_open(0), Ok(()));
+
+    let caller = Caller {
+        owner: 1,
+        pid: 1,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let exec_alloc = |node: &mut ControlNode<8, 32>,
+                      parent: u32,
+                      handle: u32,
+                      class: u32,
+                      p: &mut [u8]|
+     -> u32 {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&handle.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        }
+        let call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, p, &mut writes), 0);
+        u32::from_le_bytes(top[40..44].try_into().unwrap())
+    };
+
+    assert_eq!(exec_alloc(&mut node, 0, 0xc1d0_0001, 0x0000, &mut []), 0);
+    let mut dev_p = [0u8; 0x38];
+    assert_eq!(
+        exec_alloc(&mut node, 0xc1d0_0001, 0x0001_0001, 0x0080, &mut dev_p),
+        0
+    );
+    let mut sub_p = [0u8; 4];
+    assert_eq!(
+        exec_alloc(&mut node, 0x0001_0001, 0x0002_0001, 0x2080, &mut sub_p),
+        0
+    );
+
+    let mut os = FakeSysmemOs { buf: [0u8; 4096] };
+    let mut sys_p = [0u8; 128];
+    sys_p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+    sys_p[64..72].copy_from_slice(&4096u64.to_le_bytes());
+    let mut top = [0u8; 0x30];
+    top[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    top[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x0003_0001u32.to_le_bytes());
+    top[12..16].copy_from_slice(&0x003eu32.to_le_bytes());
+    top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        node.execute_with(
+            &mut os,
+            &Call {
+                caller,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut top,
+            &mut sys_p,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut virt_p = [0u8; 128];
+    virt_p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    virt_p[8..12].copy_from_slice(&(0x8_0000u32 | 0x400u32).to_le_bytes());
+    virt_p[24..28].copy_from_slice(&(2u32 << 23).to_le_bytes());
+    virt_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        exec_alloc(&mut node, 0x0001_0001, 0x0004_0001, 0x50a0, &mut virt_p),
+        0
+    );
+
+    let mut da_p = [0u8; 16];
+    da_p[0..4].copy_from_slice(&0x0003_0001u32.to_le_bytes());
+    assert_eq!(
+        exec_alloc(&mut node, 0x0002_0001, 0x00da_0001, 0x00da, &mut da_p),
+        0
+    );
+
+    let mut fe_p = [0u8; 24];
+    fe_p[0..4].copy_from_slice(&0x00da_0001u32.to_le_bytes());
+    fe_p[4..8].copy_from_slice(&64u32.to_le_bytes());
+    fe_p[8..12].copy_from_slice(&0x0003_0001u32.to_le_bytes());
+    assert_eq!(
+        exec_alloc(&mut node, 0x0002_0001, 0x00fe_0001, 0x00fe, &mut fe_p),
+        0
+    );
+
+    let mut run_ctrl = |cmd: u32, p: &mut [u8]| -> u32 {
+        let mut ctop = [0u8; 0x20];
+        ctop[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        ctop[4..8].copy_from_slice(&0x00fe_0001u32.to_le_bytes());
+        ctop[8..12].copy_from_slice(&cmd.to_le_bytes());
+        ctop[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+        ctop[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        let call = Call {
+            caller,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert_eq!(
+            node.prepare(&call, &mut ctop),
+            Step::Copy {
+                address: 0x7ffe_2000,
+                len: p.len(),
+            }
+        );
+        let mut cwrites = UserWrites::default();
+        assert_eq!(
+            node.execute_with(&mut os, &call, &mut ctop, p, &mut cwrites),
+            0
+        );
+        u32::from_le_bytes(ctop[28..32].try_into().unwrap())
+    };
+
+    let mut rq = 128u32.to_le_bytes();
+    assert_eq!(run_ctrl(0x00fe_0102, &mut rq), status::OK.0);
+
+    let mut sub = std::vec![0u8; 229392];
+    sub[0..4].copy_from_slice(&4u32.to_le_bytes());
+    sub[8..12].copy_from_slice(&1u32.to_le_bytes());
+    sub[16..20].copy_from_slice(&0x0004_0001u32.to_le_bytes());
+    sub[32..36].copy_from_slice(&0x0003_0001u32.to_le_bytes());
+    sub[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+    let o1 = 8 + 56;
+    sub[o1..o1 + 4].copy_from_slice(&4u32.to_le_bytes());
+    sub[o1 + 16..o1 + 24].copy_from_slice(&5u64.to_le_bytes());
+    let o2 = 8 + 2 * 56;
+    sub[o2..o2 + 4].copy_from_slice(&3u32.to_le_bytes());
+    sub[o2 + 16..o2 + 24].copy_from_slice(&5u64.to_le_bytes());
+    let o3 = 8 + 3 * 56;
+    sub[o3..o3 + 4].copy_from_slice(&2u32.to_le_bytes());
+    sub[o3 + 8..o3 + 12].copy_from_slice(&0x0004_0001u32.to_le_bytes());
+    sub[o3 + 24..o3 + 32].copy_from_slice(&0x1000u64.to_le_bytes());
+
+    assert_eq!(run_ctrl(0x00fe_0101, &mut sub), status::OK.0);
+    assert_eq!(
+        u32::from_le_bytes(sub[0x38008..0x3800c].try_into().unwrap()),
+        4
+    );
+    assert_eq!(u64::from_le_bytes(os.buf[0..8].try_into().unwrap()), 5);
+}

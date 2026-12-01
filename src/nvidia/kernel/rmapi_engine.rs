@@ -5029,4 +5029,11 @@ impl Engine for LiveEnginePool {
             None => crate::gsp_bringup::map_vram_in_pdb(gpu, pdb_phys, va, vram_phys, size, pte_kind),
         }
     }
+
+    fn unmap_space(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(_) => status::OK,
+            None => crate::gsp_bringup::unmap_in_pdb(gpu, pdb_phys, va, size),
+        }
+    }
 }

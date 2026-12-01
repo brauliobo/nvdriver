@@ -1299,6 +1299,17 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Reads `bytes.len()` bytes from byte `offset` of a page allocation through its kernel
+    /// mapping (`memdescGetKernelMapping`), or answers `NOT_SUPPORTED` if unavailable.
+    fn kernel_read(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _bytes: &mut [u8],
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

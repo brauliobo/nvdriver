@@ -150,6 +150,7 @@ extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -1418,6 +1419,31 @@ struct GspChannel {
     err_len: u64,
 }
 
+#[derive(Clone, Copy)]
+struct GspComputeObj {
+    client: u32,
+    handle: u32,
+    chid: u32,
+}
+
+impl GspComputeObj {
+    const fn empty() -> Self {
+        Self {
+            client: 0,
+            handle: 0,
+            chid: 0,
+        }
+    }
+}
+
+const fn is_compute_class(class: u32) -> bool {
+    matches!(
+        class,
+        0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0
+            | 0xcdc0 | 0xcec0
+    )
+}
+
 impl GspChannel {
     const fn empty() -> Self {
         Self {
@@ -1476,10 +1502,13 @@ pub struct LiveGspSession {
     registered_clients: [u32; MAX_GSP_CLIENTS],
     vram_floor: u64,
     vram_cursor: u64,
+    bar1_identity_base: u64,
     fault_mthdbuf_size: u32,
     va_spaces: [GspVaSpace; MAX_GSP_VA_SPACES],
+    device_default_vas: [GspVaSpace; MAX_GSP_VA_SPACES],
     tsgs: [GspTsg; MAX_GSP_TSGS],
     channels: [GspChannel; MAX_GSP_CHANNELS],
+    compute_objs: [GspComputeObj; MAX_GSP_CHANNELS],
     engine_runlists: [u32; MAX_RM_ENGINE_TYPES],
     engine_runlists_loaded: bool,
 }
@@ -1521,10 +1550,13 @@ impl LiveGspSession {
             registered_clients: [0; MAX_GSP_CLIENTS],
             vram_floor: 0,
             vram_cursor: 0,
+            bar1_identity_base: 0,
             fault_mthdbuf_size: 0,
             va_spaces: [GspVaSpace::empty(); MAX_GSP_VA_SPACES],
+            device_default_vas: [GspVaSpace::empty(); MAX_GSP_VA_SPACES],
             tsgs: [GspTsg::empty(); MAX_GSP_TSGS],
             channels: [GspChannel::empty(); MAX_GSP_CHANNELS],
+            compute_objs: [GspComputeObj::empty(); MAX_GSP_CHANNELS],
             engine_runlists: [RUNLIST_UNSET; MAX_RM_ENGINE_TYPES],
             engine_runlists_loaded: false,
         }
@@ -1562,6 +1594,35 @@ impl LiveGspSession {
         self.va_spaces
             .iter()
             .find(|s| s.client == client && s.handle == handle && s.pde3 != 0)
+            .map(|s| s.pde3)
+    }
+
+    fn record_device_default_vas(&mut self, client: u32, device: u32, pde3: u64) {
+        if client == 0 || device == 0 || pde3 == 0 {
+            return;
+        }
+        for s in self.device_default_vas.iter_mut() {
+            if s.client == client && s.handle == device {
+                s.pde3 = pde3;
+                return;
+            }
+        }
+        for s in self.device_default_vas.iter_mut() {
+            if s.client == 0 {
+                *s = GspVaSpace {
+                    client,
+                    handle: device,
+                    pde3,
+                };
+                return;
+            }
+        }
+    }
+
+    fn find_device_default_vas_pdb(&self, client: u32, device: u32) -> Option<u64> {
+        self.device_default_vas
+            .iter()
+            .find(|s| s.client == client && (device == 0 || s.handle == device) && s.pde3 != 0)
             .map(|s| s.pde3)
     }
 
@@ -1643,8 +1704,42 @@ impl LiveGspSession {
             .find(|c| c.client == client && c.handle == handle)
     }
 
+    fn record_compute_obj(&mut self, client: u32, handle: u32, chid: u32) {
+        if client == 0 || handle == 0 {
+            return;
+        }
+        for slot in self.compute_objs.iter_mut() {
+            if slot.client == client && slot.handle == handle {
+                slot.chid = chid;
+                return;
+            }
+        }
+        for slot in self.compute_objs.iter_mut() {
+            if slot.client == 0 {
+                *slot = GspComputeObj {
+                    client,
+                    handle,
+                    chid,
+                };
+                return;
+            }
+        }
+    }
+
+    fn find_compute_obj_chid(&self, client: u32, handle: u32) -> Option<u32> {
+        self.compute_objs
+            .iter()
+            .find(|o| o.client == client && o.handle == handle)
+            .map(|o| o.chid)
+    }
+
     fn remove_object_tracking(&mut self, client: u32, object: u32) {
         for s in self.va_spaces.iter_mut() {
+            if s.client == client && s.handle == object {
+                *s = GspVaSpace::empty();
+            }
+        }
+        for s in self.device_default_vas.iter_mut() {
             if s.client == client && s.handle == object {
                 *s = GspVaSpace::empty();
             }
@@ -1659,10 +1754,20 @@ impl LiveGspSession {
                 *c = GspChannel::empty();
             }
         }
+        for o in self.compute_objs.iter_mut() {
+            if o.client == client && o.handle == object {
+                *o = GspComputeObj::empty();
+            }
+        }
     }
 
     fn purge_client_tracking(&mut self, client: u32) {
         for s in self.va_spaces.iter_mut() {
+            if s.client == client {
+                *s = GspVaSpace::empty();
+            }
+        }
+        for s in self.device_default_vas.iter_mut() {
             if s.client == client {
                 *s = GspVaSpace::empty();
             }
@@ -1675,6 +1780,11 @@ impl LiveGspSession {
         for c in self.channels.iter_mut() {
             if c.client == client {
                 *c = GspChannel::empty();
+            }
+        }
+        for o in self.compute_objs.iter_mut() {
+            if o.client == client {
+                *o = GspComputeObj::empty();
             }
         }
     }
@@ -2023,12 +2133,20 @@ impl LiveGspSession {
         }
         self.vram_floor = core::hint::black_box(0);
         self.vram_cursor = core::hint::black_box(0);
+        self.bar1_identity_base = core::hint::black_box(0);
         self.fault_mthdbuf_size = core::hint::black_box(0);
         idx = 0;
         while idx < self.va_spaces.len() {
             self.va_spaces[idx].client = core::hint::black_box(0);
             self.va_spaces[idx].handle = core::hint::black_box(0);
             self.va_spaces[idx].pde3 = core::hint::black_box(0);
+            idx += 1;
+        }
+        idx = 0;
+        while idx < self.device_default_vas.len() {
+            self.device_default_vas[idx].client = core::hint::black_box(0);
+            self.device_default_vas[idx].handle = core::hint::black_box(0);
+            self.device_default_vas[idx].pde3 = core::hint::black_box(0);
             idx += 1;
         }
         idx = 0;
@@ -2057,6 +2175,13 @@ impl LiveGspSession {
             self.channels[idx].err_tok_or_phys = core::hint::black_box(0);
             self.channels[idx].err_off = core::hint::black_box(0);
             self.channels[idx].err_len = core::hint::black_box(0);
+            idx += 1;
+        }
+        idx = 0;
+        while idx < self.compute_objs.len() {
+            self.compute_objs[idx].client = core::hint::black_box(0);
+            self.compute_objs[idx].handle = core::hint::black_box(0);
+            self.compute_objs[idx].chid = core::hint::black_box(0);
             idx += 1;
         }
         idx = 0;
@@ -2198,6 +2323,136 @@ pub(crate) fn allocated_vaspace_pdb(gpu_id: u32, client: u32, handle: u32) -> Op
 }
 
 #[inline(never)]
+pub(crate) fn allocated_device_default_pdb(gpu_id: u32, client: u32, device: u32) -> Option<u64> {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let session = if gpu_id == 0 {
+        pool.sessions.iter().find(|s| s.active)
+    } else {
+        pool.sessions.iter().find(|s| s.active && s.gpu_id == gpu_id)
+    }?;
+    session.find_device_default_vas_pdb(client, device)
+}
+
+#[inline(never)]
+pub(crate) fn find_compute_object_chid(gpu_id: u32, client: u32, handle: u32) -> Option<(u32, u32)> {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let session = if gpu_id == 0 {
+        pool.sessions.iter().find(|s| s.active)
+    } else {
+        pool.sessions.iter().find(|s| s.active && s.gpu_id == gpu_id)
+    }?;
+    session
+        .find_compute_obj_chid(client, handle)
+        .map(|chid| (session.gpu_id, chid))
+}
+
+#[inline(never)]
+pub(crate) fn gsp_bar1_identity_base(gpu_id: u32) -> u64 {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let Some(session) = pool
+        .sessions
+        .iter()
+        .find(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
+    else {
+        return 0;
+    };
+    session.bar1_identity_base
+}
+
+#[inline(never)]
+fn setup_bar1_identity_gsp(session: &mut LiveGspSession, video_end: u64) {
+    if session.pci.is_null() || video_end < 0x20_0000 {
+        return;
+    }
+    let mut aperture = 0u64;
+    if unsafe { nv_rs_pci_bar1_bytes(session.pci, &mut aperture) } != 0 || aperture <= 0x0800_0000 {
+        return;
+    }
+    let mut host = GspPciHost::new(session.pci);
+    let bar1_blk = host.read32(0x1704).unwrap_or(0);
+    if (bar1_blk & 0x8000_0000) == 0 || (bar1_blk & 0x3000_0000) != 0 {
+        return;
+    }
+    let bar1_inst = u64::from(bar1_blk & 0x0fff_ffff) << 12;
+    let pdb_lo = host_pramin_read32(&mut host, bar1_inst + 0x200);
+    let pdb_hi = host_pramin_read32(&mut host, bar1_inst + 0x204);
+    let pde3 = if (pdb_lo & 0x3) == 0 {
+        u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32)
+    } else {
+        session.static_info_620.bar1_pde_base
+    };
+    if pde3 == 0 {
+        return;
+    }
+    let id_base = if aperture >= 0x1_0000_0000u64.saturating_add(video_end) {
+        0x1_0000_0000u64
+    } else if aperture > 0x4000_0000 {
+        0x4000_0000u64
+    } else {
+        0x0800_0000u64
+    };
+    let end_va = id_base.saturating_add(video_end).min(aperture) & !0x1f_ffff;
+    if end_va <= id_base {
+        return;
+    }
+
+    let bar1_read_or_alloc =
+        |session: &mut LiveGspSession, host: &mut GspPciHost, entry_addr: u64, bytes: u64| -> Option<u64> {
+            let existing = u64::from(host_pramin_read32(host, entry_addr))
+                | (u64::from(host_pramin_read32(host, entry_addr + 4)) << 32);
+            if (existing & 0x6) == 2 {
+                Some(((existing >> 8) & 0x0fff_ffff) << 12)
+            } else {
+                let page = session.alloc_vram(bytes, 0x1000)?;
+                host_pramin_zero(host, page, bytes);
+                host_pramin_write64(host, entry_addr, ((page >> 12) << 8) | 2);
+                Some(page)
+            }
+        };
+
+    let mut dir_va = id_base & !((1u64 << 29) - 1);
+    while dir_va < end_va {
+        let i3 = (dir_va >> 47) & 0x3;
+        let Some(pde2) = bar1_read_or_alloc(session, &mut host, pde3 + i3 * 8, 0x1000) else {
+            break;
+        };
+        let i2 = (dir_va >> 38) & 0x1ff;
+        let Some(pde1) = bar1_read_or_alloc(session, &mut host, pde2 + i2 * 8, 0x1000) else {
+            break;
+        };
+        let i1 = (dir_va >> 29) & 0x1ff;
+        let Some(pde0) = bar1_read_or_alloc(session, &mut host, pde1 + i1 * 8, 0x2000) else {
+            break;
+        };
+        for slot in 0..256u64 {
+            let va = dir_va + (slot << 21);
+            if va < id_base {
+                continue;
+            }
+            if va >= end_va {
+                break;
+            }
+            let phys = va - id_base;
+            let pte_lo = ((phys >> 12) << 8) | 0x01;
+            host_pramin_write64(&mut host, pde0 + slot * 16, pte_lo);
+            host_pramin_write64(&mut host, pde0 + slot * 16 + 8, 0);
+        }
+        dir_va += 1u64 << 29;
+    }
+    host_flush_bus(&mut host);
+    host_flush_tlb_ga102(&mut host, pde3);
+    session.bar1_identity_base = id_base;
+    unsafe {
+        nv_rs_gsp_log(
+            session.pci,
+            85,
+            (pde3 >> 12) as u32,
+            ((end_va - id_base) >> 20) as u32,
+        )
+    };
+}
+
+#[inline(never)]
 pub(crate) fn map_vram_in_pdb(
     gpu_id: u32,
     pde3: u64,
@@ -2289,6 +2544,62 @@ pub(crate) fn map_sysmem_in_pdb(
                 pte4k + (pte_start + i) * 8,
                 ((phys >> 12) << 8) | 0x0d,
             );
+        }
+        idx += chunk;
+    }
+    host_flush_bus(&mut host);
+    host_flush_tlb_ga102(&mut host, pde3);
+    NvStatus::OK
+}
+
+#[inline(never)]
+fn session_walk_v2_pte4k_existing(
+    host: &mut GspPciHost,
+    pde3: u64,
+    va: u64,
+) -> Option<u64> {
+    let mut read_existing = |entry_addr: u64| -> Option<u64> {
+        let existing = u64::from(host_pramin_read32(host, entry_addr))
+            | (u64::from(host_pramin_read32(host, entry_addr + 4)) << 32);
+        if (existing & 0x6) == 2 {
+            Some(((existing >> 8) & 0x0fff_ffff) << 12)
+        } else {
+            None
+        }
+    };
+    let i3 = (va >> 47) & 0x3;
+    let pde2 = read_existing(pde3 + i3 * 8)?;
+    let i2 = (va >> 38) & 0x1ff;
+    let pde1 = read_existing(pde2 + i2 * 8)?;
+    let i1 = (va >> 29) & 0x1ff;
+    let pde0 = read_existing(pde1 + i1 * 8)?;
+    let i0 = (va >> 21) & 0xff;
+    read_existing(pde0 + i0 * 16 + 8)
+}
+
+#[inline(never)]
+pub(crate) fn unmap_in_pdb(gpu_id: u32, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(gpu_id) else {
+        return nv_rs_core::rmapi::status::INVALID_STATE;
+    };
+    if !session.active || session.pci.is_null() || pde3 == 0 {
+        return nv_rs_core::rmapi::status::INVALID_STATE;
+    }
+    let page_count = size.div_ceil(0x1000);
+    if page_count == 0 {
+        return NvStatus::OK;
+    }
+    let mut host = GspPciHost::new(session.pci);
+    let mut idx = 0u64;
+    while idx < page_count {
+        let va = va_base + idx * 0x1000;
+        let pte_start = (va >> 12) & 0x1ff;
+        let chunk = (512 - pte_start).min(page_count - idx);
+        if let Some(pte4k) = session_walk_v2_pte4k_existing(&mut host, pde3, va) {
+            for i in 0..chunk {
+                host_pramin_write64(&mut host, pte4k + (pte_start + i) * 8, 0);
+            }
         }
         idx += chunk;
     }
@@ -3173,6 +3484,144 @@ fn setup_split_vas_after_alloc(
 }
 
 #[inline(never)]
+fn setup_split_device_default_vas_after_alloc(
+    session: &mut LiveGspSession,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    client: u32,
+    h_device: u32,
+    params: &[u8],
+) -> NvStatus {
+    let va_mode = if params.len() >= 52 {
+        rd_u32_le(params, 48)
+    } else {
+        0
+    };
+    if va_mode == 2 {
+        return NvStatus::OK;
+    }
+    let h_client_share = if params.len() >= 8 {
+        rd_u32_le(params, 4)
+    } else {
+        0
+    };
+    if h_client_share != 0 && h_client_share != client {
+        if let Some(shared_pde3) = session.find_device_default_vas_pdb(h_client_share, 0) {
+            session.record_device_default_vas(client, h_device, shared_pde3);
+            return NvStatus::OK;
+        }
+    }
+    let Some(pde3) = session.alloc_vram(0x1000, 0x1000) else {
+        return nv_rs_core::rmapi::status::NO_MEMORY;
+    };
+    let Some(pde2) = session.alloc_vram(0x1000, 0x1000) else {
+        return nv_rs_core::rmapi::status::NO_MEMORY;
+    };
+    let Some(pde1) = session.alloc_vram(0x1000, 0x1000) else {
+        return nv_rs_core::rmapi::status::NO_MEMORY;
+    };
+    let Some(pde0) = session.alloc_vram(0x2000, 0x1000) else {
+        return nv_rs_core::rmapi::status::NO_MEMORY;
+    };
+    host_pramin_zero(host, pde3, 0x1000);
+    host_pramin_zero(host, pde2, 0x1000);
+    host_pramin_zero(host, pde1, 0x1000);
+    host_pramin_zero(host, pde0, 0x2000);
+    host_pramin_write64(host, pde3, ((pde2 >> 12) << 8) | 2);
+    host_pramin_write64(host, pde2, ((pde1 >> 12) << 8) | 2);
+    host_pramin_write64(host, pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
+    host_flush_bus(host);
+
+    // Match `gvaspaceCopyServerRmReservedPdesToServerRm_IMPL` (`gpu_vaspace.c:3518`):
+    // temporarily alloc `0x90f1` with `NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE` (3),
+    // send `0x90f1_0106` (`COPY_SERVER_RESERVED_PDES`), then free the temp handle.
+    let tmp_vas = if h_device == 0x7f00_0001 {
+        0x7f00_0002u32
+    } else {
+        0x7f00_0001u32
+    };
+    let mut va_params = [0u8; 56];
+    wr_u32_le(&mut va_params, 0, 3); // NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE
+    let alloc_st = forward_gsp_rm_alloc_raw(
+        session,
+        host,
+        ws,
+        client,
+        h_device,
+        tmp_vas,
+        0x90f1,
+        &mut va_params,
+    );
+    if alloc_st != NvStatus::OK {
+        unsafe { nv_rs_gsp_log(session.pci, 86, alloc_st.0, 0xdead_0080) };
+        return alloc_st;
+    }
+
+    const COPY_PDES_BYTES: usize = 184;
+    let base = RM_CONTROL_HEADER_BYTES;
+    zero_bytes_novec(&mut ws.tx_payload[base..base + COPY_PDES_BYTES]);
+    wr_u64_le(&mut ws.tx_payload, base + 0x08, 0x20_0000);
+    wr_u64_le(&mut ws.tx_payload, base + 0x10, SPLIT_VAS_SERVER_VA_START);
+    wr_u64_le(
+        &mut ws.tx_payload,
+        base + 0x18,
+        SPLIT_VAS_SERVER_VA_START + SPLIT_VAS_SERVER_VA_SIZE - 1,
+    );
+    wr_u32_le(&mut ws.tx_payload, base + 0x20, 4);
+    let lvls = [
+        (pde3, 32u64, 47u8),
+        (pde2, 0x1000u64, 38u8),
+        (pde1, 0x1000u64, 29u8),
+        (pde0, 0x1000u64, 21u8),
+    ];
+    for (i, &(phys, sz, shift)) in lvls.iter().enumerate() {
+        let off = base + 40 + i * 24;
+        wr_u64_le(&mut ws.tx_payload, off, phys);
+        wr_u64_le(&mut ws.tx_payload, off + 8, sz);
+        wr_u32_le(&mut ws.tx_payload, off + 16, 1);
+        ws.tx_payload[off + 20] = shift;
+    }
+    let st = match send_gsp_rm_control_in_ws(
+        session,
+        host,
+        ws,
+        client,
+        tmp_vas,
+        0x90f1_0106,
+        COPY_PDES_BYTES,
+    ) {
+        Ok((s, _)) => s,
+        Err(e) => e,
+    };
+    let free_payload = FreePayload {
+        client,
+        parent: h_device,
+        object: tmp_vas,
+        status: 0,
+    };
+    if let Ok(n) = free_payload.encode(&mut ws.tx_payload) {
+        let _ = sysmem_rpc_call(
+            session.abi,
+            &mut session.queue,
+            &mut session.shared,
+            host,
+            &mut ws.scratch,
+            &mut ws.nvdm_buf,
+            func::FREE,
+            &ws.tx_payload[..n],
+            &mut ws.rx_payload,
+            FREE_PAYLOAD_BYTES,
+            GSP_RPC_POLL_ITERS,
+        );
+    }
+    if st == NvStatus::OK {
+        session.record_device_default_vas(client, h_device, pde3);
+    }
+    unsafe { nv_rs_gsp_log(session.pci, 86, st.0, (pde3 >> 12) as u32) };
+    st
+}
+
+#[inline(never)]
 fn ensure_fault_mthdbuf_size(
     session: &mut LiveGspSession,
     host: &mut GspPciHost,
@@ -3666,6 +4115,18 @@ fn forward_alloc_escape(
         if pde_st != NvStatus::OK {
             return pde_st;
         }
+    } else if st == NvStatus::OK && class == 0x80 {
+        let pde_st = setup_split_device_default_vas_after_alloc(
+            session, host, ws, client, object, params,
+        );
+        if pde_st != NvStatus::OK {
+            return pde_st;
+        }
+    } else if st == NvStatus::OK && is_compute_class(class) {
+        let chid = session
+            .find_channel_mut(client, parent)
+            .map_or(1, |c| c.chid);
+        session.record_compute_obj(client, object, chid);
     }
     st
 }
@@ -5488,6 +5949,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             unsafe { nv_rs_gsp_log(pci, 85, bar1_blk, (video_end >> 20) as u32) };
             session.active = true;
             session.workspace = ws.into_raw();
+            setup_bar1_identity_gsp(session, video_end);
             if level >= 9 {
                 #[cfg(not(nv_rs_edu_guest))]
                 unsafe {

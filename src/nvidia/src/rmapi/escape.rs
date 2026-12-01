@@ -82,7 +82,12 @@ pub static RULES: [Rule; 24] = [
     rule(0x4d, 0x48, Node::Control, Target::Thunk(54151)),
     rule(0x4e, 0x38, Node::Control, Target::Thunk(661)),
     rule(0x4f, 0x20, Node::Control, Target::Thunk(667)),
-    rule(RM_ALLOC_CONTEXT_DMA2, 0x38, Node::Control, Target::Thunk(644)),
+    rule(
+        RM_ALLOC_CONTEXT_DMA2,
+        0x38,
+        Node::Control,
+        Target::Thunk(644),
+    ),
     rule(0x57, 0x40, Node::Control, Target::Thunk(659)),
     rule(0x58, 0x30, Node::Control, Target::Thunk(665)),
     rule(0x59, 0x10, Node::Control, Target::Thunk(649)),

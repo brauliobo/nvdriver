@@ -154,7 +154,12 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             // `0x20800111` (`GPU_GET_SHORT_NAME_STRING`), `0x20801701` (`MC_GET_ARCH_INFO`),
             // and `0x20801303` (`FB_GET_INFO_V2`) lack `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (`0x40`)
             // and are serviced locally in CPU-RM from cached GSP static config and BAR/PCI facts (`resource.c:264`).
+            // `0x00da` (`NV_SEMAPHORE_SURFACE`), `0x00de` (`RM_USER_SHARED_DATA`), and
+            // `0x00fe` (`NV_MEMORY_MAPPER`) are CPU-RM-only objects.
             if cls == 0x0000
+                || cls == 0x00da
+                || cls == 0x00de
+                || cls == 0x00fe
                 || cls == 0xcb33
                 || matches!(
                     cmd,
@@ -170,7 +175,17 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             let class = rd_u32_le(top, 12);
             if matches!(
                 class,
-                0x0000 | 0x0041 | 0xcb33 | 0x00de | 0x003e | 0x003f | 0x0040 | 0x0071 | 0x50a0
+                0x0000
+                    | 0x0041
+                    | 0xcb33
+                    | 0x00da
+                    | 0x00de
+                    | 0x00fe
+                    | 0x003e
+                    | 0x003f
+                    | 0x0040
+                    | 0x0071
+                    | 0x50a0
             ) {
                 GspEscapeRoute::LocalOnly
             } else {
@@ -1590,6 +1605,31 @@ mod tests {
         assert_eq!(
             classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1803, 200)),
             GspEscapeRoute::ForwardGsp
+        );
+        // CPU-RM-only SemaphoreSurface (0x00da) and UserSharedData (0x00de) route locally.
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x00da_0001, 8)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x00de_0001, 8)),
+            GspEscapeRoute::LocalOnly
+        );
+        let mut alloc_da = [0u8; 0x30];
+        wr_u32_le(&mut alloc_da, 0x0c, 0x00da);
+        assert_eq!(
+            classify_gsp_escape(0x2b, &alloc_da),
+            GspEscapeRoute::LocalOnly
+        );
+        let mut alloc_fe = [0u8; 0x30];
+        wr_u32_le(&mut alloc_fe, 0x0c, 0x00fe);
+        assert_eq!(
+            classify_gsp_escape(0x2b, &alloc_fe),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x00fe_0101, 229392)),
+            GspEscapeRoute::LocalOnly
         );
     }
 }

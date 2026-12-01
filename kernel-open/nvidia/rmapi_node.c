@@ -509,6 +509,7 @@ u32 nv_rs_rmapi_os_map_register(u64 offset, u64 length, bool write_only, s32 des
                                 u64 *address);
 u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
+u32 nv_rs_rmapi_os_kernel_read(u64 token, u64 offset, u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
@@ -836,6 +837,25 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
             return status;
     }
     memcpy((u8 *)alloc->kernel + offset, bytes, length);
+    return 0;
+}
+
+/* Kernel read from a system-memory allocation (e.g. 0x00da semaphore surface). */
+u32 nv_rs_rmapi_os_kernel_read(u64 token, u64 offset, u8 *bytes, size_t length)
+{
+    struct nv_rs_rmapi_alloc *alloc = nv_rs_rmapi_alloc_find(token);
+    u64 total;
+    if (!alloc || !bytes)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    total = alloc->count << PAGE_SHIFT;
+    if (offset > total || length > total - offset)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    if (!alloc->kernel) {
+        u32 status = nv_rs_rmapi_os_kernel_map(token, total);
+        if (status)
+            return status;
+    }
+    memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
     return 0;
 }
 

@@ -597,6 +597,11 @@ pub trait Engine {
         let _ = pdb_phys;
         self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
     }
+
+    /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
+    fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::OK
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into

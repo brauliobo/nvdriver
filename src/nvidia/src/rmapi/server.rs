@@ -1166,6 +1166,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
             }
+            crate::rmapi::ctrl_ext7::CMD_ROOT_0102 => {
+                crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
+                    .unwrap_or(status::NOT_SUPPORTED)
+            }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
             _ => objects.client_control(request.client, request.cmd, params),
