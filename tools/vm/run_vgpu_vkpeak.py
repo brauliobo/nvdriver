@@ -25,8 +25,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHARED_VKPEAK_DIR = Path("/home/braulio/Projects/nvdriver/target/vkpeak")
-DEFAULT_VKPEAK_DIR = SHARED_VKPEAK_DIR if SHARED_VKPEAK_DIR.parent.exists() else (ROOT / "target/vkpeak")
+DEFAULT_VKPEAK_DIR = Path(os.environ.get("NV_RS_VKPEAK_DIR", str(ROOT / "target/vkpeak")))
 OUT_BASE = ROOT / "target/vm-vgpu"
 
 VKPEAK_PINNED_URL = "https://github.com/nihui/vkpeak/releases/download/20260527/vkpeak-20260527-linux.zip"

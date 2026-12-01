@@ -1,7 +1,7 @@
 //! NVIDIA 620.73.04 vGPU-GSP guest-host mediator (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
 //!
-//! Zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]` protocol engine verified against
-//! `/usr/src/nvidia-620.73.04/`:
+//! Zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]` protocol engine matching the
+//! NVIDIA open-gpu-kernel-modules 620.73.04 (MIT) vGPU-GSP wire ABI:
 //! - `src/nvidia/inc/kernel/vgpu/dev_vgpu.h` (`VGPU_GSP_CTRL_BUF_V1`, `VGPU_GSP_RESPONSE_BUF_V1`)
 //! - `src/nvidia/inc/kernel/vgpu/rpc_headers.h` (`NV_VGPU_MSG_SIGNATURE_VALID = 0x43505256`)
 //! - `src/nvidia/inc/kernel/vgpu/rpc_global_enums.h` (`NV_VGPU_MSG_FUNCTION_*`)

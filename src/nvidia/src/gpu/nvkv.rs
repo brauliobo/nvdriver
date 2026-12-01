@@ -2,8 +2,8 @@
 //! (`NVGMC_SI_*` -> `NVGMC_SC_*`), `GMCAPI_CMD_EXEC_GENERIC_BOOTLOADER`,
 //! `GMCAPI_CMD_EXEC_HS_BINARY`, and `GMCAPI_CMD_GSP_SUSPEND`.
 //!
-//! All opcodes, bitfields, key IDs, and header offsets are verified directly against
-//! `/usr/src/nvidia-620.73.04/src/nvidia/`:
+//! All opcodes, bitfields, key IDs, and header offsets match the NVIDIA
+//! open-gpu-kernel-modules 620.73.04 (MIT) `src/nvidia/` wire ABI:
 //! - `inc/libraries/nvkv/nvkv.h` & `src/libraries/nvkv/nvkv.c`
 //! - `interface/gmcapi/{gmcapi_base.h,gmcapi_table.h,gmcapi_gsp.h,gmcapi_system_info.h,gmcapi_system_info_unstable.h,gmcapi_gsp_config.h}`
 //! - `src/kernel/gpu/gsp/kernel_gsp.c` (`_kgspEncodeSystemInfo`, `_kgspDecodeGspStaticInfo`)
