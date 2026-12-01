@@ -3,7 +3,7 @@
  * VFIO-PCI Variant Mediator for NVIDIA SR-IOV Virtual Functions.
  *
  * Binds to hardware SR-IOV VFs (via driver_override, pdev->is_virtfn == true)
- * using vfio_pci_core with .driver_managed_dma = false so IOMMU/DMA GPA
+ * using vfio_pci_core with .driver_managed_dma = true so IOMMU/DMA GPA
  * mappings are managed by VFIO/IOMMUFD while VF BAR0 is trapped and routed
  * through nvidia_rs.ko's VgpuMediator (VGPU_GSP_CTRL_BUF_V1 v2 + raw "VRPC").
  * BAR1 and BAR3 remain directly mappable via vfio_pci_core.
@@ -121,18 +121,24 @@ static void nv_rs_vfio_release_dev(struct vfio_device *core_vdev)
 	vfio_pci_core_release_dev(core_vdev);
 }
 
-static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
+static void nv_rs_vfio_disable_hw_reset(struct pci_dev *pdev)
 {
-	struct nv_rs_vfio_vdev *nv_vdev =
-		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+	/*
+	 * Never issue hardware PCIe FLR/PM/bus reset to an NVIDIA GA10x SR-IOV VF:
+	 * hardware FLR on GA106 VFs hangs the VF ("not ready 65535ms after FLR"),
+	 * stalls MMCFG reads in pci_restore_state(), and disrupts PF GSP-RM DMA.
+	 * VF resets are handled purely in software by VgpuMediator.
+	 */
+	memset(pdev->reset_methods, 0, sizeof(pdev->reset_methods));
+	pdev->dev_flags |= PCI_DEV_FLAGS_NO_FLR_RESET;
+}
+
+static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
+{
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
 	u64 vram_bytes;
 	u32 gfid;
 	int ret;
-
-	ret = vfio_pci_core_enable(&nv_vdev->core_vdev);
-	if (ret)
-		return ret;
 
 	vram_bytes = vgpu_vram_mb ? ((u64)vgpu_vram_mb << 20)
 				  : (u64)pci_resource_len(pdev, 1);
@@ -144,16 +150,41 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 		gfid = 1;
 
 	mutex_lock(&nv_vdev->lock);
+	if (nv_vdev->attached && nv_vdev->vf_handle >= 0) {
+		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+		nv_vdev->vf_handle = -1;
+		nv_vdev->attached = false;
+	}
 	ret = nv_rs_vgpu_attach_vf(vgpu_pf_gpu_id, gfid, vram_bytes,
 				   vgpu_boot42, &nv_rs_vfio_host_cbs, nv_vdev);
+	if (ret >= 0) {
+		nv_vdev->vf_handle = ret;
+		nv_vdev->attached = true;
+		ret = 0;
+	}
+	mutex_unlock(&nv_vdev->lock);
+	return ret;
+}
+
+static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
+	int ret;
+
+	nv_rs_vfio_disable_hw_reset(pdev);
+
+	ret = vfio_pci_core_enable(&nv_vdev->core_vdev);
+	if (ret)
+		return ret;
+	nv_vdev->core_vdev.reset_works = false;
+
+	ret = nv_rs_vfio_reattach_mediator(nv_vdev);
 	if (ret < 0) {
-		mutex_unlock(&nv_vdev->lock);
 		vfio_pci_core_disable(&nv_vdev->core_vdev);
 		return ret;
 	}
-	nv_vdev->vf_handle = ret;
-	nv_vdev->attached = true;
-	mutex_unlock(&nv_vdev->lock);
 
 	vfio_pci_core_finish_enable(&nv_vdev->core_vdev);
 	return 0;
@@ -265,6 +296,9 @@ static long nv_rs_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
 {
 	struct nv_rs_vfio_vdev *nv_vdev =
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+
+	if (cmd == VFIO_DEVICE_RESET)
+		return nv_rs_vfio_reattach_mediator(nv_vdev);
 
 	if (cmd == VFIO_DEVICE_SET_IRQS)
 		return nv_rs_vfio_handle_set_irqs(nv_vdev, arg);
@@ -473,6 +507,8 @@ static int nv_rs_vfio_pci_probe(struct pci_dev *pdev,
 	if (!pdev->is_virtfn)
 		return -ENODEV;
 
+	nv_rs_vfio_disable_hw_reset(pdev);
+
 	nv_vdev = vfio_alloc_device(nv_rs_vfio_vdev, core_vdev.vdev, &pdev->dev,
 				    &nv_rs_vfio_ops);
 	if (IS_ERR(nv_vdev))
@@ -519,7 +555,7 @@ static struct pci_driver nv_rs_vfio_pci_driver = {
 	.id_table = nv_rs_vfio_pci_table,
 	.probe = nv_rs_vfio_pci_probe,
 	.remove = nv_rs_vfio_pci_remove,
-	.driver_managed_dma = false,
+	.driver_managed_dma = true,
 	.err_handler = &nv_rs_vfio_err_handlers,
 	.driver = {
 		.pm = &nv_rs_vfio_pm_ops,

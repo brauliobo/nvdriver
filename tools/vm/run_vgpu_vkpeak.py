@@ -68,7 +68,8 @@ def download_file(url: str, dest: Path) -> None:
 def ensure_vkpeak(vkpeak_dir: Path, force_fetch: bool = False) -> Path:
     vkpeak_bin = vkpeak_dir / "vkpeak"
     if vkpeak_bin.is_file() and not force_fetch:
-        vkpeak_bin.chmod(0o755)
+        if (vkpeak_bin.stat().st_mode & 0o111) == 0:
+            vkpeak_bin.chmod(0o755)
         return vkpeak_bin
 
     vkpeak_dir.mkdir(parents=True, exist_ok=True)
@@ -225,15 +226,34 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on/amd_iommu=on active?)")
     group_num = int(Path(f"/sys/bus/pci/devices/{bdf}/iommu_group").resolve().name)
 
+    # Guard 1: never launch a second QEMU if another process already holds /dev/vfio/<group>.
+    vfio_dev = Path(f"/dev/vfio/{group_num}")
+    if vfio_dev.exists():
+        chk = sh(["fuser", str(vfio_dev)], check=False, timeout=10)
+        if chk.returncode == 0 and chk.stdout.strip():
+            raise RuntimeError(
+                f"{vfio_dev} is already held by PID(s) {chk.stdout.strip()}; "
+                "refusing to launch a second QEMU that would block on vfio_group_fops_open."
+            )
+
     drv_link = Path(f"/sys/bus/pci/devices/{bdf}/driver")
     current_drv = drv_link.resolve().name if drv_link.exists() else None
-    if current_drv == "vfio-pci":
+    if current_drv in ("vfio-pci", "nvidia_rs_vfio_pci"):
+        # Guard 2: on nvidia_rs_vfio_pci (GA10x VF), hardware FLR hangs the VF; verify reset_method is cleared.
+        reset_method_path = Path(f"/sys/bus/pci/devices/{bdf}/reset_method")
+        if current_drv == "nvidia_rs_vfio_pci" and reset_method_path.is_file():
+            methods = reset_method_path.read_text().strip()
+            if methods:
+                raise RuntimeError(
+                    f"{bdf} bound to nvidia_rs_vfio_pci still advertises hardware reset_method={methods!r}; "
+                    "refusing to start QEMU to prevent GA10x VF FLR hang."
+                )
         return group_num
 
     if not allow_bind:
         raise RuntimeError(
-            f"PCI device {bdf} is currently bound to {current_drv!r}, not 'vfio-pci'. "
-            "Bind it to vfio-pci first or pass --bind-vfio."
+            f"PCI device {bdf} is currently bound to {current_drv!r}, not 'vfio-pci' or 'nvidia_rs_vfio_pci'. "
+            "Bind it to vfio-pci/nvidia_rs_vfio_pci first or pass --bind-vfio."
         )
 
     if current_drv is not None:
