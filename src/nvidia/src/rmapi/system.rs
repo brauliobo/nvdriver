@@ -285,6 +285,27 @@ impl GpuTable {
             .filter(|&addr| addr != 0)
     }
 
+    /// `NV_ESC_STATUS_CODE` (`0xd1`, `nv.c` / `escape.c:756`): 12 bytes
+    /// `{ u32 domain; u8 bus; u8 slot; u8 pad[2]; u32 status; }`.
+    pub fn status_code(&self, top: &mut [u8]) -> i32 {
+        if top.len() != 12 {
+            return EINVAL;
+        }
+        let domain = u32::from_le_bytes(top[0..4].try_into().unwrap());
+        let bus = top[4];
+        let slot = top[5];
+        let found = self.gpus.iter().flatten().any(|gpu| {
+            gpu.card.pci_info.domain == domain
+                && gpu.card.pci_info.bus == bus
+                && gpu.card.pci_info.slot == slot
+        });
+        if !found {
+            return EINVAL;
+        }
+        top[8..12].copy_from_slice(&0u32.to_le_bytes());
+        0
+    }
+
     pub fn set_gpu_short_name(&mut self, gpu_id: u32, short_name: &[u8; 64]) {
         if let Some(slot) = self
             .gpus

@@ -1114,6 +1114,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(_) => EINVAL,
                 };
             }
+            escape::STATUS_CODE if control_node => {
+                return self.gpus.status_code(top);
+            }
+            escape::STATUS_CODE => {
+                return EINVAL;
+            }
             _ => {}
         }
         let class = if escape == escape::RM_ALLOC && top.len() >= 16 {

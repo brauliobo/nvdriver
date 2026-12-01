@@ -3,7 +3,9 @@
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
 #include <linux/capability.h>
+#include <linux/cdev.h>
 #include <linux/device.h>
+#include <linux/sysfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
@@ -147,6 +149,26 @@ static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
+static const struct file_operations nv_rs_rmapi_gpu_cdev_operations;
+
+#define NV_RS_NV_MAJOR 195
+#define NV_RS_NV_CTL_MINOR 255
+#define NV_RS_CAPS_DEFAULT_MAJOR 237
+#define NV_RS_CAPS_MINORS 8
+static bool nv_rs_chrdev_ctl_registered;
+static bool nv_rs_chrdev_gpu_registered;
+static struct cdev nv_rs_rmapi_ctl_cdev;
+static struct cdev nv_rs_rmapi_gpu_cdev;
+static bool nv_rs_cap_registered;
+static dev_t nv_rs_cap_devno;
+static struct cdev nv_rs_cap_cdev;
+static bool nv_rs_sysfs_nvidia_linked;
+
+static inline bool nv_rs_is_gpu_file(const struct file *file)
+{
+    return file && (file->f_op == &nv_rs_rmapi_gpu_operations ||
+                    file->f_op == &nv_rs_rmapi_gpu_cdev_operations);
+}
 
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(int gpu)
 {
@@ -304,8 +326,9 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 
 static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
 {
+    unsigned long minor = (unsigned long)m->private;
     (void)v;
-    seq_puts(m, "DeviceFileMinor: 0\nDeviceFileModify: 0\n");
+    seq_printf(m, "DeviceFileMinor: %lu\nDeviceFileMode: 292\nDeviceFileModify: 0\n", minor);
     return 0;
 }
 
@@ -363,11 +386,14 @@ static void nv_rs_proc_init(void)
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
     nv_rs_proc_caps = proc_mkdir("capabilities", nv_rs_proc_nvidia);
     if (nv_rs_proc_caps) {
-        proc_create_single("fabric-imex-mgmt", 0444, nv_rs_proc_caps, nv_rs_proc_cap_show);
+        proc_create_single_data("fabric-imex-mgmt", 0444, nv_rs_proc_caps, nv_rs_proc_cap_show,
+                                (void *)(unsigned long)3);
         nv_rs_proc_caps_mig = proc_mkdir("mig", nv_rs_proc_caps);
         if (nv_rs_proc_caps_mig) {
-            proc_create_single("config", 0444, nv_rs_proc_caps_mig, nv_rs_proc_cap_show);
-            proc_create_single("monitor", 0444, nv_rs_proc_caps_mig, nv_rs_proc_cap_show);
+            proc_create_single_data("config", 0444, nv_rs_proc_caps_mig, nv_rs_proc_cap_show,
+                                    (void *)(unsigned long)1);
+            proc_create_single_data("monitor", 0444, nv_rs_proc_caps_mig, nv_rs_proc_cap_show,
+                                    (void *)(unsigned long)2);
         }
     }
 }
@@ -966,7 +992,7 @@ u32 nv_rs_rmapi_os_map_register(u64 offset, u64 length, bool write_only, s32 des
     if (!target)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     context = target->private_data;
-    if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
+    if (!nv_rs_is_gpu_file(target) || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (context->mapping.valid) {
@@ -1012,7 +1038,7 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
     if (!target)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     context = target->private_data;
-    if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
+    if (!nv_rs_is_gpu_file(target) || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (context->mapping.valid) {
@@ -1098,15 +1124,16 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
  * then listed as attached and device objects can be made on it, but only the controls that
  * need no engine state answer (see the implementation notes). The original runs the whole
  * adapter initialization here and fails the open without it. */
-static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
+static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file *file)
 {
-    /* misc_open left the miscdevice in private_data. */
-    struct nv_rs_rmapi_gpu_node *node =
-        container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
-    int gpu = (int)(node - nv_rs_rmapi_gpu_nodes);
-    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(gpu);
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
     int result;
+    if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
+        return -ENODEV;
+    node = &nv_rs_rmapi_gpu_nodes[gpu];
+    context = nv_rs_rmapi_context(gpu);
     if (!context)
         return -ENOMEM;
     mutex_lock(&nv_rs_rmapi_lock);
@@ -1132,6 +1159,19 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     }
     file->private_data = context;
     return nonseekable_open(inode, file);
+}
+
+static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
+{
+    /* misc_open left the miscdevice in private_data. */
+    struct nv_rs_rmapi_gpu_node *node =
+        container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
+    return nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
+}
+
+static int nv_rs_rmapi_gpu_cdev_open(struct inode *inode, struct file *file)
+{
+    return nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
 }
 
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
@@ -1164,7 +1204,7 @@ static int nv_rs_rmapi_match_gpu(const void *cookie, struct file *file, unsigned
 {
     struct nv_rs_rmapi_access *access = (struct nv_rs_rmapi_access *)cookie;
     (void)fd;
-    if (file->f_op == &nv_rs_rmapi_gpu_operations) {
+    if (nv_rs_is_gpu_file(file)) {
         struct nv_rs_rmapi_file *context = file->private_data;
         /* private_data still holds the miscdevice while the open is in progress. */
         if (context && context->owner == (u64)(unsigned long)context &&
@@ -1607,6 +1647,31 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
+static const struct file_operations nv_rs_rmapi_gpu_cdev_operations = {
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_cdev_open, .release = nv_rs_rmapi_release,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = nv_rs_rmapi_compat_ioctl,
+#endif
+    .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
+};
+static int nv_rs_cap_open(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    (void)file;
+    return 0;
+}
+static int nv_rs_cap_release(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    (void)file;
+    return 0;
+}
+static const struct file_operations nv_rs_cap_operations = {
+    .owner = THIS_MODULE,
+    .open = nv_rs_cap_open,
+    .release = nv_rs_cap_release,
+};
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
     .fops = &nv_rs_rmapi_operations, .mode = 0666,
@@ -1900,6 +1965,55 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_state = NULL;
         kvfree(state);
     } else {
+        if (nv_rs_runtime_engines()) {
+            /* Claim standard major 195 + nvidia-caps when stock nvidia.ko is not loaded
+             * so NVML/Vulkan userspace sees native device numbers; skip silently on -EBUSY
+             * to preserve Dual-GPU coexistence when stock nvidia.ko owns major 195. */
+            if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1, "nvidiactl") == 0) {
+                cdev_init(&nv_rs_rmapi_ctl_cdev, &nv_rs_rmapi_operations);
+                nv_rs_rmapi_ctl_cdev.owner = THIS_MODULE;
+                if (cdev_add(&nv_rs_rmapi_ctl_cdev, MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1) == 0) {
+                    nv_rs_chrdev_ctl_registered = true;
+                } else {
+                    unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
+                }
+            }
+            if (nv_rs_chrdev_ctl_registered &&
+                register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS, "nvidia") == 0) {
+                cdev_init(&nv_rs_rmapi_gpu_cdev, &nv_rs_rmapi_gpu_cdev_operations);
+                nv_rs_rmapi_gpu_cdev.owner = THIS_MODULE;
+                if (cdev_add(&nv_rs_rmapi_gpu_cdev, MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS) == 0) {
+                    nv_rs_chrdev_gpu_registered = true;
+                } else {
+                    unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
+                }
+            }
+            if (nv_rs_chrdev_ctl_registered) {
+                int cap_rc = register_chrdev_region(MKDEV(NV_RS_CAPS_DEFAULT_MAJOR, 0),
+                                                    NV_RS_CAPS_MINORS, "nvidia-caps");
+                if (cap_rc == 0) {
+                    nv_rs_cap_devno = MKDEV(NV_RS_CAPS_DEFAULT_MAJOR, 0);
+                } else {
+                    cap_rc = alloc_chrdev_region(&nv_rs_cap_devno, 0,
+                                                 NV_RS_CAPS_MINORS, "nvidia-caps");
+                }
+                if (cap_rc == 0) {
+                    cdev_init(&nv_rs_cap_cdev, &nv_rs_cap_operations);
+                    nv_rs_cap_cdev.owner = THIS_MODULE;
+                    if (cdev_add(&nv_rs_cap_cdev, nv_rs_cap_devno, NV_RS_CAPS_MINORS) == 0) {
+                        nv_rs_cap_registered = true;
+                    } else {
+                        unregister_chrdev_region(nv_rs_cap_devno, NV_RS_CAPS_MINORS);
+                    }
+                }
+            }
+            if (nv_rs_chrdev_ctl_registered && THIS_MODULE->mkobj.kobj.parent) {
+                if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
+                                             &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
+                    nv_rs_sysfs_nvidia_linked = true;
+                }
+            }
+        }
         nv_rs_proc_init();
     }
     return result;
@@ -1927,6 +2041,25 @@ void nv_rs_rmapi_node_exit(void)
         }
     }
     nv_rs_proc_exit();
+    if (nv_rs_sysfs_nvidia_linked && THIS_MODULE->mkobj.kobj.parent) {
+        sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia");
+        nv_rs_sysfs_nvidia_linked = false;
+    }
+    if (nv_rs_cap_registered) {
+        cdev_del(&nv_rs_cap_cdev);
+        unregister_chrdev_region(nv_rs_cap_devno, NV_RS_CAPS_MINORS);
+        nv_rs_cap_registered = false;
+    }
+    if (nv_rs_chrdev_gpu_registered) {
+        cdev_del(&nv_rs_rmapi_gpu_cdev);
+        unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
+        nv_rs_chrdev_gpu_registered = false;
+    }
+    if (nv_rs_chrdev_ctl_registered) {
+        cdev_del(&nv_rs_rmapi_ctl_cdev);
+        unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
+        nv_rs_chrdev_ctl_registered = false;
+    }
     misc_deregister(&nv_rs_rmapi_device);
     /* Every file is released by now, and with it every client and its memory objects: the
      * list is empty and no record exists. Anything else is a leak: it is reported, and
