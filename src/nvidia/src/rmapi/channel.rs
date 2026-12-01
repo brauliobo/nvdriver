@@ -569,6 +569,34 @@ pub trait Engine {
     ) -> NvStatus {
         status::OK
     }
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation into the explicit page directory `pdb_phys`.
+    fn map_space_sysmem(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        let _ = pdb_phys;
+        self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+    }
+
+    /// Maps a `0x40` VRAM allocation into the explicit page directory `pdb_phys`.
+    fn map_space_vram(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        let _ = pdb_phys;
+        self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into

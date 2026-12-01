@@ -1125,17 +1125,17 @@ impl LiveEngine {
         read_or_alloc(pde0 + i0 * 16 + 8, 0x1000)
     }
 
-    /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
-    /// default VA space and invalidates the MMU TLB.
-    #[inline(never)]
-    pub fn map_rm_default_sysmem(
+    pub fn map_sysmem_in_pdb(
         &mut self,
+        pde3: u64,
         va_base: u64,
         os_token: u64,
         start_page: u64,
         page_count: u64,
     ) -> Option<()> {
-        let pde3 = self.ensure_rm_default_pdb()?;
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return None;
+        }
         if page_count == 0 {
             return Some(());
         }
@@ -1162,17 +1162,17 @@ impl LiveEngine {
         Some(())
     }
 
-    /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
-    /// RM-managed default VA space and invalidates the MMU TLB.
-    #[inline(never)]
-    pub fn map_rm_default_vram(
+    pub fn map_vram_in_pdb(
         &mut self,
+        pde3: u64,
         va_base: u64,
         vram_phys: u64,
         size: u64,
         pte_kind: u8,
     ) -> Option<()> {
-        let pde3 = self.ensure_rm_default_pdb()?;
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return None;
+        }
         let page_count = size.div_ceil(0x1000);
         if page_count == 0 {
             return Some(());
@@ -1196,6 +1196,34 @@ impl LiveEngine {
         self.flush_bus();
         self.flush_tlb(pde3);
         Some(())
+    }
+
+    /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
+    /// default VA space and invalidates the MMU TLB.
+    #[inline(never)]
+    pub fn map_rm_default_sysmem(
+        &mut self,
+        va_base: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> Option<()> {
+        let pde3 = self.ensure_rm_default_pdb()?;
+        self.map_sysmem_in_pdb(pde3, va_base, os_token, start_page, page_count)
+    }
+
+    /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
+    /// RM-managed default VA space and invalidates the MMU TLB.
+    #[inline(never)]
+    pub fn map_rm_default_vram(
+        &mut self,
+        va_base: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> Option<()> {
+        let pde3 = self.ensure_rm_default_pdb()?;
+        self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind)
     }
 
     /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
@@ -3154,6 +3182,44 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn map_space_sysmem(
+        &mut self,
+        _gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        if self
+            .map_sysmem_in_pdb(pdb_phys, va, os_token, start_page, page_count)
+            .is_some()
+        {
+            status::OK
+        } else {
+            status::NO_MEMORY
+        }
+    }
+
+    fn map_space_vram(
+        &mut self,
+        _gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        if self
+            .map_vram_in_pdb(pdb_phys, va, vram_phys, size, pte_kind)
+            .is_some()
+        {
+            status::OK
+        } else {
+            status::NO_MEMORY
+        }
+    }
+
     fn method_buffers_alloc(&mut self, _gpu: u32, _group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
         let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
@@ -4924,6 +4990,43 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.map_default_vram(gpu, va, vram_phys, size, pte_kind),
             None => status::OK,
+        }
+    }
+
+    fn map_space_sysmem(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count),
+            None => crate::gsp_bringup::map_sysmem_in_pdb(
+                gpu,
+                pdb_phys,
+                va,
+                os_token,
+                start_page,
+                page_count,
+            ),
+        }
+    }
+
+    fn map_space_vram(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind),
+            None => crate::gsp_bringup::map_vram_in_pdb(gpu, pdb_phys, va, vram_phys, size, pte_kind),
         }
     }
 }

@@ -43,6 +43,7 @@ pub const CMD_P2P_CAPS_MATRIX: u32 = 0x13a;
 pub const CMD_FEATURES: u32 = 0x1f0;
 pub const CMD_ATTACHED_IDS: u32 = 0x201;
 pub const CMD_ID_INFO: u32 = 0x202;
+pub const CMD_GET_DEVICE_IDS: u32 = 0x204;
 pub const CMD_ID_INFO_V2: u32 = 0x205;
 pub const CMD_PROBED_IDS: u32 = 0x214;
 pub const CMD_ATTACH_IDS: u32 = 0x215;
@@ -52,6 +53,7 @@ pub const CMD_QUERY_DRAIN_STATE: u32 = 0x279;
 pub const CMD_MEMOP_ENABLE: u32 = 0x27b;
 pub const CMD_ACTIVE_DEVICE_IDS: u32 = 0x288;
 pub const CMD_WAIT_ATTACH_NODES: u32 = 0x289;
+pub const CMD_GSYNC_GET_ATTACHED_IDS: u32 = 0x301;
 pub const CMD_BOOST_GROUP_INFO: u32 = 0xa04;
 pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
@@ -513,6 +515,35 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     }
     for index in count..MAX_GPUS {
         put(params, 4 * index, INVALID_ID);
+    }
+    status::OK
+}
+
+/// 0x204 `NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS` (4 bytes): bitmask of attached device instances.
+pub fn device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mut mask = 0u32;
+    for index in 0..MAX_GPUS {
+        let Some(gpu) = system.attached(index) else {
+            break;
+        };
+        if gpu.device_instance < 32 {
+            mask |= 1u32 << gpu.device_instance;
+        }
+    }
+    put(params, 0, mask);
+    status::OK
+}
+
+/// 0x301 `NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS` (16 bytes): fills with `INVALID_ID` (`0xff`).
+pub fn gsync_attached_ids(params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    for byte in &mut params[..16] {
+        *byte = core::hint::black_box(0xff);
     }
     status::OK
 }

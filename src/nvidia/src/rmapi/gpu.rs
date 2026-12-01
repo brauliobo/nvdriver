@@ -3620,6 +3620,9 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
+    pub dma_offset: u64,
+    pub dma_limit: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -3742,6 +3745,68 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::New(space) => space,
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
+    }
+    /// Duplicates a 0x90f1 address space entry into another `(client, handle)`.
+    pub fn dup_space(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> NvStatus {
+        let Some(src) = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == src_client && entry.handle == src_handle)
+            .copied()
+        else {
+            return status::OK;
+        };
+        let Some(slot) = self.spaces.ensure_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        *slot = Some(SpaceEntry {
+            client: dst_client,
+            handle: dst_handle,
+            space: src.space,
+            directory: src.directory,
+        });
+        status::OK
+    }
+    /// Returns the page directory recorded for `(client, handle)`, if any.
+    pub fn space_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .and_then(|entry| entry.directory)
+    }
+    /// Records the page directory for any `0x90f1` space (including GSP-RM SplitVAS).
+    pub fn set_split_vas_directory(
+        &mut self,
+        client: u32,
+        handle: u32,
+        directory: Option<PageDir>,
+    ) -> NvStatus {
+        let Some(entry) = self
+            .spaces
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+        else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        entry.directory = directory;
+        status::OK
+    }
+    /// Returns the first `Subdevice` handle belonging to `(client, gpu_id)`.
+    pub fn first_subdevice_for_gpu(&self, client: u32, gpu_id: u32) -> Option<u32> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.kind == Kind::Subdevice && (gpu_id == 0 || e.gpu_id == gpu_id))
+            .map(|e| e.handle)
     }
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space: what `gvaspaceExternalRootDirCommit` `_nv034568rm` and
@@ -3966,6 +4031,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            dma_offset: 0,
+            dma_limit: 0,
         })
     }
 
@@ -3998,6 +4065,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            dma_offset: 0,
+            dma_limit: 0,
         })
     }
 
@@ -4928,6 +4997,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            dma_offset: 0,
+            dma_limit: 0,
         })
     }
 }
@@ -4948,6 +5019,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if st == status::OK && params.len() >= 12 {
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
                         entry.instance = get(params, 8);
+                        if params.len() >= 32 {
+                            entry.dma_offset = quad(params, 16);
+                            entry.dma_limit = quad(params, 24);
+                        }
                     }
                 }
                 st
@@ -5010,6 +5085,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.system_memory(object, &mut synth)
             }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
+            memory::CLASS_LOCAL_PRIVILEGED => {
+                let bytes = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .and_then(|f| f.bars)
+                    .map_or(0x100_0000, |b| b.bar0_size.max(0x1000));
+                self.register_window(object, 0, bytes, false)
+            }
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL => self.gpfifo_channel(object, params, scope),

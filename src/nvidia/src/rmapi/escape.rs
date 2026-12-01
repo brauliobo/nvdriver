@@ -16,8 +16,11 @@ pub const RM_CONTROL: u32 = 0x2a;
 pub const RM_ALLOC: u32 = 0x2b;
 pub const RM_DUP_OBJECT: u32 = 0x34;
 pub const RM_SHARE: u32 = 0x35;
+pub const RM_IDLE_CHANNELS: u32 = 0x41;
 pub const RM_MAP_MEMORY: u32 = 0x4e;
 pub const RM_UNMAP_MEMORY: u32 = 0x4f;
+pub const RM_VID_HEAP_CONTROL: u32 = 0x4a;
+pub const RM_ALLOC_CONTEXT_DMA2: u32 = 0x54;
 pub const RM_UPDATE_DEVICE_MAPPING_INFO: u32 = 0x5e;
 pub const REGISTER_FD: u32 = 0xc9;
 pub const STATUS_CODE: u32 = 0xd1;
@@ -74,12 +77,12 @@ pub static RULES: [Rule; 24] = [
     rule(0x37, 0x20, Node::Device, Target::Thunk(650)),
     rule(0x38, 0x20, Node::Device, Target::Thunk(651)),
     rule(0x39, 0x20, Node::Device, Target::Thunk(656)),
-    rule(0x41, 0x38, Node::Control, Target::Thunk(657)),
-    rule(0x4a, 0xb8, Node::Control, Target::Thunk(669)),
+    rule(RM_IDLE_CHANNELS, 0x38, Node::Control, Target::Thunk(657)),
+    rule(RM_VID_HEAP_CONTROL, 0xb8, Node::Control, Target::Thunk(669)),
     rule(0x4d, 0x48, Node::Control, Target::Thunk(54151)),
     rule(0x4e, 0x38, Node::Control, Target::Thunk(661)),
     rule(0x4f, 0x20, Node::Control, Target::Thunk(667)),
-    rule(0x54, 0x38, Node::Control, Target::Thunk(644)),
+    rule(RM_ALLOC_CONTEXT_DMA2, 0x38, Node::Control, Target::Thunk(644)),
     rule(0x57, 0x40, Node::Control, Target::Thunk(659)),
     rule(0x58, 0x30, Node::Control, Target::Thunk(665)),
     rule(0x59, 0x10, Node::Control, Target::Thunk(649)),

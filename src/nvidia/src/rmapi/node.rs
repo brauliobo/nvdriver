@@ -243,6 +243,9 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
         (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
         (escape::RM_MAP_MEMORY, 0x38) => Some(40),
         (escape::RM_UNMAP_MEMORY, 0x20) => Some(24),
+        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38) => Some(48),
+        (escape::RM_IDLE_CHANNELS, 0x38) => Some(48),
+        (escape::RM_VID_HEAP_CONTROL, 0xb8) => Some(20),
         (0x57, 0x40) => Some(0x38),
         (0x58, 0x30) => Some(0x28),
         (escape::RM_UPDATE_DEVICE_MAPPING_INFO, 0x28) => Some(32),
@@ -426,7 +429,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_GR_INFO && params.len() == 32 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x3a && list_ptr != 0).then(|| Nested {
+            return (count != 0 && count <= 63 && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -475,6 +478,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: ptr,
                 output: ptr,
                 len: len as usize,
+            });
+        }
+        if matches!(cmd, 0x80_1301 | 0x80_1102 | 0x80_1401 | 0x80_1701) && params.len() == 16 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 64 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
+        if cmd == 0x80_1104 && params.len() == 16 {
+            let count = word(params, 0);
+            let ptr = quad(params, 8);
+            return (count != 0 && count <= 63 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 8 * count as usize,
+            });
+        }
+        if cmd == 0x2080_0123 && params.len() == 16 {
+            let count = word(params, 0);
+            let ptr = quad(params, 8);
+            return (count != 0 && count <= 0x54 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 4 * count as usize,
+            });
+        }
+        if cmd == 0x2080_1301 && params.len() == 16 {
+            let count = word(params, 0);
+            let ptr = quad(params, 8);
+            return (count != 0 && count <= 128 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 8 * count as usize,
             });
         }
         None
@@ -526,6 +565,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
                 return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        if src_entry.kind == Kind::VaSpace {
+            let st = self
+                .classes
+                .dup_space(src_client, src_handle, obj.client, obj.handle);
+            if st != status::OK {
+                return st;
             }
         }
         let mut dup_entry = src_entry;
@@ -764,6 +811,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
         let in_va = quad(top, 0x30);
+        let va_space_handle = match self.classes.memory.find(client, dma).map(|m| m.backing) {
+            Some(Backing::Virtual { space, .. }) => space,
+            _ => 0,
+        };
+        let space_pdb = if va_space_handle != 0 {
+            self.classes
+                .space_directory(client, va_space_handle)
+                .map_or(0, |d| d.address)
+        } else {
+            0
+        };
         let va = if let Some(Backing::Virtual {
             range: Some(range), ..
         }) = self.classes.memory.find(client, dma).map(|m| m.backing)
@@ -789,6 +847,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
+                    if space_pdb != 0 {
+                        return engine.map_space_sysmem(
+                            gpu,
+                            space_pdb,
+                            va,
+                            pages,
+                            mem_offset / 0x1000,
+                            map_len.div_ceil(0x1000),
+                        );
+                    }
                     return engine.map_default_sysmem(
                         gpu,
                         va,
@@ -800,6 +868,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Backing::Video {
                     offset, pte_kind, ..
                 } => {
+                    if space_pdb != 0 {
+                        return engine.map_space_vram(
+                            gpu,
+                            space_pdb,
+                            va,
+                            offset.saturating_add(mem_offset),
+                            map_len,
+                            pte_kind,
+                        );
+                    }
                     return engine.map_default_vram(
                         gpu,
                         va,
@@ -821,6 +899,85 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_CLIENT;
         }
         status::OK
+    }
+
+    /// `NV_ESC_RM_ALLOC_CONTEXT_DMA2` (`_nv000644rm` -> `RmDeprecatedAllocContextDma`,
+    /// NVOS39_PARAMETERS, 56 bytes).
+    fn alloc_context_dma2(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
+        let h_client = word(top, 0);
+        if self.server.client_owner(h_client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let h_subdev = word(top, 4);
+        let h_new = word(top, 8);
+        let h_class = word(top, 12);
+        let flags = word(top, 16);
+        let h_memory = word(top, 24);
+        let offset = quad(top, 32);
+        let limit = quad(top, 40);
+        let Some(mem_entry) = self.classes.find(h_client, h_memory) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let h_parent = mem_entry.parent;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        let mut block = [0u8; 32];
+        set_word(&mut block, 0, h_subdev);
+        set_word(&mut block, 4, flags);
+        set_word(&mut block, 8, h_memory);
+        block[16..24].copy_from_slice(&offset.to_le_bytes());
+        block[24..32].copy_from_slice(&limit.to_le_bytes());
+        let mut alloc = Alloc {
+            root: h_client,
+            parent: h_parent,
+            new: h_new,
+            class: h_class,
+            flags: 0,
+        };
+        let result = self
+            .server
+            .alloc(caller, &mut alloc, true, &mut block, &mut bound);
+        set_word(top, 8, alloc.new);
+        result
+    }
+
+    /// `NV_ESC_RM_IDLE_CHANNELS` (`_nv000657rm` -> `RmIdleChannels`, NVOS30_PARAMETERS, 56 bytes).
+    fn idle_channels(&self, caller: &Caller, top: &[u8]) -> NvStatus {
+        let client = word(top, 0);
+        if self.server.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let device = word(top, 4);
+        let num_channels = word(top, 12);
+        let flags = word(top, 40);
+        match (flags >> 4) & 0xf {
+            0 => {
+                if num_channels == 0 {
+                    status::OK
+                } else {
+                    status::OK
+                }
+            }
+            1 => {
+                if self.classes.find(client, device).is_some() {
+                    status::OK
+                } else {
+                    status::OBJECT_NOT_FOUND
+                }
+            }
+            _ => status::INVALID_FLAGS,
+        }
     }
 
     /// `NV_ESC_RM_ALLOC_MEMORY` (`_nv000636rm` -> `_nv000736rm` -> `_nv015905rm` +
@@ -964,6 +1121,101 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// `NV_ESC_RM_ALLOC_MEMORY` (`_rmAllocMemoryLocalPrivileged`, NVOS02_PARAMETERS_WITH_FD,
+    /// 56 bytes) for `0x3f` (`NV01_MEMORY_LOCAL_PRIVILEGED`, BAR0 register window).
+    fn alloc_local_privileged(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
+        let (root, parent, new, flags) = (word(top, 0), word(top, 4), word(top, 8), word(top, 16));
+        if ((flags >> 16) & 3) != 1 {
+            return status::INVALID_FLAGS;
+        }
+        top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+        let mut alloc = Alloc {
+            root,
+            parent,
+            new,
+            class: memory::CLASS_LOCAL_PRIVILEGED,
+            flags: 0,
+        };
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        self.server
+            .alloc(caller, &mut alloc, false, &mut [], &mut bound)
+    }
+
+    /// `NV_ESC_RM_ALLOC_MEMORY` (`_rmAllocMemoryLocalUser`, NVOS02_PARAMETERS_WITH_FD, 56 bytes)
+    /// for `0x40` (`NV01_MEMORY_LOCAL_USER`): returns `*pLimit = heapSize - 1` and allocates a
+    /// dummy `NV01_MEMORY_SYSTEM_DYNAMIC` (`0x70`) handle under `parent`.
+    fn alloc_local_user(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
+        let (root, parent, new) = (word(top, 0), word(top, 4), word(top, 8));
+        if self.server.client_owner(root) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(entry) = self.classes.find(root, parent) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        let gpu_id = entry.gpu_id;
+        let alloc_bytes = self.classes.memory.video_allocated_bytes(gpu_id);
+        let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+            return status::INVALID_STATE;
+        };
+        let Some(bars) = gpu.bars else {
+            return status::NOT_SUPPORTED;
+        };
+        let usable_vram = gpu
+            .video
+            .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+        let mut fb_params = [0u8; 12];
+        set_word(&mut fb_params, 0, 1);
+        set_word(&mut fb_params, 4, 0x09); // TOTAL_RAM_SIZE_KB
+        let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
+            gpu,
+            &bars,
+            usable_vram,
+            alloc_bytes,
+            &mut fb_params,
+        );
+        if st != status::OK {
+            return st;
+        }
+        let mem_size = u64::from(word(&fb_params, 8)) << 10;
+        top[32..40].copy_from_slice(&mem_size.saturating_sub(1).to_le_bytes());
+        let mut virt_params = [0u8; 24];
+        set_word(&mut virt_params, 16, 0xffff_ffff);
+        let mut alloc = Alloc {
+            root,
+            parent,
+            new,
+            class: 0x70,
+            flags: 0,
+        };
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        self.server
+            .alloc(caller, &mut alloc, true, &mut virt_params, &mut bound)
+    }
+
     /// `NV_ESC_RM_ALLOC_MEMORY` with class 0x71 (`RmAllocOsDescriptor`): user pages are
     /// pinned and become a memory object. Only the status goes back.
     fn alloc_os_descriptor(
@@ -1041,6 +1293,306 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             os.unlock_user_pages(lock, request.pages, request.writable);
         }
         result
+    }
+
+    /// `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, `NVOS32_PARAMETERS`, `0xb8` bytes;
+    /// `RmDeprecatedVidHeapControl` in `rmapi_deprecated_vidheapctrl.c`).
+    #[inline(never)]
+    fn vid_heap_control(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
+        const FUNC_ALLOC_SIZE: u32 = 2;
+        const FUNC_FREE: u32 = 3;
+        const FUNC_INFO: u32 = 5;
+        const FUNC_ALLOC_TILED_PITCH_HEIGHT: u32 = 6;
+        const FUNC_ALLOC_SIZE_RANGE: u32 = 14;
+        const FUNC_GET_MEM_ALIGNMENT: u32 = 18;
+        const FUNC_ALLOC_OS_DESCRIPTOR: u32 = 27;
+
+        let h_root = word(top, 0);
+        let h_parent = word(top, 4);
+        let function = word(top, 8);
+        let h_va_space = word(top, 12);
+        let ivc_heap = i16::from_le_bytes([top[16], top[17]]);
+        if ivc_heap > 0 {
+            return status::NOT_SUPPORTED;
+        }
+        if self.server.client_owner(h_root) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        match function {
+            FUNC_ALLOC_SIZE | FUNC_ALLOC_SIZE_RANGE | FUNC_ALLOC_TILED_PITCH_HEIGHT => {
+                let mut block = [0u8; memory::PARAMS];
+                let owner = word(top, 40);
+                let mut h_memory = word(top, 44);
+                let surf_type = word(top, 48);
+                let flags = word(top, 52);
+                let (attr, format, compr, zcull, width, height, pitch, size, align, offset, limit, addr, r_lo, r_hi, attr2, ctag, numa) =
+                    if function == FUNC_ALLOC_SIZE {
+                        let use_range = (flags & memory::FLAG_USE_BEGIN_END) != 0;
+                        (
+                            word(top, 56),
+                            word(top, 60),
+                            word(top, 64),
+                            word(top, 68),
+                            word(top, 76),
+                            word(top, 80),
+                            0u32,
+                            quad(top, 88),
+                            quad(top, 96),
+                            quad(top, 104),
+                            quad(top, 112),
+                            quad(top, 120),
+                            if use_range { quad(top, 128) } else { 0 },
+                            if use_range { quad(top, 136) } else { 0 },
+                            word(top, 144),
+                            word(top, 148),
+                            word(top, 152),
+                        )
+                    } else if function == FUNC_ALLOC_SIZE_RANGE {
+                        (
+                            word(top, 56),
+                            word(top, 60),
+                            word(top, 64),
+                            word(top, 68),
+                            0u32,
+                            0u32,
+                            0u32,
+                            quad(top, 80),
+                            quad(top, 88),
+                            quad(top, 96),
+                            quad(top, 104),
+                            quad(top, 128),
+                            quad(top, 112),
+                            quad(top, 120),
+                            word(top, 136),
+                            word(top, 140),
+                            word(top, 144),
+                        )
+                    } else {
+                        let h = word(top, 56);
+                        let p = word(top, 60);
+                        let use_range = (flags & memory::FLAG_USE_BEGIN_END) != 0;
+                        let computed_sz = u64::from(h).saturating_mul(u64::from(p));
+                        (
+                            word(top, 64),
+                            word(top, 72),
+                            word(top, 76),
+                            word(top, 80),
+                            word(top, 68),
+                            h,
+                            p,
+                            computed_sz,
+                            quad(top, 96),
+                            quad(top, 104),
+                            quad(top, 112),
+                            quad(top, 120),
+                            if use_range { quad(top, 128) } else { 0 },
+                            if use_range { quad(top, 136) } else { 0 },
+                            word(top, 144),
+                            word(top, 148),
+                            word(top, 152),
+                        )
+                    };
+                set_word(&mut block, 0, owner);
+                set_word(&mut block, 4, surf_type);
+                set_word(&mut block, 8, flags);
+                set_word(&mut block, 12, width);
+                set_word(&mut block, 16, height);
+                set_word(&mut block, 20, pitch);
+                set_word(&mut block, 24, attr);
+                set_word(&mut block, 28, attr2);
+                set_word(&mut block, 32, format);
+                set_word(&mut block, 36, compr);
+                set_word(&mut block, 40, zcull);
+                block[48..56].copy_from_slice(&r_lo.to_le_bytes());
+                block[56..64].copy_from_slice(&r_hi.to_le_bytes());
+                block[64..72].copy_from_slice(&size.to_le_bytes());
+                block[72..80].copy_from_slice(&align.to_le_bytes());
+                block[80..88].copy_from_slice(&offset.to_le_bytes());
+                block[88..96].copy_from_slice(&limit.to_le_bytes());
+                block[96..104].copy_from_slice(&addr.to_le_bytes());
+                set_word(&mut block, 104, ctag);
+                set_word(&mut block, 108, h_va_space);
+                set_word(&mut block, 120, numa);
+
+                if (flags & 0x4000) == 0 {
+                    h_memory = 0;
+                }
+                let class = if (flags & memory::FLAG_VIRTUAL) != 0 {
+                    memory::CLASS_VIRTUAL
+                } else if ((attr >> 25) & 3) == 0 {
+                    memory::CLASS_VIDEO
+                } else {
+                    memory::CLASS_SYSTEM
+                };
+                let mut alloc = Alloc {
+                    root: h_root,
+                    parent: h_parent,
+                    new: h_memory,
+                    class,
+                    flags: 0,
+                };
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let result = self
+                    .server
+                    .alloc(caller, &mut alloc, true, &mut block, &mut bound);
+                top[24..32].fill(0);
+                top[32..40].fill(0);
+                set_word(top, 44, alloc.new);
+                if function == FUNC_ALLOC_SIZE {
+                    set_word(top, 72, 256);
+                    set_word(top, 56, word(&block, 24));
+                    set_word(top, 60, word(&block, 32));
+                    set_word(top, 64, word(&block, 36));
+                    set_word(top, 68, word(&block, 40));
+                    top[88..96].copy_from_slice(&block[64..72]);
+                    top[104..112].copy_from_slice(&block[80..88]);
+                    top[112..120].copy_from_slice(&block[88..96]);
+                    top[120..128].copy_from_slice(&block[96..104]);
+                    set_word(top, 144, word(&block, 28));
+                    set_word(top, 148, word(&block, 104));
+                } else if function == FUNC_ALLOC_SIZE_RANGE {
+                    set_word(top, 72, 256);
+                    set_word(top, 56, word(&block, 24));
+                    set_word(top, 60, word(&block, 32));
+                    set_word(top, 64, word(&block, 36));
+                    set_word(top, 68, word(&block, 40));
+                    top[80..88].copy_from_slice(&block[64..72]);
+                    top[96..104].copy_from_slice(&block[80..88]);
+                    top[104..112].copy_from_slice(&block[88..96]);
+                    top[128..136].copy_from_slice(&block[96..104]);
+                    set_word(top, 136, word(&block, 28));
+                    set_word(top, 140, word(&block, 104));
+                } else {
+                    set_word(top, 84, 256);
+                    set_word(top, 64, word(&block, 24));
+                    set_word(top, 72, word(&block, 32));
+                    set_word(top, 76, word(&block, 36));
+                    set_word(top, 80, word(&block, 40));
+                    top[88..96].copy_from_slice(&block[64..72]);
+                    top[104..112].copy_from_slice(&block[80..88]);
+                    top[112..120].copy_from_slice(&block[88..96]);
+                    top[120..128].copy_from_slice(&block[96..104]);
+                    set_word(top, 144, word(&block, 28));
+                    set_word(top, 148, word(&block, 104));
+                }
+                result
+            }
+            FUNC_FREE => {
+                let flags = word(top, 48);
+                if (flags & 1) == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let h_memory = word(top, 44);
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                self.server.free(caller, h_root, h_memory, &mut bound).status
+            }
+            FUNC_INFO => {
+                let Some(entry) = self.classes.find(h_root, h_parent) else {
+                    return status::INVALID_OBJECT_PARENT;
+                };
+                let gpu_id = entry.gpu_id;
+                let alloc_bytes = self.classes.memory.video_allocated_bytes(gpu_id);
+                let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+                    return status::INVALID_STATE;
+                };
+                let Some(bars) = gpu.bars else {
+                    return status::NOT_SUPPORTED;
+                };
+                let usable_vram = gpu
+                    .video
+                    .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                let mut fb_params = [0u8; 52];
+                set_word(&mut fb_params, 0, 6);
+                set_word(&mut fb_params, 4, 0x16);  // HEAP_FREE
+                set_word(&mut fb_params, 12, 0x09); // HEAP_SIZE
+                set_word(&mut fb_params, 20, 0x10); // FB_TAX_SIZE_KB
+                set_word(&mut fb_params, 28, 0x11); // HEAP_BASE_KB
+                set_word(&mut fb_params, 36, 0x12); // LARGEST_FREE_REGION_SIZE_KB
+                set_word(&mut fb_params, 44, 0x13); // LARGEST_FREE_REGION_BASE_KB
+                let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
+                    gpu,
+                    &bars,
+                    usable_vram,
+                    alloc_bytes,
+                    &mut fb_params,
+                );
+                if st != status::OK {
+                    return st;
+                }
+                let free_b = u64::from(word(&fb_params, 8)) << 10;
+                let size_b = u64::from(word(&fb_params, 16)) << 10;
+                let tax_b = u64::from(word(&fb_params, 24)) << 10;
+                let base_b = u64::from(word(&fb_params, 32)) << 10;
+                let largest_sz_b = u64::from(word(&fb_params, 40)) << 10;
+                let largest_base_b = u64::from(word(&fb_params, 48)) << 10;
+                top[24..32].copy_from_slice(&size_b.saturating_add(tax_b).to_le_bytes());
+                top[32..40].copy_from_slice(&free_b.to_le_bytes());
+                top[48..56].copy_from_slice(&largest_base_b.to_le_bytes());
+                top[56..64].copy_from_slice(&largest_sz_b.to_le_bytes());
+                top[64..72].copy_from_slice(&base_b.to_le_bytes());
+                status::OK
+            }
+            FUNC_GET_MEM_ALIGNMENT => {
+                // `NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT` (`0x20801342`, 56 bytes):
+                // aligns to 4 KiB (system) / 64 KiB (vidmem) with `alignAdjust = 0`.
+                set_word(top, 88, 0);
+                status::OK
+            }
+            FUNC_ALLOC_OS_DESCRIPTOR => {
+                let mut h_memory = word(top, 40);
+                let flags = word(top, 48);
+                if (flags & 0x4000) == 0 {
+                    h_memory = 0;
+                }
+                let mut block = [0u8; memory::OS_DESCRIPTOR_PARAMS];
+                set_word(&mut block, 0, word(top, 44));
+                set_word(&mut block, 4, flags);
+                set_word(&mut block, 8, word(top, 52));
+                set_word(&mut block, 12, word(top, 56));
+                block[16..24].copy_from_slice(&top[64..72]);
+                block[24..32].copy_from_slice(&top[72..80]);
+                set_word(&mut block, 32, word(top, 80));
+                let mut alloc = Alloc {
+                    root: h_root,
+                    parent: h_parent,
+                    new: h_memory,
+                    class: memory::CLASS_OS_DESCRIPTOR,
+                    flags: 0,
+                };
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let result = self
+                    .server
+                    .alloc(caller, &mut alloc, true, &mut block, &mut bound);
+                set_word(top, 40, alloc.new);
+                top[64..72].copy_from_slice(&block[16..24]);
+                result
+            }
+            _ => status::INVALID_ARGUMENT,
+        }
     }
 
     /// Runs the escape. `params` is the block [`Self::prepare`] asked for; `os` is the
@@ -1228,11 +1780,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_OS_DESCRIPTOR => {
                 self.alloc_os_descriptor(os, engine, caller, top)
             }
-            escape::RM_ALLOC_MEMORY
-                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
-            {
+            escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_LOCAL_PRIVILEGED => {
+                self.alloc_local_privileged(os, engine, caller, top)
+            }
+            escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_VIDEO => {
+                self.alloc_local_user(os, engine, caller, top)
+            }
+            escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_SYSTEM => {
                 self.alloc_legacy_memory(os, engine, caller, top)
             }
+            escape::RM_VID_HEAP_CONTROL => self.vid_heap_control(os, engine, caller, top),
+            escape::RM_ALLOC_CONTEXT_DMA2 => self.alloc_context_dma2(os, engine, caller, top),
+            escape::RM_IDLE_CHANNELS => self.idle_channels(caller, top),
             _ => return EOPNOTSUPP,
         };
         let offset = status_offset(escape, top.len()).expect("routed escapes have a status");

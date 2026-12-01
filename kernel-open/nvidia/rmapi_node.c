@@ -1063,6 +1063,12 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
     return status;
 }
 
+/* Returns the current process TGID (PID in userspace) for GSP-RM channel allocation. */
+u32 nv_rs_current_tgid(void)
+{
+    return (u32)task_tgid_vnr(current);
+}
+
 /* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
  * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
  * mapping, which these nodes do not have. Counted, nothing else. */

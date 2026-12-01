@@ -32,6 +32,7 @@ use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
+pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
 pub const CLASS_SYSTEM: u32 = 0x3e;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;

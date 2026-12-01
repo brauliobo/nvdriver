@@ -378,6 +378,56 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// Resolves a `0x2` `ContextDma` or direct memory handle to `(is_ctxdma, is_video, gpu_id, token_or_vram, offset, size)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_context_dma_or_memory(
+    client: u32,
+    handle: u32,
+) -> Option<(bool, bool, u32, u64, u64, u64)> {
+    let ptr = RMAPI_NODE_PTR;
+    if ptr.is_null() || handle == 0 {
+        return None;
+    }
+    let node = &*ptr;
+    let (is_ctxdma, mem_handle, dma_offset, dma_limit) =
+        if let Some(entry) = node.classes.find(client, handle) {
+            if entry.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma && entry.instance != 0 {
+                (true, entry.instance, entry.dma_offset, entry.dma_limit)
+            } else {
+                (false, handle, 0u64, 0u64)
+            }
+        } else {
+            (false, handle, 0u64, 0u64)
+        };
+    let obj = node.classes.memory.find(client, mem_handle)?;
+    let avail = obj.size.saturating_sub(dma_offset);
+    let len = if dma_limit != 0 {
+        dma_limit.saturating_add(1).min(avail)
+    } else {
+        avail
+    };
+    match obj.backing {
+        nv_rs_core::rmapi::memory::Backing::System { pages, .. }
+        | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
+            Some((is_ctxdma, false, obj.gpu, pages, dma_offset, len))
+        }
+        nv_rs_core::rmapi::memory::Backing::Video { offset, .. } => {
+            Some((is_ctxdma, true, obj.gpu, offset.saturating_add(dma_offset), 0, len))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the first `Subdevice` handle belonging to `(client, gpu_id)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_first_subdevice(client: u32, gpu_id: u32) -> Option<u32> {
+    let ptr = RMAPI_NODE_PTR;
+    if ptr.is_null() {
+        return None;
+    }
+    (&*ptr).classes.first_subdevice_for_gpu(client, gpu_id)
+}
+
 /// Commits or revokes the UVM page directory on an externally owned `0x90f1` VA space.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_vaspace_page_directory(
@@ -1429,7 +1479,44 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
                 ptr::write(result, 0);
                 return 1;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if escape == 0x2b
+                    && top_slice.len() >= 0x20
+                    && crate::gsp_bringup::gsp_abi()
+                        == nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
+                {
+                    let class = u32::from_le_bytes([
+                        top_slice[12],
+                        top_slice[13],
+                        top_slice[14],
+                        top_slice[15],
+                    ]);
+                    let addr = u64::from_le_bytes([
+                        top_slice[16],
+                        top_slice[17],
+                        top_slice[18],
+                        top_slice[19],
+                        top_slice[20],
+                        top_slice[21],
+                        top_slice[22],
+                        top_slice[23],
+                    ]);
+                    if addr != 0 {
+                        let r620_sz = match class {
+                            0xa06c => Some(32usize),
+                            0x9067 => Some(16usize),
+                            0xc36f | 0xc46f | 0xc56f | 0xc76f | 0xc86f | 0xc96f | 0xca6f
+                            | 0xcb6f => Some(376usize),
+                            _ => None,
+                        };
+                        if let Some(sz) = r620_sz {
+                            ptr::write(address, addr);
+                            ptr::write(length, sz);
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
     }
     let call = Call {
@@ -1635,6 +1722,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     #[cfg(not(nv_rs_edu_guest))]
     let mut gsp_mirror_free_status: Option<u32> = None;
     #[cfg(not(nv_rs_edu_guest))]
+    let mut gsp_mirror_dup_status: Option<u32> = None;
+    #[cfg(not(nv_rs_edu_guest))]
     {
         let params_slice = block(params, params_length);
         let nested_slice = block(nested, nested_length);
@@ -1659,8 +1748,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 0x80 | 0x2080 | 0x90f1 | 0xc361 | 0xc461 | 0xc561 | 0xc661 | 0x90e6 | 0xde
                             );
                         let mirror_free = escape == 0x29 && top.len() >= 0x10;
+                        let mirror_dup = escape == 0x34
+                            && top.len() >= 0x1c
+                            && gsp_st == nv_rs_abi::NvStatus::OK;
                         if mirror_free {
                             gsp_mirror_free_status = Some(gsp_st.0);
+                        } else if mirror_dup {
+                            gsp_mirror_dup_status = Some(gsp_st.0);
                         } else if !mirror_alloc {
                             return 0;
                         }
@@ -1712,6 +1806,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        if escape == 0x2b && top.len() >= 0x20 {
+            let class = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+            if class == 0x90f1 {
+                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                if let Some(pde3) = crate::gsp_bringup::allocated_vaspace_pdb(0, client, object) {
+                    let _ = (&mut *node).classes.set_split_vas_directory(
+                        client,
+                        object,
+                        Some(nv_rs_core::rmapi::channel::PageDir {
+                            address: pde3,
+                            entries: 512,
+                            sysmem: false,
+                        }),
+                    );
+                }
+            }
+        }
         if let Some(gsp_st) = gsp_mirror_free_status {
             if top.len() >= 16 {
                 let b = gsp_st.to_le_bytes();
@@ -1719,6 +1831,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 top[13] = b[1];
                 top[14] = b[2];
                 top[15] = b[3];
+            }
+        }
+        if let Some(gsp_st) = gsp_mirror_dup_status {
+            if top.len() >= 28 {
+                let b = gsp_st.to_le_bytes();
+                top[24] = b[0];
+                top[25] = b[1];
+                top[26] = b[2];
+                top[27] = b[3];
             }
         }
         v
