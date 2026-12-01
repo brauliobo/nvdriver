@@ -156,7 +156,10 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             // and are serviced locally in CPU-RM from cached GSP static config and BAR/PCI facts (`resource.c:264`).
             if cls == 0x0000
                 || cls == 0xcb33
-                || matches!(cmd, 0x2080_0110 | 0x2080_0111 | 0x2080_1701 | 0x2080_1303)
+                || matches!(
+                    cmd,
+                    0x2080_0110 | 0x2080_0111 | 0x2080_1701 | 0x2080_1303 | 0x2080_3d07
+                )
             {
                 GspEscapeRoute::LocalOnly
             } else {
@@ -167,7 +170,7 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             let class = rd_u32_le(top, 12);
             if matches!(
                 class,
-                0x0000 | 0x0041 | 0xcb33 | 0x00de | 0x003e | 0x0040 | 0x0071 | 0x50a0
+                0x0000 | 0x0041 | 0xcb33 | 0x00de | 0x003e | 0x003f | 0x0040 | 0x0071 | 0x50a0
             ) {
                 GspEscapeRoute::LocalOnly
             } else {
@@ -175,8 +178,10 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             }
         }
         0x34 if top.len() >= 0x1c => GspEscapeRoute::ForwardGsp,
-        0x57 if top.len() >= 0x40 => GspEscapeRoute::ForwardGsp,
-        0x58 if top.len() >= 0x30 => GspEscapeRoute::ForwardGsp,
+        0x41 if top.len() >= 0x38 => GspEscapeRoute::ForwardGsp,
+        // Bare-metal GSP-RM uses split VAS management (`memNeedRpcAlloc == false`):
+        // 0x57 (`MAP_MEMORY_DMA`) and 0x58 (`UNMAP_MEMORY_DMA`) run locally in CPU-RM.
+        0x57 | 0x58 => GspEscapeRoute::LocalOnly,
         _ => GspEscapeRoute::LocalOnly,
     }
 }

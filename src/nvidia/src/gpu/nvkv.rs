@@ -606,6 +606,9 @@ impl R620SystemInfo {
         if self.disable_ecc {
             emit_dword(b"RMEnableEcc", 0)?;
         }
+        // Let GSP-RM allocate and promote GR global and per-context buffers itself
+        // instead of requiring CPU-RM NV2080_CTRL_CMD_GPU_PROMOTE_CTX before GR object alloc.
+        emit_dword(b"RMSetClientRMAllocatedCtxBuffer", 0)?;
 
         Ok(w.bytes_written())
     }
