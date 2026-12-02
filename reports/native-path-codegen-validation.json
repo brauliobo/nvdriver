@@ -23,8 +23,8 @@
       616
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      600
+      "<nv_rs_codegen_audit::pci::LinuxPci>::service_pmu_irq",
+      616
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -35,15 +35,11 @@
       440
     ],
     [
-      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
-      376
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      424
     ],
     [
       "nv_rs_codegen_audit::native_program::qmd",
-      328
-    ],
-    [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       328
     ],
     [
@@ -61,6 +57,10 @@
     [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
+    ],
+    [
+      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
+      264
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
@@ -87,11 +87,11 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct::{closure#0}::{closure#1}",
+      "<nv_rs_core::mmu::table_store::TableStore<nv_rs_codegen_audit::dma::LinuxDma, 5>>::path",
       216
     ]
   ],
-  "object_sha256": "12d885de6de7c9e91854420452648daf21f8ba7560c741377ca24494220563d1",
+  "object_sha256": "02208940b4d83d3e698995c49b0522e83cbd25f2c61cdd669763102e6a546184",
   "undefined_symbols": [
     "                 U nv_rs_clock_store_alloc",
     "                 U nv_rs_clock_store_free",

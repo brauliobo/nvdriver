@@ -838,6 +838,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .resolve_space_pdb(client, va_space_handle, dev_handle, dma);
         let pte_adjust = mem_offset & 0xfff;
         let mem_off_aligned = mem_offset & !0xfff;
+        let Some(mem) = self.classes.memory.find(client, handle) else {
+            let va_raw = if let Some(range) = virt_range {
+                if (flags & 0x8000) != 0 {
+                    if in_va < range.base || in_va > range.last {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    in_va
+                } else {
+                    range.base.wrapping_add(in_va)
+                }
+            } else if in_va != 0 {
+                in_va
+            } else {
+                self.classes.alloc_dma_va(0, space_pdb, 0x1000, 0x1_0000)
+            };
+            let va_aligned = va_raw & !0xfff;
+            let out_va = va_aligned.saturating_add(pte_adjust);
+            top[0x30..0x38].copy_from_slice(&out_va.to_le_bytes());
+            return status::OK;
+        };
+        let (gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
+        let avail = size.saturating_sub(mem_offset);
+        let req_map = if req_len != 0 {
+            req_len.min(avail)
+        } else {
+            avail
+        };
+        let map_len = req_map.saturating_add(pte_adjust);
+        let map_len_aligned = map_len.div_ceil(0x1000) * 0x1000;
         let va_raw = if let Some(range) = virt_range {
             if (flags & 0x8000) != 0 {
                 if in_va < range.base || in_va > range.last {
@@ -847,113 +876,120 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 range.base.wrapping_add(in_va)
             }
-        } else if in_va != 0 {
+        } else if (flags & 0x8000) != 0 || in_va != 0 {
             in_va
         } else {
-            0x2_0000_0000u64 | (u64::from(handle & 0xffff) << 20)
+            self.classes
+                .alloc_dma_va(gpu, space_pdb, map_len_aligned.max(0x1000), 0x1_0000)
         };
-        let va_aligned = (va_raw.saturating_sub(pte_adjust)) & !0xfff;
+        let va_aligned = va_raw & !0xfff;
         let out_va = va_aligned.saturating_add(pte_adjust);
         top[0x30..0x38].copy_from_slice(&out_va.to_le_bytes());
-        if let Some(mem) = self.classes.memory.find(client, handle) {
-            let (gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
-            let turing_plus = self
-                .gpus
-                .facts_mut(gpu)
-                .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
-            let avail = size.saturating_sub(mem_offset);
-            let req_map = if req_len != 0 {
-                req_len.min(avail)
-            } else {
-                avail
-            };
-            let map_len = req_map.saturating_add(pte_adjust);
-            match backing {
-                Backing::System {
-                    pages,
+        let turing_plus = self
+            .gpus
+            .facts_mut(gpu)
+            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        let st = match backing {
+            Backing::System {
+                pages,
+                gpu_cacheable,
+                ..
+            } => {
+                let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                    turing_plus,
+                    flags,
+                    kind_override,
+                    true,
                     gpu_cacheable,
-                    ..
-                } => {
-                    let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                        turing_plus,
-                        flags,
-                        kind_override,
-                        true,
-                        gpu_cacheable,
-                        0,
-                        virt_kind,
-                    ) else {
-                        return status::INVALID_ARGUMENT;
-                    };
-                    return engine.map_space_sysmem_with_flags(
-                        gpu,
-                        space_pdb,
-                        va_aligned,
-                        pages,
-                        mem_off_aligned / 0x1000,
-                        map_len.div_ceil(0x1000),
-                        pte_kind,
-                        read_only,
-                        volatile,
-                    );
-                }
-                Backing::UserPages { pages, .. } => {
-                    let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                        turing_plus,
-                        flags,
-                        kind_override,
-                        true,
-                        false,
-                        0,
-                        virt_kind,
-                    ) else {
-                        return status::INVALID_ARGUMENT;
-                    };
-                    return engine.map_space_sysmem_with_flags(
-                        gpu,
-                        space_pdb,
-                        va_aligned,
-                        pages,
-                        mem_off_aligned / 0x1000,
-                        map_len.div_ceil(0x1000),
-                        pte_kind,
-                        read_only,
-                        volatile,
-                    );
-                }
-                Backing::Video {
-                    offset, pte_kind, ..
-                } => {
-                    let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                        turing_plus,
-                        flags,
-                        kind_override,
-                        false,
-                        true,
-                        pte_kind,
-                        virt_kind,
-                    ) else {
-                        return status::INVALID_ARGUMENT;
-                    };
-                    return engine.map_space_vram_with_flags(
-                        gpu,
-                        space_pdb,
-                        va_aligned,
-                        offset.saturating_add(mem_off_aligned),
-                        map_len,
-                        kind,
-                        read_only,
-                        volatile,
-                    );
-                }
-                _ => {}
+                    0,
+                    virt_kind,
+                ) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                engine.map_space_sysmem_with_flags(
+                    gpu,
+                    space_pdb,
+                    va_aligned,
+                    pages,
+                    mem_off_aligned / 0x1000,
+                    map_len.div_ceil(0x1000),
+                    pte_kind,
+                    read_only,
+                    volatile,
+                )
             }
+            Backing::UserPages { pages, .. } => {
+                let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                    turing_plus,
+                    flags,
+                    kind_override,
+                    true,
+                    false,
+                    0,
+                    virt_kind,
+                ) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                engine.map_space_sysmem_with_flags(
+                    gpu,
+                    space_pdb,
+                    va_aligned,
+                    pages,
+                    mem_off_aligned / 0x1000,
+                    map_len.div_ceil(0x1000),
+                    pte_kind,
+                    read_only,
+                    volatile,
+                )
+            }
+            Backing::Video {
+                offset, pte_kind, ..
+            } => {
+                let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+                    turing_plus,
+                    flags,
+                    kind_override,
+                    false,
+                    true,
+                    pte_kind,
+                    virt_kind,
+                ) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                engine.map_space_vram_with_flags(
+                    gpu,
+                    space_pdb,
+                    va_aligned,
+                    offset.saturating_add(mem_off_aligned),
+                    map_len,
+                    kind,
+                    read_only,
+                    volatile,
+                )
+            }
+            _ => status::OK,
+        };
+        if st == status::OK && map_len_aligned != 0 {
+            self.classes
+                .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
+                    client,
+                    dma,
+                    gpu,
+                    space_pdb,
+                    va: va_aligned,
+                    size: map_len_aligned,
+                });
         }
-        status::OK
+        st
     }
 
     /// `NV_ESC_RM_UNMAP_MEMORY_DMA` (`_nv000665rm`, NVOS47_PARAMETERS, 48 bytes).
-    fn unmap_memory_dma(&self, engine: &mut dyn Engine, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn unmap_memory_dma(
+        &mut self,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        top: &[u8],
+    ) -> NvStatus {
         let client = word(top, 0);
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
@@ -980,7 +1016,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 None => in_va,
             } & !0xfff;
-            let map_size = if size != 0 { size } else { dma_mem.size };
+            let taken = self.classes.take_dma_map(client, dma, va, size);
+            let map_size = if size != 0 {
+                size
+            } else if let Some(rec) = taken {
+                rec.size
+            } else {
+                dma_mem.size
+            };
             if space_pdb != 0 && map_size != 0 {
                 return engine.unmap_space(dma_mem.gpu, space_pdb, va, map_size);
             }

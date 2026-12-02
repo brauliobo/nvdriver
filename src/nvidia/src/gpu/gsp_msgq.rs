@@ -184,6 +184,7 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
                     | 0x003e
                     | 0x003f
                     | 0x0040
+                    | 0x0070
                     | 0x0071
                     | 0x50a0
             ) {
@@ -1625,6 +1626,12 @@ mod tests {
         wr_u32_le(&mut alloc_fe, 0x0c, 0x00fe);
         assert_eq!(
             classify_gsp_escape(0x2b, &alloc_fe),
+            GspEscapeRoute::LocalOnly
+        );
+        let mut alloc_70 = [0u8; 0x30];
+        wr_u32_le(&mut alloc_70, 0x0c, 0x0070);
+        assert_eq!(
+            classify_gsp_escape(0x2b, &alloc_70),
             GspEscapeRoute::LocalOnly
         );
         assert_eq!(

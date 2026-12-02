@@ -3702,6 +3702,16 @@ pub struct MemoryMapperOp {
     pub kind_override: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaMapRecord {
+    pub client: u32,
+    pub dma: u32,
+    pub gpu: u32,
+    pub space_pdb: u64,
+    pub va: u64,
+    pub size: u64,
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
@@ -3711,6 +3721,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     sem_surfs: Slab<SemaphoreSurfaceEntry, 0, A>,
     mem_mappers: Slab<MemoryMapperEntry, 0, A>,
     mem_mapper_ops: Slab<MemoryMapperOp, 0, A>,
+    dma_maps: Slab<DmaMapRecord, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -3738,6 +3749,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             sem_surfs: Slab::new(),
             mem_mappers: Slab::new(),
             mem_mapper_ops: Slab::new(),
+            dma_maps: Slab::new(),
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -4072,6 +4084,94 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         *slot = Some(op);
         Ok(())
     }
+    /// Allocates a unique non-overlapping GPU VA for dynamic `NV01_MEMORY_VIRTUAL` (`0x70`)
+    /// / `NVOS46` (`DMA_OFFSET_FIXED_FALSE` with `in_va == 0`) and compute `SMSKED_MESSAGE`
+    /// mappings, avoiding all existing `dma_maps` and `Backing::Virtual` allocations.
+    pub fn alloc_dma_va(&self, gpu: u32, space_pdb: u64, size: u64, align: u64) -> u64 {
+        let align = align.max(0x1_0000);
+        let len = size.max(0x1000).div_ceil(0x1000) * 0x1000;
+        let mut cand = 0x40_0000_0000u64;
+        loop {
+            let cand_end = cand.saturating_add(len - 1);
+            let mut next_cand: Option<u64> = None;
+            for rec in self.dma_maps.iter().flatten() {
+                if rec.gpu == gpu && rec.space_pdb == space_pdb && rec.size != 0 {
+                    let r_end = rec.va.saturating_add(rec.size - 1);
+                    if cand <= r_end && cand_end >= rec.va {
+                        let bumped =
+                            (r_end.saturating_add(1).saturating_add(align - 1)) & !(align - 1);
+                        if bumped > cand {
+                            next_cand = Some(next_cand.map_or(bumped, |n| n.max(bumped)));
+                        }
+                    }
+                }
+            }
+            for obj in self.memory.objects.iter().flatten() {
+                if obj.gpu == gpu {
+                    if let Backing::Virtual {
+                        range: Some(ext), ..
+                    } = obj.backing
+                    {
+                        if cand <= ext.last && cand_end >= ext.base {
+                            let bumped = (ext.last.saturating_add(1).saturating_add(align - 1))
+                                & !(align - 1);
+                            if bumped > cand {
+                                next_cand = Some(next_cand.map_or(bumped, |n| n.max(bumped)));
+                            }
+                        }
+                    }
+                }
+            }
+            match next_cand {
+                Some(b) => cand = b,
+                None => return cand,
+            }
+        }
+    }
+    pub fn record_dma_map(&mut self, rec: DmaMapRecord) {
+        if rec.size == 0 {
+            return;
+        }
+        for slot in self.dma_maps.iter_mut() {
+            if let Some(existing) = slot.as_mut() {
+                if existing.client == rec.client && existing.dma == rec.dma && existing.va == rec.va
+                {
+                    *existing = rec;
+                    return;
+                }
+            }
+        }
+        if let Some(slot) = self.dma_maps.ensure_slot() {
+            *slot = Some(rec);
+        }
+    }
+    pub fn take_dma_map(
+        &mut self,
+        client: u32,
+        dma: u32,
+        va: u64,
+        size: u64,
+    ) -> Option<DmaMapRecord> {
+        let mut found = None;
+        for slot in self.dma_maps.iter_mut() {
+            if let Some(rec) = *slot {
+                if rec.client == client && rec.dma == dma && rec.va == va {
+                    found = Some(rec);
+                    if size == 0 || size >= rec.size {
+                        *slot = None;
+                    } else {
+                        *slot = Some(DmaMapRecord {
+                            va: rec.va.saturating_add(size),
+                            size: rec.size.saturating_sub(size),
+                            ..rec
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        found
+    }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
         match entry.kind {
@@ -4108,6 +4208,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         for slot in self.mem_mapper_ops.iter_mut() {
             if slot.is_some_and(|op| op.client == client && op.mapper == handle) {
+                *slot = None;
+            }
+        }
+        for slot in self.dma_maps.iter_mut() {
+            if slot.is_some_and(|rec| rec.client == client && rec.dma == handle) {
                 *slot = None;
             }
         }
@@ -5579,11 +5684,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .resolve_space_pdb(client, space, mapper.device, h_virt);
         let pte_adjust = phys_off & 0xfff;
         let phys_off_aligned = phys_off & !0xfff;
-        let va = range
-            .map_or(0, |r| r.base)
-            .wrapping_add(virt_off)
-            .saturating_sub(pte_adjust)
-            & !0xfff;
+        let va = range.map_or(0, |r| r.base).wrapping_add(virt_off) & !0xfff;
         let Some(phys_mem) = self.classes.memory.find(client, h_phys) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -6017,7 +6118,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_AMP_NVJPG
             | CLASS_HOPPER_NVJPG
             | CLASS_MEMORY_MULTICAST_FABRIC
-            | 0x70
             | 0x90e0
             | 0x90e1
             | 0x90e7
@@ -6025,6 +6125,46 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0x90ec
             | 0xc3e0
             | 0xc3e1 => self.child(object, Kind::BinaryApi),
+            0x70 => {
+                if let Some(device) = self.device_above(object) {
+                    if !self.classes.memory.has_room() {
+                        return status::INSUFFICIENT_RESOURCES;
+                    }
+                    let raw_vas = if params.len() >= 20 {
+                        get(params, 16)
+                    } else {
+                        0
+                    };
+                    let h_va_space = if raw_vas == u32::MAX { 0 } else { raw_vas };
+                    if h_va_space != 0 {
+                        match self.classes.find(object.client, h_va_space) {
+                            None => return status::OBJECT_NOT_FOUND,
+                            Some(e) if e.kind != Kind::VaSpace => {
+                                return status::INVALID_OBJECT_HANDLE;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    self.memory_entry(
+                        object,
+                        memory::Object {
+                            client: object.client,
+                            handle: object.handle,
+                            gpu: device.gpu_id,
+                            size: 0,
+                            backing: Backing::Virtual {
+                                space: h_va_space,
+                                range: None,
+                                pte_kind: 0,
+                            },
+                            p2p: 0,
+                            duped: false,
+                        },
+                    )
+                } else {
+                    self.child(object, Kind::BinaryApi)
+                }
+            }
             CLASS_SEMAPHORE_SURFACE => self.semaphore_surface(object, params),
             CLASS_MEMORY_MAPPER => self.memory_mapper(object, params),
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
@@ -6187,7 +6327,39 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 });
             if !memory.duped {
-                memory::release(&memory, self.os);
+                let mut transferred = false;
+                let shared_tok = match memory.backing {
+                    Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
+                        Some((true, pages))
+                    }
+                    Backing::Video { offset, .. } => Some((false, offset)),
+                    _ => None,
+                };
+                if let Some((is_sys, key)) = shared_tok {
+                    for slot in self.classes.memory.objects.iter_mut() {
+                        if let Some(other) = slot.as_mut() {
+                            let matches = match (is_sys, other.backing) {
+                                (
+                                    true,
+                                    Backing::System { pages, .. }
+                                    | Backing::UserPages { pages, .. },
+                                ) => pages == key,
+                                (false, Backing::Video { offset, .. }) => {
+                                    other.gpu == memory.gpu && offset == key
+                                }
+                                _ => false,
+                            };
+                            if matches {
+                                other.duped = false;
+                                transferred = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !transferred {
+                    memory::release(&memory, self.os);
+                }
             }
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {

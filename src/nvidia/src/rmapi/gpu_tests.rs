@@ -3342,7 +3342,9 @@ fn turing_plus_pte_kind_split_vas_reservation_device_default_and_async_mapper() 
             self.next_tok += 1;
             Ok(self.next_tok)
         }
-        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {
+            self.sysmem_allocs -= 1;
+        }
         fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
             Ok(())
         }
@@ -3987,4 +3989,231 @@ fn turing_plus_pte_kind_split_vas_reservation_device_default_and_async_mapper() 
     assert_eq!(eng.vram_maps[1].1, virt_base + 0x20_0000);
     assert_eq!(eng.vram_maps[1].4, 0x06);
     assert_eq!(u64::from_le_bytes(os.sem[32..40].try_into().unwrap()), 99);
+
+    // 3. NV01_MEMORY_VIRTUAL (0x70) dynamic VA allocation never collides across handles
+    // sharing low 16 bits (`0xbeee_90c0` vs `0xbeea_90c0`), and `0x58` (`sz=0`) unmaps exact size.
+    let mut virt70_p = [0u8; 24];
+    assert_eq!(
+        alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x0001_0001,
+            0xbeef_0202,
+            0x0070,
+            &mut virt70_p
+        ),
+        0
+    );
+    let mut sys_a = [0u8; 128];
+    sys_a[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    sys_a[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+    sys_a[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x0001_0001,
+            0xbeee_90c0,
+            0x003e,
+            &mut sys_a
+        ),
+        0
+    );
+    let mut sys_b = [0u8; 128];
+    sys_b[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    sys_b[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+    sys_b[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x0001_0001,
+            0xbeea_90c0,
+            0x003e,
+            &mut sys_b
+        ),
+        0
+    );
+
+    let mut map_a = [0u8; 64];
+    map_a[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    map_a[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    map_a[8..12].copy_from_slice(&0xbeef_0202u32.to_le_bytes());
+    map_a[12..16].copy_from_slice(&0xbeee_90c0u32.to_le_bytes());
+    map_a[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: 0x57,
+                control_node: true
+            },
+            &mut map_a,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    let va_a = u64::from_le_bytes(map_a[0x30..0x38].try_into().unwrap());
+
+    let mut map_b = [0u8; 64];
+    map_b[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    map_b[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    map_b[8..12].copy_from_slice(&0xbeef_0202u32.to_le_bytes());
+    map_b[12..16].copy_from_slice(&0xbeea_90c0u32.to_le_bytes());
+    map_b[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: 0x57,
+                control_node: true
+            },
+            &mut map_b,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    let va_b = u64::from_le_bytes(map_b[0x30..0x38].try_into().unwrap());
+    assert_ne!(
+        va_a, va_b,
+        "0x70 dynamic mappings must not collide on low 16 bits"
+    );
+
+    let mut unmap_a = [0u8; 48];
+    unmap_a[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    unmap_a[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    unmap_a[8..12].copy_from_slice(&0xbeef_0202u32.to_le_bytes());
+    unmap_a[0x18..0x20].copy_from_slice(&va_a.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: 0x58,
+                control_node: true
+            },
+            &mut unmap_a,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(eng.unmaps.last().copied(), Some((dev_pdb, va_a, 0x1_0000)));
+
+    // 4. Page-aligned in_va with unaligned mem_offset (`pte_adjust = 0x400`) maps at
+    // `in_va & !0xfff` (not `in_va - 0x1000`) and returns `in_va + 0x400`.
+    let mut map_adj = [0u8; 64];
+    map_adj[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    map_adj[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    map_adj[8..12].copy_from_slice(&0x0050_0001u32.to_le_bytes());
+    map_adj[12..16].copy_from_slice(&0x0040_0001u32.to_le_bytes());
+    map_adj[0x10..0x18].copy_from_slice(&0x400u64.to_le_bytes());
+    map_adj[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    map_adj[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+    let aligned_in = virt_base + 0x4_0000;
+    map_adj[0x30..0x38].copy_from_slice(&aligned_in.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: 0x57,
+                control_node: true
+            },
+            &mut map_adj,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(
+        u64::from_le_bytes(map_adj[0x30..0x38].try_into().unwrap()),
+        aligned_in + 0x400
+    );
+    assert_eq!(eng.vram_maps.last().unwrap().1, aligned_in);
+
+    // 5. DUP_OBJECT transfers backing ownership when the original handle is freed first.
+    let allocs_before = os.sysmem_allocs;
+    let mut dup_top = [0u8; 0x1c];
+    dup_top[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    dup_top[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    dup_top[8..12].copy_from_slice(&0xbeee_90c1u32.to_le_bytes());
+    dup_top[12..16].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    dup_top[16..20].copy_from_slice(&0xbeee_90c0u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: escape::RM_DUP_OBJECT,
+                control_node: true
+            },
+            &mut dup_top,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    let mut free_orig = [0u8; 0x10];
+    free_orig[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    free_orig[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    free_orig[8..12].copy_from_slice(&0xbeee_90c0u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: escape::RM_FREE,
+                control_node: true
+            },
+            &mut free_orig,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(
+        os.sysmem_allocs, allocs_before,
+        "backing freed while duped handle still live"
+    );
+    let mut free_dup = [0u8; 0x10];
+    free_dup[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    free_dup[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    free_dup[8..12].copy_from_slice(&0xbeee_90c1u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut eng,
+            &Call {
+                caller,
+                escape: escape::RM_FREE,
+                control_node: true
+            },
+            &mut free_dup,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(os.sysmem_allocs, allocs_before - 1);
 }
