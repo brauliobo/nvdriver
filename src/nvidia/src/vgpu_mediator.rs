@@ -103,6 +103,8 @@ pub const CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90f1_0106;
 pub const CTRL_CMD_DMA_SET_DEFAULT_VASPACE: u32 = 0x0080_1812;
 /// `NVA06F_CTRL_CMD_STOP_CHANNEL` (`0xa06f010f`).
 pub const CTRL_CMD_STOP_CHANNEL: u32 = 0xa06f_010f;
+/// `NV2080_CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB` (`0x20801118`).
+pub const CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB: u32 = 0x2080_1118;
 
 /// `NV_CTRL_CPU_DOORBELL_VECTORID_VALUE_CONSTANT` (`dev_ctrl.h:35`), leaf 4 bit 1.
 pub const VF_CPU_DOORBELL_VECTOR: u32 = 129;
@@ -240,6 +242,7 @@ pub mod vgpu_func {
     pub const CTRL_FB_GET_FS_INFO: u32 = 147;
     pub const CTRL_GRMGR_GET_GR_FS_INFO: u32 = 148;
     pub const CTRL_STOP_CHANNEL: u32 = 149;
+    pub const CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB: u32 = 155;
     pub const GET_CONSOLIDATED_GR_STATIC_INFO: u32 = 156;
     pub const REGISTER_VIRTUAL_EVENT_BUFFER: u32 = 169;
     pub const CTRL_EVENT_BUFFER_UPDATE_GET: u32 = 170;
@@ -894,6 +897,10 @@ pub trait VgpuHostBackend {
     }
 
     fn unloading_guest_driver(&mut self, _in_pm: bool, _gc6: bool, _new_level: u32) -> u32 {
+        rpc_result::SUCCESS
+    }
+
+    fn invalidate_tlb(&mut self, _pdb_gpa: u64, _reg_val: u32) -> u32 {
         rpc_result::SUCCESS
     }
 
@@ -2276,7 +2283,10 @@ impl VgpuSession {
             }
 
             vgpu_func::CTRL_GPFIFO_SCHEDULE => {
-                // `rpc_ctrl_gpfifo_schedule_v1A_0A`: +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c bEnable
+                // `rpc_ctrl_gpfifo_schedule_v1A_0A`: +0x00 hClient, +0x04 hObject, +0x08 cmd,
+                // +0x0c bEnable (`NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS_v03_00`).
+                // Physical GSP-RM expects full 3-byte `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS`:
+                // { bEnable, bSkipSubmit=0, bSkipEnable=0 }.
                 if payload.len() < 0x0d {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
@@ -2288,14 +2298,21 @@ impl VgpuSession {
                 } else {
                     CTRL_CMD_CH_GPFIFO_SCHEDULE
                 };
-                Self::handle_rm_control(
+                let mut sched_params = [payload[0x0c], 0u8, 0u8];
+                if payload.len() >= 0x0f {
+                    sched_params[1] = payload[0x0d];
+                    sched_params[2] = payload[0x0e];
+                }
+                let st = Self::handle_rm_control(
                     &self.profile,
                     backend,
                     h_client,
                     h_object,
                     ctrl_cmd,
-                    &mut payload[0x0c..0x0d],
-                )
+                    &mut sched_params,
+                );
+                payload[0x0c] = sched_params[0];
+                st
             }
 
             vgpu_func::CTRL_GPU_GET_INFO_V2
@@ -2316,7 +2333,8 @@ impl VgpuSession {
             | vgpu_func::CTRL_MC_SERVICE_INTERRUPTS
             | vgpu_func::CTRL_VASPACE_COPY_SERVER_RESERVED_PDES
             | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
-            | vgpu_func::CTRL_STOP_CHANNEL => {
+            | vgpu_func::CTRL_STOP_CHANNEL
+            | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => {
                 // Standard `rpc_ctrl_*` wire layout: +0x00 hClient, +0x04 hObject, +0x08 ctrlParams[]
                 if payload.len() < 8 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
@@ -2350,6 +2368,9 @@ impl VgpuSession {
                         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES
                     }
                     vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE => CTRL_CMD_DMA_SET_DEFAULT_VASPACE,
+                    vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => {
+                        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+                    }
                     _ => CTRL_CMD_STOP_CHANNEL,
                 };
                 Self::handle_rm_control(
@@ -2374,10 +2395,21 @@ impl VgpuSession {
             | vgpu_func::UPDATE_GPU_PDES
             | vgpu_func::REGISTER_VIRTUAL_EVENT_BUFFER
             | vgpu_func::CTRL_EVENT_BUFFER_UPDATE_GET
-            | vgpu_func::INVALIDATE_TLB
             | vgpu_func::CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT
             | vgpu_func::CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE
             | vgpu_func::LOG => rpc_result::SUCCESS,
+
+            vgpu_func::INVALIDATE_TLB => {
+                if payload.len() < 12 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let pdb_gpa = u64::from_le_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ]);
+                let reg_val = rd_u32(payload, 8);
+                backend.invalidate_tlb(pdb_gpa, reg_val)
+            }
 
             vgpu_func::UNLOADING_GUEST_DRIVER => {
                 let in_pm = payload.first().copied().unwrap_or(0) != 0;
@@ -3433,6 +3465,26 @@ mod tests {
         assert_eq!(h.rpc_result, rpc_result::SUCCESS);
         assert_eq!(backend.dma_unmap_count, 1);
         assert_eq!(rd_u32(&out, RPC_HEADER_BYTES + 0x28), rpc_result::SUCCESS);
+
+        // 7. CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB (155) -> RM control 0x20801118 (24B params).
+        let mut zombie = [0u8; 8 + 24];
+        wr_u32(&mut zombie, 0x00, 0xc1d0_0001);
+        wr_u32(&mut zombie, 0x04, 0x2080_0001);
+        wr_u64(&mut zombie, 0x08, 0x0010_0000); // base
+        wr_u64(&mut zombie, 0x10, 0x1000); // size
+        wr_u32(&mut zombie, 0x18, 2); // ADDR_FBMEM
+        wr_u32(&mut zombie, 0x1c, 1); // UNCACHED
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            8,
+            7,
+            vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
+            &zombie,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_control_cmd, CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB);
+        assert_eq!(backend.last_control_params_len, 24);
     }
 
     #[test]

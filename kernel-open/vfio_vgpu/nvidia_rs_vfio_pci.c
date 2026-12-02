@@ -309,6 +309,23 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 		return ret;
 	}
 
+	if (pci_resource_len(pdev, 1) >= 4096) {
+		void __iomem *b1_io = ioremap(pci_resource_start(pdev, 1), 4096);
+		if (b1_io) {
+			u32 orig = ioread32(b1_io);
+			u32 rb = orig;
+			if (orig != 0xffffffffU && (orig & 0xfff00000U) != 0xbad00000U) {
+				iowrite32(0xa55a4321U, b1_io);
+				rb = ioread32(b1_io);
+				iowrite32(orig, b1_io);
+			}
+			dev_info(&pdev->dev,
+				 "post_vmmu_bar1 orig=0x%08x rb=0x%08x\n",
+				 orig, rb);
+			iounmap(b1_io);
+		}
+	}
+
 	vfio_pci_core_finish_enable(&nv_vdev->core_vdev);
 	return 0;
 }
@@ -352,27 +369,10 @@ static int nv_rs_vfio_get_region_info_caps(struct vfio_device *core_vdev,
 		return ret;
 
 	if (info->index == VFIO_PCI_BAR0_REGION_INDEX) {
-		struct {
-			struct vfio_region_info_cap_sparse_mmap sparse;
-			struct vfio_region_sparse_mmap_area area;
-		} cap = {
-			.sparse = {
-				.header = {
-					.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP,
-					.version = 1,
-				},
-				.nr_areas = 1,
-			},
-			.area = {
-				.offset = NV_RS_VFIO_USERMODE_OFF,
-				.size = NV_RS_VFIO_USERMODE_SIZE,
-			},
-		};
-
 		/*
-		 * Trap VFIO BAR0 [0x00000..0x30000) and [0x40000..end) in VgpuMediator,
-		 * while permitting sparse direct mmap of NV_VIRTUAL_FUNCTION [0x30000..0x40000)
-		 * (work-submit doorbell & timer page).
+		 * Trap all VFIO BAR0 accesses (including 0x30000..0x40000 NV_USERMODE)
+		 * through VgpuMediator so VF work-submit doorbell writes can be
+		 * translated from guest ChID/runlist to PF hardware ChID/runlist.
 		 */
 		kfree(caps->buf);
 		caps->buf = NULL;
@@ -382,13 +382,6 @@ static int nv_rs_vfio_get_region_info_caps(struct vfio_device *core_vdev,
 		info->flags |=
 			VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 		info->cap_offset = 0;
-		if (info->size >= NV_RS_VFIO_USERMODE_OFF + NV_RS_VFIO_USERMODE_SIZE) {
-			if (vfio_info_add_capability(caps, &cap.sparse.header,
-						     sizeof(cap)) == 0) {
-				info->flags |= VFIO_REGION_INFO_FLAG_MMAP |
-					       VFIO_REGION_INFO_FLAG_CAPS;
-			}
-		}
 	}
 	return 0;
 }

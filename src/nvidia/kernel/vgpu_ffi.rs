@@ -140,11 +140,14 @@ impl KernelVgpuBackend {
         {
             let sd = unsafe { core::slice::from_raw_parts_mut(self.static_data, VGPU_STATIC_DATA_BYTES) };
             let gr = unsafe { core::slice::from_raw_parts_mut(self.gr_static, VGPU_GR_STATIC_INFO_BYTES) };
-            let _ = crate::gsp_bringup::provision_vf_vmmu(
+            let vmmu_ok = crate::gsp_bringup::provision_vf_vmmu(
                 self.pf_gpu_id,
                 self.gfid,
                 profile.vram_bytes,
             );
+            if crate::gsp_bringup::has_session_for(self.pf_gpu_id) && !vmmu_ok {
+                return false;
+            }
             let ok = crate::gsp_bringup::populate_vgpu_static_blobs(
                 self.pf_gpu_id,
                 profile.vram_bytes,
@@ -242,6 +245,12 @@ impl VgpuHostBackend for KernelVgpuBackend {
     }
 
     fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if offset == 0x0003_0090
+            && crate::gsp_bringup::ring_vf_doorbell(self.pf_gpu_id, self.gfid, val)
+        {
+            return;
+        }
         let _ = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, val) };
     }
 
@@ -293,6 +302,8 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x0c, host_class);
         wr_u32(&mut top, 0x20, params.len() as u32);
         if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x2b, &mut top, params) {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::gsp_bringup::log_vgpu_gsp_trace(self.pf_gpu_id, 72, host_class, st.0);
             return st.0;
         }
         rpc_result::SUCCESS
@@ -316,6 +327,8 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x08, cmd);
         wr_u32(&mut top, 0x18, params.len() as u32);
         if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x2a, &mut top, params) {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::gsp_bringup::log_vgpu_gsp_trace(self.pf_gpu_id, 73, cmd, st.0);
             return st.0;
         }
         rpc_result::SUCCESS
@@ -496,6 +509,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
     ) -> u32 {
         #[cfg(not(nv_rs_edu_guest))]
         {
+            let guest_chid = *chid_out;
             if crate::gsp_bringup::has_session_for(self.pf_gpu_id) {
                 if let Some((st, chid)) = crate::gsp_bringup::vf_alloc_channel_dma_gsp(
                     self.pf_gpu_id,
@@ -504,15 +518,56 @@ impl VgpuHostBackend for KernelVgpuBackend {
                     device,
                     channel,
                     host_class,
+                    guest_chid,
                     params_v1f_04,
                 ) {
-                    *chid_out = chid;
+                    if *chid_out == u32::MAX {
+                        *chid_out = chid;
+                    }
                     return st.0;
                 }
             }
         }
         let _ = (client, device, channel, host_class, params_v1f_04);
         *chid_out = 1;
+        rpc_result::SUCCESS
+    }
+
+    fn invalidate_tlb(&mut self, pdb_gpa: u64, reg_val: u32) -> u32 {
+        if (reg_val & 0x2) == 0 && pdb_gpa != 0 {
+            let pdb_lo = (((pdb_gpa >> 12) as u32) & 0x0fff_ffff) << 4;
+            let pdb_hi = ((pdb_gpa >> 40) & 0xf_ffff) as u32;
+            let _ = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, 0x30a0, pdb_lo) };
+            let _ = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, 0x30a4, pdb_hi) };
+        }
+        let _ = unsafe {
+            nv_rs_vgpu_cb_hw_bar0_write32(
+                self.cb_ctx,
+                0x30b0,
+                (reg_val & !0x2) | 0x8000_00c1,
+            )
+        };
+        for _ in 0..1000 {
+            let mut v = 0u32;
+            if unsafe { nv_rs_vgpu_cb_hw_bar0_read32(self.cb_ctx, 0x30b0, &mut v) } != 0
+                || (v & 0x8000_0000) == 0
+            {
+                break;
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if crate::gsp_bringup::has_session_for(self.pf_gpu_id) {
+                if let Some(st) = crate::gsp_bringup::vf_invalidate_tlb_gsp(
+                    self.pf_gpu_id,
+                    self.gfid,
+                    pdb_gpa,
+                    reg_val,
+                ) {
+                    return st.0;
+                }
+            }
+        }
         rpc_result::SUCCESS
     }
 }
@@ -626,6 +681,24 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         static_data: sd_ptr,
         gr_static: gr_ptr,
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let vmmu_ok = crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, profile.vram_bytes);
+        let mut backend = KernelVgpuBackend::new(&mut slots[idx]);
+        let mut before = [0u8; 4];
+        let _ = backend.read_guest_fbmem(0, &mut before);
+        let b0 = u32::from_le_bytes(before);
+        let mut after = 0u32;
+        if b0 != 0xffff_ffff && (b0 & 0xfff0_0000) != 0xbad0_0000 {
+            let pat = 0xa55a_1234u32.to_le_bytes();
+            let _ = backend.write_guest_fbmem(0, &pat);
+            let mut rb = [0u8; 4];
+            let _ = backend.read_guest_fbmem(0, &mut rb);
+            after = u32::from_le_bytes(rb);
+            let _ = backend.write_guest_fbmem(0, &before);
+        }
+        nv_rs_vgpu_log_event(7, u32::from(vmmu_ok), b0, after);
+    }
     idx as i32
 }
 
@@ -758,14 +831,25 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
             nv_rs_vgpu_log_event(6, fb_rc as u32, w0, w1);
         }
     }
-    if session.stats.rpc_calls != prev_rpc_calls && session.stats.last_rpc_result != 0 {
-        unsafe {
-            nv_rs_vgpu_log_event(
-                2,
+    if session.stats.rpc_calls != prev_rpc_calls {
+        #[cfg(not(nv_rs_edu_guest))]
+        if session.stats.last_rpc_function != 0 {
+            crate::gsp_bringup::log_vgpu_gsp_trace(
+                slot.pf_gpu_id,
+                70,
                 session.stats.last_rpc_function,
-                session.stats.last_rpc_sequence,
                 session.stats.last_rpc_result,
             );
+        }
+        if session.stats.last_rpc_result != 0 {
+            unsafe {
+                nv_rs_vgpu_log_event(
+                    2,
+                    session.stats.last_rpc_function,
+                    session.stats.last_rpc_sequence,
+                    session.stats.last_rpc_result,
+                );
+            }
         }
     }
     match res {

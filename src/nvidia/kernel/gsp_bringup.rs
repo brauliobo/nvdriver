@@ -1378,13 +1378,15 @@ fn dump_libos_log_tail(
     pci: *mut c_void,
     dma: &mut LinuxDma,
     buf: &DmaBuffer,
+    buf_bytes: usize,
     scratch: &mut [u8],
     tag: u32,
 ) {
-    if scratch.len() < LIBOS_LOG_BUFFER_BYTES {
+    let read_len = buf_bytes.min(scratch.len());
+    if read_len < 64 {
         return;
     }
-    let slice = &mut scratch[..LIBOS_LOG_BUFFER_BYTES];
+    let slice = &mut scratch[..read_len];
     if unsafe { dma.read_backing(&buf.backing, 0, slice) }.is_err() {
         return;
     }
@@ -1393,7 +1395,7 @@ fn dump_libos_log_tail(
     unsafe { nv_rs_gsp_log(pci, tag, 0xffff_0000 | (tag & 0xffff), put as u32) };
     let mut cur = put;
     let floor = put.saturating_sub(cap);
-    for _ in 0..8 {
+    for idx in 0..24u32 {
         if cur < floor + 2 {
             break;
         }
@@ -1406,11 +1408,33 @@ fn dump_libos_log_tail(
         let base = cur - qwords;
         let arg0 = if qwords > 2 {
             let a0_idx = 1 + (base % cap) as usize;
-            rd_u64_le(slice, a0_idx * 8) as u32
+            rd_u64_le(slice, a0_idx * 8)
         } else {
             0
         };
-        unsafe { nv_rs_gsp_log(pci, tag, (meta & 0xffff_ffff) as u32, arg0) };
+        let arg1 = if qwords > 3 {
+            let a1_idx = 1 + ((base + 1) % cap) as usize;
+            rd_u64_le(slice, a1_idx * 8)
+        } else {
+            0
+        };
+        unsafe {
+            nv_rs_gsp_log(pci, tag, (meta >> 32) as u32, meta as u32);
+            nv_rs_gsp_log(
+                pci,
+                tag + 200,
+                (idx << 24) | ((arg0 >> 32) as u32 & 0x00ff_ffff),
+                arg0 as u32,
+            );
+            if qwords > 3 {
+                nv_rs_gsp_log(
+                    pci,
+                    tag + 220,
+                    (idx << 24) | ((arg1 >> 32) as u32 & 0x00ff_ffff),
+                    arg1 as u32,
+                );
+            }
+        }
         cur = base;
     }
 }
@@ -1563,6 +1587,8 @@ struct GspChannel {
     client: u32,
     handle: u32,
     chid: u32,
+    guest_chid: u32,
+    runlist_id: u32,
     engine_type: u32,
     internal_grp_id: u32,
     notif_index: u32,
@@ -1573,6 +1599,7 @@ struct GspChannel {
     err_off: u64,
     err_len: u64,
     inst_vram: u64,
+    userd_spa: u64,
     mthdbuf: u64,
     mthdbuf_size: u64,
 }
@@ -1618,6 +1645,8 @@ impl GspChannel {
             client: 0,
             handle: 0,
             chid: 0,
+            guest_chid: 0,
+            runlist_id: 0,
             engine_type: 0,
             internal_grp_id: 0,
             notif_index: 1,
@@ -1628,6 +1657,7 @@ impl GspChannel {
             err_off: 0,
             err_len: 0,
             inst_vram: 0,
+            userd_spa: 0,
             mthdbuf: 0,
             mthdbuf_size: 0,
         }
@@ -1639,9 +1669,38 @@ const RUNLIST_UNSET: u32 = u32::MAX;
 const MAX_VF_VMMU_GFIDS: usize = 32;
 const REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE: u32 = 0x001f_0000;
 const REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE: u32 = 0x001f_4000;
-const REG_PFB_PRI_MMU_HYPERVISOR_CTL: u32 = 0x001f_a5d0;
-const REG_PFB_PRI_MMU_VMMU_CFG0: u32 = 0x001f_a5f8;
+const REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102: u32 = 0x0010_0ed0;
+const REG_PFB_PRI_MMU_VMMU_CFG0_TU102: u32 = 0x0010_0ef8;
+const REG_PFB_FBHUB_VMMU_CFG0_TU102: u32 = 0x0000_a0d4;
+const REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100: u32 = 0x001f_a5d0;
+const REG_PFB_PRI_MMU_VMMU_CFG0_GH100: u32 = 0x001f_a5f8;
 const VMMU_DEFAULT_SEG_BYTES: u64 = 64 * 1024 * 1024;
+
+#[inline]
+const fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
+    matches!(
+        family,
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada
+    )
+}
+
+#[inline]
+const fn vmmu_hypervisor_ctl_reg(family: ArchFamily) -> u32 {
+    if vmmu_uses_turing_regs(family) {
+        REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102
+    } else {
+        REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100
+    }
+}
+
+#[inline]
+const fn vmmu_cfg0_reg(family: ArchFamily) -> u32 {
+    if vmmu_uses_turing_regs(family) {
+        REG_PFB_PRI_MMU_VMMU_CFG0_TU102
+    } else {
+        REG_PFB_PRI_MMU_VMMU_CFG0_GH100
+    }
+}
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -1653,6 +1712,8 @@ struct VfVmmuSlot {
     seg_sz: u64,
     start_seg: u32,
     n_segs: u32,
+    zombie_subctx_pdb: u64,
+    zombie_subctx_size: u64,
 }
 
 impl VfVmmuSlot {
@@ -1665,6 +1726,8 @@ impl VfVmmuSlot {
             seg_sz: 0,
             start_seg: 0,
             n_segs: 0,
+            zombie_subctx_pdb: 0,
+            zombie_subctx_size: 0,
         }
     }
 }
@@ -1715,10 +1778,13 @@ pub struct LiveGspSession {
     fault_mthdbuf_size: u32,
     va_spaces: [GspVaSpace; MAX_GSP_VA_SPACES],
     device_default_vas: [GspVaSpace; MAX_GSP_VA_SPACES],
+    vf_devices: [(u32, u32); MAX_GSP_CLIENTS],
     tsgs: [GspTsg; MAX_GSP_TSGS],
     channels: [GspChannel; MAX_GSP_CHANNELS],
     compute_objs: [GspComputeObj; MAX_GSP_CHANNELS],
     engine_runlists: [u32; MAX_RM_ENGINE_TYPES],
+    runlist_pri_bases: [u32; 16],
+    chram_pri_bases: [u32; 16],
     engine_runlists_loaded: bool,
 }
 
@@ -1768,10 +1834,13 @@ impl LiveGspSession {
             fault_mthdbuf_size: 0,
             va_spaces: [GspVaSpace::empty(); MAX_GSP_VA_SPACES],
             device_default_vas: [GspVaSpace::empty(); MAX_GSP_VA_SPACES],
+            vf_devices: [(0, 0); MAX_GSP_CLIENTS],
             tsgs: [GspTsg::empty(); MAX_GSP_TSGS],
             channels: [GspChannel::empty(); MAX_GSP_CHANNELS],
             compute_objs: [GspComputeObj::empty(); MAX_GSP_CHANNELS],
             engine_runlists: [RUNLIST_UNSET; MAX_RM_ENGINE_TYPES],
+            runlist_pri_bases: [0; 16],
+            chram_pri_bases: [0; 16],
             engine_runlists_loaded: false,
         }
     }
@@ -1929,6 +1998,31 @@ impl LiveGspSession {
             .map(|s| s.pde3)
     }
 
+    fn record_vf_device(&mut self, client: u32, device: u32) {
+        if client == 0 || device == 0 {
+            return;
+        }
+        for slot in self.vf_devices.iter_mut() {
+            if slot.0 == client {
+                slot.1 = device;
+                return;
+            }
+        }
+        for slot in self.vf_devices.iter_mut() {
+            if slot.0 == 0 {
+                *slot = (client, device);
+                return;
+            }
+        }
+    }
+
+    fn find_vf_device(&self, client: u32) -> Option<u32> {
+        self.vf_devices
+            .iter()
+            .find(|&&(c, d)| c == client && d != 0)
+            .map(|&(_, d)| d)
+    }
+
     fn next_grp_id(&self) -> Option<u32> {
         // Skip id 0 (`KFIFO_NUM_GSP_RESERVED_TSGS = 1`).
         for id in 1..1024u32 {
@@ -2048,6 +2142,11 @@ impl LiveGspSession {
                 *s = GspVaSpace::empty();
             }
         }
+        for d in self.vf_devices.iter_mut() {
+            if d.0 == client && d.1 == object {
+                *d = (0, 0);
+            }
+        }
         let mut freed_tsg = ([0u64; 2], 0u64);
         for t in self.tsgs.iter_mut() {
             if t.client == client && t.handle == object {
@@ -2088,6 +2187,11 @@ impl LiveGspSession {
         for s in self.device_default_vas.iter_mut() {
             if s.client == client {
                 *s = GspVaSpace::empty();
+            }
+        }
+        for d in self.vf_devices.iter_mut() {
+            if d.0 == client {
+                *d = (0, 0);
             }
         }
         for idx in 0..self.tsgs.len() {
@@ -2634,16 +2738,18 @@ fn host_flush_bus(host: &mut GspPciHost) {
 
 #[inline(never)]
 fn host_flush_tlb_ga102_all(host: &mut GspPciHost) {
-    for _ in 0..10_000 {
-        if host.read32(VF_MMU_INVALIDATE_REG).unwrap_or(0) & 0x8000_0000 == 0 {
-            break;
+    for reg in [0x0010_0cbc_u32, VF_MMU_INVALIDATE_REG] {
+        for _ in 0..10_000 {
+            if host.read32(reg).unwrap_or(0) & 0x8000_0000 == 0 {
+                break;
+            }
         }
-    }
-    // TRIGGER(31) | ACK_GLOBALLY(8:7=1) | SYS_MEMBAR(6=1) | ALL_PDB(1=1) | ALL_VA(0=1)
-    let _ = host.write32(VF_MMU_INVALIDATE_REG, 0x8000_00c3);
-    for _ in 0..10_000 {
-        if host.read32(VF_MMU_INVALIDATE_REG).unwrap_or(0) & 0x8000_0000 == 0 {
-            break;
+        // TRIGGER(31) | ACK_GLOBALLY(8:7=1) | SYS_MEMBAR(6=1) | ALL_PDB(1=1) | ALL_VA(0=1)
+        let _ = host.write32(reg, 0x8000_00c3);
+        for _ in 0..10_000 {
+            if host.read32(reg).unwrap_or(0) & 0x8000_0000 == 0 {
+                break;
+            }
         }
     }
 }
@@ -2653,20 +2759,29 @@ fn host_flush_tlb_ga102(host: &mut GspPciHost, pde3: u64) {
     if pde3 == 0 {
         return;
     }
-    for _ in 0..10_000 {
-        if host.read32(VF_MMU_INVALIDATE_REG).unwrap_or(0) & 0x8000_0000 == 0 {
-            break;
-        }
-    }
     let pdb_lo = (((pde3 >> 12) as u32) & 0x0fff_ffff) << 4;
     let pdb_hi = ((pde3 >> 40) & 0xf_ffff) as u32;
-    let _ = host.write32(VF_MMU_INVALIDATE_PDB_REG, pdb_lo);
-    let _ = host.write32(VF_MMU_INVALIDATE_UPPER_PDB_REG, pdb_hi);
-    // TRIGGER(31) | ACK_GLOBALLY(8:7=1) | SYS_MEMBAR(6=1) | ALL_VA(0=1)
-    let _ = host.write32(VF_MMU_INVALIDATE_REG, 0x8000_00c1);
-    for _ in 0..10_000 {
-        if host.read32(VF_MMU_INVALIDATE_REG).unwrap_or(0) & 0x8000_0000 == 0 {
-            break;
+    for (pdb_reg, upper_reg, inv_reg) in [
+        (0x0010_0cb8_u32, 0x0010_0cec_u32, 0x0010_0cbc_u32),
+        (
+            VF_MMU_INVALIDATE_PDB_REG,
+            VF_MMU_INVALIDATE_UPPER_PDB_REG,
+            VF_MMU_INVALIDATE_REG,
+        ),
+    ] {
+        for _ in 0..10_000 {
+            if host.read32(inv_reg).unwrap_or(0) & 0x8000_0000 == 0 {
+                break;
+            }
+        }
+        let _ = host.write32(pdb_reg, pdb_lo);
+        let _ = host.write32(upper_reg, pdb_hi);
+        // TRIGGER(31) | ACK_GLOBALLY(8:7=1) | SYS_MEMBAR(6=1) | ALL_VA(0=1)
+        let _ = host.write32(inv_reg, 0x8000_00c1);
+        for _ in 0..10_000 {
+            if host.read32(inv_reg).unwrap_or(0) & 0x8000_0000 == 0 {
+                break;
+            }
         }
     }
 }
@@ -3081,7 +3196,9 @@ impl GspSessionPool {
     }
 
     fn has_session(&self, gpu_id: u32) -> bool {
-        self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
+        self.sessions
+            .iter()
+            .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
     #[inline(never)]
@@ -3112,6 +3229,16 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
 pub fn has_active_session(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
+}
+
+#[inline(never)]
+pub fn log_vgpu_gsp_trace(gpu_id: u32, stage: u32, a: u32, b: u32) {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    if let Some(session) = pool.by_gpu_mut(gpu_id) {
+        if !session.pci.is_null() {
+            unsafe { nv_rs_gsp_log(session.pci, stage, a, b) };
+        }
+    }
 }
 
 pub fn has_session_for(gpu_id: u32) -> bool {
@@ -3817,6 +3944,39 @@ fn dispatch_gsp_rm_control_gfid(
             }
             NvStatus::OK
         }
+        0x2080_1118 if gfid > 0 => {
+            if params.len() < 24 {
+                return nv_rs_core::rmapi::status::INVALID_PARAM_STRUCT;
+            }
+            let gpa = rd_u64_le(params, 0x00);
+            let size = rd_u64_le(params, 0x08);
+            let addr_space = rd_u32_le(params, 0x10);
+            if size == 0 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let pdb_spa = if addr_space == 2 {
+                let Some(start_spa) = translate_vf_gpa_to_spa(session, host, ws, gfid, gpa) else {
+                    return nv_rs_core::rmapi::status::INVALID_ADDRESS;
+                };
+                let Some(end_gpa) = gpa.checked_add(size - 1) else {
+                    return nv_rs_core::rmapi::status::INVALID_ADDRESS;
+                };
+                if translate_vf_gpa_to_spa(session, host, ws, gfid, end_gpa).is_none() {
+                    return nv_rs_core::rmapi::status::INVALID_ADDRESS;
+                }
+                start_spa
+            } else {
+                gpa
+            };
+            if (gfid as usize) < MAX_VF_VMMU_GFIDS {
+                session.vf_vmmu_slots[gfid as usize].zombie_subctx_pdb = pdb_spa;
+                session.vf_vmmu_slots[gfid as usize].zombie_subctx_size = size;
+            }
+            NvStatus::OK
+        }
+        0x90f1_0106 if gfid > 0 => {
+            forward_vf_copy_server_reserved_pdes(session, host, ws, gfid, client, object, params)
+        }
         _ => {
             if has_embedded_user_ptr(cmd) || !nested.is_empty() {
                 return NvStatus::NOT_SUPPORTED;
@@ -3861,6 +4021,9 @@ fn dispatch_gsp_rm_control_gfid(
             }
             match send_gsp_rm_control_in_ws(session, host, ws, client, object, cmd, params.len()) {
                 Ok((st, rx_len)) => {
+                    if gfid > 0 && st != NvStatus::OK && st != NvStatus::NOT_SUPPORTED {
+                        unsafe { nv_rs_gsp_log(session.pci, 88, cmd, st.0) };
+                    }
                     if rx_len >= RM_CONTROL_HEADER_BYTES {
                         if let Ok((_hdr, out_p)) = RmControlHeader::decode(&ws.rx_payload[..rx_len])
                         {
@@ -3896,6 +4059,141 @@ fn dispatch_gsp_rm_control_gfid(
             }
         }
     }
+}
+
+#[inline(never)]
+fn forward_vf_copy_server_reserved_pdes(
+    session: &mut LiveGspSession,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    gfid: u32,
+    client: u32,
+    object: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    const COPY_PDES_BYTES: usize = 184;
+    if params.len() < COPY_PDES_BYTES {
+        return nv_rs_core::rmapi::status::INVALID_PARAM_STRUCT;
+    }
+    let base = RM_CONTROL_HEADER_BYTES;
+    let total = base.saturating_add(params.len());
+    if total > ws.tx_payload.len() || total > ws.rx_payload.len() {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+
+    // On VF (`IS_VIRTUAL_WITH_SRIOV` true, `IS_GSP_CLIENT` false), `gpu_vaspace.c:3518`
+    // skips allocating a temp `FERMI_VASPACE_A` and passes `hVASpace == 0` for the
+    // device-default VASpace; physical GSP-RM requires a real `0x90f1` (`index=3`) handle.
+    let (target_vas, tmp_h_device) = if object != 0 {
+        (object, None)
+    } else {
+        let Some(h_device) = session.find_vf_device(client) else {
+            return nv_rs_core::rmapi::status::OBJECT_NOT_FOUND;
+        };
+        let tmp_vas = if h_device == 0x7f00_0001 {
+            0x7f00_0002u32
+        } else {
+            0x7f00_0001u32
+        };
+        let mut va_params = [0u8; 56];
+        wr_u32_le(&mut va_params, 0, 3); // NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE
+        let alloc_st = forward_gsp_rm_alloc_raw(
+            session,
+            host,
+            ws,
+            client,
+            h_device,
+            tmp_vas,
+            0x90f1,
+            &mut va_params,
+        );
+        if alloc_st != NvStatus::OK {
+            unsafe { nv_rs_gsp_log(session.pci, 86, alloc_st.0, 0xdead_0081) };
+            return alloc_st;
+        }
+        (tmp_vas, Some(h_device))
+    };
+
+    copy_bytes_novec(&mut ws.tx_payload[base..total], params);
+    let count = (rd_u32_le(&ws.tx_payload, base + 0x20) as usize).min(6);
+    let mut xlat_ok = true;
+    for i in 0..count {
+        let off = base + 0x28 + i * 24;
+        let size = rd_u64_le(&ws.tx_payload, off + 0x08);
+        let aperture = rd_u32_le(&ws.tx_payload, off + 0x10);
+        if size != 0 && aperture == 1 {
+            let gpa = rd_u64_le(&ws.tx_payload, off);
+            if let Some(spa) = session.vf_vmmu_spa_for_gpa(gfid, gpa) {
+                wr_u64_le(&mut ws.tx_payload, off, spa);
+            } else {
+                xlat_ok = false;
+                break;
+            }
+        }
+    }
+    let pde3_spa = if xlat_ok && count > 0 && rd_u32_le(&ws.tx_payload, base + 0x28 + 0x10) == 1 {
+        rd_u64_le(&ws.tx_payload, base + 0x28)
+    } else {
+        0
+    };
+
+    let st = if !xlat_ok {
+        nv_rs_core::rmapi::status::INVALID_ADDRESS
+    } else {
+        match send_gsp_rm_control_in_ws(
+            session,
+            host,
+            ws,
+            client,
+            target_vas,
+            0x90f1_0106,
+            params.len(),
+        ) {
+            Ok((s, rx_len)) => {
+                if rx_len >= RM_CONTROL_HEADER_BYTES {
+                    if let Ok((_hdr, out_p)) = RmControlHeader::decode(&ws.rx_payload[..rx_len]) {
+                        copy_bytes_novec(params, out_p);
+                    }
+                }
+                s
+            }
+            Err(e) => e,
+        }
+    };
+
+    if let Some(h_device) = tmp_h_device {
+        let free_payload = FreePayload {
+            client,
+            parent: h_device,
+            object: target_vas,
+            status: 0,
+        };
+        if let Ok(n) = free_payload.encode(&mut ws.tx_payload) {
+            let _ = sysmem_rpc_call(
+                session.abi,
+                &mut session.queue,
+                &mut session.shared,
+                host,
+                &mut ws.scratch,
+                &mut ws.nvdm_buf,
+                func::FREE,
+                &ws.tx_payload[..n],
+                &mut ws.rx_payload,
+                FREE_PAYLOAD_BYTES,
+                GSP_RPC_POLL_ITERS,
+            );
+        }
+        if st == NvStatus::OK && pde3_spa != 0 {
+            session.record_device_default_vas(client, h_device, pde3_spa);
+        }
+    } else if st == NvStatus::OK && pde3_spa != 0 {
+        session.record_va_space(client, target_vas, pde3_spa);
+    }
+
+    if st != NvStatus::OK {
+        unsafe { nv_rs_gsp_log(session.pci, 88, 0x90f1_0106, st.0) };
+    }
+    st
 }
 
 #[inline(never)]
@@ -4216,11 +4514,21 @@ fn resolve_runlist_id(
 ) -> u32 {
     let idx = engine_type as usize;
     if !session.engine_runlists_loaded {
-        session.engine_runlists_loaded = true;
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(subdev) =
-            unsafe { crate::rmapi_node::lookup_first_subdevice(client, session.gpu_id) }
-        {
+        let target = unsafe { crate::rmapi_node::lookup_first_subdevice(client, session.gpu_id) }
+            .map(|subdev| (client, subdev))
+            .or_else(|| {
+                let ic = session.static_info_620.internal_client;
+                let isub = session.static_info_620.internal_subdevice;
+                if ic != 0 && isub != 0 {
+                    Some((ic, isub))
+                } else {
+                    None
+                }
+            });
+        #[cfg(nv_rs_edu_guest)]
+        let target: Option<(u32, u32)> = None;
+        if let Some((q_client, q_subdev)) = target {
             const DEVINFO_BYTES: usize = 3468;
             const ENTRY_STRIDE: usize = 108;
             let base = RM_CONTROL_HEADER_BYTES;
@@ -4232,23 +4540,34 @@ fn resolve_runlist_id(
                     session,
                     host,
                     ws,
-                    client,
-                    subdev,
+                    q_client,
+                    q_subdev,
                     0x2080_1112,
                     DEVINFO_BYTES,
                 ) {
                     Ok((NvStatus::OK, rx_len)) if rx_len >= base + 12 => {
+                        session.engine_runlists_loaded = true;
                         let num = (rd_u32_le(&ws.rx_payload, base + 4) as usize).min(32);
                         let b_more = ws.rx_payload[base + 8] != 0;
                         for e in 0..num {
                             let eoff = base + 12 + e * ENTRY_STRIDE;
-                            if eoff + 16 > rx_len {
+                            if eoff + 60 > rx_len {
                                 break;
                             }
                             let rm_eng = rd_u32_le(&ws.rx_payload, eoff + 8) as usize;
                             let rl = rd_u32_le(&ws.rx_payload, eoff + 12);
+                            let rl_pri = rd_u32_le(&ws.rx_payload, eoff + 44);
+                            let chram_pri = rd_u32_le(&ws.rx_payload, eoff + 56);
                             if rm_eng < MAX_RM_ENGINE_TYPES {
                                 session.engine_runlists[rm_eng] = rl;
+                            }
+                            if (rl as usize) < session.runlist_pri_bases.len() {
+                                if rl_pri != 0 {
+                                    session.runlist_pri_bases[rl as usize] = rl_pri;
+                                }
+                                if chram_pri != 0 {
+                                    session.chram_pri_bases[rl as usize] = chram_pri;
+                                }
                             }
                         }
                         if !b_more || num == 0 {
@@ -4613,6 +4932,8 @@ fn alloc_channel_gsp(
             client,
             handle: object,
             chid,
+            guest_chid: chid,
+            runlist_id: 0,
             engine_type: chan_eng_type,
             internal_grp_id,
             notif_index: 1,
@@ -4623,6 +4944,7 @@ fn alloc_channel_gsp(
             err_off,
             err_len,
             inst_vram,
+            userd_spa: 0,
             mthdbuf: mb_owned,
             mthdbuf_size: if mb_owned != 0 { mb_sz } else { 0 },
         });
@@ -4641,6 +4963,7 @@ fn forward_alloc_escape(
     session: &mut LiveGspSession,
     host: &mut GspPciHost,
     ws: &mut GspWorkspace,
+    gfid: u32,
     admin: bool,
     top: &mut [u8],
     params: &mut [u8],
@@ -4685,15 +5008,21 @@ fn forward_alloc_escape(
     }
     let st = forward_gsp_rm_alloc_raw(session, host, ws, client, parent, object, class, params);
     if st == NvStatus::OK && class == 0x90f1 {
-        let pde_st = setup_split_vas_after_alloc(session, host, ws, client, object, params);
-        if pde_st != NvStatus::OK {
-            return pde_st;
+        if gfid == 0 {
+            let pde_st = setup_split_vas_after_alloc(session, host, ws, client, object, params);
+            if pde_st != NvStatus::OK {
+                return pde_st;
+            }
         }
     } else if st == NvStatus::OK && class == 0x80 {
-        let pde_st =
-            setup_split_device_default_vas_after_alloc(session, host, ws, client, object, params);
-        if pde_st != NvStatus::OK {
-            return pde_st;
+        if gfid > 0 {
+            session.record_vf_device(client, object);
+        } else {
+            let pde_st =
+                setup_split_device_default_vas_after_alloc(session, host, ws, client, object, params);
+            if pde_st != NvStatus::OK {
+                return pde_st;
+            }
         }
     } else if st == NvStatus::OK && is_compute_class(class) {
         let chid = session
@@ -4796,7 +5125,7 @@ pub fn forward_escape_gfid(
         }
         0x2b if top.len() >= 0x20 => {
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
-            let st = forward_alloc_escape(session, &mut host, ws, admin, top, params);
+            let st = forward_alloc_escape(session, &mut host, ws, gfid, admin, top, params);
             wr_u32_le(top, status_off, st.0);
             Some(st)
         }
@@ -5082,6 +5411,164 @@ fn query_pf_ctrl_with_u32_in(
     }
 }
 
+#[inline(never)]
+fn populate_vgpu_intr_tables_from_kernel(
+    session: &mut LiveGspSession,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    client: u32,
+    subdev: u32,
+    sd: &mut [u8],
+    notif_count: usize,
+) {
+    const BASE: usize = RM_CONTROL_HEADER_BYTES;
+    const KTBL_SZ: usize = 0x850;
+    zero_bytes_novec(&mut ws.tx_payload[BASE..BASE + KTBL_SZ]);
+    let mut has_kernel_intr = false;
+    let mut max_notif_vec = 0u32;
+
+    if let Ok((NvStatus::OK, rx_len)) =
+        send_gsp_rm_control_in_ws(session, host, ws, client, subdev, 0x2080_0a5c, KTBL_SZ)
+    {
+        if rx_len >= BASE + KTBL_SZ {
+            has_kernel_intr = true;
+            copy_bytes_novec(
+                &mut sd[0x12648..0x12648 + 0x40],
+                &ws.rx_payload[BASE + 0x808..BASE + 0x848],
+            );
+            let table_len = (rd_u32_le(&ws.rx_payload, BASE) as usize).min(128);
+            let mut static_cnt = 0usize;
+            let mut has_doorbell = false;
+            let mut max_static_vec = 0u32;
+
+            for i in 0..table_len {
+                let eoff = BASE + 4 + i * 16;
+                let eng_idx = u16::from_le_bytes([ws.rx_payload[eoff], ws.rx_payload[eoff + 1]]);
+                let pmc_mask = rd_u32_le(&ws.rx_payload, eoff + 4);
+                let vec_stall = rd_u32_le(&ws.rx_payload, eoff + 8);
+                let vec_nonstall = rd_u32_le(&ws.rx_payload, eoff + 12);
+                let intr_type = match eng_idx {
+                    61 => 1,  // NV2080_INTR_TYPE_NON_REPLAYABLE_FAULT
+                    63 => 2,  // NV2080_INTR_TYPE_NON_REPLAYABLE_FAULT_ERROR
+                    64 => 3,  // NV2080_INTR_TYPE_INFO_FAULT
+                    59 => 4,  // NV2080_INTR_TYPE_REPLAYABLE_FAULT
+                    62 => 5,  // NV2080_INTR_TYPE_REPLAYABLE_FAULT_ERROR
+                    60 => 6,  // NV2080_INTR_TYPE_ACCESS_CNTR
+                    1 => 7,   // NV2080_INTR_TYPE_TMR
+                    73 => 8,  // NV2080_INTR_TYPE_CPU_DOORBELL
+                    160..=167 => 9 + u32::from(eng_idx - 160), // GR0..GR7_FECS_LOG
+                    _ => 0,
+                };
+                if intr_type != 0 && static_cnt < 32 {
+                    let v = if vec_stall < 256 {
+                        vec_stall
+                    } else if vec_nonstall < 256 {
+                        vec_nonstall
+                    } else {
+                        u32::MAX
+                    };
+                    if v < 256 && v > max_static_vec {
+                        max_static_vec = v;
+                    }
+                    if intr_type == 8 {
+                        has_doorbell = true;
+                    }
+                    let dst = 0xbca0 + 4 + static_cnt * 16;
+                    wr_u32_le(sd, dst, intr_type);
+                    wr_u32_le(sd, dst + 4, pmc_mask);
+                    wr_u32_le(sd, dst + 8, v);
+                    wr_u32_le(sd, dst + 12, v);
+                    static_cnt += 1;
+                }
+            }
+            if !has_doorbell && static_cnt < 32 {
+                let dst = 0xbca0 + 4 + static_cnt * 16;
+                wr_u32_le(sd, dst, 8);
+                wr_u32_le(sd, dst + 4, u32::MAX);
+                wr_u32_le(sd, dst + 8, 129);
+                wr_u32_le(sd, dst + 12, 129);
+                static_cnt += 1;
+            }
+            wr_u32_le(sd, 0xbca0, static_cnt as u32);
+            let raw_gin = rd_u32_le(&ws.rx_payload, BASE + 0x848);
+            let safe_gin = if raw_gin < 256 { raw_gin } else { 255 };
+            wr_u32_le(sd, 0xbca0 + 0x204, safe_gin);
+
+            // Resolve temporary `mc_eng` tags stored in `sd[0x1580 + 4 + k*8 + 4]`
+            // to actual `< 256` non-stall CPU leaf vectors from `0x2080_0a5c`.
+            for k in 0..notif_count {
+                let mc_eng = rd_u32_le(sd, 0x1580 + 4 + k * 8 + 4);
+                let mut found = u32::MAX;
+                for i in 0..table_len {
+                    let eoff = BASE + 4 + i * 16;
+                    let eng_idx =
+                        u32::from(u16::from_le_bytes([ws.rx_payload[eoff], ws.rx_payload[eoff + 1]]));
+                    if eng_idx == mc_eng {
+                        let vec_nonstall = rd_u32_le(&ws.rx_payload, eoff + 12);
+                        if vec_nonstall < 256 {
+                            found = vec_nonstall;
+                        }
+                        break;
+                    }
+                }
+                if found < 256 && found > max_notif_vec {
+                    max_notif_vec = found;
+                }
+                wr_u32_le(sd, 0x1580 + 4 + k * 8 + 4, found);
+            }
+            unsafe {
+                nv_rs_gsp_log(
+                    session.pci,
+                    91,
+                    ((static_cnt as u32) << 16) | (table_len as u32),
+                    (max_static_vec << 16) | (safe_gin & 0xffff),
+                );
+            }
+        }
+    }
+
+    if !has_kernel_intr {
+        let _ = query_pf_ctrl_into(
+            session,
+            host,
+            ws,
+            client,
+            subdev,
+            0x2080_170d,
+            &mut sd[0x1580..0x1580 + 0x804],
+        );
+        let _ = query_pf_ctrl_into(
+            session,
+            host,
+            ws,
+            client,
+            subdev,
+            0x2080_170e,
+            &mut sd[0xbca0..0xbca0 + 0x208],
+        );
+        let _ = query_pf_ctrl_into(
+            session,
+            host,
+            ws,
+            client,
+            subdev,
+            0x2080_170f,
+            &mut sd[0x12648..0x12648 + 0x40],
+        );
+        for k in 0..notif_count {
+            wr_u32_le(sd, 0x1580 + 4 + k * 8 + 4, u32::MAX);
+        }
+    }
+    unsafe {
+        nv_rs_gsp_log(
+            session.pci,
+            90,
+            rd_u32_le(sd, 0x1de0 + 0xd84),
+            (notif_count as u32) | ((max_notif_vec & 0xffff) << 16),
+        );
+    }
+}
+
 /// Populates the 620.73.04 `GET_STATIC_DATA` (77,500 B) and `GET_CONSOLIDATED_GR_STATIC_INFO`
 /// (134,512 B) wire blobs from the live PF `GspRpcSession` + VF profile overrides.
 #[inline(never)]
@@ -5182,24 +5669,6 @@ pub fn populate_vgpu_static_blobs(
         ws,
         client,
         subdev,
-        0x2080_170d,
-        &mut sd[0x1580..0x1580 + 0x804],
-    ); // MC_GET_ENGINE_NOTIFICATION_INTR_VECTORS
-    let _ = query_pf_ctrl_into(
-        session,
-        &mut host,
-        ws,
-        client,
-        subdev,
-        0x2080_170e,
-        &mut sd[0xbca0..0xbca0 + 0x208],
-    ); // MC_GET_STATIC_INTR_TABLE
-    let _ = query_pf_ctrl_into(
-        session,
-        &mut host,
-        ws,
-        client,
-        subdev,
         0x2080_01b0,
         &mut sd[0xbfc0..0xbfc0 + 0x504],
     ); // GPU_GET_CONSTRUCTED_FALCON_INFO
@@ -5221,15 +5690,6 @@ pub fn populate_vgpu_static_blobs(
         0x2080_0a1c,
         &mut sd[0x124d8..0x124d8 + 0x28],
     ); // INTERNAL_MEMSYS_GET_STATIC_CONFIG
-    let _ = query_pf_ctrl_into(
-        session,
-        &mut host,
-        ws,
-        client,
-        subdev,
-        0x2080_170f,
-        &mut sd[0x12648..0x12648 + 0x40],
-    ); // MC_GET_INTR_CATEGORY_SUBTREE_MAP
 
     // CE_GET_ALL_CAPS (0x20802a0a): SDK has present(4B) + capsTbl[32][4](128B);
     // wire v2E_0A has ceCaps[32](128B) at +0x00, present(4B) at +0x80.
@@ -5290,7 +5750,7 @@ pub fn populate_vgpu_static_blobs(
         for e in 0..num_entries {
             let eoff = dst_off + 4 + e * 108;
             let nv2080_eng = rd_u32_le(sd, eoff + 8);
-            let intr_vec = rd_u32_le(sd, eoff + 28);
+            let mc_eng = rd_u32_le(sd, eoff + 32);
             if (nv2080_eng as usize) < 256 {
                 eng_mask[(nv2080_eng as usize) >> 6] |= 1u64 << ((nv2080_eng as usize) & 63);
             }
@@ -5304,7 +5764,8 @@ pub fn populate_vgpu_static_blobs(
                 }
                 if !dup {
                     wr_u32_le(sd, 0x1580 + 4 + notif_count * 8, nv2080_eng);
-                    wr_u32_le(sd, 0x1580 + 4 + notif_count * 8 + 4, intr_vec);
+                    // Temporarily tag with `mc_eng`; resolved below from `0x2080_0a5c`.
+                    wr_u32_le(sd, 0x1580 + 4 + notif_count * 8 + 4, mc_eng);
                     notif_count += 1;
                 }
             }
@@ -5316,14 +5777,15 @@ pub fn populate_vgpu_static_blobs(
     if notif_count > 0 {
         wr_u32_le(sd, 0x1580, notif_count as u32);
     }
-    unsafe {
-        nv_rs_gsp_log(
-            session.pci,
-            90,
-            rd_u32_le(sd, 0x1de0 + 0xd84),
-            notif_count as u32,
-        )
-    };
+    populate_vgpu_intr_tables_from_kernel(
+        session,
+        &mut host,
+        ws,
+        client,
+        subdev,
+        sd,
+        notif_count,
+    );
 
     // NV2080_CTRL_GPU_GET_GID_INFO_PARAMS_v03_00 (off=0x1008, size=0x10c)
     wr_u32_le(sd, 0x1008, 0);
@@ -5373,7 +5835,24 @@ pub fn populate_vgpu_static_blobs(
     sd[sd_off + 0x149] = 1; // bPerRunlistChannelRamEnabled
     sd[sd_off + 0x14a] = 0; // bAtsSupported
     sd[sd_off + 0x14b] = 1; // bPerSubCtxheaderSupported
-    wr_u32_le(sd, sd_off + 0x158, 1); // ceFaultMethodBufferDepth
+    let fault_mthdbuf_bytes = {
+        const BASE: usize = RM_CONTROL_HEADER_BYTES;
+        let mut sz = 0x1000u32;
+        zero_bytes_novec(&mut ws.tx_payload[BASE..BASE + 4]);
+        if let Ok((NvStatus::OK, rx_len)) =
+            send_gsp_rm_control_in_ws(session, &mut host, ws, client, subdev, 0x2080_2a08, 4)
+        {
+            if rx_len >= BASE + 4 {
+                let queried = rd_u32_le(&ws.rx_payload, BASE);
+                if queried >= 0x1000 {
+                    sz = (queried + 0xfff) & !0xfff;
+                }
+            }
+        }
+        unsafe { nv_rs_gsp_log(session.pci, 92, sz, 0) };
+        sz
+    };
+    wr_u32_le(sd, sd_off + 0x158, fault_mthdbuf_bytes); // ceFaultMethodBufferDepth
                                       // grCapsBits[23] from NV0080_CTRL_CMD_GR_GET_CAPS_V2 (0x00801109, 48 bytes on dev)
     {
         const BASE: usize = RM_CONTROL_HEADER_BYTES;
@@ -5398,7 +5877,11 @@ pub fn populate_vgpu_static_blobs(
 
     // VGPU_STATIC_PROPERTIES_v29_03 (off=0x1dc0, size=0x20)
     wr_u32_le(sd, 0x1dc0 + 0x08, 64); // channelCount
-    let (vmmu_seg, _) = read_hw_vmmu_cfg0(&mut host, session.static_info_620.vmmu_segment_size);
+    let (vmmu_seg, _) = read_hw_vmmu_cfg0(
+        &mut host,
+        session.family,
+        session.static_info_620.vmmu_segment_size,
+    );
     wr_u64_le(sd, 0x1dc0 + 0x10, vmmu_seg);
     wr_u32_le(sd, 0x1dc0 + 0x18, 2); // firstAsyncCEIdx
 
@@ -5457,14 +5940,20 @@ pub fn populate_vgpu_static_blobs(
 }
 
 #[inline(never)]
-fn read_hw_vmmu_cfg0(host: &mut GspPciHost, static_seg_sz: u64) -> (u64, u32) {
-    if let Ok(cfg0) = host.read32(REG_PFB_PRI_MMU_VMMU_CFG0) {
+fn read_hw_vmmu_cfg0(host: &mut GspPciHost, family: ArchFamily, static_seg_sz: u64) -> (u64, u32) {
+    let cfg0_reg = vmmu_cfg0_reg(family);
+    if let Ok(cfg0) = host.read32(cfg0_reg) {
         if cfg0 != 0xffff_ffff
             && (cfg0 & 0xfff0_0000) != 0xbadf_0000
             && (cfg0 & 0xfff0_0000) != 0xbad0_0000
         {
             let seg_code = cfg0 & 0x7;
-            let segs_per_gfid = (cfg0 >> 16) & 0xffff;
+            let segs_per_gfid = if vmmu_uses_turing_regs(family) {
+                // `gsp_ga10x.bin` (`0x1319d48`): `srliw a0, cfg0, 22`
+                cfg0 >> 22
+            } else {
+                (cfg0 >> 16) & 0xffff
+            };
             if seg_code <= 5 && segs_per_gfid != 0 {
                 let hw_seg_sz = (32u64 * 1024 * 1024) << seg_code;
                 return (hw_seg_sz, segs_per_gfid);
@@ -5476,7 +5965,7 @@ fn read_hw_vmmu_cfg0(host: &mut GspPciHost, static_seg_sz: u64) -> (u64, u32) {
     } else {
         VMMU_DEFAULT_SEG_BYTES
     };
-    (fallback, 1024)
+    (fallback, 512)
 }
 
 #[inline(never)]
@@ -5571,6 +6060,89 @@ fn forward_gsp_rm_alloc_in_ws(
     }
 }
 
+#[inline(never)]
+fn dump_bootload_timeout_diag(
+    session: &mut LiveGspSession,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    plugin_heap: u64,
+) {
+    let pci = session.pci;
+    let r_cpuctl = host.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL).unwrap_or(0);
+    let f_cpuctl = host.read32(0x0011_0100).unwrap_or(0);
+    let mb0 = host.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0).unwrap_or(0);
+    let mb1 = host.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX1).unwrap_or(0);
+    let irqstat = host.read32(0x0011_0008).unwrap_or(0);
+    let br_ret = host.read32(0x0011_165c).unwrap_or(0);
+    let priv_err = host.read32(0x0011_141c).unwrap_or(0);
+    let uflush = host.read32(UFLUSH_FB_FLUSH_REG).unwrap_or(0);
+    let cmdq_h = host.read32(NV_PGSP_QUEUE_HEAD_0).unwrap_or(0);
+    let cmdq_t = host
+        .read32(nv_rs_core::gpu::gsp_rpc::NV_PGSP_CMDQ_TAIL_0)
+        .unwrap_or(0);
+    let msgq_h = host
+        .read32(nv_rs_core::gpu::gsp_rpc::NV_PGSP_MSGQ_HEAD_0)
+        .unwrap_or(0);
+    let msgq_t = host
+        .read32(nv_rs_core::gpu::gsp_rpc::NV_PGSP_MSGQ_TAIL_0)
+        .unwrap_or(0);
+    let ctrl_ver = host_pramin_read32(host, plugin_heap + 0x1000);
+    let ctrl_seq = host_pramin_read32(host, plugin_heap + 0x1008);
+    let resp_recv = host_pramin_read32(host, plugin_heap + 0x2000);
+    let resp_proc = host_pramin_read32(host, plugin_heap + 0x2004);
+    let init_log_put = host_pramin_read32(host, plugin_heap + 0x1_0000);
+    let vgpu_log_put = host_pramin_read32(host, plugin_heap + 0x1_4000);
+    let kern_log_put = host_pramin_read32(host, plugin_heap + 0x1_8000);
+    unsafe {
+        nv_rs_gsp_log(pci, 130, r_cpuctl, f_cpuctl);
+        nv_rs_gsp_log(pci, 131, mb0, mb1);
+        nv_rs_gsp_log(pci, 132, irqstat, br_ret);
+        nv_rs_gsp_log(pci, 133, priv_err, uflush);
+        nv_rs_gsp_log(pci, 134, (cmdq_h << 16) | (cmdq_t & 0xffff), (msgq_h << 16) | (msgq_t & 0xffff));
+        nv_rs_gsp_log(pci, 135, ctrl_ver, ctrl_seq);
+        nv_rs_gsp_log(pci, 136, resp_recv, resp_proc);
+        nv_rs_gsp_log(pci, 137, init_log_put, (vgpu_log_put << 16) | (kern_log_put & 0xffff));
+    }
+    if let Some(ref mut dma) = session.dma {
+        if let Some(ref b) = session.logrm_dma {
+            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut ws.rx_payload, 102);
+        }
+        if let Some(ref b) = session.logkrnl_dma {
+            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut ws.rx_payload, 103);
+        }
+        if let Some(ref b) = session.loginit_dma {
+            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut ws.rx_payload, 104);
+        }
+        if let Some(ref b) = session.logintr_dma {
+            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut ws.rx_payload, 105);
+        }
+        if let Some(ref b) = session.logdbg_dma {
+            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut ws.rx_payload, 108);
+        }
+        if let Some(ref b) = session.logroot_dma {
+            let sz = if session.abi == GspAbiVersion::R620 {
+                LIBOS3_SMALL_LOG_BYTES
+            } else {
+                LIBOS_LOG_BUFFER_BYTES
+            };
+            dump_libos_log_tail(pci, dma, b, sz, &mut ws.rx_payload, 109);
+        }
+        if let Some(ref b) = session.logrmon_dma {
+            dump_libos_log_tail(pci, dma, b, LIBOS3_SMALL_LOG_BYTES, &mut ws.rx_payload, 110);
+        }
+        if let Some(ref b) = session.oom_report_dma {
+            let o0 = b.read_u32(dma, 0);
+            let o1 = b.read_u32(dma, 4);
+            unsafe { nv_rs_gsp_log(pci, 138, o0, o1) };
+        }
+        if let Some(ref b) = session.crash_report_dma {
+            let c0 = b.read_u32(dma, 0);
+            let c1 = b.read_u32(dma, 4);
+            unsafe { nv_rs_gsp_log(pci, 139, c0, c1) };
+        }
+    }
+}
+
 /// Provisions SR-IOV VMMU segment mappings in PF hardware / GSP-RM for `gfid`.
 #[inline(never)]
 pub fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
@@ -5589,10 +6161,11 @@ pub fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
     }
 
     let ws = unsafe { &mut *session.workspace };
+    let family = session.family;
     let mut host = GspPciHost::with_ws(session.pci, ws);
     let (seg_sz, segs_per_gfid) =
-        read_hw_vmmu_cfg0(&mut host, session.static_info_620.vmmu_segment_size);
-    let dwords_per_gfid = (segs_per_gfid / 32).clamp(1, 32);
+        read_hw_vmmu_cfg0(&mut host, family, session.static_info_620.vmmu_segment_size);
+    let dwords_per_gfid = segs_per_gfid.div_ceil(32).clamp(1, 32);
 
     let plugin_heap_bytes: u64 = 0x400_0000;
     let vf_bytes = vram_bytes.div_ceil(seg_sz) * seg_sz;
@@ -5632,8 +6205,82 @@ pub fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
 
     let pde3 = session.static_info_620.bar1_pde_base;
 
+    // Program hardware SR-IOV VMMU registers (`0x0010_0ed0` / `0x001f_0000` on Turing/Ampere/Ada,
+    // `0x001f_a5d0` / `0x001f_0000` / `0x001f_4000` on Hopper/Blackwell/Rubin) when CPU-accessible.
+    let hyp_ctl_reg = vmmu_hypervisor_ctl_reg(family);
+    let hyp_ctl = host.read32(hyp_ctl_reg).unwrap_or(0);
+    let hyp_enable_bits = if vmmu_uses_turing_regs(family) {
+        0x101u32 // bit 0 + bit 8 (`0x1319d70` in `gsp_ga10x.bin`)
+    } else {
+        0x1u32
+    };
+    if (hyp_ctl & hyp_enable_bits) != hyp_enable_bits
+        && hyp_ctl != u32::MAX
+        && (hyp_ctl & 0xfff0_0000) != 0xbadf_0000
+        && (hyp_ctl & 0xfff0_0000) != 0xbad0_0000
+    {
+        let _ = host.write32(hyp_ctl_reg, hyp_ctl | hyp_enable_bits);
+    }
+    let hyp_ctl_post = host.read32(hyp_ctl_reg).unwrap_or(0);
+    let end_seg = start_seg + n_segs;
+    let first_dw = start_seg >> 5;
+    let last_dw = (end_seg - 1) >> 5;
+    let mut before_lo = 0u32;
+    let mut after_lo = 0u32;
+    for dw_idx in first_dw..=last_dw {
+        if dw_idx >= dwords_per_gfid {
+            break;
+        }
+        let lo = if dw_idx == first_dw { start_seg & 31 } else { 0 };
+        let hi = if dw_idx == last_dw {
+            (end_seg - 1) & 31
+        } else {
+            31
+        };
+        let bits = hi - lo + 1;
+        let word_mask = if bits == 32 {
+            u32::MAX
+        } else {
+            ((1u32 << bits) - 1) << lo
+        };
+        let slot_dw = gfid * dwords_per_gfid + dw_idx;
+        let tbl_reg = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + slot_dw * 4;
+        let cur_tbl = host.read32(tbl_reg).unwrap_or(0);
+        let _ = host.write32(tbl_reg, cur_tbl | word_mask);
+        if !vmmu_uses_turing_regs(family) {
+            let val_reg = REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + slot_dw * 4;
+            let valid_cur = host.read32(val_reg).unwrap_or(0xffff_ffff);
+            if (valid_cur & word_mask) != word_mask && (valid_cur & 0xfff0_0000) != 0xbadf_0000 {
+                let _ = host.write32(val_reg, valid_cur | word_mask);
+            }
+        }
+        let post_tbl = host.read32(tbl_reg).unwrap_or(0);
+        if dw_idx == first_dw {
+            before_lo = cur_tbl;
+            after_lo = post_tbl;
+        }
+    }
+    host_flush_bus(&mut host);
+    host_flush_tlb_ga102_all(&mut host);
+    if pde3 != 0 {
+        host_flush_tlb_ga102(&mut host, pde3);
+    }
+    unsafe {
+        nv_rs_gsp_log(session.pci, 101, before_lo, after_lo);
+        nv_rs_gsp_log(session.pci, 102, hyp_ctl, hyp_ctl_post);
+        nv_rs_gsp_log(
+            session.pci,
+            103,
+            (dwords_per_gfid << 16) | (start_seg & 0xffff),
+            (n_segs << 16) | ((seg_sz >> 20) as u32 & 0xffff),
+        );
+    }
+
     let mut plugin_bootloaded = false;
-    if session.abi == GspAbiVersion::R620 {
+    // 620.73.04 `gsp_ga10x.bin` only initializes the libos PRNG vtable (`0x4182728`) for
+    // `NV_PMC_BOOT_42` arch >= 0x18 (AD10x+); on GA10x (0x17) `BOOTLOAD_GSP_VGPU_PLUGIN_TASK`
+    // traps on `ebreak` inside `vgpu.elf` partition loader (`0x19aea7a -> 0x193954c`).
+    if session.abi == GspAbiVersion::R620 && !matches!(session.family, ArchFamily::Ampere) {
         let p = ws.pci_info;
         let first_off = if p.sriov_first_vf_offset != 0 {
             p.sriov_first_vf_offset
@@ -5701,15 +6348,16 @@ pub fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
                 if pde3 != 0 {
                     host_flush_tlb_ga102(&mut host, pde3);
                 }
-            } else if let Some(ref mut dma) = session.dma {
-                if let Some(ref b) = session.logrm_dma {
-                    dump_libos_log_tail(session.pci, dma, b, &mut ws.rx_payload, 102);
-                }
-                if let Some(ref b) = session.logkrnl_dma {
-                    dump_libos_log_tail(session.pci, dma, b, &mut ws.rx_payload, 103);
+            } else {
+                unsafe { nv_rs_gsp_log(session.pci, 101, st_boot, (plugin_heap >> 12) as u32) };
+                dump_bootload_timeout_diag(session, &mut host, ws, plugin_heap);
+                if st_boot == 0x65 {
+                    return false;
                 }
             }
-            unsafe { nv_rs_gsp_log(session.pci, 101, st_boot, (plugin_heap >> 12) as u32) };
+            if st_boot == 0 {
+                unsafe { nv_rs_gsp_log(session.pci, 101, st_boot, (plugin_heap >> 12) as u32) };
+            }
         }
     }
     let client = session.static_info_620.internal_client;
@@ -5757,6 +6405,8 @@ pub fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
         seg_sz,
         start_seg,
         n_segs,
+        zombie_subctx_pdb: 0,
+        zombie_subctx_size: 0,
     };
 
     true
@@ -5834,8 +6484,8 @@ pub fn unprovision_vf_vmmu(gpu_id: u32, gfid: u32) -> bool {
         }
         if slot.n_segs > 0 {
             let (_, segs_per_gfid) =
-                read_hw_vmmu_cfg0(&mut host, session.static_info_620.vmmu_segment_size);
-            let dwords_per_gfid = (segs_per_gfid / 32).clamp(1, 32);
+                read_hw_vmmu_cfg0(&mut host, session.family, session.static_info_620.vmmu_segment_size);
+            let dwords_per_gfid = segs_per_gfid.div_ceil(32).clamp(1, 32);
             let end_seg = slot.start_seg + slot.n_segs;
             let first_dw = slot.start_seg >> 5;
             let last_dw = (end_seg - 1) >> 5;
@@ -5859,11 +6509,13 @@ pub fn unprovision_vf_vmmu(gpu_id: u32, gfid: u32) -> bool {
                 } else {
                     ((1u32 << bits) - 1) << lo
                 };
-                let tbl_reg = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + (gfid * 32 + dw_idx) * 4;
+                let tbl_reg =
+                    REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + (gfid * dwords_per_gfid + dw_idx) * 4;
                 let cur_tbl = host.read32(tbl_reg).unwrap_or(0);
                 let _ = host.write32(tbl_reg, cur_tbl & !word_mask);
             }
             host_flush_bus(&mut host);
+            host_flush_tlb_ga102_all(&mut host);
             let pde3 = session.static_info_620.bar1_pde_base;
             if pde3 != 0 {
                 host_flush_tlb_ga102(&mut host, pde3);
@@ -5989,6 +6641,7 @@ pub fn vf_alloc_channel_dma_gsp(
     device: u32,
     channel: u32,
     class: u32,
+    guest_chid: u32,
     params_v1f_04: &[u8],
 ) -> Option<(NvStatus, u32)> {
     if params_v1f_04.len() < 0xd8 {
@@ -6044,6 +6697,14 @@ pub fn vf_alloc_channel_dma_gsp(
     let mut err_is_video = false;
     let mut err_phys = 0u64;
 
+    let raw_eng_type = rd_u32_le(params_v1f_04, 0x30);
+    let chan_eng_type = if raw_eng_type != 0 {
+        raw_eng_type
+    } else {
+        tsg_opt.map_or(1, |t| t.engine_type)
+    };
+    let pf_runlist = resolve_runlist_id(session, &mut host, ws, client, chan_eng_type);
+
     const SDK_LEN: usize = 376;
     let base = RM_ALLOC_HEADER_BYTES;
     if base + SDK_LEN > ws.tx_payload.len() {
@@ -6051,6 +6712,8 @@ pub fn vf_alloc_channel_dma_gsp(
     }
     zero_bytes_novec(&mut ws.tx_payload[base..base + SDK_LEN]);
 
+    let mut inst_spa = 0u64;
+    let mut userd_spa = 0u64;
     for (idx, &(src_off, dst_off)) in desc_map.iter().enumerate() {
         let raw_base = rd_u64_le(params_v1f_04, src_off);
         let sz = rd_u64_le(params_v1f_04, src_off + 8);
@@ -6064,6 +6727,12 @@ pub fn vf_alloc_channel_dma_gsp(
         } else {
             raw_base
         };
+        if idx == 0 && sz != 0 {
+            inst_spa = translated;
+        }
+        if idx == 1 && sz != 0 && as_type == 2 {
+            userd_spa = translated;
+        }
         if idx == 4 && sz != 0 {
             err_is_video = as_type == 2;
             err_phys = translated;
@@ -6078,6 +6747,7 @@ pub fn vf_alloc_channel_dma_gsp(
         let Some(inst_vram) = session.alloc_vram(0x1000, 0x1000) else {
             return Some((nv_rs_core::rmapi::status::NO_MEMORY, 0));
         };
+        inst_spa = inst_vram;
         host_pramin_zero(&mut host, inst_vram, 0x1000);
         host_flush_bus(&mut host);
         wr_u64_le(&mut ws.tx_payload, base + 152, inst_vram);
@@ -6122,13 +6792,7 @@ pub fn vf_alloc_channel_dma_gsp(
     let h_vaspace = rd_u32_le(params_v1f_04, 0x1c);
     let h_userd = rd_u32_le(params_v1f_04, 0x20);
     let userd_off = rd_u64_le(params_v1f_04, 0x28);
-    let raw_eng_type = rd_u32_le(params_v1f_04, 0x30);
     let subdev_id = rd_u32_le(params_v1f_04, 0x9c);
-    let chan_eng_type = if raw_eng_type != 0 {
-        raw_eng_type
-    } else {
-        tsg_opt.map_or(1, |t| t.engine_type)
-    };
 
     let chid_mask = (1 << 11) | (1 << 21) | (0x1ff << 12) | (0x7 << 8);
     let new_flags = (in_flags & !chid_mask)
@@ -6180,6 +6844,8 @@ pub fn vf_alloc_channel_dma_gsp(
             client,
             handle: channel,
             chid,
+            guest_chid,
+            runlist_id: pf_runlist,
             engine_type: chan_eng_type,
             internal_grp_id,
             notif_index: 1,
@@ -6189,13 +6855,258 @@ pub fn vf_alloc_channel_dma_gsp(
             err_tok_or_phys: err_phys,
             err_off: 0,
             err_len,
-            inst_vram: 0,
+            inst_vram: inst_spa,
+            userd_spa,
             mthdbuf: 0,
             mthdbuf_size: 0,
         });
     }
-    unsafe { nv_rs_gsp_log(session.pci, 87, st.0, chid) };
+        unsafe {
+        nv_rs_gsp_log(session.pci, 87, st.0, chid);
+        nv_rs_gsp_log(session.pci, 75, (pf_runlist << 16) | chid, guest_chid);
+        nv_rs_gsp_log(
+            session.pci,
+            81,
+            rd_u64_le(params_v1f_04, 0x68) as u32,
+            userd_spa as u32,
+        );
+        nv_rs_gsp_log(
+            session.pci,
+            82,
+            rd_u64_le(params_v1f_04, 0x38) as u32,
+            inst_spa as u32,
+        );
+        nv_rs_gsp_log(
+            session.pci,
+            83,
+            gpfifo_off as u32,
+            (gpfifo_off >> 32) as u32,
+        );
+    }
     Some((st, chid))
+}
+
+/// Translates a VF `VF_USERMODE_DOORBELL` (`0x30090`) token from `(guest_runlist, guest_chid)`
+/// to the PF's `(pf_runlist, pf_chid)` and rings PF `NV_USERMODE` (`0x00bb_0090`).
+#[inline(never)]
+pub fn ring_vf_doorbell(gpu_id: u32, gfid: u32, guest_token: u32) -> bool {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(gpu_id) else {
+        return false;
+    };
+    if !session.active || session.pci.is_null() || session.workspace.is_null() {
+        return false;
+    }
+    let guest_chid = guest_token & 0xfff;
+    let guest_runlist = (guest_token >> 16) & 0x7f;
+    let matched = session
+        .channels
+        .iter()
+        .find(|c| {
+            c.client != 0
+                && c.err_gfid == gfid
+                && c.guest_chid == guest_chid
+                && c.runlist_id == guest_runlist
+        })
+        .or_else(|| {
+            session
+                .channels
+                .iter()
+                .find(|c| c.client != 0 && c.err_gfid == gfid && c.guest_chid == guest_chid)
+        })
+        .copied();
+    let Some(ch) = matched else {
+        unsafe { nv_rs_gsp_log(session.pci, 74, guest_token, 0xdead_0001) };
+        return false;
+    };
+    let rl_idx = ch.runlist_id as usize;
+    let chram_base = if rl_idx < session.chram_pri_bases.len() {
+        session.chram_pri_bases[rl_idx]
+    } else {
+        0
+    };
+    let _rl_pri = if rl_idx < session.runlist_pri_bases.len() {
+        session.runlist_pri_bases[rl_idx]
+    } else {
+        0
+    };
+    let mut chram_pre = 0u32;
+    if chram_base != 0 {
+        let _ = unsafe {
+            nv_rs_pci_read32(
+                session.pci,
+                u64::from(chram_base) + u64::from(ch.chid) * 4,
+                &mut chram_pre,
+            )
+        };
+    }
+    let pf_token = ((ch.runlist_id & 0x7f) << 16) | (ch.chid & 0xfff);
+    let doorbell_reg = if matches!(session.family, ArchFamily::Volta) {
+        0x0081_0090u64
+    } else {
+        0x00bb_0090u64
+    };
+    let rc = unsafe { nv_rs_pci_write32(session.pci, doorbell_reg, pf_token) };
+    unsafe { nv_rs_os_busy_us(5_000) };
+    let mut chram_post = 0u32;
+    if chram_base != 0 {
+        let _ = unsafe {
+            nv_rs_pci_read32(
+                session.pci,
+                u64::from(chram_base) + u64::from(ch.chid) * 4,
+                &mut chram_post,
+            )
+        };
+    }
+    let ws = unsafe { &mut *session.workspace };
+    let mut host = GspPciHost::with_ws(session.pci, ws);
+    let (userd_get, userd_put) = if ch.userd_spa != 0 {
+        (
+            host_pramin_read32(&mut host, ch.userd_spa + 0x88),
+            host_pramin_read32(&mut host, ch.userd_spa + 0x8c),
+        )
+    } else {
+        (0xdead_beef, 0xdead_beef)
+    };
+    let (
+        inst_pdb_lo,
+        inst_gp_put,
+        inst_userd_lo,
+        inst_userd_hi,
+        inst_gp_base_lo,
+        inst_gp_base_hi,
+        inst_userd_get,
+        inst_userd_put,
+    ) = if ch.inst_vram != 0 {
+        let u_lo = host_pramin_read32(&mut host, ch.inst_vram + 0x08);
+        let u_hi = host_pramin_read32(&mut host, ch.inst_vram + 0x0c);
+        let inst_userd_pa = ((u64::from(u_hi & 0xff) << 32) | u64::from(u_lo & !0xffu32)) << 8 >> 8;
+        let (ug, up) = if inst_userd_pa != 0 {
+            (
+                host_pramin_read32(&mut host, inst_userd_pa + 0x88),
+                host_pramin_read32(&mut host, inst_userd_pa + 0x8c),
+            )
+        } else {
+            (0xdead_beef, 0xdead_beef)
+        };
+        (
+            host_pramin_read32(&mut host, ch.inst_vram + 0x200),
+            host_pramin_read32(&mut host, ch.inst_vram + 0x00),
+            u_lo,
+            u_hi,
+            host_pramin_read32(&mut host, ch.inst_vram + 0x48),
+            host_pramin_read32(&mut host, ch.inst_vram + 0x4c),
+            ug,
+            up,
+        )
+    } else {
+        (
+            0xdead_beef,
+            0xdead_beef,
+            0xdead_beef,
+            0xdead_beef,
+            0xdead_beef,
+            0xdead_beef,
+            0xdead_beef,
+            0xdead_beef,
+        )
+    };
+    let fault_put0 = host.read32(0x0010_0e30).unwrap_or(0xdead_beef);
+    let fault_status = host.read32(0x0010_0e60).unwrap_or(0xdead_beef);
+    let fault_lo = host.read32(0x0010_0e24).unwrap_or(0);
+    let fault_hi = host.read32(0x0010_0e28).unwrap_or(0);
+    let fault_addr_lo = host.read32(0x0010_0e4c).unwrap_or(0);
+    let fault_addr_hi = host.read32(0x0010_0e50).unwrap_or(0);
+    let fault_inst_lo = host.read32(0x0010_0e54).unwrap_or(0);
+    let fault_info = host.read32(0x0010_0e5c).unwrap_or(0);
+    let mmu_inv_pf = host.read32(0x0010_0cbc).unwrap_or(0xdead_beef);
+    let mmu_inv_vf0 = host.read32(0x00b8_30b0).unwrap_or(0xdead_beef);
+    let rl_base_lo = host.read32(_rl_pri + 0x80).unwrap_or(0);
+    let rl_base_hi = host.read32(_rl_pri + 0x84).unwrap_or(0);
+    let rl_submit = host.read32(_rl_pri + 0x88).unwrap_or(0);
+    let rl_info = host.read32(_rl_pri + 0x8c).unwrap_or(0);
+    unsafe {
+        nv_rs_gsp_log(session.pci, 60, rl_base_lo, rl_base_hi);
+        nv_rs_gsp_log(session.pci, 61, rl_submit, rl_info);
+    }
+    if rl_base_lo != 0 {
+        // Check NV_RUNLIST_SUBMIT_BASE_LO (bits 31:12 or 31:10? Let's log raw & read 4KB at (rl_base & !0xfff))
+        let rl_pa = (u64::from(rl_base_hi & 0xff) << 32) | u64::from(rl_base_lo & !0xfffu32);
+        let n_ent = (rl_submit & 0xff).min(16);
+        for idx in 0..u64::from(n_ent) {
+            let e0 = host_pramin_read32(&mut host, rl_pa + idx * 16 + 0);
+            let e1 = host_pramin_read32(&mut host, rl_pa + idx * 16 + 4);
+            let e2 = host_pramin_read32(&mut host, rl_pa + idx * 16 + 8);
+            let e3 = host_pramin_read32(&mut host, rl_pa + idx * 16 + 12);
+            unsafe {
+                nv_rs_gsp_log(session.pci, 62, e0, e1);
+                nv_rs_gsp_log(session.pci, 63, e2, e3);
+            }
+        }
+    }
+    unsafe {
+        nv_rs_gsp_log(session.pci, 68, fault_lo, fault_hi);
+    }
+    if fault_put0 != 0 && (fault_lo & 0x7) == 1 {
+        let fbuf_pa = (u64::from(fault_hi) << 32) | u64::from(fault_lo & !0xfffu32);
+        for w in 0..4u64 {
+            let w_a = host_pramin_read32(&mut host, fbuf_pa + w * 8);
+            let w_b = host_pramin_read32(&mut host, fbuf_pa + w * 8 + 4);
+            unsafe { nv_rs_gsp_log(session.pci, 60 + w as u32, w_a, w_b) };
+        }
+    }
+    let pdb_spa = u64::from(inst_pdb_lo & !0xfffu32) | ((u64::from(host_pramin_read32(&mut host, ch.inst_vram + 0x204)) & 0xff) << 32);
+    if pdb_spa != 0 {
+        let pde0 = host_pramin_read32(&mut host, pdb_spa);
+        let pde1 = host_pramin_read32(&mut host, pdb_spa + 4);
+        let pde2 = host_pramin_read32(&mut host, pdb_spa + 8);
+        let pde3 = host_pramin_read32(&mut host, pdb_spa + 12);
+        unsafe {
+            nv_rs_gsp_log(session.pci, 64, pde0, pde1);
+            nv_rs_gsp_log(session.pci, 65, pde2, pde3);
+            nv_rs_gsp_log(session.pci, 66, fault_addr_lo, fault_addr_hi);
+            nv_rs_gsp_log(session.pci, 69, fault_inst_lo, fault_info);
+        }
+    }
+    unsafe {
+        nv_rs_gsp_log(session.pci, 74, guest_token, pf_token);
+        nv_rs_gsp_log(session.pci, 76, chram_pre, chram_post);
+        nv_rs_gsp_log(session.pci, 79, userd_get, userd_put);
+        nv_rs_gsp_log(session.pci, 80, inst_pdb_lo, inst_gp_put);
+        nv_rs_gsp_log(session.pci, 84, inst_userd_lo, inst_userd_hi);
+        nv_rs_gsp_log(session.pci, 85, inst_gp_base_lo, inst_gp_base_hi);
+        nv_rs_gsp_log(session.pci, 86, fault_put0, fault_status);
+        nv_rs_gsp_log(session.pci, 77, mmu_inv_pf, mmu_inv_vf0);
+        nv_rs_gsp_log(session.pci, 78, inst_userd_get, inst_userd_put);
+    }
+    rc == 0
+}
+
+/// Flushes hardware MMU TLB for a VF `INVALIDATE_TLB` (`0xc8`) RPC (`rpc_invalidate_tlb_v23_03`).
+#[inline(never)]
+pub fn vf_invalidate_tlb_gsp(
+    gpu_id: u32,
+    gfid: u32,
+    pdb_gpa: u64,
+    reg_val: u32,
+) -> Option<NvStatus> {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let session = pool.by_gpu_mut(gpu_id)?;
+    if !session.active || session.pci.is_null() || session.workspace.is_null() {
+        return None;
+    }
+    let ws = unsafe { &mut *session.workspace };
+    let mut host = GspPciHost::with_ws(session.pci, ws);
+    let all_pdb = (reg_val & 0x2) != 0 || pdb_gpa == 0;
+    if all_pdb {
+        host_flush_tlb_ga102_all(&mut host);
+    } else if let Some(pdb_spa) = translate_vf_gpa_to_spa(session, &mut host, ws, gfid, pdb_gpa) {
+        host_flush_tlb_ga102(&mut host, pdb_spa);
+    } else {
+        host_flush_tlb_ga102_all(&mut host);
+    }
+    unsafe { nv_rs_gsp_log(session.pci, 67, pdb_gpa as u32, reg_val) };
+    Some(NvStatus::OK)
 }
 
 /// Forwards a VF `IDLE_CHANNELS` (`0x16`, `rpc_idle_channels_v03_00`) RPC to PF GSP-RM.
@@ -7857,16 +8768,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
             let mut bar1_blk = 0u32;
             let _ = unsafe { nv_rs_pci_read32(pci, 0x1704, &mut bar1_blk) };
-            let mut vmmu_plm = 0u32;
+            let mut fbhub_cfg0 = 0u32;
             let mut hyp_ctl = 0u32;
             let mut vmmu_cfg0 = 0u32;
             let mut vmmu_t0 = 0u32;
-            let mut vmmu_v0 = 0u32;
-            let _ = unsafe { nv_rs_pci_read32(pci, 0x001f_aa48, &mut vmmu_plm) };
-            let _ = unsafe { nv_rs_pci_read32(pci, 0x001f_a5d0, &mut hyp_ctl) };
-            let _ = unsafe { nv_rs_pci_read32(pci, 0x001f_a5f8, &mut vmmu_cfg0) };
-            let _ = unsafe { nv_rs_pci_read32(pci, 0x001f_0000, &mut vmmu_t0) };
-            let _ = unsafe { nv_rs_pci_read32(pci, 0x001f_4000, &mut vmmu_v0) };
+            let mut vmmu_t1 = 0u32;
+            let _ = unsafe { nv_rs_pci_read32(pci, u64::from(REG_PFB_FBHUB_VMMU_CFG0_TU102), &mut fbhub_cfg0) };
+            let _ = unsafe { nv_rs_pci_read32(pci, u64::from(vmmu_hypervisor_ctl_reg(family)), &mut hyp_ctl) };
+            let _ = unsafe { nv_rs_pci_read32(pci, u64::from(vmmu_cfg0_reg(family)), &mut vmmu_cfg0) };
+            let _ = unsafe { nv_rs_pci_read32(pci, u64::from(REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE), &mut vmmu_t0) };
+            let _ = unsafe { nv_rs_pci_read32(pci, u64::from(REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 0x20), &mut vmmu_t1) };
             unsafe {
                 nv_rs_gsp_log(pci, 85, bar1_blk, (video_end >> 20) as u32);
                 nv_rs_gsp_log(
@@ -7875,9 +8786,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     session.static_info_620.sriov_max_gfid,
                     (session.static_info_620.vmmu_segment_size >> 20) as u32,
                 );
-                nv_rs_gsp_log(pci, 96, vmmu_plm, hyp_ctl);
+                nv_rs_gsp_log(pci, 96, fbhub_cfg0, hyp_ctl);
                 nv_rs_gsp_log(pci, 97, vmmu_cfg0, vmmu_t0);
-                nv_rs_gsp_log(pci, 98, vmmu_v0, ws.as_mut().pci_info.sriov_total_vfs);
+                nv_rs_gsp_log(pci, 98, vmmu_t1, ws.as_mut().pci_info.sriov_total_vfs);
                 nv_rs_gsp_log(
                     pci,
                     99,
