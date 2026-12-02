@@ -272,6 +272,27 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 			nv_vdev->bar3_len = 0;
 	}
 
+	{
+		u16 cmd = 0;
+		u32 b1 = 0xdeadbeefU, b3 = 0xdeadbeefU, b0_0 = 0xdeadbeefU;
+		void __iomem *b1_io = NULL;
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (nv_vdev->bar0_io)
+			b0_0 = ioread32(nv_vdev->bar0_io + 0);
+		if (nv_vdev->bar3_io)
+			b3 = ioread32(nv_vdev->bar3_io + 0);
+		if (pci_resource_len(pdev, 1) >= 4096) {
+			b1_io = ioremap(pci_resource_start(pdev, 1), 4096);
+			if (b1_io) {
+				b1 = ioread32(b1_io);
+				iounmap(b1_io);
+			}
+		}
+		dev_info(&pdev->dev,
+			 "open_probe cmd=0x%04x boot0=0x%08x bar1[0]=0x%08x bar3[0]=0x%08x\n",
+			 cmd, b0_0, b1, b3);
+	}
+
 	ret = nv_rs_vfio_reattach_mediator(nv_vdev);
 	if (ret < 0) {
 		if (nv_vdev->bar3_io) {

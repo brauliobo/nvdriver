@@ -44,7 +44,13 @@ MODULE_PARM_DESC(sriov_unhide_msix,
 		 "Clear config dword 0x41c bit 29 (NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP) on matched GA10x PF");
 
 static bool sriov_reveal_armed;
-module_param_call(sriov_reveal_armed, NULL, param_get_bool, &sriov_reveal_armed, 0444);
+static int nv_rs_sriov_armed_set(const char *val, const struct kernel_param *kp)
+{
+	(void)val;
+	(void)kp;
+	return -EPERM;
+}
+module_param_call(sriov_reveal_armed, nv_rs_sriov_armed_set, param_get_bool, &sriov_reveal_armed, 0444);
 MODULE_PARM_DESC(sriov_reveal_armed,
 		 "Read-only status: Y when GA10x SR-IOV ftrace reveal hooks are armed");
 

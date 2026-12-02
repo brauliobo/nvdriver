@@ -738,17 +738,24 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
             .and_then(|()| session.bar0_write32(offset + 4, (val >> 32) as u32, &mut backend)),
         _ => Err(EINVAL),
     };
-    if session.setup_complete != prev_setup {
+    if session.setup_complete != prev_setup || offset == 0x0000_0f48 {
         let hw_b2 = backend.hw_bar0_read32(0x0000_0f48).unwrap_or(0xdead_beef);
         let hw_bs = backend.hw_bar0_read32(0x0000_0f50).unwrap_or(0xdead_beef);
+        let mut probe = [0u8; 8];
+        let fb_rc = backend.read_guest_fbmem(0, &mut probe).err().unwrap_or(0);
+        let w0 = u32::from_le_bytes([probe[0], probe[1], probe[2], probe[3]]);
+        let w1 = u32::from_le_bytes([probe[4], probe[5], probe[6], probe[7]]);
         unsafe {
-            nv_rs_vgpu_log_event(
-                1,
-                u32::from(session.setup_complete),
-                session.msg_buf_aperture as u32,
-                session.msg_buf_bar2_offset as u32,
-            );
+            if session.setup_complete != prev_setup {
+                nv_rs_vgpu_log_event(
+                    1,
+                    u32::from(session.setup_complete),
+                    session.msg_buf_aperture as u32,
+                    session.msg_buf_bar2_offset as u32,
+                );
+            }
             nv_rs_vgpu_log_event(5, session.bar2_block, hw_b2, hw_bs);
+            nv_rs_vgpu_log_event(6, fb_rc as u32, w0, w1);
         }
     }
     if session.stats.rpc_calls != prev_rpc_calls && session.stats.last_rpc_result != 0 {

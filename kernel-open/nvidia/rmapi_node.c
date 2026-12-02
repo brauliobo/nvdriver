@@ -1480,7 +1480,38 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (step == 1)
         goto copy_top;
-    if (length) {
+    if (request.command == 0x41 && request.size >= 0x38 && length == 0) {
+        u32 num_ch = *(const u32 *)(top + 12);
+        u32 fl = *(const u32 *)(top + 40);
+        if (((fl >> 4) & 0xf) == 0 && num_ch > 0) {
+            u64 u_clients, u_devices, u_channels;
+            size_t arr_bytes;
+            if (num_ch > 256) {
+                *(u32 *)(top + 48) = NV_RS_STATUS_INVALID_ARGUMENT;
+                result = 0;
+                goto copy_top;
+            }
+            arr_bytes = (size_t)num_ch * sizeof(u32);
+            length = arr_bytes * 3;
+            params = kvmalloc(length, GFP_KERNEL);
+            if (!params) {
+                result = -ENOMEM;
+                goto out;
+            }
+            u_clients = *(const u64 *)(top + 16);
+            u_devices = *(const u64 *)(top + 24);
+            u_channels = *(const u64 *)(top + 32);
+            if (!u_clients || !u_devices || !u_channels ||
+                copy_from_user(params, u64_to_user_ptr(u_clients), arr_bytes) ||
+                copy_from_user(params + arr_bytes, u64_to_user_ptr(u_devices), arr_bytes) ||
+                copy_from_user(params + arr_bytes * 2, u64_to_user_ptr(u_channels), arr_bytes)) {
+                result = nv_rs_rmapi_copy_fault(request.command, top, request.size, false);
+                length = 0;
+                goto copy_top;
+            }
+        }
+    }
+    if (length && address) {
         params = kvmalloc(length, GFP_KERNEL);
         if (!params) {
             result = -ENOMEM;
@@ -1558,7 +1589,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len))
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
-    if (length && copy_to_user(u64_to_user_ptr(address), params, length))
+    if (address && length && copy_to_user(u64_to_user_ptr(address), params, length))
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
 copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. */

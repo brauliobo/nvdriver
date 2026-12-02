@@ -31,11 +31,12 @@
       8
     ]
   ],
-  "object_sha256": "38cf499b9011e5194e36909cc461d9a2c742f3835dabe78405a0cee6719f4159",
+  "object_sha256": "68a2a342cf33dbe888ffaf87d8fae7408b7774614acd79041e603686d6d8e5b4",
   "undefined_symbols": [
     "                 U nv_rs_clock_store_alloc",
     "                 U nv_rs_clock_store_free",
-    "                 U nv_rs_clock_store_process_context"
+    "                 U nv_rs_clock_store_process_context",
+    "                 U __x86_return_thunk"
   ],
   "scope": "Compile-only actual ArchitectureRegistry<32> get/create/cache ownership, final-storage constructor, reads, external-reference preflight and cleanup under unchanged utils.mk production flags. Five real retained typed wrappers, no memcpy/memset threshold overrides. No module loading/GPU access. Fixed per-function stack check is not a full call-chain bound.",
   "required_entrypoints": [

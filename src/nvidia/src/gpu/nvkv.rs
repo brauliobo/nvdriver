@@ -22,6 +22,42 @@ pub mod cmd {
     pub const EXEC_HS_BINARY: u32 = 0x0001_0003;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    pub const BOOTLOAD_GSP_VGPU_PLUGIN_TASK: u32 = 0x0002_0020;
+    pub const SHUTDOWN_GSP_VGPU_PLUGIN_TASK: u32 = 0x0002_0021;
+    pub const CLEANUP_GSP_VGPU_PLUGIN_RESOURCES: u32 = 0x0002_0023;
+}
+
+/// `NVGMC_VGPU_BOOTLOAD_*` NVKV keys (`gmcapi_vgpu.h`).
+pub mod vgpu_bootload_key {
+    pub const DBDF: u16 = 0x0001;
+    pub const GFID: u16 = 0x0002;
+    pub const VGPU_TYPE: u16 = 0x0003;
+    pub const VM_PID: u16 = 0x0004;
+    pub const SWIZZ_ID: u16 = 0x0005;
+    pub const NUM_CHANNELS: u16 = 0x0006;
+    pub const NUM_PLUGIN_CHANNELS: u16 = 0x0007;
+    pub const GUEST_FB_SEGMENT_COUNT: u16 = 0x0008;
+    pub const OPTIONS: u16 = 0x1000;
+    pub const CHANNEL_MAPPING: u16 = 0x1001;
+    pub const GUEST_FB_SEGMENT_PHYS_ADDR_LIST: u16 = 0x1002;
+    pub const GUEST_FB_SEGMENT_LENGTH_LIST: u16 = 0x1003;
+    pub const PLUGIN_HEAP_MEMORY_PHYS_ADDR: u16 = 0x1004;
+    pub const PLUGIN_HEAP_MEMORY_LENGTH: u16 = 0x1005;
+    pub const CTRL_BUFF_OFFSET: u16 = 0x1006;
+    pub const INIT_TASK_LOG_BUFF_OFFSET: u16 = 0x1007;
+    pub const INIT_TASK_LOG_BUFF_SIZE: u16 = 0x1008;
+    pub const VGPU_TASK_LOG_BUFF_OFFSET: u16 = 0x1009;
+    pub const VGPU_TASK_LOG_BUFF_SIZE: u16 = 0x100a;
+    pub const KERNEL_LOG_BUFF_OFFSET: u16 = 0x100b;
+    pub const KERNEL_LOG_BUFF_SIZE: u16 = 0x100c;
+    pub const MIG_RM_HEAP_MEMORY_PHYS_ADDR: u16 = 0x100d;
+    pub const MIG_RM_HEAP_MEMORY_LENGTH: u16 = 0x100e;
+}
+
+/// Bit positions for `NVGMC_VGPU_BOOTLOAD_OPTIONS` (`gmcapi_vgpu.h`).
+pub mod vgpu_bootload_options {
+    pub const DEVICE_PROFILING_ENABLED: u64 = 1 << 0;
+    pub const DISABLE_DEFAULT_SMC_EXEC_PART_RESTORE: u64 = 1 << 1;
 }
 
 /// `GmcApiGspSuspendParams.flags` (`gmcapi_gsp.h`).
@@ -574,7 +610,8 @@ impl R620SystemInfo {
             si_key::DEFAULT_TIMEOUT_US_VGPU,
             &[1_800_000, 4_000_000, 30_000_000],
         )?;
-        w.set_seq32(0, si_key::HYPERVISOR_TYPE, &[0, 0])?;
+        let hypervisor_type = if self.sriov_total_vfs > 0 { 3 } else { 4 }; // OS_HYPERVISOR_KVM (3) on vGPU host, OS_HYPERVISOR_UNKNOWN (4) otherwise
+        w.set_seq32(0, si_key::HYPERVISOR_TYPE, &[hypervisor_type, 0])?;
         w.set_seq32(
             0,
             si_key::VF_TOTAL_VFS,
@@ -589,7 +626,12 @@ impl R620SystemInfo {
         w.set_imm32(0, si_key::GRID_BUILD_CSP, 0)?;
 
         let pcie_flags = (1u64 << 1) | (1u64 << 2); // FLR_SUPPORTED | 64B_BAR0_SUPPORTED
-        let platform_flags = if self.is_primary { 1u64 << 2 } else { 0 };
+        let platform_flags = (if self.is_primary { 1u64 << 2 } else { 0 })
+            | (if self.sriov_total_vfs > 0 {
+                1u64 << 3 // NVGMC_SI_PLATFORM_FLAGS_IS_GRID_BUILD
+            } else {
+                0
+            });
         let feature_flags = (1u64 << 8) | (1u64 << 4); // DEFAULT_CHANNEL_INTERLEAVED_SCHED | CLOCK_BOOST_SUPPORTED
         let vf_flags = self.sriov_vf_flags;
         w.set_seq64(
@@ -625,6 +667,7 @@ impl R620SystemInfo {
         emit_dword(b"RMSetClientRMAllocatedCtxBuffer", 0)?;
         if self.sriov_total_vfs > 0 {
             emit_dword(b"RMSetSriovMode", 1)?;
+            emit_dword(b"RmEnableVgpuGspSingleVmMode", 1)?;
         }
 
         Ok(w.bytes_written())
