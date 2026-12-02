@@ -512,6 +512,12 @@ pub struct R620SystemInfo {
     pub enable_dyn_bar1_p2p: bool,
     pub unpriv_profiling: bool,
     pub disable_ecc: bool,
+    pub sriov_total_vfs: u32,
+    pub sriov_first_vf_offset: u32,
+    pub sriov_vf_flags: u64,
+    pub vf_first_bar0: u64,
+    pub vf_first_bar1: u64,
+    pub vf_first_bar2: u64,
 }
 
 impl R620SystemInfo {
@@ -569,15 +575,23 @@ impl R620SystemInfo {
             &[1_800_000, 4_000_000, 30_000_000],
         )?;
         w.set_seq32(0, si_key::HYPERVISOR_TYPE, &[0, 0])?;
-        w.set_seq32(0, si_key::VF_TOTAL_VFS, &[0, 0])?;
-        w.set_seq64(0, si_key::VF_FIRST_BAR0_ADDRESS, &[0, 0, 0])?;
+        w.set_seq32(
+            0,
+            si_key::VF_TOTAL_VFS,
+            &[self.sriov_total_vfs, self.sriov_first_vf_offset],
+        )?;
+        w.set_seq64(
+            0,
+            si_key::VF_FIRST_BAR0_ADDRESS,
+            &[self.vf_first_bar0, self.vf_first_bar1, self.vf_first_bar2],
+        )?;
         w.set_seq64(0, si_key::SYS_TIMER_OFFSET_NS, &[0])?;
         w.set_imm32(0, si_key::GRID_BUILD_CSP, 0)?;
 
         let pcie_flags = (1u64 << 1) | (1u64 << 2); // FLR_SUPPORTED | 64B_BAR0_SUPPORTED
         let platform_flags = if self.is_primary { 1u64 << 2 } else { 0 };
         let feature_flags = (1u64 << 8) | (1u64 << 4); // DEFAULT_CHANNEL_INTERLEAVED_SCHED | CLOCK_BOOST_SUPPORTED
-        let vf_flags = 0u64;
+        let vf_flags = self.sriov_vf_flags;
         w.set_seq64(
             0,
             si_key::PCIE_FLAGS,
@@ -609,6 +623,9 @@ impl R620SystemInfo {
         // Let GSP-RM allocate and promote GR global and per-context buffers itself
         // instead of requiring CPU-RM NV2080_CTRL_CMD_GPU_PROMOTE_CTX before GR object alloc.
         emit_dword(b"RMSetClientRMAllocatedCtxBuffer", 0)?;
+        if self.sriov_total_vfs > 0 {
+            emit_dword(b"RMSetSriovMode", 1)?;
+        }
 
         Ok(w.bytes_written())
     }
@@ -913,6 +930,12 @@ mod tests {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: false,
+            sriov_total_vfs: 0,
+            sriov_first_vf_offset: 0,
+            sriov_vf_flags: 0,
+            vf_first_bar0: 0,
+            vf_first_bar1: 0,
+            vf_first_bar2: 0,
         };
         let mut tx = vec![0u8; 4096];
         let n = si.encode_nvkv(&mut tx).unwrap();

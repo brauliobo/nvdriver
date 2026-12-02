@@ -5,9 +5,9 @@ Boots the host kernel with a minimal busybox initramfs and read-only virtio-9p-p
 shares of host /usr (providing stock nvidia.ko, firmware, nvidia-smi, vulkaninfo,
 vkmark, eglinfo, glmark2, and glibc/Vulkan/EGL/GBM libraries) plus a cached vkpeak binary.
 
-Uses `-cpu host,kvm=off` so `bIsHVMGuest == FALSE` in nvidia-open 620.73.04's
-`rm_is_vgpu_supported_device()` and `/lib/firmware/nvidia/<ver>/` remains accessible
-over 9p via `/lib -> /usr/lib`.
+Uses `-cpu host` so KVM CPUID is visible (`bIsHVMGuest == TRUE` in nvidia-open 620.73.04's
+`rm_get_is_gsp_capable_vgpu()`, which sets `request_firmware = FALSE` for vGPU-GSP VFs)
+and `/lib/firmware/nvidia/<ver>/` remains accessible over 9p via `/lib -> /usr/lib`.
 """
 from __future__ import annotations
 
@@ -1154,7 +1154,7 @@ def main() -> int:
         "-machine",
         "q35,accel=kvm",
         "-cpu",
-        "host,kvm=off",
+        "host",
         "-smp",
         str(args.smp),
         "-m",

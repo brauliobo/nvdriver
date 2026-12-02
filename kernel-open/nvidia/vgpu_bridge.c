@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/printk.h>
 #include "vgpu_bridge.h"
 
 extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
@@ -27,7 +28,12 @@ void *nv_rs_vgpu_kvzalloc(size_t size);
 void nv_rs_vgpu_kvfree(void *ptr);
 int nv_rs_vgpu_cb_dma_read(void *ctx_ptr, u64 gpa, u8 *dst, size_t len);
 int nv_rs_vgpu_cb_dma_write(void *ctx_ptr, u64 gpa, const u8 *src, size_t len);
+int nv_rs_vgpu_cb_fbmem_read(void *ctx_ptr, u64 bar2_off, u8 *dst, size_t len);
+int nv_rs_vgpu_cb_fbmem_write(void *ctx_ptr, u64 bar2_off, const u8 *src, size_t len);
+int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx_ptr, u64 offset, u32 *val_out);
+int nv_rs_vgpu_cb_hw_bar0_write32(void *ctx_ptr, u64 offset, u32 val);
 void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector);
+void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c);
 
 struct nv_rs_vgpu_cb_ctx {
 	struct nv_rs_vgpu_host_callbacks ops;
@@ -67,12 +73,54 @@ int nv_rs_vgpu_cb_dma_write(void *ctx_ptr, u64 gpa, const u8 *src, size_t len)
 	return ctx->ops.write_guest_dma(ctx->opaque, gpa, src, len);
 }
 
+int nv_rs_vgpu_cb_fbmem_read(void *ctx_ptr, u64 bar2_off, u8 *dst, size_t len)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (!ctx || !ctx->ops.read_guest_fbmem)
+		return -ENODEV;
+	return ctx->ops.read_guest_fbmem(ctx->opaque, bar2_off, dst, len);
+}
+
+int nv_rs_vgpu_cb_fbmem_write(void *ctx_ptr, u64 bar2_off, const u8 *src, size_t len)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (!ctx || !ctx->ops.write_guest_fbmem)
+		return -ENODEV;
+	return ctx->ops.write_guest_fbmem(ctx->opaque, bar2_off, src, len);
+}
+
+int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx_ptr, u64 offset, u32 *val_out)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (!ctx || !ctx->ops.hw_bar0_read32 || !val_out)
+		return -ENODEV;
+	return ctx->ops.hw_bar0_read32(ctx->opaque, offset, val_out);
+}
+
+int nv_rs_vgpu_cb_hw_bar0_write32(void *ctx_ptr, u64 offset, u32 val)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
+
+	if (!ctx || !ctx->ops.hw_bar0_write32)
+		return -ENODEV;
+	return ctx->ops.hw_bar0_write32(ctx->opaque, offset, val);
+}
+
 void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx = ctx_ptr;
 
 	if (ctx && ctx->ops.inject_irq)
 		ctx->ops.inject_irq(ctx->opaque, vector);
+}
+
+void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c)
+{
+	pr_info_ratelimited("nvidia_rs: vgpu tag=%u a=0x%x b=0x%x c=0x%x\n",
+			    tag, a, b, c);
 }
 
 int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,

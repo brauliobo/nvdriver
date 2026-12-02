@@ -33,7 +33,9 @@ pub const VGPU_GSP_CTRL_BUF_V2_VERSION: u32 = 2;
 pub const VGPU_GSP_CTRL_BUF_SIZE_V1: usize = 4096;
 pub const VGPU_GSP_RESPONSE_BUF_SIZE_V1: usize = 4096;
 pub const VGPU_GSP_DEFAULT_MSG_BUF_SIZE: usize = 128 * 1024;
-pub const VGPU_MAX_RPC_FRAME_BYTES: usize = 4096;
+pub const VGPU_MAX_RPC_FRAME_BYTES: usize = VGPU_GSP_DEFAULT_MSG_BUF_SIZE;
+pub const VGPU_STATIC_DATA_BYTES: usize = 77_500;
+pub const VGPU_GR_STATIC_INFO_BYTES: usize = 134_512;
 
 /// `NV_VGPU_GSP_CAPS_*` bits in `requestedGspCaps` / `enabledGspCaps` (`dev_vgpu.h:392-400`).
 pub const NV_VGPU_GSP_CAPS_DEBUG_BUFF_SUPPORTED: u32 = 1 << 0;
@@ -99,6 +101,21 @@ pub mod bar0_reg {
     pub const VF_DOORBELL: u64 = 0x0000_2200;
     pub const VF_TIMER: u64 = 0x0000_2300;
 
+    pub const VF_MMU_FAULT_BUFFER_LO_0: u64 = 0x0000_3000;
+    pub const VF_MMU_FAULT_BUFFER_HI_0: u64 = 0x0000_3004;
+    pub const VF_MMU_FAULT_BUFFER_GET_0: u64 = 0x0000_3008;
+    pub const VF_MMU_FAULT_BUFFER_PUT_0: u64 = 0x0000_300c;
+    pub const VF_MMU_FAULT_BUFFER_SIZE_0: u64 = 0x0000_3010;
+    pub const VF_MMU_FAULT_BUFFER_LO_1: u64 = 0x0000_3020;
+    pub const VF_MMU_FAULT_BUFFER_HI_1: u64 = 0x0000_3024;
+    pub const VF_MMU_FAULT_BUFFER_GET_1: u64 = 0x0000_3028;
+    pub const VF_MMU_FAULT_BUFFER_PUT_1: u64 = 0x0000_302c;
+    pub const VF_MMU_FAULT_BUFFER_SIZE_1: u64 = 0x0000_3030;
+    pub const VF_MMU_FAULT_ADDR_LO: u64 = 0x0000_3080;
+    pub const VF_MMU_FAULT_ADDR_HI: u64 = 0x0000_3084;
+    pub const VF_MMU_FAULT_INST_LO: u64 = 0x0000_3088;
+    pub const VF_MMU_FAULT_INST_HI: u64 = 0x0000_308c;
+    pub const VF_MMU_FAULT_INFO: u64 = 0x0000_3090;
     pub const VF_MMU_INVALIDATE_PDB: u64 = 0x0000_30a0;
     pub const VF_MMU_INVALIDATE_UPPER_PDB: u64 = 0x0000_30a4;
     pub const VF_MMU_INVALIDATE: u64 = 0x0000_30b0;
@@ -586,6 +603,16 @@ impl VgpuStaticProfile {
 pub trait VgpuHostBackend {
     fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32>;
     fn write_guest_mem(&mut self, gpa: u64, src: &[u8]) -> Result<(), i32>;
+    fn read_guest_fbmem(&mut self, _bar2_off: u64, _dst: &mut [u8]) -> Result<(), i32> {
+        Err(-19)
+    }
+    fn write_guest_fbmem(&mut self, _bar2_off: u64, _src: &[u8]) -> Result<(), i32> {
+        Err(-19)
+    }
+    fn hw_bar0_read32(&mut self, _offset: u64) -> Option<u32> {
+        None
+    }
+    fn hw_bar0_write32(&mut self, _offset: u64, _val: u32) {}
     fn inject_irq(&mut self, vector: u32);
 
     fn set_guest_system_info(&mut self, _vgx_major: u32, _vgx_minor: u32, _os_type: u32) -> u32 {
@@ -736,11 +763,18 @@ pub struct VgpuSession {
     pub intr_top_en: u32,
     pub intr_leaf_en: [u32; 8],
     pub intr_leaf_pending: [u32; 8],
+    pub mmu_fault_lo: [u32; 2],
+    pub mmu_fault_hi: [u32; 2],
+    pub mmu_fault_get: [u32; 2],
+    pub mmu_fault_put: [u32; 2],
+    pub mmu_fault_size: [u32; 2],
     pub mmu_invalidate_pdb: u32,
     pub mmu_invalidate_upper_pdb: u32,
     pub ctrl_buf_gpa: Option<u64>,
     pub response_buf_gpa: Option<u64>,
     pub msg_buf_gpa: Option<u64>,
+    pub msg_buf_aperture: VgpuBufAperture,
+    pub msg_buf_bar2_offset: u64,
     pub msg_buf_bytes: usize,
     pub shared_mem_gpa: Option<u64>,
     pub event_buf_gpa: Option<u64>,
@@ -749,6 +783,8 @@ pub struct VgpuSession {
     pub guest_os_type: u32,
     pub timer_ns: u64,
     pub setup_complete: bool,
+    pub hide_vf_on_first_boot1_read: bool,
+    boot1_probe_read_done: bool,
     pub stats: VgpuSessionStats,
     /// Single scratch frame buffer (4 KiB max) kept in the session struct so stack frames
     /// stay far below `tools/check_kernel_module.py`'s 1,024-byte kernel limit.
@@ -763,6 +799,8 @@ impl VgpuSession {
         self.negotiated_vgx_major = VGX_MAJOR_VERSION_NUMBER_620;
         self.negotiated_vgx_minor = VGX_MINOR_VERSION_NUMBER_620;
         self.timer_ns = 0x0000_0001_0000_0000;
+        self.hide_vf_on_first_boot1_read = true;
+        self.boot1_probe_read_done = false;
     }
 
     pub const fn new(gfid: u32, profile: VgpuStaticProfile) -> Self {
@@ -775,11 +813,18 @@ impl VgpuSession {
             intr_top_en: 0,
             intr_leaf_en: [0u32; 8],
             intr_leaf_pending: [0u32; 8],
+            mmu_fault_lo: [0u32; 2],
+            mmu_fault_hi: [0u32; 2],
+            mmu_fault_get: [0u32; 2],
+            mmu_fault_put: [0u32; 2],
+            mmu_fault_size: [0u32; 2],
             mmu_invalidate_pdb: 0,
             mmu_invalidate_upper_pdb: 0,
             ctrl_buf_gpa: None,
             response_buf_gpa: None,
             msg_buf_gpa: None,
+            msg_buf_aperture: VgpuBufAperture::Invalid,
+            msg_buf_bar2_offset: 0,
             msg_buf_bytes: 0,
             shared_mem_gpa: None,
             event_buf_gpa: None,
@@ -788,6 +833,8 @@ impl VgpuSession {
             guest_os_type: 0,
             timer_ns: 0x0000_0001_0000_0000,
             setup_complete: false,
+            hide_vf_on_first_boot1_read: false,
+            boot1_probe_read_done: false,
             stats: VgpuSessionStats {
                 setup_handshakes: 0,
                 rpc_calls: 0,
@@ -812,7 +859,14 @@ impl VgpuSession {
     pub fn bar0_read32(&mut self, offset: u64) -> u32 {
         match offset {
             bar0_reg::PMC_BOOT_0 => self.profile.boot0,
-            bar0_reg::PMC_BOOT_1 => self.profile.boot1,
+            bar0_reg::PMC_BOOT_1 => {
+                if self.hide_vf_on_first_boot1_read && !self.boot1_probe_read_done {
+                    self.boot1_probe_read_done = true;
+                    0
+                } else {
+                    self.profile.boot1
+                }
+            }
             bar0_reg::PMC_BOOT_42 => self.profile.boot42,
             bar0_reg::VF_BAR1_BLOCK => self.bar1_block,
             bar0_reg::VF_BAR2_BLOCK => self.bar2_block,
@@ -859,6 +913,21 @@ impl VgpuSession {
                 self.timer_ns = self.timer_ns.wrapping_add(1024);
                 (self.timer_ns >> 10) as u32
             }
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => self.mmu_fault_lo[0],
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_0 => self.mmu_fault_hi[0],
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_0 => self.mmu_fault_get[0],
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_0 => self.mmu_fault_put[0],
+            bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_0 => self.mmu_fault_size[0],
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_1 => self.mmu_fault_lo[1],
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_1 => self.mmu_fault_hi[1],
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_1 => self.mmu_fault_get[1],
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_1 => self.mmu_fault_put[1],
+            bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_1 => self.mmu_fault_size[1],
+            bar0_reg::VF_MMU_FAULT_ADDR_LO
+            | bar0_reg::VF_MMU_FAULT_ADDR_HI
+            | bar0_reg::VF_MMU_FAULT_INST_LO
+            | bar0_reg::VF_MMU_FAULT_INST_HI
+            | bar0_reg::VF_MMU_FAULT_INFO => 0,
             bar0_reg::VF_MMU_INVALIDATE_PDB => self.mmu_invalidate_pdb,
             bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => self.mmu_invalidate_upper_pdb,
             bar0_reg::VF_MMU_INVALIDATE => 0,
@@ -872,6 +941,28 @@ impl VgpuSession {
         }
     }
 
+    /// Handles a trapped VF BAR0 read, forwarding hardware BAR/MMU status registers when attached.
+    pub fn bar0_read32_with_backend<B: VgpuHostBackend>(
+        &mut self,
+        offset: u64,
+        backend: &mut B,
+    ) -> u32 {
+        match offset {
+            bar0_reg::VF_BAR1_BLOCK
+            | bar0_reg::VF_BAR2_BLOCK
+            | bar0_reg::VF_BIND_STATUS
+            | bar0_reg::VF_MMU_INVALIDATE_PDB
+            | bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB
+            | bar0_reg::VF_MMU_INVALIDATE => {
+                if let Some(hw) = backend.hw_bar0_read32(offset) {
+                    return hw;
+                }
+            }
+            _ => {}
+        }
+        self.bar0_read32(offset)
+    }
+
     /// Handles a trapped VF BAR0 32-bit write, triggering setup / RPC / HWS on doorbell writes.
     pub fn bar0_write32<B: VgpuHostBackend>(
         &mut self,
@@ -880,9 +971,17 @@ impl VgpuSession {
         backend: &mut B,
     ) -> Result<(), i32> {
         match offset {
-            bar0_reg::VF_BAR1_BLOCK => self.bar1_block = val,
-            bar0_reg::VF_BAR2_BLOCK => self.bar2_block = val,
-            bar0_reg::VF_L2_SYSMEM_INVALIDATE | bar0_reg::VF_L2_PEERMEM_INVALIDATE => {}
+            bar0_reg::VF_BAR1_BLOCK => {
+                self.bar1_block = val;
+                backend.hw_bar0_write32(offset, val);
+            }
+            bar0_reg::VF_BAR2_BLOCK => {
+                self.bar2_block = val;
+                backend.hw_bar0_write32(offset, val);
+            }
+            bar0_reg::VF_L2_SYSMEM_INVALIDATE | bar0_reg::VF_L2_PEERMEM_INVALIDATE => {
+                backend.hw_bar0_write32(offset, val);
+            }
             bar0_reg::VF_CPU_INTR_TOP_EN_SET => self.intr_top_en |= val,
             bar0_reg::VF_CPU_INTR_TOP_EN_CLEAR => self.intr_top_en &= !val,
             o if (bar0_reg::VF_CPU_INTR_LEAF_BASE..bar0_reg::VF_CPU_INTR_LEAF_END).contains(&o) => {
@@ -920,9 +1019,40 @@ impl VgpuSession {
             bar0_reg::VF_DOORBELL => {
                 self.handle_doorbell(val, backend)?;
             }
-            bar0_reg::VF_MMU_INVALIDATE_PDB => self.mmu_invalidate_pdb = val,
-            bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => self.mmu_invalidate_upper_pdb = val,
-            bar0_reg::VF_MMU_INVALIDATE => {}
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => self.mmu_fault_lo[0] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_0 => self.mmu_fault_hi[0] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_0 => self.mmu_fault_get[0] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_0 => self.mmu_fault_put[0] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_0 => {
+                // SET_DEFAULT (bit 30) populates _VAL (19:0) with default entry count (0x80 = 4 KiB).
+                if (val & (1 << 30)) != 0 {
+                    self.mmu_fault_size[0] = (val & !(0x000f_ffff | (1 << 30))) | 0x80;
+                } else {
+                    self.mmu_fault_size[0] = val;
+                }
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_1 => self.mmu_fault_lo[1] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_1 => self.mmu_fault_hi[1] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_1 => self.mmu_fault_get[1] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_1 => self.mmu_fault_put[1] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_1 => {
+                if (val & (1 << 30)) != 0 {
+                    self.mmu_fault_size[1] = (val & !(0x000f_ffff | (1 << 30))) | 0x80;
+                } else {
+                    self.mmu_fault_size[1] = val;
+                }
+            }
+            bar0_reg::VF_MMU_INVALIDATE_PDB => {
+                self.mmu_invalidate_pdb = val;
+                backend.hw_bar0_write32(offset, val);
+            }
+            bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => {
+                self.mmu_invalidate_upper_pdb = val;
+                backend.hw_bar0_write32(offset, val);
+            }
+            bar0_reg::VF_MMU_INVALIDATE => {
+                backend.hw_bar0_write32(offset, val);
+            }
             bar0_reg::VF_USERMODE_DOORBELL => {
                 // Channel GP-FIFO work-submit token doorbell; forward hook if needed.
                 let _ = val;
@@ -963,11 +1093,12 @@ impl VgpuSession {
         if !ctrl_info.is_valid() {
             // Guest RM sends VALIDITY_INVALID on teardown (`_vgpuGspTeardownCommunicationWithPlugin`).
             self.setup_complete = false;
+            self.boot1_probe_read_done = false;
             if let Some(resp_gpa) = self.response_buf_gpa {
                 let mut hdr = [0u8; 0x80];
-                backend
-                    .read_guest_mem(ctrl_info.gpa().unwrap_or(0), &mut hdr)
-                    .ok();
+                if let Some(ctrl_gpa) = self.ctrl_buf_gpa {
+                    backend.read_guest_mem(ctrl_gpa, &mut hdr).ok();
+                }
                 let req_id = rd_u32(&hdr, 0x004);
                 let resp = VgpuGspResponseBuf {
                     response_id: req_id,
@@ -977,6 +1108,8 @@ impl VgpuSession {
                 let mut rbuf = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
                 let _ = resp.encode_header(&mut rbuf);
                 let _ = backend.write_guest_mem(resp_gpa, &rbuf);
+                backend.inject_irq(0);
+                self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
             }
             self.ctrl_buf_gpa = None;
             return Ok(());
@@ -998,13 +1131,19 @@ impl VgpuSession {
         let Some(resp_gpa) = ctrl.response_buf.gpa() else {
             return Err(-22);
         };
-        let Some(msg_gpa) = ctrl.msg_buf.gpa() else {
+        if !ctrl.msg_buf.is_valid() {
             return Err(-22);
-        };
+        }
+        let msg_ap = ctrl.msg_buf.aperture();
+        if msg_ap == VgpuBufAperture::Invalid {
+            return Err(-22);
+        }
 
         self.ctrl_buf_gpa = Some(ctrl_gpa);
         self.response_buf_gpa = Some(resp_gpa);
-        self.msg_buf_gpa = Some(msg_gpa);
+        self.msg_buf_aperture = msg_ap;
+        self.msg_buf_bar2_offset = ctrl.msg_buf.bar2_offset;
+        self.msg_buf_gpa = ctrl.msg_buf.gpa();
         self.msg_buf_bytes = ctrl.msg_buf.size().bytes();
         self.shared_mem_gpa = ctrl.shared_mem.gpa();
         self.event_buf_gpa = ctrl.event_buf.gpa();
@@ -1030,6 +1169,42 @@ impl VgpuSession {
         Ok(())
     }
 
+    fn read_msg_buf_at<B: VgpuHostBackend>(
+        ap: VgpuBufAperture,
+        gpa: Option<u64>,
+        bar2_off: u64,
+        backend: &mut B,
+        off: u64,
+        dst: &mut [u8],
+    ) -> Result<(), i32> {
+        match ap {
+            VgpuBufAperture::Sysmem => {
+                let base = gpa.ok_or(-19)?;
+                backend.read_guest_mem(base + off, dst)
+            }
+            VgpuBufAperture::Fbmem => backend.read_guest_fbmem(bar2_off + off, dst),
+            VgpuBufAperture::Invalid => Err(-19),
+        }
+    }
+
+    fn write_msg_buf_at<B: VgpuHostBackend>(
+        ap: VgpuBufAperture,
+        gpa: Option<u64>,
+        bar2_off: u64,
+        backend: &mut B,
+        off: u64,
+        src: &[u8],
+    ) -> Result<(), i32> {
+        match ap {
+            VgpuBufAperture::Sysmem => {
+                let base = gpa.ok_or(-19)?;
+                backend.write_guest_mem(base + off, src)
+            }
+            VgpuBufAperture::Fbmem => backend.write_guest_fbmem(bar2_off + off, src),
+            VgpuBufAperture::Invalid => Err(-19),
+        }
+    }
+
     fn service_message_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
         let Some(ctrl_gpa) = self.ctrl_buf_gpa else {
             return Err(-19);
@@ -1037,9 +1212,12 @@ impl VgpuSession {
         let Some(resp_gpa) = self.response_buf_gpa else {
             return Err(-19);
         };
-        let Some(msg_gpa) = self.msg_buf_gpa else {
+        let msg_ap = self.msg_buf_aperture;
+        let msg_gpa = self.msg_buf_gpa;
+        let msg_bar2_off = self.msg_buf_bar2_offset;
+        if msg_ap == VgpuBufAperture::Invalid {
             return Err(-19);
-        };
+        }
 
         // Read requestId from VGPU_GSP_CTRL_BUF_V1.
         let mut ctrl_hdr = [0u8; 16];
@@ -1048,19 +1226,27 @@ impl VgpuSession {
 
         // Read the raw 32-byte "VRPC" header at msgBuf + 0.
         let mut hdr_bytes = [0u8; RPC_HEADER_BYTES];
-        backend.read_guest_mem(msg_gpa, &mut hdr_bytes)?;
+        Self::read_msg_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &mut hdr_bytes)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
+                let raw_w0 = rd_u32(&hdr_bytes, 0);
+                let raw_w1 = rd_u32(&hdr_bytes, 4);
                 // Match rpc_headers.h: force valid signature/length and return INVALID_MESSAGE_FORMAT.
                 let mut err_hdr = RpcHeader::request(0, 0, 0, self.gfid);
                 err_hdr.rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 err_hdr.rpc_result_private = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 let _ = err_hdr.encode(&mut hdr_bytes);
-                let _ = backend.write_guest_mem(msg_gpa, &hdr_bytes);
+                let _ = Self::write_msg_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &hdr_bytes);
                 let mut resp_id_bytes = [0u8; 4];
                 wr_u32(&mut resp_id_bytes, 0, request_id);
                 backend.write_guest_mem(resp_gpa, &resp_id_bytes)?;
+                backend.inject_irq(0);
+                self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
+                self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
+                self.stats.last_rpc_function = raw_w0;
+                self.stats.last_rpc_sequence = raw_w1;
+                self.stats.last_rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 self.stats.rpc_errors = self.stats.rpc_errors.saturating_add(1);
                 return Ok(());
             }
@@ -1068,8 +1254,12 @@ impl VgpuSession {
 
         let frame_len = (rpc.length as usize).min(VGPU_MAX_RPC_FRAME_BYTES);
         if frame_len > RPC_HEADER_BYTES {
-            backend.read_guest_mem(
-                msg_gpa + RPC_HEADER_BYTES as u64,
+            Self::read_msg_buf_at(
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                backend,
+                RPC_HEADER_BYTES as u64,
                 &mut self.frame_buf[RPC_HEADER_BYTES..frame_len],
             )?;
         }
@@ -1083,7 +1273,14 @@ impl VgpuSession {
             rpc.rpc_result_private = status;
         }
         let _ = rpc.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
-        backend.write_guest_mem(msg_gpa, &self.frame_buf[..frame_len])?;
+        Self::write_msg_buf_at(
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            backend,
+            0,
+            &self.frame_buf[..frame_len],
+        )?;
 
         self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
         self.stats.last_rpc_function = rpc.function;
@@ -1434,6 +1631,7 @@ impl VgpuSession {
                 } else {
                     0
                 };
+                self.boot1_probe_read_done = false;
                 backend.unloading_guest_driver(in_pm, gc6, new_level)
             }
 
@@ -2040,5 +2238,95 @@ mod tests {
         );
         assert_eq!(h.rpc_result, rpc_result::SUCCESS);
         assert_eq!(backend.unload_count, 1);
+    }
+
+    #[test]
+    fn unmodified_guest_boot1_probe_quirk_and_teardown_ack() {
+        let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
+        let mut session = VgpuSession::new(1, profile);
+        session.hide_vf_on_first_boot1_read = true;
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+
+        // First read returns 0 (non-VF) so non-GRID rm_is_vgpu_supported_device passes.
+        assert_eq!(session.bar0_read32(bar0_reg::PMC_BOOT_1), 0);
+        // Subsequent reads return NV_PMC_BOOT_1_VGPU_VF so rm_get_is_gsp_capable_vgpu and RM HAL see VF.
+        assert_eq!(
+            session.bar0_read32(bar0_reg::PMC_BOOT_1),
+            NV_PMC_BOOT_1_VGPU_VF
+        );
+        assert_eq!(
+            session.bar0_read32(bar0_reg::PMC_BOOT_1),
+            NV_PMC_BOOT_1_VGPU_VF
+        );
+
+        // Setup handshake
+        let ctrl_encoded = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
+        let mut ctrl_bytes = [0u8; 0x80];
+        VgpuGspCtrlBuf {
+            version: VGPU_GSP_CTRL_BUF_V2_VERSION,
+            request_id: 10,
+            response_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(RESP_GPA, VgpuBufSize::Size4K),
+                bar2_offset: 0,
+            },
+            msg_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(MSG_GPA, VgpuBufSize::Size128K),
+                bar2_offset: 0,
+            },
+            ..VgpuGspCtrlBuf::default()
+        }
+        .encode(&mut ctrl_bytes)
+        .unwrap();
+        backend.write_guest_mem(CTRL_GPA, &ctrl_bytes).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+                (ctrl_encoded >> 32) as u32,
+                &mut backend,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+                ctrl_encoded as u32,
+                &mut backend,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+
+        // Teardown updates requestId in CTRL_BUF and writes VALIDITY_INVALID (0) to SCRATCH(2/3).
+        wr_u32(&mut ctrl_bytes, 4, 11);
+        backend.write_guest_mem(CTRL_GPA, &ctrl_bytes).unwrap();
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_HI, 0, &mut backend)
+            .unwrap();
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 0, &mut backend)
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+
+        let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
+        backend.read_guest_mem(RESP_GPA, &mut resp_bytes).unwrap();
+        let resp = VgpuGspResponseBuf::decode_header(&resp_bytes).unwrap();
+        assert_eq!(resp.response_id, 11);
+        assert!(!session.setup_complete);
+        // Probe quirk resets on teardown so subsequent driver reload works.
+        assert_eq!(session.bar0_read32(bar0_reg::PMC_BOOT_1), 0);
+        assert_eq!(
+            session.bar0_read32(bar0_reg::PMC_BOOT_1),
+            NV_PMC_BOOT_1_VGPU_VF
+        );
     }
 }

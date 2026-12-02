@@ -7,7 +7,10 @@
 
 use core::{ffi::c_void, mem, ptr};
 use nv_rs_abi::NvStatus;
-use nv_rs_core::vgpu_mediator::{rpc_result, VgpuHostBackend, VgpuSession, VgpuStaticProfile};
+use nv_rs_core::vgpu_mediator::{
+    rpc_result, VgpuHostBackend, VgpuSession, VgpuStaticProfile, VGPU_GR_STATIC_INFO_BYTES,
+    VGPU_STATIC_DATA_BYTES,
+};
 
 const MAX_VGPU_VFS: usize = 16;
 const EINVAL: i32 = -22;
@@ -20,24 +23,42 @@ extern "C" {
     fn nv_rs_vgpu_kvfree(ptr: *mut c_void);
     fn nv_rs_vgpu_cb_dma_read(ctx: *mut c_void, gpa: u64, dst: *mut u8, len: usize) -> i32;
     fn nv_rs_vgpu_cb_dma_write(ctx: *mut c_void, gpa: u64, src: *const u8, len: usize) -> i32;
+    fn nv_rs_vgpu_cb_fbmem_read(ctx: *mut c_void, bar2_off: u64, dst: *mut u8, len: usize) -> i32;
+    fn nv_rs_vgpu_cb_fbmem_write(
+        ctx: *mut c_void,
+        bar2_off: u64,
+        src: *const u8,
+        len: usize,
+    ) -> i32;
+    fn nv_rs_vgpu_cb_hw_bar0_read32(ctx: *mut c_void, offset: u64, val_out: *mut u32) -> i32;
+    fn nv_rs_vgpu_cb_hw_bar0_write32(ctx: *mut c_void, offset: u64, val: u32) -> i32;
     fn nv_rs_vgpu_cb_inject_irq(ctx: *mut c_void, vector: u32);
+    fn nv_rs_vgpu_log_event(tag: u32, a: u32, b: u32, c: u32);
 }
 
 #[repr(C)]
 struct VgpuSlot {
     in_use: bool,
+    blobs_ready: bool,
     pf_gpu_id: u32,
+    gfid: u32,
     cb_ctx: *mut c_void,
     session: *mut VgpuSession,
+    static_data: *mut u8,
+    gr_static: *mut u8,
 }
 
 impl VgpuSlot {
     const fn empty() -> Self {
         Self {
             in_use: false,
+            blobs_ready: false,
             pf_gpu_id: 0,
+            gfid: 0,
             cb_ctx: ptr::null_mut(),
             session: ptr::null_mut(),
+            static_data: ptr::null_mut(),
+            gr_static: ptr::null_mut(),
         }
     }
 }
@@ -86,12 +107,71 @@ fn forward_pf_escape(
 
 struct KernelVgpuBackend {
     pf_gpu_id: u32,
+    gfid: u32,
     cb_ctx: *mut c_void,
+    static_data: *mut u8,
+    gr_static: *mut u8,
+    blobs_ready: *mut bool,
 }
 
 impl KernelVgpuBackend {
-    fn new(pf_gpu_id: u32, cb_ctx: *mut c_void) -> Self {
-        Self { pf_gpu_id, cb_ctx }
+    fn new(slot: &mut VgpuSlot) -> Self {
+        Self {
+            pf_gpu_id: slot.pf_gpu_id,
+            gfid: slot.gfid,
+            cb_ctx: slot.cb_ctx,
+            static_data: slot.static_data,
+            gr_static: slot.gr_static,
+            blobs_ready: ptr::addr_of_mut!(slot.blobs_ready),
+        }
+    }
+
+    fn ensure_static_blobs(&mut self, profile: &VgpuStaticProfile) -> bool {
+        if self.static_data.is_null() || self.gr_static.is_null() || self.blobs_ready.is_null() {
+            return false;
+        }
+        if unsafe { *self.blobs_ready } {
+            return true;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let sd = unsafe { core::slice::from_raw_parts_mut(self.static_data, VGPU_STATIC_DATA_BYTES) };
+            let gr = unsafe { core::slice::from_raw_parts_mut(self.gr_static, VGPU_GR_STATIC_INFO_BYTES) };
+            let _ = crate::gsp_bringup::provision_vf_vmmu(
+                self.pf_gpu_id,
+                self.gfid,
+                profile.vram_bytes,
+            );
+            let ok = crate::gsp_bringup::populate_vgpu_static_blobs(
+                self.pf_gpu_id,
+                profile.vram_bytes,
+                &profile.name,
+                fb_bus_width_or_default(profile),
+                profile.fbp_mask,
+                profile.l2_cache_bytes,
+                sd,
+                gr,
+            );
+            unsafe {
+                *self.blobs_ready = ok;
+                nv_rs_vgpu_log_event(4, u32::from(ok), self.pf_gpu_id, profile.vram_bytes as u32);
+            }
+            return ok;
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = profile;
+            false
+        }
+    }
+}
+
+#[inline]
+fn fb_bus_width_or_default(profile: &VgpuStaticProfile) -> u32 {
+    if profile.fb_bus_width != 0 {
+        profile.fb_bus_width
+    } else {
+        192
     }
 }
 
@@ -120,8 +200,79 @@ impl VgpuHostBackend for KernelVgpuBackend {
         }
     }
 
+    fn read_guest_fbmem(&mut self, bar2_off: u64, dst: &mut [u8]) -> Result<(), i32> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let rc = unsafe {
+            nv_rs_vgpu_cb_fbmem_read(self.cb_ctx, bar2_off, dst.as_mut_ptr(), dst.len())
+        };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_guest_fbmem(&mut self, bar2_off: u64, src: &[u8]) -> Result<(), i32> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let rc = unsafe {
+            nv_rs_vgpu_cb_fbmem_write(self.cb_ctx, bar2_off, src.as_ptr(), src.len())
+        };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn hw_bar0_read32(&mut self, offset: u64) -> Option<u32> {
+        let mut val = 0u32;
+        let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_read32(self.cb_ctx, offset, &mut val) };
+        if rc == 0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
+        let _ = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, val) };
+    }
+
     fn inject_irq(&mut self, vector: u32) {
         unsafe { nv_rs_vgpu_cb_inject_irq(self.cb_ctx, vector) };
+    }
+
+    fn get_static_data(&mut self, profile: &VgpuStaticProfile, offset: u32, out: &mut [u8]) -> u32 {
+        if !self.ensure_static_blobs(profile) {
+            return rpc_result::NOT_SUPPORTED;
+        }
+        let sd = unsafe { core::slice::from_raw_parts(self.static_data, VGPU_STATIC_DATA_BYTES) };
+        let start = offset as usize;
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = core::hint::black_box(sd.get(start + i).copied().unwrap_or(0));
+        }
+        rpc_result::SUCCESS
+    }
+
+    fn get_consolidated_gr_static_info(
+        &mut self,
+        profile: &VgpuStaticProfile,
+        offset: u32,
+        out: &mut [u8],
+    ) -> u32 {
+        if !self.ensure_static_blobs(profile) {
+            return rpc_result::NOT_SUPPORTED;
+        }
+        let gr = unsafe { core::slice::from_raw_parts(self.gr_static, VGPU_GR_STATIC_INFO_BYTES) };
+        let start = offset as usize;
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = core::hint::black_box(gr.get(start + i).copied().unwrap_or(0));
+        }
+        rpc_result::SUCCESS
     }
 
     fn rm_alloc(
@@ -285,6 +436,17 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     if raw.is_null() {
         return ENOMEM;
     }
+    let sd_ptr = nv_rs_vgpu_kvzalloc(VGPU_STATIC_DATA_BYTES).cast::<u8>();
+    if sd_ptr.is_null() {
+        nv_rs_vgpu_kvfree(raw);
+        return ENOMEM;
+    }
+    let gr_ptr = nv_rs_vgpu_kvzalloc(VGPU_GR_STATIC_INFO_BYTES).cast::<u8>();
+    if gr_ptr.is_null() {
+        nv_rs_vgpu_kvfree(sd_ptr.cast::<c_void>());
+        nv_rs_vgpu_kvfree(raw);
+        return ENOMEM;
+    }
     let session_ptr = raw.cast::<VgpuSession>();
     // `nv_rs_vgpu_kvzalloc` returns zero-initialized storage; initialize fields in-place
     // so neither a 4 KiB stack temporary nor a GOT `memset` relocation is emitted.
@@ -300,9 +462,13 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
 
     slots[idx] = VgpuSlot {
         in_use: true,
+        blobs_ready: false,
         pf_gpu_id,
+        gfid,
         cb_ctx,
         session: session_ptr,
+        static_data: sd_ptr,
+        gr_static: gr_ptr,
     };
     idx as i32
 }
@@ -317,9 +483,20 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(vf_handle: i32) -> i32 {
         return ENODEV;
     };
     let ptr = slot.session.cast::<c_void>();
+    let sd_ptr = slot.static_data.cast::<c_void>();
+    let gr_ptr = slot.gr_static.cast::<c_void>();
     slot.in_use = false;
+    slot.blobs_ready = false;
     slot.cb_ctx = ptr::null_mut();
     slot.session = ptr::null_mut();
+    slot.static_data = ptr::null_mut();
+    slot.gr_static = ptr::null_mut();
+    if !sd_ptr.is_null() {
+        nv_rs_vgpu_kvfree(sd_ptr);
+    }
+    if !gr_ptr.is_null() {
+        nv_rs_vgpu_kvfree(gr_ptr);
+    }
     if !ptr.is_null() {
         nv_rs_vgpu_kvfree(ptr);
     }
@@ -344,11 +521,12 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
         return ENODEV;
     };
     let session = &mut *slot.session;
+    let mut backend = KernelVgpuBackend::new(slot);
     let val = match size {
         1 | 2 | 4 => {
             let aligned = offset & !3u64;
             let shift = ((offset & 3) * 8) as u32;
-            let w = session.bar0_read32(aligned);
+            let w = session.bar0_read32_with_backend(aligned, &mut backend);
             let mask = match size {
                 1 => 0xffu64,
                 2 => 0xffffu64,
@@ -357,8 +535,8 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
             ((w as u64) >> shift) & mask
         }
         8 => {
-            let lo = session.bar0_read32(offset) as u64;
-            let hi = session.bar0_read32(offset + 4) as u64;
+            let lo = session.bar0_read32_with_backend(offset, &mut backend) as u64;
+            let hi = session.bar0_read32_with_backend(offset + 4, &mut backend) as u64;
             lo | (hi << 32)
         }
         _ => return EINVAL,
@@ -382,7 +560,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
         return ENODEV;
     };
     let session = &mut *slot.session;
-    let mut backend = KernelVgpuBackend::new(slot.pf_gpu_id, slot.cb_ctx);
+    let mut backend = KernelVgpuBackend::new(slot);
+    let prev_rpc_calls = session.stats.rpc_calls;
+    let prev_setup = session.setup_complete;
     let res = match size {
         1 | 2 => {
             let aligned = offset & !3u64;
@@ -398,9 +578,37 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
             .and_then(|()| session.bar0_write32(offset + 4, (val >> 32) as u32, &mut backend)),
         _ => Err(EINVAL),
     };
+    if session.setup_complete != prev_setup {
+        let hw_b2 = backend.hw_bar0_read32(0x0000_0f48).unwrap_or(0xdead_beef);
+        let hw_bs = backend.hw_bar0_read32(0x0000_0f50).unwrap_or(0xdead_beef);
+        unsafe {
+            nv_rs_vgpu_log_event(
+                1,
+                u32::from(session.setup_complete),
+                session.msg_buf_aperture as u32,
+                session.msg_buf_bar2_offset as u32,
+            );
+            nv_rs_vgpu_log_event(5, session.bar2_block, hw_b2, hw_bs);
+        }
+    }
+    if session.stats.rpc_calls != prev_rpc_calls && session.stats.last_rpc_result != 0 {
+        unsafe {
+            nv_rs_vgpu_log_event(
+                2,
+                session.stats.last_rpc_function,
+                session.stats.last_rpc_sequence,
+                session.stats.last_rpc_result,
+            );
+        }
+    }
     match res {
         Ok(()) => 0,
-        Err(e) => e,
+        Err(e) => {
+            unsafe {
+                nv_rs_vgpu_log_event(3, offset as u32, val as u32, e as u32);
+            }
+            e
+        }
     }
 }
 
@@ -414,7 +622,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_handle_doorbell(vf_handle: i32, token: u
         return ENODEV;
     };
     let session = &mut *slot.session;
-    let mut backend = KernelVgpuBackend::new(slot.pf_gpu_id, slot.cb_ctx);
+    let mut backend = KernelVgpuBackend::new(slot);
     match session.handle_doorbell(token, &mut backend) {
         Ok(()) => 0,
         Err(e) => e,

@@ -12,7 +12,13 @@ struct nv_rs_gsp_pci_info {
 	u64 bar2_phys;
 	u64 max_user_va;
 	u64 host_page_size;
+	u64 vf_bar0_phys;
+	u64 vf_bar1_phys;
+	u64 vf_bar2_phys;
 	u32 domain;
+	u32 sriov_total_vfs;
+	u32 sriov_first_vf_offset;
+	u32 sriov_vf_flags;
 	u16 vendor_id;
 	u16 device_id;
 	u16 subvendor_id;

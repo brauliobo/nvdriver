@@ -11,6 +11,7 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/eventfd.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -43,6 +44,10 @@ struct nv_rs_vfio_vdev {
 	struct mutex lock;
 	spinlock_t irq_lock;
 	struct eventfd_ctx *irq_trigger;
+	void __iomem *bar0_io;
+	resource_size_t bar0_len;
+	void __iomem *bar3_io;
+	resource_size_t bar3_len;
 	int vf_handle;
 	bool attached;
 };
@@ -68,6 +73,58 @@ static int nv_rs_vfio_dma_write(void *opaque, u64 gpa, const void *src,
 			   (void *)src, len, true);
 }
 
+static int nv_rs_vfio_fbmem_read(void *opaque, u64 bar2_off, void *dst,
+				 size_t len)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !dst)
+		return -EINVAL;
+	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off ||
+	    bar2_off + len > (u64)nv_vdev->bar3_len)
+		return -EFAULT;
+	memcpy_fromio(dst, nv_vdev->bar3_io + bar2_off, len);
+	return 0;
+}
+
+static int nv_rs_vfio_fbmem_write(void *opaque, u64 bar2_off, const void *src,
+				  size_t len)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !src)
+		return -EINVAL;
+	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off ||
+	    bar2_off + len > (u64)nv_vdev->bar3_len)
+		return -EFAULT;
+	memcpy_toio(nv_vdev->bar3_io + bar2_off, src, len);
+	return 0;
+}
+
+static int nv_rs_vfio_hw_bar0_read32(void *opaque, u64 offset, u32 *val_out)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !val_out)
+		return -EINVAL;
+	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
+		return -ENODEV;
+	*val_out = ioread32(nv_vdev->bar0_io + offset);
+	return 0;
+}
+
+static int nv_rs_vfio_hw_bar0_write32(void *opaque, u64 offset, u32 val)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev)
+		return -EINVAL;
+	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
+		return -ENODEV;
+	iowrite32(val, nv_vdev->bar0_io + offset);
+	return 0;
+}
+
 static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = opaque;
@@ -85,6 +142,10 @@ static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
 static const struct nv_rs_vgpu_host_callbacks nv_rs_vfio_host_cbs = {
 	.read_guest_dma = nv_rs_vfio_dma_read,
 	.write_guest_dma = nv_rs_vfio_dma_write,
+	.read_guest_fbmem = nv_rs_vfio_fbmem_read,
+	.write_guest_fbmem = nv_rs_vfio_fbmem_write,
+	.hw_bar0_read32 = nv_rs_vfio_hw_bar0_read32,
+	.hw_bar0_write32 = nv_rs_vfio_hw_bar0_write32,
 	.inject_irq = nv_rs_vfio_inject_irq,
 };
 
@@ -145,9 +206,8 @@ static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 	if (!vram_bytes)
 		vram_bytes = 256ULL << 20;
 
-	gfid = PCI_FUNC(pdev->devfn);
-	if (gfid == 0)
-		gfid = 1;
+	int vf_id = pci_iov_vf_id(pdev);
+	gfid = (vf_id >= 0) ? (u32)(vf_id + 1) : 1U;
 
 	mutex_lock(&nv_vdev->lock);
 	if (nv_vdev->attached && nv_vdev->vf_handle >= 0) {
@@ -180,8 +240,34 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 		return ret;
 	nv_vdev->core_vdev.reset_works = false;
 
+	if (pci_resource_len(pdev, 0) > 0) {
+		nv_vdev->bar0_len = pci_resource_len(pdev, 0);
+		nv_vdev->bar0_io = ioremap(pci_resource_start(pdev, 0),
+					   nv_vdev->bar0_len);
+		if (!nv_vdev->bar0_io)
+			nv_vdev->bar0_len = 0;
+	}
+
+	if (pci_resource_len(pdev, 3) > 0) {
+		nv_vdev->bar3_len = pci_resource_len(pdev, 3);
+		nv_vdev->bar3_io = ioremap(pci_resource_start(pdev, 3),
+					   nv_vdev->bar3_len);
+		if (!nv_vdev->bar3_io)
+			nv_vdev->bar3_len = 0;
+	}
+
 	ret = nv_rs_vfio_reattach_mediator(nv_vdev);
 	if (ret < 0) {
+		if (nv_vdev->bar3_io) {
+			iounmap(nv_vdev->bar3_io);
+			nv_vdev->bar3_io = NULL;
+			nv_vdev->bar3_len = 0;
+		}
+		if (nv_vdev->bar0_io) {
+			iounmap(nv_vdev->bar0_io);
+			nv_vdev->bar0_io = NULL;
+			nv_vdev->bar0_len = 0;
+		}
 		vfio_pci_core_disable(&nv_vdev->core_vdev);
 		return ret;
 	}
@@ -202,6 +288,17 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 		nv_vdev->attached = false;
 	}
 	mutex_unlock(&nv_vdev->lock);
+
+	if (nv_vdev->bar3_io) {
+		iounmap(nv_vdev->bar3_io);
+		nv_vdev->bar3_io = NULL;
+		nv_vdev->bar3_len = 0;
+	}
+	if (nv_vdev->bar0_io) {
+		iounmap(nv_vdev->bar0_io);
+		nv_vdev->bar0_io = NULL;
+		nv_vdev->bar0_len = 0;
+	}
 
 	nv_rs_vfio_clear_irq_trigger(nv_vdev);
 	vfio_pci_core_close_device(core_vdev);
@@ -240,11 +337,20 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	bool update_trigger = false;
 	int ret;
 
+	u32 max_vecs = 1;
+
 	minsz = offsetofend(struct vfio_irq_set, count);
 	if (copy_from_user(&hdr, (void __user *)arg, minsz))
 		return -EFAULT;
 
-	ret = vfio_set_irqs_validate_and_prepare(&hdr, 1, VFIO_PCI_NUM_IRQS,
+	if (hdr.index == VFIO_PCI_MSIX_IRQ_INDEX) {
+		int cnt = pci_msix_vec_count(nv_vdev->core_vdev.pdev);
+		if (cnt > 1)
+			max_vecs = (u32)cnt;
+	}
+
+	ret = vfio_set_irqs_validate_and_prepare(&hdr, max_vecs,
+						 VFIO_PCI_NUM_IRQS,
 						 &data_size);
 	if (ret)
 		return ret;

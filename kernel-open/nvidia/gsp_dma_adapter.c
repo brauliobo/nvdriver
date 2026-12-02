@@ -389,6 +389,36 @@ int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out)
 	out->revision_id = pdev->revision;
 	out->is_primary = (pdev->resource[PCI_ROM_RESOURCE].flags &
 			   IORESOURCE_ROM_SHADOW) ? 1 : 0;
+#ifdef CONFIG_PCI_IOV
+	{
+		u16 sriov_pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
+		if (sriov_pos) {
+			u16 tot_vfs = 0, first_off = 0;
+			u32 b0 = 0, b1_lo = 0, b1_hi = 0, b2_lo = 0, b2_hi = 0;
+
+			if (pci_read_config_word(pdev, sriov_pos + PCI_SRIOV_TOTAL_VF, &tot_vfs) == 0 &&
+			    tot_vfs > 0) {
+				pci_read_config_word(pdev, sriov_pos + PCI_SRIOV_VF_OFFSET, &first_off);
+				pci_read_config_dword(pdev, sriov_pos + PCI_SRIOV_BAR + 0x00, &b0);
+				pci_read_config_dword(pdev, sriov_pos + PCI_SRIOV_BAR + 0x04, &b1_lo);
+				pci_read_config_dword(pdev, sriov_pos + PCI_SRIOV_BAR + 0x08, &b1_hi);
+				pci_read_config_dword(pdev, sriov_pos + PCI_SRIOV_BAR + 0x0c, &b2_lo);
+				pci_read_config_dword(pdev, sriov_pos + PCI_SRIOV_BAR + 0x10, &b2_hi);
+				out->sriov_total_vfs = tot_vfs;
+				out->sriov_first_vf_offset = first_off;
+				out->vf_bar0_phys = (u64)(b0 & ~0xfU);
+				out->vf_bar1_phys = ((u64)b1_hi << 32) | (u64)(b1_lo & ~0xfU);
+				out->vf_bar2_phys = ((u64)b2_hi << 32) | (u64)(b2_lo & ~0xfU);
+				if ((b0 & 0x6U) == 0x4U)
+					out->sriov_vf_flags |= 1U << 0;
+				if ((b1_lo & 0x6U) == 0x4U)
+					out->sriov_vf_flags |= 1U << 1;
+				if ((b2_lo & 0x6U) == 0x4U)
+					out->sriov_vf_flags |= 1U << 2;
+			}
+		}
+	}
+#endif
 	return 0;
 }
 
