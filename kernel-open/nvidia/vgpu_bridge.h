@@ -15,13 +15,14 @@ struct nv_rs_vgpu_host_callbacks {
 };
 
 int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
-			 u32 boot42_override,
+			 u64 bar1_size_bytes, u32 boot42_override,
 			 const struct nv_rs_vgpu_host_callbacks *cbs,
 			 void *opaque);
 int nv_rs_vgpu_detach_vf(int vf_handle);
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out);
 int nv_rs_vgpu_bar0_write(int vf_handle, u64 offset, u32 size, u64 val);
 int nv_rs_vgpu_handle_doorbell(int vf_handle, u32 token);
+int nv_rs_vgpu_inject_irq(int vf_handle, u32 vector);
 int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out);
 
 #endif /* NV_RS_VGPU_BRIDGE_H */

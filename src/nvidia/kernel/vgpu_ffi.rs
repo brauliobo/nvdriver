@@ -80,6 +80,7 @@ pub fn register_vgpu_host_backend(hook: Option<PfForwardEscapeFn>) {
 
 fn forward_pf_escape(
     pf_gpu_id: u32,
+    gfid: u32,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
@@ -92,8 +93,9 @@ fn forward_pf_escape(
     #[cfg(not(nv_rs_edu_guest))]
     {
         if crate::gsp_bringup::has_session_for(pf_gpu_id) {
-            return crate::gsp_bringup::forward_escape(
+            return crate::gsp_bringup::forward_escape_gfid(
                 pf_gpu_id,
+                gfid,
                 escape,
                 true,
                 top,
@@ -102,6 +104,7 @@ fn forward_pf_escape(
             );
         }
     }
+    let _ = gfid;
     None
 }
 
@@ -289,7 +292,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x08, object);
         wr_u32(&mut top, 0x0c, host_class);
         wr_u32(&mut top, 0x20, params.len() as u32);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, 0x2b, &mut top, params) {
+        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x2b, &mut top, params) {
             return st.0;
         }
         rpc_result::SUCCESS
@@ -300,7 +303,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x00, client);
         wr_u32(&mut top, 0x04, parent);
         wr_u32(&mut top, 0x08, object);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, 0x29, &mut top, &mut []) {
+        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x29, &mut top, &mut []) {
             return st.0;
         }
         rpc_result::SUCCESS
@@ -312,7 +315,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x04, object);
         wr_u32(&mut top, 0x08, cmd);
         wr_u32(&mut top, 0x18, params.len() as u32);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, 0x2a, &mut top, params) {
+        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x2a, &mut top, params) {
             return st.0;
         }
         rpc_result::SUCCESS
@@ -334,7 +337,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x0c, client_src);
         wr_u32(&mut top, 0x10, object_src);
         wr_u32(&mut top, 0x14, flags);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, 0x34, &mut top, &mut []) {
+        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x34, &mut top, &mut []) {
             return st.0;
         }
         rpc_result::SUCCESS
@@ -360,12 +363,163 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u64(&mut top, 0x18, length);
         wr_u32(&mut top, 0x20, flags);
         wr_u64(&mut top, 0x28, *dma_offset);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, 0x57, &mut top, &mut []) {
+        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x57, &mut top, &mut []) {
             *dma_offset = rd_u64(&top, 0x28);
             return st.0;
         }
         rpc_result::SUCCESS
     }
+
+    fn rm_unmap_memory_dma(
+        &mut self,
+        client: u32,
+        device: u32,
+        dma: u32,
+        memory: u32,
+        flags: u32,
+        dma_offset: u64,
+        size: u64,
+    ) -> u32 {
+        let mut top = [0u8; 0x30];
+        wr_u32(&mut top, 0x00, client);
+        wr_u32(&mut top, 0x04, device);
+        wr_u32(&mut top, 0x08, dma);
+        wr_u32(&mut top, 0x0c, memory);
+        wr_u32(&mut top, 0x10, flags);
+        wr_u64(&mut top, 0x18, dma_offset);
+        wr_u64(&mut top, 0x20, size);
+        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x58, &mut top, &mut []) {
+            return st.0;
+        }
+        rpc_result::SUCCESS
+    }
+
+    fn rm_alloc_memory(
+        &mut self,
+        client: u32,
+        device: u32,
+        memory: u32,
+        host_class: u32,
+        flags: u32,
+        pte_adjust: u32,
+        format: u32,
+        length: u64,
+        page_count: u32,
+        page_granularity: u32,
+        numa_node: i32,
+        idr: u32,
+        pte_bytes: &[u8],
+    ) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if crate::gsp_bringup::has_session_for(self.pf_gpu_id) {
+                if let Some(st) = crate::gsp_bringup::vf_alloc_memory_gsp(
+                    self.pf_gpu_id,
+                    self.gfid,
+                    client,
+                    device,
+                    memory,
+                    host_class,
+                    flags,
+                    pte_adjust,
+                    format,
+                    length,
+                    page_count,
+                    page_granularity,
+                    numa_node,
+                    idr,
+                    pte_bytes,
+                ) {
+                    return st.0;
+                }
+            }
+        }
+        let _ = (
+            client,
+            device,
+            memory,
+            host_class,
+            flags,
+            pte_adjust,
+            format,
+            length,
+            page_count,
+            page_granularity,
+            numa_node,
+            idr,
+            pte_bytes,
+        );
+        rpc_result::SUCCESS
+    }
+
+    fn rm_idle_channels(&mut self, payload: &[u8]) -> u32 {
+        if payload.len() >= 24 {
+            let flags = rd_u32(payload, 0x00);
+            let timeout = rd_u32(payload, 0x04);
+            let nchannels = rd_u32(payload, 0x08);
+            if nchannels == 1 {
+                let mut top = [0u8; 0x38];
+                wr_u32(&mut top, 0x00, rd_u32(payload, 0x0c));
+                wr_u32(&mut top, 0x04, rd_u32(payload, 0x10));
+                wr_u32(&mut top, 0x08, rd_u32(payload, 0x14));
+                wr_u32(&mut top, 0x0c, 1);
+                wr_u32(&mut top, 0x28, flags);
+                wr_u32(&mut top, 0x2c, timeout);
+                if let Some(st) =
+                    forward_pf_escape(self.pf_gpu_id, self.gfid, 0x41, &mut top, &mut [])
+                {
+                    return st.0;
+                }
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if crate::gsp_bringup::has_session_for(self.pf_gpu_id) {
+                if let Some(st) = crate::gsp_bringup::vf_idle_channels_gsp(self.pf_gpu_id, payload)
+                {
+                    return st.0;
+                }
+            }
+        }
+        rpc_result::SUCCESS
+    }
+
+    fn rm_alloc_channel_dma(
+        &mut self,
+        client: u32,
+        device: u32,
+        channel: u32,
+        host_class: u32,
+        _flags: u32,
+        params_v1f_04: &mut [u8],
+        chid_out: &mut u32,
+    ) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if crate::gsp_bringup::has_session_for(self.pf_gpu_id) {
+                if let Some((st, chid)) = crate::gsp_bringup::vf_alloc_channel_dma_gsp(
+                    self.pf_gpu_id,
+                    self.gfid,
+                    client,
+                    device,
+                    channel,
+                    host_class,
+                    params_v1f_04,
+                ) {
+                    *chid_out = chid;
+                    return st.0;
+                }
+            }
+        }
+        let _ = (client, device, channel, host_class, params_v1f_04);
+        *chid_out = 1;
+        rpc_result::SUCCESS
+    }
+}
+
+#[inline]
+fn rd_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
 #[inline]
@@ -422,6 +576,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     pf_gpu_id: u32,
     gfid: u32,
     vram_bytes: u64,
+    bar1_size_bytes: u64,
     boot42_override: u32,
     cb_ctx: *mut c_void,
 ) -> i32 {
@@ -457,7 +612,8 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         } else {
             None
         },
-    );
+    )
+    .with_bar1_size(bar1_size_bytes);
     (&mut *session_ptr).init_in_place(gfid, profile);
 
     slots[idx] = VgpuSlot {
@@ -473,7 +629,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     idx as i32
 }
 
-/// Detaches and frees a VF mediator session.
+/// Detaches and frees a VF mediator session, unprovisioning its VMMU mapping.
 ///
 /// # Safety
 /// Caller holds the vGPU bridge lock and passes a valid `vf_handle`.
@@ -482,6 +638,10 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(vf_handle: i32) -> i32 {
     let Some(slot) = slot_mut(vf_handle) else {
         return ENODEV;
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let _ = crate::gsp_bringup::unprovision_vf_vmmu(slot.pf_gpu_id, slot.gfid);
+    }
     let ptr = slot.session.cast::<c_void>();
     let sd_ptr = slot.static_data.cast::<c_void>();
     let gr_ptr = slot.gr_static.cast::<c_void>();
@@ -627,6 +787,21 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_handle_doorbell(vf_handle: i32, token: u
         Ok(()) => 0,
         Err(e) => e,
     }
+}
+
+/// Latches `vector` in the VF's virtual interrupt leaf and triggers host IRQ injection.
+///
+/// # Safety
+/// Caller holds the vGPU bridge lock.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_inject_irq(vf_handle: i32, vector: u32) -> i32 {
+    let Some(slot) = slot_mut(vf_handle) else {
+        return ENODEV;
+    };
+    let session = &mut *slot.session;
+    let mut backend = KernelVgpuBackend::new(slot);
+    session.inject_hw_vector(vector, &mut backend);
+    0
 }
 
 /// Reports the VF's configured BAR1 offset & size.

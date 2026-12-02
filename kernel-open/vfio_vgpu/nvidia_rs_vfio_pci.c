@@ -25,6 +25,9 @@
 #include "nv_rs_vgpu_bridge.h"
 
 #define NV_RS_VFIO_DEFAULT_BOOT42 0x196000a1U /* AD106 A1 */
+#define NV_RS_VFIO_MAX_IRQ_VECTORS 16U
+#define NV_RS_VFIO_USERMODE_OFF 0x30000ULL
+#define NV_RS_VFIO_USERMODE_SIZE 0x10000ULL
 
 static unsigned int vgpu_boot42 = NV_RS_VFIO_DEFAULT_BOOT42;
 module_param(vgpu_boot42, uint, 0644);
@@ -43,7 +46,7 @@ struct nv_rs_vfio_vdev {
 	struct vfio_pci_core_device core_vdev;
 	struct mutex lock;
 	spinlock_t irq_lock;
-	struct eventfd_ctx *irq_trigger;
+	struct eventfd_ctx *irq_triggers[NV_RS_VFIO_MAX_IRQ_VECTORS];
 	void __iomem *bar0_io;
 	resource_size_t bar0_len;
 	void __iomem *bar3_io;
@@ -128,14 +131,18 @@ static int nv_rs_vfio_hw_bar0_write32(void *opaque, u64 offset, u32 val)
 static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+	struct eventfd_ctx *ctx = NULL;
 	unsigned long flags;
 
-	(void)vector;
 	if (!nv_vdev)
 		return;
 	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
-	if (nv_vdev->irq_trigger)
-		eventfd_signal(nv_vdev->irq_trigger);
+	if (vector < NV_RS_VFIO_MAX_IRQ_VECTORS)
+		ctx = nv_vdev->irq_triggers[vector];
+	if (!ctx)
+		ctx = nv_vdev->irq_triggers[0];
+	if (ctx)
+		eventfd_signal(ctx);
 	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
 }
 
@@ -149,30 +156,37 @@ static const struct nv_rs_vgpu_host_callbacks nv_rs_vfio_host_cbs = {
 	.inject_irq = nv_rs_vfio_inject_irq,
 };
 
-static void nv_rs_vfio_clear_irq_trigger(struct nv_rs_vfio_vdev *nv_vdev)
+static void nv_rs_vfio_clear_irq_triggers(struct nv_rs_vfio_vdev *nv_vdev)
 {
-	struct eventfd_ctx *old;
+	struct eventfd_ctx *old[NV_RS_VFIO_MAX_IRQ_VECTORS];
 	unsigned long flags;
+	u32 i;
 
 	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
-	old = nv_vdev->irq_trigger;
-	nv_vdev->irq_trigger = NULL;
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+		old[i] = nv_vdev->irq_triggers[i];
+		nv_vdev->irq_triggers[i] = NULL;
+	}
 	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
 
-	if (old)
-		eventfd_ctx_put(old);
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+		if (old[i])
+			eventfd_ctx_put(old[i]);
+	}
 }
 
 static int nv_rs_vfio_init_dev(struct vfio_device *core_vdev)
 {
 	struct nv_rs_vfio_vdev *nv_vdev =
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+	u32 i;
 
 	mutex_init(&nv_vdev->lock);
 	spin_lock_init(&nv_vdev->irq_lock);
 	nv_vdev->vf_handle = -1;
 	nv_vdev->attached = false;
-	nv_vdev->irq_trigger = NULL;
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++)
+		nv_vdev->irq_triggers[i] = NULL;
 
 	return vfio_pci_core_init_dev(core_vdev);
 }
@@ -197,14 +211,15 @@ static void nv_rs_vfio_disable_hw_reset(struct pci_dev *pdev)
 static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 {
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
+	u64 bar1_size_bytes;
 	u64 vram_bytes;
 	u32 gfid;
 	int ret;
 
-	vram_bytes = vgpu_vram_mb ? ((u64)vgpu_vram_mb << 20)
-				  : (u64)pci_resource_len(pdev, 1);
-	if (!vram_bytes)
-		vram_bytes = 256ULL << 20;
+	bar1_size_bytes = (u64)pci_resource_len(pdev, 1);
+	if (!bar1_size_bytes)
+		bar1_size_bytes = 256ULL << 20;
+	vram_bytes = vgpu_vram_mb ? ((u64)vgpu_vram_mb << 20) : bar1_size_bytes;
 
 	int vf_id = pci_iov_vf_id(pdev);
 	gfid = (vf_id >= 0) ? (u32)(vf_id + 1) : 1U;
@@ -216,7 +231,8 @@ static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 		nv_vdev->attached = false;
 	}
 	ret = nv_rs_vgpu_attach_vf(vgpu_pf_gpu_id, gfid, vram_bytes,
-				   vgpu_boot42, &nv_rs_vfio_host_cbs, nv_vdev);
+				   bar1_size_bytes, vgpu_boot42,
+				   &nv_rs_vfio_host_cbs, nv_vdev);
 	if (ret >= 0) {
 		nv_vdev->vf_handle = ret;
 		nv_vdev->attached = true;
@@ -300,7 +316,7 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 		nv_vdev->bar0_len = 0;
 	}
 
-	nv_rs_vfio_clear_irq_trigger(nv_vdev);
+	nv_rs_vfio_clear_irq_triggers(nv_vdev);
 	vfio_pci_core_close_device(core_vdev);
 }
 
@@ -315,12 +331,43 @@ static int nv_rs_vfio_get_region_info_caps(struct vfio_device *core_vdev,
 		return ret;
 
 	if (info->index == VFIO_PCI_BAR0_REGION_INDEX) {
-		/* Trap all VF BAR0 reads/writes in the mediator; never allow direct mmap. */
+		struct {
+			struct vfio_region_info_cap_sparse_mmap sparse;
+			struct vfio_region_sparse_mmap_area area;
+		} cap = {
+			.sparse = {
+				.header = {
+					.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP,
+					.version = 1,
+				},
+				.nr_areas = 1,
+			},
+			.area = {
+				.offset = NV_RS_VFIO_USERMODE_OFF,
+				.size = NV_RS_VFIO_USERMODE_SIZE,
+			},
+		};
+
+		/*
+		 * Trap VFIO BAR0 [0x00000..0x30000) and [0x40000..end) in VgpuMediator,
+		 * while permitting sparse direct mmap of NV_VIRTUAL_FUNCTION [0x30000..0x40000)
+		 * (work-submit doorbell & timer page).
+		 */
+		kfree(caps->buf);
+		caps->buf = NULL;
+		caps->size = 0;
 		info->flags &= ~(VFIO_REGION_INFO_FLAG_MMAP |
 				 VFIO_REGION_INFO_FLAG_CAPS);
 		info->flags |=
 			VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 		info->cap_offset = 0;
+		if (info->size >= NV_RS_VFIO_USERMODE_OFF + NV_RS_VFIO_USERMODE_SIZE) {
+			if (vfio_info_add_capability(caps, &cap.sparse.header,
+						     sizeof(cap)) == 0) {
+				info->flags |= VFIO_REGION_INFO_FLAG_MMAP |
+					       VFIO_REGION_INFO_FLAG_CAPS;
+			}
+		}
 	}
 	return 0;
 }
@@ -331,10 +378,12 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	struct vfio_irq_set hdr;
 	unsigned long minsz;
 	size_t data_size = 0;
-	struct eventfd_ctx *new_ctx = NULL;
-	struct eventfd_ctx *old_ctx = NULL;
+	struct eventfd_ctx *new_ctxs[NV_RS_VFIO_MAX_IRQ_VECTORS] = { NULL };
+	struct eventfd_ctx *old_ctxs[NV_RS_VFIO_MAX_IRQ_VECTORS] = { NULL };
 	unsigned long flags;
-	bool update_trigger = false;
+	bool clear_all = false;
+	bool update_range = false;
+	u32 i;
 	int ret;
 
 	u32 max_vecs = 1;
@@ -360,40 +409,73 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	     hdr.index == VFIO_PCI_INTX_IRQ_INDEX) &&
 	    (hdr.flags & VFIO_IRQ_SET_ACTION_TRIGGER)) {
 		if ((hdr.flags & VFIO_IRQ_SET_DATA_NONE) && hdr.count == 0) {
-			update_trigger = true;
+			clear_all = true;
 		} else if ((hdr.flags & VFIO_IRQ_SET_DATA_EVENTFD) &&
-			   hdr.start == 0 && hdr.count >= 1) {
-			s32 fd = -1;
+			   hdr.count >= 1) {
+			if (hdr.start >= NV_RS_VFIO_MAX_IRQ_VECTORS ||
+			    hdr.count > NV_RS_VFIO_MAX_IRQ_VECTORS - hdr.start)
+				return -EINVAL;
+			for (i = 0; i < hdr.count; i++) {
+				s32 fd = -1;
 
-			if (copy_from_user(&fd, (void __user *)(arg + minsz),
-					   sizeof(fd)))
-				return -EFAULT;
-			if (fd >= 0) {
-				new_ctx = eventfd_ctx_fdget(fd);
-				if (IS_ERR(new_ctx))
-					return PTR_ERR(new_ctx);
+				if (copy_from_user(&fd,
+						   (s32 __user *)(arg + minsz) + i,
+						   sizeof(fd))) {
+					ret = -EFAULT;
+					goto err_put_new;
+				}
+				if (fd >= 0) {
+					new_ctxs[i] = eventfd_ctx_fdget(fd);
+					if (IS_ERR(new_ctxs[i])) {
+						ret = PTR_ERR(new_ctxs[i]);
+						new_ctxs[i] = NULL;
+						goto err_put_new;
+					}
+				}
 			}
-			update_trigger = true;
+			update_range = true;
 		}
 	}
 
 	ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev,
 				  VFIO_DEVICE_SET_IRQS, arg);
 
-	if (update_trigger) {
+	if (clear_all) {
 		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
-		old_ctx = nv_vdev->irq_trigger;
-		nv_vdev->irq_trigger = new_ctx;
+		for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+			old_ctxs[i] = nv_vdev->irq_triggers[i];
+			nv_vdev->irq_triggers[i] = NULL;
+		}
 		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
-		if (old_ctx)
-			eventfd_ctx_put(old_ctx);
+		for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+			if (old_ctxs[i])
+				eventfd_ctx_put(old_ctxs[i]);
+		}
+		if (ret == -EINVAL || ret == -ENOTTY)
+			ret = 0;
+	} else if (update_range) {
+		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < hdr.count; i++) {
+			old_ctxs[i] = nv_vdev->irq_triggers[hdr.start + i];
+			nv_vdev->irq_triggers[hdr.start + i] = new_ctxs[i];
+		}
+		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < hdr.count; i++) {
+			if (old_ctxs[i])
+				eventfd_ctx_put(old_ctxs[i]);
+		}
 		/* Allow virtual MSI/MSI-X eventfd injection even when VF msix_cap is hidden. */
 		if (ret == -EINVAL || ret == -ENOTTY)
 			ret = 0;
-	} else if (new_ctx) {
-		eventfd_ctx_put(new_ctx);
 	}
 
+	return ret;
+
+err_put_new:
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+		if (new_ctxs[i])
+			eventfd_ctx_put(new_ctxs[i]);
+	}
 	return ret;
 }
 
@@ -574,10 +656,18 @@ static ssize_t nv_rs_vfio_write(struct vfio_device *core_vdev,
 static int nv_rs_vfio_mmap(struct vfio_device *core_vdev,
 			   struct vm_area_struct *vma)
 {
-	u64 index = VFIO_PCI_OFFSET_TO_INDEX((u64)vma->vm_pgoff << PAGE_SHIFT);
+	u64 pgoff_bytes = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	u64 index = VFIO_PCI_OFFSET_TO_INDEX(pgoff_bytes);
 
-	if (index == VFIO_PCI_BAR0_REGION_INDEX)
-		return -EINVAL;
+	if (index == VFIO_PCI_BAR0_REGION_INDEX) {
+		u64 off = pgoff_bytes & VFIO_PCI_OFFSET_MASK;
+		u64 len = (u64)(vma->vm_end - vma->vm_start);
+
+		if (len == 0 || off < NV_RS_VFIO_USERMODE_OFF ||
+		    off + len < off ||
+		    off + len > NV_RS_VFIO_USERMODE_OFF + NV_RS_VFIO_USERMODE_SIZE)
+			return -EINVAL;
+	}
 
 	return vfio_pci_core_mmap(core_vdev, vma);
 }

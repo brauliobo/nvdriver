@@ -61,6 +61,56 @@ pub const CTRL_CMD_GR_GET_INFO: u32 = 0x2080_1201;
 pub const CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`0x00800292`).
 pub const CTRL_CMD_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
+/// `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS` (`0x00800294`).
+pub const CTRL_CMD_GPU_GET_BRAND_CAPS: u32 = 0x0080_0294;
+/// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` (`0xc36f0108`).
+pub const CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
+/// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (`0xc36f010a`).
+pub const CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX: u32 = 0xc36f_010a;
+/// `NVA06C_CTRL_CMD_GPFIFO_SCHEDULE` (`0xa06c0101`).
+pub const CTRL_CMD_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
+/// `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`0xa06f0103`).
+pub const CTRL_CMD_CH_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
+/// `NVA06C_CTRL_CMD_PREEMPT` (`0xa06c0105`).
+pub const CTRL_CMD_TSG_PREEMPT: u32 = 0xa06c_0105;
+/// `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` (`0x2080012b`).
+pub const CTRL_CMD_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
+/// `NV2080_CTRL_CMD_GPU_EVICT_CTX` (`0x2080012c`).
+pub const CTRL_CMD_GPU_EVICT_CTX: u32 = 0x2080_012c;
+/// `NV2080_CTRL_CMD_GPU_INITIALIZE_CTX` (`0x2080012d`).
+pub const CTRL_CMD_GPU_INITIALIZE_CTX: u32 = 0x2080_012d;
+/// `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`0x20801303`).
+pub const CTRL_CMD_FB_GET_INFO_V2: u32 = 0x2080_1303;
+/// `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO` (`0x20801219`).
+pub const CTRL_CMD_GR_GET_CTX_BUFFER_INFO: u32 = 0x2080_1219;
+/// `NV2080_CTRL_CMD_KGR_GET_CTX_BUFFER_PTES` (`0x20800a28`).
+pub const CTRL_CMD_KGR_GET_CTX_BUFFER_PTES: u32 = 0x2080_0a28;
+/// `NV2080_CTRL_CMD_FB_GET_FS_INFO` (`0x20801346`).
+pub const CTRL_CMD_FB_GET_FS_INFO: u32 = 0x2080_1346;
+/// `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`0x20803801`).
+pub const CTRL_CMD_GRMGR_GET_GR_FS_INFO: u32 = 0x2080_3801;
+/// `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x20802a02`).
+pub const CTRL_CMD_CE_GET_CE_PCE_MASK: u32 = 0x2080_2a02;
+/// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE` (`0x90960103`).
+pub const CTRL_CMD_GET_ZBC_CLEAR_TABLE: u32 = 0x9096_0103;
+/// `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK` (`0x90e60102`).
+pub const CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK: u32 = 0x90e6_0102;
+/// `NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS` (`0x20801702`).
+pub const CTRL_CMD_MC_SERVICE_INTERRUPTS: u32 = 0x2080_1702;
+/// `NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES` (`0x90f10106`).
+pub const CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90f1_0106;
+/// `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x00801812`).
+pub const CTRL_CMD_DMA_SET_DEFAULT_VASPACE: u32 = 0x0080_1812;
+/// `NVA06F_CTRL_CMD_STOP_CHANNEL` (`0xa06f010f`).
+pub const CTRL_CMD_STOP_CHANNEL: u32 = 0xa06f_010f;
+
+/// `NV_CTRL_CPU_DOORBELL_VECTORID_VALUE_CONSTANT` (`dev_ctrl.h:35`), leaf 4 bit 1.
+pub const VF_CPU_DOORBELL_VECTOR: u32 = 129;
+pub const VF_CPU_DOORBELL_LEAF: usize = (VF_CPU_DOORBELL_VECTOR / 32) as usize;
+pub const VF_CPU_DOORBELL_BIT: u32 = 1u32 << (VF_CPU_DOORBELL_VECTOR % 32);
+
+/// Maximum `pRpc->maxRpcSize` (`RM_PAGE_SIZE`) for legacy single-packet RPC framing.
+pub const VGPU_MAX_SINGLE_RPC_BYTES: usize = 4096;
 
 /// VF BAR0 trapped register offsets (`dev_vm.h`, `nv_ref.h`, `nv_sriov_defines.h`).
 pub mod bar0_reg {
@@ -173,10 +223,29 @@ pub mod vgpu_func {
     pub const GSP_RM_CONTROL: u32 = 76;
     pub const GET_STATIC_INFO2: u32 = 77;
     pub const UNSET_PAGE_DIRECTORY: u32 = 79;
+    pub const CTRL_GET_ZBC_CLEAR_TABLE: u32 = 94;
+    pub const CTRL_GPFIFO_SCHEDULE: u32 = 97;
+    pub const CTRL_PREEMPT: u32 = 99;
     pub const GSP_RM_ALLOC: u32 = 103;
+    pub const CTRL_GPU_PROMOTE_CTX: u32 = 111;
+    pub const CTRL_GPU_INITIALIZE_CTX: u32 = 115;
+    pub const CTRL_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 116;
+    pub const CTRL_MC_SERVICE_INTERRUPTS: u32 = 119;
+    pub const CTRL_DMA_SET_DEFAULT_VASPACE: u32 = 120;
+    pub const CTRL_GET_CE_PCE_MASK: u32 = 121;
+    pub const CTRL_FB_GET_INFO_V2: u32 = 142;
+    pub const CTRL_GR_GET_CTX_BUFFER_INFO: u32 = 144;
+    pub const CTRL_KGR_GET_CTX_BUFFER_PTES: u32 = 145;
+    pub const CTRL_GPU_EVICT_CTX: u32 = 146;
+    pub const CTRL_FB_GET_FS_INFO: u32 = 147;
+    pub const CTRL_GRMGR_GET_GR_FS_INFO: u32 = 148;
+    pub const CTRL_STOP_CHANNEL: u32 = 149;
     pub const GET_CONSOLIDATED_GR_STATIC_INFO: u32 = 156;
     pub const REGISTER_VIRTUAL_EVENT_BUFFER: u32 = 169;
     pub const CTRL_EVENT_BUFFER_UPDATE_GET: u32 = 170;
+    pub const CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 186;
+    pub const CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX: u32 = 187;
+    pub const CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK: u32 = 189;
     pub const INVALIDATE_TLB: u32 = 200;
     pub const RM_API_CONTROL: u32 = 204;
     pub const GET_STATIC_DATA: u32 = 207;
@@ -400,6 +469,60 @@ impl VgpuGspCtrlBuf {
     }
 }
 
+/// `VGPU_EVENT_BUF_ENTRY` (`dev_vgpu.h:160-186`, 40 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VgpuEventBufEntry {
+    pub h_client: u32,
+    pub h_object: u32,
+    pub notify_index: u32,
+    pub flags: u32,
+    pub timestamp_lo: u32,
+    pub timestamp_hi: u32,
+    pub info32: u32,
+    pub info16: u32,
+    pub status: u32,
+    pub rc_chid: u32,
+}
+
+impl VgpuEventBufEntry {
+    pub const WIRE_BYTES: usize = 40;
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<(), gsp_rpc::Error> {
+        if out.len() < Self::WIRE_BYTES {
+            return Err(gsp_rpc::Error::BufferTooSmall);
+        }
+        wr_u32(out, 0x00, self.h_client);
+        wr_u32(out, 0x04, self.h_object);
+        wr_u32(out, 0x08, self.notify_index);
+        wr_u32(out, 0x0c, self.flags);
+        wr_u32(out, 0x10, self.timestamp_lo);
+        wr_u32(out, 0x14, self.timestamp_hi);
+        wr_u32(out, 0x18, self.info32);
+        wr_u32(out, 0x1c, self.info16);
+        wr_u32(out, 0x20, self.status);
+        wr_u32(out, 0x24, self.rc_chid);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, gsp_rpc::Error> {
+        if bytes.len() < Self::WIRE_BYTES {
+            return Err(gsp_rpc::Error::BufferTooSmall);
+        }
+        Ok(Self {
+            h_client: rd_u32(bytes, 0x00),
+            h_object: rd_u32(bytes, 0x04),
+            notify_index: rd_u32(bytes, 0x08),
+            flags: rd_u32(bytes, 0x0c),
+            timestamp_lo: rd_u32(bytes, 0x10),
+            timestamp_hi: rd_u32(bytes, 0x14),
+            info32: rd_u32(bytes, 0x18),
+            info16: rd_u32(bytes, 0x1c),
+            status: rd_u32(bytes, 0x20),
+            rc_chid: rd_u32(bytes, 0x24),
+        })
+    }
+}
+
 /// Decoded/encoded `VGPU_GSP_RESPONSE_BUF_V1` (`dev_vgpu.h:310-323`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct VgpuGspResponseBuf {
@@ -528,6 +651,14 @@ impl VgpuStaticProfile {
         }
     }
 
+    /// Overrides the reported VF BAR1 aperture size (bytes) from host `pci_resource_len(pdev, 1)`.
+    pub const fn with_bar1_size(mut self, bar1_size_bytes: u64) -> Self {
+        if bar1_size_bytes != 0 {
+            self.bar1_size_bytes = bar1_size_bytes;
+        }
+        self
+    }
+
     /// Writes `NV2080_CTRL_INTERNAL_STATIC_GR_GET_INFO_PARAMS_v2E_06` (`8 * 63 * 8 = 4032` bytes)
     /// into a slice at `offset..offset+size`, populating engine 0's `infoList`.
     pub fn read_consolidated_gr_info(&self, offset: u32, out: &mut [u8]) -> usize {
@@ -619,6 +750,17 @@ pub trait VgpuHostBackend {
         rpc_result::SUCCESS
     }
 
+    fn set_guest_system_info_ext(
+        &mut self,
+        _domain: u32,
+        _bus: u16,
+        _device: u16,
+        _grid_build_csp: u32,
+        _clk_enum_style: u32,
+    ) -> u32 {
+        rpc_result::SUCCESS
+    }
+
     fn get_static_data(&mut self, profile: &VgpuStaticProfile, offset: u32, out: &mut [u8]) -> u32 {
         let _ = (profile, offset);
         zero_bytes(out);
@@ -678,6 +820,7 @@ pub trait VgpuHostBackend {
         rpc_result::SUCCESS
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rm_unmap_memory_dma(
         &mut self,
         _client: u32,
@@ -686,10 +829,12 @@ pub trait VgpuHostBackend {
         _memory: u32,
         _flags: u32,
         _dma_offset: u64,
+        _size: u64,
     ) -> u32 {
         rpc_result::SUCCESS
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rm_alloc_memory(
         &mut self,
         _client: u32,
@@ -697,7 +842,14 @@ pub trait VgpuHostBackend {
         _memory: u32,
         _host_class: u32,
         _flags: u32,
+        _pte_adjust: u32,
+        _format: u32,
         _length: u64,
+        _page_count: u32,
+        _page_granularity: u32,
+        _numa_node: i32,
+        _idr: u32,
+        _pte_bytes: &[u8],
     ) -> u32 {
         rpc_result::SUCCESS
     }
@@ -714,7 +866,17 @@ pub trait VgpuHostBackend {
         rpc_result::SUCCESS
     }
 
-    fn rm_alloc_channel_dma(&mut self, _payload: &mut [u8]) -> u32 {
+    #[allow(clippy::too_many_arguments)]
+    fn rm_alloc_channel_dma(
+        &mut self,
+        _client: u32,
+        _device: u32,
+        _channel: u32,
+        _host_class: u32,
+        _flags: u32,
+        _params_v1f_04: &mut [u8],
+        _chid_out: &mut u32,
+    ) -> u32 {
         rpc_result::SUCCESS
     }
 
@@ -777,16 +939,33 @@ pub struct VgpuSession {
     pub msg_buf_bar2_offset: u64,
     pub msg_buf_bytes: usize,
     pub shared_mem_gpa: Option<u64>,
+    pub shared_mem_aperture: VgpuBufAperture,
+    pub shared_mem_bar2_offset: u64,
+    pub shared_mem_bytes: usize,
     pub event_buf_gpa: Option<u64>,
+    pub event_buf_aperture: VgpuBufAperture,
+    pub event_buf_bar2_offset: u64,
+    pub event_buf_bytes: usize,
+    pub put_event_buf: u32,
     pub negotiated_vgx_major: u32,
     pub negotiated_vgx_minor: u32,
     pub guest_os_type: u32,
+    pub guest_domain: u32,
+    pub guest_bus: u16,
+    pub guest_device: u16,
+    pub guest_grid_build_csp: u32,
+    pub guest_clk_domain_enum_style: u32,
     pub timer_ns: u64,
     pub setup_complete: bool,
     pub hide_vf_on_first_boot1_read: bool,
     boot1_probe_read_done: bool,
     pub stats: VgpuSessionStats,
-    /// Single scratch frame buffer (4 KiB max) kept in the session struct so stack frames
+    large_rpc_active: bool,
+    large_rpc_hdr: RpcHeader,
+    large_rpc_expected: usize,
+    large_rpc_received: usize,
+    large_rpc_next_seq: u32,
+    /// Single scratch frame buffer (128 KiB max) kept in the session struct so stack frames
     /// stay far below `tools/check_kernel_module.py`'s 1,024-byte kernel limit.
     frame_buf: [u8; VGPU_MAX_RPC_FRAME_BYTES],
 }
@@ -801,6 +980,8 @@ impl VgpuSession {
         self.timer_ns = 0x0000_0001_0000_0000;
         self.hide_vf_on_first_boot1_read = true;
         self.boot1_probe_read_done = false;
+        self.large_rpc_active = false;
+        self.large_rpc_hdr = RpcHeader::request(0, 0, 0, gfid);
     }
 
     pub const fn new(gfid: u32, profile: VgpuStaticProfile) -> Self {
@@ -827,10 +1008,22 @@ impl VgpuSession {
             msg_buf_bar2_offset: 0,
             msg_buf_bytes: 0,
             shared_mem_gpa: None,
+            shared_mem_aperture: VgpuBufAperture::Invalid,
+            shared_mem_bar2_offset: 0,
+            shared_mem_bytes: 0,
             event_buf_gpa: None,
+            event_buf_aperture: VgpuBufAperture::Invalid,
+            event_buf_bar2_offset: 0,
+            event_buf_bytes: 0,
+            put_event_buf: 0,
             negotiated_vgx_major: VGX_MAJOR_VERSION_NUMBER_620,
             negotiated_vgx_minor: VGX_MINOR_VERSION_NUMBER_620,
             guest_os_type: 0,
+            guest_domain: 0,
+            guest_bus: 0,
+            guest_device: 0,
+            guest_grid_build_csp: 0,
+            guest_clk_domain_enum_style: 0,
             timer_ns: 0x0000_0001_0000_0000,
             setup_complete: false,
             hide_vf_on_first_boot1_read: false,
@@ -845,6 +1038,11 @@ impl VgpuSession {
                 last_rpc_result: 0,
                 class_translations: 0,
             },
+            large_rpc_active: false,
+            large_rpc_hdr: RpcHeader::request(0, 0, 0, gfid),
+            large_rpc_expected: 0,
+            large_rpc_received: 0,
+            large_rpc_next_seq: 0,
             frame_buf: [0u8; VGPU_MAX_RPC_FRAME_BYTES],
         }
     }
@@ -876,7 +1074,7 @@ impl VgpuSession {
                 let mut i = 0usize;
                 while i < 8 {
                     if (self.intr_leaf_pending[i] & self.intr_leaf_en[i]) != 0 {
-                        top |= 1u32 << i;
+                        top |= 1u32 << (i / 2);
                     }
                     i += 1;
                 }
@@ -953,7 +1151,11 @@ impl VgpuSession {
             | bar0_reg::VF_BIND_STATUS
             | bar0_reg::VF_MMU_INVALIDATE_PDB
             | bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB
-            | bar0_reg::VF_MMU_INVALIDATE => {
+            | bar0_reg::VF_MMU_INVALIDATE
+            | bar0_reg::VF_USERMODE_TIME_0
+            | bar0_reg::VF_USERMODE_TIME_1
+            | bar0_reg::VF_USERMODE_DOORBELL
+            | bar0_reg::VF_USERMODE_ERR_CONT => {
                 if let Some(hw) = backend.hw_bar0_read32(offset) {
                     return hw;
                 }
@@ -1054,8 +1256,7 @@ impl VgpuSession {
                 backend.hw_bar0_write32(offset, val);
             }
             bar0_reg::VF_USERMODE_DOORBELL => {
-                // Channel GP-FIFO work-submit token doorbell; forward hook if needed.
-                let _ = val;
+                backend.hw_bar0_write32(offset, val);
             }
             _ => {}
         }
@@ -1085,6 +1286,121 @@ impl VgpuSession {
         }
     }
 
+    fn raise_vf_irq<B: VgpuHostBackend>(&mut self, leaf: usize, bit_mask: u32, backend: &mut B) {
+        if leaf < self.intr_leaf_pending.len() {
+            self.intr_leaf_pending[leaf] |= bit_mask;
+        }
+        backend.inject_irq(0);
+        self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
+    }
+
+    /// Latches an arbitrary GPU interrupt vector in `VF_CPU_INTR_LEAF(i)` and injects virtual IRQ 0.
+    pub fn inject_hw_vector<B: VgpuHostBackend>(&mut self, vector: u32, backend: &mut B) {
+        let leaf = ((vector / 32) as usize).min(self.intr_leaf_pending.len() - 1);
+        let bit = 1u32 << (vector % 32);
+        self.raise_vf_irq(leaf, bit, backend);
+    }
+
+    /// Writes a `VGPU_EVENT_BUF_ENTRY` into `eventBuf` (SYSMEM or FBMEM), advances `putEventBuf`
+    /// in `responseBuf`, latches `VF_CPU_DOORBELL_VECTOR` (leaf 4 bit 1), and raises IRQ 0.
+    pub fn inject_vgpu_event<B: VgpuHostBackend>(
+        &mut self,
+        entry: &VgpuEventBufEntry,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        let resp_gpa = self.response_buf_gpa.ok_or(-19)?;
+        if self.event_buf_aperture == VgpuBufAperture::Invalid
+            || self.event_buf_bytes < VgpuEventBufEntry::WIRE_BYTES
+        {
+            return Err(-19);
+        }
+        let max_entries = (self.event_buf_bytes / VgpuEventBufEntry::WIRE_BYTES) as u32;
+        if max_entries == 0 {
+            return Err(-22);
+        }
+        let idx = self.put_event_buf % max_entries;
+        let mut raw = [0u8; VgpuEventBufEntry::WIRE_BYTES];
+        entry.encode(&mut raw).map_err(|_| -22)?;
+        Self::write_buf_at(
+            self.event_buf_aperture,
+            self.event_buf_gpa,
+            self.event_buf_bar2_offset,
+            backend,
+            u64::from(idx) * (VgpuEventBufEntry::WIRE_BYTES as u64),
+            &raw,
+        )?;
+        self.put_event_buf = (idx + 1) % max_entries;
+        let mut put_bytes = [0u8; 4];
+        wr_u32(&mut put_bytes, 0, self.put_event_buf);
+        backend.write_guest_mem(resp_gpa + 0x04, &put_bytes)?;
+        self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
+        Ok(())
+    }
+
+    pub fn read_shared_mem_at<B: VgpuHostBackend>(
+        &self,
+        backend: &mut B,
+        off: u64,
+        dst: &mut [u8],
+    ) -> Result<(), i32> {
+        Self::read_buf_at(
+            self.shared_mem_aperture,
+            self.shared_mem_gpa,
+            self.shared_mem_bar2_offset,
+            backend,
+            off,
+            dst,
+        )
+    }
+
+    pub fn write_shared_mem_at<B: VgpuHostBackend>(
+        &self,
+        backend: &mut B,
+        off: u64,
+        src: &[u8],
+    ) -> Result<(), i32> {
+        Self::write_buf_at(
+            self.shared_mem_aperture,
+            self.shared_mem_gpa,
+            self.shared_mem_bar2_offset,
+            backend,
+            off,
+            src,
+        )
+    }
+
+    pub fn read_event_buf_at<B: VgpuHostBackend>(
+        &self,
+        backend: &mut B,
+        off: u64,
+        dst: &mut [u8],
+    ) -> Result<(), i32> {
+        Self::read_buf_at(
+            self.event_buf_aperture,
+            self.event_buf_gpa,
+            self.event_buf_bar2_offset,
+            backend,
+            off,
+            dst,
+        )
+    }
+
+    pub fn write_event_buf_at<B: VgpuHostBackend>(
+        &self,
+        backend: &mut B,
+        off: u64,
+        src: &[u8],
+    ) -> Result<(), i32> {
+        Self::write_buf_at(
+            self.event_buf_aperture,
+            self.event_buf_gpa,
+            self.event_buf_bar2_offset,
+            backend,
+            off,
+            src,
+        )
+    }
+
     fn service_setup_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
         let ctrl_info = VgpuGspBufAddr {
             raw_addr: self.ctrl_scratch_raw(),
@@ -1094,6 +1410,20 @@ impl VgpuSession {
             // Guest RM sends VALIDITY_INVALID on teardown (`_vgpuGspTeardownCommunicationWithPlugin`).
             self.setup_complete = false;
             self.boot1_probe_read_done = false;
+            self.large_rpc_active = false;
+            self.msg_buf_aperture = VgpuBufAperture::Invalid;
+            self.msg_buf_gpa = None;
+            self.msg_buf_bar2_offset = 0;
+            self.msg_buf_bytes = 0;
+            self.shared_mem_aperture = VgpuBufAperture::Invalid;
+            self.shared_mem_gpa = None;
+            self.shared_mem_bar2_offset = 0;
+            self.shared_mem_bytes = 0;
+            self.event_buf_aperture = VgpuBufAperture::Invalid;
+            self.event_buf_gpa = None;
+            self.event_buf_bar2_offset = 0;
+            self.event_buf_bytes = 0;
+            self.put_event_buf = 0;
             if let Some(resp_gpa) = self.response_buf_gpa {
                 let mut hdr = [0u8; 0x80];
                 if let Some(ctrl_gpa) = self.ctrl_buf_gpa {
@@ -1108,8 +1438,7 @@ impl VgpuSession {
                 let mut rbuf = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
                 let _ = resp.encode_header(&mut rbuf);
                 let _ = backend.write_guest_mem(resp_gpa, &rbuf);
-                backend.inject_irq(0);
-                self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
+                self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
             }
             self.ctrl_buf_gpa = None;
             return Ok(());
@@ -1145,9 +1474,33 @@ impl VgpuSession {
         self.msg_buf_bar2_offset = ctrl.msg_buf.bar2_offset;
         self.msg_buf_gpa = ctrl.msg_buf.gpa();
         self.msg_buf_bytes = ctrl.msg_buf.size().bytes();
+        self.shared_mem_aperture = if ctrl.shared_mem.is_valid() {
+            ctrl.shared_mem.aperture()
+        } else {
+            VgpuBufAperture::Invalid
+        };
+        self.shared_mem_bar2_offset = ctrl.shared_mem.bar2_offset;
         self.shared_mem_gpa = ctrl.shared_mem.gpa();
+        self.shared_mem_bytes = if ctrl.shared_mem.is_valid() {
+            ctrl.shared_mem.size().bytes()
+        } else {
+            0
+        };
+        self.event_buf_aperture = if ctrl.event_buf.is_valid() {
+            ctrl.event_buf.aperture()
+        } else {
+            VgpuBufAperture::Invalid
+        };
+        self.event_buf_bar2_offset = ctrl.event_buf.bar2_offset;
         self.event_buf_gpa = ctrl.event_buf.gpa();
+        self.event_buf_bytes = if ctrl.event_buf.is_valid() {
+            ctrl.event_buf.size().bytes()
+        } else {
+            0
+        };
+        self.put_event_buf = 0;
         self.guest_os_type = ctrl.guest_os_type;
+        self.large_rpc_active = false;
         self.setup_complete = true;
         self.stats.setup_handshakes = self.stats.setup_handshakes.saturating_add(1);
 
@@ -1164,12 +1517,11 @@ impl VgpuSession {
         let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
         resp.encode_header(&mut resp_bytes).map_err(|_| -22)?;
         backend.write_guest_mem(resp_gpa, &resp_bytes)?;
-        backend.inject_irq(0);
-        self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
+        self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
         Ok(())
     }
 
-    fn read_msg_buf_at<B: VgpuHostBackend>(
+    fn read_buf_at<B: VgpuHostBackend>(
         ap: VgpuBufAperture,
         gpa: Option<u64>,
         bar2_off: u64,
@@ -1187,7 +1539,7 @@ impl VgpuSession {
         }
     }
 
-    fn write_msg_buf_at<B: VgpuHostBackend>(
+    fn write_buf_at<B: VgpuHostBackend>(
         ap: VgpuBufAperture,
         gpa: Option<u64>,
         bar2_off: u64,
@@ -1226,10 +1578,11 @@ impl VgpuSession {
 
         // Read the raw 32-byte "VRPC" header at msgBuf + 0.
         let mut hdr_bytes = [0u8; RPC_HEADER_BYTES];
-        Self::read_msg_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &mut hdr_bytes)?;
+        Self::read_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &mut hdr_bytes)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
+                self.large_rpc_active = false;
                 let raw_w0 = rd_u32(&hdr_bytes, 0);
                 let raw_w1 = rd_u32(&hdr_bytes, 4);
                 // Match rpc_headers.h: force valid signature/length and return INVALID_MESSAGE_FORMAT.
@@ -1237,12 +1590,11 @@ impl VgpuSession {
                 err_hdr.rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 err_hdr.rpc_result_private = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 let _ = err_hdr.encode(&mut hdr_bytes);
-                let _ = Self::write_msg_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &hdr_bytes);
+                let _ = Self::write_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &hdr_bytes);
                 let mut resp_id_bytes = [0u8; 4];
                 wr_u32(&mut resp_id_bytes, 0, request_id);
                 backend.write_guest_mem(resp_gpa, &resp_id_bytes)?;
-                backend.inject_irq(0);
-                self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
+                self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
                 self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
                 self.stats.last_rpc_function = raw_w0;
                 self.stats.last_rpc_sequence = raw_w1;
@@ -1252,9 +1604,88 @@ impl VgpuSession {
             }
         };
 
+        if rpc.function == vgpu_func::CONTINUATION_RECORD {
+            if !self.large_rpc_active || rpc.sequence != self.large_rpc_next_seq {
+                self.large_rpc_active = false;
+                let mut err_hdr = rpc;
+                err_hdr.rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                err_hdr.rpc_result_private = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                let _ = err_hdr.encode(&mut hdr_bytes);
+                let _ = Self::write_buf_at(msg_ap, msg_gpa, msg_bar2_off, backend, 0, &hdr_bytes);
+                let mut resp_id_bytes = [0u8; 4];
+                wr_u32(&mut resp_id_bytes, 0, request_id);
+                backend.write_guest_mem(resp_gpa, &resp_id_bytes)?;
+                self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
+                self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
+                self.stats.last_rpc_function = rpc.function;
+                self.stats.last_rpc_sequence = rpc.sequence;
+                self.stats.last_rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                self.stats.rpc_errors = self.stats.rpc_errors.saturating_add(1);
+                return Ok(());
+            }
+
+            let chunk_len = (rpc.length as usize).saturating_sub(RPC_HEADER_BYTES);
+            let avail = self.frame_buf.len().saturating_sub(self.large_rpc_received);
+            let read_len = chunk_len.min(avail);
+            if read_len > 0 {
+                Self::read_buf_at(
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    backend,
+                    RPC_HEADER_BYTES as u64,
+                    &mut self.frame_buf
+                        [self.large_rpc_received..self.large_rpc_received + read_len],
+                )?;
+            }
+            self.large_rpc_received = self.large_rpc_received.saturating_add(read_len);
+            self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
+
+            if self.large_rpc_received < self.large_rpc_expected && read_len == chunk_len {
+                // Wait for subsequent CONTINUATION_RECORD chunks before dispatching.
+                return Ok(());
+            }
+
+            self.large_rpc_active = false;
+            let mut primary_hdr = self.large_rpc_hdr;
+            let payload_len = self.large_rpc_received.saturating_sub(RPC_HEADER_BYTES);
+            let status = self.dispatch_vrpc(&mut primary_hdr, payload_len, backend);
+
+            primary_hdr.rpc_result = status;
+            if primary_hdr.rpc_result_private == rpc_result::RPC_PENDING {
+                primary_hdr.rpc_result_private = status;
+            }
+            let write_len = self.large_rpc_received.min(VGPU_MAX_SINGLE_RPC_BYTES);
+            primary_hdr.length = write_len as u32;
+            let _ = primary_hdr.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
+            Self::write_buf_at(
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                backend,
+                0,
+                &self.frame_buf[..write_len],
+            )?;
+
+            self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
+            self.stats.last_rpc_function = primary_hdr.function;
+            self.stats.last_rpc_sequence = primary_hdr.sequence;
+            self.stats.last_rpc_result = status;
+            if status != rpc_result::SUCCESS {
+                self.stats.rpc_errors = self.stats.rpc_errors.saturating_add(1);
+            }
+
+            let mut resp_id_bytes = [0u8; 4];
+            wr_u32(&mut resp_id_bytes, 0, request_id);
+            backend.write_guest_mem(resp_gpa, &resp_id_bytes)?;
+            self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
+            return Ok(());
+        }
+
+        self.large_rpc_active = false;
         let frame_len = (rpc.length as usize).min(VGPU_MAX_RPC_FRAME_BYTES);
         if frame_len > RPC_HEADER_BYTES {
-            Self::read_msg_buf_at(
+            Self::read_buf_at(
                 msg_ap,
                 msg_gpa,
                 msg_bar2_off,
@@ -1265,7 +1696,103 @@ impl VgpuSession {
         }
         let _ = rpc.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
 
-        let payload_len = frame_len.saturating_sub(RPC_HEADER_BYTES);
+        // Extend frame read/write length beyond fixed `rpc.length` for `RM_API_CONTROL` (204)
+        // (`0x20 + paramsSize`) and `GSP_RM_ALLOC` (103) (`0x20 + paramsSize`) (`rpc.c:6019, 11773`).
+        let mut effective_len = frame_len;
+        if rpc.function == vgpu_func::RM_API_CONTROL && frame_len >= RPC_HEADER_BYTES + 0x20 {
+            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x18) as usize;
+            let full_len = (RPC_HEADER_BYTES + 0x20)
+                .saturating_add(params_size)
+                .max(frame_len)
+                .min(VGPU_MAX_RPC_FRAME_BYTES);
+            if full_len > frame_len {
+                Self::read_buf_at(
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    backend,
+                    frame_len as u64,
+                    &mut self.frame_buf[frame_len..full_len],
+                )?;
+                effective_len = full_len;
+            }
+        } else if rpc.function == vgpu_func::GSP_RM_ALLOC && frame_len >= RPC_HEADER_BYTES + 0x20 {
+            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x14) as usize;
+            let full_len = (RPC_HEADER_BYTES + 0x20)
+                .saturating_add(params_size)
+                .max(frame_len)
+                .min(VGPU_MAX_RPC_FRAME_BYTES);
+            if full_len > frame_len {
+                Self::read_buf_at(
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    backend,
+                    frame_len as u64,
+                    &mut self.frame_buf[frame_len..full_len],
+                )?;
+                effective_len = full_len;
+            }
+        } else {
+            // Check whether `_issueRpcLarge` / `_issuePteDescRpc` fragmented this RPC across
+            // subsequent `CONTINUATION_RECORD` (71) messages.
+            let expected_total = if rpc.function == vgpu_func::ALLOC_MEMORY
+                && frame_len >= RPC_HEADER_BYTES + 0x3c
+            {
+                let pte_count = (rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x38) >> 16) as usize;
+                Some(RPC_HEADER_BYTES + 0x40 + pte_count.saturating_mul(8))
+            } else if rpc.function == vgpu_func::GSP_RM_CONTROL
+                && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
+                && frame_len >= RPC_HEADER_BYTES + 0x28
+            {
+                let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x10) as usize;
+                Some(RPC_HEADER_BYTES + 0x28 + params_size)
+            } else if rpc.function == vgpu_func::ALLOC_OBJECT
+                && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
+                && frame_len >= RPC_HEADER_BYTES + 0x18
+            {
+                let param_len = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x10) as usize;
+                Some(RPC_HEADER_BYTES + 0x18 + param_len)
+            } else {
+                None
+            };
+
+            if let Some(total) = expected_total {
+                if total > frame_len {
+                    if total <= VGPU_MAX_RPC_FRAME_BYTES {
+                        self.large_rpc_active = true;
+                        self.large_rpc_hdr = rpc;
+                        self.large_rpc_expected = total;
+                        self.large_rpc_received = frame_len;
+                        self.large_rpc_next_seq = rpc.sequence.wrapping_add(1);
+                        return Ok(());
+                    }
+                    rpc.rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                    rpc.rpc_result_private = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                    let _ = rpc.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
+                    Self::write_buf_at(
+                        msg_ap,
+                        msg_gpa,
+                        msg_bar2_off,
+                        backend,
+                        0,
+                        &self.frame_buf[..frame_len],
+                    )?;
+                    let mut resp_id_bytes = [0u8; 4];
+                    wr_u32(&mut resp_id_bytes, 0, request_id);
+                    backend.write_guest_mem(resp_gpa, &resp_id_bytes)?;
+                    self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
+                    self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
+                    self.stats.last_rpc_function = rpc.function;
+                    self.stats.last_rpc_sequence = rpc.sequence;
+                    self.stats.last_rpc_result = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                    self.stats.rpc_errors = self.stats.rpc_errors.saturating_add(1);
+                    return Ok(());
+                }
+            }
+        }
+
+        let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
 
         rpc.rpc_result = status;
@@ -1273,13 +1800,13 @@ impl VgpuSession {
             rpc.rpc_result_private = status;
         }
         let _ = rpc.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
-        Self::write_msg_buf_at(
+        Self::write_buf_at(
             msg_ap,
             msg_gpa,
             msg_bar2_off,
             backend,
             0,
-            &self.frame_buf[..frame_len],
+            &self.frame_buf[..effective_len],
         )?;
 
         self.stats.rpc_calls = self.stats.rpc_calls.saturating_add(1);
@@ -1294,8 +1821,7 @@ impl VgpuSession {
         let mut resp_id_bytes = [0u8; 4];
         wr_u32(&mut resp_id_bytes, 0, request_id);
         backend.write_guest_mem(resp_gpa, &resp_id_bytes)?;
-        backend.inject_irq(0);
-        self.stats.irqs_injected = self.stats.irqs_injected.saturating_add(1);
+        self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
         Ok(())
     }
 
@@ -1332,7 +1858,30 @@ impl VgpuSession {
                 st
             }
 
-            vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => rpc_result::SUCCESS,
+            vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => {
+                // `rpc_set_guest_system_info_ext_v30_06`:
+                // +0x000 guestDriverBranch[0x100], +0x100 domain(u32), +0x104 bus(u16),
+                // +0x106 device(u16), +0x108 gridBuildCsp(u32), +0x10c bGuestClkDomainEnumStyleEnabled(u32)
+                if payload.len() < 0x10c {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                self.guest_domain = rd_u32(payload, 0x100);
+                self.guest_bus = u16::from_le_bytes([payload[0x104], payload[0x105]]);
+                self.guest_device = u16::from_le_bytes([payload[0x106], payload[0x107]]);
+                self.guest_grid_build_csp = rd_u32(payload, 0x108);
+                self.guest_clk_domain_enum_style = if payload.len() >= 0x110 {
+                    rd_u32(payload, 0x10c)
+                } else {
+                    0
+                };
+                backend.set_guest_system_info_ext(
+                    self.guest_domain,
+                    self.guest_bus,
+                    self.guest_device,
+                    self.guest_grid_build_csp,
+                    self.guest_clk_domain_enum_style,
+                )
+            }
 
             vgpu_func::GET_STATIC_DATA => {
                 if payload.len() < 8 {
@@ -1380,48 +1929,87 @@ impl VgpuSession {
             }
 
             vgpu_func::ALLOC_SHARE_DEVICE => {
-                if payload.len() < 12 {
+                // `rpc_alloc_share_device_v03_00` (`g_rpc-structures.h:355-361`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 hClass, +0x0c pad[4], +0x10 NV_DEVICE_ALLOCATION_PARAMETERS_v03_00 (48 B).
+                if payload.len() < 0x10 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
-                let h_client = rd_u32(payload, 0);
-                let h_device = rd_u32(payload, 4);
-                let h_class = rd_u32(payload, 8);
-                backend.rm_alloc(h_client, h_client, h_device, h_class, &mut payload[12..])
+                let h_client = rd_u32(payload, 0x00);
+                let h_device = rd_u32(payload, 0x04);
+                let h_class = rd_u32(payload, 0x08);
+                let wire = &payload[0x10..];
+                // Repack `NV_DEVICE_ALLOCATION_PARAMETERS_v03_00` (48 B) -> SDK `NV0080_ALLOC_PARAMETERS` (56 B).
+                let mut sdk_dev = [0u8; 56];
+                if wire.len() >= 48 {
+                    wr_u32(&mut sdk_dev, 0x00, 0); // deviceId = 0
+                    wr_u32(&mut sdk_dev, 0x04, rd_u32(wire, 0x08)); // hClientShare
+                    wr_u32(&mut sdk_dev, 0x08, rd_u32(wire, 0x0c)); // hTargetClient
+                    wr_u32(&mut sdk_dev, 0x0c, rd_u32(wire, 0x10)); // hTargetDevice
+                    wr_u32(&mut sdk_dev, 0x10, rd_u32(wire, 0x14)); // flags
+                    wr_u64(&mut sdk_dev, 0x18, rd_u64(wire, 0x18)); // vaSpaceSize
+                    wr_u32(&mut sdk_dev, 0x30, rd_u32(wire, 0x20)); // vaMode
+                }
+                backend.rm_alloc(h_client, h_client, h_device, h_class, &mut sdk_dev)
             }
 
             vgpu_func::ALLOC_SUBDEVICE => {
-                // `rpc_alloc_subdevice_v08_01`: +0x00 subDeviceInst, +0x04 NVOS21_PARAMETERS
-                if payload.len() < 28 {
+                // `rpc_alloc_subdevice_v08_01` (`g_rpc-structures.h:243-247`):
+                // +0x00 subDeviceInst, +0x04 pad[4], +0x08 hRoot, +0x0c hObjectParent,
+                // +0x10 hObjectNew, +0x14 hClass, +0x18 pAllocParms(u64), +0x20 status.
+                if payload.len() < 36 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
-                let h_client = rd_u32(payload, 4);
-                let h_parent = rd_u32(payload, 8);
-                let h_object = rd_u32(payload, 12);
-                let h_class = rd_u32(payload, 16);
+                let h_client = rd_u32(payload, 0x08);
+                let h_parent = rd_u32(payload, 0x0c);
+                let h_object = rd_u32(payload, 0x10);
+                let h_class = rd_u32(payload, 0x14);
                 let st = backend.rm_alloc(h_client, h_parent, h_object, h_class, &mut payload[..4]);
-                wr_u32(payload, 24, st);
+                wr_u32(payload, 0x20, st);
                 st
             }
 
             vgpu_func::ALLOC_OBJECT => {
-                // `rpc_alloc_object_v`: hClient, hParent, hObject, hClass, param_len, params[]
-                if payload.len() < 20 {
+                // `rpc_alloc_object_v2C_01` (`g_rpc-structures.h:191-199`):
+                // +0x00 hClient, +0x04 hParent, +0x08 hObject, +0x0c hClass,
+                // +0x10 param_len, +0x14 pad[4], +0x18 params[]
+                if payload.len() < 24 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
-                let h_client = rd_u32(payload, 0);
-                let h_parent = rd_u32(payload, 4);
-                let h_object = rd_u32(payload, 8);
-                let guest_class = rd_u32(payload, 12);
+                let h_client = rd_u32(payload, 0x00);
+                let h_parent = rd_u32(payload, 0x04);
+                let h_object = rd_u32(payload, 0x08);
+                let guest_class = rd_u32(payload, 0x0c);
                 let param_len =
-                    (rd_u32(payload, 16) as usize).min(payload.len().saturating_sub(20));
+                    (rd_u32(payload, 0x10) as usize).min(payload.len().saturating_sub(24));
                 let host_class = Self::map_class(&mut self.stats, guest_class);
-                backend.rm_alloc(
-                    h_client,
-                    h_parent,
-                    h_object,
-                    host_class,
-                    &mut payload[20..20 + param_len],
-                )
+                if host_class == rm_class::FERMI_VASPACE_A && param_len >= 32 {
+                    // Repack `alloc_object_FERMI_VASPACE_A_v2B_04` (40 B) -> SDK `NV_VASPACE_ALLOCATION_PARAMETERS` (56 B).
+                    let wire = &mut payload[24..24 + param_len];
+                    let mut sdk_vas = [0u8; 56];
+                    wr_u32(&mut sdk_vas, 0x00, rd_u32(wire, 0x00)); // index
+                    wr_u32(&mut sdk_vas, 0x04, rd_u32(wire, 0x04)); // flags
+                    wr_u64(&mut sdk_vas, 0x08, rd_u64(wire, 0x08)); // vaSize
+                    wr_u32(&mut sdk_vas, 0x20, rd_u32(wire, 0x10)); // bigPageSize
+                    wr_u64(&mut sdk_vas, 0x28, rd_u64(wire, 0x18)); // vaBase
+                    if wire.len() >= 36 {
+                        wr_u32(&mut sdk_vas, 0x30, rd_u32(wire, 0x20)); // pasid
+                    }
+                    let st =
+                        backend.rm_alloc(h_client, h_parent, h_object, host_class, &mut sdk_vas);
+                    if st == rpc_result::SUCCESS {
+                        wr_u64(wire, 0x08, rd_u64(&sdk_vas, 0x08));
+                        wr_u64(wire, 0x18, rd_u64(&sdk_vas, 0x28));
+                    }
+                    st
+                } else {
+                    backend.rm_alloc(
+                        h_client,
+                        h_parent,
+                        h_object,
+                        host_class,
+                        &mut payload[24..24 + param_len],
+                    )
+                }
             }
 
             vgpu_func::GSP_RM_ALLOC => {
@@ -1575,7 +2163,10 @@ impl VgpuSession {
             }
 
             vgpu_func::UNMAP_MEMORY_DMA => {
-                if payload.len() < 0x28 {
+                // `NVOS47_PARAMETERS_v2C_05` (`g_sdk-structures.h:384-394`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 hDma, +0x0c hMemory,
+                // +0x10 flags, +0x18 dmaOffset, +0x20 size, +0x28 status.
+                if payload.len() < 0x2c {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let h_client = rd_u32(payload, 0x00);
@@ -1584,11 +2175,20 @@ impl VgpuSession {
                 let h_memory = rd_u32(payload, 0x0c);
                 let flags = rd_u32(payload, 0x10);
                 let dma_offset = rd_u64(payload, 0x18);
-                backend.rm_unmap_memory_dma(h_client, h_device, h_dma, h_memory, flags, dma_offset)
+                let size = rd_u64(payload, 0x20);
+                let st = backend.rm_unmap_memory_dma(
+                    h_client, h_device, h_dma, h_memory, flags, dma_offset, size,
+                );
+                wr_u32(payload, 0x28, st);
+                st
             }
 
             vgpu_func::ALLOC_MEMORY => {
-                if payload.len() < 0x30 {
+                // `rpc_alloc_memory_v30_0A` (`g_rpc-structures.h:110-124`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 hMemory, +0x0c hClass, +0x10 flags,
+                // +0x14 pteAdjust, +0x18 format, +0x20 length, +0x28 pageCount,
+                // +0x2c pageArrayGranularity, +0x30 numaNode, +0x38 pteDesc (idr/length), +0x40 pte_pde[].
+                if payload.len() < 0x3c {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let h_client = rd_u32(payload, 0x00);
@@ -1596,15 +2196,171 @@ impl VgpuSession {
                 let h_memory = rd_u32(payload, 0x08);
                 let guest_class = rd_u32(payload, 0x0c);
                 let flags = rd_u32(payload, 0x10);
+                let pte_adjust = rd_u32(payload, 0x14);
+                let format = rd_u32(payload, 0x18);
                 let length = rd_u64(payload, 0x20);
+                let page_count = rd_u32(payload, 0x28);
+                let page_granularity = rd_u32(payload, 0x2c);
+                let numa_node = rd_u32(payload, 0x30) as i32;
+                let pte_desc_word = rd_u32(payload, 0x38);
+                let idr = pte_desc_word & 0x3;
+                let pte_count = ((pte_desc_word >> 16) & 0xffff) as usize;
+                let avail = payload.len().saturating_sub(0x40);
+                let pte_len = pte_count.saturating_mul(8).min(avail);
                 let host_class = Self::map_class(&mut self.stats, guest_class);
-                backend.rm_alloc_memory(h_client, h_device, h_memory, host_class, flags, length)
+                backend.rm_alloc_memory(
+                    h_client,
+                    h_device,
+                    h_memory,
+                    host_class,
+                    flags,
+                    pte_adjust,
+                    format,
+                    length,
+                    page_count,
+                    page_granularity,
+                    numa_node,
+                    idr,
+                    &payload[0x40..0x40 + pte_len],
+                )
             }
 
             vgpu_func::MAP_MEMORY => backend.rm_map_memory(payload),
             vgpu_func::UNMAP_MEMORY => backend.rm_unmap_memory(payload),
             vgpu_func::IDLE_CHANNELS => backend.rm_idle_channels(payload),
-            vgpu_func::ALLOC_CHANNEL_DMA => backend.rm_alloc_channel_dma(payload),
+            vgpu_func::ALLOC_CHANNEL_DMA => {
+                // `rpc_alloc_channel_dma_v1F_04` (`g_rpc-structures.h:128-137`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 hChannel, +0x0c hClass, +0x10 flags,
+                // +0x18 NV_CHANNEL_ALLOC_PARAMS_v1F_04 (216 B), +0xf0 chid(u32).
+                if payload.len() < 0xf4 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_device = rd_u32(payload, 0x04);
+                let h_channel = rd_u32(payload, 0x08);
+                let guest_class = rd_u32(payload, 0x0c);
+                let flags = rd_u32(payload, 0x10);
+                let host_class = Self::map_class(&mut self.stats, guest_class);
+                let mut chid = rd_u32(payload, 0xf0);
+                let st = backend.rm_alloc_channel_dma(
+                    h_client,
+                    h_device,
+                    h_channel,
+                    host_class,
+                    flags,
+                    &mut payload[0x18..0xf0],
+                    &mut chid,
+                );
+                wr_u32(payload, 0xf0, chid);
+                st
+            }
+
+            vgpu_func::GET_BRAND_CAPS => {
+                if payload.len() < 4 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let st = backend.rm_control(
+                    self.profile.internal_client,
+                    self.profile.internal_device,
+                    CTRL_CMD_GPU_GET_BRAND_CAPS,
+                    &mut payload[..4],
+                );
+                if st == rpc_result::NOT_SUPPORTED
+                    || st == rpc_result::RPC_API_CONTROL_NOT_SUPPORTED
+                {
+                    wr_u32(payload, 0, 0);
+                    rpc_result::SUCCESS
+                } else {
+                    st
+                }
+            }
+
+            vgpu_func::CTRL_GPFIFO_SCHEDULE => {
+                // `rpc_ctrl_gpfifo_schedule_v1A_0A`: +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c bEnable
+                if payload.len() < 0x0d {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_object = rd_u32(payload, 0x04);
+                let cmd = rd_u32(payload, 0x08);
+                let ctrl_cmd = if cmd != 0 {
+                    cmd
+                } else {
+                    CTRL_CMD_CH_GPFIFO_SCHEDULE
+                };
+                Self::handle_rm_control(
+                    &self.profile,
+                    backend,
+                    h_client,
+                    h_object,
+                    ctrl_cmd,
+                    &mut payload[0x0c..0x0d],
+                )
+            }
+
+            vgpu_func::CTRL_GPU_GET_INFO_V2
+            | vgpu_func::CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN
+            | vgpu_func::CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX
+            | vgpu_func::CTRL_PREEMPT
+            | vgpu_func::CTRL_GPU_PROMOTE_CTX
+            | vgpu_func::CTRL_GPU_INITIALIZE_CTX
+            | vgpu_func::CTRL_GPU_EVICT_CTX
+            | vgpu_func::CTRL_FB_GET_INFO_V2
+            | vgpu_func::CTRL_GR_GET_CTX_BUFFER_INFO
+            | vgpu_func::CTRL_KGR_GET_CTX_BUFFER_PTES
+            | vgpu_func::CTRL_FB_GET_FS_INFO
+            | vgpu_func::CTRL_GRMGR_GET_GR_FS_INFO
+            | vgpu_func::CTRL_GET_CE_PCE_MASK
+            | vgpu_func::CTRL_GET_ZBC_CLEAR_TABLE
+            | vgpu_func::CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
+            | vgpu_func::CTRL_MC_SERVICE_INTERRUPTS
+            | vgpu_func::CTRL_VASPACE_COPY_SERVER_RESERVED_PDES
+            | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
+            | vgpu_func::CTRL_STOP_CHANNEL => {
+                // Standard `rpc_ctrl_*` wire layout: +0x00 hClient, +0x04 hObject, +0x08 ctrlParams[]
+                if payload.len() < 8 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_object = rd_u32(payload, 0x04);
+                let cmd = match rpc.function {
+                    vgpu_func::CTRL_GPU_GET_INFO_V2 => CTRL_CMD_GPU_GET_INFO_V2,
+                    vgpu_func::CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN => {
+                        CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN
+                    }
+                    vgpu_func::CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX => {
+                        CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX
+                    }
+                    vgpu_func::CTRL_PREEMPT => CTRL_CMD_TSG_PREEMPT,
+                    vgpu_func::CTRL_GPU_PROMOTE_CTX => CTRL_CMD_GPU_PROMOTE_CTX,
+                    vgpu_func::CTRL_GPU_INITIALIZE_CTX => CTRL_CMD_GPU_INITIALIZE_CTX,
+                    vgpu_func::CTRL_GPU_EVICT_CTX => CTRL_CMD_GPU_EVICT_CTX,
+                    vgpu_func::CTRL_FB_GET_INFO_V2 => CTRL_CMD_FB_GET_INFO_V2,
+                    vgpu_func::CTRL_GR_GET_CTX_BUFFER_INFO => CTRL_CMD_GR_GET_CTX_BUFFER_INFO,
+                    vgpu_func::CTRL_KGR_GET_CTX_BUFFER_PTES => CTRL_CMD_KGR_GET_CTX_BUFFER_PTES,
+                    vgpu_func::CTRL_FB_GET_FS_INFO => CTRL_CMD_FB_GET_FS_INFO,
+                    vgpu_func::CTRL_GRMGR_GET_GR_FS_INFO => CTRL_CMD_GRMGR_GET_GR_FS_INFO,
+                    vgpu_func::CTRL_GET_CE_PCE_MASK => CTRL_CMD_CE_GET_CE_PCE_MASK,
+                    vgpu_func::CTRL_GET_ZBC_CLEAR_TABLE => CTRL_CMD_GET_ZBC_CLEAR_TABLE,
+                    vgpu_func::CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK => {
+                        CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
+                    }
+                    vgpu_func::CTRL_MC_SERVICE_INTERRUPTS => CTRL_CMD_MC_SERVICE_INTERRUPTS,
+                    vgpu_func::CTRL_VASPACE_COPY_SERVER_RESERVED_PDES => {
+                        CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES
+                    }
+                    vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE => CTRL_CMD_DMA_SET_DEFAULT_VASPACE,
+                    _ => CTRL_CMD_STOP_CHANNEL,
+                };
+                Self::handle_rm_control(
+                    &self.profile,
+                    backend,
+                    h_client,
+                    h_object,
+                    cmd,
+                    &mut payload[8..],
+                )
+            }
 
             vgpu_func::ALLOC_VIDMEM
             | vgpu_func::ALLOC_VIRTMEM
@@ -1678,32 +2434,62 @@ impl VgpuSession {
 /// Pure-Rust in-memory mock backend for unit testing the complete vGPU protocol offline.
 pub struct MockVgpuHostBackend {
     pub guest_mem: [u8; 32 * 1024],
+    pub fb_mem: [u8; 32 * 1024],
     pub base_gpa: u64,
     pub irqs_injected: u32,
     pub alloc_count: u32,
     pub last_alloc_host_class: u32,
+    pub last_alloc_params_len: usize,
+    pub last_alloc_vas_va_base: u64,
+    pub last_alloc_dev_va_mode: u32,
+    pub alloc_mem_count: u32,
+    pub last_alloc_mem_ptes: usize,
+    pub last_alloc_mem_first_pfn: u64,
+    pub alloc_chan_count: u32,
+    pub last_chan_chid: u32,
+    pub idle_chan_count: u32,
     pub control_count: u32,
     pub last_control_cmd: u32,
+    pub last_control_params_len: usize,
     pub free_count: u32,
     pub unload_count: u32,
     pub dma_map_count: u32,
+    pub dma_unmap_count: u32,
     pub bar_pde_updates: u32,
+    pub hw_doorbell_writes: u32,
+    pub last_hw_doorbell_val: u32,
+    pub sysinfo_ext_count: u32,
 }
 
 impl MockVgpuHostBackend {
     pub const fn new(base_gpa: u64) -> Self {
         Self {
             guest_mem: [0u8; 32 * 1024],
+            fb_mem: [0u8; 32 * 1024],
             base_gpa,
             irqs_injected: 0,
             alloc_count: 0,
             last_alloc_host_class: 0,
+            last_alloc_params_len: 0,
+            last_alloc_vas_va_base: 0,
+            last_alloc_dev_va_mode: 0,
+            alloc_mem_count: 0,
+            last_alloc_mem_ptes: 0,
+            last_alloc_mem_first_pfn: 0,
+            alloc_chan_count: 0,
+            last_chan_chid: 0,
+            idle_chan_count: 0,
             control_count: 0,
             last_control_cmd: 0,
+            last_control_params_len: 0,
             free_count: 0,
             unload_count: 0,
             dma_map_count: 0,
+            dma_unmap_count: 0,
             bar_pde_updates: 0,
+            hw_doorbell_writes: 0,
+            last_hw_doorbell_val: 0,
+            sysinfo_ext_count: 0,
         }
     }
 
@@ -1739,8 +2525,57 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
+    fn read_guest_fbmem(&mut self, bar2_off: u64, dst: &mut [u8]) -> Result<(), i32> {
+        let off = bar2_off as usize;
+        let end = off.checked_add(dst.len()).ok_or(-14)?;
+        if end > self.fb_mem.len() {
+            return Err(-14);
+        }
+        copy_bytes(dst, &self.fb_mem[off..end]);
+        Ok(())
+    }
+
+    fn write_guest_fbmem(&mut self, bar2_off: u64, src: &[u8]) -> Result<(), i32> {
+        let off = bar2_off as usize;
+        let end = off.checked_add(src.len()).ok_or(-14)?;
+        if end > self.fb_mem.len() {
+            return Err(-14);
+        }
+        copy_bytes(&mut self.fb_mem[off..end], src);
+        Ok(())
+    }
+
+    fn hw_bar0_read32(&mut self, offset: u64) -> Option<u32> {
+        match offset {
+            bar0_reg::VF_USERMODE_TIME_0 => Some(0x1234_5678),
+            bar0_reg::VF_USERMODE_TIME_1 => Some(0x0000_00ab),
+            bar0_reg::VF_USERMODE_ERR_CONT => Some(0x0000_0001),
+            bar0_reg::VF_USERMODE_DOORBELL => Some(self.last_hw_doorbell_val),
+            _ => None,
+        }
+    }
+
+    fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
+        if offset == bar0_reg::VF_USERMODE_DOORBELL {
+            self.hw_doorbell_writes = self.hw_doorbell_writes.saturating_add(1);
+            self.last_hw_doorbell_val = val;
+        }
+    }
+
     fn inject_irq(&mut self, _vector: u32) {
         self.irqs_injected = self.irqs_injected.saturating_add(1);
+    }
+
+    fn set_guest_system_info_ext(
+        &mut self,
+        _domain: u32,
+        _bus: u16,
+        _device: u16,
+        _grid_build_csp: u32,
+        _clk_enum_style: u32,
+    ) -> u32 {
+        self.sysinfo_ext_count += 1;
+        rpc_result::SUCCESS
     }
 
     fn rm_alloc(
@@ -1749,10 +2584,16 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         _parent: u32,
         _object: u32,
         host_class: u32,
-        _params: &mut [u8],
+        params: &mut [u8],
     ) -> u32 {
         self.alloc_count += 1;
         self.last_alloc_host_class = host_class;
+        self.last_alloc_params_len = params.len();
+        if host_class == rm_class::FERMI_VASPACE_A && params.len() >= 56 {
+            self.last_alloc_vas_va_base = rd_u64(params, 0x28);
+        } else if host_class == rm_class::NV01_DEVICE_0 && params.len() >= 56 {
+            self.last_alloc_dev_va_mode = rd_u32(params, 0x30);
+        }
         rpc_result::SUCCESS
     }
 
@@ -1764,8 +2605,18 @@ impl VgpuHostBackend for MockVgpuHostBackend {
     fn rm_control(&mut self, _client: u32, _object: u32, cmd: u32, params: &mut [u8]) -> u32 {
         self.control_count += 1;
         self.last_control_cmd = cmd;
+        self.last_control_params_len = params.len();
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
+        } else if cmd == CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN && params.len() >= 4 {
+            wr_u32(params, 0, 0x0002_0007);
+        } else if cmd == CTRL_CMD_CE_GET_CE_PCE_MASK && params.len() >= 8 {
+            wr_u32(params, 4, 0x0000_000f);
+        } else if cmd == CTRL_CMD_GPU_GET_BRAND_CAPS && params.len() >= 4 {
+            wr_u32(params, 0, 0x0000_0001);
+        } else if params.len() >= 64 {
+            // Echo a marker beyond byte 8 to verify RM_API_CONTROL / GSP_RM_ALLOC full frame copies.
+            wr_u32(params, 60, 0xcafe_babe);
         }
         rpc_result::SUCCESS
     }
@@ -1797,6 +2648,67 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         if *dma_offset == 0 {
             *dma_offset = 0x1000_0000;
         }
+        rpc_result::SUCCESS
+    }
+
+    fn rm_unmap_memory_dma(
+        &mut self,
+        _client: u32,
+        _device: u32,
+        _dma: u32,
+        _memory: u32,
+        _flags: u32,
+        _dma_offset: u64,
+        _size: u64,
+    ) -> u32 {
+        self.dma_unmap_count += 1;
+        rpc_result::SUCCESS
+    }
+
+    fn rm_alloc_memory(
+        &mut self,
+        _client: u32,
+        _device: u32,
+        _memory: u32,
+        host_class: u32,
+        _flags: u32,
+        _pte_adjust: u32,
+        _format: u32,
+        _length: u64,
+        _page_count: u32,
+        _page_granularity: u32,
+        _numa_node: i32,
+        _idr: u32,
+        pte_bytes: &[u8],
+    ) -> u32 {
+        self.alloc_mem_count += 1;
+        self.last_alloc_host_class = host_class;
+        self.last_alloc_mem_ptes = pte_bytes.len() / 8;
+        if pte_bytes.len() >= 8 {
+            self.last_alloc_mem_first_pfn = rd_u64(pte_bytes, 0);
+        }
+        rpc_result::SUCCESS
+    }
+
+    fn rm_idle_channels(&mut self, _payload: &[u8]) -> u32 {
+        self.idle_chan_count += 1;
+        rpc_result::SUCCESS
+    }
+
+    fn rm_alloc_channel_dma(
+        &mut self,
+        _client: u32,
+        _device: u32,
+        _channel: u32,
+        host_class: u32,
+        _flags: u32,
+        _params_v1f_04: &mut [u8],
+        chid_out: &mut u32,
+    ) -> u32 {
+        self.alloc_chan_count += 1;
+        self.last_alloc_host_class = host_class;
+        *chid_out = 7;
+        self.last_chan_chid = 7;
         rpc_result::SUCCESS
     }
 
@@ -1885,8 +2797,8 @@ mod tests {
         seq: u32,
         func_id: u32,
         payload: &[u8],
-    ) -> (RpcHeader, [u8; 256]) {
-        let mut frame = [0u8; 256];
+    ) -> (RpcHeader, [u8; 512]) {
+        let mut frame = [0u8; 512];
         let hdr = RpcHeader::request(func_id, payload.len() as u32, seq, session.gfid);
         hdr.encode(&mut frame[..RPC_HEADER_BYTES]).unwrap();
         frame[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()].copy_from_slice(payload);
@@ -1912,7 +2824,7 @@ mod tests {
         backend.read_guest_mem(RESP_GPA, &mut resp_id).unwrap();
         assert_eq!(rd_u32(&resp_id, 0), req_id);
 
-        let mut out_frame = [0u8; 256];
+        let mut out_frame = [0u8; 512];
         backend
             .read_guest_mem(MSG_GPA, &mut out_frame[..RPC_HEADER_BYTES + payload.len()])
             .unwrap();
@@ -2328,5 +3240,469 @@ mod tests {
             session.bar0_read32(bar0_reg::PMC_BOOT_1),
             NV_PMC_BOOT_1_VGPU_VF
         );
+    }
+
+    fn setup_test_session(session: &mut VgpuSession, backend: &mut MockVgpuHostBackend) {
+        let ctrl_encoded = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
+        let mut ctrl_bytes = [0u8; 0x80];
+        VgpuGspCtrlBuf {
+            version: VGPU_GSP_CTRL_BUF_V2_VERSION,
+            request_id: 1,
+            response_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(RESP_GPA, VgpuBufSize::Size4K),
+                bar2_offset: 0,
+            },
+            msg_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(MSG_GPA, VgpuBufSize::Size128K),
+                bar2_offset: 0,
+            },
+            shared_mem: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(SHM_GPA, VgpuBufSize::Size4K),
+                bar2_offset: 0,
+            },
+            event_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(EVT_GPA, VgpuBufSize::Size4K),
+                bar2_offset: 0,
+            },
+            ..VgpuGspCtrlBuf::default()
+        }
+        .encode(&mut ctrl_bytes)
+        .unwrap();
+        backend.write_guest_mem(CTRL_GPA, &ctrl_bytes).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+                (ctrl_encoded >> 32) as u32,
+                backend,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+                ctrl_encoded as u32,
+                backend,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                backend,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn alloc_structs_offsets_and_extended_control_alloc_framing() {
+        let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
+        let mut session = VgpuSession::new(1, profile);
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 1. ALLOC_SHARE_DEVICE (32): params at +0x10, repacked into NV0080_ALLOC_PARAMETERS (56B).
+        let mut share_dev = [0u8; 0x40];
+        wr_u32(&mut share_dev, 0x00, 0xc1d0_0001);
+        wr_u32(&mut share_dev, 0x04, 0x0080_0001);
+        wr_u32(&mut share_dev, 0x08, rm_class::NV01_DEVICE_0);
+        // NV_DEVICE_ALLOCATION_PARAMETERS_v03_00 at +0x10: vaMode at +0x20 (so payload +0x30).
+        wr_u32(&mut share_dev, 0x30, 2);
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            2,
+            1,
+            vgpu_func::ALLOC_SHARE_DEVICE,
+            &share_dev,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_alloc_host_class, rm_class::NV01_DEVICE_0);
+        assert_eq!(backend.last_alloc_params_len, 56);
+        assert_eq!(backend.last_alloc_dev_va_mode, 2);
+
+        // 2. ALLOC_SUBDEVICE (19): hClient@0x08, status@0x20.
+        let mut subdev = [0u8; 40];
+        wr_u32(&mut subdev, 0x00, 0);
+        wr_u32(&mut subdev, 0x08, 0xc1d0_0001);
+        wr_u32(&mut subdev, 0x0c, 0x0080_0001);
+        wr_u32(&mut subdev, 0x10, 0x2080_0001);
+        wr_u32(&mut subdev, 0x14, rm_class::NV20_SUBDEVICE_0);
+        wr_u32(&mut subdev, 0x20, 0xdead_beef);
+        let (h, out) = send_vrpc(
+            &mut session,
+            &mut backend,
+            3,
+            2,
+            vgpu_func::ALLOC_SUBDEVICE,
+            &subdev,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_alloc_host_class, rm_class::NV20_SUBDEVICE_0);
+        assert_eq!(rd_u32(&out, RPC_HEADER_BYTES + 0x20), rpc_result::SUCCESS);
+
+        // 3. ALLOC_OBJECT (9) for FERMI_VASPACE_A: params at +0x18, repacked to 56B SDK struct.
+        let mut obj = [0u8; 24 + 40];
+        wr_u32(&mut obj, 0x00, 0xc1d0_0001);
+        wr_u32(&mut obj, 0x04, 0x0080_0001);
+        wr_u32(&mut obj, 0x08, 0x90f1_0001);
+        wr_u32(&mut obj, 0x0c, rm_class::FERMI_VASPACE_A);
+        wr_u32(&mut obj, 0x10, 40);
+        wr_u64(&mut obj, 24 + 0x18, 0x0000_0001_0000_0000); // vaBase
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            4,
+            3,
+            vgpu_func::ALLOC_OBJECT,
+            &obj,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_alloc_host_class, rm_class::FERMI_VASPACE_A);
+        assert_eq!(backend.last_alloc_params_len, 56);
+        assert_eq!(backend.last_alloc_vas_va_base, 0x0000_0001_0000_0000);
+
+        // 4. RM_API_CONTROL (204): fixed rpc.length = 72, real params at payload+0x20 (> 8 bytes!).
+        let mut frame = [0u8; 256];
+        let hdr = RpcHeader::request(vgpu_func::RM_API_CONTROL, 40, 4, 1);
+        hdr.encode(&mut frame[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut frame, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut frame, RPC_HEADER_BYTES + 0x04, 0x2080_0001);
+        wr_u32(&mut frame, RPC_HEADER_BYTES + 0x08, 0x2080_9999);
+        wr_u32(&mut frame, RPC_HEADER_BYTES + 0x18, 64); // paramsSize = 64
+        wr_u32(&mut frame, RPC_HEADER_BYTES + 0x1c, 0xffff_ffff);
+        backend
+            .write_guest_mem(MSG_GPA, &frame[..RPC_HEADER_BYTES + 0x20 + 64])
+            .unwrap();
+        let mut req_id = [0u8; 4];
+        wr_u32(&mut req_id, 0, 5);
+        backend.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_MESSAGE,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(backend.last_control_params_len, 64);
+        let mut out_buf = [0u8; 256];
+        backend
+            .read_guest_mem(MSG_GPA, &mut out_buf[..RPC_HEADER_BYTES + 0x20 + 64])
+            .unwrap();
+        assert_eq!(
+            rd_u32(&out_buf, RPC_HEADER_BYTES + 0x1c),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(rd_u32(&out_buf, RPC_HEADER_BYTES + 0x20 + 60), 0xcafe_babe);
+
+        // 5. GSP_RM_ALLOC (103): fixed rpc.length = 64, real paramsSize = 48 at payload+0x20.
+        let mut gsp_alloc = [0u8; 256];
+        let hdr = RpcHeader::request(vgpu_func::GSP_RM_ALLOC, 32, 5, 1);
+        hdr.encode(&mut gsp_alloc[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut gsp_alloc, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut gsp_alloc, RPC_HEADER_BYTES + 0x04, 0x0080_0001);
+        wr_u32(&mut gsp_alloc, RPC_HEADER_BYTES + 0x08, 0xc997_0001);
+        wr_u32(&mut gsp_alloc, RPC_HEADER_BYTES + 0x0c, rm_class::ADA_A);
+        wr_u32(&mut gsp_alloc, RPC_HEADER_BYTES + 0x14, 48);
+        backend
+            .write_guest_mem(MSG_GPA, &gsp_alloc[..RPC_HEADER_BYTES + 0x20 + 48])
+            .unwrap();
+        wr_u32(&mut req_id, 0, 6);
+        backend.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_MESSAGE,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(backend.last_alloc_host_class, rm_class::AMPERE_B);
+        assert_eq!(backend.last_alloc_params_len, 48);
+
+        // 6. UNMAP_MEMORY_DMA (15): status written at +0x28.
+        let mut unmap = [0u8; 48];
+        wr_u32(&mut unmap, 0x00, 0xc1d0_0001);
+        wr_u64(&mut unmap, 0x20, 0x2000);
+        wr_u32(&mut unmap, 0x28, 0xdead_beef);
+        let (h, out) = send_vrpc(
+            &mut session,
+            &mut backend,
+            7,
+            6,
+            vgpu_func::UNMAP_MEMORY_DMA,
+            &unmap,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.dma_unmap_count, 1);
+        assert_eq!(rd_u32(&out, RPC_HEADER_BYTES + 0x28), rpc_result::SUCCESS);
+    }
+
+    #[test]
+    fn continuation_record_reassembles_large_alloc_memory() {
+        let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
+        let mut session = VgpuSession::new(1, profile);
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+
+        // 600 PTEs -> payload = 0x40 + 600*8 = 4864 bytes -> total = 32 + 4864 = 4896 (> 4096).
+        let pte_count = 600usize;
+        let total_len = RPC_HEADER_BYTES + 0x40 + pte_count * 8;
+        let mut full = [0u8; 5120];
+        let p_hdr = RpcHeader::request(
+            vgpu_func::ALLOC_MEMORY,
+            (total_len - RPC_HEADER_BYTES) as u32,
+            10,
+            1,
+        );
+        p_hdr.encode(&mut full[..RPC_HEADER_BYTES]).unwrap();
+        wr_u32(&mut full, RPC_HEADER_BYTES, 0xc1d0_0001);
+        wr_u32(&mut full, RPC_HEADER_BYTES + 0x04, 0x0080_0001);
+        wr_u32(&mut full, RPC_HEADER_BYTES + 0x08, 0x0040_0001);
+        wr_u32(&mut full, RPC_HEADER_BYTES + 0x0c, 0x0040);
+        wr_u64(
+            &mut full,
+            RPC_HEADER_BYTES + 0x20,
+            (pte_count as u64) * 4096,
+        );
+        wr_u32(&mut full, RPC_HEADER_BYTES + 0x28, pte_count as u32);
+        wr_u32(&mut full, RPC_HEADER_BYTES + 0x38, (pte_count as u32) << 16);
+        for i in 0..pte_count {
+            wr_u64(
+                &mut full,
+                RPC_HEADER_BYTES + 0x40 + i * 8,
+                0x1000 + i as u64,
+            );
+        }
+
+        // Packet 0: first 4096 bytes with rpc.length = 4096.
+        let mut pkt0 = [0u8; 4096];
+        pkt0.copy_from_slice(&full[..4096]);
+        let mut pkt0_hdr = p_hdr;
+        pkt0_hdr.length = 4096;
+        pkt0_hdr.encode(&mut pkt0[..RPC_HEADER_BYTES]).unwrap();
+        backend.write_guest_mem(MSG_GPA, &pkt0).unwrap();
+        let mut req_id = [0u8; 4];
+        wr_u32(&mut req_id, 0, 20);
+        backend.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_MESSAGE,
+                &mut backend,
+            )
+            .unwrap();
+        // Not dispatched yet: responseId must still be 1 (from setup).
+        assert_eq!(backend.alloc_mem_count, 0);
+        let mut resp_id = [0u8; 4];
+        backend.read_guest_mem(RESP_GPA, &mut resp_id).unwrap();
+        assert_eq!(rd_u32(&resp_id, 0), 1);
+
+        // Packet 1: CONTINUATION_RECORD with remaining 800 bytes.
+        let rem = total_len - 4096;
+        let mut pkt1 = [0u8; 1024];
+        let c_hdr = RpcHeader::request(vgpu_func::CONTINUATION_RECORD, rem as u32, 11, 1);
+        c_hdr.encode(&mut pkt1[..RPC_HEADER_BYTES]).unwrap();
+        pkt1[RPC_HEADER_BYTES..RPC_HEADER_BYTES + rem].copy_from_slice(&full[4096..total_len]);
+        backend
+            .write_guest_mem(MSG_GPA, &pkt1[..RPC_HEADER_BYTES + rem])
+            .unwrap();
+        wr_u32(&mut req_id, 0, 21);
+        backend.write_guest_mem(CTRL_GPA + 4, &req_id).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_MESSAGE,
+                &mut backend,
+            )
+            .unwrap();
+
+        assert_eq!(backend.alloc_mem_count, 1);
+        assert_eq!(backend.last_alloc_mem_ptes, pte_count);
+        assert_eq!(backend.last_alloc_mem_first_pfn, 0x1000);
+        backend.read_guest_mem(RESP_GPA, &mut resp_id).unwrap();
+        assert_eq!(rd_u32(&resp_id, 0), 21);
+        assert_ne!(
+            session.intr_leaf_pending[VF_CPU_DOORBELL_LEAF] & VF_CPU_DOORBELL_BIT,
+            0
+        );
+    }
+
+    #[test]
+    fn fbmem_shared_event_buffers_and_dma_control_and_usermode_doorbell() {
+        let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
+        let mut session = VgpuSession::new(1, profile);
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+
+        // Setup with sharedMem and eventBuf in ADDR_FBMEM (aperture=2).
+        let fb_shared_addr =
+            0x1000_0000u64 | 0x1 | (2u64 << 1) | ((VgpuBufSize::Size8K as u64) << 3);
+        let fb_event_addr =
+            0x1001_0000u64 | 0x1 | (2u64 << 1) | ((VgpuBufSize::Size4K as u64) << 3);
+        let ctrl_encoded = VgpuGspBufAddr::encode_sysmem(CTRL_GPA, VgpuBufSize::Size4K);
+        let mut ctrl_bytes = [0u8; 0x80];
+        VgpuGspCtrlBuf {
+            version: VGPU_GSP_CTRL_BUF_V2_VERSION,
+            request_id: 1,
+            response_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(RESP_GPA, VgpuBufSize::Size4K),
+                bar2_offset: 0,
+            },
+            msg_buf: VgpuGspBufAddr {
+                raw_addr: VgpuGspBufAddr::encode_sysmem(MSG_GPA, VgpuBufSize::Size128K),
+                bar2_offset: 0,
+            },
+            shared_mem: VgpuGspBufAddr {
+                raw_addr: fb_shared_addr,
+                bar2_offset: 0x1000,
+            },
+            event_buf: VgpuGspBufAddr {
+                raw_addr: fb_event_addr,
+                bar2_offset: 0x2000,
+            },
+            ..VgpuGspCtrlBuf::default()
+        }
+        .encode(&mut ctrl_bytes)
+        .unwrap();
+        backend.write_guest_mem(CTRL_GPA, &ctrl_bytes).unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+                (ctrl_encoded >> 32) as u32,
+                &mut backend,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+                ctrl_encoded as u32,
+                &mut backend,
+            )
+            .unwrap();
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+
+        assert_eq!(session.shared_mem_aperture, VgpuBufAperture::Fbmem);
+        assert_eq!(session.shared_mem_bar2_offset, 0x1000);
+        assert_eq!(session.event_buf_aperture, VgpuBufAperture::Fbmem);
+        assert_eq!(session.event_buf_bar2_offset, 0x2000);
+
+        // Write to FBMEM sharedMem and inject an event into FBMEM eventBuf.
+        session
+            .write_shared_mem_at(&mut backend, 0x90, &[0x03, 0, 0, 0])
+            .unwrap();
+        let mut pstate_read = [0u8; 4];
+        backend.read_guest_fbmem(0x1090, &mut pstate_read).unwrap();
+        assert_eq!(pstate_read, [0x03, 0, 0, 0]);
+
+        let evt = VgpuEventBufEntry {
+            h_client: 0xc1d0_0001,
+            h_object: 0x2080_0001,
+            notify_index: 1,
+            flags: (4u32 << 16) | 1,
+            status: 0,
+            ..VgpuEventBufEntry::default()
+        };
+        session.inject_vgpu_event(&evt, &mut backend).unwrap();
+        assert_eq!(session.put_event_buf, 1);
+        let mut raw_evt = [0u8; VgpuEventBufEntry::WIRE_BYTES];
+        backend.read_guest_fbmem(0x2000, &mut raw_evt).unwrap();
+        assert_eq!(VgpuEventBufEntry::decode(&raw_evt).unwrap(), evt);
+
+        // Verify VF_USERMODE_DOORBELL (0x30090) & 0x30080..0x30094 forwarding.
+        session
+            .bar0_write32(bar0_reg::VF_USERMODE_DOORBELL, 0x0002_0007, &mut backend)
+            .unwrap();
+        assert_eq!(backend.hw_doorbell_writes, 1);
+        assert_eq!(backend.last_hw_doorbell_val, 0x0002_0007);
+        assert_eq!(
+            session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_TIME_0, &mut backend),
+            0x1234_5678
+        );
+        assert_eq!(
+            session.bar0_read32_with_backend(bar0_reg::VF_USERMODE_DOORBELL, &mut backend),
+            0x0002_0007
+        );
+
+        // Verify SET_GUEST_SYSTEM_INFO_EXT (64) & rpcDmaControl_wrapper commands (210, 186, 121, 97, 209, 142, 144, 145).
+        let mut ext = [0u8; 0x110];
+        wr_u32(&mut ext, 0x100, 0x0001);
+        ext[0x104] = 0x07;
+        ext[0x106] = 0x04;
+        wr_u32(&mut ext, 0x10c, 1);
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            2,
+            1,
+            vgpu_func::SET_GUEST_SYSTEM_INFO_EXT,
+            &ext,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.sysinfo_ext_count, 1);
+        assert_eq!(session.guest_clk_domain_enum_style, 1);
+
+        let (h, out) = send_vrpc(
+            &mut session,
+            &mut backend,
+            3,
+            2,
+            vgpu_func::GET_BRAND_CAPS,
+            &[0u8; 4],
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(rd_u32(&out, RPC_HEADER_BYTES), 1);
+
+        let mut token_req = [0u8; 12];
+        wr_u32(&mut token_req, 0, 0xc1d0_0001);
+        wr_u32(&mut token_req, 4, 0xc56f_0001);
+        let (h, out) = send_vrpc(
+            &mut session,
+            &mut backend,
+            4,
+            3,
+            vgpu_func::CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN,
+            &token_req,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(rd_u32(&out, RPC_HEADER_BYTES + 8), 0x0002_0007);
+
+        let mut sched_req = [0u8; 16];
+        wr_u32(&mut sched_req, 0, 0xc1d0_0001);
+        wr_u32(&mut sched_req, 4, 0xc56f_0001);
+        wr_u32(&mut sched_req, 8, CTRL_CMD_CH_GPFIFO_SCHEDULE);
+        sched_req[12] = 1;
+        let (h, _) = send_vrpc(
+            &mut session,
+            &mut backend,
+            5,
+            4,
+            vgpu_func::CTRL_GPFIFO_SCHEDULE,
+            &sched_req,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(backend.last_control_cmd, CTRL_CMD_CH_GPFIFO_SCHEDULE);
+
+        let mut chan_req = [0u8; 0xf4];
+        wr_u32(&mut chan_req, 0x00, 0xc1d0_0001);
+        wr_u32(&mut chan_req, 0x04, 0x0080_0001);
+        wr_u32(&mut chan_req, 0x08, 0xc86f_0001);
+        wr_u32(&mut chan_req, 0x0c, rm_class::HOPPER_CHANNEL_GPFIFO_A);
+        let (h, out) = send_vrpc(
+            &mut session,
+            &mut backend,
+            6,
+            5,
+            vgpu_func::ALLOC_CHANNEL_DMA,
+            &chan_req,
+        );
+        assert_eq!(h.rpc_result, rpc_result::SUCCESS);
+        assert_eq!(
+            backend.last_alloc_host_class,
+            rm_class::AMPERE_CHANNEL_GPFIFO_A
+        );
+        assert_eq!(rd_u32(&out, RPC_HEADER_BYTES + 0xf0), 7);
     }
 }

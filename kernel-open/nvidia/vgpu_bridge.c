@@ -14,13 +14,15 @@
 #include "vgpu_bridge.h"
 
 extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
-				    u32 boot42_override, void *cb_ctx);
+				    u64 bar1_size_bytes, u32 boot42_override,
+				    void *cb_ctx);
 extern int nv_rs_vgpu_ffi_detach_vf(int vf_handle);
 extern int nv_rs_vgpu_ffi_bar0_read(int vf_handle, u64 offset, u32 size,
 				    u64 *val_out);
 extern int nv_rs_vgpu_ffi_bar0_write(int vf_handle, u64 offset, u32 size,
 				     u64 val);
 extern int nv_rs_vgpu_ffi_handle_doorbell(int vf_handle, u32 token);
+extern int nv_rs_vgpu_ffi_inject_irq(int vf_handle, u32 vector);
 extern int nv_rs_vgpu_ffi_bar1_info(int vf_handle, u64 *offset_out,
 				    u64 *size_out);
 
@@ -124,7 +126,7 @@ void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c)
 }
 
 int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
-			 u32 boot42_override,
+			 u64 bar1_size_bytes, u32 boot42_override,
 			 const struct nv_rs_vgpu_host_callbacks *cbs,
 			 void *opaque)
 {
@@ -143,7 +145,7 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 
 	mutex_lock(&nv_rs_vgpu_lock);
 	handle = nv_rs_vgpu_ffi_attach_vf(pf_gpu_id, gfid, vram_bytes,
-					  boot42_override, ctx);
+					  bar1_size_bytes, boot42_override, ctx);
 	if (handle >= 0 && handle < NV_RS_VGPU_MAX_SLOTS) {
 		nv_rs_vgpu_ctxs[handle] = ctx;
 	} else {
@@ -208,6 +210,17 @@ int nv_rs_vgpu_handle_doorbell(int vf_handle, u32 token)
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_handle_doorbell);
+
+int nv_rs_vgpu_inject_irq(int vf_handle, u32 vector)
+{
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_inject_irq(vf_handle, vector);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+EXPORT_SYMBOL(nv_rs_vgpu_inject_irq);
 
 int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out)
 {
