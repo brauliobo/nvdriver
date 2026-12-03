@@ -1543,6 +1543,9 @@ struct GspVaSpace {
     client: u32,
     handle: u32,
     pde3: u64,
+    gfid: u32,
+    reserved_va_lo: u64,
+    reserved_levels: [(u64, u64, u8); 4],
 }
 
 impl GspVaSpace {
@@ -1551,6 +1554,9 @@ impl GspVaSpace {
             client: 0,
             handle: 0,
             pde3: 0,
+            gfid: 0,
+            reserved_va_lo: 0,
+            reserved_levels: [(0, 0, 0); 4],
         }
     }
 }
@@ -1962,12 +1968,27 @@ impl LiveGspSession {
         min_base
     }
     fn record_va_space(&mut self, client: u32, handle: u32, pde3: u64) {
+        self.record_va_space_reserved(client, handle, 0, pde3, 0, [(0, 0, 0); 4]);
+    }
+
+    fn record_va_space_reserved(
+        &mut self,
+        client: u32,
+        handle: u32,
+        gfid: u32,
+        pde3: u64,
+        reserved_va_lo: u64,
+        reserved_levels: [(u64, u64, u8); 4],
+    ) {
         if client == 0 || handle == 0 || pde3 == 0 {
             return;
         }
         for s in self.va_spaces.iter_mut() {
             if s.client == client && s.handle == handle {
                 s.pde3 = pde3;
+                s.gfid = gfid;
+                s.reserved_va_lo = reserved_va_lo;
+                s.reserved_levels = reserved_levels;
                 return;
             }
         }
@@ -1977,6 +1998,9 @@ impl LiveGspSession {
                     client,
                     handle,
                     pde3,
+                    gfid,
+                    reserved_va_lo,
+                    reserved_levels,
                 };
                 return;
             }
@@ -1991,12 +2015,27 @@ impl LiveGspSession {
     }
 
     fn record_device_default_vas(&mut self, client: u32, device: u32, pde3: u64) {
+        self.record_device_default_vas_reserved(client, device, 0, pde3, 0, [(0, 0, 0); 4]);
+    }
+
+    fn record_device_default_vas_reserved(
+        &mut self,
+        client: u32,
+        device: u32,
+        gfid: u32,
+        pde3: u64,
+        reserved_va_lo: u64,
+        reserved_levels: [(u64, u64, u8); 4],
+    ) {
         if client == 0 || device == 0 || pde3 == 0 {
             return;
         }
         for s in self.device_default_vas.iter_mut() {
             if s.client == client && s.handle == device {
                 s.pde3 = pde3;
+                s.gfid = gfid;
+                s.reserved_va_lo = reserved_va_lo;
+                s.reserved_levels = reserved_levels;
                 return;
             }
         }
@@ -2006,6 +2045,9 @@ impl LiveGspSession {
                     client,
                     handle: device,
                     pde3,
+                    gfid,
+                    reserved_va_lo,
+                    reserved_levels,
                 };
                 return;
             }
@@ -2017,6 +2059,17 @@ impl LiveGspSession {
             .iter()
             .find(|s| s.client == client && (device == 0 || s.handle == device) && s.pde3 != 0)
             .map(|s| s.pde3)
+    }
+
+    fn find_vf_vas_by_pde3(&self, gfid: u32, pde3: u64) -> Option<(u64, [(u64, u64, u8); 4])> {
+        if gfid == 0 || pde3 == 0 {
+            return None;
+        }
+        self.va_spaces
+            .iter()
+            .chain(self.device_default_vas.iter())
+            .find(|s| s.client != 0 && s.gfid == gfid && s.pde3 == pde3)
+            .map(|s| (s.reserved_va_lo, s.reserved_levels))
     }
 
     fn record_vf_device(&mut self, client: u32, device: u32) {
@@ -2655,6 +2708,15 @@ impl LiveGspSession {
             self.va_spaces[idx].client = core::hint::black_box(0);
             self.va_spaces[idx].handle = core::hint::black_box(0);
             self.va_spaces[idx].pde3 = core::hint::black_box(0);
+            self.va_spaces[idx].gfid = core::hint::black_box(0);
+            self.va_spaces[idx].reserved_va_lo = core::hint::black_box(0);
+            let mut l = 0usize;
+            while l < 4 {
+                self.va_spaces[idx].reserved_levels[l].0 = core::hint::black_box(0);
+                self.va_spaces[idx].reserved_levels[l].1 = core::hint::black_box(0);
+                self.va_spaces[idx].reserved_levels[l].2 = core::hint::black_box(0);
+                l += 1;
+            }
             idx += 1;
         }
         idx = 0;
@@ -2662,6 +2724,15 @@ impl LiveGspSession {
             self.device_default_vas[idx].client = core::hint::black_box(0);
             self.device_default_vas[idx].handle = core::hint::black_box(0);
             self.device_default_vas[idx].pde3 = core::hint::black_box(0);
+            self.device_default_vas[idx].gfid = core::hint::black_box(0);
+            self.device_default_vas[idx].reserved_va_lo = core::hint::black_box(0);
+            let mut l = 0usize;
+            while l < 4 {
+                self.device_default_vas[idx].reserved_levels[l].0 = core::hint::black_box(0);
+                self.device_default_vas[idx].reserved_levels[l].1 = core::hint::black_box(0);
+                self.device_default_vas[idx].reserved_levels[l].2 = core::hint::black_box(0);
+                l += 1;
+            }
             idx += 1;
         }
         idx = 0;
@@ -2728,6 +2799,13 @@ fn host_pramin_read32(host: &mut GspPciHost, phys: u64) -> u32 {
         .unwrap_or(0);
     let _ = host.write32(PRAMIN_WIN_REG, saved);
     val
+}
+
+#[inline(never)]
+fn host_pramin_read64(host: &mut GspPciHost, phys: u64) -> u64 {
+    let lo = host_pramin_read32(host, phys);
+    let hi = host_pramin_read32(host, phys + 4);
+    u64::from(lo) | (u64::from(hi) << 32)
 }
 
 #[inline(never)]
@@ -4087,7 +4165,29 @@ fn dispatch_gsp_rm_control_gfid(
             match send_gsp_rm_control_in_ws(session, host, ws, client, object, cmd, params.len()) {
                 Ok((st, rx_len)) => {
                     if gfid > 0 && st == NvStatus::OK {
-                        if let Some(ch) = session.find_channel_mut(client, object).copied() {
+                        if (cmd == 0x2080_012b || cmd == 0x2080_012d) && params.len() >= 0x14 {
+                            let base = RM_CONTROL_HEADER_BYTES;
+                            let h_chan_client = rd_u32_le(&ws.tx_payload, base + 0x0c);
+                            let h_obj = rd_u32_le(&ws.tx_payload, base + 0x10);
+                            let is_tsg = session.find_tsg(h_chan_client, h_obj).is_some();
+                            for idx in 0..session.channels.len() {
+                                let c = session.channels[idx];
+                                if c.client != 0
+                                    && c.err_gfid == gfid
+                                    && c.client == h_chan_client
+                                    && (c.handle == h_obj || is_tsg)
+                                {
+                                    patch_vf_channel_hw_gfid(session, host, c.chid);
+                                }
+                            }
+                        } else if cmd == 0xa06c_0103 {
+                            for idx in 0..session.channels.len() {
+                                let c = session.channels[idx];
+                                if c.client == client && c.err_gfid == gfid {
+                                    patch_vf_channel_hw_gfid(session, host, c.chid);
+                                }
+                            }
+                        } else if let Some(ch) = session.find_channel_mut(client, object).copied() {
                             patch_vf_channel_hw_gfid(session, host, ch.chid);
                             if cmd == 0xa06f_0103 && ch.runlist_id == 0 && ch.inst_vram != 0 {
                                 let pdb_lo = host_pramin_read32(host, ch.inst_vram + 0x200);
@@ -4097,11 +4197,44 @@ fn dispatch_gsp_rm_control_gfid(
                                 let sc0_lo = host_pramin_read32(host, ch.inst_vram + 0x2a0);
                                 let sc0_hi = host_pramin_read32(host, ch.inst_vram + 0x2a4);
                                 let sc_val = host_pramin_read32(host, ch.inst_vram + 0x298);
+                                let mthd_lo = host_pramin_read32(host, ch.inst_vram + 0x220);
+                                let mthd_hi = host_pramin_read32(host, ch.inst_vram + 0x224);
                                 unsafe {
                                     nv_rs_gsp_log(session.pci, 114, pdb_lo, pdb_hi);
                                     nv_rs_gsp_log(session.pci, 115, wfi_lo, wfi_hi);
                                     nv_rs_gsp_log(session.pci, 116, sc0_lo, sc0_hi);
                                     nv_rs_gsp_log(session.pci, 117, sc_val, ch.chid);
+                                    nv_rs_gsp_log(session.pci, 118, mthd_lo, mthd_hi);
+                                }
+                                let slot = session.vf_vmmu_slots[gfid as usize];
+                                let pdb_gpa =
+                                    (u64::from(pdb_hi & 0xff) << 32) | u64::from(pdb_lo & !0xfffu32);
+                                if slot.active && pdb_gpa < slot.bytes {
+                                    let pde3_spa = slot.base + pdb_gpa;
+                                    let e3 = host_pramin_read64(host, pde3_spa);
+                                    let pde2_gpa = ((e3 >> 8) & 0x0fff_ffffu64) << 12;
+                                    let mut e2 = 0u64;
+                                    let mut e1_9 = 0u64;
+                                    if (e3 & 0x6) == 2 && pde2_gpa < slot.bytes {
+                                        e2 = host_pramin_read64(host, slot.base + pde2_gpa);
+                                        let pde1_gpa = ((e2 >> 8) & 0x0fff_ffffu64) << 12;
+                                        if (e2 & 0x6) == 2 && pde1_gpa < slot.bytes {
+                                            e1_9 = host_pramin_read64(
+                                                host,
+                                                slot.base + pde1_gpa + 9 * 8,
+                                            );
+                                        }
+                                    }
+                                    unsafe {
+                                        nv_rs_gsp_log(session.pci, 119, e3 as u32, (e3 >> 32) as u32);
+                                        nv_rs_gsp_log(session.pci, 119, e2 as u32, (e2 >> 32) as u32);
+                                        nv_rs_gsp_log(
+                                            session.pci,
+                                            119,
+                                            e1_9 as u32,
+                                            (e1_9 >> 32) as u32,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4200,16 +4333,22 @@ fn forward_vf_copy_server_reserved_pdes(
     };
 
     copy_bytes_novec(&mut ws.tx_payload[base..total], params);
+    let virt_lo = rd_u64_le(&ws.tx_payload, base + 0x10);
     let count = (rd_u32_le(&ws.tx_payload, base + 0x20) as usize).min(6);
+    let mut lvl_spas = [(0u64, 0u64, 0u8); 4];
     let mut xlat_ok = true;
     for i in 0..count {
         let off = base + 0x28 + i * 24;
         let size = rd_u64_le(&ws.tx_payload, off + 0x08);
         let aperture = rd_u32_le(&ws.tx_payload, off + 0x10);
+        let shift = ws.tx_payload[off + 0x14];
         if size != 0 && aperture == 1 {
             let gpa = rd_u64_le(&ws.tx_payload, off);
             if let Some(spa) = session.vf_vmmu_spa_for_gpa(gfid, gpa) {
                 wr_u64_le(&mut ws.tx_payload, off, spa);
+                if i < 4 {
+                    lvl_spas[i] = (spa, size, shift);
+                }
             } else {
                 xlat_ok = false;
                 break;
@@ -4221,6 +4360,22 @@ fn forward_vf_copy_server_reserved_pdes(
     } else {
         0
     };
+    let mut pre_entries = [0u64; 3];
+    if xlat_ok {
+        let idxs = [
+            (47u8, (virt_lo >> 47) & 0x3),
+            (38u8, (virt_lo >> 38) & 0x1ff),
+            (29u8, (virt_lo >> 29) & 0x1ff),
+        ];
+        for (k, &(target_shift, slot_idx)) in idxs.iter().enumerate() {
+            for &(spa, sz, shift) in lvl_spas.iter() {
+                if spa != 0 && shift == target_shift && slot_idx * 8 < sz {
+                    pre_entries[k] = host_pramin_read64(host, spa + slot_idx * 8);
+                    break;
+                }
+            }
+        }
+    }
 
     let st = if !xlat_ok {
         nv_rs_core::rmapi::status::INVALID_ADDRESS
@@ -4246,6 +4401,17 @@ fn forward_vf_copy_server_reserved_pdes(
         }
     };
 
+    if st == NvStatus::OK {
+        let _ = convert_vf_reserved_pdes_to_gpa(
+            session,
+            host,
+            gfid,
+            virt_lo,
+            &lvl_spas,
+            Some(&pre_entries),
+        );
+    }
+
     if let Some(h_device) = tmp_h_device {
         let free_payload = FreePayload {
             client,
@@ -4269,10 +4435,17 @@ fn forward_vf_copy_server_reserved_pdes(
             );
         }
         if st == NvStatus::OK && pde3_spa != 0 {
-            session.record_device_default_vas(client, h_device, pde3_spa);
+            session.record_device_default_vas_reserved(
+                client,
+                h_device,
+                gfid,
+                pde3_spa,
+                virt_lo,
+                lvl_spas,
+            );
         }
     } else if st == NvStatus::OK && pde3_spa != 0 {
-        session.record_va_space(client, target_vas, pde3_spa);
+        session.record_va_space_reserved(client, target_vas, gfid, pde3_spa, virt_lo, lvl_spas);
     }
 
     if st != NvStatus::OK {
@@ -7101,6 +7274,108 @@ pub fn vf_alloc_channel_dma_gsp(
     Some((st, effective_guest_chid))
 }
 
+/// Converts PF SPAs inside VF `COPY_SERVER_RESERVED_PDES` tables back to VF GPAs
+/// so `GFID > 0` hardware VMMU walks never hit out-of-range PF SPAs in `PDE3/PDE2/PDE1/PDE0`.
+#[inline(never)]
+fn convert_vf_reserved_pdes_to_gpa(
+    session: &LiveGspSession,
+    host: &mut GspPciHost,
+    gfid: u32,
+    virt_lo: u64,
+    levels: &[(u64, u64, u8)],
+    pre_entries: Option<&[u64; 3]>,
+) -> bool {
+    if gfid == 0 || (gfid as usize) >= MAX_VF_VMMU_GFIDS {
+        return false;
+    }
+    let slot = session.vf_vmmu_slots[gfid as usize];
+    if !slot.active || slot.bytes == 0 {
+        return false;
+    }
+    let mut changed = false;
+    for &(spa, sz, shift) in levels.iter() {
+        if spa == 0 || sz == 0 {
+            continue;
+        }
+        if shift == 47 || shift == 38 || shift == 29 {
+            let n_ent = (sz / 8).min(512);
+            for idx in 0..n_ent {
+                let addr = spa + idx * 8;
+                let entry = host_pramin_read64(host, addr);
+                if (entry & 0x6) == 0x2 {
+                    let pa = ((entry >> 8) & 0x0fff_ffffu64) << 12;
+                    if pa >= slot.base && pa < slot.base + slot.bytes {
+                        let gpa = pa - slot.base;
+                        let new_entry = (entry & !(0x0fff_ffffu64 << 8)) | ((gpa >> 12) << 8);
+                        host_pramin_write64(host, addr, new_entry);
+                        changed = true;
+                    }
+                }
+            }
+        } else if shift == 21 {
+            let n_ent = (sz / 16).min(512);
+            for idx in 0..n_ent {
+                let addr = spa + idx * 16;
+                let big = host_pramin_read64(host, addr);
+                if ((big & 0x1) == 0 && (big & 0x6) == 0x2)
+                    || ((big & 0x1) != 0 && (big & 0x6) == 0x0)
+                {
+                    let pa = ((big >> 4) & 0x1fff_ffffu64) << 8;
+                    if pa >= slot.base && pa < slot.base + slot.bytes {
+                        let gpa = pa - slot.base;
+                        let new_big = (big & !(0x1fff_ffffu64 << 4)) | ((gpa >> 8) << 4);
+                        host_pramin_write64(host, addr, new_big);
+                        changed = true;
+                    }
+                }
+                let small = host_pramin_read64(host, addr + 8);
+                if (small & 0x6) == 0x2 {
+                    let pa = ((small >> 8) & 0x0fff_ffffu64) << 12;
+                    if pa >= slot.base && pa < slot.base + slot.bytes {
+                        let gpa = pa - slot.base;
+                        let new_small = (small & !(0x0fff_ffffu64 << 8)) | ((gpa >> 12) << 8);
+                        host_pramin_write64(host, addr + 8, new_small);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pre) = pre_entries {
+        let idxs = [
+            (47u8, (virt_lo >> 47) & 0x3, pre[0]),
+            (38u8, (virt_lo >> 38) & 0x1ff, pre[1]),
+            (29u8, (virt_lo >> 29) & 0x1ff, pre[2]),
+        ];
+        for &(target_shift, slot_idx, pre_val) in idxs.iter() {
+            if (pre_val & 0x6) == 0x2 {
+                let pre_pa = ((pre_val >> 8) & 0x0fff_ffffu64) << 12;
+                if pre_pa < slot.bytes {
+                    for &(spa, sz, shift) in levels.iter() {
+                        if spa != 0 && shift == target_shift && slot_idx * 8 < sz {
+                            let cur = host_pramin_read64(host, spa + slot_idx * 8);
+                            let cur_pa = ((cur >> 8) & 0x0fff_ffffu64) << 12;
+                            if (cur & 0x6) != 0x2 || cur_pa >= slot.bytes {
+                                host_pramin_write64(host, spa + slot_idx * 8, pre_val);
+                                changed = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        host_flush_bus(host);
+        let _ = host.write32(0x0010_0e68, gfid << 26);
+        host_flush_tlb_ga102_all(host);
+        let _ = host.write32(0x0010_0e68, 0);
+        unsafe { nv_rs_gsp_log(session.pci, 119, gfid, (virt_lo >> 20) as u32) };
+    }
+    changed
+}
+
 /// Converts `NV_RAMIN_PAGE_DIR_BASE` (`0x200`), `NV_RAMIN_SC_PAGE_DIR_BASE(0..63)` (`0x2a0..0x6a0`),
 /// and `NV_RAMRL_ENTRY` (`INST_PTR`, `USERD_PTR`, `GFID`) for a PF-allocated VF channel (`err_gfid > 0`)
 /// so hardware executes the channel under its VF's `GFID` (using hardware VMMU for `ADDR_FBMEM`
@@ -7115,9 +7390,12 @@ fn patch_vf_channel_pdb_gpa(session: &LiveGspSession, host: &mut GspPciHost, ch:
         return false;
     }
     let mut patched = false;
-    let mut convert_at = |off: u64| {
+    let mut convert_at = |off: u64, require_phys_wfi: bool| {
         let lo = host_pramin_read32(host, ch.inst_vram + off);
         let hi = host_pramin_read32(host, ch.inst_vram + off + 4);
+        if require_phys_wfi && (lo & 0x4) != 0 {
+            return;
+        }
         if (lo & 0x3) == 0 {
             let cur_pa = (u64::from(hi & 0xff) << 32) | u64::from(lo & !0xfffu32);
             if cur_pa >= slot.base && cur_pa < slot.base + slot.bytes {
@@ -7130,9 +7408,23 @@ fn patch_vf_channel_pdb_gpa(session: &LiveGspSession, host: &mut GspPciHost, ch:
             }
         }
     };
-    convert_at(0x200);
+    convert_at(0x200, false);
+    convert_at(0x210, true);
     for sc in 0..64u64 {
-        convert_at(0x2a0 + sc * 16);
+        convert_at(0x2a0 + sc * 16, false);
+    }
+    let pdb_lo = host_pramin_read32(host, ch.inst_vram + 0x200);
+    let pdb_hi = host_pramin_read32(host, ch.inst_vram + 0x204);
+    if (pdb_lo & 0x3) == 0 {
+        let pdb_gpa = (u64::from(pdb_hi & 0xff) << 32) | u64::from(pdb_lo & !0xfffu32);
+        if pdb_gpa < slot.bytes {
+            let pdb_spa = slot.base + pdb_gpa;
+            if let Some((va_lo, levels)) = session.find_vf_vas_by_pde3(ch.err_gfid, pdb_spa) {
+                if convert_vf_reserved_pdes_to_gpa(session, host, ch.err_gfid, va_lo, &levels, None) {
+                    patched = true;
+                }
+            }
+        }
     }
     patched
 }
