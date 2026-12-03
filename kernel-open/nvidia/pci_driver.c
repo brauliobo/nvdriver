@@ -10,6 +10,7 @@
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
+#include "sriov_reveal.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
@@ -90,6 +91,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
+    nv_rs_sriov_maybe_unhide_msix(pdev);
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
     if (error) goto fail_lease;
     error = nv_rs_pci_read32(lease, 4, &info.boot1);
@@ -135,6 +137,16 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
+#ifdef CONFIG_PCI_IOV
+    if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
+        if (!pci_vfs_assigned(pdev))
+            pci_disable_sriov(pdev);
+        else
+            dev_warn(&pdev->dev,
+                     "removing PF with %d assigned VFs still active; skipping pci_disable_sriov\n",
+                     pci_num_vf(pdev));
+    }
+#endif
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_hwmon_unregister(pdev);
@@ -142,6 +154,29 @@ static void nv_rs_remove(struct pci_dev *pdev)
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
 }
+
+#ifdef CONFIG_PCI_IOV
+static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
+{
+    int error;
+
+    if (num_vfs < 0)
+        return -EINVAL;
+    if (num_vfs == 0) {
+        if (pci_vfs_assigned(pdev)) {
+            dev_warn(&pdev->dev, "cannot disable SR-IOV while VFs are assigned\n");
+            return -EBUSY;
+        }
+        pci_disable_sriov(pdev);
+        return 0;
+    }
+
+    error = pci_enable_sriov(pdev, num_vfs);
+    if (error)
+        return error;
+    return num_vfs;
+}
+#endif
 
 #ifdef CONFIG_PM
 /* Faithful 580.178.04 S3/S4 & RTD3 power-management lifecycle matching
@@ -443,6 +478,9 @@ static const struct pci_device_id nv_rs_ids[] = {
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
+#ifdef CONFIG_PCI_IOV
+    .sriov_configure = nv_rs_sriov_configure,
+#endif
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
 #ifdef CONFIG_PM
