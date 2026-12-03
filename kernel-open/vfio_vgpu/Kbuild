@@ -1,0 +1,3 @@
+# VFIO-PCI variant mediator for hardware SR-IOV VFs (e.g. GA106 SR-IOV VFs).
+# Links against nvidia_rs.ko's nv_rs_vgpu_* exports via KBUILD_EXTRA_SYMBOLS.
+obj-m += nvidia_rs_vfio_pci.o

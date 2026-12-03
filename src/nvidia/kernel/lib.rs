@@ -140,6 +140,8 @@ mod timer_event;
 mod uvm_interface_ffi;
 mod uvm_node;
 #[allow(dead_code)]
+mod vgpu_ffi;
+#[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]
 mod wpr_shadow;
