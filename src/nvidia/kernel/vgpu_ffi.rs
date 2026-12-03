@@ -246,10 +246,22 @@ impl VgpuHostBackend for KernelVgpuBackend {
 
     fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
         #[cfg(not(nv_rs_edu_guest))]
-        if offset == 0x0003_0090
-            && crate::gsp_bringup::ring_vf_doorbell(self.pf_gpu_id, self.gfid, val)
-        {
-            return;
+        if offset == 0x0003_0090 {
+            if let Some(vf_hw_token) =
+                crate::gsp_bringup::prepare_vf_doorbell(self.pf_gpu_id, self.gfid, val)
+            {
+                let rc = unsafe {
+                    nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, 0x0003_0090, vf_hw_token)
+                };
+                crate::gsp_bringup::post_vf_doorbell_diag(
+                    self.pf_gpu_id,
+                    self.gfid,
+                    val,
+                    vf_hw_token,
+                    rc == 0,
+                );
+                return;
+            }
         }
         let _ = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, val) };
     }

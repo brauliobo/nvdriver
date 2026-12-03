@@ -3483,7 +3483,10 @@ mod tests {
             &zombie,
         );
         assert_eq!(h.rpc_result, rpc_result::SUCCESS);
-        assert_eq!(backend.last_control_cmd, CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB);
+        assert_eq!(
+            backend.last_control_cmd,
+            CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+        );
         assert_eq!(backend.last_control_params_len, 24);
     }
 
