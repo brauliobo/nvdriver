@@ -857,7 +857,7 @@ MODULE_PARM_DESC(strict_version_check,
 #endif
 
 extern bool nv_rs_sysmem_pool_push(void *page);
-extern void *nv_rs_sysmem_pool_pop(void);
+extern u32 nv_rs_sysmem_pool_pop_batch(struct page **out, u32 limit);
 extern void *nv_rs_sysmem_pool_pop_for_trim(u64 retain_pages);
 extern u64 nv_rs_sysmem_pool_len(void);
 extern void nv_rs_sysmem_pool_release_storage(void);
@@ -1792,21 +1792,16 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
-static u64 nv_rs_sysmem_pool_pop_pages(struct page **pages, u64 count)
+static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
 {
-    u64 popped = 0;
+    u32 count, i;
 
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    while (popped < count) {
-        struct page *page = (struct page *)nv_rs_sysmem_pool_pop();
-        if (!page)
-            break;
-        pages[popped++] = page;
-    }
+    count = nv_rs_sysmem_pool_pop_batch(pages, limit);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    for (u64 i = 0; i < popped; i++)
+    for (i = 0; i < count; i++)
         clear_highpage(pages[i]);
-    return popped;
+    return count;
 }
 
 static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count)
@@ -2626,8 +2621,15 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         for (; index < total_order_pages; index++)
             __free_page(head + index);
     } else {
-        index = nv_rs_sysmem_pool_pop_pages(alloc->pages, count);
-        for (; index < count; index++) {
+        for (index = 0; index < count;) {
+            u32 limit = min_t(u64, count - index, 32);
+            u32 pooled = nv_rs_sysmem_pool_pop_pages(&alloc->pages[index], limit);
+
+            index += pooled;
+            if (pooled == limit)
+                continue;
+            /* The pool was exhausted at this acquisition. Allocate one fresh
+             * zeroed page, then retry the pool (it may refill concurrently). */
             alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
             if (!alloc->pages[index]) {
                 while (index--)
@@ -2635,6 +2637,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 kvfree(alloc);
                 return NV_RS_STATUS_NO_MEMORY;
             }
+            index++;
         }
     }
     alloc->count = count;
