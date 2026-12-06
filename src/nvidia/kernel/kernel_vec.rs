@@ -156,6 +156,84 @@ impl<T> KernelVec<T> {
         self.len = 0;
         self.cap = 0;
     }
+
+    /// Resets `len` to 0 while keeping the allocated buffer for reuse.
+    #[inline]
+    pub fn clear_len(&mut self) {
+        self.len = 0;
+    }
+
+    /// Ensures capacity for at least `min_cap` elements without modifying `len`.
+    #[inline(never)]
+    pub fn reserve_total(&mut self, min_cap: usize) -> bool {
+        if self.cap >= min_cap {
+            return true;
+        }
+        let elem_size = mem::size_of::<T>();
+        if elem_size == 0 {
+            return false;
+        }
+        let mut new_cap = if self.cap == 0 { INITIAL_CAP } else { self.cap };
+        while new_cap < min_cap {
+            new_cap = match new_cap.checked_mul(2) {
+                Some(c) => c,
+                None => min_cap,
+            };
+            if new_cap == min_cap {
+                break;
+            }
+        }
+        let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+            return false;
+        };
+        let new_raw = unsafe { nv_rs_uvm_kvzalloc(new_bytes) };
+        if new_raw.is_null() {
+            return false;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            let old_bytes = self.len * elem_size;
+            let src = self.ptr.cast::<MaybeUninit<u8>>();
+            let dst = new_raw.cast::<MaybeUninit<u8>>();
+            for i in 0..old_bytes {
+                unsafe {
+                    ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+                }
+            }
+        }
+        if !self.ptr.is_null() {
+            unsafe { nv_rs_uvm_kvfree(self.ptr.cast()) };
+        }
+        self.ptr = new_raw.cast::<T>();
+        self.cap = new_cap;
+        true
+    }
+}
+
+impl<T: Copy> KernelVec<T> {
+    /// Pops and returns the last element, if non-empty.
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(unsafe { ptr::read_volatile(self.ptr.add(self.len)) })
+    }
+}
+
+/// Scope-guarded [`KernelVec`] that frees its kernel allocation when dropped.
+pub struct AutoKernelVec<T>(pub KernelVec<T>);
+
+impl<T> AutoKernelVec<T> {
+    pub const fn new() -> Self {
+        Self(KernelVec::new())
+    }
+}
+
+impl<T> Drop for AutoKernelVec<T> {
+    fn drop(&mut self) {
+        self.0.clear_and_free();
+    }
 }
 
 impl KernelVec<usize> {
