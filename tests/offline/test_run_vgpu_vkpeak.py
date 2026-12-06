@@ -557,7 +557,9 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             pidfile = root / "qemu.pid"
             pidfile.write_text("999999\n")
 
-            # Unreadable /proc/<pid>/cmdline while PID still exists must attempt signals and raise.
+            # Unreadable /proc/<pid>/cmdline while PID still exists must NOT signal an unverified
+            # PID (could be a reused PID under hidepid), and must raise QemuStillAliveError so the
+            # VFIO lock is retained.
             signals_sent: list[int] = []
 
             def _fake_kill(pid: int, sig: int) -> None:
@@ -568,7 +570,6 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("hidepid")), mock.patch.object(
                 harness.os, "kill", side_effect=_fake_kill
             ), mock.patch.object(harness.time, "sleep"):
-                # Shorten monotonic wait loops cleanly by advancing clock on every call.
                 clock = [0.0]
 
                 def _tick() -> float:
@@ -579,19 +580,34 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
                     with self.assertRaises(harness.QemuStillAliveError) as ctx:
                         harness.ensure_qemu_exited(pidfile, marker="initramfs.cpio.gz", use_sudo=False, grace_sec=0.1)
             self.assertEqual(ctx.exception.pid, 999999)
-            self.assertTrue(len(signals_sent) >= 2)
+            self.assertEqual(signals_sent, [])
 
-            # Readonly lock file (simulating root-created lock under umask 022) can still be locked,
-            # and transfer_to_supervisor keeps the lock held across ExitStack unwind until target exits.
+            # Readonly lock file (simulating root-created lock under umask 022) must fall back to
+            # O_RDONLY even when running tests as root (forced via mocked PermissionError on O_RDWR).
             lock_dir = root / "locks"
-            lock_dir.mkdir()
+            lock_dir.mkdir(mode=0o700)
             ro_lock = lock_dir / "vfio-group-55.lock"
-            ro_lock.write_bytes(b"1\n")
+            ro_lock.write_bytes(b"")
             ro_lock.chmod(0o444)
-            with harness.acquire_vfio_group_lock(55, lock_dir=lock_dir):
-                with self.assertRaises(RuntimeError):
-                    with harness.acquire_vfio_group_lock(55, lock_dir=lock_dir):
-                        pass
+
+            orig_open = os.open
+            rdonly_fallback_calls = 0
+
+            def _fake_open(path, flags, *args, **kwargs):
+                nonlocal rdonly_fallback_calls
+                if str(path).endswith("vfio-group-55.lock"):
+                    if flags & os.O_RDWR:
+                        raise PermissionError("simulated root-owned lock file")
+                    rdonly_fallback_calls += 1
+                return orig_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(harness.os, "open", side_effect=_fake_open):
+                with harness.acquire_vfio_group_lock(55, lock_dir=lock_dir):
+                    with self.assertRaises(RuntimeError) as ctx_ro:
+                        with harness.acquire_vfio_group_lock(55, lock_dir=lock_dir):
+                            pass
+                    self.assertIn("already reserved", str(ctx_ro.exception))
+            self.assertGreaterEqual(rdonly_fallback_calls, 2)
 
             marker = f"marker-{os.getpid()}"
             dummy = subprocess.Popen(
@@ -601,8 +617,11 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             )
             try:
                 with harness.acquire_vfio_group_lock(56, lock_dir=lock_dir) as res:
-                    res.transfer_to_supervisor(dummy.pid, marker)
-                # Even after exiting `with`, the detached supervisor must still hold group 56.
+                    res.arm_for_qemu(pidfile=root / "dummy.pid", marker=marker, use_sudo=False)
+                    # Teardown handoff must NOT spawn a new process (Popen may fail under OOM/nproc).
+                    with mock.patch.object(harness.subprocess, "Popen", side_effect=OSError("EAGAIN")):
+                        res.transfer_to_supervisor(dummy.pid, marker)
+                # Even after exiting `with`, the pre-established supervisor must still hold group 56.
                 with self.assertRaises(RuntimeError) as ctx2:
                     with harness.acquire_vfio_group_lock(56, lock_dir=lock_dir):
                         pass
@@ -621,6 +640,265 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
                 except RuntimeError:
                     time.sleep(0.1)
             self.assertTrue(acquired)
+
+    def test_vfio_lock_rejects_world_writable_dir_symlink_and_hardlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. World-writable lock directory must be rejected.
+            bad_dir = root / "world_writable"
+            bad_dir.mkdir(mode=0o700)
+            bad_dir.chmod(0o777)
+            with self.assertRaises(RuntimeError) as ctx_dir:
+                with harness.acquire_vfio_group_lock(60, lock_dir=bad_dir):
+                    pass
+            self.assertIn("writable", str(ctx_dir.exception))
+
+            # 2. Symlinked lock directory must be rejected.
+            real_dir = root / "real_locks"
+            real_dir.mkdir(mode=0o700)
+            link_dir = root / "link_locks"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(RuntimeError):
+                with harness.acquire_vfio_group_lock(61, lock_dir=link_dir):
+                    pass
+
+            # 3. Symlinked lock entry must be rejected without modifying target file permissions/contents.
+            victim = root / "victim.txt"
+            victim.write_text("do-not-touch")
+            victim.chmod(0o600)
+            (real_dir / "vfio-group-62.lock").symlink_to(victim)
+            with self.assertRaises(OSError):
+                with harness.acquire_vfio_group_lock(62, lock_dir=real_dir):
+                    pass
+            self.assertEqual(victim.read_text(), "do-not-touch")
+            self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
+
+            # 4. Hardlinked lock entry must be rejected without touching the target.
+            victim2 = root / "victim2.txt"
+            victim2.write_text("keep-me")
+            victim2.chmod(0o600)
+            os.link(victim2, real_dir / "vfio-group-63.lock")
+            with self.assertRaises(RuntimeError) as ctx_hl:
+                with harness.acquire_vfio_group_lock(63, lock_dir=real_dir):
+                    pass
+            self.assertIn("link count", str(ctx_hl.exception))
+            self.assertEqual(victim2.read_text(), "keep-me")
+
+            # 5. Freshly created lock directory and file are restrictive and never written with a PID.
+            fresh_dir = root / "fresh_locks"
+            with harness.acquire_vfio_group_lock(64, lock_dir=fresh_dir):
+                lock_file = fresh_dir / "vfio-group-64.lock"
+                self.assertEqual(fresh_dir.stat().st_mode & 0o077, 0)
+                self.assertEqual(lock_file.stat().st_mode & 0o022, 0)
+                self.assertEqual(lock_file.read_bytes(), b"")
+
+    def test_privileged_signal_verifies_identity_and_preserves_error_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pidfile = root / "qemu.pid"
+            pidfile.write_text("888888\n")
+
+            # Case 1: Under hidepid (unreadable unprivileged), privileged probe sees PID was reused
+            # by another root process ("OTHER") -> returns cleanly without sending TERM/KILL.
+            called_sigs: list[int] = []
+
+            def _fake_priv_other(pid: int, marker: str, sig_num: int):
+                called_sigs.append(sig_num)
+                return ("other", None)
+
+            with mock.patch.object(harness, "_inspect_qemu_pid", return_value="unreadable"), mock.patch.object(
+                harness.os, "geteuid", return_value=1000
+            ), mock.patch.object(
+                harness, "_privileged_inspect_or_signal", side_effect=_fake_priv_other
+            ):
+                harness.ensure_qemu_exited(pidfile, marker="initramfs.cpio.gz", use_sudo=True, grace_sec=0.1)
+            self.assertEqual(called_sigs, [0])
+
+            # Case 2: Privileged signal command times out and QEMU remains alive -> raises
+            # QemuStillAliveError chaining the original TimeoutExpired for diagnostics.
+            timeout_err = subprocess.TimeoutExpired(cmd=["sudo", "-n", "python3"], timeout=10)
+
+            def _fake_priv_timeout(pid: int, marker: str, sig_num: int):
+                if sig_num == 0:
+                    return ("match", None)
+                return ("error", timeout_err)
+
+            clock = [0.0]
+
+            def _tick() -> float:
+                clock[0] += 10.0
+                return clock[0]
+
+            with mock.patch.object(harness, "_inspect_qemu_pid", return_value="match"), mock.patch.object(
+                harness.os, "geteuid", return_value=1000
+            ), mock.patch.object(
+                harness, "_privileged_inspect_or_signal", side_effect=_fake_priv_timeout
+            ), mock.patch.object(harness.time, "monotonic", side_effect=_tick), mock.patch.object(
+                harness.time, "sleep"
+            ):
+                with self.assertRaises(harness.QemuStillAliveError) as ctx_to:
+                    harness.ensure_qemu_exited(pidfile, marker="initramfs.cpio.gz", use_sudo=True, grace_sec=0.1)
+            self.assertEqual(ctx_to.exception.pid, 888888)
+            self.assertIs(ctx_to.exception.__cause__, timeout_err)
+
+            # Case 3: Signal command times out, but recheck confirms QEMU exited -> returns cleanly.
+            inspect_seq = iter(["match", "match", "match", "not_found", "not_found"])
+            with mock.patch.object(
+                harness, "_inspect_qemu_pid", side_effect=lambda *a: next(inspect_seq, "not_found")
+            ), mock.patch.object(harness.os, "geteuid", return_value=1000), mock.patch.object(
+                harness, "_privileged_inspect_or_signal", return_value=("error", timeout_err)
+            ), mock.patch.object(harness.time, "monotonic", side_effect=_tick), mock.patch.object(
+                harness.time, "sleep"
+            ):
+                harness.ensure_qemu_exited(pidfile, marker="initramfs.cpio.gz", use_sudo=True, grace_sec=0.1)
+
+            # Case 4: Missing pidfile when exit is unconfirmed raises QemuStillAliveError(pid=None).
+            missing_pidfile = root / "missing.pid"
+            with self.assertRaises(harness.QemuStillAliveError) as ctx_missing:
+                harness.ensure_qemu_exited(
+                    missing_pidfile,
+                    marker="initramfs.cpio.gz",
+                    use_sudo=False,
+                    require_confirmed_exit=True,
+                )
+            self.assertIsNone(ctx_missing.exception.pid)
+
+    def test_vkmark_named_backend_lookup_error_fallback_and_skip(self) -> None:
+        gpu_script = harness.build_init_script(
+            kmods=["9pnet.ko"],
+            mode="vfio",
+            nv_modparams=[],
+            extra_modules=[],
+            vkpeak_args="",
+            vkpeak_timeout=60,
+            run_vkmark=True,
+            vkmark_winsys="auto",
+        )
+        self.assertIn("Failed to find specified window system", gpu_script)
+        start = gpu_script.index('echo "=== SECTION:VKMARK ==="')
+        end = gpu_script.index('echo "VKMARK_RC=$VKMARK_RC"') + len('echo "VKMARK_RC=$VKMARK_RC"')
+        vkmark_snippet = gpu_script[start:end]
+
+        def _run_vkmark_scenario(fake_vkmark_body: str, fake_timeout_body: str | None = None) -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                fake_vkmark = root / "vkmark"
+                fake_vkmark.write_text("#!/bin/sh\n" + fake_vkmark_body + "\n")
+                fake_vkmark.chmod(0o755)
+                fake_timeout = root / "timeout"
+                if fake_timeout_body is None:
+                    fake_timeout.write_text("#!/bin/sh\nshift\nexec \"$@\"\n")
+                else:
+                    fake_timeout.write_text("#!/bin/sh\n" + fake_timeout_body + "\n")
+                fake_timeout.chmod(0o755)
+                out_tmp = root / "vkmark_out.txt"
+                script = (
+                    vkmark_snippet.replace("/usr/bin/vkmark", str(fake_vkmark))
+                    .replace("/usr/bin/timeout", str(fake_timeout))
+                    .replace("/tmp/vkmark_out.txt", str(out_tmp))
+                )
+                res = subprocess.run(["/bin/sh", "-c", script], text=True, capture_output=True, check=True)
+                parsed = harness.parse_vkmark(res.stdout)
+                parsed["rc"] = harness.parse_kv_int(res.stdout, "VKMARK_RC")
+                return parsed
+
+        # 1. Display-only installation: vkmark 2025.01 rejects headless with named lookup error,
+        # auto falls back to display and succeeds.
+        display_only = _run_vkmark_scenario(
+            'ws=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--winsys" ]; then ws="$2"; shift 2; continue; fi\n'
+            '  shift\n'
+            'done\n'
+            'if [ "$ws" = "headless" ]; then\n'
+            '  echo "Error: Failed to find specified window system \'headless\'" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "[cube] duration=3: FPS: 1500 FrameTime: 0.667 ms"\n'
+            'echo "vkmark Score: 1500"\n'
+            'exit 0'
+        )
+        self.assertEqual(display_only["winsys"], "display")
+        self.assertTrue(display_only["supported"])
+        self.assertFalse(display_only["unsupported"])
+        self.assertEqual(display_only["rc"], 0)
+
+        # 2. Neither backend installed: both print named lookup error -> optional skip recorded.
+        neither = _run_vkmark_scenario(
+            'ws=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--winsys" ]; then ws="$2"; shift 2; continue; fi\n'
+            '  shift\n'
+            'done\n'
+            'echo "Error: Failed to find specified window system \'$ws\'" >&2\n'
+            'exit 1'
+        )
+        self.assertFalse(neither["supported"])
+        self.assertTrue(neither["unsupported"])
+        self.assertEqual(neither["rc"], 1)
+
+        # 3. Selected-plugin load failure (dlopen) must NOT be classified as optional skip.
+        dlopen_err = _run_vkmark_scenario(
+            'echo "Error: dlopen failed for headless.so: cannot open shared object file" >&2\n'
+            'exit 1'
+        )
+        self.assertFalse(dlopen_err["supported"])
+        self.assertFalse(dlopen_err["unsupported"])
+
+        # 4. Timeout (rc=124) must NOT be classified as optional skip.
+        timed_out = _run_vkmark_scenario("exit 0", fake_timeout_body="exit 124")
+        self.assertFalse(timed_out["supported"])
+        self.assertFalse(timed_out["unsupported"])
+        self.assertEqual(timed_out["rc"], 124)
+
+    def test_guest_icd_manifest_translation_keeps_lib_paths_consistent(self) -> None:
+        no_gpu_script = harness.build_init_script(
+            kmods=["9pnet.ko"],
+            mode="no-gpu",
+            nv_modparams=[],
+            extra_modules=[],
+            vkpeak_args="",
+            vkpeak_timeout=60,
+        )
+        # Same EFFECTIVE_ICD_JSON must feed VK_ICD_FILENAMES, VK_DRIVER_FILES, and the ICD probe.
+        self.assertIn('export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"', no_gpu_script)
+        self.assertIn('export VK_DRIVER_FILES="$EFFECTIVE_ICD_JSON"', no_gpu_script)
+        self.assertIn('ICD_JSON="$EFFECTIVE_ICD_JSON"', no_gpu_script)
+
+        # Extract and execute the embedded manifest translation Python snippet against a fake
+        # manifest referencing /lib/libGLX_nvidia.so.0 where only /usr/lib/... exists.
+        marker_start = 'TRANSLATED_ICD_JSON=$(python3 - "$EFFECTIVE_ICD_JSON" /tmp/nvidia_icd.json <<\'PYEOF\'\n'
+        i0 = no_gpu_script.index(marker_start) + len(marker_start)
+        i1 = no_gpu_script.index("\nPYEOF\n", i0)
+        py_snippet = no_gpu_script[i0:i1]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_manifest = root / "nvidia_icd.json"
+            dst_manifest = root / "translated_nvidia_icd.json"
+            src_manifest.write_text(
+                json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/libGLX_nvidia.so.0"}})
+            )
+            wrapper = (
+                "import os, sys\n"
+                "_orig_exists = os.path.exists\n"
+                "def _fake_exists(p):\n"
+                "    if p == '/lib/libGLX_nvidia.so.0': return False\n"
+                "    if p == '/usr/lib/libGLX_nvidia.so.0': return True\n"
+                "    return _orig_exists(p)\n"
+                "os.path.exists = _fake_exists\n"
+                + py_snippet
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", wrapper, str(src_manifest), str(dst_manifest)],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(res.stdout.strip(), str(dst_manifest))
+            translated = json.loads(dst_manifest.read_text())
+            self.assertEqual(translated["ICD"]["library_path"], "/usr/lib/libGLX_nvidia.so.0")
 
 
 if __name__ == "__main__":

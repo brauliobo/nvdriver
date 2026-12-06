@@ -7,11 +7,12 @@ vkmark, eglinfo, glmark2, and glibc/Vulkan/EGL/GBM libraries) plus a cached vkpe
 
 Uses `-cpu host` so KVM CPUID is visible (`bIsHVMGuest == TRUE` in nvidia-open 620.73.04's
 `rm_get_is_gsp_capable_vgpu()`, which sets `request_firmware = FALSE` for vGPU-GSP VFs)
-and `/lib/firmware/nvidia/<ver>/` remains accessible over 9p via `/lib -> /usr/lib`.
+and `/lib/firmware/nvidia/<ver>/` remains accessible over 9p via `/lib/firmware -> ../usr/lib/firmware`.
 """
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import fcntl
 import json
@@ -20,6 +21,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -322,14 +324,13 @@ def check_vfio_group_idle(vfio_dev: Path) -> None:
 
 
 _LOCK_HOLD_SUPERVISOR_CODE = """
-import fcntl, os, sys, time
+import fcntl, json, os, sys, time
 from pathlib import Path
 
-fd = int(sys.argv[1])
-pid = int(sys.argv[2])
-marker = sys.argv[3]
+lock_fd = int(sys.argv[1])
+ctrl_fd = int(sys.argv[2])
 
-def pid_alive() -> bool:
+def pid_alive(pid: int, marker: str) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -345,101 +346,453 @@ def pid_alive() -> bool:
     text = raw.decode("utf-8", errors="ignore")
     return ("qemu-system" in text) and (marker in text)
 
+def read_pidfile(pidfile_str: str | None) -> int | None:
+    if not pidfile_str:
+        return None
+    try:
+        val = int(Path(pidfile_str).read_text().strip())
+        return val if val > 1 else None
+    except (OSError, ValueError):
+        return None
+
+def find_matching_pid(marker: str) -> tuple[int | None, bool]:
+    if not marker:
+        return None, False
+    had_unreadable = False
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None, True
+    for name in entries:
+        if not name.isdigit():
+            continue
+        p = int(name)
+        if p <= 1 or p == os.getpid():
+            continue
+        try:
+            raw = Path(f"/proc/{p}/cmdline").read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            had_unreadable = True
+            continue
+        if not raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        if ("qemu-system" in text) and (marker in text):
+            return p, had_unreadable
+    return None, had_unreadable
+
+armed = False
+armed_pidfile = None
+armed_marker = ""
+armed_use_sudo = False
+hold_spec = None
+release_now = False
+
 try:
-    while pid_alive():
-        time.sleep(0.25)
+    buf = b""
+    while True:
+        chunk = os.read(ctrl_fd, 4096)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\\n" in buf:
+            raw_line, buf = buf.split(b"\\n", 1)
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if line == "RELEASE":
+                release_now = True
+                break
+            if line.startswith("ARM "):
+                payload = json.loads(line[4:])
+                armed = True
+                armed_pidfile = payload.get("pidfile")
+                armed_marker = payload.get("marker") or ""
+                armed_use_sudo = bool(payload.get("use_sudo"))
+            elif line.startswith("HOLD "):
+                payload = json.loads(line[5:])
+                hold_spec = (
+                    payload.get("pid"),
+                    payload.get("marker") or armed_marker,
+                    payload.get("pidfile") or armed_pidfile,
+                    bool(payload.get("use_sudo", armed_use_sudo)),
+                )
+                break
+        if release_now or hold_spec is not None:
+            break
+    try:
+        os.close(ctrl_fd)
+    except OSError:
+        pass
+
+    if not release_now and hold_spec is None and armed:
+        hold_spec = (None, armed_marker, armed_pidfile, armed_use_sudo)
+
+    if hold_spec is not None:
+        pid, marker, pidfile_str, use_sudo = hold_spec
+        while True:
+            if not isinstance(pid, int) or pid <= 1:
+                pid = read_pidfile(pidfile_str)
+            if isinstance(pid, int) and pid > 1:
+                if not pid_alive(pid, marker):
+                    break
+            else:
+                found_pid, had_unreadable = find_matching_pid(marker)
+                if found_pid is not None:
+                    pid = found_pid
+                elif not (use_sudo and os.geteuid() != 0) and not had_unreadable:
+                    # Confirmed no matching QEMU process exists in /proc.
+                    break
+            time.sleep(0.25)
 finally:
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(lock_fd)
+    except OSError:
+        pass
 """
+
+_DETACHED_SUPERVISORS: list[subprocess.Popen] = []
+
+
+def _reap_finished_detached_supervisors() -> None:
+    _DETACHED_SUPERVISORS[:] = [p for p in _DETACHED_SUPERVISORS if p.poll() is None]
+
+
+atexit.register(_reap_finished_detached_supervisors)
+
+
+def _trusted_lock_uids() -> set[int]:
+    uids = {0, os.geteuid()}
+    if os.geteuid() == 0:
+        sudo_uid = os.environ.get("SUDO_UID")
+        if sudo_uid:
+            try:
+                uids.add(int(sudo_uid))
+            except ValueError:
+                pass
+    return uids
 
 
 class VfioGroupReservation:
-    """Active `flock` reservation for a VFIO IOMMU group that can be handed to a supervisor."""
+    """Active `flock` reservation backed by a pre-established standby lock supervisor."""
 
-    def __init__(self, group_num: int, lock_path: Path, fd: int) -> None:
+    def __init__(
+        self,
+        group_num: int,
+        lock_path: Path,
+        fd: int,
+        supervisor: subprocess.Popen | None = None,
+        ctrl_w: int | None = None,
+    ) -> None:
         self.group_num = group_num
         self.lock_path = lock_path
         self.fd = fd
+        self._supervisor = supervisor
+        self._ctrl_w = ctrl_w
         self.transferred = False
         self.closed = False
 
-    def transfer_to_supervisor(self, pid: int, marker: str) -> None:
-        """Hand the open locked descriptor to a detached supervisor until `pid` exits."""
+    def _close_ctrl(self) -> None:
+        if self._ctrl_w is not None:
+            try:
+                os.close(self._ctrl_w)
+            except OSError:
+                pass
+            self._ctrl_w = None
+
+    def _send_ctrl(self, message: str) -> bool:
+        if self._ctrl_w is None:
+            return False
+        data = (message + "\n").encode("utf-8")
+        try:
+            view = memoryview(data)
+            sent = 0
+            while sent < len(data):
+                sent += os.write(self._ctrl_w, view[sent:])
+            return True
+        except OSError:
+            return False
+
+    def arm_for_qemu(self, pidfile: Path, marker: str, use_sudo: bool = False) -> None:
+        """Arm the pre-established supervisor BEFORE launching QEMU."""
+        if self.closed or self.transferred:
+            raise RuntimeError("Cannot arm a closed or transferred VFIO group reservation")
+        if self._supervisor is None or self._supervisor.poll() is not None:
+            raise RuntimeError(
+                f"Pre-established VFIO lock supervisor for group {self.group_num} is not running"
+            )
+        payload = json.dumps(
+            {"pidfile": str(pidfile), "marker": marker, "use_sudo": bool(use_sudo)},
+            separators=(",", ":"),
+        )
+        if not self._send_ctrl(f"ARM {payload}"):
+            raise RuntimeError(
+                f"Failed to arm VFIO lock supervisor for group {self.group_num}"
+            )
+
+    def transfer_to_supervisor(
+        self,
+        pid: int | None,
+        marker: str,
+        pidfile: Path | None = None,
+        use_sudo: bool = False,
+    ) -> None:
+        """Hand the open locked descriptor to the pre-established supervisor until QEMU exits.
+
+        Never spawns a new process during teardown and never raises an exception that would
+        mask the caller's teardown error.
+        """
         if self.closed or self.transferred:
             return
-        os.set_inheritable(self.fd, True)
-        subprocess.Popen(
-            [sys.executable, "-c", _LOCK_HOLD_SUPERVISOR_CODE, str(self.fd), str(pid), marker],
-            pass_fds=(self.fd,),
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
+        supervisor_alive = self._supervisor is not None and self._supervisor.poll() is None
+        payload = json.dumps(
+            {
+                "pid": pid,
+                "marker": marker,
+                "pidfile": str(pidfile) if pidfile is not None else None,
+                "use_sudo": bool(use_sudo),
+            },
+            separators=(",", ":"),
         )
-        # Mark transferred BEFORE closing the parent's duplicate fd without LOCK_UN so the
-        # kernel flock remains continuously held by the detached supervisor child.
-        self.transferred = True
-        os.close(self.fd)
-        self.closed = True
+        sent = self._send_ctrl(f"HOLD {payload}") if supervisor_alive else False
+        # Close control pipe without sending RELEASE so an already-armed supervisor still
+        # retains the lock even if writing HOLD failed.
+        self._close_ctrl()
+        if supervisor_alive:
+            if not sent:
+                print(
+                    f"[vgpu-vkpeak] warning: failed to send HOLD to lock supervisor for group "
+                    f"{self.group_num}; relying on armed EOF lock retention",
+                    file=sys.stderr,
+                )
+            self.transferred = True
+            # Keep a reference to avoid Python Popen ResourceWarning while pruning exited ones.
+            _reap_finished_detached_supervisors()
+            if self._supervisor is not None:
+                _DETACHED_SUPERVISORS.append(self._supervisor)
+                self._supervisor = None
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.closed = True
+            return
+
+        # Pre-established supervisor unexpectedly exited before teardown: try a best-effort
+        # recovery supervisor without ever masking the original teardown error, and skip LOCK_UN.
+        try:
+            proc, ctrl_w = _spawn_standby_lock_supervisor(self.fd)
+            self._supervisor = proc
+            self._ctrl_w = ctrl_w
+            self._send_ctrl(f"HOLD {payload}")
+            self._close_ctrl()
+            _reap_finished_detached_supervisors()
+            _DETACHED_SUPERVISORS.append(proc)
+            self._supervisor = None
+            self.transferred = True
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.closed = True
+            return
+        except Exception as exc:
+            print(
+                f"[vgpu-vkpeak] warning: pre-established lock supervisor for group {self.group_num} "
+                f"exited and recovery handoff failed ({exc}); skipping LOCK_UN during teardown",
+                file=sys.stderr,
+            )
+            self.transferred = True
 
     def release(self) -> None:
         if self.closed:
             return
         try:
             if not self.transferred:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                self._send_ctrl("RELEASE")
+                self._close_ctrl()
+                if self._supervisor is not None:
+                    try:
+                        self._supervisor.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._supervisor.terminate()
+                        try:
+                            self._supervisor.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            self._supervisor.kill()
+                            self._supervisor.wait(timeout=2)
+                    self._supervisor = None
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            else:
+                self._close_ctrl()
         finally:
-            os.close(self.fd)
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
             self.closed = True
+
+
+def _spawn_standby_lock_supervisor(fd: int) -> tuple[subprocess.Popen, int]:
+    """Start the detached lock supervisor BEFORE QEMU launches so teardown never calls Popen."""
+    ctrl_r, ctrl_w = os.pipe()
+    try:
+        os.set_inheritable(fd, True)
+        os.set_inheritable(ctrl_r, True)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _LOCK_HOLD_SUPERVISOR_CODE, str(fd), str(ctrl_r)],
+            pass_fds=(fd, ctrl_r),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except Exception:
+        try:
+            os.close(ctrl_w)
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+        try:
+            os.close(ctrl_r)
+        except OSError:
+            pass
+    return proc, ctrl_w
 
 
 @contextlib.contextmanager
 def acquire_vfio_group_lock(group_num: int, lock_dir: Path | None = None) -> Iterator[VfioGroupReservation]:
     """Serialize concurrent harness invocations targeting the same VFIO IOMMU group.
 
-    Uses a shared lock file that both root and unprivileged runs can open and `flock(2)` on the
-    same inode (never unlinked on release).
+    Uses a private, non-group/world-writable lock directory validated via `O_DIRECTORY | O_NOFOLLOW`
+    and opens the lock file with `O_NOFOLLOW`, validating regular-file type, link count, ownership,
+    and permissions before calling `flock(2)`. Never modifies file permissions or contents.
     """
+    trusted_uids = _trusted_lock_uids()
     base = lock_dir or (OUT_BASE / ".locks")
-    base.mkdir(parents=True, exist_ok=True)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    created_base = False
     try:
-        os.chmod(base, 0o777)
-    except OSError:
+        os.mkdir(base, 0o700)
+        created_base = True
+    except FileExistsError:
         pass
-    lock_path = base / f"vfio-group-{group_num}.lock"
-    writable = True
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
-    except PermissionError:
-        # Existing root-owned lock file with tighter permissions: Linux flock(2) works on O_RDONLY
-        # descriptors on the exact same inode.
-        fd = os.open(lock_path, os.O_RDONLY)
-        writable = False
-    if writable:
-        try:
-            os.fchmod(fd, 0o666)
-        except OSError:
-            pass
-    reservation = VfioGroupReservation(group_num=group_num, lock_path=lock_path, fd=fd)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            reservation.closed = True
-            raise RuntimeError(
-                f"VFIO group {group_num} is already reserved by another harness run ({lock_path})"
-            ) from exc
-        if writable:
+    if created_base and os.geteuid() == 0:
+        sudo_uid_s = os.environ.get("SUDO_UID")
+        sudo_gid_s = os.environ.get("SUDO_GID")
+        if sudo_uid_s and sudo_gid_s:
             try:
-                os.ftruncate(fd, 0)
-                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                os.chown(base, int(sudo_uid_s), int(sudo_gid_s))
+            except (OSError, ValueError):
+                pass
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        dir_flags |= os.O_CLOEXEC
+    try:
+        dir_fd = os.open(base, dir_flags)
+    except OSError as exc:
+        raise RuntimeError(f"Refusing to use untrusted VFIO lock directory {base}: {exc}") from exc
+
+    lock_name = f"vfio-group-{group_num}.lock"
+    lock_path = base / lock_name
+    fd = -1
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            raise RuntimeError(f"VFIO lock directory {base} is not a directory")
+        if dir_st.st_uid not in trusted_uids:
+            raise RuntimeError(
+                f"VFIO lock directory {base} is owned by untrusted uid={dir_st.st_uid}"
+            )
+        if (dir_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) != 0:
+            raise RuntimeError(
+                f"VFIO lock directory {base} must not be group/world writable "
+                f"(mode={oct(dir_st.st_mode & 0o777)})"
+            )
+
+        open_flags = os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            open_flags |= os.O_CLOEXEC
+        try:
+            fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | open_flags, 0o644, dir_fd=dir_fd)
+        except PermissionError:
+            # Existing root-owned lock file with tighter permissions: Linux flock(2) works on
+            # O_RDONLY descriptors on the exact same inode.
+            fd = os.open(lock_name, os.O_RDONLY | open_flags, dir_fd=dir_fd)
+
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"VFIO lock entry {lock_path} is not a regular file")
+        if st.st_nlink != 1:
+            raise RuntimeError(
+                f"VFIO lock entry {lock_path} has unexpected link count {st.st_nlink}"
+            )
+        if st.st_uid not in trusted_uids:
+            raise RuntimeError(
+                f"VFIO lock entry {lock_path} is owned by untrusted uid={st.st_uid}"
+            )
+        if (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) != 0:
+            raise RuntimeError(
+                f"VFIO lock entry {lock_path} must not be group/world writable "
+                f"(mode={oct(st.st_mode & 0o777)})"
+            )
+        entry_st = os.stat(lock_name, dir_fd=dir_fd, follow_symlinks=False)
+        if (entry_st.st_dev, entry_st.st_ino) != (st.st_dev, st.st_ino):
+            raise RuntimeError(f"VFIO lock entry {lock_path} changed during open")
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
             except OSError:
                 pass
+        raise
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise RuntimeError(
+            f"VFIO group {group_num} is already reserved by another harness run ({lock_path})"
+        ) from exc
+
+    try:
+        supervisor, ctrl_w = _spawn_standby_lock_supervisor(fd)
+    except Exception:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        raise
+
+    reservation = VfioGroupReservation(
+        group_num=group_num,
+        lock_path=lock_path,
+        fd=fd,
+        supervisor=supervisor,
+        ctrl_w=ctrl_w,
+    )
+    try:
         yield reservation
     finally:
         reservation.release()
@@ -582,9 +935,48 @@ mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 vkpeak /mnt/vkpeak
 
 export PATH="/usr/bin:/usr/sbin:/bin:/mnt/vkpeak"
 export LD_LIBRARY_PATH="/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu"
-export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/nvidia_icd.json"
-export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json"
 export HOME="/tmp"
+
+# Translate absolute/relative /lib or /lib64 ICD library paths into /usr/lib* when host /usr
+# is usr-merged while keeping guest /lib and /lib64 separate for pre-mount ELF interpreters.
+EFFECTIVE_ICD_JSON="/usr/share/vulkan/icd.d/nvidia_icd.json"
+if [ ! -r "$EFFECTIVE_ICD_JSON" ] && [ -r /etc/vulkan/icd.d/nvidia_icd.json ]; then
+    EFFECTIVE_ICD_JSON="/etc/vulkan/icd.d/nvidia_icd.json"
+fi
+if [ -r "$EFFECTIVE_ICD_JSON" ] && command -v python3 >/dev/null 2>&1; then
+    TRANSLATED_ICD_JSON=$(python3 - "$EFFECTIVE_ICD_JSON" /tmp/nvidia_icd.json <<'PYEOF'
+import json, os, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+icd = data.get("ICD")
+lib_path = icd.get("library_path", "") if isinstance(icd, dict) else ""
+if isinstance(lib_path, str) and lib_path:
+    if os.path.isabs(lib_path):
+        target = os.path.normpath(lib_path)
+    elif "/" in lib_path:
+        target = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(src_path)), lib_path))
+    else:
+        target = lib_path
+    if os.path.isabs(target) and not os.path.exists(target):
+        for prefix in ("/lib/", "/lib64/"):
+            if target.startswith(prefix):
+                cand = "/usr" + target
+                if os.path.exists(cand):
+                    icd["library_path"] = cand
+                    with open(dst_path, "w", encoding="utf-8") as out:
+                        json.dump(data, out, indent=2)
+                    print(dst_path)
+                    raise SystemExit(0)
+print(src_path)
+PYEOF
+) || TRANSLATED_ICD_JSON="$EFFECTIVE_ICD_JSON"
+    if [ -n "$TRANSLATED_ICD_JSON" ]; then
+        EFFECTIVE_ICD_JSON="$TRANSLATED_ICD_JSON"
+    fi
+fi
+export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"
+export VK_DRIVER_FILES="$EFFECTIVE_ICD_JSON"
 
 echo "=== SECTION:ENV ==="
 uname -a
@@ -673,8 +1065,8 @@ else
 fi
 
 # Verify NVIDIA ICD manifest + shared library load cleanly, AND that vkpeak links
-# libvulkan and drives the Vulkan loader through nvidia_icd.json without ICD load errors.
-ICD_JSON="/usr/share/vulkan/icd.d/nvidia_icd.json"
+# libvulkan and drives the Vulkan loader through the exact same effective manifest.
+ICD_JSON="$EFFECTIVE_ICD_JSON"
 ICD_LIB_OK=0
 if [ -r "$ICD_JSON" ] && command -v python3 >/dev/null 2>&1; then
     if python3 - "$ICD_JSON" <<'PYEOF'
@@ -850,7 +1242,7 @@ else
             VKMARK_UNSUPPORTED=0
             break
         fi
-        if grep -qiE "Failed to find window system|Failed to find usable window system|No such window system|ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
+        if grep -qiE "Failed to find specified window system|Failed to find window system|Failed to find usable window system|No such window system|ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
             VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
             continue
         fi
@@ -1553,11 +1945,101 @@ def compute_default_qemu_timeout(
 
 
 class QemuStillAliveError(RuntimeError):
-    """Raised when the recorded QEMU PID is still alive or unconfirmed dead after SIGKILL."""
+    """Raised when the QEMU process is still alive or exit is unconfirmed after teardown."""
 
-    def __init__(self, pid: int, message: str) -> None:
+    def __init__(self, pid: int | None, message: str) -> None:
         super().__init__(message)
         self.pid = pid
+
+
+_PRIVILEGED_CHECK_AND_SIGNAL_CODE = """
+import os, signal, sys
+from pathlib import Path
+
+pid = int(sys.argv[1])
+marker = sys.argv[2]
+sig_num = int(sys.argv[3])
+
+def read_cmdline(p: int):
+    try:
+        raw = Path(f"/proc/{p}/cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return "not_found", ""
+    except OSError:
+        try:
+            os.kill(p, 0)
+            return "unreadable", ""
+        except ProcessLookupError:
+            return "not_found", ""
+        except PermissionError:
+            return "unreadable", ""
+    if not raw:
+        try:
+            os.kill(p, 0)
+            return "unreadable", ""
+        except ProcessLookupError:
+            return "not_found", ""
+        except PermissionError:
+            return "unreadable", ""
+    return "ok", raw.decode("utf-8", errors="ignore")
+
+pidfd = None
+if hasattr(os, "pidfd_open"):
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except ProcessLookupError:
+        print("NOT_FOUND")
+        raise SystemExit(0)
+    except OSError:
+        pidfd = None
+
+try:
+    status, text = read_cmdline(pid)
+    if status == "not_found":
+        print("NOT_FOUND")
+        raise SystemExit(0)
+    if status == "unreadable":
+        print("UNREADABLE")
+        raise SystemExit(0)
+    if ("qemu-system" not in text) or (marker not in text):
+        print("OTHER")
+        raise SystemExit(0)
+    if sig_num == 0:
+        print("MATCH")
+        raise SystemExit(0)
+    if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+        try:
+            signal.pidfd_send_signal(pidfd, sig_num)
+            print("SIGNALED")
+            raise SystemExit(0)
+        except ProcessLookupError:
+            print("NOT_FOUND")
+            raise SystemExit(0)
+        except OSError:
+            pass
+    status2, text2 = read_cmdline(pid)
+    if status2 == "not_found":
+        print("NOT_FOUND")
+        raise SystemExit(0)
+    if status2 == "unreadable":
+        print("UNREADABLE")
+        raise SystemExit(0)
+    if ("qemu-system" not in text2) or (marker not in text2):
+        print("OTHER")
+        raise SystemExit(0)
+    try:
+        os.kill(pid, sig_num)
+    except ProcessLookupError:
+        print("NOT_FOUND")
+        raise SystemExit(0)
+    print("SIGNALED")
+finally:
+    if pidfd is not None:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
+"""
 
 
 def _pid_exists(pid: int) -> bool:
@@ -1589,59 +2071,179 @@ def _pid_is_our_qemu(pid: int, marker: str) -> bool:
     return _inspect_qemu_pid(pid, marker) == "match"
 
 
-def ensure_qemu_exited(pidfile: Path, marker: str, use_sudo: bool, grace_sec: float = 5.0) -> None:
-    """Confirm the QEMU process recorded in `pidfile` has exited, killing it with privileges if needed.
-
-    Only returns early when the PID no longer exists or has a readable command line belonging to
-    another process; an existing PID with an unreadable `/proc/<pid>/cmdline` (e.g. under hidepid)
-    is handled via the same wait and signal path so the VFIO reservation is never dropped while
-    QEMU may still be running.
-    """
+def _read_pidfile_best_effort(pidfile: Path) -> int | None:
     if not pidfile.is_file():
-        return
+        return None
     try:
         pid = int(pidfile.read_text().strip())
     except (OSError, ValueError):
-        return
-    if pid <= 1:
+        return None
+    return pid if pid > 1 else None
+
+
+def _privileged_inspect_or_signal(pid: int, marker: str, sig_num: int) -> tuple[str, Exception | None]:
+    """Verify QEMU identity inside the privileged helper before delivering any signal."""
+    cmd = [
+        "sudo",
+        "-n",
+        sys.executable,
+        "-c",
+        _PRIVILEGED_CHECK_AND_SIGNAL_CODE,
+        str(pid),
+        marker,
+        str(sig_num),
+    ]
+    try:
+        res = sh(cmd, check=False, timeout=10)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as exc:
+        return "error", exc
+    if res.returncode != 0:
+        err_text = (res.stderr or res.stdout or "").strip()
+        return "error", RuntimeError(
+            f"privileged QEMU inspect/signal helper failed (rc={res.returncode}): {err_text}"
+        )
+    token = (res.stdout or "").strip().splitlines()[-1].strip() if (res.stdout or "").strip() else ""
+    mapping = {
+        "NOT_FOUND": "not_found",
+        "OTHER": "other",
+        "MATCH": "match",
+        "UNREADABLE": "unreadable",
+        "SIGNALED": "signaled",
+    }
+    if token in mapping:
+        return mapping[token], None
+    return "error", RuntimeError(f"unexpected privileged helper response: {res.stdout!r}")
+
+
+def _verified_local_signal(pid: int, marker: str, sig_num: int) -> str:
+    """Deliver `sig_num` locally ONLY after pinning `pidfd` (when available) and verifying cmdline."""
+    pidfd: int | None = None
+    if hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return "not_found"
+        except OSError:
+            pidfd = None
+    try:
+        state = _inspect_qemu_pid(pid, marker)
+        if state != "match":
+            return state
+        if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+            try:
+                signal.pidfd_send_signal(pidfd, sig_num)
+                return "signaled"
+            except ProcessLookupError:
+                return "not_found"
+            except PermissionError:
+                raise
+            except OSError:
+                pass
+        state = _inspect_qemu_pid(pid, marker)
+        if state != "match":
+            return state
+        try:
+            os.kill(pid, sig_num)
+        except ProcessLookupError:
+            return "not_found"
+        return "signaled"
+    finally:
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+
+
+def ensure_qemu_exited(
+    pidfile: Path,
+    marker: str,
+    use_sudo: bool,
+    grace_sec: float = 5.0,
+    require_confirmed_exit: bool = False,
+) -> None:
+    """Confirm the QEMU process recorded in `pidfile` has exited, verifying identity before signaling.
+
+    Never sends TERM/KILL to a PID whose identity is unverified (e.g. unreadable `/proc/<pid>/cmdline`).
+    When `use_sudo` is set, process identity verification and signaling happen atomically inside the
+    privileged helper. If a signal command fails or times out, process state is rechecked and the
+    signal error is preserved as the exception cause if exit remains unconfirmed.
+    """
+    pid = _read_pidfile_best_effort(pidfile)
+    if pid is None:
+        if require_confirmed_exit:
+            raise QemuStillAliveError(
+                None,
+                f"QEMU exit unconfirmed and pidfile {pidfile} is missing or unreadable; retaining VFIO lock",
+            )
         return
 
-    def _needs_wait_or_kill() -> bool:
-        return _inspect_qemu_pid(pid, marker) in ("match", "unreadable")
+    last_signal_error: Exception | None = None
 
-    if not _needs_wait_or_kill():
+    def _check_state() -> str:
+        nonlocal last_signal_error
+        state = _inspect_qemu_pid(pid, marker)
+        if state == "unreadable" and use_sudo and os.geteuid() != 0:
+            priv_state, err = _privileged_inspect_or_signal(pid, marker, 0)
+            if err is not None:
+                last_signal_error = err
+                return "unreadable"
+            return priv_state
+        return state
+
+    state = _check_state()
+    if state in ("not_found", "other"):
         return
 
     deadline = time.monotonic() + grace_sec
     while time.monotonic() < deadline:
-        if not _needs_wait_or_kill():
+        state = _check_state()
+        if state in ("not_found", "other"):
             return
         time.sleep(0.1)
 
     for sig_num in (signal.SIGTERM, signal.SIGKILL):
-        if not _needs_wait_or_kill():
+        state = _check_state()
+        if state in ("not_found", "other"):
             return
+        if state != "match":
+            # Identity is unreadable/unverified: NEVER send TERM/KILL to an unverified PID.
+            break
+
         if use_sudo and os.geteuid() != 0:
-            sh(["sudo", "-n", "kill", f"-{int(sig_num)}", str(pid)], check=False, timeout=10)
+            res_state, err = _privileged_inspect_or_signal(pid, marker, int(sig_num))
+            if err is not None:
+                last_signal_error = err
+            elif res_state in ("not_found", "other"):
+                return
+            elif res_state == "unreadable":
+                break
         else:
             try:
-                os.kill(pid, sig_num)
-            except ProcessLookupError:
+                res_state = _verified_local_signal(pid, marker, int(sig_num))
+            except PermissionError as exc:
+                last_signal_error = exc
+                break
+            if res_state in ("not_found", "other"):
                 return
-            except PermissionError:
-                sh(["sudo", "-n", "kill", f"-{int(sig_num)}", str(pid)], check=False, timeout=10)
+            if res_state != "signaled":
+                break
+
         wait_until = time.monotonic() + 3.0
         while time.monotonic() < wait_until:
-            if not _needs_wait_or_kill():
+            state = _check_state()
+            if state in ("not_found", "other"):
                 return
             time.sleep(0.1)
 
-    state = _inspect_qemu_pid(pid, marker)
-    if state in ("match", "unreadable"):
-        raise QemuStillAliveError(
-            pid,
-            f"QEMU PID {pid} is still alive (state={state}) after SIGKILL; retaining VFIO lock",
-        )
+    final_state = _check_state()
+    if final_state in ("not_found", "other"):
+        return
+    detail = f" (signal_error={last_signal_error})" if last_signal_error is not None else ""
+    msg = f"QEMU PID {pid} exit unconfirmed (state={final_state}){detail}; retaining VFIO lock"
+    if last_signal_error is not None:
+        raise QemuStillAliveError(pid, msg) from last_signal_error
+    raise QemuStillAliveError(pid, msg)
 
 
 def build_qemu_supervisor_cmd(
@@ -1898,11 +2500,19 @@ def main() -> int:
             qemu_args += args.extra_qemu_arg
 
         qemu_cmd = build_qemu_supervisor_cmd(qemu_args, need_sudo=need_sudo, qemu_timeout=qemu_timeout)
+        if vfio_reservation is not None:
+            vfio_reservation.arm_for_qemu(
+                pidfile=pidfile,
+                marker=str(initramfs_path),
+                use_sudo=need_sudo,
+            )
 
         t0 = time.monotonic()
         timed_out = False
+        qemu_cmd_returned = False
         try:
             proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=qemu_timeout + 20)
+            qemu_cmd_returned = True
             serial = proc.stdout + proc.stderr
             qemu_rc = proc.returncode
             if qemu_rc == 124 or (qemu_rc == 137 and (time.monotonic() - t0) >= max(1, qemu_timeout - 1)):
@@ -1916,10 +2526,34 @@ def main() -> int:
             qemu_rc = None
         finally:
             try:
-                ensure_qemu_exited(pidfile, marker=str(initramfs_path), use_sudo=need_sudo)
+                ensure_qemu_exited(
+                    pidfile,
+                    marker=str(initramfs_path),
+                    use_sudo=need_sudo,
+                    require_confirmed_exit=not qemu_cmd_returned,
+                )
             except QemuStillAliveError as exc:
                 if vfio_reservation is not None:
-                    vfio_reservation.transfer_to_supervisor(exc.pid, str(initramfs_path))
+                    vfio_reservation.transfer_to_supervisor(
+                        exc.pid,
+                        str(initramfs_path),
+                        pidfile=pidfile,
+                        use_sudo=need_sudo,
+                    )
+                raise
+            except Exception:
+                pid_candidate = _read_pidfile_best_effort(pidfile)
+                unconfirmed = (
+                    (pid_candidate is not None and _inspect_qemu_pid(pid_candidate, str(initramfs_path)) in ("match", "unreadable"))
+                    or (pid_candidate is None and not qemu_cmd_returned)
+                )
+                if unconfirmed and vfio_reservation is not None:
+                    vfio_reservation.transfer_to_supervisor(
+                        pid_candidate,
+                        str(initramfs_path),
+                        pidfile=pidfile,
+                        use_sudo=need_sudo,
+                    )
                 raise
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
