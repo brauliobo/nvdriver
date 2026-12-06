@@ -2013,6 +2013,35 @@ fn parent_has_other_records(
     false
 }
 
+/// Retires an exact, non-corrupt ancestor recovery record `(pde3, parent_addr, child_phys)`
+/// once quiesced `reclaim_v2_tables` reads `parent_addr` and proves the retained tree link
+/// still owns `child_phys`.
+///
+/// Releasing the redundant ancestor slot before descending allows bounded-capacity hosts to
+/// unlink descendants even when another root holds the remaining recovery capacity, while
+/// `parent_addr` stays untouched until all descendants complete and `reclaim_unlink_and_free`
+/// still reserves recovery capacity before mutating `parent_addr`.
+fn retire_verified_ancestor_record(
+    host: &mut impl V2TableHost,
+    pde3: u64,
+    parent_addr: u64,
+    child_phys: u64,
+) {
+    let mut idx = 0usize;
+    let mut found = false;
+    let mut corrupt = false;
+    while let Some(rec) = host.peek_unresolved_detach(pde3, idx) {
+        if rec.parent_addr == parent_addr && rec.phys == child_phys {
+            found = true;
+            corrupt |= rec.link_corrupt;
+        }
+        idx += 1;
+    }
+    if found && !corrupt {
+        host.retire_unresolved_detach(pde3, parent_addr, child_phys);
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn reclaim_unlink_and_free(
@@ -2418,6 +2447,9 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
             continue;
         }
         let pde2 = entry_phys(e3);
+        if parent_still_links(e3) {
+            retire_verified_ancestor_record(host, pde3, pde3 + i3 * 8, pde2);
+        }
         let mut pde2_complete = true;
         for i2 in 0..512u64 {
             let e2 = match try_read64(host, pde2 + i2 * 8) {
@@ -2432,6 +2464,9 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                 continue;
             }
             let pde1 = entry_phys(e2);
+            if parent_still_links(e2) {
+                retire_verified_ancestor_record(host, pde3, pde2 + i2 * 8, pde1);
+            }
             let mut pde1_complete = true;
             for i1 in 0..512u64 {
                 let e1 = match try_read64(host, pde1 + i1 * 8) {
@@ -2446,6 +2481,9 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                     continue;
                 }
                 let pde0 = entry_phys(e1);
+                if parent_still_links(e1) {
+                    retire_verified_ancestor_record(host, pde3, pde1 + i1 * 8, pde0);
+                }
                 let mut pde0_complete = true;
                 if !(i3 == 0 && i2 == 0 && i1 == 8) {
                     for i0 in 0..256u64 {
@@ -5259,6 +5297,7 @@ mod tests {
             deferred_cap: usize,
             fail_writes: std::vec::Vec<u64>,
             fail_reads: std::vec::Vec<u64>,
+            arm_reads_on_write_fail: std::vec::Vec<u64>,
         }
         impl EdgeCaseHost {
             fn new() -> Self {
@@ -5270,6 +5309,7 @@ mod tests {
                     deferred_cap: usize::MAX,
                     fail_writes: std::vec::Vec::new(),
                     fail_reads: std::vec::Vec::new(),
+                    arm_reads_on_write_fail: std::vec::Vec::new(),
                 }
             }
         }
@@ -5295,6 +5335,7 @@ mod tests {
                 if val == 0 {
                     if let Some(pos) = self.fail_writes.iter().position(|&a| a == lo_addr) {
                         self.fail_writes.remove(pos);
+                        self.fail_reads.append(&mut self.arm_reads_on_write_fail);
                         return Err(NvStatus(0x65));
                     }
                 }
@@ -5304,6 +5345,7 @@ mod tests {
                 if val == 0 {
                     if let Some(pos) = self.fail_writes.iter().position(|&a| a == hi_addr) {
                         self.fail_writes.remove(pos);
+                        self.fail_reads.append(&mut self.arm_reads_on_write_fail);
                         return Err(NvStatus(0x65));
                     }
                 }
@@ -5668,15 +5710,11 @@ mod tests {
             bytes: PAGE_4K,
             link_corrupt: false,
         });
-        // Arm failure for B's high-dword clear + readback verification.
-        h4.fail_writes = std::vec![slot_b + 4];
-        h4.fail_reads = std::vec![slot_b];
-        h4.inner.freed.clear();
         // First reclaim: B is NOT unlinked (no free recovery slot while A holds slot 1/1),
         // while A reuses its own slot, is unlinked + freed, and releases slot 1/1.
-        // Note: reading `slot_b` during tree walk returns 0x65 (or if read succeeds, reserve returns NO_MEMORY);
-        // test the exact scenario where reading `slot_b` succeeds initially and fails only AFTER write fails:
-        h4.fail_reads.clear();
+        h4.fail_writes = std::vec![slot_b + 4];
+        h4.arm_reads_on_write_fail = std::vec![slot_b];
+        h4.inner.freed.clear();
         assert_eq!(reclaim_v2_tables(&mut h4, pde3_4), status::NO_MEMORY);
         assert!(
             h4.inner.freed.contains(&(pte4k_a, PAGE_4K)),
@@ -5689,20 +5727,26 @@ mod tests {
         assert_eq!(h4.inner.read64_phys(slot_b), entry_b);
         assert!(h4.inner.unresolved_detaches.is_empty());
 
-        // Second reclaim: slot 1/1 is now free; B's unlink fails on high dword + readback
-        // (via a custom wrapper or fail_writes + fail_reads? Here fail_writes leaves partial
-        // low-dword zeroed unless we fail low dword too; verify recording on Unknown!).
-        // Test with low-dword write failing on slot_b while slot_b is also unreadably corrupted
-        // after write — even simpler: record directly via low+hi mismatch (addr > 64 GiB) or
-        // verify clean completion on retry when I/O fails on low dword first:
-        h4.fail_writes = std::vec![slot_b + 4];
+        // Second reclaim: slot 1/1 is now free; tree-walk read of `slot_b` succeeds, then
+        // B's high-dword clear fails AND triggers a readback fault (`Unknown`), so reclaim
+        // must keep B allocated and store B's recovery record in the single slot.
         assert_eq!(reclaim_v2_tables(&mut h4, pde3_4), NvStatus(0x65));
-        assert!(h4.inner.freed.contains(&(pte4k_b, PAGE_4K)));
-        // Third reclaim finishes parent containers cleanly.
+        assert!(
+            !h4.inner.freed.contains(&(pte4k_b, PAGE_4K)),
+            "Unknown unlink outcome must keep B allocated until readback confirms detach"
+        );
+        assert_eq!(h4.inner.unresolved_detaches.len(), 1);
+        assert_eq!(h4.inner.unresolved_detaches[0].parent_addr, slot_b);
+        assert_eq!(h4.inner.unresolved_detaches[0].phys, pte4k_b);
+        assert!(h4.inner.unresolved_detaches[0].link_corrupt);
+        // Third reclaim after faults clear reconciles B's record and frees B + root cleanly.
+        h4.fail_reads.clear();
+        h4.fail_writes.clear();
         assert_eq!(reclaim_v2_tables(&mut h4, pde3_4), NvStatus::OK);
         for blk in [pte4k_a, pte4k_b, pde3_4] {
             assert_eq!(h4.inner.freed.iter().filter(|&&(p, _)| p == blk).count(), 1);
         }
+        assert!(h4.inner.unresolved_detaches.is_empty());
 
         // 5. Ten (> 8) matched_live unresolved records on one root with tight capacity 10:
         //    reclaim must retire and free all 10 leaf tables and the root on the first call
@@ -5848,7 +5892,10 @@ mod tests {
             assert!(h6.inner.unresolved_detaches.is_empty());
         }
 
-        // Reject a synthetic 5th-level child below PTE4K (depth >= MAX_RECLAIM_CHILD_LEVELS).
+        // Verify the recursion-depth guard (`depth >= MAX_RECLAIM_CHILD_LEVELS`) when
+        // descending top-down from a detached PDE2 through PDE1 -> PDE0 -> PTE4K into
+        // a synthetic 5th-level child below PTE4K (this specifically bounds recursive
+        // detached-container descent rather than order-independent record validation).
         let mut h7 = EdgeCaseHost::new();
         let pde3_7 = h7.inner.alloc_pdb();
         assert_eq!(
@@ -5925,5 +5972,72 @@ mod tests {
         h7.inner.freed.clear();
         assert_eq!(reclaim_v2_tables(&mut h7, pde3_7), status::INVALID_STATE);
         assert!(!h7.inner.freed.iter().any(|&(p, _)| p == pte4k_7));
+
+        // 7. Two-slot host shared across two roots A and B:
+        //    Root A holds an exact PDE2 ancestor record plus live descendants (PDE1/PDE0/PTE4K),
+        //    and root B holds the second slot (2/2 capacity). Reclaiming root A must retire its
+        //    verified exact PDE2 ancestor record before descending so A can unlink its leaf and
+        //    complete cleanly (`OK`) while root B remains active and keeps its recovery slot.
+        let mut h8 = EdgeCaseHost::new();
+        let pde3_a = h8.inner.alloc_pdb();
+        let pde3_b = h8.inner.alloc_pdb();
+        assert_eq!(
+            map_vram_range(
+                &mut h8,
+                pde3_a,
+                va,
+                0x0400_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            map_vram_range(
+                &mut h8,
+                pde3_b,
+                va,
+                0x0800_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        let pde3_a_slot = pde3_a + ((va >> 47) & 0x3) * 8;
+        let e3_a = h8.inner.read64_phys(pde3_a_slot);
+        let pde2_a = entry_phys(e3_a);
+        let pde3_b_slot = pde3_b + ((va >> 47) & 0x3) * 8;
+        let e3_b = h8.inner.read64_phys(pde3_b_slot);
+        let pde2_b = entry_phys(e3_b);
+        h8.unresolved_cap = 2;
+        h8.record_unresolved_detach(UnresolvedDetach {
+            pde3: pde3_a,
+            parent_addr: pde3_a_slot,
+            expected_entry: e3_a,
+            phys: pde2_a,
+            bytes: PAGE_4K,
+            link_corrupt: false,
+        });
+        h8.record_unresolved_detach(UnresolvedDetach {
+            pde3: pde3_b,
+            parent_addr: pde3_b_slot,
+            expected_entry: e3_b,
+            phys: pde2_b,
+            bytes: PAGE_4K,
+            link_corrupt: false,
+        });
+        h8.inner.freed.clear();
+        assert_eq!(reclaim_v2_tables(&mut h8, pde3_a), NvStatus::OK);
+        assert!(h8.inner.freed.contains(&(pde2_a, PAGE_4K)));
+        assert!(h8.inner.freed.contains(&(pde3_a, PAGE_4K)));
+        // Root B's recovery record must remain intact and unaffected.
+        assert_eq!(h8.inner.unresolved_detaches.len(), 1);
+        assert_eq!(h8.inner.unresolved_detaches[0].pde3, pde3_b);
+        assert_eq!(reclaim_v2_tables(&mut h8, pde3_b), NvStatus::OK);
+        assert!(h8.inner.unresolved_detaches.is_empty());
     }
 }
