@@ -800,15 +800,21 @@ pub const LIBOS_INTERRUPT_PROCESSOR_SUSPENDED: u32 = 0x8000_0000;
 
 /// Execution error returned by Falcon and GSP core-resume helpers.
 ///
-/// Explicitly distinguishes confirmed quiescence (`Quiesced`, safe to release/reuse DMA backing)
-/// from an unconfirmed quiesce or failed teardown (`Unquiesced`, callers MUST keep DMA backing
-/// pinned until engine quiescence is confirmed and treat any temporary FBIF mapping as live when
-/// `transcfg_restored` is `false`).
+/// Explicitly distinguishes confirmed quiescence (`Quiesced`, safe to release/reuse DMA backing),
+/// pre-MMIO validation refusal (`InvalidInput`, this invocation submitted no work and does NOT
+/// assert that any prior device activity has stopped), and an unconfirmed quiesce or failed
+/// teardown (`Unquiesced`, callers MUST keep DMA backing pinned until engine quiescence is
+/// confirmed and treat any temporary FBIF mapping as live when `transcfg_restored` is `false`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HsFalconExecError {
     /// Execution failed with `status`, and the engine (plus any temporary FBIF/mailbox state)
     /// was confirmed quiesced and cleaned up; callers may safely release DMA backing.
     Quiesced(NvStatus),
+    /// Input validation failed with `status` before any MMIO access or engine quiesce check.
+    /// This invocation submitted no work, but it does NOT establish that prior device work
+    /// stopped; callers recovering from an earlier unquiesced failure must not treat this
+    /// variant as confirmed engine quiescence.
+    InvalidInput(NvStatus),
     /// Execution failed with `exec_err`, and post-failure quiesce or cleanup failed with
     /// `cleanup_err`. Callers MUST keep DMA backing pinned until quiescence is confirmed.
     Unquiesced {
@@ -820,11 +826,11 @@ pub enum HsFalconExecError {
 }
 
 impl HsFalconExecError {
-    /// Primary `NvStatus` code (`exec_err` when quiesced, or `cleanup_err` when unquiesced).
+    /// Primary `NvStatus` code (`exec_err` when quiesced/invalid-input, or `cleanup_err` when unquiesced).
     #[inline]
     pub const fn status(self) -> NvStatus {
         match self {
-            Self::Quiesced(st) => st,
+            Self::Quiesced(st) | Self::InvalidInput(st) => st,
             Self::Unquiesced { cleanup_err, .. } => cleanup_err,
         }
     }
@@ -833,6 +839,12 @@ impl HsFalconExecError {
     #[inline]
     pub const fn is_quiesced(self) -> bool {
         matches!(self, Self::Quiesced(_))
+    }
+
+    /// Returns `true` when input validation failed before any hardware access.
+    #[inline]
+    pub const fn is_invalid_input(self) -> bool {
+        matches!(self, Self::InvalidInput(_))
     }
 }
 
@@ -1016,10 +1028,8 @@ pub fn execute_core_resume_ga102_with<I: RegisterIo>(
     let gsp = FalconRegs::GA102_GSP;
     let sec2 = FalconRegs::GA102_SEC2;
     reset_into_riscv_ga102(io, gsp, 200_000, &mut delay_us).map_err(unquiesced_early)?;
-    let mut sec2_started = false;
     let resume_res: Result<(), NvStatus> = (|| {
         program_boot_args(io)?;
-        sec2_started = true;
         start_falcon_cpu_tu102(io, sec2)?;
         let mut reloaded = false;
         for _ in 0..400_000u32 {
@@ -1041,36 +1051,31 @@ pub fn execute_core_resume_ga102_with<I: RegisterIo>(
         Ok(())
     })();
     if let Err(err) = resume_res {
-        // If SEC2 was started, confirm it has halted or reset it before returning so callers
-        // know whether SEC2 is done accessing resume handshake / boot-argument backing.
-        let sec2_quiesce = if sec2_started {
-            match io.read32(sec2.reg_base + flcn_off::CPUCTL) {
-                Ok(cpuctl) if (cpuctl & flcn_off::CPUCTL_HALTED) != 0 => Ok(()),
-                Ok(_) | Err(_) => reset_falcon_ga102(io, sec2, 200_000, &mut delay_us),
-            }
-        } else {
-            Ok(())
+        // Always confirm SEC2 is halted (or reset it) — even if `program_boot_args` failed before
+        // this invocation started SEC2 — so a retry after an earlier unquiesced resume never
+        // claims `Quiesced` while a prior SEC2 reloader may still be accessing boot-arg backing.
+        let sec2_quiesce = match io.read32(sec2.reg_base + flcn_off::CPUCTL) {
+            Ok(cpuctl) if (cpuctl & flcn_off::CPUCTL_HALTED) != 0 => Ok(()),
+            Ok(_) | Err(_) => reset_falcon_ga102(io, sec2, 200_000, &mut delay_us),
         };
-        // Once SEC2 has started (especially after reload-done), GSP may already be running and
-        // reading `libos_args_dma`. Confirm GSP RISC-V is inactive or reset it and re-verify
-        // before ever claiming `Quiesced`.
-        let gsp_quiesce =
-            if sec2_started {
-                match is_riscv_active_ga102(io, gsp) {
-                    Ok(false) => Ok(()),
-                    Ok(true) | Err(_) => reset_falcon_ga102(io, gsp, 200_000, &mut delay_us)
-                        .and_then(|()| match is_riscv_active_ga102(io, gsp) {
-                            Ok(false) => Ok(()),
-                            Ok(true) => Err(NvStatus(0x65)),
-                            Err(e) => Err(e),
-                        }),
-                }
-            } else {
-                Ok(())
-            };
-        // Clear GSP MAILBOX0/MAILBOX1 when GSP is quiesced so a boot-arg DMA address left by a
-        // failed resume can never be mistaken for a fresh LIBOS_INTERRUPT_PROCESSOR_SUSPENDED ack.
-        let clear_res = if gsp_quiesce.is_ok() {
+        // Once SEC2 has been confirmed stopped, also verify GSP RISC-V is inactive (or reset it
+        // and re-verify) before ever claiming `Quiesced`.
+        let gsp_quiesce = match is_riscv_active_ga102(io, gsp) {
+            Ok(false) => Ok(()),
+            Ok(true) | Err(_) => {
+                reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).and_then(|()| {
+                    match is_riscv_active_ga102(io, gsp) {
+                        Ok(false) => Ok(()),
+                        Ok(true) => Err(NvStatus(0x65)),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+        };
+        // Clear GSP MAILBOX0/MAILBOX1 only when both SEC2 and GSP are confirmed quiesced so a
+        // boot-arg DMA address left by a failed resume can never be mistaken for a fresh
+        // LIBOS_INTERRUPT_PROCESSOR_SUSPENDED ack.
+        let clear_res = if sec2_quiesce.is_ok() && gsp_quiesce.is_ok() {
             io.write32(gsp.reg_base + flcn_off::MAILBOX0, 0)
                 .and_then(|()| io.write32(gsp.reg_base + flcn_off::MAILBOX1, 0))
         } else {
@@ -1237,24 +1242,24 @@ pub fn handle_exec_generic_bootloader_ga102(
 ) -> Result<(), HsFalconExecError> {
     let gsp = FalconRegs::GA102_GSP;
     if params.ctx_dma >= 8 {
-        return Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT));
+        return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     }
     let target = match (params.addr_space, params.cpu_cache_attrib) {
         (2, _) => 0u32, // ADDR_FBMEM -> LOCAL_FB
         (1, 0) => 1u32, // ADDR_SYSMEM, CACHED -> COHERENT_SYSMEM
         (1, 1) => 2u32, // ADDR_SYSMEM, UNCACHED -> NONCOHERENT_SYSMEM
-        _ => return Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT)),
+        _ => return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)),
     };
     let bl_size = bl_desc
         .bl_code_size
         .checked_add(0xff)
         .map(|v| v & !0xff)
-        .ok_or(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT))?;
+        .ok_or(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT))?;
     if bl_img.len() < bl_size as usize {
-        return Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT));
+        return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     }
     if bl_desc.bl_dmem_desc_load_off != 0 || bl_desc.bl_code_offset != 0 {
-        return Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT));
+        return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     }
 
     wait_gsp_processor_suspended(io, 400_000, &mut delay_us).map_err(unquiesced_early)?;
@@ -1996,7 +2001,7 @@ mod tests {
                 0x43,
                 |_| {},
             ),
-            Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT))
+            Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT))
         );
 
         // If wait_falcon_halt times out, Falcon must be reset and transcfg restored.
@@ -2369,35 +2374,42 @@ mod tests {
         let bl_img = [0u8; 768];
         let mut clean_io = MockFalconIo::new();
         bl_params.ctx_dma = 9;
+        let bad_ctx_err = handle_exec_generic_bootloader_ga102(
+            &mut clean_io,
+            &bl_params,
+            &bl_desc,
+            &bl_img,
+            0,
+            1,
+            |_| {},
+        )
+        .unwrap_err();
         assert_eq!(
-            handle_exec_generic_bootloader_ga102(
-                &mut clean_io,
-                &bl_params,
-                &bl_desc,
-                &bl_img,
-                0,
-                1,
-                |_| {}
-            ),
-            Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT))
+            bad_ctx_err,
+            HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)
         );
+        assert!(bad_ctx_err.is_invalid_input());
+        assert!(!bad_ctx_err.is_quiesced());
         assert!(clean_io.writes.is_empty());
 
         bl_params.ctx_dma = 4;
         let mut nonzero_desc = bl_desc;
         nonzero_desc.bl_code_offset = 0x10;
+        let bad_off_err = handle_exec_generic_bootloader_ga102(
+            &mut clean_io,
+            &bl_params,
+            &nonzero_desc,
+            &bl_img,
+            0,
+            1,
+            |_| {},
+        )
+        .unwrap_err();
         assert_eq!(
-            handle_exec_generic_bootloader_ga102(
-                &mut clean_io,
-                &bl_params,
-                &nonzero_desc,
-                &bl_img,
-                0,
-                1,
-                |_| {}
-            ),
-            Err(HsFalconExecError::Quiesced(NvStatus::INVALID_ARGUMENT))
+            bad_off_err,
+            HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)
         );
+        assert!(!bad_off_err.is_quiesced());
         assert!(clean_io.writes.is_empty());
 
         // IMEM too small (HWCFG reports 1 block, bootloader needs 2).
@@ -2943,5 +2955,63 @@ mod tests {
             stopped_io.inner.regs[&(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX1)],
             0
         );
+
+        // 4. Retry of execute_core_resume_ga102_with where SEC2 was left running by a prior
+        //    failed resume and `program_boot_args` fails before this invocation starts SEC2:
+        //    rollback MUST still verify/reset SEC2 and must NOT claim `Quiesced` if SEC2 reset fails.
+        struct PriorSec2RunningIo {
+            inner: MockFalconIo,
+            fail_sec2_reset: bool,
+        }
+        impl RegisterIo for PriorSec2RunningIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL {
+                    return Ok(0); // SEC2 still running from prior failed resume
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_sec2_reset
+                    && offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
+                {
+                    return Err(NvStatus(0x55));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut prior_fail_io = PriorSec2RunningIo {
+            inner: MockFalconIo::new(),
+            fail_sec2_reset: true,
+        };
+        assert_eq!(
+            execute_core_resume_ga102_with(
+                &mut prior_fail_io,
+                0x42,
+                |_| {},
+                |_| { Err(NvStatus(0x25)) }
+            ),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x25),
+                cleanup_err: NvStatus(0x55),
+                engine_quiesced: false,
+                transcfg_restored: true,
+            })
+        );
+        let mut prior_reset_ok_io = PriorSec2RunningIo {
+            inner: MockFalconIo::new(),
+            fail_sec2_reset: false,
+        };
+        assert_eq!(
+            execute_core_resume_ga102_with(
+                &mut prior_reset_ok_io,
+                0x42,
+                |_| {},
+                |_| { Err(NvStatus(0x25)) }
+            ),
+            Err(HsFalconExecError::Quiesced(NvStatus(0x25)))
+        );
+        assert!(prior_reset_ok_io.inner.writes.iter().any(|&(r, v)| r
+            == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
+            && (v & 1) != 0));
     }
 }
