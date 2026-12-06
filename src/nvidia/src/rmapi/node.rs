@@ -1513,7 +1513,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .div_ceil(0x1000)
                 .saturating_mul(0x1000)
                 .min(size.saturating_sub(aligned_off));
-            if let Backing::Video { .. } = backing {
+            let is_turing_plus = self
+                .gpus
+                .facts(gpu)
+                .is_some_and(|f| f.uses_gsp_rm() || f.arch()[0] >= 0x160);
+            let video_eff_kind = if let Backing::Video { pte_kind, .. } = backing {
                 if let Err(st) = self.classes.memory.visit_video_range(
                     &mem,
                     aligned_off,
@@ -1528,7 +1532,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) {
                     return st;
                 }
-            }
+                match memory::resolve_mapping_pte_attrs(
+                    is_turing_plus,
+                    flags,
+                    kind_override,
+                    false,
+                    true,
+                    pte_kind,
+                    dma_pte_kind,
+                ) {
+                    Ok((eff_kind, _, _)) => eff_kind,
+                    Err(st) => return st,
+                }
+            } else {
+                0
+            };
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if matches!(backing, Backing::Video { .. })
@@ -1583,14 +1601,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         aligned_off / 0x1000,
                         aligned_len / 0x1000,
                     ),
-                Backing::Video { pte_kind, .. } => {
-                    let eff_kind = if (flags & FLAG_PTE_KIND_OVERRIDE) != 0 {
-                        kind_override as u8
-                    } else if (flags & FLAG_USE_VIRTUAL_PTE_KIND) != 0 {
-                        dma_pte_kind
-                    } else {
-                        pte_kind
-                    };
+                Backing::Video { .. } => {
+                    let eff_kind = video_eff_kind;
                     let mut mapped_bytes = 0u64;
                     match self.classes.memory.visit_video_range(
                         &mem,

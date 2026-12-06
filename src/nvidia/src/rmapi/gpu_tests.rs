@@ -4208,7 +4208,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
 
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
-    struct RecordVramMap(Vec<(u64, u64, u64)>);
+    struct RecordVramMap(Vec<(u64, u64, u64, u8)>);
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
             false
@@ -4374,9 +4374,9 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             va: u64,
             vram_phys: u64,
             size: u64,
-            _: u8,
+            pte_kind: u8,
         ) -> nv_rs_abi::NvStatus {
-            self.0.push((va, vram_phys, size));
+            self.0.push((va, vram_phys, size, pte_kind));
             status::OK
         }
     }
@@ -4410,8 +4410,83 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
     assert_eq!(
         eng.0,
-        std::vec![(r1.base, base_phys + 0x3000, 0x1000)],
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0)],
         "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
+    );
+
+    // 9. On Turing+ GPUs, MAP_MEMORY_DMA must downgrade a compressible virtual PTE kind (0x09)
+    //    to uncompressed (0x06) before calling `engine.map_default_vram` when physical VRAM
+    //    backing is uncompressed (0x06), and reject invalid kind_override before mapping.
+    let gpu_id = node.classes.memory.find(cl, mem_h).unwrap().gpu;
+    if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        *f = GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1);
+    }
+    if let Some(v) = node.classes.memory.find_mut(cl, 0x5000_0020) {
+        if let memory::Backing::Virtual { pte_kind, .. } = &mut v.backing {
+            *pte_kind = 0x09;
+        }
+    }
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0x06;
+        }
+    }
+    eng.0.clear();
+    let mut bad_override = map_dma;
+    bad_override[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes()); // FLAG_PTE_KIND_OVERRIDE
+    bad_override[0x28..0x2c].copy_from_slice(&0xffu32.to_le_bytes()); // invalid Turing+ kind
+    let rc_bad = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut bad_override,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        (rc_bad, word(&bad_override, 0x38)),
+        (0, status::INVALID_ARGUMENT.0)
+    );
+    assert!(eng.0.is_empty());
+
+    let mut virt_kind_map = map_dma;
+    virt_kind_map[0x20..0x24].copy_from_slice(&0x8u32.to_le_bytes()); // FLAG_USE_VIRTUAL_PTE_KIND
+    let rc_vk = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut virt_kind_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_vk, word(&virt_kind_map, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)]
+    );
+
+    // Compressible backing (0x09) keeps the compressible virtual kind (0x09).
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0x09;
+        }
+    }
+    eng.0.clear();
+    let rc_comp = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut virt_kind_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_comp, word(&virt_kind_map, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
     );
 }
 
