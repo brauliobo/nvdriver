@@ -2013,33 +2013,62 @@ fn parent_has_other_records(
     false
 }
 
-/// Retires an exact, non-corrupt ancestor recovery record `(pde3, parent_addr, child_phys)`
-/// once quiesced `reclaim_v2_tables` reads `parent_addr` and proves the retained tree link
-/// still owns `child_phys`.
+/// Temporarily borrows an exact ancestor recovery record `(pde3, parent_addr, child_phys)`
+/// from host storage while quiesced `reclaim_v2_tables` descends into `child_phys`.
 ///
-/// Releasing the redundant ancestor slot before descending allows bounded-capacity hosts to
-/// unlink descendants even when another root holds the remaining recovery capacity, while
-/// `parent_addr` stays untouched until all descendants complete and `reclaim_unlink_and_free`
-/// still reserves recovery capacity before mutating `parent_addr`.
-fn retire_verified_ancestor_record(
+/// Releasing the slot during descent allows bounded-capacity hosts (even a 1-slot host)
+/// to unlink descendants under `child_phys`. If the descent is interrupted (for example
+/// by a read fault) or `child_phys` itself cannot be unlinked without being freed,
+/// `restore_ancestor_record_if_needed` re-parks the borrowed record before returning so
+/// another root cannot steal the slot out from under a subsequent retry.
+fn take_verified_ancestor_record(
     host: &mut impl V2TableHost,
     pde3: u64,
     parent_addr: u64,
     child_phys: u64,
-) {
+) -> Option<UnresolvedDetach> {
     let mut idx = 0usize;
-    let mut found = false;
+    let mut matched: Option<UnresolvedDetach> = None;
     let mut corrupt = false;
     while let Some(rec) = host.peek_unresolved_detach(pde3, idx) {
         if rec.parent_addr == parent_addr && rec.phys == child_phys {
-            found = true;
             corrupt |= rec.link_corrupt;
+            if matched.is_none() {
+                matched = Some(rec);
+            }
         }
         idx += 1;
     }
-    if found && !corrupt {
-        host.retire_unresolved_detach(pde3, parent_addr, child_phys);
+    let mut rec = matched?;
+    rec.link_corrupt = corrupt;
+    host.retire_unresolved_detach(pde3, parent_addr, child_phys);
+    Some(rec)
+}
+
+/// Restores a borrowed ancestor recovery record when `reclaim_v2_tables` exits without
+/// freeing the ancestor table and no exact record (e.g. a freshly recorded `link_corrupt`
+/// entry) already occupies the key.
+fn restore_ancestor_record_if_needed(host: &mut impl V2TableHost, saved: Option<UnresolvedDetach>) {
+    if let Some(rec) = saved {
+        if !has_unresolved_detach_exact(host, rec.pde3, rec.parent_addr, rec.phys)
+            && host.reserve_unresolved_detaches(1)
+        {
+            host.record_unresolved_detach(rec);
+        }
     }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ReclaimUnlinkResult {
+    /// Parent slot confirmed zero and child freed.
+    Clean,
+    /// Child detached (low dword cleared) and freed, but parent slot high dword
+    /// could not be confirmed zero; caller must keep ancestor alive and must NOT
+    /// re-record the already-freed child.
+    PartialDetached,
+    /// Child was NOT freed (reservation failed, write left link intact, or link
+    /// state became corrupt/unknown and was recorded).
+    Retained,
 }
 
 #[inline(never)]
@@ -2052,7 +2081,7 @@ fn reclaim_unlink_and_free(
     child_phys: u64,
     bytes: u64,
     first_err: &mut Option<NvStatus>,
-) -> bool {
+) -> ReclaimUnlinkResult {
     // If `(parent_addr, child_phys)` already owns a host recovery slot, reuse that
     // slot directly instead of requiring additional capacity; otherwise require a
     // distinct host slot before mutating `parent_addr` so live buffered records can
@@ -2060,13 +2089,13 @@ fn reclaim_unlink_and_free(
     let had_existing = has_unresolved_detach_exact(host, pde3, parent_addr, child_phys);
     if !had_existing && !host.reserve_unresolved_detaches(1) {
         first_err.get_or_insert(status::NO_MEMORY);
-        return false;
+        return ReclaimUnlinkResult::Retained;
     }
     match unlink_or_restore_parent(host, parent_addr, 0, child_phys) {
         UnlinkOutcome::ConfirmedClean => {
             host.retire_unresolved_detach(pde3, parent_addr, child_phys);
             host.free_vram(child_phys, bytes);
-            true
+            ReclaimUnlinkResult::Clean
         }
         UnlinkOutcome::DetachedPartial(st) => {
             // Root is quiesced and readback confirmed the parent no longer links
@@ -2075,13 +2104,13 @@ fn reclaim_unlink_and_free(
             host.retire_unresolved_detach(pde3, parent_addr, child_phys);
             host.free_vram(child_phys, bytes);
             first_err.get_or_insert(st);
-            false
+            ReclaimUnlinkResult::PartialDetached
         }
         UnlinkOutcome::StillLinkedExact(st) => {
             // Link remains intact in the tree pointing to `child_phys`; preserve
-            // ancestors (and any existing recovery record) so retry reclaims it.
+            // ancestors (and any existing/borrowed recovery record) so retry reclaims it.
             first_err.get_or_insert(st);
-            false
+            ReclaimUnlinkResult::Retained
         }
         UnlinkOutcome::StillLinkedMismatch(st) | UnlinkOutcome::Unknown(st) => {
             // Cannot confirm via readback that the tree still holds `child_phys`;
@@ -2100,7 +2129,7 @@ fn reclaim_unlink_and_free(
                 link_corrupt: true,
             });
             first_err.get_or_insert(st);
-            false
+            ReclaimUnlinkResult::Retained
         }
     }
 }
@@ -2447,9 +2476,11 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
             continue;
         }
         let pde2 = entry_phys(e3);
-        if parent_still_links(e3) {
-            retire_verified_ancestor_record(host, pde3, pde3 + i3 * 8, pde2);
-        }
+        let saved_pde2 = if parent_still_links(e3) {
+            take_verified_ancestor_record(host, pde3, pde3 + i3 * 8, pde2)
+        } else {
+            None
+        };
         let mut pde2_complete = true;
         for i2 in 0..512u64 {
             let e2 = match try_read64(host, pde2 + i2 * 8) {
@@ -2464,9 +2495,11 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                 continue;
             }
             let pde1 = entry_phys(e2);
-            if parent_still_links(e2) {
-                retire_verified_ancestor_record(host, pde3, pde2 + i2 * 8, pde1);
-            }
+            let saved_pde1 = if parent_still_links(e2) {
+                take_verified_ancestor_record(host, pde3, pde2 + i2 * 8, pde1)
+            } else {
+                None
+            };
             let mut pde1_complete = true;
             for i1 in 0..512u64 {
                 let e1 = match try_read64(host, pde1 + i1 * 8) {
@@ -2481,16 +2514,18 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                     continue;
                 }
                 let pde0 = entry_phys(e1);
-                if parent_still_links(e1) {
-                    retire_verified_ancestor_record(host, pde3, pde1 + i1 * 8, pde0);
-                }
+                let saved_pde0 = if parent_still_links(e1) {
+                    take_verified_ancestor_record(host, pde3, pde1 + i1 * 8, pde0)
+                } else {
+                    None
+                };
                 let mut pde0_complete = true;
                 if !(i3 == 0 && i2 == 0 && i1 == 8) {
                     for i0 in 0..256u64 {
                         match try_read64(host, pde0 + i0 * 16) {
                             Ok(big) => {
                                 if (big & 0x6) == 2
-                                    && !reclaim_unlink_and_free(
+                                    && reclaim_unlink_and_free(
                                         host,
                                         pde3,
                                         pde0 + i0 * 16,
@@ -2498,7 +2533,7 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                                         entry_phys(big),
                                         PAGE_4K,
                                         &mut first_err,
-                                    )
+                                    ) != ReclaimUnlinkResult::Clean
                                 {
                                     pde0_complete = false;
                                 }
@@ -2511,7 +2546,7 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                         match try_read64(host, pde0 + i0 * 16 + 8) {
                             Ok(small) => {
                                 if (small & 0x6) == 2
-                                    && !reclaim_unlink_and_free(
+                                    && reclaim_unlink_and_free(
                                         host,
                                         pde3,
                                         pde0 + i0 * 16 + 8,
@@ -2519,7 +2554,7 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                                         entry_phys(small),
                                         PAGE_4K,
                                         &mut first_err,
-                                    )
+                                    ) != ReclaimUnlinkResult::Clean
                                 {
                                     pde0_complete = false;
                                 }
@@ -2532,7 +2567,7 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                     }
                 }
                 if pde0_complete && !host.has_unresolved_detach_in_range(pde3, pde0, 0x2000) {
-                    if !reclaim_unlink_and_free(
+                    match reclaim_unlink_and_free(
                         host,
                         pde3,
                         pde1 + i1 * 8,
@@ -2541,14 +2576,22 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                         0x2000,
                         &mut first_err,
                     ) {
-                        pde1_complete = false;
+                        ReclaimUnlinkResult::Clean => {}
+                        ReclaimUnlinkResult::PartialDetached => {
+                            pde1_complete = false;
+                        }
+                        ReclaimUnlinkResult::Retained => {
+                            restore_ancestor_record_if_needed(host, saved_pde0);
+                            pde1_complete = false;
+                        }
                     }
                 } else {
+                    restore_ancestor_record_if_needed(host, saved_pde0);
                     pde1_complete = false;
                 }
             }
             if pde1_complete && !host.has_unresolved_detach_in_range(pde3, pde1, PAGE_4K) {
-                if !reclaim_unlink_and_free(
+                match reclaim_unlink_and_free(
                     host,
                     pde3,
                     pde2 + i2 * 8,
@@ -2557,14 +2600,22 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                     PAGE_4K,
                     &mut first_err,
                 ) {
-                    pde2_complete = false;
+                    ReclaimUnlinkResult::Clean => {}
+                    ReclaimUnlinkResult::PartialDetached => {
+                        pde2_complete = false;
+                    }
+                    ReclaimUnlinkResult::Retained => {
+                        restore_ancestor_record_if_needed(host, saved_pde1);
+                        pde2_complete = false;
+                    }
                 }
             } else {
+                restore_ancestor_record_if_needed(host, saved_pde1);
                 pde2_complete = false;
             }
         }
         if pde2_complete && !host.has_unresolved_detach_in_range(pde3, pde2, PAGE_4K) {
-            if !reclaim_unlink_and_free(
+            match reclaim_unlink_and_free(
                 host,
                 pde3,
                 pde3 + i3 * 8,
@@ -2573,9 +2624,17 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
                 PAGE_4K,
                 &mut first_err,
             ) {
-                pde3_complete = false;
+                ReclaimUnlinkResult::Clean => {}
+                ReclaimUnlinkResult::PartialDetached => {
+                    pde3_complete = false;
+                }
+                ReclaimUnlinkResult::Retained => {
+                    restore_ancestor_record_if_needed(host, saved_pde2);
+                    pde3_complete = false;
+                }
             }
         } else {
+            restore_ancestor_record_if_needed(host, saved_pde2);
             pde3_complete = false;
         }
     }
@@ -6039,5 +6098,102 @@ mod tests {
         assert_eq!(h8.inner.unresolved_detaches[0].pde3, pde3_b);
         assert_eq!(reclaim_v2_tables(&mut h8, pde3_b), NvStatus::OK);
         assert!(h8.inner.unresolved_detaches.is_empty());
+
+        // 8. Two-root interrupted teardown regression:
+        //    (a) On a 1-slot host where root A holds the sole slot via an exact PDE2 record,
+        //        a PDE2 read fault interrupts A's teardown. A must restore its PDE2 record into
+        //        the slot before returning so root B cannot steal it; once the read fault clears,
+        //        A retries, lets descendants borrow the slot during descent, and completes OK.
+        //    (b) On a 2-slot host where root A holds slot 1, a PDE2 read fault interrupts A, and
+        //        root B then takes slot 2 (filling 2/2 capacity), A's retry must still complete
+        //        OK without waiting for B to retire its record.
+        for cap in [1usize, 2usize] {
+            let mut h9 = EdgeCaseHost::new();
+            let pde3_a9 = h9.inner.alloc_pdb();
+            let pde3_b9 = h9.inner.alloc_pdb();
+            assert_eq!(
+                map_vram_range(
+                    &mut h9,
+                    pde3_a9,
+                    va,
+                    0x0400_0000,
+                    PAGE_4K,
+                    KIND_GENERIC_MEMORY,
+                    false,
+                    false,
+                ),
+                NvStatus::OK
+            );
+            assert_eq!(
+                map_vram_range(
+                    &mut h9,
+                    pde3_b9,
+                    va,
+                    0x0800_0000,
+                    PAGE_4K,
+                    KIND_GENERIC_MEMORY,
+                    false,
+                    false,
+                ),
+                NvStatus::OK
+            );
+            let pde3_a9_slot = pde3_a9 + ((va >> 47) & 0x3) * 8;
+            let e3_a9 = h9.inner.read64_phys(pde3_a9_slot);
+            let pde2_a9 = entry_phys(e3_a9);
+            let pde2_a9_slot = pde2_a9 + ((va >> 38) & 0x1ff) * 8;
+            let pde3_b9_slot = pde3_b9 + ((va >> 47) & 0x3) * 8;
+            let e3_b9 = h9.inner.read64_phys(pde3_b9_slot);
+            let pde2_b9 = entry_phys(e3_b9);
+
+            h9.unresolved_cap = cap;
+            h9.record_unresolved_detach(UnresolvedDetach {
+                pde3: pde3_a9,
+                parent_addr: pde3_a9_slot,
+                expected_entry: e3_a9,
+                phys: pde2_a9,
+                bytes: PAGE_4K,
+                link_corrupt: false,
+            });
+            // Inject a read fault on A's PDE2 entry so teardown is interrupted before unlink.
+            h9.fail_reads = std::vec![pde2_a9_slot];
+            h9.inner.freed.clear();
+            assert_eq!(reclaim_v2_tables(&mut h9, pde3_a9), NvStatus(0x65));
+            // A must still hold its PDE2 record after the interrupted walk.
+            assert_eq!(h9.inner.unresolved_detaches.len(), 1);
+            assert_eq!(h9.inner.unresolved_detaches[0].pde3, pde3_a9);
+            assert_eq!(h9.inner.unresolved_detaches[0].phys, pde2_a9);
+
+            // Root B now attempts to claim a recovery slot.
+            if cap == 1 {
+                assert!(
+                    !h9.reserve_unresolved_detaches(1),
+                    "1-slot host must keep root A's slot reserved after interrupted descent"
+                );
+            } else {
+                assert!(h9.reserve_unresolved_detaches(1));
+                h9.record_unresolved_detach(UnresolvedDetach {
+                    pde3: pde3_b9,
+                    parent_addr: pde3_b9_slot,
+                    expected_entry: e3_b9,
+                    phys: pde2_b9,
+                    bytes: PAGE_4K,
+                    link_corrupt: false,
+                });
+                assert!(!h9.reserve_unresolved_detaches(1));
+            }
+
+            // Clear the read fault: root A must complete teardown cleanly on retry
+            // without waiting for root B to retire its slot.
+            h9.fail_reads.clear();
+            assert_eq!(reclaim_v2_tables(&mut h9, pde3_a9), NvStatus::OK);
+            assert!(h9.inner.freed.contains(&(pde2_a9, PAGE_4K)));
+            assert!(h9.inner.freed.contains(&(pde3_a9, PAGE_4K)));
+            if cap == 2 {
+                assert_eq!(h9.inner.unresolved_detaches.len(), 1);
+                assert_eq!(h9.inner.unresolved_detaches[0].pde3, pde3_b9);
+            }
+            assert_eq!(reclaim_v2_tables(&mut h9, pde3_b9), NvStatus::OK);
+            assert!(h9.inner.unresolved_detaches.is_empty());
+        }
     }
 }
