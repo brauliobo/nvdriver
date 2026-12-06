@@ -5876,6 +5876,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     cache: request.cache,
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
+                    shared: false,
                 },
                 p2p: 0,
                 duped: false,
@@ -5954,19 +5955,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .map(|e| e.space_id)
         };
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range =
-            match memory.virtual_alloc_with_reserved(&mut reply, &heap, gsp_reserved, |c, s| {
-                match target_space_id {
-                    Some(id) => spaces
-                        .iter()
-                        .flatten()
-                        .any(|e| e.client == c && e.handle == s && e.space_id == id),
-                    None => c == object.client && s == 0,
-                }
-            }) {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let range = match memory.virtual_alloc_reserved_matching(
+            &mut reply,
+            &heap,
+            gsp_reserved,
+            None,
+            is_gsp_rm,
+            |c, _, s| match target_space_id {
+                Some(id) => spaces
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None => c == object.client && s == 0,
+            },
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -5981,6 +5986,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         space: handle,
                         range: Some(range),
                         pte_kind: 0,
+                        page_size: 0,
                         sparse: false,
                     },
                     p2p: 0,
@@ -6005,6 +6011,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
+        let virt_page_size = quad(&reply, 96);
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
             object,
@@ -6017,6 +6024,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     space: handle,
                     range,
                     pte_kind: virt_kind,
+                    page_size: virt_page_size,
                     sparse,
                 },
                 p2p: 0,
@@ -6967,6 +6975,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             space: h_vaspace,
                             range: None,
                             pte_kind: 0,
+                            page_size: 0,
                             sparse: false,
                         },
                         p2p: 0,

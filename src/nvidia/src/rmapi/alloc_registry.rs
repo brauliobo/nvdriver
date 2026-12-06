@@ -656,6 +656,46 @@ impl AllocLedger {
         }
     }
 
+    /// Drops one reference for `token` without marking it `freed`. If `users` reaches 0
+    /// (for example after `mark_freed_and_put` already marked `freed = true`), removes the
+    /// slot and returns `destroy = true` with its C pointer and charge.
+    pub fn put_token(&mut self, slots: &mut [Option<AllocRecord>], token: u64) -> ReleaseResult {
+        let none = ReleaseResult {
+            ptr: 0,
+            destroy: false,
+            charge: 0,
+        };
+        let Some(idx) = Self::slot_of(token) else {
+            return none;
+        };
+        let Some(slot) = slots.get_mut(idx) else {
+            return none;
+        };
+        let Some(rec) = slot else {
+            return none;
+        };
+        if rec.token != token {
+            return none;
+        }
+        let ptr = rec.ptr;
+        if rec.users <= 1 {
+            let charge = rec.charge;
+            *slot = None;
+            self.free_hint = self.free_hint.min(idx);
+            return ReleaseResult {
+                ptr,
+                destroy: true,
+                charge,
+            };
+        }
+        rec.users -= 1;
+        ReleaseResult {
+            ptr,
+            destroy: false,
+            charge: 0,
+        }
+    }
+
     /// Drops one file-context reference for `ptr`. Returns the charge the record held ([`Some`]) iff `users`
     /// reached 0 and the caller must destroy `ptr`; the caller returns the charge with
     /// [`AllocLedger::release_charge`] once the record's pages are pooled or freed.
@@ -871,6 +911,21 @@ impl DmaMapLedger {
         {
             Some(i) => Self::remove_at(slots, i),
             None => 0,
+        }
+    }
+
+    pub fn for_each_for_alloc(
+        slots: &[Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        mut cb: impl FnMut(usize),
+    ) {
+        if alloc_ptr == 0 {
+            return;
+        }
+        for rec in slots.iter().flatten() {
+            if rec.alloc_ptr == alloc_ptr && rec.dm_ptr != 0 {
+                cb(rec.dm_ptr);
+            }
         }
     }
 }
