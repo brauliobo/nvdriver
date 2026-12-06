@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -401,6 +403,16 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
             extractor.build_pack_from_object(blob, empty_img_syms, "ga102")
         self.assertIn("empty Sec2GenericBl image", str(ctx.exception))
 
+        # 1b. Empty required GSP production image (kind=2, actualSize=0) must also be rejected.
+        gsp_img_sym = "kgspBinArchiveGspRmBoot_GA102_BINDATA_LABEL_UCODE_IMAGE_PROD_data"
+        gsp_img_stor = gsp_img_sym[:-5] + "_storage_pvt"
+        empty_gsp_syms = dict(syms)
+        empty_gsp_syms[gsp_img_sym] = b"\x00" * 8
+        empty_gsp_syms[gsp_img_stor] = struct.pack("<IIQII", 0, 0, 0, 0, 0)
+        with self.assertRaises(SystemExit) as ctx_gsp:
+            extractor.build_pack_from_object(blob, empty_gsp_syms, "ga102")
+        self.assertIn("empty required section kind=2", str(ctx_gsp.exception))
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             obj = root / "nv-kernel.o_binary"
@@ -462,6 +474,35 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
             self.assertEqual(rc, extractor.EXIT_REPORT_ERROR_AFTER_WRITE)
             self.assertTrue(out.read_bytes().startswith(b"NVRSGB01"))
             self.assertIn("atomically committed", err_buf.getvalue())
+
+            # 4. Real subprocess with a closed stdout pipe must exit with status 3 (not 120)
+            #    and emit the full committed pack_sha256 on stderr.
+            out_pipe = root / "ga102_pipe_boot.fw"
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "tools/extract_gsp_boot_firmware.py"),
+                        "--rm-object",
+                        str(obj),
+                        "--chip",
+                        "ga102",
+                        "-o",
+                        str(out_pipe),
+                    ],
+                    stdout=w_fd,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                os.close(w_fd)
+            self.assertEqual(proc.returncode, extractor.EXIT_REPORT_ERROR_AFTER_WRITE)
+            committed = out_pipe.read_bytes()
+            self.assertTrue(committed.startswith(b"NVRSGB01"))
+            self.assertIn(f"pack_sha256={hashlib.sha256(committed).hexdigest()}", proc.stderr)
 
 
 if __name__ == "__main__":

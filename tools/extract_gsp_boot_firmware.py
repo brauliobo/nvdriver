@@ -44,8 +44,10 @@ Exit codes:
   1  Validation, input, or atomic-write error before commit (any prior `--out` file is intact).
   2  CLI argument error.
   3  Pack was atomically committed to `--out`, but writing the stdout summary failed;
-     callers can confirm the committed artifact by verifying the `NVRSGB01` header and
-     digest on `--out`.
+     the stderr warning prints the committed file's full `pack_sha256`, and callers can
+     confirm the destination bytes by verifying `sha256sum --out` against that digest
+     (or re-running with a fresh `--out` path and comparing file bytes) rather than
+     relying solely on the container header digest.
 """
 from __future__ import annotations
 
@@ -511,6 +513,11 @@ def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -
 
 
 def _assemble_pack(chip_id: int, sections: list[tuple[int, bytes]], digest: bytes) -> bytes:
+    for kind, data in sections:
+        if not data:
+            raise SystemExit(
+                f"refusing to assemble NVRSGB01 pack with empty required section kind={kind}"
+            )
     header_size = 0x38 + len(sections) * 16
     offset = (header_size + 7) & ~7
     table = bytearray()
@@ -594,17 +601,30 @@ def main() -> int:
         ap.error("pass --620-src (or set NV_RS_620_SRC) or --rm-object (or set NV_RS_ORIGINAL_BINARY)")
 
     _atomic_write_bytes(out_path, pack)
+    pack_sha256 = hashlib.sha256(pack).hexdigest()
     try:
         print(
             f"wrote {out_path} ({len(pack)} bytes, {source_desc}, "
-            f"pack_sha256={hashlib.sha256(pack).hexdigest()[:16]}...)"
+            f"pack_sha256={pack_sha256[:16]}...)",
+            flush=True,
         )
     except OSError as exc:
+        # Redirect fd 1 to /dev/null so interpreter shutdown does not retry flushing
+        # the broken stdout buffer and overwrite exit code 3 with 120.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (OSError, ValueError, AttributeError):
+            pass
         try:
             print(
-                f"warning: pack was atomically committed to {out_path}, "
-                f"but writing stdout summary failed: {exc}",
+                f"warning: pack was atomically committed to {out_path} "
+                f"(pack_sha256={pack_sha256}), but writing stdout summary failed: {exc}",
                 file=sys.stderr,
+                flush=True,
             )
         except OSError:
             pass
