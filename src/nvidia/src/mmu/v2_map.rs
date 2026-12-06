@@ -101,14 +101,29 @@ pub trait V2TableHost {
     /// Drains any previously deferred detached page-table blocks for `pde3` after
     /// a successful invalidation.
     fn drain_deferred_table_frees(&mut self, _pde3: u64) {}
+    /// Reserves capacity for at least `additional` unresolved-detach recovery
+    /// records before any fallible parent-link mutation.
+    ///
+    /// Defaults to `false` so hosts cannot silently drop unresolved-detach records;
+    /// hosts supporting table publication/unmapping/reclamation must override
+    /// `reserve_unresolved_detaches`, `record_unresolved_detach`,
+    /// `pop_unresolved_detach`, and `retire_unresolved_detach` together.
+    fn reserve_unresolved_detaches(&mut self, _additional: usize) -> bool {
+        false
+    }
     /// Records a page-table block whose parent link could not be confirmed cleared
     /// after an I/O error. Must NOT be freed by `drain_deferred_table_frees`.
+    /// Implementations should deduplicate by `(pde3, parent_addr, phys)`.
     fn record_unresolved_detach(&mut self, _record: UnresolvedDetach) {}
     /// Pops one previously recorded unresolved detach for `pde3` so quiesced
     /// teardown (`reclaim_v2_tables`) can confirm/clear its parent link before freeing.
     fn pop_unresolved_detach(&mut self, _pde3: u64) -> Option<UnresolvedDetach> {
         None
     }
+    /// Retires any matching unresolved-detach record once a retry takes ownership
+    /// of freeing `phys` from `parent_addr`, preventing later double-free or writes
+    /// to a recycled `parent_addr` at teardown.
+    fn retire_unresolved_detach(&mut self, _pde3: u64, _parent_addr: u64, _phys: u64) {}
     fn journal_clear(&mut self) {}
     fn journal_reserve_ptes(&mut self, _count: usize) -> bool {
         false
@@ -224,8 +239,11 @@ enum UnlinkOutcome {
     /// Writing `target_entry` failed partway, but readback confirmed `parent_addr`
     /// is no longer a live PDE link (e.g., low dword cleared, high dword failed).
     DetachedPartial(NvStatus),
-    /// Readback confirmed `parent_addr` still holds a live PDE link.
-    StillLinked(NvStatus),
+    /// Readback confirmed `parent_addr` still holds a live PDE link pointing to `child_phys`.
+    StillLinkedExact(NvStatus),
+    /// Readback confirmed `parent_addr` holds a live PDE link pointing to a different
+    /// physical address (e.g., partial low-dword write for a table above 64 GiB).
+    StillLinkedMismatch(NvStatus),
     /// Both the write and the verification readback failed.
     Unknown(NvStatus),
 }
@@ -235,15 +253,18 @@ fn unlink_or_restore_parent(
     host: &mut impl V2TableHost,
     parent_addr: u64,
     target_entry: u64,
+    child_phys: u64,
 ) -> UnlinkOutcome {
     match try_write64(host, parent_addr, target_entry) {
         Ok(()) => UnlinkOutcome::ConfirmedClean,
         Err(st) => match try_read64(host, parent_addr) {
             Ok(cur) => {
-                if parent_still_links(cur) {
-                    UnlinkOutcome::StillLinked(st)
-                } else {
+                if !parent_still_links(cur) {
                     UnlinkOutcome::DetachedPartial(st)
+                } else if entry_phys(cur) == child_phys {
+                    UnlinkOutcome::StillLinkedExact(st)
+                } else {
+                    UnlinkOutcome::StillLinkedMismatch(st)
                 }
             }
             Err(_) => UnlinkOutcome::Unknown(st),
@@ -261,7 +282,7 @@ fn publish_table_or_recover(
     table_phys: u64,
     bytes: u64,
 ) -> Result<(), NvStatus> {
-    if !host.reserve_deferred_table_frees(1) {
+    if !host.reserve_deferred_table_frees(1) || !host.reserve_unresolved_detaches(1) {
         host.free_vram(table_phys, bytes);
         return Err(status::NO_MEMORY);
     }
@@ -270,7 +291,7 @@ fn publish_table_or_recover(
         // to the GPU. Only free or defer-free `table_phys` once we confirm `parent_addr`
         // no longer links `table_phys`; otherwise retain an unresolved-detach record
         // outside the ordinary drainable queue.
-        match unlink_or_restore_parent(host, parent_addr, old_entry) {
+        match unlink_or_restore_parent(host, parent_addr, old_entry, table_phys) {
             UnlinkOutcome::ConfirmedClean => {
                 if host.flush_and_invalidate(pde3) == NvStatus::OK {
                     host.free_vram(table_phys, bytes);
@@ -283,7 +304,9 @@ fn publish_table_or_recover(
                 host.defer_table_free(pde3, table_phys, bytes);
                 host.set_map_unconfirmed(true);
             }
-            UnlinkOutcome::StillLinked(_) | UnlinkOutcome::Unknown(_) => {
+            UnlinkOutcome::StillLinkedExact(_)
+            | UnlinkOutcome::StillLinkedMismatch(_)
+            | UnlinkOutcome::Unknown(_) => {
                 host.record_unresolved_detach(UnresolvedDetach {
                     pde3,
                     parent_addr,
@@ -372,7 +395,7 @@ fn demote_2m_to_4k(
     slot_addr: u64,
     big_entry: u64,
 ) -> Result<u64, NvStatus> {
-    if !host.reserve_deferred_table_frees(1) {
+    if !host.reserve_deferred_table_frees(1) || !host.reserve_unresolved_detaches(1) {
         return Err(status::NO_MEMORY);
     }
     let base_phys = entry_phys(big_entry);
@@ -393,7 +416,7 @@ fn demote_2m_to_4k(
         // table; if `big_entry` cannot be confirmed restored, keep `pte4k` linked
         // so the 2 MiB range stays mapped and owned by the page-table tree.
         if try_write64(host, slot_addr, big_entry).is_ok() {
-            match unlink_or_restore_parent(host, slot_addr + 8, 0) {
+            match unlink_or_restore_parent(host, slot_addr + 8, 0, pte4k) {
                 UnlinkOutcome::ConfirmedClean => {
                     if host.flush_and_invalidate(pde3) == NvStatus::OK {
                         host.free_vram(pte4k, PAGE_4K);
@@ -406,7 +429,9 @@ fn demote_2m_to_4k(
                     host.defer_table_free(pde3, pte4k, PAGE_4K);
                     host.set_map_unconfirmed(true);
                 }
-                UnlinkOutcome::StillLinked(_) | UnlinkOutcome::Unknown(_) => {
+                UnlinkOutcome::StillLinkedExact(_)
+                | UnlinkOutcome::StillLinkedMismatch(_)
+                | UnlinkOutcome::Unknown(_) => {
                     host.record_unresolved_detach(UnresolvedDetach {
                         pde3,
                         parent_addr: slot_addr + 8,
@@ -622,21 +647,24 @@ impl FreeBatch {
                 return Ok(false);
             }
         }
-        if !host.reserve_deferred_table_frees(self.len.saturating_add(1)) {
+        if !host.reserve_deferred_table_frees(self.len.saturating_add(1))
+            || !host.reserve_unresolved_detaches(1)
+        {
             return Ok(false);
         }
         // Only place `phys` into the ordinary deferred-free batch once the parent link
-        // is confirmed cleared. If the unlink fails and the parent may still link `phys`,
-        // retain `(parent_addr, old_entry)` in `unresolved` instead of queuing a live
-        // table for ordinary invalidation draining.
-        match unlink_or_restore_parent(host, parent_addr, 0) {
+        // is confirmed cleared. Retire any prior unresolved-detach record for this
+        // `(parent_addr, phys)` once this batch takes ownership of releasing `phys`.
+        match unlink_or_restore_parent(host, parent_addr, 0, phys) {
             UnlinkOutcome::ConfirmedClean => {
+                host.retire_unresolved_detach(pde3, parent_addr, phys);
                 let slot = self.len;
                 self.entries[slot] = (phys, bytes);
                 self.len += 1;
                 Ok(true)
             }
             UnlinkOutcome::DetachedPartial(st) => {
+                host.retire_unresolved_detach(pde3, parent_addr, phys);
                 let slot = self.len;
                 self.entries[slot] = (phys, bytes);
                 self.len += 1;
@@ -644,7 +672,9 @@ impl FreeBatch {
                 host.set_map_unconfirmed(true);
                 Err(st)
             }
-            UnlinkOutcome::StillLinked(st) | UnlinkOutcome::Unknown(st) => {
+            UnlinkOutcome::StillLinkedExact(st)
+            | UnlinkOutcome::StillLinkedMismatch(st)
+            | UnlinkOutcome::Unknown(st) => {
                 self.unresolved = Some(UnresolvedDetach {
                     pde3,
                     parent_addr,
@@ -1627,7 +1657,32 @@ pub fn unmap_range(host: &mut impl V2TableHost, pde3: u64, va_base: u64, size: u
             if let Err(st) = try_write64(host, slot_addr, 0) {
                 return defer_batch(&mut batch, host, pde3, st);
             }
-            slot_emptied = true;
+            // If an earlier failed 2 MiB demotion restored `big_entry` while leaving
+            // the replacement 4 KiB table linked in `slot_addr + 8`, clear and detach
+            // the small table too so the full-slot unmap leaves no active translation.
+            let small_entry = match try_read64(host, slot_addr + 8) {
+                Ok(s) => s,
+                Err(st) => return defer_batch(&mut batch, host, pde3, st),
+            };
+            if (small_entry & 0x6) == 2 {
+                let pte4k = entry_phys(small_entry);
+                if let Err(st) = host.try_zero(pte4k, PAGE_4K) {
+                    return defer_batch(&mut batch, host, pde3, st);
+                }
+                match batch.detach_empty_table(
+                    host,
+                    pde3,
+                    slot_addr + 8,
+                    small_entry,
+                    pte4k,
+                    PAGE_4K,
+                ) {
+                    Ok(detached) => slot_emptied = detached,
+                    Err(st) => return defer_batch(&mut batch, host, pde3, st),
+                }
+            } else {
+                slot_emptied = true;
+            }
             off += PAGE_2M;
         } else {
             let has_pt_big = (big_entry & 0x6) == 2;
@@ -1771,8 +1826,13 @@ fn reclaim_unlink_and_free(
     bytes: u64,
     first_err: &mut Option<NvStatus>,
 ) -> bool {
-    match unlink_or_restore_parent(host, parent_addr, 0) {
+    if !host.reserve_unresolved_detaches(1) {
+        first_err.get_or_insert(status::NO_MEMORY);
+        return false;
+    }
+    match unlink_or_restore_parent(host, parent_addr, 0, child_phys) {
         UnlinkOutcome::ConfirmedClean => {
+            host.retire_unresolved_detach(pde3, parent_addr, child_phys);
             host.free_vram(child_phys, bytes);
             true
         }
@@ -1780,18 +1840,20 @@ fn reclaim_unlink_and_free(
             // Root is quiesced and readback confirmed the parent no longer links
             // `child_phys` (low dword cleared). Free immediately so a retry does not
             // lose the child while keeping the ancestor alive until cleanly zeroed.
+            host.retire_unresolved_detach(pde3, parent_addr, child_phys);
             host.free_vram(child_phys, bytes);
             first_err.get_or_insert(st);
             false
         }
-        UnlinkOutcome::StillLinked(st) => {
-            // Link remains intact in the tree; preserve ancestors so retry reclaims it.
+        UnlinkOutcome::StillLinkedExact(st) => {
+            // Link remains intact in the tree pointing to `child_phys`; preserve
+            // ancestors so retry reclaims it.
             first_err.get_or_insert(st);
             false
         }
-        UnlinkOutcome::Unknown(st) => {
-            // Cannot confirm via readback whether the link was cleared; record the
-            // child so a subsequent retry can verify and free it without leaking.
+        UnlinkOutcome::StillLinkedMismatch(st) | UnlinkOutcome::Unknown(st) => {
+            // Cannot confirm via readback that the tree still holds `child_phys`;
+            // record the child so a subsequent retry can verify and free it safely.
             host.record_unresolved_detach(UnresolvedDetach {
                 pde3,
                 parent_addr,
@@ -1827,27 +1889,49 @@ pub fn reclaim_v2_tables(host: &mut impl V2TableHost, pde3: u64) -> NvStatus {
     let mut first_err: Option<NvStatus> = None;
     let mut pde3_complete = true;
 
-    // First resolve any previously recorded unresolved detaches for this quiesced root
-    // before walking the tree so confirmed-detached children are freed once and cannot
-    // be double-freed by the walk below.
+    // Inspect any previously recorded unresolved detaches for this quiesced root
+    // BEFORE walking the tree:
+    // - If `parent_addr` no longer holds a live PDE link, `rec.phys` is confirmed
+    //   detached and can be freed directly.
+    // - If `parent_addr` still links the EXACT `rec.phys`, leave it to the normal
+    //   quiesced tree walk below so any descendants installed later under a
+    //   still-linked directory are reclaimed before freeing `rec.phys`.
+    // - If `parent_addr` links a DIFFERENT physical address (corrupt partial write
+    //   for a table above 64 GiB), clear the corrupt entry before freeing `rec.phys`,
+    //   or retain `rec` and abort before the walk so the walk never traverses the
+    //   wrong address.
+    // - If readback fails, retain `rec` and abort before the walk.
     while let Some(rec) = host.pop_unresolved_detach(pde3) {
-        match unlink_or_restore_parent(host, rec.parent_addr, 0) {
-            UnlinkOutcome::ConfirmedClean => {
+        match try_read64(host, rec.parent_addr) {
+            Ok(cur) if !parent_still_links(cur) => {
                 host.free_vram(rec.phys, rec.bytes);
             }
-            UnlinkOutcome::DetachedPartial(st) => {
-                host.free_vram(rec.phys, rec.bytes);
-                pde3_complete = false;
-                first_err.get_or_insert(st);
+            Ok(cur) if entry_phys(cur) == rec.phys => {
+                // Still validly linked to `rec.phys`: hand off to the normal walk below
+                // so descendants (if any) are reclaimed first.
             }
-            UnlinkOutcome::StillLinked(st) => {
-                // Confirmed still linked in the page-table tree: the walk below will
-                // visit `rec.parent_addr` and either unlink+free it or preserve ancestors.
-                first_err.get_or_insert(st);
+            Ok(_) => {
+                // Corrupt partial PDE pointing to a different physical address than
+                // `rec.phys`: clear it before freeing `rec.phys` and never hand the
+                // mismatched pointer to the tree walk.
+                match unlink_or_restore_parent(host, rec.parent_addr, 0, rec.phys) {
+                    UnlinkOutcome::ConfirmedClean => {
+                        host.free_vram(rec.phys, rec.bytes);
+                    }
+                    UnlinkOutcome::DetachedPartial(st) => {
+                        host.free_vram(rec.phys, rec.bytes);
+                        pde3_complete = false;
+                        first_err.get_or_insert(st);
+                    }
+                    UnlinkOutcome::StillLinkedExact(st)
+                    | UnlinkOutcome::StillLinkedMismatch(st)
+                    | UnlinkOutcome::Unknown(st) => {
+                        host.record_unresolved_detach(rec);
+                        return first_err.unwrap_or(st);
+                    }
+                }
             }
-            UnlinkOutcome::Unknown(st) => {
-                // Still unreadable: re-record and abort before the tree walk so `rec.phys`
-                // cannot be double-freed if I/O recovers mid-walk.
+            Err(st) => {
                 host.record_unresolved_detach(rec);
                 return first_err.unwrap_or(st);
             }
@@ -2160,8 +2244,25 @@ mod tests {
             }
             self.pending_frees = keep;
         }
+        fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+            if let Some(cap) = self.pending_free_cap {
+                return self
+                    .pending_frees
+                    .len()
+                    .saturating_add(self.unresolved_detaches.len())
+                    .saturating_add(additional)
+                    <= cap;
+            }
+            true
+        }
         fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
-            self.unresolved_detaches.push(record);
+            if !self.unresolved_detaches.iter().any(|r| {
+                r.pde3 == record.pde3
+                    && r.parent_addr == record.parent_addr
+                    && r.phys == record.phys
+            }) {
+                self.unresolved_detaches.push(record);
+            }
         }
         fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
             let pos = self
@@ -2169,6 +2270,11 @@ mod tests {
                 .iter()
                 .position(|r| r.pde3 == pde3 || pde3 == 0)?;
             Some(self.unresolved_detaches.remove(pos))
+        }
+        fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+            self.unresolved_detaches.retain(|r| {
+                !((r.pde3 == pde3 || pde3 == 0) && r.parent_addr == parent_addr && r.phys == phys)
+            });
         }
         fn journal_clear(&mut self) {
             self.pte_journal.clear();
@@ -2641,6 +2747,18 @@ mod tests {
             fn drain_deferred_table_frees(&mut self, pde3: u64) {
                 self.inner.drain_deferred_table_frees(pde3);
             }
+            fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+                self.inner.reserve_unresolved_detaches(additional)
+            }
+            fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
+                self.inner.record_unresolved_detach(record);
+            }
+            fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
+                self.inner.pop_unresolved_detach(pde3)
+            }
+            fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+                self.inner.retire_unresolved_detach(pde3, parent_addr, phys);
+            }
             fn journal_clear(&mut self) {
                 self.pte_journal.clear();
             }
@@ -2703,10 +2821,40 @@ mod tests {
             fn flush_and_invalidate(&mut self, pde3: u64) -> NvStatus {
                 self.0.flush_and_invalidate(pde3)
             }
+            fn free_vram(&mut self, phys: u64, bytes: u64) {
+                self.0.free_vram(phys, bytes);
+            }
+            fn reserve_deferred_table_frees(&mut self, additional: usize) -> bool {
+                self.0.reserve_deferred_table_frees(additional)
+            }
+            fn defer_table_free(&mut self, pde3: u64, phys: u64, bytes: u64) {
+                self.0.defer_table_free(pde3, phys, bytes);
+            }
+            fn drain_deferred_table_frees(&mut self, pde3: u64) {
+                self.0.drain_deferred_table_frees(pde3);
+            }
+            fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+                self.0.reserve_unresolved_detaches(additional)
+            }
+            fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
+                self.0.record_unresolved_detach(record);
+            }
+            fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
+                self.0.pop_unresolved_detach(pde3)
+            }
+            fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+                self.0.retire_unresolved_detach(pde3, parent_addr, phys);
+            }
         }
 
         let mut no_j = NoJournalHost(MockV2Host::new());
         let pde3_nj = no_j.0.alloc_pdb();
+        // Table preparation succeeds (confirming table-ownership hooks work); map_vram_range
+        // must still fail with NO_MEMORY when the host lacks a PTE journal.
+        assert_eq!(
+            prepare_v2_tables(&mut no_j, pde3_nj, 0x2_0000_0000, PAGE_4K),
+            NvStatus::OK
+        );
         assert_eq!(
             map_vram_range(
                 &mut no_j,
@@ -3020,6 +3168,18 @@ mod tests {
             fn drain_deferred_table_frees(&mut self, pde3: u64) {
                 self.inner.drain_deferred_table_frees(pde3);
             }
+            fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+                self.inner.reserve_unresolved_detaches(additional)
+            }
+            fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
+                self.inner.record_unresolved_detach(record);
+            }
+            fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
+                self.inner.pop_unresolved_detach(pde3)
+            }
+            fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+                self.inner.retire_unresolved_detach(pde3, parent_addr, phys);
+            }
             fn journal_clear(&mut self) {
                 self.inner.journal_clear();
             }
@@ -3286,6 +3446,18 @@ mod tests {
             }
             fn drain_deferred_table_frees(&mut self, pde3: u64) {
                 self.inner.drain_deferred_table_frees(pde3);
+            }
+            fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+                self.inner.reserve_unresolved_detaches(additional)
+            }
+            fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
+                self.inner.record_unresolved_detach(record);
+            }
+            fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
+                self.inner.pop_unresolved_detach(pde3)
+            }
+            fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+                self.inner.retire_unresolved_detach(pde3, parent_addr, phys);
             }
             fn journal_clear(&mut self) {
                 self.journal_cap = 0;
@@ -3596,6 +3768,18 @@ mod tests {
             fn drain_deferred_table_frees(&mut self, pde3: u64) {
                 self.inner.drain_deferred_table_frees(pde3);
             }
+            fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+                self.inner.reserve_unresolved_detaches(additional)
+            }
+            fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
+                self.inner.record_unresolved_detach(record);
+            }
+            fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
+                self.inner.pop_unresolved_detach(pde3)
+            }
+            fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+                self.inner.retire_unresolved_detach(pde3, parent_addr, phys);
+            }
         }
         let deferred_blk = 0x0f00_0000;
         host.defer_table_free(pde3, deferred_blk, PAGE_4K);
@@ -3672,11 +3856,17 @@ mod tests {
             fn drain_deferred_table_frees(&mut self, pde3: u64) {
                 self.inner.drain_deferred_table_frees(pde3);
             }
+            fn reserve_unresolved_detaches(&mut self, additional: usize) -> bool {
+                self.inner.reserve_unresolved_detaches(additional)
+            }
             fn record_unresolved_detach(&mut self, record: UnresolvedDetach) {
                 self.inner.record_unresolved_detach(record);
             }
             fn pop_unresolved_detach(&mut self, pde3: u64) -> Option<UnresolvedDetach> {
                 self.inner.pop_unresolved_detach(pde3)
+            }
+            fn retire_unresolved_detach(&mut self, pde3: u64, parent_addr: u64, phys: u64) {
+                self.inner.retire_unresolved_detach(pde3, parent_addr, phys);
             }
             fn journal_clear(&mut self) {
                 self.inner.journal_clear();
@@ -3899,5 +4089,183 @@ mod tests {
             1
         );
         assert!(h5.inner.freed.contains(&(pde3_5, PAGE_4K)));
+
+        // 6. Full-slot 2 MiB unmap clears BOTH big_entry and a leftover PTE4K table left behind
+        //    when an earlier demote_2m_to_4k restored big_entry but failed unlinking slot+8.
+        let mut h6 = ScriptedWriteHost {
+            inner: MockV2Host::new(),
+            fail_writes: Vec::new(),
+        };
+        let pde3_6 = h6.inner.alloc_pdb();
+        assert_eq!(
+            map_vram_range(
+                &mut h6,
+                pde3_6,
+                va,
+                0x0400_0000,
+                PAGE_2M,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        let pde0_6 = walk_pde0_existing(&mut h6, pde3_6, va).unwrap().unwrap();
+        let slot_6 = pde0_6 + ((va >> 21) & 0xff) * 16;
+        // Fail high dword of clearing big_entry (slot_6 + 4), let big_entry restore succeed,
+        // then fail unlinking replacement PTE4K (slot_6 + 8).
+        h6.fail_writes = std::vec![slot_6 + 4, slot_6 + 8];
+        assert_eq!(unmap_range(&mut h6, pde3_6, va, PAGE_4K), NvStatus(0x65));
+        assert_eq!(h6.inner.read64_phys(slot_6) & 1, 1);
+        let leaked_pte4k = entry_phys(h6.inner.read64_phys(slot_6 + 8));
+        assert_eq!(h6.inner.read64_phys(slot_6 + 8) & 0x6, 2);
+        // Full 2 MiB unmap must clear BOTH entries, detach/free leaked_pte4k, and leave unmapped.
+        assert_eq!(unmap_range(&mut h6, pde3_6, va, PAGE_2M), NvStatus::OK);
+        assert!(h6.inner.translate(pde3_6, va).is_none());
+        assert_eq!(
+            h6.inner
+                .freed
+                .iter()
+                .filter(|&&(p, _)| p == leaked_pte4k)
+                .count(),
+            1
+        );
+        assert!(h6.inner.unresolved_detaches.is_empty());
+
+        // 7. Failed unmap unlink followed by successful unmap retry retires the unresolved record
+        //    so subsequent reclaim_v2_tables does NOT double-free pte4k or touch freed parent_addr.
+        assert_eq!(unmap_range(&mut h4, pde3_4, va, PAGE_4K), NvStatus::OK);
+        assert!(
+            h4.inner.unresolved_detaches.is_empty(),
+            "successful retry must retire unresolved detach record"
+        );
+        assert_eq!(
+            h4.inner
+                .freed
+                .iter()
+                .filter(|&&(p, _)| p == pte4k_4)
+                .count(),
+            1
+        );
+        assert_eq!(reclaim_v2_tables(&mut h4, pde3_4), NvStatus::OK);
+        assert_eq!(
+            h4.inner
+                .freed
+                .iter()
+                .filter(|&&(p, _)| p == pte4k_4)
+                .count(),
+            1
+        );
+
+        // 8. Reclaim reserves recovery capacity before unlinking a child; cap=0 returns NO_MEMORY
+        //    and leaves the child linked until capacity is restored.
+        let mut h8 = MockV2Host::new();
+        let pde3_8 = h8.alloc_pdb();
+        assert_eq!(
+            map_vram_range(
+                &mut h8,
+                pde3_8,
+                va,
+                0x0400_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        h8.pending_free_cap = Some(0);
+        assert_eq!(reclaim_v2_tables(&mut h8, pde3_8), status::NO_MEMORY);
+        assert!(h8.translate(pde3_8, va).is_some());
+        h8.pending_free_cap = None;
+        assert_eq!(reclaim_v2_tables(&mut h8, pde3_8), NvStatus::OK);
+
+        // 9. Still-linked directory recorded by failed publication that later gained descendants:
+        //    reclaim_v2_tables must walk and free all descendants before freeing the directory.
+        let mut h9 = ScriptedWriteHost {
+            inner: MockV2Host::new(),
+            fail_writes: Vec::new(),
+        };
+        let pde3_9 = h9.inner.alloc_pdb();
+        let pde2_9 = h9.inner.alloc_vram(PAGE_4K, PAGE_4K).unwrap();
+        h9.inner.zero(pde2_9, PAGE_4K);
+        // Leave pde2_9 linked at pde3_9 and recorded in unresolved_detaches.
+        h9.fail_writes = std::vec![pde3_9 + 4, pde3_9];
+        assert_eq!(
+            publish_table_or_recover(
+                &mut h9,
+                pde3_9,
+                pde3_9,
+                0,
+                ((pde2_9 >> 12) << 8) | 2,
+                pde2_9,
+                PAGE_4K,
+            ),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(h9.inner.unresolved_detaches.len(), 1);
+        // Subsequent map follows pde2_9 and allocates PDE1, PDE0, PTE4K below it.
+        assert_eq!(
+            map_vram_range(
+                &mut h9,
+                pde3_9,
+                va,
+                0x0400_0000,
+                PAGE_4K,
+                KIND_GENERIC_MEMORY,
+                false,
+                false,
+            ),
+            NvStatus::OK
+        );
+        let pde1_9 = entry_phys(h9.inner.read64_phys(pde2_9 + ((va >> 38) & 0x1ff) * 8));
+        let pde0_9 = entry_phys(h9.inner.read64_phys(pde1_9 + ((va >> 29) & 0x1ff) * 8));
+        let pte4k_9 = entry_phys(h9.inner.read64_phys(pde0_9 + ((va >> 21) & 0xff) * 16 + 8));
+        h9.inner.freed.clear();
+        assert_eq!(reclaim_v2_tables(&mut h9, pde3_9), NvStatus::OK);
+        for expected_blk in [pte4k_9, pde0_9, pde1_9, pde2_9, pde3_9] {
+            assert_eq!(
+                h9.inner
+                    .freed
+                    .iter()
+                    .filter(|&&(p, _)| p == expected_blk)
+                    .count(),
+                1,
+                "descendant/ancestor {expected_blk:#x} must be freed exactly once"
+            );
+        }
+
+        // 10. Above-64-GiB partial split-write mismatch (phys=0x10_0000_1000, low dword=0x102 ->
+        //     visible addr=0x1000): if clearing fails, reclaim retains record without traversing
+        //     0x1000; once I/O recovers, reclaim clears the corrupt entry and frees 0x10_0000_1000.
+        let mut h10 = ScriptedWriteHost {
+            inner: MockV2Host::new(),
+            fail_writes: Vec::new(),
+        };
+        let pde3_10 = h10.inner.alloc_pdb();
+        let high_pde2 = 0x10_0000_1000u64; // > 64 GiB (hi dword != 0)
+        let high_entry = ((high_pde2 >> 12) << 8) | 2;
+        h10.fail_writes = std::vec![pde3_10 + 4, pde3_10];
+        assert_eq!(
+            publish_table_or_recover(&mut h10, pde3_10, pde3_10, 0, high_entry, high_pde2, PAGE_4K),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(entry_phys(h10.inner.read64_phys(pde3_10)), 0x1000);
+        // Fail clearing pde3_10 during first reclaim -> must NOT traverse/free 0x1000 and must retain record.
+        h10.fail_writes = std::vec![pde3_10];
+        assert_eq!(reclaim_v2_tables(&mut h10, pde3_10), NvStatus(0x65));
+        assert!(!h10.inner.freed.iter().any(|&(p, _)| p == 0x1000));
+        assert_eq!(h10.inner.unresolved_detaches.len(), 1);
+        // Retry once I/O recovers -> clears corrupt link, frees real high_pde2 (never 0x1000).
+        assert_eq!(reclaim_v2_tables(&mut h10, pde3_10), NvStatus::OK);
+        assert!(!h10.inner.freed.iter().any(|&(p, _)| p == 0x1000));
+        assert_eq!(
+            h10.inner
+                .freed
+                .iter()
+                .filter(|&&(p, _)| p == high_pde2)
+                .count(),
+            1
+        );
     }
 }
