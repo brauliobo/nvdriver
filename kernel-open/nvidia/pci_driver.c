@@ -2,6 +2,7 @@
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/list.h>
 #include <linux/pm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -72,6 +73,35 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
+#ifdef CONFIG_PCI_IOV
+static struct pci_driver nv_rs_driver;
+static struct workqueue_struct *nv_rs_sriov_wq;
+static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
+static LIST_HEAD(nv_rs_sriov_disabling_list);
+
+struct nv_rs_sriov_disable_work {
+    struct work_struct work;
+    struct list_head node;
+    struct pci_dev *pdev;
+};
+
+static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
+{
+    struct nv_rs_sriov_disable_work *dw;
+    bool pending = false;
+
+    mutex_lock(&nv_rs_sriov_guard_lock);
+    list_for_each_entry(dw, &nv_rs_sriov_disabling_list, node) {
+        if (dw->pdev == pdev) {
+            pending = true;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_sriov_guard_lock);
+    return pending;
+}
+#endif
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -80,6 +110,13 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
+#ifdef CONFIG_PCI_IOV
+    if (nv_rs_sriov_teardown_pending(pdev)) {
+        dev_info(&pdev->dev,
+                 "deferring PF probe while prior deferred SR-IOV teardown is in progress\n");
+        return -EBUSY;
+    }
+#endif
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
             pdev->subsystem_vendor, pdev->subsystem_device)) {
@@ -142,21 +179,33 @@ fail_lease:
     return error;
 }
 #ifdef CONFIG_PCI_IOV
-static struct workqueue_struct *nv_rs_sriov_wq;
-
-struct nv_rs_sriov_disable_work {
-    struct work_struct work;
-    struct pci_dev *pdev;
-};
-
 static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 {
     struct nv_rs_sriov_disable_work *dw =
         container_of(work, struct nv_rs_sriov_disable_work, work);
     struct pci_dev *pdev = dw->pdev;
+    bool should_disable = false;
+    int tries;
 
-    device_lock(&pdev->dev);
-    if (!pdev->driver && pdev->is_physfn && pci_num_vf(pdev) > 0) {
+    /* Wait briefly without blocking on device_lock if our own nv_rs_remove()
+     * is still returning to device_release_driver(). Never hold device_lock
+     * across pci_disable_sriov(): on kernels where sriov_del_vfs() acquires
+     * pci_rescan_remove_lock, holding device_lock across pci_disable_sriov()
+     * would ABBA-deadlock with concurrent PF removal (rescan_lock -> device_lock).
+     * Rebind of this driver is prevented by keeping dw->node on
+     * nv_rs_sriov_disabling_list until pci_disable_sriov() finishes. */
+    for (tries = 0; tries < 250; tries++) {
+        if (device_trylock(&pdev->dev)) {
+            should_disable = !pdev->driver && pdev->is_physfn && pci_num_vf(pdev) > 0;
+            device_unlock(&pdev->dev);
+            break;
+        }
+        if (READ_ONCE(pdev->driver) != &nv_rs_driver)
+            break;
+        usleep_range(100, 200);
+    }
+
+    if (should_disable) {
         if (pci_vfs_assigned(pdev)) {
             dev_warn(&pdev->dev,
                      "leaving %d assigned SR-IOV VF(s) enabled after PF unbind\n",
@@ -165,7 +214,11 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
             pci_disable_sriov(pdev);
         }
     }
-    device_unlock(&pdev->dev);
+
+    mutex_lock(&nv_rs_sriov_guard_lock);
+    list_del(&dw->node);
+    mutex_unlock(&nv_rs_sriov_guard_lock);
+
     pci_dev_put(pdev);
     kfree(dw);
 }
@@ -182,16 +235,19 @@ static void nv_rs_remove(struct pci_dev *pdev)
                      "removing PF with %d assigned VFs enabled; leaving assigned VFs intact\n",
                      pci_num_vf(pdev));
         } else if (nv_rs_sriov_wq) {
-            /* Defer pci_disable_sriov() to nv_rs_sriov_wq so physical PF removal
-             * (which invokes .remove() with pci_rescan_remove_lock held) cannot
-             * self-deadlock inside sriov_del_vfs(), while ordinary unbind and
-             * rmmod (which flushes nv_rs_sriov_wq in driver_unregister) disable
-             * all unassigned VFs once device_lock/rescan_remove_lock drop. */
+            /* Defer pci_disable_sriov() to nv_rs_sriov_wq while recording pdev on
+             * nv_rs_sriov_disabling_list BEFORE returning so rebind cannot race
+             * teardown and neither .remove() nor the worker holds device_lock
+             * across pci_disable_sriov()/sriov_del_vfs(). */
             struct nv_rs_sriov_disable_work *dw = kzalloc(sizeof(*dw), GFP_KERNEL);
             if (dw) {
                 INIT_WORK(&dw->work, nv_rs_sriov_disable_work_fn);
+                INIT_LIST_HEAD(&dw->node);
                 dw->pdev = pci_dev_get(pdev);
+                mutex_lock(&nv_rs_sriov_guard_lock);
+                list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
                 queue_work(nv_rs_sriov_wq, &dw->work);
+                mutex_unlock(&nv_rs_sriov_guard_lock);
             } else {
                 dev_warn(&pdev->dev,
                          "failed to queue deferred SR-IOV disable for %d unassigned VFs; disable via sriov_numvfs=0 after rebind\n",
