@@ -432,7 +432,28 @@ impl SysmemGspQueue {
         next_cont_seq: u32,
         awaiting_cont: bool,
     ) {
-        let idx = self.stale_next % MAX_SYSMEM_STALE_REQUESTS;
+        let mut chosen = None;
+        for step in 0..MAX_SYSMEM_STALE_REQUESTS {
+            let idx = (self.stale_next.wrapping_add(step)) % MAX_SYSMEM_STALE_REQUESTS;
+            if !self.stale_requests[idx].active {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for step in 0..MAX_SYSMEM_STALE_REQUESTS {
+                let idx = (self.stale_next.wrapping_add(step)) % MAX_SYSMEM_STALE_REQUESTS;
+                if !self.stale_requests[idx].awaiting_cont {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+        }
+        let idx = chosen.unwrap_or(self.stale_next % MAX_SYSMEM_STALE_REQUESTS);
+        let prev = self.stale_requests[idx];
+        if prev.active && prev.awaiting_cont {
+            self.evicted_cont_seq = Some(prev.next_cont_seq);
+        }
         self.stale_requests[idx] = StaleReplyRecord {
             active: true,
             function,
@@ -440,7 +461,7 @@ impl SysmemGspQueue {
             next_cont_seq,
             awaiting_cont,
         };
-        self.stale_next = self.stale_next.wrapping_add(1);
+        self.stale_next = idx.wrapping_add(1) % MAX_SYSMEM_STALE_REQUESTS;
     }
 
     pub fn consume_stale_reply(&mut self, rpc: &RpcHeader, current_start_seq: u32) -> bool {
@@ -558,6 +579,7 @@ impl SysmemGspQueue {
         {
             return Err(NvStatus(0x25));
         }
+        io.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
         self.statq_count = msg_count;
         self.statq_entry_off = entry_off;
         self.statq_swap_rx = false;
@@ -565,7 +587,6 @@ impl SysmemGspQueue {
         self.rx_read_ptr = 0;
         self.rx_write_ptr = 0;
         self.rx_broken = false;
-        io.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
         Ok(true)
     }
 
@@ -573,7 +594,13 @@ impl SysmemGspQueue {
     fn cmdq_free_slots_620(&mut self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         let mut new_read = io.read32(NV_PGSP_CMDQ_TAIL_0)?;
         if self.tx_write_ptr.wrapping_sub(new_read) > self.cmdq_count {
-            new_read = self.tx_read_ptr;
+            new_read = if new_read == 0
+                && self.tx_write_ptr.wrapping_sub(self.tx_read_ptr) == self.cmdq_count
+            {
+                self.tx_write_ptr
+            } else {
+                self.tx_read_ptr
+            };
         }
         self.tx_read_ptr = new_read;
         let used = self.tx_write_ptr.wrapping_sub(self.tx_read_ptr);
@@ -741,11 +768,11 @@ impl SysmemGspQueue {
         wr_u32_le(scratch, 0x14, 0);
         copy_bytes_novec(&mut scratch[MSG_ELEM_HDR_620_NO_ENC..total], nvdm_payload);
 
-        let first_slot = self.tx_write_ptr % self.cmdq_count;
+        let base_off = self.cmdq_off + MSGQ_ENTRY_OFF;
         let mut rem = &scratch[..total];
         for i in 0..n_elements {
             let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
-            let dst_off = self.cmdq_off + MSGQ_ENTRY_OFF + (slot as usize) * MSG_PAGE_BYTES;
+            let dst_off = base_off + (slot as usize) * MSG_PAGE_BYTES;
             let chunk = rem.len().min(MSG_PAGE_BYTES);
             copy_bytes_novec(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
             if chunk < MSG_PAGE_BYTES {
@@ -753,16 +780,28 @@ impl SysmemGspQueue {
             }
             rem = &rem[chunk..];
         }
-        let first_span = n_elements.min(self.cmdq_count - first_slot);
-        let first_off = self.cmdq_off + MSGQ_ENTRY_OFF + (first_slot as usize) * MSG_PAGE_BYTES;
-        sync_write_range(first_off, (first_span as usize) * MSG_PAGE_BYTES);
-        if first_span < n_elements {
-            let wrap_span = n_elements - first_span;
-            sync_write_range(
-                self.cmdq_off + MSGQ_ENTRY_OFF,
-                (wrap_span as usize) * MSG_PAGE_BYTES,
-            );
+        // Build DMA sync ranges from the exact written slot mapping so non-power-of-two rings
+        // crossing `u32::MAX -> 0` sync every written page (and ordinary ring wraps still emit
+        // two contiguous ranges).
+        let mut run_start = self.tx_write_ptr % self.cmdq_count;
+        let mut run_len = 1u32;
+        for i in 1..n_elements {
+            let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
+            if slot == run_start + run_len {
+                run_len += 1;
+            } else {
+                sync_write_range(
+                    base_off + (run_start as usize) * MSG_PAGE_BYTES,
+                    (run_len as usize) * MSG_PAGE_BYTES,
+                );
+                run_start = slot;
+                run_len = 1;
+            }
         }
+        sync_write_range(
+            base_off + (run_start as usize) * MSG_PAGE_BYTES,
+            (run_len as usize) * MSG_PAGE_BYTES,
+        );
 
         let new_head = self.tx_write_ptr.wrapping_add(n_elements);
         io.write32(NV_PGSP_QUEUE_HEAD_0, new_head)?;
@@ -784,12 +823,8 @@ impl SysmemGspQueue {
         nvdm_payload: &[u8],
         mut sync_write: impl FnMut(),
     ) -> Result<(), NvStatus> {
-        let mut synced = false;
         self.send_nvdm_620_ranged(shared_mem, scratch, io, nvdm_type, nvdm_payload, |_, _| {
-            if !synced {
-                sync_write();
-                synced = true;
-            }
+            sync_write();
         })
     }
 
@@ -1076,6 +1111,10 @@ impl SysmemGspQueue {
                 return Err(NvStatus(0x2f));
             }
             let n_elements = mctp_payload_size.div_ceil(MSG_PAGE_BYTES) as u32;
+            if n_elements > self.statq_count {
+                self.rx_broken = true;
+                return Err(NvStatus(0x2f));
+            }
             if (n_elements as usize) * MSG_PAGE_BYTES > scratch.len() {
                 self.rx_broken = true;
                 return Err(NvStatus::INVALID_ARGUMENT);
@@ -1084,8 +1123,12 @@ impl SysmemGspQueue {
                 return Ok(None);
             }
             if mctp_magic == MCTP_MAGIC_SEEN {
-                self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n_elements);
-                io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
+                let new_read = self.rx_read_ptr.wrapping_add(n_elements);
+                if let Err(err) = io.write32(NV_PGSP_MSGQ_TAIL_0, new_read) {
+                    self.rx_broken = true;
+                    return Err(err);
+                }
+                self.rx_read_ptr = new_read;
                 continue;
             }
             if mctp_magic != MCTP_MAGIC
@@ -1124,18 +1167,22 @@ impl SysmemGspQueue {
             }
 
             // Mark message seen (`MCTP_MAGIC_SEEN`) and advance RX tail (`message_queue_cpu.c:775,814`).
+            // If the MMIO tail update fails, enter fail-closed `rx_broken` without advancing
+            // `rx_read_ptr` so the caller never silently loses the record or skips it on retry.
             wr_u32_le(shared_mem, first_off, MCTP_MAGIC_SEEN);
             sync_write_page(first_off);
-            self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n_elements);
-            io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
+            let new_read = self.rx_read_ptr.wrapping_add(n_elements);
+            if let Err(err) = io.write32(NV_PGSP_MSGQ_TAIL_0, new_read) {
+                self.rx_broken = true;
+                return Err(err);
+            }
+            self.rx_read_ptr = new_read;
             let nvdm_type = nvdm_header_type(nvdm_hdr);
             return Ok(Some((nvdm_type, nvdm_size)));
         }
-        if self.statq_avail_620(io)? == 0 {
-            return Ok(None);
-        }
-        self.rx_broken = true;
-        Err(NvStatus(0x2f))
+        // Per-call SEEN-skip budget (16 records) exhausted; return retryable `Ok(None)` without
+        // poisoning the queue so a valid 17th record is received cleanly on the next poll.
+        Ok(None)
     }
 
     /// Polls `statq` in `shared_mem` for the next 620.73.04 MCTP+NVDM message
@@ -1412,6 +1459,24 @@ impl SysmemGspQueue {
         if self.rx_broken {
             return Err(NvStatus(0x2f));
         }
+        let read_ptr_off = if self.statq_swap_rx {
+            self.cmdq_off.checked_add(MSGQ_RX_HDR_OFF)
+        } else {
+            self.statq_off.checked_add(self.statq_rx_hdr_off)
+        };
+        let Some(read_ptr_off) = read_ptr_off else {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        if self
+            .statq_off
+            .checked_add(0x14)
+            .is_none_or(|end| end > shared_mem.len())
+            || read_ptr_off
+                .checked_add(4)
+                .is_none_or(|end| end > shared_mem.len())
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         sync_read();
         let w = rd_u32_le(shared_mem, self.statq_off + 0x10) % self.statq_count;
         let pending = (w + self.statq_count - self.rx_read_ptr) % self.statq_count;
@@ -1420,7 +1485,11 @@ impl SysmemGspQueue {
         }
         let first_off =
             self.statq_off + self.statq_entry_off + (self.rx_read_ptr as usize) * MSG_PAGE_BYTES;
-        if scratch.len() < MSG_PAGE_BYTES || first_off + MSG_PAGE_BYTES > shared_mem.len() {
+        if scratch.len() < MSG_PAGE_BYTES
+            || first_off
+                .checked_add(MSG_PAGE_BYTES)
+                .is_none_or(|end| end > shared_mem.len())
+        {
             self.rx_broken = true;
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -1462,11 +1531,6 @@ impl SysmemGspQueue {
         };
         let payload_len = payload.len();
         let new_read = (self.rx_read_ptr + elem_count) % self.statq_count;
-        let read_ptr_off = if self.statq_swap_rx {
-            self.cmdq_off + MSGQ_RX_HDR_OFF
-        } else {
-            self.statq_off + self.statq_rx_hdr_off
-        };
         wr_u32_le(shared_mem, read_ptr_off, new_read);
         sync_write_at(read_ptr_off);
         self.rx_read_ptr = new_read;
@@ -1797,29 +1861,31 @@ impl GspSystemInfoParams {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         zero_bytes_novec(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
-        wr_u64_le(out, 0x00, self.gpu_phys_addr);
-        wr_u64_le(out, 0x08, self.gpu_phys_fb_addr);
-        wr_u64_le(out, 0x10, self.gpu_phys_inst_addr);
-        wr_u64_le(out, 0x18, 0);
-        wr_u64_le(out, 0x20, self.domain_bus_dev_fn());
-        wr_u64_le(out, 0x28, 0);
+        // Delegate to the authoritative 580 `GspSystemInfo` encoder (`ga10x_gsp::write_system_info`,
+        // matching open-gpu-kernel-modules 580 `gsp_static_config.h:172-226`) and overlay
+        // `notifyOpSharedSurfacePhysAddr` (`+0x30`) and `bIsPrimary` (`+0x380`, NOT `+0x68` which
+        // is `oorArch`).
+        let sys = crate::gpu::ga10x_gsp::SystemInfo {
+            bar0: self.gpu_phys_addr,
+            bar1: self.gpu_phys_fb_addr,
+            bar3: self.gpu_phys_inst_addr,
+            io: 0,
+            bdf: self.domain_bus_dev_fn(),
+            max_user_va: self.max_user_va,
+            pci_config_mirror_base: 0x0008_8000,
+            pci_config_mirror_size: 0x0000_1000,
+            vendor: self.vendor_id,
+            device: self.device_id,
+            subsystem_vendor: self.subvendor_id,
+            subsystem_device: self.subdevice_id,
+            revision: self.revision_id,
+            host_page_size: self.host_page_size,
+            ..crate::gpu::ga10x_gsp::SystemInfo::default()
+        };
+        crate::gpu::ga10x_gsp::write_system_info(&mut out[..GSP_SET_SYSTEM_INFO_BYTES], &sys)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         wr_u64_le(out, 0x30, self.notify_op_shared_surface_phys_addr);
-        wr_u64_le(out, 0x48, self.max_user_va);
-        wr_u32_le(out, 0x50, 0x0008_8000);
-        wr_u32_le(out, 0x54, 0x0000_1000);
-        wr_u32_le(
-            out,
-            0x58,
-            (u32::from(self.device_id) << 16) | u32::from(self.vendor_id),
-        );
-        wr_u32_le(
-            out,
-            0x5c,
-            (u32::from(self.subdevice_id) << 16) | u32::from(self.subvendor_id),
-        );
-        wr_u32_le(out, 0x60, u32::from(self.revision_id));
-        out[0x68] = u8::from(self.is_primary);
-        wr_u64_le(out, 0x398, self.host_page_size);
+        out[0x380] = u8::from(self.is_primary);
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
     }
 }
@@ -2280,7 +2346,7 @@ mod tests {
     }
 
     #[test]
-    fn r620_cmdq_tail_reset_preserves_full_queue_and_allows_emptied_queue() {
+    fn r620_cmdq_tail_reset_applies_mirrored_full_queue_rule() {
         let mut io = DummyIo {
             cmd_head: 100,
             cmd_tail: 0,
@@ -2290,12 +2356,24 @@ mod tests {
         let mut q = SysmemGspQueue::new();
         q.cmdq_count = 63;
         q.tx_write_ptr = 100;
-        // Cached queue is full (100 - 37 == 63), tail resets to 0 -> must report 0 free slots.
+        // Cached queue is full (100 - 37 == 63), tail reads 0 -> mirrored rule reports full queue free.
         q.tx_read_ptr = 37;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 63);
+        assert_eq!(q.tx_read_ptr, 100);
+
+        // Cached queue is partially full (100 - 50 == 50 != 63), tail reads 0 -> keep cached read ptr.
+        q.tx_read_ptr = 50;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 13);
+        assert_eq!(q.tx_read_ptr, 50);
+
+        // Non-zero out-of-range tail even when full -> keep cached read ptr.
+        q.tx_read_ptr = 37;
+        io.cmd_tail = 5;
         assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 0);
         assert_eq!(q.tx_read_ptr, 37);
 
         // Cached queue was already emptied (100 - 100 == 0), tail resets to 0 -> must not stall.
+        io.cmd_tail = 0;
         q.tx_read_ptr = 100;
         assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 63);
         assert_eq!(q.tx_read_ptr, 100);
@@ -2557,9 +2635,10 @@ mod tests {
         assert!(!q.rx_broken);
         assert_eq!(q.rx_read_ptr, 18);
 
-        // Queue remains usable afterwards, whereas 17 SEEN records (non-empty after budget) poisons RX.
+        // 16 SEEN records followed by a valid 17th normal record: budget exhaustion returns
+        // retryable Ok(None) without poisoning RX, and the next poll receives the 17th record cleanly.
         dummy_io.msg_head = 18 + 17;
-        for slot in 18..(18 + 17u32) {
+        for slot in 18..(18 + 16u32) {
             let off = q.statq_off
                 + q.statq_entry_off
                 + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
@@ -2573,11 +2652,34 @@ mod tests {
             );
             wr_u32_le(&mut shared, off + 16, 0);
         }
+        let valid_off = q.statq_off
+            + q.statq_entry_off
+            + (((18 + 16u32) % q.statq_count) as usize) * MSG_PAGE_BYTES;
+        wr_u32_le(&mut shared, valid_off, MCTP_MAGIC);
+        wr_u32_le(
+            &mut shared,
+            valid_off + 4,
+            (MSG_ELEM_HDR_620_NO_ENC + 16) as u32,
+        );
+        wr_u32_le(&mut shared, valid_off + 8, MCTP_HEADER_VERSION_1);
+        wr_u32_le(
+            &mut shared,
+            valid_off + 12,
+            mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+        );
+        wr_u32_le(&mut shared, valid_off + 16, 16);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
-            Err(NvStatus(0x2f))
+            Ok(None)
         );
-        assert!(q.rx_broken);
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 18 + 16);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
+            Ok(Some((NVDM_TYPE_RM_RPC, 16)))
+        );
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 18 + 17);
     }
 
     #[test]
@@ -3001,5 +3103,518 @@ mod tests {
         .unwrap();
         assert!(cfg.has_fields(sc_present::REQUIRED_FOR_INSTALL));
         assert_eq!(cfg.validate_for_install(), Ok(()));
+    }
+
+    #[test]
+    fn record_stale_request_preserves_awaiting_continuation_across_evictions() {
+        let mut q = SysmemGspQueue::new();
+
+        // Record an awaiting stale reply at slot 0 (primary already seen, awaiting cont seq 11),
+        // then overflow the 8-slot table with 12 non-awaiting timeouts.
+        q.record_stale_request(func::GSP_RM_CONTROL, 10, 11, true);
+        for i in 0..12u32 {
+            q.record_stale_request(func::GSP_RM_CONTROL, 20 + i, 21 + i, false);
+        }
+        let cont11 = RpcHeader::request(func::CONTINUATION_RECORD, 16, 11, 0);
+        let cont12 = RpcHeader::request(func::CONTINUATION_RECORD, 16, 12, 0);
+        assert!(q.consume_stale_reply(&cont11, 50));
+        assert!(q.consume_stale_reply(&cont12, 50));
+
+        // Even when ALL 8 slots hold awaiting entries and a 9th forces eviction of the oldest
+        // awaiting entry, its next_cont_seq must be preserved in evicted_cont_seq.
+        q.reset_stale_replies();
+        for i in 0..8u32 {
+            q.record_stale_request(func::GSP_RM_CONTROL, 100 + i * 2, 101 + i * 2, true);
+        }
+        q.record_stale_request(func::GSP_RM_CONTROL, 200, 201, true);
+        let evicted_cont = RpcHeader::request(func::CONTINUATION_RECORD, 16, 101, 0);
+        let evicted_cont_next = RpcHeader::request(func::CONTINUATION_RECORD, 16, 102, 0);
+        assert!(q.consume_stale_reply(&evicted_cont, 300));
+        assert!(q.consume_stale_reply(&evicted_cont_next, 300));
+    }
+
+    #[test]
+    fn r620_try_link_statq_leaves_unlinked_on_tail_write_failure() {
+        struct FailTailWriteIo {
+            fail_tail_write: bool,
+            msg_tail: u32,
+        }
+        impl RegisterIo for FailTailWriteIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGSP_MSGQ_TAIL_0 => Ok(self.msg_tail),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_PGSP_MSGQ_TAIL_0 {
+                    if self.fail_tail_write {
+                        return Err(NvStatus(0x40));
+                    }
+                    self.msg_tail = value;
+                }
+                Ok(())
+            }
+        }
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = FailTailWriteIo {
+            fail_tail_write: true,
+            msg_tail: 77,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+
+        // Failed initial tail write must keep statq unlinked and preserve previous fields.
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Err(NvStatus(0x40)));
+        assert!(!q.statq_linked);
+        assert_eq!(q.statq_count, 0);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Ok(None)
+        );
+
+        // Once the tail write succeeds, statq links cleanly with cursors at 0.
+        io.fail_tail_write = false;
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
+        assert!(q.statq_linked);
+        assert_eq!(q.statq_count, MSGQ_STATQ_MSG_COUNT_620);
+        assert_eq!(q.rx_read_ptr, 0);
+        assert_eq!(q.rx_write_ptr, 0);
+        assert_eq!(io.msg_tail, 0);
+    }
+
+    #[test]
+    fn r620_send_nvdm_ranged_syncs_actual_slots_across_u32_wrap() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: u32::MAX,
+            cmd_tail: u32::MAX,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        let base = q.cmdq_off + MSGQ_ENTRY_OFF;
+
+        // 63-slot ring at head=tail=u32::MAX: 2-page frame writes slot 3 (u32::MAX % 63) and slot 0.
+        q.tx_write_ptr = u32::MAX;
+        q.tx_read_ptr = u32::MAX;
+        io.cmd_head = u32::MAX;
+        io.cmd_tail = u32::MAX;
+        let payload_2p = vec![0x77u8; MSG_PAGE_BYTES + 64];
+        let mut ranges = vec![];
+        q.send_nvdm_620_ranged(
+            &mut shared,
+            &mut scratch,
+            &mut io,
+            NVDM_TYPE_RM_RPC,
+            &payload_2p,
+            |off, len| ranges.push((off, len)),
+        )
+        .unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                (base + 3 * MSG_PAGE_BYTES, MSG_PAGE_BYTES),
+                (base, MSG_PAGE_BYTES)
+            ]
+        );
+        assert_eq!(q.tx_write_ptr, 1);
+
+        // 4-page frame at head=tail=u32::MAX writes slots 3, 0, 1, 2 -> two contiguous ranges.
+        q.tx_write_ptr = u32::MAX;
+        q.tx_read_ptr = u32::MAX;
+        io.cmd_head = u32::MAX;
+        io.cmd_tail = u32::MAX;
+        let payload_4p = vec![0x88u8; 3 * MSG_PAGE_BYTES + 64];
+        ranges.clear();
+        q.send_nvdm_620_ranged(
+            &mut shared,
+            &mut scratch,
+            &mut io,
+            NVDM_TYPE_RM_RPC,
+            &payload_4p,
+            |off, len| ranges.push((off, len)),
+        )
+        .unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                (base + 3 * MSG_PAGE_BYTES, MSG_PAGE_BYTES),
+                (base, 3 * MSG_PAGE_BYTES),
+            ]
+        );
+
+        // Ordinary ring wrap (slot 62 -> slot 0) still emits two contiguous ranges.
+        q.tx_write_ptr = 62;
+        q.tx_read_ptr = 62;
+        io.cmd_head = 62;
+        io.cmd_tail = 62;
+        ranges.clear();
+        q.send_nvdm_620_ranged(
+            &mut shared,
+            &mut scratch,
+            &mut io,
+            NVDM_TYPE_RM_RPC,
+            &payload_2p,
+            |off, len| ranges.push((off, len)),
+        )
+        .unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                (base + 62 * MSG_PAGE_BYTES, MSG_PAGE_BYTES),
+                (base, MSG_PAGE_BYTES)
+            ]
+        );
+    }
+
+    #[test]
+    fn r620_send_nvdm_flushes_payload_after_wrap_pad_in_same_call() {
+        struct CountingPadIo {
+            cmd_head: u32,
+            cmd_tail: u32,
+            head_writes: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for CountingPadIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => Ok(self.cmd_head),
+                    NV_PGSP_CMDQ_TAIL_0 => Ok(self.cmd_tail),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_PGSP_QUEUE_HEAD_0 {
+                    self.head_writes.push(value);
+                    self.cmd_head = value;
+                    // Simulate GSP immediately consuming the wrap-pad at head == 0 so the same
+                    // send_nvdm_620 call proceeds directly to writing the 5-page payload.
+                    if value == 0 {
+                        self.cmd_tail = 0;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = CountingPadIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            head_writes: vec![],
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        io.head_writes.clear();
+        q.tx_write_ptr = u32::MAX;
+        q.tx_read_ptr = u32::MAX;
+        io.cmd_head = u32::MAX;
+        io.cmd_tail = u32::MAX;
+
+        let payload = vec![0x5au8; 4 * MSG_PAGE_BYTES + 128];
+        let mut sync_calls = 0usize;
+        q.send_nvdm_620(
+            &mut shared,
+            &mut scratch,
+            &mut io,
+            NVDM_TYPE_RM_RPC,
+            &payload,
+            || {
+                sync_calls += 1;
+            },
+        )
+        .unwrap();
+        let base = q.cmdq_off + MSGQ_ENTRY_OFF;
+        assert_eq!(io.head_writes, vec![0, 5]);
+        assert!(sync_calls >= 2);
+        assert_eq!(rd_u32_le(&shared, base), MCTP_MAGIC);
+        assert_eq!(q.tx_write_ptr, 5);
+    }
+
+    #[test]
+    fn r620_recv_rejects_frame_larger_than_statq_ring_before_transient_retry() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 1,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Link a valid 1-slot R620 status ring (header page + 1 message page).
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            (2 * MSG_PAGE_BYTES) as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 1);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
+        assert_eq!(q.statq_count, 1);
+
+        // Stage a 2-page header in a 1-slot ring: can never fit -> must fail immediately with 0x2f.
+        let off = q.statq_off + q.statq_entry_off;
+        wr_u32_le(&mut shared, off, MCTP_MAGIC);
+        wr_u32_le(&mut shared, off + 4, (MSG_PAGE_BYTES + 32) as u32);
+        wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+        wr_u32_le(
+            &mut shared,
+            off + 12,
+            mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+        );
+        wr_u32_le(&mut shared, off + 16, 32);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert!(q.rx_broken);
+
+        // A 2-page frame in a 2-slot ring with only 1 element visible still returns Ok(None).
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            (3 * MSG_PAGE_BYTES) as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 2);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
+        io.msg_head = 1;
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Ok(None)
+        );
+        assert!(!q.rx_broken);
+    }
+
+    #[test]
+    fn r620_recv_tail_write_failure_fails_closed_on_normal_and_seen_paths() {
+        struct FailTailAfterLinkIo {
+            msg_head: u32,
+            msg_tail: u32,
+            fail_nonzero_tail: bool,
+        }
+        impl RegisterIo for FailTailAfterLinkIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGSP_MSGQ_HEAD_0 => Ok(self.msg_head),
+                    NV_PGSP_MSGQ_TAIL_0 => Ok(self.msg_tail),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_PGSP_MSGQ_TAIL_0 {
+                    if self.fail_nonzero_tail && value != 0 {
+                        return Err(NvStatus(0x40));
+                    }
+                    self.msg_tail = value;
+                }
+                Ok(())
+            }
+        }
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = FailTailAfterLinkIo {
+            msg_head: 1,
+            msg_tail: 0,
+            fail_nonzero_tail: true,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
+
+        // 1. Normal record tail-write failure: fails closed with rx_broken=true, cursor unchanged,
+        // and subsequent polls never report Ok(None) or skip the record.
+        let off = q.statq_off + q.statq_entry_off;
+        wr_u32_le(&mut shared, off, MCTP_MAGIC);
+        wr_u32_le(&mut shared, off + 4, (MSG_ELEM_HDR_620_NO_ENC + 8) as u32);
+        wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+        wr_u32_le(
+            &mut shared,
+            off + 12,
+            mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+        );
+        wr_u32_le(&mut shared, off + 16, 8);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(q.rx_read_ptr, 0);
+        assert!(q.rx_broken);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[0; 8],
+                || {}
+            ),
+            Err(NvStatus(0x40))
+        );
+
+        // 2. SEEN-skip branch tail-write failure: same fail-closed behavior with cursor unchanged.
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
+        wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
+        wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(q.rx_read_ptr, 0);
+        assert!(q.rx_broken);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+    }
+
+    #[test]
+    fn r580_recv_rejects_short_shared_mem_slice_without_panicking() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq(&mut shared).unwrap();
+
+        // Populate a valid R580 statq header (`version = 0`, `SWAP_RX = 1`).
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET, 0);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 0);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+        assert_eq!(q.try_link_statq(&shared), Ok(true));
+
+        // Short slices ending at or inside the statq header must return INVALID_ARGUMENT, not panic.
+        assert_eq!(
+            q.recv_one_580(&mut shared[..GSP_STATQ_OFFSET], &mut scratch, || {}, |_| {}),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            q.recv_one_580(
+                &mut shared[..GSP_STATQ_OFFSET + 0x13],
+                &mut scratch,
+                || {},
+                |_| {},
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(!q.rx_broken);
+
+        // Full slice continues to work normally.
+        assert_eq!(
+            q.recv_one_580(&mut shared, &mut scratch, || {}, |_| {}),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn gsp_set_system_info_encoders_agree_with_580_layout() {
+        let params = GspSystemInfoParams {
+            gpu_phys_addr: 0xfa00_0000,
+            gpu_phys_fb_addr: 0x0000_00c0_0000_0000,
+            gpu_phys_inst_addr: 0x0000_00c4_0000_0000,
+            domain: 0,
+            bus: 1,
+            device: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x2504,
+            subvendor_id: 0x10de,
+            subdevice_id: 0x1525,
+            revision_id: 0xa1,
+            is_primary: true,
+            max_user_va: 0x0000_7fff_ffff_f000,
+            host_page_size: 0x1000,
+            notify_op_shared_surface_phys_addr: 0x1_2345_0000,
+        };
+        let mut buf = vec![0xeeu8; GSP_SET_SYSTEM_INFO_BYTES];
+        assert_eq!(params.encode(&mut buf), Ok(GSP_SET_SYSTEM_INFO_BYTES));
+
+        // Verify exact 580 `GspSystemInfo` (`gsp_static_config.h:172-226`) offsets:
+        // +0x48 = maxUserVa, +0x50/+0x54 = pciConfigMirrorBase/Size, +0x68 = oorArch (0 = X86_64),
+        // +0x344 = hypervisorType (4 = UNKNOWN), +0x380 = bIsPrimary, +0x398 = hostPageSize.
+        assert_eq!(
+            u64::from_le_bytes(buf[0x30..0x38].try_into().unwrap()),
+            0x1_2345_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(buf[0x48..0x50].try_into().unwrap()),
+            params.max_user_va
+        );
+        assert_eq!(rd_u32_le(&buf, 0x50), 0x0008_8000);
+        assert_eq!(rd_u32_le(&buf, 0x54), 0x0000_1000);
+        assert_eq!(rd_u32_le(&buf, 0x58), 0x2504_10de);
+        assert_eq!(rd_u32_le(&buf, 0x5c), 0x1525_10de);
+        assert_eq!(rd_u32_le(&buf, 0x60), 0xa1);
+        assert_eq!(buf[0x68], 0); // oorArch = X86_64 (NOT bIsPrimary!)
+        assert_eq!(
+            rd_u32_le(&buf, 0x344),
+            crate::gpu::ga10x_gsp::HYPERVISOR_UNKNOWN
+        );
+        assert_eq!(buf[0x380], 1); // bIsPrimary at +0x380
+        assert_eq!(
+            u64::from_le_bytes(buf[0x398..0x3a0].try_into().unwrap()),
+            0x1000
+        );
+
+        // Cross-check against `gsp_rpc::GspSetSystemInfo::decode` so all encoders agree.
+        let decoded = crate::gpu::gsp_rpc::GspSetSystemInfo::decode(&buf).unwrap();
+        assert_eq!(decoded.gpu_phys_addr, params.gpu_phys_addr);
+        assert_eq!(decoded.gpu_phys_fb_addr, params.gpu_phys_fb_addr);
+        assert_eq!(decoded.gpu_phys_inst_addr, params.gpu_phys_inst_addr);
+        assert_eq!(
+            decoded.notify_op_shared_surf_addr,
+            params.notify_op_shared_surface_phys_addr
+        );
+        assert_eq!(decoded.max_user_va, params.max_user_va);
+        assert_eq!(decoded.pci_config_mirror_base, 0x0008_8000);
+        assert_eq!(decoded.pci_config_mirror_size, 0x0000_1000);
+        assert_eq!(decoded.oor_arch, 0);
+        assert_eq!(
+            decoded.hypervisor_type,
+            crate::gpu::ga10x_gsp::HYPERVISOR_UNKNOWN
+        );
+        assert!(decoded.is_primary);
+        assert_eq!(decoded.host_page_size, params.host_page_size);
     }
 }
