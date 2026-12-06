@@ -794,7 +794,36 @@ pub fn wait_falcon_halt(
     Err(NvStatus(0x65))
 }
 
-/// Polls `NV_PGSP_FALCON_MAILBOX0` for `0x8000_0000` (`_kgspIsProcessorSuspended`).
+/// Exact `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED` value written to `NV_PGSP_FALCON_MAILBOX0`
+/// by GSP-RM when it suspends for CPU-driven HS binary or generic bootloader execution.
+pub const LIBOS_INTERRUPT_PROCESSOR_SUSPENDED: u32 = 0x8000_0000;
+
+/// Quiesces a Falcon engine (including any in-flight DMA transfers or running core)
+/// after an execution error so callers never reclaim or reuse DMA backing while the
+/// engine may still access it. If quiesce reset itself fails, the reset failure is
+/// surfaced instead of being discarded (`NvStatus(0x40)` when it matches `orig_err`).
+#[inline(never)]
+fn quiesce_falcon_on_error(
+    io: &mut impl RegisterIo,
+    regs: FalconRegs,
+    max_polls: u32,
+    delay_us: &mut impl FnMut(u32),
+    orig_err: NvStatus,
+) -> NvStatus {
+    match reset_falcon_ga102(io, regs, max_polls, delay_us) {
+        Ok(()) => orig_err,
+        Err(reset_err) => {
+            if reset_err == orig_err {
+                NvStatus(0x40)
+            } else {
+                reset_err
+            }
+        }
+    }
+}
+
+/// Polls `NV_PGSP_FALCON_MAILBOX0` for exact `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED`
+/// (`0x8000_0000`), matching `_kgspIsProcessorSuspended`.
 #[inline(never)]
 pub fn wait_gsp_processor_suspended(
     io: &mut impl RegisterIo,
@@ -804,7 +833,7 @@ pub fn wait_gsp_processor_suspended(
     let polls = max_polls.max(1);
     for _ in 0..polls {
         let mb0 = io.read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)?;
-        if (mb0 & 0x8000_0000) != 0 {
+        if mb0 == LIBOS_INTERRUPT_PROCESSOR_SUSPENDED {
             return Ok(());
         }
         delay_us(10);
@@ -835,18 +864,6 @@ pub fn execute_hs_falcon_ga102(
         .image_dma
         .wrapping_add(u64::from(params.imem_off))
         .wrapping_sub(u64::from(params.imem_va));
-    dma_transfer_ga102(
-        io,
-        regs,
-        params.imem_pa,
-        params.imem_va,
-        params.imem_size,
-        imem_base,
-        flcn_off::DMATRFCMD_IMEM_SEC_256B,
-        params.max_poll_iters,
-        &mut delay_us,
-    )?;
-
     let (dmem_cmd, dmem_fb_off, dmem_base) = if params.dmem_va == u32::MAX {
         (
             flcn_off::DMATRFCMD_DMEM_256B,
@@ -863,44 +880,63 @@ pub fn execute_hs_falcon_ga102(
                 .wrapping_sub(u64::from(params.dmem_va)),
         )
     };
-    dma_transfer_ga102(
-        io,
-        regs,
-        params.dmem_pa,
-        dmem_fb_off,
-        params.dmem_size,
-        dmem_base,
-        dmem_cmd,
-        params.max_poll_iters,
-        &mut delay_us,
-    )?;
 
-    io.write32(
-        regs.reg_base2 + flcn_off::BROM_PARAADDR0,
-        params.pkc_data_offset,
-    )?;
-    io.write32(
-        regs.reg_base2 + flcn_off::BROM_ENGIDMASK,
-        params.engine_id_mask,
-    )?;
-    io.write32(
-        regs.reg_base2 + flcn_off::BROM_CURR_UCODE_ID,
-        u32::from(params.ucode_id),
-    )?;
-    io.write32(
-        regs.reg_base2 + flcn_off::BROM_MOD_SEL,
-        flcn_off::MOD_SEL_RSA3K,
-    )?;
+    let exec_res: Result<(), NvStatus> = (|| {
+        dma_transfer_ga102(
+            io,
+            regs,
+            params.imem_pa,
+            params.imem_va,
+            params.imem_size,
+            imem_base,
+            flcn_off::DMATRFCMD_IMEM_SEC_256B,
+            params.max_poll_iters,
+            &mut delay_us,
+        )?;
+        dma_transfer_ga102(
+            io,
+            regs,
+            params.dmem_pa,
+            dmem_fb_off,
+            params.dmem_size,
+            dmem_base,
+            dmem_cmd,
+            params.max_poll_iters,
+            &mut delay_us,
+        )?;
 
-    io.write32(regs.reg_base + flcn_off::BOOTVEC, params.imem_va)?;
-    io.write32(regs.reg_base + flcn_off::MAILBOX0, params.mailbox0_in)?;
-    io.write32(regs.reg_base + flcn_off::MAILBOX1, params.mailbox1_in)?;
-    let halt = start_falcon_cpu_tu102(io, regs)
-        .and_then(|()| wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us));
-    if let Err(err) = halt {
-        // Quiesce the core before the caller can release or reuse the image buffer.
-        let _ = reset_falcon_ga102(io, regs, params.max_poll_iters, &mut delay_us);
-        return Err(err);
+        io.write32(
+            regs.reg_base2 + flcn_off::BROM_PARAADDR0,
+            params.pkc_data_offset,
+        )?;
+        io.write32(
+            regs.reg_base2 + flcn_off::BROM_ENGIDMASK,
+            params.engine_id_mask,
+        )?;
+        io.write32(
+            regs.reg_base2 + flcn_off::BROM_CURR_UCODE_ID,
+            u32::from(params.ucode_id),
+        )?;
+        io.write32(
+            regs.reg_base2 + flcn_off::BROM_MOD_SEL,
+            flcn_off::MOD_SEL_RSA3K,
+        )?;
+
+        io.write32(regs.reg_base + flcn_off::BOOTVEC, params.imem_va)?;
+        io.write32(regs.reg_base + flcn_off::MAILBOX0, params.mailbox0_in)?;
+        io.write32(regs.reg_base + flcn_off::MAILBOX1, params.mailbox1_in)?;
+        start_falcon_cpu_tu102(io, regs)?;
+        wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us)
+    })();
+    if let Err(err) = exec_res {
+        // Quiesce the DMA engine and core before the caller can release or reuse image backing.
+        return Err(quiesce_falcon_on_error(
+            io,
+            regs,
+            params.max_poll_iters,
+            &mut delay_us,
+            err,
+        ));
     }
 
     let mailbox0 = io.read32(regs.reg_base + flcn_off::MAILBOX0)?;
@@ -919,24 +955,42 @@ pub fn execute_core_resume_ga102_with<I: RegisterIo>(
     let gsp = FalconRegs::GA102_GSP;
     let sec2 = FalconRegs::GA102_SEC2;
     reset_into_riscv_ga102(io, gsp, 200_000, &mut delay_us)?;
-    program_boot_args(io)?;
-    start_falcon_cpu_tu102(io, sec2)?;
-    let mut reloaded = false;
-    for _ in 0..400_000u32 {
-        let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
-        if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
-            reloaded = true;
-            break;
+    let resume_res: Result<(), NvStatus> = (|| {
+        program_boot_args(io)?;
+        start_falcon_cpu_tu102(io, sec2)?;
+        let mut reloaded = false;
+        for _ in 0..400_000u32 {
+            let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
+            if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
+                reloaded = true;
+                break;
+            }
+            delay_us(10);
         }
-        delay_us(10);
-    }
-    let sec2_mb0 = io.read32(sec2.reg_base + flcn_off::MAILBOX0)?;
-    if !reloaded || sec2_mb0 != 0 {
-        return Err(NvStatus(0x65));
-    }
-    io.write32(gsp.reg_base + flcn_off::FALCON_OS, boot_app_version)?;
-    if !is_riscv_active_ga102(io, gsp)? {
-        return Err(NvStatus(0x55));
+        let sec2_mb0 = io.read32(sec2.reg_base + flcn_off::MAILBOX0)?;
+        if !reloaded || sec2_mb0 != 0 {
+            return Err(NvStatus(0x65));
+        }
+        io.write32(gsp.reg_base + flcn_off::FALCON_OS, boot_app_version)?;
+        if !is_riscv_active_ga102(io, gsp)? {
+            return Err(NvStatus(0x55));
+        }
+        Ok(())
+    })();
+    if let Err(err) = resume_res {
+        // Clear GSP MAILBOX0/MAILBOX1 so a boot-arg DMA address left by a failed resume
+        // can never be mistaken for a fresh LIBOS_INTERRUPT_PROCESSOR_SUSPENDED ack.
+        let clear_res = io
+            .write32(gsp.reg_base + flcn_off::MAILBOX0, 0)
+            .and_then(|()| io.write32(gsp.reg_base + flcn_off::MAILBOX1, 0));
+        if let Err(clear_err) = clear_res {
+            return Err(if clear_err == err {
+                NvStatus(0x40)
+            } else {
+                clear_err
+            });
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -986,18 +1040,6 @@ pub fn handle_exec_hs_binary_ga102(
     let dmactl = io.read32(gsp.reg_base + flcn_off::DMACTL)?;
     io.write32(gsp.reg_base + flcn_off::DMACTL, dmactl & !1)?;
 
-    dma_transfer_ga102(
-        io,
-        gsp,
-        params.ucode_imem_pa,
-        params.ucode_imem_va,
-        params.ucode_imem_size,
-        params.imem_phys_addr,
-        flcn_off::DMATRFCMD_IMEM_SEC_256B,
-        200_000,
-        &mut delay_us,
-    )?;
-
     let (dmem_cmd, mem_off) = if params.ucode_dmem_va != u32::MAX {
         (
             flcn_off::DMATRFCMD_DMEM_SET_DMTAG_256B,
@@ -1006,46 +1048,64 @@ pub fn handle_exec_hs_binary_ga102(
     } else {
         (flcn_off::DMATRFCMD_DMEM_256B, 0u32)
     };
-    dma_transfer_ga102(
-        io,
-        gsp,
-        params.ucode_dmem_pa,
-        mem_off,
-        params.ucode_dmem_size,
-        params.dmem_phys_addr,
-        dmem_cmd,
-        200_000,
-        &mut delay_us,
-    )?;
+    let exec_res: Result<(), NvStatus> = (|| {
+        dma_transfer_ga102(
+            io,
+            gsp,
+            params.ucode_imem_pa,
+            params.ucode_imem_va,
+            params.ucode_imem_size,
+            params.imem_phys_addr,
+            flcn_off::DMATRFCMD_IMEM_SEC_256B,
+            200_000,
+            &mut delay_us,
+        )?;
+        dma_transfer_ga102(
+            io,
+            gsp,
+            params.ucode_dmem_pa,
+            mem_off,
+            params.ucode_dmem_size,
+            params.dmem_phys_addr,
+            dmem_cmd,
+            200_000,
+            &mut delay_us,
+        )?;
 
-    io.write32(
-        gsp.reg_base2 + flcn_off::BROM_PARAADDR0,
-        params.hs_sig_dmem_addr,
-    )?;
-    io.write32(
-        gsp.reg_base2 + flcn_off::BROM_ENGIDMASK,
-        params.engine_id_mask,
-    )?;
-    io.write32(
-        gsp.reg_base2 + flcn_off::BROM_CURR_UCODE_ID,
-        params.ucode_id & 0xff,
-    )?;
-    io.write32(
-        gsp.reg_base2 + flcn_off::BROM_MOD_SEL,
-        flcn_off::MOD_SEL_RSA3K,
-    )?;
+        io.write32(
+            gsp.reg_base2 + flcn_off::BROM_PARAADDR0,
+            params.hs_sig_dmem_addr,
+        )?;
+        io.write32(
+            gsp.reg_base2 + flcn_off::BROM_ENGIDMASK,
+            params.engine_id_mask,
+        )?;
+        io.write32(
+            gsp.reg_base2 + flcn_off::BROM_CURR_UCODE_ID,
+            params.ucode_id & 0xff,
+        )?;
+        io.write32(
+            gsp.reg_base2 + flcn_off::BROM_MOD_SEL,
+            flcn_off::MOD_SEL_RSA3K,
+        )?;
 
-    io.write32(
-        gsp.reg_base + flcn_off::MAILBOX0,
-        flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
-    )?;
-    io.write32(gsp.reg_base + flcn_off::BOOTVEC, params.ucode_imem_va)?;
-    let halt = start_falcon_cpu_tu102(io, gsp)
-        .and_then(|()| wait_falcon_halt(io, gsp, 200_000, &mut delay_us));
-    if let Err(err) = halt {
-        // Quiesce the core before the caller can release or reuse the image buffer.
-        let _ = reset_falcon_ga102(io, gsp, 200_000, &mut delay_us);
-        return Err(err);
+        io.write32(
+            gsp.reg_base + flcn_off::MAILBOX0,
+            flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
+        )?;
+        io.write32(gsp.reg_base + flcn_off::BOOTVEC, params.ucode_imem_va)?;
+        start_falcon_cpu_tu102(io, gsp)?;
+        wait_falcon_halt(io, gsp, 200_000, &mut delay_us)
+    })();
+    if let Err(err) = exec_res {
+        // Quiesce the DMA engine and core before the caller can release or reuse image backing.
+        return Err(quiesce_falcon_on_error(
+            io,
+            gsp,
+            200_000,
+            &mut delay_us,
+            err,
+        ));
     }
 
     execute_core_resume_ga102(io, libos_args_dma, boot_app_version, delay_us)
@@ -1147,9 +1207,16 @@ pub fn handle_exec_generic_bootloader_ga102(
     if let Err(err) = bl_res {
         // Quiesce the Falcon before restoring `transcfg_reg` so a timed-out or
         // partially started core cannot issue DMA against the restored mapping.
-        let safe_to_restore =
-            !cpu_started || reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).is_ok();
-        if safe_to_restore && let Err(restore_err) = io.write32(transcfg_reg, saved_transcfg) {
+        if cpu_started {
+            if let Err(reset_err) = reset_falcon_ga102(io, gsp, 200_000, &mut delay_us) {
+                return Err(if reset_err == err {
+                    NvStatus(0x40)
+                } else {
+                    reset_err
+                });
+            }
+        }
+        if let Err(restore_err) = io.write32(transcfg_reg, saved_transcfg) {
             return Err(if restore_err == err {
                 NvStatus(0x40)
             } else {
@@ -1891,7 +1958,8 @@ mod tests {
             .expect("transcfg_reg must be restored after reset");
         assert!(start_idx < reset_idx && reset_idx < restore_idx);
 
-        // If quiesce reset fails after STARTCPU + halt timeout, transcfg_reg must NOT be restored.
+        // If quiesce reset fails after STARTCPU + halt timeout, transcfg_reg must NOT be restored
+        // and the reset failure must be surfaced as NvStatus(0x40) instead of being discarded.
         let mut reset_fail_io = MockFalconIo::new();
         reset_fail_io.regs.insert(
             FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
@@ -1917,7 +1985,7 @@ mod tests {
                 0x43,
                 |_| {},
             ),
-            Err(NvStatus(0x65))
+            Err(NvStatus(0x40))
         );
         assert!(rfio.started);
         assert_ne!(rfio.inner.regs[&rfio.transcfg_reg], 0x1234_0002);
@@ -2324,6 +2392,125 @@ mod tests {
         assert_eq!(
             patch_fwsec_frts_image(&mut img, &vbios, &bad_desc, 1, 0x2_ffe0_0000, 0x10_0000),
             Err(NvStatus(0x25))
+        );
+    }
+
+    #[test]
+    fn hs_dma_error_quiesces_surfaces_reset_failure_and_failed_resume_clears_mailbox() {
+        // 1. DMA timeout after transfer submission quiesces Falcon via reset; if that reset fails,
+        //    execute_hs_falcon_ga102 surfaces the reset failure instead of discarding it.
+        struct DmaStallIo {
+            inner: MockFalconIo,
+            dma_submitted: bool,
+            fail_quiesce_reset: bool,
+        }
+        impl RegisterIo for DmaStallIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.dma_submitted
+                    && offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD
+                {
+                    // Never becomes IDLE after transfer submitted.
+                    return Ok(0);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD {
+                    self.dma_submitted = true;
+                }
+                if self.fail_quiesce_reset
+                    && self.dma_submitted
+                    && offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
+                {
+                    return Err(NvStatus(0x55));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let hdr = BooterHeader {
+            os_code_offset: 0,
+            os_code_size: 0x100,
+            os_data_offset: 0x100,
+            os_data_size: 0x100,
+            num_apps: 0,
+            app_code_offset: 0,
+            app_code_size: 0,
+            app_data_offset: 0,
+            app_data_size: 0,
+        };
+        let meta = BooterPatchMeta {
+            fuse_ver: 0,
+            engine_id: 1,
+            ucode_id: 1,
+        };
+        let mut params = HsFalconExecParams::from_booter(0x1_0000_0000, &hdr, &meta, 0x110, 0, 0);
+        params.max_poll_iters = 4;
+
+        let mut stall_ok_reset = DmaStallIo {
+            inner: MockFalconIo::new(),
+            dma_submitted: false,
+            fail_quiesce_reset: false,
+        };
+        assert_eq!(
+            execute_hs_falcon_ga102(&mut stall_ok_reset, FalconRegs::GA102_SEC2, &params, |_| {}),
+            Err(NvStatus(0x65))
+        );
+        let dma_idx = stall_ok_reset
+            .inner
+            .writes
+            .iter()
+            .position(|&(r, _)| r == FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD)
+            .unwrap();
+        assert!(stall_ok_reset.inner.writes[dma_idx + 1..]
+            .iter()
+            .any(
+                |&(r, v)| r == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE && (v & 1) != 0
+            ));
+
+        let mut stall_fail_reset = DmaStallIo {
+            inner: MockFalconIo::new(),
+            dma_submitted: false,
+            fail_quiesce_reset: true,
+        };
+        assert_eq!(
+            execute_hs_falcon_ga102(
+                &mut stall_fail_reset,
+                FalconRegs::GA102_SEC2,
+                &params,
+                |_| {}
+            ),
+            Err(NvStatus(0x55))
+        );
+
+        // 2. Failed resume with bit-31 DMA address (0x1_8000_0000) clears GSP MAILBOX0/1 so a
+        //    subsequent wait_gsp_processor_suspended cannot mistake stale boot-arg data for suspend.
+        let mut resume_io = MockFalconIo::new();
+        // SCRATCH_14 reload done stays 0 -> execute_core_resume_ga102 fails with timeout (0x65).
+        assert_eq!(
+            execute_core_resume_ga102(&mut resume_io, 0x0000_0001_8000_0000, 0x42, |_| {}),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(
+            resume_io.regs[&(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)],
+            0
+        );
+        assert_eq!(
+            resume_io.regs[&(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX1)],
+            0
+        );
+        assert_eq!(
+            wait_gsp_processor_suspended(&mut resume_io, 4, |_| {}),
+            Err(NvStatus(0x65))
+        );
+
+        // 3. wait_gsp_processor_suspended requires exact 0x8000_0000, rejecting arbitrary bit-31 words.
+        resume_io.regs.insert(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+            0x8000_1000,
+        );
+        assert_eq!(
+            wait_gsp_processor_suspended(&mut resume_io, 4, |_| {}),
+            Err(NvStatus(0x65))
         );
     }
 }
