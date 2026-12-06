@@ -3556,10 +3556,18 @@ static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
                 size_t chunk_len = (size_t)(ov_end - ov_start);
                 dma_addr_t addr = sg_dma_address(sg) + (dma_addr_t)seg_rel_off;
 
-                if (for_device)
-                    dma_sync_single_for_device(dm->dev, addr, chunk_len, ctx->dir);
-                else
-                    dma_sync_single_for_cpu(dm->dev, addr, chunk_len, ctx->dir);
+                while (chunk_len) {
+                    size_t room = PAGE_SIZE - (size_t)(ov_start & ~PAGE_MASK);
+                    size_t piece = chunk_len < room ? chunk_len : room;
+
+                    if (for_device)
+                        dma_sync_single_for_device(dm->dev, addr, piece, ctx->dir);
+                    else
+                        dma_sync_single_for_cpu(dm->dev, addr, piece, ctx->dir);
+                    addr += piece;
+                    ov_start += piece;
+                    chunk_len -= piece;
+                }
             }
             seg_off = seg_end;
         }
@@ -3717,9 +3725,12 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
                     .filter_gpu = true,
                     .dir = DMA_BIDIRECTIONAL,
                 };
+                /* CPU only reads the range; do not run a trailing device-direction sync
+                 * because on bounced (SWIOTLB) DMA_BIDIRECTIONAL mappings that copies the
+                 * CPU shadow buffer back over the bounce buffer and can revert concurrent
+                 * GPU writes in the read range. */
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
                 memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
             }
         }
     }
@@ -6811,32 +6822,30 @@ int nv_rs_rmapi_node_init(void)
         } else if (nv_rs_runtime_engines()) {
             /* Claim standard major 195 when stock nvidia.ko is not loaded so NVML/Vulkan
              * userspace sees native device numbers; skip silently on -EBUSY to preserve
-             * Dual-GPU coexistence when stock nvidia.ko owns major 195. Roll back the
-             * control cdev if the GPU range cannot also be registered so we never leave
-             * a split major-195 namespace. */
+             * Dual-GPU coexistence when stock nvidia.ko owns major 195. Reserve both
+             * regions before adding either cdev so a concurrent opener never observes a
+             * partial major-195 namespace. */
             if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1, "nvidiactl") == 0) {
-                cdev_init(&nv_rs_rmapi_ctl_cdev, &nv_rs_rmapi_operations);
-                nv_rs_rmapi_ctl_cdev.owner = THIS_MODULE;
-                if (cdev_add(&nv_rs_rmapi_ctl_cdev, MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1) == 0) {
-                    nv_rs_chrdev_ctl_registered = true;
-                } else {
-                    unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
-                }
-            }
-            if (nv_rs_chrdev_ctl_registered) {
                 if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS, "nvidia") == 0) {
-                    cdev_init(&nv_rs_rmapi_gpu_cdev, &nv_rs_rmapi_gpu_cdev_operations);
-                    nv_rs_rmapi_gpu_cdev.owner = THIS_MODULE;
-                    if (cdev_add(&nv_rs_rmapi_gpu_cdev, MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS) == 0) {
-                        nv_rs_chrdev_gpu_registered = true;
+                    cdev_init(&nv_rs_rmapi_ctl_cdev, &nv_rs_rmapi_operations);
+                    nv_rs_rmapi_ctl_cdev.owner = THIS_MODULE;
+                    if (cdev_add(&nv_rs_rmapi_ctl_cdev, MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1) == 0) {
+                        cdev_init(&nv_rs_rmapi_gpu_cdev, &nv_rs_rmapi_gpu_cdev_operations);
+                        nv_rs_rmapi_gpu_cdev.owner = THIS_MODULE;
+                        if (cdev_add(&nv_rs_rmapi_gpu_cdev, MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS) == 0) {
+                            nv_rs_chrdev_ctl_registered = true;
+                            nv_rs_chrdev_gpu_registered = true;
+                        } else {
+                            cdev_del(&nv_rs_rmapi_ctl_cdev);
+                            unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
+                            unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
+                        }
                     } else {
                         unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
+                        unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                     }
-                }
-                if (!nv_rs_chrdev_gpu_registered) {
-                    cdev_del(&nv_rs_rmapi_ctl_cdev);
+                } else {
                     unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
-                    nv_rs_chrdev_ctl_registered = false;
                 }
             }
             if (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered &&
