@@ -966,16 +966,42 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             self.assertIn('echo "GUEST_PYTHON3_MISSING=1"', no_gpu_script)
             self.assertNotIn("for cand in \\", no_gpu_script)
 
-            # Host prerequisite check fails fast when /usr/bin/python3 is absent.
+            # Host prerequisite check fails fast when /usr/bin/python3 is absent or symlinks
+            # outside guest-visible /usr (e.g. through /etc/alternatives/python3), while
+            # accepting ordinary /usr/bin/python3 -> python3.12 and /usr/bin/python3.12 links.
             empty_usr = root / "empty_usr"
             (empty_usr / "bin").mkdir(parents=True)
             with self.assertRaises(RuntimeError) as ctx_py:
                 harness.require_guest_python3(empty_usr)
             self.assertIn("python3", str(ctx_py.exception))
-            fake_py = empty_usr / "bin/python3"
-            fake_py.write_text("#!/bin/sh\n")
-            fake_py.chmod(0o755)
-            self.assertEqual(harness.require_guest_python3(empty_usr), fake_py)
+
+            # Symlink escaping guest /usr via /etc/alternatives must be rejected even if host target exists.
+            fake_etc = root / "fake_etc_alt_python3"
+            fake_etc.write_text("#!/bin/sh\n")
+            fake_etc.chmod(0o755)
+            (empty_usr / "bin/python3").symlink_to(fake_etc)
+            with self.assertRaises(RuntimeError) as ctx_alt:
+                harness.require_guest_python3(empty_usr)
+            self.assertIn("alternatives", str(ctx_alt.exception))
+            (empty_usr / "bin/python3").unlink()
+
+            # Relative symlink escaping above /usr (../../...) must also be rejected.
+            (empty_usr / "bin/python3").symlink_to("../../fake_etc_alt_python3")
+            with self.assertRaises(RuntimeError):
+                harness.require_guest_python3(empty_usr)
+            (empty_usr / "bin/python3").unlink()
+
+            # Ordinary relative symlink inside /usr (python3 -> python3.12) is accepted.
+            fake_py312 = empty_usr / "bin/python3.12"
+            fake_py312.write_text("#!/bin/sh\n")
+            fake_py312.chmod(0o755)
+            (empty_usr / "bin/python3").symlink_to("python3.12")
+            self.assertEqual(harness.require_guest_python3(empty_usr), fake_py312.resolve())
+
+            # Absolute guest-/usr symlink (/usr/bin/python3.12) is also accepted.
+            (empty_usr / "bin/python3").unlink()
+            (empty_usr / "bin/python3").symlink_to("/usr/bin/python3.12")
+            self.assertEqual(harness.require_guest_python3(empty_usr), fake_py312.resolve())
 
     def test_embedded_helpers_future_annotations_and_no_numeric_pid_kill_fallback(self) -> None:
         self.assertTrue(

@@ -2351,21 +2351,75 @@ def build_qemu_supervisor_cmd(
     return [*timeout_prefix, *qemu_args]
 
 
+def _resolve_within_guest_usr(host_usr: Path, rel_path: str, max_hops: int = 40) -> Path | None:
+    """Resolve `rel_path` strictly inside `host_usr` (mounted at `/usr` in the guest).
+
+    Follows symlinks component-by-component and rejects any link that escapes
+    guest `/usr` (for example `/etc/alternatives/python3` or `../../etc/...`),
+    because the guest mounts only host `/usr` and has an isolated `/etc`.
+    """
+    root = host_usr.resolve()
+    cur = root
+    queue = [p for p in rel_path.split("/") if p and p != "."]
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == root:
+                return None
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > max_hops:
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            if target.startswith("/"):
+                parts = [p for p in target.split("/") if p and p != "."]
+                if not parts or parts[0] != "usr":
+                    return None
+                cur = root
+                queue = parts[1:] + queue
+            else:
+                parts = [p for p in target.split("/") if p and p != "."]
+                queue = parts + queue
+        else:
+            cur = nxt
+    try:
+        final_st = os.lstat(cur)
+    except OSError:
+        return None
+    if not stat.S_ISREG(final_st.st_mode) or not os.access(cur, os.X_OK):
+        return None
+    return cur
+
+
 def require_guest_python3(host_usr: Path = Path("/usr")) -> Path:
-    """Ensure guest `python3` is available via the read-only host `/usr` 9p mount.
+    """Ensure guest `python3` resolves cleanly inside the host `/usr` 9p mount.
 
     Guest NVIDIA Vulkan ICD manifest discovery (suffixed manifests, ELF/arch
     compatibility via `ctypes.CDLL`, and `/lib*` -> `/usr/lib*` path translation)
     and the no-GPU ICD load check both rely on guest `python3`. Fail fast before
-    binding VFIO or launching QEMU when it is absent.
+    binding VFIO or launching QEMU when it is absent or symlinks outside `/usr`.
     """
     for rel in ("bin/python3", "sbin/python3"):
-        cand = host_usr / rel
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+        resolved = _resolve_within_guest_usr(host_usr, rel)
+        if resolved is not None:
+            return resolved
     raise RuntimeError(
-        f"Guest requires executable python3 under {host_usr}/bin or {host_usr}/sbin "
-        "(mounted read-only at /usr inside the VM) for NVIDIA Vulkan ICD discovery."
+        f"Guest requires executable python3 resolving strictly inside {host_usr} "
+        "(mounted read-only at /usr inside the VM; symlinks through /etc/alternatives "
+        "are not visible in the guest) for NVIDIA Vulkan ICD discovery."
     )
 
 
