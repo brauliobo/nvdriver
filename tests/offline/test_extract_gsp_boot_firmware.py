@@ -307,6 +307,19 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
             self.assertEqual(out_ga106.read_bytes(), prev)
             self.assertEqual(list(root.glob("*.tmp")), [])
 
+    def test_rm_object_rejects_missing_sec2_bootloader_symbols(self) -> None:
+        blob, _expected = _make_bindata_pvt_elf64("ga102")
+        syms = extractor._parse_elf_symbols(blob)
+        for missing_sym in (
+            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data",
+            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data",
+        ):
+            incomplete = dict(syms)
+            incomplete.pop(missing_sym)
+            with self.assertRaises(SystemExit) as ctx:
+                extractor.build_pack_from_object(blob, incomplete, "ga102")
+            self.assertIn("Sec2GenericBl", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

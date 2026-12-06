@@ -400,15 +400,16 @@ def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -
 
     bl_desc_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data"
     bl_img_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data"
-    if bl_desc_sym in syms and bl_img_sym in syms:
-        bl_desc_stor = bl_desc_sym[:-5] + "_storage_pvt"
-        bl_desc = (
-            _decode_object_symbol(syms, bl_desc_sym, "UCODE_DESC")
-            if bl_desc_stor in syms
-            else syms[bl_desc_sym]
-        )
-        sections.append((30, bl_desc))
-        sections.append((31, _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")))
+    if bl_desc_sym not in syms or bl_img_sym not in syms:
+        raise SystemExit(f"missing Sec2GenericBl bindata symbols ({bl_desc_sym}, {bl_img_sym})")
+    bl_desc_stor = bl_desc_sym[:-5] + "_storage_pvt"
+    bl_desc = (
+        _decode_object_symbol(syms, bl_desc_sym, "UCODE_DESC")
+        if bl_desc_stor in syms
+        else syms[bl_desc_sym]
+    )
+    sections.append((30, bl_desc))
+    sections.append((31, _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")))
 
     digest = hashlib.sha256(blob).digest()
     return _assemble_pack(chip_id, sections, digest)
