@@ -676,7 +676,7 @@ pub(crate) fn run(
     if (!mastering_quiesced || !flush_restored) && result == RESULT_PASS {
         result = RESULT_TEARDOWN;
     }
-    if mastering_quiesced && (flush_restored || !master_was_on) {
+    if mastering_quiesced && flush_restored {
         let _ = dma.unmap(&flush_backing, &flush_mapping);
         let _ = dma.release(&flush_backing);
         let _ = dma.close_in_place();
