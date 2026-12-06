@@ -386,6 +386,7 @@ pub struct SysmemGspQueue {
     pub statq_rx_hdr_off: usize,
     pub statq_swap_rx: bool,
     pub statq_linked: bool,
+    pub cmdq_inited: bool,
     pub tx_write_ptr: u32,
     pub tx_read_ptr: u32,
     pub rx_write_ptr: u32,
@@ -411,6 +412,7 @@ impl SysmemGspQueue {
             statq_rx_hdr_off: MSGQ_RX_HDR_OFF,
             statq_swap_rx: true,
             statq_linked: false,
+            cmdq_inited: false,
             tx_write_ptr: 0,
             tx_read_ptr: 0,
             rx_write_ptr: 0,
@@ -523,8 +525,8 @@ impl SysmemGspQueue {
     /// `NV_PGSP_QUEUE_HEAD(0) = 0`, matching `msgqTxCreate` (`msgq.c:80`).
     ///
     /// Performs the device head reset MMIO write before committing zeroed host state or clearing
-    /// quarantine flags so a failed reset leaves `tx_broken`, `rx_broken`, cursors, and stale-reply
-    /// tracking unchanged.
+    /// quarantine flags. If the reset write fails, TX is quarantined (`tx_broken = true`) because
+    /// the write may still have reached the device while host cursors remain at their prior values.
     pub fn init_cmdq_620(
         &mut self,
         shared_mem: &mut [u8],
@@ -533,7 +535,10 @@ impl SysmemGspQueue {
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        io.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
+        if let Err(e) = io.write32(NV_PGSP_QUEUE_HEAD_0, 0) {
+            self.tx_broken = true;
+            return Err(e);
+        }
         zero_bytes_novec(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
         // `msgqTxHeader` v2.0 (`msgq_priv.h:82`):
         //   +0x00: u16 versionMajor = 2
@@ -558,6 +563,7 @@ impl SysmemGspQueue {
         self.gmc_seq = 0;
         self.statq_linked = false;
         self.statq_swap_rx = false;
+        self.cmdq_inited = true;
         self.tx_broken = false;
         self.rx_broken = false;
         self.reset_stale_replies();
@@ -565,7 +571,8 @@ impl SysmemGspQueue {
     }
 
     /// Attempts to link to GSP's v2.0 status queue header at `statq + 0x00` (`msgqRxLink`),
-    /// writing `NV_PGSP_MSGQ_TAIL(0) = 0` once valid.
+    /// writing `NV_PGSP_MSGQ_TAIL(0) = 0` once valid. An already-established healthy link is
+    /// preserved without rewinding cursors or rewriting the device tail.
     pub fn try_link_statq_620(
         &mut self,
         shared_mem: &[u8],
@@ -573,6 +580,9 @@ impl SysmemGspQueue {
     ) -> Result<bool, NvStatus> {
         if self.rx_broken {
             return Err(NvStatus(0x2f));
+        }
+        if self.statq_linked {
+            return Ok(true);
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -751,7 +761,7 @@ impl SysmemGspQueue {
         nvdm_payload: &[u8],
         mut sync_write_range: impl FnMut(usize, usize),
     ) -> Result<(), (NvStatus, bool)> {
-        if self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
@@ -996,7 +1006,7 @@ impl SysmemGspQueue {
         max_rpc_bytes: usize,
         mut sync_write_range: impl FnMut(usize, usize),
     ) -> Result<(u32, u32), (NvStatus, bool)> {
-        if self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
@@ -1321,6 +1331,7 @@ impl SysmemGspQueue {
         self.rx_seq = 0;
         self.statq_linked = false;
         self.statq_swap_rx = true;
+        self.cmdq_inited = true;
         self.tx_broken = false;
         self.rx_broken = false;
         self.reset_stale_replies();
@@ -1330,6 +1341,9 @@ impl SysmemGspQueue {
     pub fn try_link_statq(&mut self, shared_mem: &[u8]) -> Result<bool, NvStatus> {
         if self.rx_broken {
             return Err(NvStatus(0x2f));
+        }
+        if self.statq_linked {
+            return Ok(true);
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1393,7 +1407,7 @@ impl SysmemGspQueue {
         mut ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
         mut sync_write: impl FnMut(),
     ) -> Result<u32, (NvStatus, bool)> {
-        if self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
@@ -1466,7 +1480,7 @@ impl SysmemGspQueue {
         mut ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
         mut sync_write: impl FnMut(),
     ) -> Result<(u32, u32), (NvStatus, bool)> {
-        if self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
@@ -1613,10 +1627,7 @@ impl SysmemGspQueue {
             self.rx_broken = true;
             return Err(NvStatus(0x2f));
         };
-        if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len)
-            || total > frame_bytes
-            || total.div_ceil(MSG_PAGE_BYTES) as u32 != elem_count
-        {
+        if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) || total > frame_bytes {
             self.rx_broken = true;
             return Err(NvStatus(0x2f));
         }
@@ -4470,6 +4481,7 @@ mod tests {
         // Once the device head reset write succeeds, state is zeroed and quarantine is cleared.
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
         assert_eq!(io.cmd_head, 0);
+        assert!(q.cmdq_inited);
         assert!(!q.tx_broken);
         assert!(!q.rx_broken);
         assert_eq!(q.tx_write_ptr, 0);
@@ -4481,6 +4493,71 @@ mod tests {
         assert_eq!(q.gmc_seq, 0);
         assert!(!q.statq_linked);
         assert!(!q.consume_stale_reply(&RpcHeader::request(func::CONTINUATION_RECORD, 0, 8, 0), 0));
+
+        // Failed init_cmdq_620 on a previously healthy queue must quarantine TX so stale cursors
+        // cannot be published after an uncertain head reset.
+        q.send_nvdm_620(
+            &mut shared,
+            &mut scratch,
+            &mut io,
+            NVDM_TYPE_RM_RPC,
+            &[0xdd; 16],
+            || {},
+        )
+        .unwrap();
+        assert_eq!(q.tx_write_ptr, 1);
+        io.fail_head_write = true;
+        assert_eq!(q.init_cmdq_620(&mut shared, &mut io), Err(NvStatus(0x40)));
+        assert!(q.tx_broken);
+        assert_eq!(q.tx_write_ptr, 1);
+        io.fail_head_write = false;
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[0xee; 16],
+                || {},
+            ),
+            Err(NvStatus(0x40))
+        );
+
+        // Fresh uninitialized queue must refuse R620 sends until init_cmdq_620 succeeds, and
+        // repeated try_link_statq_620 on a healthy linked queue must preserve RX cursors.
+        let mut fresh = SysmemGspQueue::new();
+        assert!(!fresh.cmdq_inited);
+        assert_eq!(
+            fresh.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[0x11; 8],
+                || {},
+            ),
+            Err(NvStatus(0x40))
+        );
+        fresh.init_cmdq_620(&mut shared, &mut io).unwrap();
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, MSGQ_VERSION_MAJOR_620);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 12,
+            ((GSP_STATQ_BYTES_620 - MSGQ_ENTRY_OFF) / MSG_PAGE_BYTES) as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert_eq!(fresh.try_link_statq_620(&shared, &mut io), Ok(true));
+        fresh.rx_read_ptr = 7;
+        fresh.rx_write_ptr = 9;
+        assert_eq!(fresh.try_link_statq_620(&shared, &mut io), Ok(true));
+        assert_eq!(fresh.rx_read_ptr, 7);
+        assert_eq!(fresh.rx_write_ptr, 9);
     }
 
     #[test]
@@ -4540,14 +4617,48 @@ mod tests {
             Err((NvStatus(0x40), false))
         );
 
-        // 2. 2-page pending frame whose declared RpcHeader.length only spans 1 page (inconsistent
-        //    with elem_count=2) + 1-page scratch also fails closed immediately.
+        // 2a. Valid 2-page pending frame carrying a 32-byte RPC header (extra reserved element
+        //     page, allowed by stock/ga10x_gsp) stays retryable on 1-page scratch and succeeds
+        //     once 2-page scratch is supplied, advancing rx_read_ptr by elem_count (2).
+        let (mut shared_extra_page, mut q_extra_page) = setup_queue();
+        let rpc_small = RpcHeader::request(0x4c, 0, 7, 0);
+        let mut packed_small = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let (small_len, small_elems) = pack_message(&mut packed_small, 7, &rpc_small, &[]).unwrap();
+        assert_eq!(small_elems, 1);
+        // Reserve 2 element pages for the 1-page message (+0x28 = elem_count, +0x20 = checksum).
+        wr_u32_le(&mut packed_small, 0x28, 2);
+        let old_csum = rd_u32_le(&packed_small, 0x20);
+        wr_u32_le(&mut packed_small, 0x20, old_csum ^ 1 ^ 2);
+        let _ = small_len;
+        shared_extra_page[stat0..stat0 + 2 * MSG_PAGE_BYTES].copy_from_slice(&packed_small);
+        assert_eq!(
+            q_extra_page.recv_one_580(&mut shared_extra_page, &mut one_page, || {}, |_| {}),
+            Err(NV_ERR_BUFFER_TOO_SMALL)
+        );
+        assert!(!q_extra_page.rx_broken);
+        let mut two_pages_ok = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let mut rx_synced = 0usize;
+        let received = q_extra_page
+            .recv_one_580(
+                &mut shared_extra_page,
+                &mut two_pages_ok,
+                || {},
+                |_| rx_synced += 1,
+            )
+            .unwrap()
+            .expect("extra-page R580 reply must succeed");
+        assert_eq!(received.1.function, 0x4c);
+        assert_eq!(q_extra_page.rx_read_ptr, 2);
+        assert_eq!(rx_synced, 1);
+
+        // 2b. 2-page pending frame whose declared RpcHeader.length exceeds its 2 reserved pages
+        //     (total > frame_bytes) + 1-page scratch fails closed immediately.
         let (mut shared_bad_len, mut q_bad_len) = setup_queue();
         shared_bad_len[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
         wr_u32_le(
             &mut shared_bad_len,
             stat0 + MSG_ELEM_HEADER_BYTES + 8,
-            RPC_HEADER_BYTES as u32,
+            (2 * MSG_PAGE_BYTES) as u32,
         );
         assert_eq!(
             q_bad_len.recv_one_580(&mut shared_bad_len, &mut one_page, || {}, |_| {}),
