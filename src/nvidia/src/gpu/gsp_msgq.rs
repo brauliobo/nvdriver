@@ -1,0 +1,3005 @@
+//! NVIDIA 620.73.04 (`msgq` v2.0 + MCTP/NVDM + GMCAPI) and 580.178.04 (`SWAP_RX`)
+//! GSP-RM sysmem shared-memory message queue, `RMARGS` (`GSP_ARGUMENTS_CACHED`),
+//! `LIBOS_ARGS` (`LibosMemoryRegionInitArgument[]`), `GSP_SET_SYSTEM_INFO`, and
+//! GSP CPU sequencer core ops.
+//!
+//! Wire layouts match NVIDIA open-gpu-kernel-modules 620.73.04 (MIT) `src/nvidia/`:
+//! - `src/libraries/msgq/msgq.c` & `inc/libraries/msgq/msgq_priv.h` (`msgq` v2.0)
+//! - `src/kernel/gpu/gsp/message_queue_cpu.c` & `inc/kernel/gpu/gsp/message_queue_priv.h`
+//! - `inc/kernel/gpu/gsp/gsp_init_args.h` (`sizeof(GSP_ARGUMENTS_CACHED) == 200`)
+//! - `src/kernel/gpu/gsp/kernel_gsp.c` (`_setupLogBufferBaremetal`, `kgspSetupLibosInitArgs_IMPL`)
+
+use crate::gpu::gsp_boot::{
+    program_libos_boot_args_addr, LibosMemoryRegionInitArgument, LibosMemoryRegionKind,
+    LibosMemoryRegionLoc,
+};
+use crate::gpu::gsp_hs_falcon::{
+    flcn_off, reset_falcon_ga102, start_falcon_cpu_tu102, wait_falcon_halt, FalconRegs,
+    HsFalconExecError,
+};
+use crate::gpu::gsp_rpc::{
+    func, mctp_create_nvdm_header, mctp_create_transport_header, mctp_header_version,
+    nvdm_header_type, nvdm_header_vendor_id, pack_message, unpack_message, ContinuationSplitter,
+    RpcHeader, MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MAGIC_SEEN, MCTP_MSG_HEADER_VENDOR_ID_NV,
+    MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI,
+    NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_HEAD_0, NV_PGSP_MSGQ_TAIL_0,
+    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+};
+use crate::gpu::gsp_sequencer::opcode;
+use crate::gpu::nvkv::{GmcApiHeader, GMCAPI_HEADER_BYTES};
+use crate::gpu::registers::RegisterIo;
+use nv_rs_abi::NvStatus;
+
+/// Default command queue bytes (`0x40000` = 256 KiB = 1 header page + 63 message pages).
+pub const GSP_CMDQ_BYTES: usize = 0x4_0000;
+/// 580.178.04 status queue bytes (`0x40000` = 256 KiB = 1 header page + 63 message pages).
+pub const GSP_STATQ_BYTES: usize = 0x4_0000;
+/// 620.73.04 status queue bytes (`0x80000` = 512 KiB = 1 header page + 127 message pages).
+pub const GSP_STATQ_BYTES_620: usize = 0x8_0000;
+/// Shared queue page-table size (`0x1000` = 4 KiB, holds up to 512 64-bit page addresses).
+pub const GSP_QUEUE_PT_BYTES: usize = 0x1000;
+/// Total shared queue buffer size for 580 (`0x81000` = 516 KiB = 129 pages).
+pub const GSP_SHARED_QUEUE_BYTES: usize = GSP_QUEUE_PT_BYTES + GSP_CMDQ_BYTES + GSP_STATQ_BYTES;
+/// Total shared queue buffer size for 620 (`0xc1000` = 772 KiB = 193 pages).
+pub const GSP_SHARED_QUEUE_BYTES_620: usize =
+    GSP_QUEUE_PT_BYTES + GSP_CMDQ_BYTES + GSP_STATQ_BYTES_620;
+/// Total 4 KiB pages in the 620 shared queue (`1 + 64 + 128 = 193`).
+pub const GSP_SHARED_QUEUE_PAGES_620: u32 = (GSP_SHARED_QUEUE_BYTES_620 / MSG_PAGE_BYTES) as u32;
+/// Offset of `cmdq` inside the shared queue buffer (`0x1000`).
+pub const GSP_CMDQ_OFFSET: usize = GSP_QUEUE_PT_BYTES;
+/// Offset of `statq` inside the shared queue buffer (`0x41000`).
+pub const GSP_STATQ_OFFSET: usize = GSP_QUEUE_PT_BYTES + GSP_CMDQ_BYTES;
+
+/// `msgq` v2.0 header version (620.73.04 `msgq_priv.h`).
+pub const MSGQ_VERSION_MAJOR_620: u16 = 2;
+pub const MSGQ_VERSION_MINOR_620: u16 = 0;
+
+/// 580 `msgqTxHeader.flags` bit 0 (`MSGQ_FLAGS_SWAP_RX = 1`).
+pub const MSGQ_FLAGS_SWAP_RX: u32 = 1;
+pub const MSGQ_RX_HDR_OFF: usize = 0x20;
+pub const MSGQ_ENTRY_OFF: usize = 0x1000;
+pub const MSGQ_MSG_COUNT: u32 = ((GSP_CMDQ_BYTES - MSGQ_ENTRY_OFF) / MSG_PAGE_BYTES) as u32;
+pub const MSGQ_STATQ_MSG_COUNT_620: u32 =
+    ((GSP_STATQ_BYTES_620 - MSGQ_ENTRY_OFF) / MSG_PAGE_BYTES) as u32;
+
+/// Maximum `mctpPayloadSize` in 620.73.04 (`queueElementSizeMax = 16 * 4 KiB = 64 KiB`).
+pub const GSP_QUEUE_ELEM_SIZE_MAX_620: usize = 16 * MSG_PAGE_BYTES;
+
+/// `GSP_ARGUMENTS_MAGIC_VALUE` (`' ' << 24 | 'P' << 16 | 'S' << 8 | 'G'`).
+pub const GSP_ARGUMENTS_MAGIC_VALUE: u32 = 0x2050_5347;
+/// Exact `sizeof(GSP_ARGUMENTS_CACHED)` in 620.73.04 (`gsp_init_args.h`).
+pub const GSP_ARGUMENTS_CACHED_BYTES_620: usize = 200;
+pub const GSP_ARGUMENTS_FLAG_STACK_IN_DMEM: u64 = 0x02;
+
+/// Exact 580 `rpcGspSetSystemInfo_v17_00` payload size (`0x3a8` = 936 bytes).
+pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
+/// Exact 580 `rpcGetGspStaticInfo_v14_00` (`0x41`) payload size (`0x700` = 1792 bytes).
+pub const GSP_STATIC_INFO_BYTES: usize = 0x700;
+/// Default LIBOS log buffer size (64 KiB).
+pub const LIBOS_LOG_BUFFER_BYTES: usize = 0x1_0000;
+/// 580 LIBOS3 `LOGINIT` buffer size (`4 KiB`).
+pub const LIBOS3_LOGINIT_BYTES: usize = 0x1000;
+/// 620 LIBOS3 `LOGROOT` / `LOGRMON` buffer size (`4 KiB`).
+pub const LIBOS3_SMALL_LOG_BYTES: usize = 0x1000;
+/// 620 `GSP_OOM_REPORT_BUFFER_SIZE` (`16 KiB`, `gsp_oom_report.h`).
+pub const GSP_OOM_REPORT_BYTES: usize = 0x4000;
+/// 620 `rmStateMonitorBuffer` size (`4 KiB`, `kernel_gsp.c:5240`).
+pub const RM_STATE_MONITOR_BYTES: usize = 0x1000;
+
+/// Parsed subset of 580.178.04 `GspStaticConfigInfo` (`0x700` bytes from `GET_GSP_STATIC_INFO = 0x41`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspStaticInfo {
+    pub gpu_uuid: [u8; 16],
+    pub gpu_name: [u8; 64],
+    pub gpu_short_name: [u8; 64],
+    pub chip_sub_rev: u8,
+    pub internal_client: u32,
+    pub internal_subdevice: u32,
+}
+
+impl GspStaticInfo {
+    pub const fn empty() -> Self {
+        Self {
+            gpu_uuid: [0; 16],
+            gpu_name: [0; 64],
+            gpu_short_name: [0; 64],
+            chip_sub_rev: 0,
+            internal_client: 0,
+            internal_subdevice: 0,
+        }
+    }
+
+    pub fn parse_into(buf: &[u8], out: &mut Self) -> bool {
+        if buf.len() < GSP_STATIC_INFO_BYTES {
+            return false;
+        }
+        copy_bytes_novec(&mut out.gpu_uuid, &buf[0x24..0x34]);
+        copy_bytes_novec(&mut out.gpu_name, &buf[0x56c..0x5ac]);
+        copy_bytes_novec(&mut out.gpu_short_name, &buf[0x5ac..0x5ec]);
+        out.chip_sub_rev = 0;
+        out.internal_client = rd_u32_le(buf, 0x6c0);
+        out.internal_subdevice = rd_u32_le(buf, 0x6c8);
+        true
+    }
+
+    pub fn parse(buf: &[u8]) -> Option<Self> {
+        let mut info = Self::empty();
+        if Self::parse_into(buf, &mut info) {
+            Some(info)
+        } else {
+            None
+        }
+    }
+}
+
+/// Classification of an RM ioctl escape when a live GSP-RM session is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspEscapeRoute {
+    LocalOnly,
+    ForwardGsp,
+    FreeRootBoth,
+}
+
+/// Decides whether an RM ioctl escape stays in CPU-RM (`ControlNode`) or forwards to GSP-RM.
+pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
+    match escape {
+        0x29 if top.len() >= 0x10 => {
+            let client = rd_u32_le(top, 0);
+            let object = rd_u32_le(top, 8);
+            if client != 0 && object == client {
+                GspEscapeRoute::FreeRootBoth
+            } else {
+                GspEscapeRoute::ForwardGsp
+            }
+        }
+        0x2a if top.len() >= 0x20 => {
+            let cmd = rd_u32_le(top, 8);
+            let cls = cmd >> 16;
+            // In R620 (`g_subdevice_nvoc.c`), `0x20800110` (`GPU_GET_NAME_STRING`),
+            // `0x20800111` (`GPU_GET_SHORT_NAME_STRING`), `0x20801701` (`MC_GET_ARCH_INFO`),
+            // and `0x20801303` (`FB_GET_INFO_V2`) lack `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (`0x40`)
+            // and are serviced locally in CPU-RM from cached GSP static config and BAR/PCI facts (`resource.c:264`).
+            // `0x00da` (`NV_SEMAPHORE_SURFACE`), `0x00de` (`RM_USER_SHARED_DATA`), and
+            // `0x00fe` (`NV_MEMORY_MAPPER`) are CPU-RM-only objects.
+            if cls == 0x0000
+                || cls == 0x00da
+                || cls == 0x00de
+                || cls == 0x00fe
+                || cls == 0xcb33
+                || matches!(
+                    cmd,
+                    0x2080_0110 | 0x2080_0111 | 0x2080_1701 | 0x2080_1303 | 0x2080_3d07
+                )
+            {
+                GspEscapeRoute::LocalOnly
+            } else {
+                GspEscapeRoute::ForwardGsp
+            }
+        }
+        0x2b if top.len() >= 0x20 => {
+            let class = rd_u32_le(top, 12);
+            if matches!(
+                class,
+                0x0000
+                    | 0x0041
+                    | 0xcb33
+                    | 0x00da
+                    | 0x00de
+                    | 0x00fe
+                    | 0x003e
+                    | 0x003f
+                    | 0x0040
+                    | 0x0070
+                    | 0x0071
+                    | 0x50a0
+            ) {
+                GspEscapeRoute::LocalOnly
+            } else {
+                GspEscapeRoute::ForwardGsp
+            }
+        }
+        0x34 if top.len() >= 0x1c => GspEscapeRoute::ForwardGsp,
+        0x41 if top.len() >= 0x38 => GspEscapeRoute::ForwardGsp,
+        // Bare-metal GSP-RM uses split VAS management (`memNeedRpcAlloc == false`):
+        // 0x57 (`MAP_MEMORY_DMA`) and 0x58 (`UNMAP_MEMORY_DMA`) run locally in CPU-RM.
+        0x57 | 0x58 => GspEscapeRoute::LocalOnly,
+        _ => GspEscapeRoute::LocalOnly,
+    }
+}
+
+/// Computes the userspace parameter `(address, length)` to copy in `nv_rs_rmapi_prepare`.
+pub fn gsp_prepare_params_range(
+    escape: u32,
+    top: &[u8],
+    max_params: usize,
+) -> Result<Option<(u64, usize)>, NvStatus> {
+    if classify_gsp_escape(escape, top) != GspEscapeRoute::ForwardGsp {
+        return Ok(None);
+    }
+    match escape {
+        0x2a if top.len() >= 0x20 => {
+            let addr = u64::from_le_bytes([
+                top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
+            ]);
+            let len = rd_u32_le(top, 24) as usize;
+            if (len != 0) != (addr != 0) || len > max_params {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            Ok(Some((addr, len)))
+        }
+        0x2b if top.len() >= 0x30 => {
+            let addr = u64::from_le_bytes([
+                top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
+            ]);
+            let len = rd_u32_le(top, 32) as usize;
+            if addr == 0 {
+                if len != 0 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                return Ok(Some((0, 0)));
+            }
+            if len == 0 {
+                return Ok(None);
+            }
+            if len > max_params {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            Ok(Some((addr, len)))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[inline]
+fn rd_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn wr_u16_le(buf: &mut [u8], off: usize, val: u16) {
+    let b = val.to_le_bytes();
+    buf[off] = b[0];
+    buf[off + 1] = b[1];
+}
+
+#[inline]
+fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
+    let b = val.to_le_bytes();
+    buf[off] = b[0];
+    buf[off + 1] = b[1];
+    buf[off + 2] = b[2];
+    buf[off + 3] = b[3];
+}
+
+#[inline]
+fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
+    let b = val.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        buf[off + i] = b[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let w = core::hint::black_box(u64::from_ne_bytes([
+            src[i],
+            src[i + 1],
+            src[i + 2],
+            src[i + 3],
+            src[i + 4],
+            src[i + 5],
+            src[i + 6],
+            src[i + 7],
+        ]));
+        let b = w.to_ne_bytes();
+        dst[i] = b[0];
+        dst[i + 1] = b[1];
+        dst[i + 2] = b[2];
+        dst[i + 3] = b[3];
+        dst[i + 4] = b[4];
+        dst[i + 5] = b[5];
+        dst[i + 6] = b[6];
+        dst[i + 7] = b[7];
+        i += 8;
+    }
+    while i < n {
+        dst[i] = core::hint::black_box(src[i]);
+        i += 1;
+    }
+}
+
+#[inline]
+fn zero_bytes_novec(dst: &mut [u8]) {
+    let n = dst.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let b = core::hint::black_box(0u64).to_ne_bytes();
+        dst[i] = b[0];
+        dst[i + 1] = b[1];
+        dst[i + 2] = b[2];
+        dst[i + 3] = b[3];
+        dst[i + 4] = b[4];
+        dst[i + 5] = b[5];
+        dst[i + 6] = b[6];
+        dst[i + 7] = b[7];
+        i += 8;
+    }
+    while i < n {
+        dst[i] = core::hint::black_box(0);
+        i += 1;
+    }
+}
+
+const MAX_SYSMEM_STALE_REQUESTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaleReplyRecord {
+    active: bool,
+    function: u32,
+    start_seq: u32,
+    next_cont_seq: u32,
+    awaiting_cont: bool,
+}
+
+impl StaleReplyRecord {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            function: 0,
+            start_seq: 0,
+            next_cont_seq: 0,
+            awaiting_cont: false,
+        }
+    }
+}
+
+/// Live sysmem-backed GSP-RM message queue supporting BOTH R620 (`msgq` v2.0 + MCTP+NVDM)
+/// and R580 (`SWAP_RX` = 1) protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysmemGspQueue {
+    pub cmdq_off: usize,
+    pub statq_off: usize,
+    pub cmdq_count: u32,
+    pub statq_count: u32,
+    pub statq_entry_off: usize,
+    pub statq_rx_hdr_off: usize,
+    pub statq_swap_rx: bool,
+    pub statq_linked: bool,
+    pub tx_write_ptr: u32,
+    pub tx_read_ptr: u32,
+    pub rx_write_ptr: u32,
+    pub rx_read_ptr: u32,
+    pub tx_seq: u32,
+    pub rx_seq: u32,
+    pub gmc_seq: u64,
+    pub tx_broken: bool,
+    pub rx_broken: bool,
+    stale_requests: [StaleReplyRecord; MAX_SYSMEM_STALE_REQUESTS],
+    stale_next: usize,
+    evicted_cont_seq: Option<u32>,
+}
+
+impl SysmemGspQueue {
+    pub const fn new() -> Self {
+        Self {
+            cmdq_off: GSP_CMDQ_OFFSET,
+            statq_off: GSP_STATQ_OFFSET,
+            cmdq_count: MSGQ_MSG_COUNT,
+            statq_count: 0,
+            statq_entry_off: MSGQ_ENTRY_OFF,
+            statq_rx_hdr_off: MSGQ_RX_HDR_OFF,
+            statq_swap_rx: true,
+            statq_linked: false,
+            tx_write_ptr: 0,
+            tx_read_ptr: 0,
+            rx_write_ptr: 0,
+            rx_read_ptr: 0,
+            tx_seq: 0,
+            rx_seq: 0,
+            gmc_seq: 0,
+            tx_broken: false,
+            rx_broken: false,
+            stale_requests: [const { StaleReplyRecord::empty() }; MAX_SYSMEM_STALE_REQUESTS],
+            stale_next: 0,
+            evicted_cont_seq: None,
+        }
+    }
+
+    pub fn reset_stale_replies(&mut self) {
+        self.stale_next = 0;
+        self.evicted_cont_seq = None;
+        let mut i = 0usize;
+        while i < MAX_SYSMEM_STALE_REQUESTS {
+            self.stale_requests[i] = StaleReplyRecord::empty();
+            i += 1;
+        }
+    }
+
+    pub fn record_stale_request(
+        &mut self,
+        function: u32,
+        start_seq: u32,
+        next_cont_seq: u32,
+        awaiting_cont: bool,
+    ) {
+        let idx = self.stale_next % MAX_SYSMEM_STALE_REQUESTS;
+        self.stale_requests[idx] = StaleReplyRecord {
+            active: true,
+            function,
+            start_seq,
+            next_cont_seq,
+            awaiting_cont,
+        };
+        self.stale_next = self.stale_next.wrapping_add(1);
+    }
+
+    pub fn consume_stale_reply(&mut self, rpc: &RpcHeader, current_start_seq: u32) -> bool {
+        if rpc.function == func::CONTINUATION_RECORD {
+            for s in self.stale_requests.iter_mut() {
+                if s.active && s.awaiting_cont && rpc.sequence == s.next_cont_seq {
+                    s.next_cont_seq = s.next_cont_seq.wrapping_add(1);
+                    return true;
+                }
+            }
+            if self.evicted_cont_seq == Some(rpc.sequence) {
+                self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+                return true;
+            }
+            return false;
+        }
+        for s in self.stale_requests.iter_mut() {
+            if s.active && s.awaiting_cont {
+                s.active = false;
+            }
+        }
+        for s in self.stale_requests.iter_mut() {
+            if s.active
+                && !s.awaiting_cont
+                && s.function == rpc.function
+                && s.start_seq == rpc.sequence
+            {
+                s.awaiting_cont = true;
+                s.next_cont_seq = s.start_seq.wrapping_add(1);
+                self.evicted_cont_seq = None;
+                return true;
+            }
+        }
+        let behind = current_start_seq.wrapping_sub(rpc.sequence);
+        if behind != 0 && behind < 0x8000_0000 {
+            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+            return true;
+        }
+        self.evicted_cont_seq = None;
+        false
+    }
+
+    // ------------------------------------------------------------------------
+    // R620 (`msgq` v2.0 + BAR0 head/tail registers + MCTP/NVDM)
+    // ------------------------------------------------------------------------
+
+    /// Initializes `cmdq`'s 32-byte `msgqTxHeader` v2.0 in `shared_mem` and writes
+    /// `NV_PGSP_QUEUE_HEAD(0) = 0`, matching `msgqTxCreate` (`msgq.c:80`).
+    pub fn init_cmdq_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        io: &mut impl RegisterIo,
+    ) -> Result<(), NvStatus> {
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        zero_bytes_novec(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
+        // `msgqTxHeader` v2.0 (`msgq_priv.h:82`):
+        //   +0x00: u16 versionMajor = 2
+        //   +0x02: u16 versionMinor = 0
+        //   +0x04: u32 size = 0x40000
+        //   +0x08: u32 msgSize = 0x1000
+        //   +0x0c: u32 msgCount = 63
+        //   +0x10: u32 entryOff = 0x1000
+        //   +0x14..+0x20: reserved[3] = 0
+        wr_u16_le(shared_mem, self.cmdq_off, MSGQ_VERSION_MAJOR_620);
+        wr_u16_le(shared_mem, self.cmdq_off + 0x02, MSGQ_VERSION_MINOR_620);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x04, GSP_CMDQ_BYTES as u32);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x08, MSG_PAGE_BYTES as u32);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x0c, self.cmdq_count);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x10, MSGQ_ENTRY_OFF as u32);
+        self.tx_write_ptr = 0;
+        self.tx_read_ptr = 0;
+        self.rx_write_ptr = 0;
+        self.rx_read_ptr = 0;
+        self.tx_seq = 0;
+        self.rx_seq = 0;
+        self.gmc_seq = 0;
+        self.statq_linked = false;
+        self.statq_swap_rx = false;
+        self.tx_broken = false;
+        self.rx_broken = false;
+        self.reset_stale_replies();
+        io.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
+        Ok(())
+    }
+
+    /// Attempts to link to GSP's v2.0 status queue header at `statq + 0x00` (`msgqRxLink`),
+    /// writing `NV_PGSP_MSGQ_TAIL(0) = 0` once valid.
+    pub fn try_link_statq_620(
+        &mut self,
+        shared_mem: &[u8],
+        io: &mut impl RegisterIo,
+    ) -> Result<bool, NvStatus> {
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let base = self.statq_off;
+        let ver_maj = rd_u16_le(shared_mem, base);
+        let size = rd_u32_le(shared_mem, base + 0x04);
+        let msg_size = rd_u32_le(shared_mem, base + 0x08);
+        let msg_count = rd_u32_le(shared_mem, base + 0x0c);
+        let entry_off = rd_u32_le(shared_mem, base + 0x10) as usize;
+        if size == 0 || msg_size == 0 || msg_count == 0 {
+            return Ok(false);
+        }
+        if ver_maj != MSGQ_VERSION_MAJOR_620
+            || msg_size as usize != MSG_PAGE_BYTES
+            || (size as usize) > GSP_STATQ_BYTES_620
+            || (size as usize) < MSG_PAGE_BYTES
+            || entry_off < 32
+            || (entry_off & 3) != 0
+            || entry_off > (size as usize) - MSG_PAGE_BYTES
+            || msg_count != ((size as usize - entry_off) / MSG_PAGE_BYTES) as u32
+        {
+            return Err(NvStatus(0x25));
+        }
+        self.statq_count = msg_count;
+        self.statq_entry_off = entry_off;
+        self.statq_swap_rx = false;
+        self.statq_linked = true;
+        self.rx_read_ptr = 0;
+        self.rx_write_ptr = 0;
+        self.rx_broken = false;
+        io.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
+        Ok(true)
+    }
+
+    /// Reads `NV_PGSP_QUEUE_TAIL(0)` and returns free slots (`msgqTxGetFreeSpace`, `msgq.c:288`).
+    fn cmdq_free_slots_620(&mut self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+        let mut new_read = io.read32(NV_PGSP_CMDQ_TAIL_0)?;
+        if self.tx_write_ptr.wrapping_sub(new_read) > self.cmdq_count {
+            new_read = self.tx_read_ptr;
+        }
+        self.tx_read_ptr = new_read;
+        let used = self.tx_write_ptr.wrapping_sub(self.tx_read_ptr);
+        let raw_free = self.cmdq_count.saturating_sub(used);
+        if self.cmdq_count == 0 {
+            return Ok(0);
+        }
+        // R620 `msgq` uses free-running `u32` counters with `slot = ptr % cmdq_count`.
+        // When `cmdq_count` does not divide 2^32 (e.g. 63), `slot` jumps across the
+        // `u32` wrap boundary; cap free space to the largest prefix whose mapped
+        // slots are pairwise distinct and do not collide with any unread entry
+        // `[tx_read_ptr..tx_write_ptr)`.
+        if !self.cmdq_count.is_power_of_two()
+            && (self.tx_read_ptr > self.tx_write_ptr
+                || self.tx_write_ptr.checked_add(raw_free).is_none())
+        {
+            let mut safe = 0u32;
+            while safe < raw_free {
+                let w_slot = self.tx_write_ptr.wrapping_add(safe) % self.cmdq_count;
+                let mut collides = false;
+                let mut j = 0u32;
+                while j < used {
+                    let r_slot = self.tx_read_ptr.wrapping_add(j) % self.cmdq_count;
+                    if w_slot == r_slot {
+                        collides = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !collides {
+                    let mut p = 0u32;
+                    while p < safe {
+                        let prev_slot = self.tx_write_ptr.wrapping_add(p) % self.cmdq_count;
+                        if w_slot == prev_slot {
+                            collides = true;
+                            break;
+                        }
+                        p += 1;
+                    }
+                }
+                if collides {
+                    break;
+                }
+                safe += 1;
+            }
+            return Ok(safe);
+        }
+        Ok(raw_free)
+    }
+
+    #[inline(never)]
+    fn advance_past_u32_wrap_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        io: &mut impl RegisterIo,
+        free: u32,
+        sync_write: &mut impl FnMut(),
+    ) -> Result<bool, NvStatus> {
+        if self.cmdq_count.is_power_of_two() || self.tx_write_ptr == 0 {
+            return Ok(false);
+        }
+        let rem_to_wrap = 0u32.wrapping_sub(self.tx_write_ptr);
+        if rem_to_wrap == 0
+            || rem_to_wrap > free
+            || (rem_to_wrap as usize) * MSG_PAGE_BYTES > GSP_QUEUE_ELEM_SIZE_MAX_620
+        {
+            return Ok(false);
+        }
+        let pad_total = (rem_to_wrap as usize - 1) * MSG_PAGE_BYTES + MSG_ELEM_HDR_620_NO_ENC;
+        for i in 0..rem_to_wrap {
+            let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
+            let dst_off = self.cmdq_off + MSGQ_ENTRY_OFF + (slot as usize) * MSG_PAGE_BYTES;
+            zero_bytes_novec(&mut shared_mem[dst_off..dst_off + MSG_PAGE_BYTES]);
+            if i == 0 {
+                wr_u32_le(shared_mem, dst_off, MCTP_MAGIC_SEEN);
+                wr_u32_le(shared_mem, dst_off + 0x04, pad_total as u32);
+                wr_u32_le(
+                    shared_mem,
+                    dst_off + 0x08,
+                    mctp_create_transport_header(1, 1, 0, 0, 0),
+                );
+                wr_u32_le(
+                    shared_mem,
+                    dst_off + 0x0c,
+                    mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+                );
+            }
+        }
+        sync_write();
+        let new_head = self.tx_write_ptr.wrapping_add(rem_to_wrap);
+        io.write32(NV_PGSP_QUEUE_HEAD_0, new_head)?;
+        self.tx_write_ptr = new_head;
+        Ok(true)
+    }
+
+    /// Reads `NV_PGSP_MSGQ_HEAD(0)` and returns available entries (`msgqRxGetReadAvailable`, `msgq.c:403`).
+    fn statq_avail_620(&mut self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+        let mut new_write = io.read32(NV_PGSP_MSGQ_HEAD_0)?;
+        if new_write.wrapping_sub(self.rx_read_ptr) > self.statq_count {
+            if new_write == 0
+                && self.rx_write_ptr.wrapping_sub(self.rx_read_ptr) == self.statq_count
+            {
+                new_write = self.rx_read_ptr;
+            } else {
+                new_write = self.rx_write_ptr;
+            }
+        }
+        self.rx_write_ptr = new_write;
+        Ok(self.rx_write_ptr.wrapping_sub(self.rx_read_ptr))
+    }
+
+    /// Sends one raw NVDM over MCTP frame (`nvdm_type`, `nvdm_payload`) in `shared_mem`,
+    /// syncing only the exact written cmdq slot byte ranges via `sync_write_range`, and
+    /// advances `NV_PGSP_QUEUE_HEAD(0)`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_nvdm_620_ranged(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        io: &mut impl RegisterIo,
+        nvdm_type: u8,
+        nvdm_payload: &[u8],
+        mut sync_write_range: impl FnMut(usize, usize),
+    ) -> Result<(), NvStatus> {
+        if self.tx_broken || self.rx_broken {
+            return Err(NvStatus(0x40));
+        }
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let total = MSG_ELEM_HDR_620_NO_ENC
+            .checked_add(nvdm_payload.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > GSP_QUEUE_ELEM_SIZE_MAX_620 || total > scratch.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let n_elements = total.div_ceil(MSG_PAGE_BYTES) as u32;
+        if n_elements == 0 {
+            return Err(NvStatus(0x1a));
+        }
+        let mut free = self.cmdq_free_slots_620(io)?;
+        if free < n_elements {
+            let cmdq_sync_off = self.cmdq_off + MSGQ_ENTRY_OFF;
+            let cmdq_sync_bytes = (self.cmdq_count as usize) * MSG_PAGE_BYTES;
+            if !self.cmdq_count.is_power_of_two()
+                && self.tx_write_ptr.checked_add(n_elements).is_none()
+                && self.advance_past_u32_wrap_620(shared_mem, io, free, &mut || {
+                    sync_write_range(cmdq_sync_off, cmdq_sync_bytes);
+                })?
+            {
+                free = self.cmdq_free_slots_620(io)?;
+            }
+            if free < n_elements {
+                return Err(NvStatus(0x1a)); // NV_ERR_BUSY_RETRY / INSUFFICIENT_RESOURCES
+            }
+        }
+
+        zero_bytes_novec(&mut scratch[..MSG_ELEM_HDR_620_NO_ENC]);
+        wr_u32_le(scratch, 0x00, MCTP_MAGIC);
+        wr_u32_le(scratch, 0x04, total as u32);
+        wr_u32_le(scratch, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+        wr_u32_le(scratch, 0x0c, mctp_create_nvdm_header(nvdm_type));
+        wr_u32_le(scratch, 0x10, nvdm_payload.len() as u32);
+        wr_u32_le(scratch, 0x14, 0);
+        copy_bytes_novec(&mut scratch[MSG_ELEM_HDR_620_NO_ENC..total], nvdm_payload);
+
+        let first_slot = self.tx_write_ptr % self.cmdq_count;
+        let mut rem = &scratch[..total];
+        for i in 0..n_elements {
+            let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
+            let dst_off = self.cmdq_off + MSGQ_ENTRY_OFF + (slot as usize) * MSG_PAGE_BYTES;
+            let chunk = rem.len().min(MSG_PAGE_BYTES);
+            copy_bytes_novec(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
+            if chunk < MSG_PAGE_BYTES {
+                zero_bytes_novec(&mut shared_mem[dst_off + chunk..dst_off + MSG_PAGE_BYTES]);
+            }
+            rem = &rem[chunk..];
+        }
+        let first_span = n_elements.min(self.cmdq_count - first_slot);
+        let first_off = self.cmdq_off + MSGQ_ENTRY_OFF + (first_slot as usize) * MSG_PAGE_BYTES;
+        sync_write_range(first_off, (first_span as usize) * MSG_PAGE_BYTES);
+        if first_span < n_elements {
+            let wrap_span = n_elements - first_span;
+            sync_write_range(
+                self.cmdq_off + MSGQ_ENTRY_OFF,
+                (wrap_span as usize) * MSG_PAGE_BYTES,
+            );
+        }
+
+        let new_head = self.tx_write_ptr.wrapping_add(n_elements);
+        io.write32(NV_PGSP_QUEUE_HEAD_0, new_head)?;
+        self.tx_write_ptr = new_head;
+        Ok(())
+    }
+
+    /// Sends one raw NVDM over MCTP frame (`nvdm_type`, `nvdm_payload`) in `shared_mem` and
+    /// advances `NV_PGSP_QUEUE_HEAD(0)`. `nvdm_payload` is e.g. `RpcHeader + body` (for `0x25`)
+    /// or `GmcApiHeader + body` (for `0x26`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_nvdm_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        io: &mut impl RegisterIo,
+        nvdm_type: u8,
+        nvdm_payload: &[u8],
+        mut sync_write: impl FnMut(),
+    ) -> Result<(), NvStatus> {
+        let mut synced = false;
+        self.send_nvdm_620_ranged(shared_mem, scratch, io, nvdm_type, nvdm_payload, |_, _| {
+            if !synced {
+                sync_write();
+                synced = true;
+            }
+        })
+    }
+
+    /// Sends one R620 `NVDM_TYPE_RM_RPC` (`0x25`) packet (`RpcHeader + payload`) with
+    /// exact-range DMA syncs.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_one_620_ranged(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        sync_write_range: impl FnMut(usize, usize),
+    ) -> Result<u32, NvStatus> {
+        let total = RPC_HEADER_BYTES
+            .checked_add(payload.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > nvdm_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let seq = self.tx_seq;
+        let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
+        rpc.encode(&mut nvdm_buf[..RPC_HEADER_BYTES])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        copy_bytes_novec(&mut nvdm_buf[RPC_HEADER_BYTES..total], payload);
+        self.send_nvdm_620_ranged(
+            shared_mem,
+            scratch,
+            io,
+            NVDM_TYPE_RM_RPC,
+            &nvdm_buf[..total],
+            sync_write_range,
+        )?;
+        self.tx_seq = seq.wrapping_add(1);
+        Ok(seq)
+    }
+
+    /// Sends one R620 `NVDM_TYPE_RM_RPC` (`0x25`) packet (`RpcHeader + payload`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_one_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        mut sync_write: impl FnMut(),
+    ) -> Result<u32, NvStatus> {
+        self.send_rpc_one_620_ranged(
+            shared_mem,
+            scratch,
+            nvdm_buf,
+            io,
+            function,
+            payload,
+            gfid,
+            |_, _| sync_write(),
+        )
+    }
+
+    /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`) with exact-range DMA syncs.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_fragmented_620_ranged(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        max_rpc_bytes: usize,
+        mut sync_write_range: impl FnMut(usize, usize),
+    ) -> Result<(u32, u32), (NvStatus, bool)> {
+        if self.tx_broken || self.rx_broken {
+            return Err((NvStatus(0x40), false));
+        }
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
+            return Err((NvStatus::INVALID_ARGUMENT, false));
+        }
+        let start_seq = self.tx_seq;
+        let mut count_splitter =
+            ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
+                .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let mut total_pages = 0u32;
+        while let Some((_, chunk)) = count_splitter.next_chunk() {
+            let pkt_total = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + chunk.len();
+            total_pages = total_pages.saturating_add(pkt_total.div_ceil(MSG_PAGE_BYTES) as u32);
+        }
+        if total_pages <= self.cmdq_count {
+            let mut free = self.cmdq_free_slots_620(io).map_err(|e| (e, false))?;
+            if free < total_pages {
+                let cmdq_sync_off = self.cmdq_off + MSGQ_ENTRY_OFF;
+                let cmdq_sync_bytes = (self.cmdq_count as usize) * MSG_PAGE_BYTES;
+                if !self.cmdq_count.is_power_of_two()
+                    && self.tx_write_ptr.checked_add(total_pages).is_none()
+                    && self
+                        .advance_past_u32_wrap_620(shared_mem, io, free, &mut || {
+                            sync_write_range(cmdq_sync_off, cmdq_sync_bytes);
+                        })
+                        .map_err(|e| (e, false))?
+                {
+                    free = self.cmdq_free_slots_620(io).map_err(|e| (e, false))?;
+                }
+                if free < total_pages {
+                    return Err((NvStatus(0x1a), false));
+                }
+            }
+        }
+        let mut splitter =
+            ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
+                .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let mut packets = 0u32;
+        while let Some((hdr, chunk)) = splitter.next_chunk() {
+            if let Err(e) = self.send_rpc_one_620_ranged(
+                shared_mem,
+                scratch,
+                nvdm_buf,
+                io,
+                hdr.function,
+                chunk,
+                gfid,
+                &mut sync_write_range,
+            ) {
+                if packets > 0 {
+                    self.tx_broken = true;
+                    return Err((e, true));
+                }
+                return Err((e, false));
+            }
+            packets += 1;
+        }
+        Ok((start_seq, packets))
+    }
+
+    /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`), fragmenting with
+    /// `CONTINUATION_RECORD` (`0x47`) whenever payload exceeds `max_rpc_bytes`, and reports
+    /// `(status, published)` on error so callers know if fragment 0 already reached the queue.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_fragmented_620_tracked(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        max_rpc_bytes: usize,
+        mut sync_write: impl FnMut(),
+    ) -> Result<(u32, u32), (NvStatus, bool)> {
+        self.send_rpc_fragmented_620_ranged(
+            shared_mem,
+            scratch,
+            nvdm_buf,
+            io,
+            function,
+            payload,
+            gfid,
+            max_rpc_bytes,
+            |_, _| sync_write(),
+        )
+    }
+
+    /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`), fragmenting with
+    /// `CONTINUATION_RECORD` (`0x47`) whenever payload exceeds `max_rpc_bytes`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_rpc_fragmented_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        max_rpc_bytes: usize,
+        sync_write: impl FnMut(),
+    ) -> Result<(u32, u32), NvStatus> {
+        self.send_rpc_fragmented_620_tracked(
+            shared_mem,
+            scratch,
+            nvdm_buf,
+            io,
+            function,
+            payload,
+            gfid,
+            max_rpc_bytes,
+            sync_write,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    /// Sends one R620 `NVDM_TYPE_GMCAPI` (`0x26`) command (`GmcApiHeader + payload`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_gmcapi_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        nvdm_buf: &mut [u8],
+        io: &mut impl RegisterIo,
+        command: u32,
+        payload: &[u8],
+        max_response_size: u32,
+        sync_write: impl FnMut(),
+    ) -> Result<u64, NvStatus> {
+        let total = GMCAPI_HEADER_BYTES
+            .checked_add(payload.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > nvdm_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let seq = self.gmc_seq;
+        let hdr = GmcApiHeader::request(command, payload.len() as u32, seq, max_response_size);
+        hdr.encode(&mut nvdm_buf[..GMCAPI_HEADER_BYTES])?;
+        copy_bytes_novec(&mut nvdm_buf[GMCAPI_HEADER_BYTES..total], payload);
+        self.send_nvdm_620(
+            shared_mem,
+            scratch,
+            io,
+            NVDM_TYPE_GMCAPI,
+            &nvdm_buf[..total],
+            sync_write,
+        )?;
+        self.gmc_seq = seq.wrapping_add(1);
+        Ok(seq)
+    }
+
+    /// Polls `statq` in `shared_mem` for the next 620.73.04 MCTP+NVDM message
+    /// (`GspMsgQueueReceiveStatus`, `message_queue_cpu.c:634`), syncing only the exact
+    /// received slot byte ranges via `sync_read_range`.
+    #[inline(never)]
+    pub fn recv_one_620_ranged(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        io: &mut impl RegisterIo,
+        mut sync_read_range: impl FnMut(usize, usize),
+        mut sync_write_page: impl FnMut(usize),
+    ) -> Result<Option<(u8, usize)>, NvStatus> {
+        if !self.statq_linked || self.statq_count == 0 {
+            return Ok(None);
+        }
+        if self.rx_broken {
+            return Err(NvStatus(0x2f));
+        }
+        for _ignore in 0..16u32 {
+            let avail = self.statq_avail_620(io)?;
+            if avail == 0 {
+                return Ok(None);
+            }
+            let first_slot = self.rx_read_ptr % self.statq_count;
+            let first_off =
+                self.statq_off + self.statq_entry_off + (first_slot as usize) * MSG_PAGE_BYTES;
+            if scratch.len() < MSG_PAGE_BYTES
+                || first_off
+                    .checked_add(MSG_PAGE_BYTES)
+                    .is_none_or(|end| end > shared_mem.len())
+            {
+                self.rx_broken = true;
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            sync_read_range(first_off, MSG_PAGE_BYTES);
+            let mctp_magic = rd_u32_le(shared_mem, first_off);
+            let mctp_payload_size = rd_u32_le(shared_mem, first_off + 0x04) as usize;
+            let mctp_hdr = rd_u32_le(shared_mem, first_off + 0x08);
+            let nvdm_hdr = rd_u32_le(shared_mem, first_off + 0x0c);
+            let nvdm_size = rd_u32_le(shared_mem, first_off + 0x10) as usize;
+
+            if !(MSG_ELEM_HDR_620_NO_ENC..=GSP_QUEUE_ELEM_SIZE_MAX_620).contains(&mctp_payload_size)
+            {
+                self.rx_broken = true;
+                return Err(NvStatus(0x2f));
+            }
+            let n_elements = mctp_payload_size.div_ceil(MSG_PAGE_BYTES) as u32;
+            if (n_elements as usize) * MSG_PAGE_BYTES > scratch.len() {
+                self.rx_broken = true;
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            if n_elements > avail && self.statq_avail_620(io)? < n_elements {
+                return Ok(None);
+            }
+            if mctp_magic == MCTP_MAGIC_SEEN {
+                self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n_elements);
+                io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
+                continue;
+            }
+            if mctp_magic != MCTP_MAGIC
+                || mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8
+                || nvdm_header_vendor_id(nvdm_hdr) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
+                || MSG_ELEM_HDR_620_NO_ENC + nvdm_size > mctp_payload_size
+            {
+                self.rx_broken = true;
+                return Err(NvStatus(0x2f));
+            }
+            let first_copy = mctp_payload_size.min(MSG_PAGE_BYTES);
+            copy_bytes_novec(
+                &mut scratch[..first_copy],
+                &shared_mem[first_off..first_off + first_copy],
+            );
+            for i in 1..n_elements {
+                let slot = self.rx_read_ptr.wrapping_add(i) % self.statq_count;
+                let src_off =
+                    self.statq_off + self.statq_entry_off + (slot as usize) * MSG_PAGE_BYTES;
+                if src_off
+                    .checked_add(MSG_PAGE_BYTES)
+                    .is_none_or(|end| end > shared_mem.len())
+                {
+                    self.rx_broken = true;
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let dst_off = (i as usize) * MSG_PAGE_BYTES;
+                let copy_len = mctp_payload_size
+                    .saturating_sub(dst_off)
+                    .min(MSG_PAGE_BYTES);
+                sync_read_range(src_off, copy_len);
+                copy_bytes_novec(
+                    &mut scratch[dst_off..dst_off + copy_len],
+                    &shared_mem[src_off..src_off + copy_len],
+                );
+            }
+
+            // Mark message seen (`MCTP_MAGIC_SEEN`) and advance RX tail (`message_queue_cpu.c:775,814`).
+            wr_u32_le(shared_mem, first_off, MCTP_MAGIC_SEEN);
+            sync_write_page(first_off);
+            self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n_elements);
+            io.write32(NV_PGSP_MSGQ_TAIL_0, self.rx_read_ptr)?;
+            let nvdm_type = nvdm_header_type(nvdm_hdr);
+            return Ok(Some((nvdm_type, nvdm_size)));
+        }
+        if self.statq_avail_620(io)? == 0 {
+            return Ok(None);
+        }
+        self.rx_broken = true;
+        Err(NvStatus(0x2f))
+    }
+
+    /// Polls `statq` in `shared_mem` for the next 620.73.04 MCTP+NVDM message
+    /// (`GspMsgQueueReceiveStatus`, `message_queue_cpu.c:634`).
+    ///
+    /// On success returns `Some((nvdm_type, nvdm_payload_len))` where the payload sits in
+    /// `scratch[MSG_ELEM_HDR_620_NO_ENC .. MSG_ELEM_HDR_620_NO_ENC + nvdm_payload_len]`.
+    #[inline(never)]
+    pub fn recv_one_620(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        io: &mut impl RegisterIo,
+        mut sync_read: impl FnMut(),
+        sync_write_page: impl FnMut(usize),
+    ) -> Result<Option<(u8, usize)>, NvStatus> {
+        self.recv_one_620_ranged(shared_mem, scratch, io, |_, _| sync_read(), sync_write_page)
+    }
+
+    // ------------------------------------------------------------------------
+    // R580 legacy (`SWAP_RX = 1`) — preserved for backwards compatibility
+    // ------------------------------------------------------------------------
+
+    pub fn init_cmdq(&mut self, shared_mem: &mut [u8]) -> Result<(), NvStatus> {
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        zero_bytes_novec(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
+        wr_u32_le(shared_mem, self.cmdq_off, 0);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x04, GSP_CMDQ_BYTES as u32);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x08, MSG_PAGE_BYTES as u32);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x0c, self.cmdq_count);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x10, 0);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x14, MSGQ_FLAGS_SWAP_RX);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x18, MSGQ_RX_HDR_OFF as u32);
+        wr_u32_le(shared_mem, self.cmdq_off + 0x1c, MSGQ_ENTRY_OFF as u32);
+        wr_u32_le(shared_mem, self.cmdq_off + MSGQ_RX_HDR_OFF, 0);
+        self.tx_write_ptr = 0;
+        self.rx_read_ptr = 0;
+        self.tx_seq = 0;
+        self.rx_seq = 0;
+        self.statq_linked = false;
+        self.statq_swap_rx = true;
+        self.tx_broken = false;
+        self.rx_broken = false;
+        self.reset_stale_replies();
+        Ok(())
+    }
+
+    pub fn try_link_statq(&mut self, shared_mem: &[u8]) -> Result<bool, NvStatus> {
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let base = self.statq_off;
+        let version = rd_u32_le(shared_mem, base);
+        let size = rd_u32_le(shared_mem, base + 0x04);
+        let msg_size = rd_u32_le(shared_mem, base + 0x08);
+        let msg_count = rd_u32_le(shared_mem, base + 0x0c);
+        let flags = rd_u32_le(shared_mem, base + 0x14);
+        let rx_hdr_off = rd_u32_le(shared_mem, base + 0x18) as usize;
+        let entry_off = rd_u32_le(shared_mem, base + 0x1c) as usize;
+        if size == 0 || msg_size == 0 || msg_count == 0 {
+            return Ok(false);
+        }
+        if version != 0
+            || msg_size as usize != MSG_PAGE_BYTES
+            || (size as usize) > GSP_STATQ_BYTES
+            || entry_off < MSG_PAGE_BYTES
+            || entry_off + (msg_count as usize) * MSG_PAGE_BYTES > (size as usize)
+        {
+            return Err(NvStatus(0x25));
+        }
+        self.statq_count = msg_count;
+        self.statq_entry_off = entry_off;
+        self.statq_rx_hdr_off = if rx_hdr_off >= 0x20 && rx_hdr_off + 4 <= MSG_PAGE_BYTES {
+            rx_hdr_off
+        } else {
+            MSGQ_RX_HDR_OFF
+        };
+        self.statq_swap_rx = (flags & MSGQ_FLAGS_SWAP_RX) != 0;
+        self.statq_linked = true;
+        self.rx_broken = false;
+        Ok(true)
+    }
+
+    fn cmdq_read_ptr(&self, shared_mem: &[u8]) -> u32 {
+        if !self.statq_linked {
+            0
+        } else if self.statq_swap_rx {
+            rd_u32_le(shared_mem, self.statq_off + self.statq_rx_hdr_off) % self.cmdq_count
+        } else {
+            rd_u32_le(shared_mem, self.cmdq_off + MSGQ_RX_HDR_OFF) % self.cmdq_count
+        }
+    }
+
+    fn cmdq_free_slots(&self, shared_mem: &[u8]) -> u32 {
+        let r = self.cmdq_read_ptr(shared_mem);
+        let used = (self.tx_write_ptr + self.cmdq_count - r) % self.cmdq_count;
+        self.cmdq_count.saturating_sub(1 + used)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_one_580_tracked(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        mut ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
+        mut sync_write: impl FnMut(),
+    ) -> Result<u32, (NvStatus, bool)> {
+        if self.tx_broken || self.rx_broken {
+            return Err((NvStatus(0x40), false));
+        }
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
+            return Err((NvStatus::INVALID_ARGUMENT, false));
+        }
+        let seq = self.tx_seq;
+        let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
+        let (total_len, elem_count) = pack_message(scratch, seq, &rpc, payload)
+            .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        if elem_count == 0 || self.cmdq_free_slots(shared_mem) < elem_count {
+            return Err((NvStatus(0x1a), false));
+        }
+        let mut rem = &scratch[..total_len];
+        let mut slot = self.tx_write_ptr % self.cmdq_count;
+        while !rem.is_empty() {
+            let dst_off = self.cmdq_off + MSGQ_ENTRY_OFF + (slot as usize) * MSG_PAGE_BYTES;
+            let chunk = rem.len().min(MSG_PAGE_BYTES);
+            copy_bytes_novec(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
+            if chunk < MSG_PAGE_BYTES {
+                zero_bytes_novec(&mut shared_mem[dst_off + chunk..dst_off + MSG_PAGE_BYTES]);
+            }
+            rem = &rem[chunk..];
+            slot = (slot + 1) % self.cmdq_count;
+        }
+        sync_write();
+        wr_u32_le(shared_mem, self.cmdq_off + 0x10, slot);
+        sync_write();
+        self.tx_write_ptr = slot;
+        self.tx_seq = seq.wrapping_add(1);
+        if let Err(e) = ring_doorbell() {
+            return Err((e, true));
+        }
+        Ok(seq)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_one_580(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
+        sync_write: impl FnMut(),
+    ) -> Result<u32, NvStatus> {
+        self.send_one_580_tracked(
+            shared_mem,
+            scratch,
+            function,
+            payload,
+            gfid,
+            ring_doorbell,
+            sync_write,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_fragmented_580_tracked(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        max_rpc_bytes: usize,
+        mut ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
+        mut sync_write: impl FnMut(),
+    ) -> Result<(u32, u32), (NvStatus, bool)> {
+        if self.tx_broken || self.rx_broken {
+            return Err((NvStatus(0x40), false));
+        }
+        if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
+            return Err((NvStatus::INVALID_ARGUMENT, false));
+        }
+        let start_seq = self.tx_seq;
+        let mut count_splitter =
+            ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
+                .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let mut total_pages = 0u32;
+        let mut total_packets = 0u32;
+        while let Some((_, chunk)) = count_splitter.next_chunk() {
+            let pkt_total = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + chunk.len();
+            total_pages = total_pages.saturating_add(pkt_total.div_ceil(MSG_PAGE_BYTES) as u32);
+            total_packets = total_packets.saturating_add(1);
+        }
+        if total_pages <= self.cmdq_count.saturating_sub(1)
+            && self.cmdq_free_slots(shared_mem) < total_pages
+        {
+            return Err((NvStatus(0x1a), false));
+        }
+        let mut splitter =
+            ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
+                .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let mut packets = 0u32;
+        while let Some((hdr, chunk)) = splitter.next_chunk() {
+            match self.send_one_580_tracked(
+                shared_mem,
+                scratch,
+                hdr.function,
+                chunk,
+                gfid,
+                &mut ring_doorbell,
+                &mut sync_write,
+            ) {
+                Ok(_) => {}
+                Err((e, published)) => {
+                    if packets > 0 || (published && total_packets > 1) {
+                        self.tx_broken = true;
+                        return Err((e, true));
+                    }
+                    return Err((e, published));
+                }
+            }
+            packets += 1;
+        }
+        Ok((start_seq, packets))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_fragmented_580(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        gfid: u32,
+        max_rpc_bytes: usize,
+        ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
+        sync_write: impl FnMut(),
+    ) -> Result<(u32, u32), NvStatus> {
+        self.send_fragmented_580_tracked(
+            shared_mem,
+            scratch,
+            function,
+            payload,
+            gfid,
+            max_rpc_bytes,
+            ring_doorbell,
+            sync_write,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    #[inline(never)]
+    pub fn recv_one_580(
+        &mut self,
+        shared_mem: &mut [u8],
+        scratch: &mut [u8],
+        mut sync_read: impl FnMut(),
+        mut sync_write_at: impl FnMut(usize),
+    ) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
+        if !self.statq_linked || self.statq_count == 0 {
+            return Ok(None);
+        }
+        if self.rx_broken {
+            return Err(NvStatus(0x2f));
+        }
+        sync_read();
+        let w = rd_u32_le(shared_mem, self.statq_off + 0x10) % self.statq_count;
+        let pending = (w + self.statq_count - self.rx_read_ptr) % self.statq_count;
+        if pending == 0 {
+            return Ok(None);
+        }
+        let first_off =
+            self.statq_off + self.statq_entry_off + (self.rx_read_ptr as usize) * MSG_PAGE_BYTES;
+        if scratch.len() < MSG_PAGE_BYTES || first_off + MSG_PAGE_BYTES > shared_mem.len() {
+            self.rx_broken = true;
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        copy_bytes_novec(
+            &mut scratch[..MSG_PAGE_BYTES],
+            &shared_mem[first_off..first_off + MSG_PAGE_BYTES],
+        );
+        let elem_count = rd_u32_le(scratch, 0x28);
+        if elem_count == 0
+            || elem_count > pending
+            || (elem_count as usize) * MSG_PAGE_BYTES > scratch.len()
+        {
+            self.rx_broken = true;
+            return Err(NvStatus(0x2f));
+        }
+        for i in 1..(elem_count as usize) {
+            let slot = (self.rx_read_ptr + i as u32) % self.statq_count;
+            let src_off = self.statq_off + self.statq_entry_off + (slot as usize) * MSG_PAGE_BYTES;
+            if src_off
+                .checked_add(MSG_PAGE_BYTES)
+                .is_none_or(|end| end > shared_mem.len())
+            {
+                self.rx_broken = true;
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            let dst_off = i * MSG_PAGE_BYTES;
+            copy_bytes_novec(
+                &mut scratch[dst_off..dst_off + MSG_PAGE_BYTES],
+                &shared_mem[src_off..src_off + MSG_PAGE_BYTES],
+            );
+        }
+        let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
+        let (seq, rpc, payload) = match unpack_message(&scratch[..frame_bytes]) {
+            Ok(v) => v,
+            Err(_) => {
+                self.rx_broken = true;
+                return Err(NvStatus(0x2f));
+            }
+        };
+        let payload_len = payload.len();
+        let new_read = (self.rx_read_ptr + elem_count) % self.statq_count;
+        let read_ptr_off = if self.statq_swap_rx {
+            self.cmdq_off + MSGQ_RX_HDR_OFF
+        } else {
+            self.statq_off + self.statq_rx_hdr_off
+        };
+        wr_u32_le(shared_mem, read_ptr_off, new_read);
+        sync_write_at(read_ptr_off);
+        self.rx_read_ptr = new_read;
+        self.rx_seq = seq.wrapping_add(1);
+        Ok(Some((seq, rpc, payload_len)))
+    }
+}
+
+impl Default for SysmemGspQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Populates the 4 KiB `RMARGS` (`GSP_ARGUMENTS_CACHED`) page for 620.73.04 (`sizeof = 200`,
+/// verified directly against `gsp_init_args.h` + `kgspPopulateGspRmInitArgs_IMPL`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_gsp_rm_init_args_620(
+    out_page: &mut [u8],
+    shared_mem_phys_addr: u64,
+    page_table_entry_count: u32,
+    cmd_queue_offset: u64,
+    stat_queue_offset: u64,
+    rm_state_monitor_pa: u64,
+    rm_state_monitor_size: u64,
+    bindata_radix3_pa: u64,
+    bindata_size: u64,
+) -> Result<(), NvStatus> {
+    if out_page.len() < GSP_ARGUMENTS_CACHED_BYTES_620 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    zero_bytes_novec(out_page);
+    wr_u32_le(out_page, 0x00, GSP_ARGUMENTS_MAGIC_VALUE);
+    wr_u16_le(out_page, 0x04, GSP_ARGUMENTS_CACHED_BYTES_620 as u16);
+    wr_u64_le(out_page, 0x08, GSP_ARGUMENTS_FLAG_STACK_IN_DMEM);
+    // MESSAGE_QUEUE_INIT_ARGUMENTS at +0x10 (64 bytes):
+    wr_u64_le(out_page, 0x10, 0); // flags = 0 (unencrypted)
+    wr_u64_le(out_page, 0x18, shared_mem_phys_addr);
+    wr_u64_le(out_page, 0x20, cmd_queue_offset);
+    wr_u64_le(out_page, 0x28, stat_queue_offset);
+    wr_u32_le(out_page, 0x30, MSG_ELEM_HDR_620_NO_ENC as u32);
+    wr_u32_le(out_page, 0x34, MSG_PAGE_BYTES as u32);
+    wr_u32_le(out_page, 0x38, GSP_QUEUE_ELEM_SIZE_MAX_620 as u32);
+    wr_u32_le(out_page, 0x3c, 4); // queueHeaderAlign
+    wr_u32_le(out_page, 0x40, 12); // queueElementAlign = RM_PAGE_SHIFT
+    wr_u32_le(out_page, 0x44, page_table_entry_count);
+    // rmStateMonitorBufferArgs at +0x88 (136)
+    wr_u64_le(out_page, 0x88, rm_state_monitor_pa);
+    wr_u64_le(out_page, 0x90, rm_state_monitor_size);
+    // bindataArgs at +0x98 (152)
+    wr_u64_le(out_page, 0x98, bindata_radix3_pa);
+    wr_u64_le(out_page, 0xa0, bindata_size);
+    Ok(())
+}
+
+/// Populates the 4 KiB `RMARGS` (`GSP_ARGUMENTS_CACHED`) page for 580.178.04.
+pub fn write_gsp_rm_init_args(
+    out_page: &mut [u8],
+    shared_mem_phys_addr: u64,
+    page_table_entry_count: u32,
+    cmd_queue_offset: u64,
+    stat_queue_offset: u64,
+) -> Result<(), NvStatus> {
+    if out_page.len() < 0x60 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    zero_bytes_novec(out_page);
+    wr_u64_le(out_page, 0x00, shared_mem_phys_addr);
+    wr_u32_le(out_page, 0x08, page_table_entry_count);
+    wr_u64_le(out_page, 0x10, cmd_queue_offset);
+    wr_u64_le(out_page, 0x18, stat_queue_offset);
+    out_page[0x30] = 1;
+    Ok(())
+}
+
+/// Populates page 0 of a contiguous LIBOS log buffer (`LOGINIT`, `LOGINTR`, `LOGRM`, ...):
+/// - `+0x00..+0x08`: `0u64` (initial `put` pointer)
+/// - `+0x08 + i*8`: `base_dma + i * 0x1000` (so `pTaskLogBuffer[1] == base_dma`, matching
+///   both 580 `_setupLogBufferBaremetal` and 620 `kernel_gsp.c:4661`!)
+pub fn init_libos_log_page_table(
+    page0: &mut [u8],
+    base_dma: u64,
+    log_bytes: usize,
+) -> Result<(), NvStatus> {
+    let num_pages = log_bytes.div_ceil(MSG_PAGE_BYTES);
+    let table_end = 8usize
+        .checked_add(num_pages.checked_mul(8).ok_or(NvStatus::INVALID_ARGUMENT)?)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if page0.len() < MSG_PAGE_BYTES || table_end > MSG_PAGE_BYTES || num_pages == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    zero_bytes_novec(&mut page0[..MSG_PAGE_BYTES]);
+    let mut i = 0usize;
+    while i < num_pages {
+        wr_u64_le(
+            page0,
+            8 + i * 8,
+            base_dma.wrapping_add((i as u64) * (MSG_PAGE_BYTES as u64)),
+        );
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Populates the 4 KiB `LibosMemoryRegionInitArgument[]` page for 620.73.04 LIBOS3
+/// (`LOGINIT`, `LOGINTR`, `LOGRM`, `LOGMNOC`, `LOGDBG`, `LOGROOT`, `LOGRMON`, `LOGKRNL`, `RMARGS`, `OOMRPT`, 0).
+#[allow(clippy::too_many_arguments)]
+pub fn write_libos_init_args_v3_620(
+    out_page: &mut [u8],
+    loginit_dma: u64,
+    logintr_dma: u64,
+    logrm_dma: u64,
+    logmnoc_dma: u64,
+    logdbg_dma: u64,
+    logroot_dma: u64,
+    logrmon_dma: u64,
+    logkrnl_dma: u64,
+    rmargs_dma: u64,
+    oom_report_dma: u64,
+) -> Result<(), NvStatus> {
+    if out_page.len() < 11 * 32 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    zero_bytes_novec(out_page);
+    let log_sz = LIBOS_LOG_BUFFER_BYTES as u64;
+    let entries = [
+        // LOGINIT MUST be first (`kernel_gsp.c:8342`)
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGINIT\0",
+            loginit_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGINTR\0",
+            logintr_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGRM\0\0\0",
+            logrm_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGMNOC\0",
+            logmnoc_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGDBG\0\0",
+            logdbg_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGROOT\0",
+            logroot_dma,
+            LIBOS3_SMALL_LOG_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGRMON\0",
+            logrmon_dma,
+            LIBOS3_SMALL_LOG_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGKRNL\0",
+            logkrnl_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"RMARGS\0\0",
+            rmargs_dma,
+            MSG_PAGE_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"OOMRPT\0\0",
+            oom_report_dma,
+            GSP_OOM_REPORT_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+    ];
+    for (idx, e) in entries.iter().enumerate() {
+        let base = idx * 32;
+        wr_u64_le(out_page, base, e.id8);
+        wr_u64_le(out_page, base + 0x08, e.pa);
+        wr_u64_le(out_page, base + 0x10, e.size);
+        out_page[base + 0x18] = e.kind;
+        out_page[base + 0x19] = e.loc;
+    }
+    Ok(())
+}
+
+/// Populates the 4 KiB `LibosMemoryRegionInitArgument[]` page for 580 LIBOS3 (`GA10x`/`AD10x`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_libos_init_args_v3(
+    out_page: &mut [u8],
+    logintr_dma: u64,
+    logrm_dma: u64,
+    logmnoc_dma: u64,
+    logdbg_dma: u64,
+    logroot_dma: u64,
+    loginit_dma: u64,
+    logkrnl_dma: u64,
+    rmargs_dma: u64,
+) -> Result<(), NvStatus> {
+    if out_page.len() < 9 * 32 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    zero_bytes_novec(out_page);
+    let log_sz = LIBOS_LOG_BUFFER_BYTES as u64;
+    let entries = [
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGINTR\0",
+            logintr_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGRM\0\0\0",
+            logrm_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGMNOC\0",
+            logmnoc_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGDBG\0\0",
+            logdbg_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGROOT\0",
+            logroot_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGINIT\0",
+            loginit_dma,
+            LIBOS3_LOGINIT_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"LOGKRNL\0",
+            logkrnl_dma,
+            log_sz,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+        LibosMemoryRegionInitArgument::new(
+            *b"RMARGS\0\0",
+            rmargs_dma,
+            MSG_PAGE_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        ),
+    ];
+    for (idx, e) in entries.iter().enumerate() {
+        let base = idx * 32;
+        wr_u64_le(out_page, base, e.id8);
+        wr_u64_le(out_page, base + 0x08, e.pa);
+        wr_u64_le(out_page, base + 0x10, e.size);
+        out_page[base + 0x18] = e.kind;
+        out_page[base + 0x19] = e.loc;
+    }
+    Ok(())
+}
+
+/// Host PCI & system metadata for 580 `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspSystemInfoParams {
+    pub gpu_phys_addr: u64,
+    pub gpu_phys_fb_addr: u64,
+    pub gpu_phys_inst_addr: u64,
+    pub domain: u32,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub subvendor_id: u16,
+    pub subdevice_id: u16,
+    pub revision_id: u8,
+    pub is_primary: bool,
+    pub max_user_va: u64,
+    pub host_page_size: u64,
+    pub notify_op_shared_surface_phys_addr: u64,
+}
+
+impl GspSystemInfoParams {
+    pub const fn domain_bus_dev_fn(&self) -> u64 {
+        ((self.domain as u64) << 32)
+            | ((self.bus as u64) << 8)
+            | (((self.device & 0x1f) as u64) << 3)
+            | ((self.function & 0x7) as u64)
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, NvStatus> {
+        if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        zero_bytes_novec(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
+        wr_u64_le(out, 0x00, self.gpu_phys_addr);
+        wr_u64_le(out, 0x08, self.gpu_phys_fb_addr);
+        wr_u64_le(out, 0x10, self.gpu_phys_inst_addr);
+        wr_u64_le(out, 0x18, 0);
+        wr_u64_le(out, 0x20, self.domain_bus_dev_fn());
+        wr_u64_le(out, 0x28, 0);
+        wr_u64_le(out, 0x30, self.notify_op_shared_surface_phys_addr);
+        wr_u64_le(out, 0x48, self.max_user_va);
+        wr_u32_le(out, 0x50, 0x0008_8000);
+        wr_u32_le(out, 0x54, 0x0000_1000);
+        wr_u32_le(
+            out,
+            0x58,
+            (u32::from(self.device_id) << 16) | u32::from(self.vendor_id),
+        );
+        wr_u32_le(
+            out,
+            0x5c,
+            (u32::from(self.subdevice_id) << 16) | u32::from(self.subvendor_id),
+        );
+        wr_u32_le(out, 0x60, u32::from(self.revision_id));
+        out[0x68] = u8::from(self.is_primary);
+        wr_u64_le(out, 0x398, self.host_page_size);
+        Ok(GSP_SET_SYSTEM_INFO_BYTES)
+    }
+}
+
+/// Executes a GSP CPU Sequencer `CORE_*` opcode (`5..=8`) on GA102/GA106.
+///
+/// Preserves [`HsFalconExecError`] fail-closed quiescence classification from
+/// [`crate::gpu::gsp_hs_falcon::execute_core_resume_ga102_with`] and across all
+/// `CORE_*` primitives so callers know whether GSP/SEC2 are confirmed quiesced
+/// and temporary FBIF modifications were restored before releasing DMA backing.
+#[inline(never)]
+pub fn execute_gsp_sequencer_core_op(
+    io: &mut impl RegisterIo,
+    op: u32,
+    libos_args_dma: u64,
+    boot_app_version: u32,
+    mut delay_us: impl FnMut(u32),
+) -> Result<(), HsFalconExecError> {
+    let gsp = FalconRegs::GA102_GSP;
+    match op {
+        opcode::CORE_RESET => {
+            reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).map_err(|err| {
+                HsFalconExecError::Unquiesced {
+                    exec_err: err,
+                    cleanup_err: err,
+                    engine_quiesced: false,
+                    transcfg_restored: true,
+                }
+            })?;
+            let fbif_ctl_reg = gsp.fbif_base + flcn_off::FBIF_CTL;
+            let fbif_ctl = io
+                .read32(fbif_ctl_reg)
+                .map_err(HsFalconExecError::Quiesced)?;
+            if let Err(err) = io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7)) {
+                return Err(match io.write32(fbif_ctl_reg, fbif_ctl) {
+                    Ok(()) => HsFalconExecError::Quiesced(err),
+                    Err(cleanup_err) => HsFalconExecError::Unquiesced {
+                        exec_err: err,
+                        cleanup_err,
+                        engine_quiesced: true,
+                        transcfg_restored: false,
+                    },
+                });
+            }
+            if let Err(err) = io.write32(gsp.reg_base + flcn_off::DMACTL, 0) {
+                return Err(match io.write32(fbif_ctl_reg, fbif_ctl) {
+                    Ok(()) => HsFalconExecError::Quiesced(err),
+                    Err(cleanup_err) => HsFalconExecError::Unquiesced {
+                        exec_err: err,
+                        cleanup_err,
+                        engine_quiesced: true,
+                        transcfg_restored: false,
+                    },
+                });
+            }
+            Ok(())
+        }
+        opcode::CORE_START => {
+            start_falcon_cpu_tu102(io, gsp).map_err(|err| HsFalconExecError::Unquiesced {
+                exec_err: err,
+                cleanup_err: err,
+                engine_quiesced: false,
+                transcfg_restored: true,
+            })
+        }
+        opcode::CORE_WAIT_FOR_HALT => {
+            wait_falcon_halt(io, gsp, 200_000, &mut delay_us).map_err(|err| {
+                HsFalconExecError::Unquiesced {
+                    exec_err: err,
+                    cleanup_err: err,
+                    engine_quiesced: false,
+                    transcfg_restored: true,
+                }
+            })
+        }
+        opcode::CORE_RESUME => crate::gpu::gsp_hs_falcon::execute_core_resume_ga102_with(
+            io,
+            boot_app_version,
+            delay_us,
+            |io| program_libos_boot_args_addr(io, libos_args_dma),
+        ),
+        _ => Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)),
+    }
+}
+
+/// Payload offset inside a single-packet 580.178.04 scratch buffer.
+pub const MSG_580_PAYLOAD_OFFSET: usize = MSG_ELEM_HEADER_BYTES + 32;
+/// Payload offset inside a 620.73.04 MCTP+NVDM scratch buffer (`24B` header).
+pub const MSG_620_NVDM_PAYLOAD_OFFSET: usize = MSG_ELEM_HDR_620_NO_ENC;
+/// Payload offset inside a 620.73.04 `NVDM_TYPE_RM_RPC` scratch buffer (`24B + 32B`).
+pub const MSG_620_RPC_PAYLOAD_OFFSET: usize = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+/// Payload offset inside a 620.73.04 `NVDM_TYPE_GMCAPI` scratch buffer (`24B + 40B`).
+pub const MSG_620_GMCAPI_PAYLOAD_OFFSET: usize = MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::nvkv::{cmd as gmc_cmd, sc_key, NvkvWriter, R620GspStaticConfig};
+    extern crate std;
+    use std::vec;
+
+    struct DummyIo {
+        cmd_head: u32,
+        cmd_tail: u32,
+        msg_head: u32,
+        msg_tail: u32,
+    }
+
+    impl RegisterIo for DummyIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_PGSP_QUEUE_HEAD_0 => Ok(self.cmd_head),
+                NV_PGSP_CMDQ_TAIL_0 => Ok(self.cmd_tail),
+                NV_PGSP_MSGQ_HEAD_0 => Ok(self.msg_head),
+                NV_PGSP_MSGQ_TAIL_0 => Ok(self.msg_tail),
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_PGSP_QUEUE_HEAD_0 => self.cmd_head = value,
+                NV_PGSP_CMDQ_TAIL_0 => self.cmd_tail = value,
+                NV_PGSP_MSGQ_HEAD_0 => self.msg_head = value,
+                NV_PGSP_MSGQ_TAIL_0 => self.msg_tail = value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn r620_msgq_v2_ring_wrap_and_gmcapi_frame_work() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut nvdm_buf = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 99,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 99,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Verify msgqTxHeader v2.0 at cmdq + 0
+        assert_eq!(rd_u16_le(&shared, GSP_CMDQ_OFFSET), 2);
+        assert_eq!(rd_u16_le(&shared, GSP_CMDQ_OFFSET + 2), 0);
+        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 4), 0x4_0000);
+        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 8), 0x1000);
+        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 12), 63);
+        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 16), 0x1000);
+        assert_eq!(io.cmd_head, 0);
+
+        // Before GSP writes statq header, try_link_statq_620 returns Ok(false).
+        assert!(!q.try_link_statq_620(&shared, &mut io).unwrap());
+
+        // Simulate GSP writing v2.0 statq header (512 KiB = 127 entries).
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET + 2, 0);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
+        assert_eq!(io.msg_tail, 0);
+        assert_eq!(q.statq_count, 127);
+
+        // Send a multi-page GMCAPI_CMD_GSP_INIT (5000B > 4096B -> 2 elements) across ring wrap!
+        q.tx_write_ptr = 62;
+        io.cmd_head = 62;
+        io.cmd_tail = 62;
+        let big_payload = vec![0xabu8; 5000];
+        let seq = q
+            .send_gmcapi_620(
+                &mut shared,
+                &mut scratch,
+                &mut nvdm_buf,
+                &mut io,
+                gmc_cmd::GSP_INIT,
+                &big_payload,
+                49152,
+                || {},
+            )
+            .unwrap();
+        assert_eq!(seq, 0);
+        assert_eq!(io.cmd_head, 64); // 62 + 2 monotonic!
+                                     // Slot 62 holds page 0 (MCTP magic + GMCAPI_HEADER + first bytes), slot 0 holds wrapped page 1!
+        let slot62 = GSP_CMDQ_OFFSET + MSGQ_ENTRY_OFF + 62 * MSG_PAGE_BYTES;
+        let slot0 = GSP_CMDQ_OFFSET + MSGQ_ENTRY_OFF;
+        assert_eq!(rd_u32_le(&shared, slot62), MCTP_MAGIC);
+        assert_eq!(rd_u32_le(&shared, slot62 + 4), 24 + 40 + 5000);
+        assert_eq!(shared[slot0], 0xab);
+
+        // Simulate GSP sending a multi-page GMCAPI response (> 1 page) wrapping across statq
+        // slot 126 -> slot 0, preceded by a stale MCTP_MAGIC_SEEN slot at 125!
+        q.rx_read_ptr = 125;
+        io.msg_tail = 125;
+        let slot125 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + 125 * MSG_PAGE_BYTES;
+        wr_u32_le(&mut shared, slot125, MCTP_MAGIC_SEEN);
+        wr_u32_le(&mut shared, slot125 + 4, 64);
+
+        let mut nvkv_out = vec![0u8; 4600];
+        let mut nw = NvkvWriter::new(&mut nvkv_out);
+        nw.set_string8(0, sc_key::GPU_NAME_STRING, b"RTX 3060")
+            .unwrap();
+        let pad_blob = vec![0x5au8; 4100];
+        nw.set_array8(0, sc_key::ECID_INFO, &pad_blob).unwrap();
+        let nvkv_len = nw.bytes_written();
+        let gmc_rep = GmcApiHeader::response(gmc_cmd::GSP_INIT, nvkv_len as u32, seq, 0);
+        let nvdm_len = GMCAPI_HEADER_BYTES + nvkv_len;
+        let total_mctp = MSG_ELEM_HDR_620_NO_ENC + nvdm_len;
+        assert!(total_mctp > MSG_PAGE_BYTES);
+
+        let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
+        wr_u32_le(&mut frame, 0, MCTP_MAGIC);
+        wr_u32_le(&mut frame, 4, total_mctp as u32);
+        wr_u32_le(&mut frame, 8, mctp_create_transport_header(1, 1, 0, 0, 0));
+        wr_u32_le(&mut frame, 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+        wr_u32_le(&mut frame, 16, nvdm_len as u32);
+        gmc_rep
+            .encode(
+                &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
+            )
+            .unwrap();
+        frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES
+            ..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES + nvkv_len]
+            .copy_from_slice(&nvkv_out[..nvkv_len]);
+
+        let slot126 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + 126 * MSG_PAGE_BYTES;
+        let statq_slot0 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF;
+        shared[slot126..slot126 + MSG_PAGE_BYTES].copy_from_slice(&frame[..MSG_PAGE_BYTES]);
+        shared[statq_slot0..statq_slot0 + MSG_PAGE_BYTES]
+            .copy_from_slice(&frame[MSG_PAGE_BYTES..2 * MSG_PAGE_BYTES]);
+        io.msg_head = 128;
+
+        let mut synced_seen_off = None;
+        let (nvdm_t, rlen) = q
+            .recv_one_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                || {},
+                |off| synced_seen_off = Some(off),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(nvdm_t, NVDM_TYPE_GMCAPI);
+        assert_eq!(rlen, nvdm_len);
+        assert_eq!(synced_seen_off, Some(slot126));
+        // Verify MCTP_MAGIC_SEEN was stamped back into slot 126 and tail advanced to 128 (slot 0 wrapped)
+        assert_eq!(rd_u32_le(&shared, slot126), MCTP_MAGIC_SEEN);
+        assert_eq!(io.msg_tail, 128);
+
+        let dec_hdr = GmcApiHeader::decode(
+            &scratch
+                [MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + GMCAPI_HEADER_BYTES],
+        )
+        .unwrap();
+        assert!(dec_hdr.is_response());
+        assert_eq!(dec_hdr.command_id(), gmc_cmd::GSP_INIT);
+        let mut cfg = R620GspStaticConfig::empty();
+        R620GspStaticConfig::decode_into(
+            &scratch[MSG_620_GMCAPI_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + rlen],
+            &mut cfg,
+        )
+        .unwrap();
+        assert_eq!(&cfg.gpu_name[..9], b"RTX 3060\0");
+        assert_eq!(
+            &scratch[MSG_620_NVDM_PAYLOAD_OFFSET + rlen - 8..MSG_620_NVDM_PAYLOAD_OFFSET + rlen],
+            &frame[total_mctp - 8..total_mctp]
+        );
+    }
+
+    #[test]
+    fn r620_msgq_v2_rejects_undersized_statq_and_u32_wrap_collision() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Undersized statq header (size=2048 < MSG_PAGE_BYTES=4096) must return Err(0x25), not panic.
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, 2048);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 1);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 32);
+        assert_eq!(q.try_link_statq_620(&shared, &mut io), Err(NvStatus(0x25)));
+
+        // u32 wrap collision guard: head=0, tail=0xffff_fffc with 63 slots -> slot 0 is unread.
+        q.tx_write_ptr = 0;
+        q.tx_read_ptr = 0xffff_fffc;
+        io.cmd_tail = 0xffff_fffc;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 0);
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[1; 32],
+                || {},
+            ),
+            Err(NvStatus(0x1a))
+        );
+    }
+
+    #[test]
+    fn r620_gsp_arguments_cached_and_libos3_layout_match_620_headers() {
+        let mut rmargs = [0u8; MSG_PAGE_BYTES];
+        write_gsp_rm_init_args_620(
+            &mut rmargs,
+            0x1_2345_0000,
+            193,
+            0x1000,
+            0x41000,
+            0x2_0000_0000,
+            0x1000,
+            0x3_0000_0000,
+            56_128_512,
+        )
+        .unwrap();
+        assert_eq!(rd_u32_le(&rmargs, 0x00), GSP_ARGUMENTS_MAGIC_VALUE);
+        assert_eq!(rd_u16_le(&rmargs, 0x04), 200);
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x08..0x10].try_into().unwrap()),
+            GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x18..0x20].try_into().unwrap()),
+            0x1_2345_0000
+        );
+        assert_eq!(rd_u32_le(&rmargs, 0x30), 24);
+        assert_eq!(rd_u32_le(&rmargs, 0x38), 0x1_0000);
+        assert_eq!(rd_u32_le(&rmargs, 0x44), 193);
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x88..0x90].try_into().unwrap()),
+            0x2_0000_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0x98..0xa0].try_into().unwrap()),
+            0x3_0000_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rmargs[0xa0..0xa8].try_into().unwrap()),
+            56_128_512
+        );
+
+        let mut libos = [0u8; MSG_PAGE_BYTES];
+        write_libos_init_args_v3_620(
+            &mut libos, 0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000, 0x6_0000, 0x7_0000,
+            0x8_0000, 0x9_0000, 0xa_0000,
+        )
+        .unwrap();
+        // Entry 0 must be LOGINIT
+        assert_eq!(
+            u64::from_le_bytes(libos[0x08..0x10].try_into().unwrap()),
+            0x1_0000
+        );
+        // Entry 6 is LOGRMON (size 0x1000)
+        assert_eq!(
+            u64::from_le_bytes(libos[6 * 32 + 0x10..6 * 32 + 0x18].try_into().unwrap()),
+            0x1000
+        );
+        // Entry 9 is OOMRPT (pa 0xa_0000, size 0x4000)
+        assert_eq!(
+            u64::from_le_bytes(libos[9 * 32 + 0x08..9 * 32 + 0x10].try_into().unwrap()),
+            0xa_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(libos[9 * 32 + 0x10..9 * 32 + 0x18].try_into().unwrap()),
+            0x4000
+        );
+        // Entry 10 is zero terminator
+        assert_eq!(
+            u64::from_le_bytes(libos[10 * 32..10 * 32 + 8].try_into().unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn classify_gsp_escape_routes_cpu_rm_subdevice_controls_locally() {
+        let make_ctrl_top = |cmd: u32, size: u32| -> [u8; 0x20] {
+            let mut top = [0u8; 0x20];
+            wr_u32_le(&mut top, 0x00, 0xc1d0_0001);
+            wr_u32_le(&mut top, 0x04, 0x0002_0001);
+            wr_u32_le(&mut top, 0x08, cmd);
+            wr_u32_le(&mut top, 0x10, 0x7ffe_1000);
+            wr_u32_le(&mut top, 0x18, size);
+            top
+        };
+
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0110, 68)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0111, 64)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1701, 16)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1303, 1028)),
+            GspEscapeRoute::LocalOnly
+        );
+        // Physical GSP-RM controls keep forwarding over the sysmem command queue.
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0102, 564)),
+            GspEscapeRoute::ForwardGsp
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1803, 200)),
+            GspEscapeRoute::ForwardGsp
+        );
+        // CPU-RM-only SemaphoreSurface (0x00da) and UserSharedData (0x00de) route locally.
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x00da_0001, 8)),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x00de_0001, 8)),
+            GspEscapeRoute::LocalOnly
+        );
+        let mut alloc_da = [0u8; 0x30];
+        wr_u32_le(&mut alloc_da, 0x0c, 0x00da);
+        assert_eq!(
+            classify_gsp_escape(0x2b, &alloc_da),
+            GspEscapeRoute::LocalOnly
+        );
+        let mut alloc_fe = [0u8; 0x30];
+        wr_u32_le(&mut alloc_fe, 0x0c, 0x00fe);
+        assert_eq!(
+            classify_gsp_escape(0x2b, &alloc_fe),
+            GspEscapeRoute::LocalOnly
+        );
+        let mut alloc_70 = [0u8; 0x30];
+        wr_u32_le(&mut alloc_70, 0x0c, 0x0070);
+        assert_eq!(
+            classify_gsp_escape(0x2b, &alloc_70),
+            GspEscapeRoute::LocalOnly
+        );
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x00fe_0101, 229392)),
+            GspEscapeRoute::LocalOnly
+        );
+    }
+
+    #[test]
+    fn r620_cmdq_tail_reset_preserves_full_queue_and_allows_emptied_queue() {
+        let mut io = DummyIo {
+            cmd_head: 100,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.cmdq_count = 63;
+        q.tx_write_ptr = 100;
+        // Cached queue is full (100 - 37 == 63), tail resets to 0 -> must report 0 free slots.
+        q.tx_read_ptr = 37;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 0);
+        assert_eq!(q.tx_read_ptr, 37);
+
+        // Cached queue was already emptied (100 - 100 == 0), tail resets to 0 -> must not stall.
+        q.tx_read_ptr = 100;
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 63);
+        assert_eq!(q.tx_read_ptr, 100);
+    }
+
+    #[test]
+    fn r620_u32_wrap_prevents_self_collision_and_advances_past_boundary() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 0xffff_ffff,
+            cmd_tail: 0xffff_ffff,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        q.tx_write_ptr = 0xffff_ffff;
+        q.tx_read_ptr = 0xffff_ffff;
+        io.cmd_head = 0xffff_ffff;
+        io.cmd_tail = 0xffff_ffff;
+
+        // 0xffff_ffff % 63 == 3, 0 % 63 == 0, 1 % 63 == 1, 2 % 63 == 2, 3 % 63 == 3 (collides).
+        // So at most 4 distinct pages can be admitted before wrap collision.
+        assert_eq!(q.cmdq_free_slots_620(&mut io).unwrap(), 4);
+
+        // Sending a 5-page payload at 0xffff_ffff must NOT overwrite slot 3 with payload data;
+        // instead it emits a 1-page SEEN pad across the wrap boundary to advance tx_write_ptr to 0.
+        let payload = vec![0x5au8; 4 * MSG_PAGE_BYTES + 128];
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &payload,
+                || {},
+            ),
+            Err(NvStatus(0x1a))
+        );
+        assert_eq!(q.tx_write_ptr, 0);
+        assert_eq!(io.cmd_head, 0);
+        let pad_off = q.cmdq_off + MSGQ_ENTRY_OFF + 3 * MSG_PAGE_BYTES;
+        assert_eq!(rd_u32_le(&shared, pad_off), MCTP_MAGIC_SEEN);
+
+        // Once GSP consumes the pad page (tail=0), the 5-page frame succeeds cleanly at slots 0..5.
+        io.cmd_tail = 0;
+        assert!(q
+            .send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &payload,
+                || {},
+            )
+            .is_ok());
+        assert_eq!(q.tx_write_ptr, 5);
+    }
+
+    #[test]
+    fn fragmented_send_reserves_and_reports_partial_publication_and_rx_errors_stop_queue() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut nvdm_buf = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Pre-check rejects multi-fragment send before publishing chunk 0 when queue lacks room.
+        q.tx_write_ptr = 61;
+        q.tx_read_ptr = 0;
+        io.cmd_tail = 0;
+        let payload = vec![0x33u8; 6000];
+        let err = q
+            .send_rpc_fragmented_620_tracked(
+                &mut shared,
+                &mut scratch,
+                &mut nvdm_buf,
+                &mut io,
+                0x4c,
+                &payload,
+                0,
+                3000,
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(err, (NvStatus(0x1a), false));
+        assert_eq!(q.tx_write_ptr, 61);
+        assert!(!q.tx_broken);
+
+        // R580 doorbell failure after shared head publication must report published=true.
+        q.init_cmdq(&mut shared).unwrap();
+        let err580 = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[1u8; 64],
+                0,
+                256,
+                || Err(NvStatus(0x0f)),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(err580, (NvStatus(0x0f), true));
+
+        // Terminal R620 status-queue framing error marks rx_broken without advancing rx_read_ptr
+        // and blocks subsequent sends/receives until reinitialized.
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
+        io.msg_head = 1;
+        let bad_off = q.statq_off + q.statq_entry_off;
+        wr_u32_le(&mut shared, bad_off, 0xdead_beef);
+        wr_u32_le(&mut shared, bad_off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert_eq!(q.rx_read_ptr, 0);
+        assert!(q.rx_broken);
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[1; 16],
+                || {},
+            ),
+            Err(NvStatus(0x40))
+        );
+    }
+
+    #[test]
+    fn r620_recv_retries_transient_short_head_and_skips_16_seen_without_poisoning() {
+        #[derive(Clone, Copy)]
+        struct SequenceIo {
+            cmd_head: u32,
+            cmd_tail: u32,
+            msg_heads: [u32; 4],
+            msg_head_idx: usize,
+            msg_tail: u32,
+        }
+        impl RegisterIo for SequenceIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => Ok(self.cmd_head),
+                    NV_PGSP_CMDQ_TAIL_0 => Ok(self.cmd_tail),
+                    NV_PGSP_MSGQ_HEAD_0 => {
+                        let v = self.msg_heads[self.msg_head_idx.min(self.msg_heads.len() - 1)];
+                        self.msg_head_idx = (self.msg_head_idx + 1).min(self.msg_heads.len() - 1);
+                        Ok(v)
+                    }
+                    NV_PGSP_MSGQ_TAIL_0 => Ok(self.msg_tail),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => self.cmd_head = value,
+                    NV_PGSP_MSGQ_TAIL_0 => self.msg_tail = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = SequenceIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_heads: [1, 1, 2, 2],
+            msg_head_idx: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
+
+        // Write a 2-page valid R620 record (mctp_payload_size = MSG_PAGE_BYTES + 32).
+        let rec_off = q.statq_off + q.statq_entry_off;
+        let mctp_size = MSG_PAGE_BYTES + 32;
+        wr_u32_le(&mut shared, rec_off, MCTP_MAGIC);
+        wr_u32_le(&mut shared, rec_off + 4, mctp_size as u32);
+        wr_u32_le(&mut shared, rec_off + 8, MCTP_HEADER_VERSION_1);
+        wr_u32_le(
+            &mut shared,
+            rec_off + 12,
+            mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+        );
+        wr_u32_le(&mut shared, rec_off + 16, 32);
+
+        // First call sees avail=1 < 2 -> reports not ready (Ok(None)) without poisoning rx_broken;
+        // next call sees avail=2 -> consumes the complete 2-page record cleanly.
+        let first = q
+            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
+            .unwrap();
+        assert_eq!(first, None);
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 0);
+
+        let got = q
+            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
+            .unwrap();
+        assert_eq!(got, Some((NVDM_TYPE_RM_RPC, 32)));
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 2);
+
+        // Exactly 16 MCTP_MAGIC_SEEN records consumed -> queue empty -> Ok(None), NOT rx_broken!
+        let mut dummy_io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 18,
+            msg_tail: 2,
+        };
+        for slot in 2..18u32 {
+            let off = q.statq_off
+                + q.statq_entry_off
+                + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
+            wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
+            wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+            wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+            wr_u32_le(
+                &mut shared,
+                off + 12,
+                mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+            );
+            wr_u32_le(&mut shared, off + 16, 0);
+        }
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
+            Ok(None)
+        );
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 18);
+
+        // Queue remains usable afterwards, whereas 17 SEEN records (non-empty after budget) poisons RX.
+        dummy_io.msg_head = 18 + 17;
+        for slot in 18..(18 + 17u32) {
+            let off = q.statq_off
+                + q.statq_entry_off
+                + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
+            wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
+            wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+            wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+            wr_u32_le(
+                &mut shared,
+                off + 12,
+                mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
+            );
+            wr_u32_le(&mut shared, off + 16, 0);
+        }
+        assert_eq!(
+            q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert!(q.rx_broken);
+    }
+
+    #[test]
+    fn r580_split_request_marks_tx_broken_when_first_fragment_doorbell_fails() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq(&mut shared).unwrap();
+
+        // 1. Single-fragment doorbell failure: published=true, tx_broken stays false.
+        let single_err = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[0x11u8; 64],
+                0,
+                256,
+                || Err(NvStatus(0x0f)),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(single_err, (NvStatus(0x0f), true));
+        assert!(!q.tx_broken);
+
+        // 2. Multi-fragment pre-publication failure (queue full): published=false, tx_broken=false.
+        q.init_cmdq(&mut shared).unwrap();
+        q.tx_write_ptr = q.cmdq_count - 2;
+        let pre_err = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[0x22u8; 600],
+                0,
+                256,
+                || Ok(()),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(pre_err, (NvStatus(0x1a), false));
+        assert!(!q.tx_broken);
+
+        // 3. Multi-fragment first-fragment doorbell failure: published=true AND tx_broken=true!
+        q.init_cmdq(&mut shared).unwrap();
+        let split_err = q
+            .send_fragmented_580_tracked(
+                &mut shared,
+                &mut scratch,
+                0x4c,
+                &[0x33u8; 600],
+                0,
+                256,
+                || Err(NvStatus(0x0f)),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(split_err, (NvStatus(0x0f), true));
+        assert!(q.tx_broken);
+    }
+
+    #[test]
+    fn sequencer_core_op_preserves_hs_falcon_exec_error_and_restores_fbif() {
+        use crate::gpu::gsp_hs_falcon::{
+            NV_PGC6_BSI_SECURE_SCRATCH_14, NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE,
+        };
+        use std::collections::BTreeMap;
+
+        struct SeqCoreIo {
+            regs: BTreeMap<u32, u32>,
+            fail_read: Option<(u32, NvStatus)>,
+            fail_write: Option<(u32, NvStatus)>,
+            fail_second_write: Option<(u32, NvStatus)>,
+            write_counts: BTreeMap<u32, u32>,
+        }
+
+        impl SeqCoreIo {
+            fn new() -> Self {
+                let mut regs = BTreeMap::new();
+                let gsp = FalconRegs::GA102_GSP;
+                let sec2 = FalconRegs::GA102_SEC2;
+                regs.insert(
+                    gsp.reg_base + flcn_off::HWCFG2,
+                    flcn_off::HWCFG2_RESET_READY,
+                );
+                regs.insert(
+                    sec2.reg_base + flcn_off::HWCFG2,
+                    flcn_off::HWCFG2_RESET_READY,
+                );
+                regs.insert(gsp.fbif_base + flcn_off::FBIF_CTL, 0x15);
+                regs.insert(sec2.reg_base + flcn_off::CPUCTL, flcn_off::CPUCTL_HALTED);
+                regs.insert(
+                    NV_PGC6_BSI_SECURE_SCRATCH_14,
+                    NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE,
+                );
+                regs.insert(
+                    gsp.reg_base2 + flcn_off::RISCV_CPUCTL,
+                    flcn_off::RISCV_CPUCTL_ACTIVE_STAT,
+                );
+                Self {
+                    regs,
+                    fail_read: None,
+                    fail_write: None,
+                    fail_second_write: None,
+                    write_counts: BTreeMap::new(),
+                }
+            }
+        }
+
+        impl RegisterIo for SeqCoreIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if let Some((reg, st)) = self.fail_read {
+                    if reg == offset {
+                        return Err(st);
+                    }
+                }
+                Ok(self.regs.get(&offset).copied().unwrap_or(0))
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                let count = self.write_counts.entry(offset).or_insert(0);
+                *count += 1;
+                if let Some((reg, st)) = self.fail_write {
+                    if reg == offset {
+                        return Err(st);
+                    }
+                }
+                if *count >= 2 {
+                    if let Some((reg, st)) = self.fail_second_write {
+                        if reg == offset {
+                            return Err(st);
+                        }
+                    }
+                }
+                self.regs.insert(offset, value);
+                Ok(())
+            }
+        }
+
+        let gsp = FalconRegs::GA102_GSP;
+        let sec2 = FalconRegs::GA102_SEC2;
+
+        // 1. Unknown opcode -> pre-MMIO InvalidInput.
+        let mut io = SeqCoreIo::new();
+        let err =
+            execute_gsp_sequencer_core_op(&mut io, 99, 0x1_2345_0000, 0x42, |_| {}).unwrap_err();
+        assert_eq!(
+            err,
+            HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(err.is_invalid_input());
+        assert!(!err.is_quiesced());
+
+        // 2. CORE_RESET happy path sets FBIF_CTL bit 7 and zeroes DMACTL.
+        let mut io = SeqCoreIo::new();
+        execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESET, 0, 0, |_| {}).unwrap();
+        assert_eq!(
+            io.regs[&(gsp.fbif_base + flcn_off::FBIF_CTL)],
+            0x15 | (1 << 7)
+        );
+        assert_eq!(io.regs[&(gsp.reg_base + flcn_off::DMACTL)], 0);
+
+        // 3. CORE_RESET reset error -> Unquiesced { engine_quiesced: false, transcfg_restored: true }.
+        let mut io = SeqCoreIo::new();
+        io.fail_read = Some((gsp.reg_base + flcn_off::HWCFG2, NvStatus(0x40)));
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESET, 0, 0, |_| {}),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x40),
+                cleanup_err: NvStatus(0x40),
+                engine_quiesced: false,
+                transcfg_restored: true,
+            })
+        );
+
+        // 4. CORE_RESET DMACTL write failure restores saved FBIF_CTL -> Quiesced.
+        let mut io = SeqCoreIo::new();
+        io.fail_write = Some((gsp.reg_base + flcn_off::DMACTL, NvStatus(0x40)));
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESET, 0, 0, |_| {}),
+            Err(HsFalconExecError::Quiesced(NvStatus(0x40)))
+        );
+        assert_eq!(io.regs[&(gsp.fbif_base + flcn_off::FBIF_CTL)], 0x15);
+
+        // 5. CORE_RESET DMACTL write failure + FBIF_CTL restore failure -> Unquiesced.
+        let mut io = SeqCoreIo::new();
+        io.fail_write = Some((gsp.reg_base + flcn_off::DMACTL, NvStatus(0x40)));
+        io.fail_second_write = Some((gsp.fbif_base + flcn_off::FBIF_CTL, NvStatus(0x55)));
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESET, 0, 0, |_| {}),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x40),
+                cleanup_err: NvStatus(0x55),
+                engine_quiesced: true,
+                transcfg_restored: false,
+            })
+        );
+
+        // 6. CORE_START / CORE_WAIT_FOR_HALT errors -> Unquiesced.
+        let mut io = SeqCoreIo::new();
+        io.fail_read = Some((gsp.reg_base + flcn_off::CPUCTL, NvStatus(0x40)));
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_START, 0, 0, |_| {}),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x40),
+                cleanup_err: NvStatus(0x40),
+                engine_quiesced: false,
+                transcfg_restored: true,
+            })
+        );
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_WAIT_FOR_HALT, 0, 0, |_| {}),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x40),
+                cleanup_err: NvStatus(0x40),
+                engine_quiesced: false,
+                transcfg_restored: true,
+            })
+        );
+
+        // 7. CORE_RESUME happy path programs boot args via program_libos_boot_args_addr.
+        let mut io = SeqCoreIo::new();
+        let args_dma = 0x0000_0001_abcd_0000u64;
+        execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESUME, args_dma, 0x42, |_| {})
+            .unwrap();
+        assert_eq!(
+            io.regs[&(gsp.reg_base + flcn_off::MAILBOX0)],
+            args_dma as u32
+        );
+        assert_eq!(
+            io.regs[&(gsp.reg_base + flcn_off::MAILBOX1)],
+            (args_dma >> 32) as u32
+        );
+        assert_eq!(io.regs[&(gsp.reg_base + flcn_off::FALCON_OS)], 0x42);
+
+        // 8. CORE_RESUME with SEC2 not halted -> Unquiesced(0x55) preserved verbatim.
+        let mut io = SeqCoreIo::new();
+        io.regs.insert(sec2.reg_base + flcn_off::CPUCTL, 0);
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESUME, args_dma, 0x42, |_| {}),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x55),
+                cleanup_err: NvStatus(0x55),
+                engine_quiesced: false,
+                transcfg_restored: true,
+            })
+        );
+
+        // 9. CORE_RESUME reload failure with SEC2 halted & GSP inactive -> Quiesced(0x65).
+        let mut io = SeqCoreIo::new();
+        io.regs.insert(sec2.reg_base + flcn_off::MAILBOX0, 0xdead);
+        io.regs.insert(gsp.reg_base2 + flcn_off::RISCV_CPUCTL, 0);
+        assert_eq!(
+            execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESUME, args_dma, 0x42, |_| {}),
+            Err(HsFalconExecError::Quiesced(NvStatus(0x65)))
+        );
+        assert_eq!(io.regs[&(gsp.reg_base + flcn_off::MAILBOX0)], 0);
+        assert_eq!(io.regs[&(gsp.reg_base + flcn_off::MAILBOX1)], 0);
+    }
+
+    #[test]
+    fn r620_nvkv_system_info_and_static_config_validate_for_install_over_msgq() {
+        use crate::gpu::nvkv::{host_arch, sc_present, R620SystemInfo};
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut nvdm_buf = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = DummyIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            msg_head: 0,
+            msg_tail: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Encode R620SystemInfo with all #663 explicit fields and send via GMCAPI_CMD_GSP_INIT.
+        let sys_info = R620SystemInfo {
+            gpu_phys_addr: 0xfa00_0000,
+            gpu_phys_fb_addr: 0x0000_00c0_0000_0000,
+            gpu_phys_inst_addr: 0x0000_00c4_0000_0000,
+            gpu_phys_io_addr: 0xe000,
+            domain: 0,
+            bus: 1,
+            device: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x2504,
+            subvendor_id: 0x10de,
+            subdevice_id: 0x1525,
+            revision_id: 0xa1,
+            host_arch: host_arch::X86_64,
+            pci_config_mirror_base: 0x0008_8000,
+            pci_config_mirror_size: 0x0000_1000,
+            flr_supported: true,
+            bar0_64b_supported: false,
+            is_primary: true,
+            console_mem_size: 0x0100_0000,
+            max_user_va: 0x0000_7fff_ffff_f000,
+            host_page_size: 0x1000,
+            notify_op_shared_surface_phys_addr: 0,
+            enable_resizable_bar: false,
+            enable_dyn_bar1_p2p: false,
+            unpriv_profiling: false,
+            disable_ecc: false,
+            hypervisor_type: 4,
+            is_grid_build: false,
+            sriov_total_vfs: 0,
+            sriov_first_vf_offset: 0,
+            sriov_vf_flags: 0,
+            vf_first_bar0: 0,
+            vf_first_bar1: 0,
+            vf_first_bar2: 0,
+            driver_version: "620.73.04",
+            driver_changelist: 39357056,
+        };
+        let mut si_buf = vec![0u8; 4096];
+        let si_len = sys_info.encode_nvkv(&mut si_buf).unwrap();
+        let seq = q
+            .send_gmcapi_620(
+                &mut shared,
+                &mut scratch,
+                &mut nvdm_buf,
+                &mut io,
+                gmc_cmd::GSP_INIT,
+                &si_buf[..si_len],
+                49152,
+                || {},
+            )
+            .unwrap();
+        assert_eq!(seq, 0);
+        assert_eq!(io.cmd_head, 1);
+
+        // Link statq and stage a sparse response (missing required install keys) followed by a
+        // complete response; validate_for_install() must reject the sparse one and accept the full one.
+        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
+        wr_u32_le(
+            &mut shared,
+            GSP_STATQ_OFFSET + 4,
+            GSP_STATQ_BYTES_620 as u32,
+        );
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
+
+        let write_statq_gmc = |shared: &mut [u8], slot: usize, payload: &[u8]| {
+            let off = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + slot * MSG_PAGE_BYTES;
+            let nvdm_len = GMCAPI_HEADER_BYTES + payload.len();
+            let total_mctp = MSG_ELEM_HDR_620_NO_ENC + nvdm_len;
+            wr_u32_le(shared, off, MCTP_MAGIC);
+            wr_u32_le(shared, off + 4, total_mctp as u32);
+            wr_u32_le(shared, off + 8, mctp_create_transport_header(1, 1, 0, 0, 0));
+            wr_u32_le(shared, off + 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+            wr_u32_le(shared, off + 16, nvdm_len as u32);
+            GmcApiHeader::response(gmc_cmd::GSP_INIT, payload.len() as u32, seq, 0)
+                .encode(
+                    &mut shared[off + MSG_ELEM_HDR_620_NO_ENC
+                        ..off + MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
+                )
+                .unwrap();
+            shared[off + MSG_620_GMCAPI_PAYLOAD_OFFSET
+                ..off + MSG_620_GMCAPI_PAYLOAD_OFFSET + payload.len()]
+                .copy_from_slice(payload);
+        };
+
+        // Slot 0: sparse response with only GPU_NAME_STRING.
+        let mut sparse_nvkv = vec![0u8; 256];
+        let mut nw = NvkvWriter::new(&mut sparse_nvkv);
+        nw.set_string8(0, sc_key::GPU_NAME_STRING, b"RTX 3060")
+            .unwrap();
+        let sparse_len = nw.bytes_written();
+        write_statq_gmc(&mut shared, 0, &sparse_nvkv[..sparse_len]);
+
+        // Slot 1: complete static config satisfying REQUIRED_FOR_INSTALL + region 0 bounds.
+        let mut full_nvkv = vec![0u8; 512];
+        let mut nw = NvkvWriter::new(&mut full_nvkv);
+        nw.set_string8(0, sc_key::GPU_NAME_STRING, b"RTX 3060")
+            .unwrap();
+        nw.set_seq64(0, sc_key::FB_LENGTH, &[0x0000_0003_0000_0000])
+            .unwrap();
+        nw.set_seq32(
+            0,
+            sc_key::INTERNAL_CLIENT_HANDLE,
+            &[0xc1d0_0001, 0x0008_0001, 0x2080_0001],
+        )
+        .unwrap();
+        nw.set_imm32(0, sc_key::FB_REGION_COUNT, 1).unwrap();
+        nw.set_seq64(0, sc_key::FB_REGION_BASE, &[0, 0x0000_0002_ffff_ffff])
+            .unwrap();
+        let full_len = nw.bytes_written();
+        write_statq_gmc(&mut shared, 1, &full_nvkv[..full_len]);
+        io.msg_head = 2;
+
+        // First receive: sparse config decodes, records GPU_NAME presence, fails validate_for_install.
+        let (nvdm_t, rlen) = q
+            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(nvdm_t, NVDM_TYPE_GMCAPI);
+        let mut cfg = R620GspStaticConfig::empty();
+        R620GspStaticConfig::decode_into(
+            &scratch[MSG_620_GMCAPI_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + rlen],
+            &mut cfg,
+        )
+        .unwrap();
+        assert!(cfg.has_fields(sc_present::GPU_NAME));
+        assert!(!cfg.has_fields(sc_present::REQUIRED_FOR_INSTALL));
+        assert_eq!(cfg.validate_for_install(), Err(NvStatus(0x25)));
+
+        // Second receive: full config decodes and passes validate_for_install.
+        let (nvdm_t, rlen) = q
+            .recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(nvdm_t, NVDM_TYPE_GMCAPI);
+        R620GspStaticConfig::decode_into(
+            &scratch[MSG_620_GMCAPI_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + rlen],
+            &mut cfg,
+        )
+        .unwrap();
+        assert!(cfg.has_fields(sc_present::REQUIRED_FOR_INSTALL));
+        assert_eq!(cfg.validate_for_install(), Ok(()));
+    }
+}
