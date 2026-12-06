@@ -12215,9 +12215,12 @@ mod pr10_tests {
                 true,
             )
             .is_some());
+        let dev1_sid = node.classes.device_default_space_id(cl1, dev1);
         let (alloc_va, _) = node
             .classes
-            .alloc_dma_va(cl1, 0, 0x7002, 0x3e02, gpu1, 0, 0x1_0000, 0x1_0000)
+            .alloc_dma_va(
+                cl1, 0, 0x7002, 0x3e02, gpu1, 0, dev1_sid, 0x1_0000, 0x1_0000,
+            )
             .expect("dynamic VA allocation on GPU 1");
         assert!(
             alloc_va >= first_dyn_va + 0x1_0000,
@@ -15405,7 +15408,18 @@ mod pr10_tests {
             "old live DMA record must stay intact on failure before any PTE write"
         );
         assert!(!os.freed_pages.contains(&tok_a));
-        // Old VA-table entry must still be intact too (unmap succeeds cleanly).
+        // Old VA-table entry must still be intact before issuing the unmap.
+        assert!(
+            node.classes.memory.dma_mappings.iter().flatten().any(|m| {
+                m.client == cl
+                    && m.dma == 0x70f2
+                    && m.memory == 0x3e51
+                    && m.base == va
+                    && m.mapped_size == 0x2000
+            }),
+            "old VA-table entry must stay intact on failure before any PTE write"
+        );
+        // Hardware cleanup via unmap succeeds cleanly.
         let mut unmap_top = [0u8; 0x30];
         unmap_top[0..4].copy_from_slice(&cl.to_le_bytes());
         unmap_top[4..8].copy_from_slice(&dev.to_le_bytes());
@@ -15668,9 +15682,12 @@ mod pr10_tests {
 
         // Dynamic `alloc_dma_va` (which starts at `0x1_2000_0000`) must skip past the quarantined
         // `[0x1_2000_0000, 0x1_2020_0000)` orphan range as well.
+        let dev_sid = node.classes.device_default_space_id(cl, dev);
         let (dyn_va, _) = node
             .classes
-            .alloc_dma_va(cl, 0, 0x70f9, 0x3e99, gpu_id, 0, 0x1_0000, 0x1_0000)
+            .alloc_dma_va(
+                cl, 0, 0x70f9, 0x3e99, gpu_id, 0, dev_sid, 0x1_0000, 0x1_0000,
+            )
             .expect("dynamic VA alloc must succeed outside quarantined range");
         assert!(
             dyn_va >= va + sparse_len,
@@ -15909,8 +15926,12 @@ mod pr10_tests {
             (0x2_0000_0000u64 >> 10) as u32
         );
 
-        // 2. PRRT_kwDOV-kH5s7AWxng: handle-0 sparse reservations on sibling Devices with distinct
-        //    default_space_ids are NOT aliases; freeing one must retire its sparse range.
+        // 2. PRRT_kwDOV-kH5s7AWxng & PRRT_kwDOV-kH5s7AXRX3:
+        //    - Two sibling Devices sharing the native default hardware root (`space_pdb == 0`)
+        //      MUST NOT reserve overlapping fixed sparse ranges even when their software
+        //      `default_space_id`s differ.
+        //    - Once given independent SplitVAS roots (`space_pdb != 0`), identical VAs ARE allowed
+        //      and freeing one retires its own root without being suppressed by the sibling.
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1091u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
@@ -15956,7 +15977,8 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(
+        // Sibling Device sharing the native default root (`space_pdb == 0`) must be rejected.
+        assert_ne!(
             alloc_with(
                 &mut node,
                 &mut os,
@@ -15968,7 +15990,54 @@ mod pr10_tests {
                 memory::CLASS_VIRTUAL,
                 &mut virt_p2
             ),
-            0
+            0,
+            "sibling Device sharing native default root (space_pdb == 0) must not reserve overlapping sparse VA"
+        );
+
+        // Give dev1 and dev2 independent SplitVAS default roots (`space_pdb != 0`): now dev2 CAN
+        // reserve the identical VA on its own SplitVAS root, and freeing dev1's reservation retires
+        // dev1's root cleanly without being suppressed by dev2.
+        let pdb1 = PageDir {
+            address: 0x4400_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        let pdb2 = PageDir {
+            address: 0x4500_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl1, dev1, Some(pdb1)),
+            status::OK
+        );
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl1, dev2, Some(pdb2)),
+            status::OK
+        );
+        let mut virt_p2_split = [0u8; memory::PARAMS];
+        virt_p2_split[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p2_split[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p2_split[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        virt_p2_split[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev2,
+                0x50c2,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p2_split
+            ),
+            0,
+            "independent SplitVAS root (space_pdb != 0) must be allowed to reserve identical VA"
         );
         eng.unmap_sparse_log.clear();
         let mut free_top = [0u8; 16];
@@ -15989,16 +16058,39 @@ mod pr10_tests {
         );
         assert!(
             eng.unmap_sparse_log
-                .contains(&(gpu_id, 0, va, sparse_len, false)),
-            "freeing handle-0 sparse reservation on dev1 must not be suppressed by sibling dev2"
+                .contains(&(gpu_id, pdb1.address, va, sparse_len, false)),
+            "freeing handle-0 sparse reservation on dev1 must retire dev1's SplitVAS root"
         );
 
         // 3. PRRT_kwDOV-kH5s7AWxni: orphan created on native shared default root (space_pdb == 0)
         //    must block fixed 0x50a0 reuse by a DIFFERENT client sharing that native root.
+        let (st, dev_native) = alloc(&mut node, &who1, cl1, CLASS_DEVICE, &dev_p1);
+        assert_eq!(st, 0);
+        let mut virt_native = [0u8; memory::PARAMS];
+        virt_native[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_native[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_native[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        virt_native[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev_native,
+                0x50c9,
+                memory::CLASS_VIRTUAL,
+                &mut virt_native
+            ),
+            0
+        );
         eng.fail_unmap = true;
         node.classes.fail_dma_map_record = true;
-        free_top[4..8].copy_from_slice(&dev2.to_le_bytes());
-        free_top[8..12].copy_from_slice(&0x50c2u32.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev_native.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x50c9u32.to_le_bytes());
         assert_eq!(
             run_escape(
                 &mut node,
@@ -16051,6 +16143,343 @@ mod pr10_tests {
             ),
             0,
             "second client on shared native default root must see quarantined orphan VA range"
+        );
+    }
+
+    #[test]
+    fn r10_same_client_two_devices_dynamic_va_and_quarantine_and_backing_and_ctx_dma2_vas() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x109a_u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(100, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev1) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let (st, dev2) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        assert_ne!(
+            node.classes.device_default_space_id(cl, dev1),
+            node.classes.device_default_space_id(cl, dev2)
+        );
+        let pdb1 = PageDir {
+            address: 0x4600_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        let pdb2 = PageDir {
+            address: 0x4700_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl, dev1, Some(pdb1)),
+            status::OK
+        );
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl, dev2, Some(pdb2)),
+            status::OK
+        );
+
+        // 1. PRRT_kwDOV-kH5s7AXRXz: One client owns two Devices on the same GPU.
+        //    dev2 creates a 0x90f1 GPU_DEVICE_DEFAULT alias and reserves the first dynamic VA slot
+        //    (0x1_2000_0000) via that alias with NO dma_maps record. A dynamic DMA_MAP on dev2's
+        //    0x70 handle must pass dev2's resolved space_id into alloc_dma_va and skip the slot.
+        let mut alias_p = [0u8; 56];
+        alias_p[0..4].copy_from_slice(&3u32.to_le_bytes()); // GPU_DEVICE_DEFAULT
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev2,
+                0x90a2,
+                0x90f1,
+                &mut alias_p
+            ),
+            0
+        );
+        let first_dyn_va = 0x1_2000_0000u64;
+        let mut res_p = [0u8; memory::PARAMS];
+        res_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        res_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        res_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        res_p[80..88].copy_from_slice(&first_dyn_va.to_le_bytes());
+        res_p[108..112].copy_from_slice(&0x90a2u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev2,
+                0x50d1,
+                memory::CLASS_VIRTUAL,
+                &mut res_p
+            ),
+            0
+        );
+        let mut v70_p = [0u8; 24];
+        v70_p[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev2, 0x70d2, 0x70, &mut v70_p),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes()); // SYSMEM
+        sys_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev2,
+                0x3ed1,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev2.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x70d2u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x3ed1u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        let mapped_va = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+        assert!(
+            mapped_va >= first_dyn_va + 0x1_0000,
+            "dev2 dynamic DMA VA {mapped_va:#x} must skip dev2's 0x90f1 alias reservation at {first_dyn_va:#x}"
+        );
+
+        // 2. PRRT_kwDOV-kH5s7AXRX7: A QuarantinedVirtual range with no dma_maps record must block
+        //    both fixed DMA_MAP (via reserve_dma_map) and dynamic fallback (alloc_space_dma_va)
+        //    using hw_space_matches(gpu, space_pdb, space_id).
+        let q_va = 0x40_0000_0000u64;
+        let q_len = 0x20_0000u64;
+        let dev2_sid = node.classes.device_default_space_id(cl, dev2);
+        assert!(node
+            .classes
+            .memory
+            .insert(memory::Object {
+                client: 0,
+                handle: 0,
+                gpu: gpu_id,
+                size: q_len,
+                backing: Backing::QuarantinedVirtual {
+                    space_pdb: pdb2.address,
+                    space_id: dev2_sid,
+                    range: memory::Extent {
+                        base: q_va,
+                        last: q_va + q_len - 1,
+                    },
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .is_ok());
+        // Fixed DMA_MAP overlapping the quarantined extent must be rejected.
+        let mut fixed_q = [0u8; 0x40];
+        fixed_q[0..4].copy_from_slice(&cl.to_le_bytes());
+        fixed_q[4..8].copy_from_slice(&dev2.to_le_bytes());
+        fixed_q[8..12].copy_from_slice(&0x70d2u32.to_le_bytes());
+        fixed_q[12..16].copy_from_slice(&0x3ed1u32.to_le_bytes());
+        fixed_q[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        fixed_q[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+        fixed_q[0x30..0x38].copy_from_slice(&q_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut fixed_q,
+                &mut []
+            ),
+            status::INVALID_ARGUMENT.0,
+            "fixed DMA_MAP overlapping QuarantinedVirtual range must fail with INVALID_ARGUMENT"
+        );
+        // Dynamic fallback alloc_space_dma_va must skip the quarantined extent even when queried
+        // with matching space_id (via hw_space_matches), while an unrelated SplitVAS root is unaffected.
+        let fallback_va_same_sid = node
+            .classes
+            .alloc_space_dma_va(gpu_id, 0, dev2_sid, 0x1_0000, 0x1_0000);
+        assert!(
+            fallback_va_same_sid >= q_va + q_len,
+            "alloc_space_dma_va {fallback_va_same_sid:#x} must skip QuarantinedVirtual matched by space_id"
+        );
+        let fallback_va_same_pdb =
+            node.classes
+                .alloc_space_dma_va(gpu_id, pdb2.address, dev2_sid, 0x1_0000, 0x1_0000);
+        assert!(
+            fallback_va_same_pdb >= q_va + q_len,
+            "alloc_space_dma_va {fallback_va_same_pdb:#x} must skip QuarantinedVirtual matched by (pdb, space_id)"
+        );
+        let dev1_sid = node.classes.device_default_space_id(cl, dev1);
+        let fallback_va_other_root =
+            node.classes
+                .alloc_space_dma_va(gpu_id, pdb1.address, dev1_sid, 0x1_0000, 0x1_0000);
+        assert_eq!(
+            fallback_va_other_root, q_va,
+            "independent SplitVAS root must not be blocked by dev2's QuarantinedVirtual extent"
+        );
+
+        // 3. PRRT_kwDOV-kH5s7AXRYB: Nonempty DMA_MAP with unsupported backing (Backing::Virtual)
+        //    must return INVALID_ARGUMENT before reserving DMA VA or pinning an export slot.
+        let before_va_count = node.classes.memory.dma_mappings.iter().flatten().count();
+        let before_pin_count = node.classes.memory.export_pin_count();
+        let mut bad_map = [0u8; 0x40];
+        bad_map[0..4].copy_from_slice(&cl.to_le_bytes());
+        bad_map[4..8].copy_from_slice(&dev2.to_le_bytes());
+        bad_map[8..12].copy_from_slice(&0x70d2u32.to_le_bytes());
+        bad_map[12..16].copy_from_slice(&0x50d1u32.to_le_bytes()); // Backing::Virtual
+        bad_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut bad_map,
+                &mut []
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+            before_va_count,
+            "rejected Virtual-backing DMA_MAP must roll back VA-table slot"
+        );
+        assert_eq!(
+            node.classes.memory.export_pin_count(),
+            before_pin_count,
+            "rejected Virtual-backing DMA_MAP must not leak an export pin"
+        );
+
+        // 4. PRRT_kwDOV-kH5s7AXRYG: RM_ALLOC_CONTEXT_DMA2 promoting a 0x70 handle bound to an
+        //    explicit 0x90f1 SplitVAS must preserve that VAS selector on subsequent DMA_MAP.
+        let mut vas_new_p = [0u8; 56];
+        vas_new_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_new_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev1,
+                0x90e1,
+                0x90f1,
+                &mut vas_new_p
+            ),
+            0
+        );
+        let split_pdb = PageDir {
+            address: 0x4800_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_split_vas_directory(cl, 0x90e1, Some(split_pdb)),
+            status::OK
+        );
+        let mut src_70_p = [0u8; 24];
+        src_70_p[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        src_70_p[16..20].copy_from_slice(&0x90e1u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev1,
+                0x70e1,
+                0x70,
+                &mut src_70_p
+            ),
+            0
+        );
+        let mut ctx_dma2_top = [0u8; 0x38];
+        ctx_dma2_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        ctx_dma2_top[4..8].copy_from_slice(&dev1.to_le_bytes());
+        ctx_dma2_top[8..12].copy_from_slice(&0x70e2u32.to_le_bytes()); // hNew
+        ctx_dma2_top[12..16].copy_from_slice(&0x0002u32.to_le_bytes()); // hClass
+        ctx_dma2_top[24..28].copy_from_slice(&0x70e1u32.to_le_bytes()); // hMemory
+        ctx_dma2_top[40..48].copy_from_slice(&0x1_0000_0000u64.to_le_bytes()); // limit
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC_CONTEXT_DMA2,
+                &mut ctx_dma2_top,
+                &mut []
+            ),
+            0
+        );
+        let promoted = node.classes.memory.find(cl, 0x70e2).expect("promoted 0x70");
+        assert!(
+            matches!(promoted.backing, Backing::Virtual { space: 0x90e1, .. }),
+            "promoted 0x70 handle must retain explicit source VAS 0x90e1, got {:?}",
+            promoted.backing
+        );
+        eng.sysmem_maps.clear();
+        let mut map_promoted = [0u8; 0x40];
+        map_promoted[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_promoted[4..8].copy_from_slice(&dev1.to_le_bytes());
+        map_promoted[8..12].copy_from_slice(&0x70e2u32.to_le_bytes());
+        map_promoted[12..16].copy_from_slice(&0x3ed1u32.to_le_bytes());
+        map_promoted[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_promoted,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.sysmem_maps
+                .iter()
+                .any(|m| m.0 == gpu_id && m.1 == split_pdb.address),
+            "DMA_MAP through promoted 0x70 handle must target source SplitVAS PDB {:#x}, got {:?}",
+            split_pdb.address,
+            eng.sysmem_maps
         );
     }
 }

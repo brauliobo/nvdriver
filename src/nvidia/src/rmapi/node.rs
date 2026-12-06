@@ -1710,6 +1710,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle,
                 gpu,
                 space_pdb,
+                space_id,
                 map_len_for_va,
                 map_len_aligned,
             ) {
@@ -1723,8 +1724,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     0x1_0000
                 };
                 (
-                    self.classes
-                        .alloc_space_dma_va(gpu, space_pdb, map_len_for_va, dma_align),
+                    self.classes.alloc_space_dma_va(
+                        gpu,
+                        space_pdb,
+                        space_id,
+                        map_len_for_va,
+                        dma_align,
+                    ),
                     None,
                 )
             }
@@ -1788,6 +1794,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         if map_len_aligned != 0 {
+            if !matches!(
+                backing,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            ) {
+                rollback_va_table(self);
+                return status::INVALID_ARGUMENT;
+            }
             self.retry_overlapping_pending_dma_cleanups(
                 os,
                 engine,
@@ -3623,6 +3636,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut vparams = [0u8; 24];
             set_quad(&mut vparams, 0, offset);
             set_quad(&mut vparams, 8, limit);
+            let source_space = match bound
+                .classes
+                .memory
+                .find(h_client, h_memory)
+                .map(|m| m.backing)
+            {
+                Some(Backing::Virtual { space, .. }) => space,
+                _ => 0,
+            };
+            vparams[16..20].copy_from_slice(&source_space.to_le_bytes());
             let mut req = Alloc {
                 root: h_client,
                 parent: h_parent,

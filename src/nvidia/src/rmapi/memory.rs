@@ -2746,6 +2746,11 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    #[cfg(test)]
+    pub fn export_pin_count(&self) -> usize {
+        self.export_pins.iter().flatten().count()
+    }
+
     fn video_cache_add_extent(&mut self, ext: Extent) {
         if !self.video_cache_valid {
             return;
@@ -3380,7 +3385,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
-        same_space: impl FnMut(u32, u32) -> bool,
+        mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         self.alloc_dma_va_in_space_with_extra(
             client,
@@ -3390,7 +3395,7 @@ impl<A: RmAlloc> Table<A> {
             size,
             mapped_size,
             None,
-            same_space,
+            |c, _h, _g, s| same_space(c, s),
             |_| true,
         )
     }
@@ -3409,7 +3414,7 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         hw_space: Option<(u32, u64, u64)>,
-        mut same_space: impl FnMut(u32, u32) -> bool,
+        mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
@@ -3427,7 +3432,7 @@ impl<A: RmAlloc> Table<A> {
                     space: owner,
                     range: Some(ext),
                     ..
-                } if same_space(object.client, owner) => Some(ext),
+                } if same_space(object.client, object.handle, object.gpu, owner) => Some(ext),
                 Backing::QuarantinedVirtual {
                     space_pdb,
                     space_id,
@@ -3447,7 +3452,10 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
-            if mapping.reserves_va && same_space(mapping.client, mapping.space) {
+            let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
+            if mapping.reserves_va
+                && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            {
                 let ext = Extent {
                     base: mapping.base,
                     last: mapping.last,

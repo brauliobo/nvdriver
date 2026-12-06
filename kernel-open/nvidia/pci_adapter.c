@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
 #include <linux/atomic.h>
@@ -1221,8 +1222,13 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
         error = -ERANGE;
     else {
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
-        for (i = 0; i < count; i++)
+        for (i = 0; i < count; i++) {
             writel(value, dst + 4 * i);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+            if ((i & 0xffff) == 0xffff)
+                cond_resched();
+#endif
+        }
     }
     mutex_unlock(&p->access);
     return error;
