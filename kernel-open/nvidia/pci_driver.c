@@ -2,6 +2,7 @@
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/pm.h>
 #include <linux/module.h>
@@ -80,7 +81,7 @@ static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
 
 struct nv_rs_sriov_disable_work {
-    struct work_struct work;
+    struct delayed_work dwork;
     struct list_head node;
     struct pci_dev *pdev;
 };
@@ -182,28 +183,24 @@ fail_lease:
 static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 {
     struct nv_rs_sriov_disable_work *dw =
-        container_of(work, struct nv_rs_sriov_disable_work, work);
+        container_of(to_delayed_work(work), struct nv_rs_sriov_disable_work, dwork);
     struct pci_dev *pdev = dw->pdev;
-    bool should_disable = false;
-    int tries;
+    bool should_disable;
 
-    /* Wait briefly without blocking on device_lock if our own nv_rs_remove()
-     * is still returning to device_release_driver(). Never hold device_lock
-     * across pci_disable_sriov(): on kernels where sriov_del_vfs() acquires
-     * pci_rescan_remove_lock, holding device_lock across pci_disable_sriov()
-     * would ABBA-deadlock with concurrent PF removal (rescan_lock -> device_lock).
-     * Rebind of this driver is prevented by keeping dw->node on
-     * nv_rs_sriov_disabling_list until pci_disable_sriov() finishes. */
-    for (tries = 0; tries < 250; tries++) {
-        if (device_trylock(&pdev->dev)) {
-            should_disable = !pdev->driver && pdev->is_physfn && pci_num_vf(pdev) > 0;
-            device_unlock(&pdev->dev);
-            break;
-        }
-        if (READ_ONCE(pdev->driver) != &nv_rs_driver)
-            break;
-        usleep_range(100, 200);
+    /* Acquire device_lock without blocking so we never stall the workqueue or
+     * ABBA-deadlock with concurrent PF removal (pci_rescan_remove_lock ->
+     * device_lock). If device_lock is busy (e.g., nv_rs_remove() is still
+     * unwinding inside device_release_driver() after clearing pdev->driver),
+     * requeue this work item and keep dw->node on nv_rs_sriov_disabling_list
+     * until we acquire device_lock and decide whether disable is needed.
+     * Never hold device_lock across pci_disable_sriov()/sriov_del_vfs(). */
+    if (!device_trylock(&pdev->dev)) {
+        queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, msecs_to_jiffies(10));
+        return;
     }
+
+    should_disable = !pdev->driver && pdev->is_physfn && pci_num_vf(pdev) > 0;
+    device_unlock(&pdev->dev);
 
     if (should_disable) {
         if (pci_vfs_assigned(pdev)) {
@@ -241,12 +238,12 @@ static void nv_rs_remove(struct pci_dev *pdev)
              * across pci_disable_sriov()/sriov_del_vfs(). */
             struct nv_rs_sriov_disable_work *dw = kzalloc(sizeof(*dw), GFP_KERNEL);
             if (dw) {
-                INIT_WORK(&dw->work, nv_rs_sriov_disable_work_fn);
+                INIT_DELAYED_WORK(&dw->dwork, nv_rs_sriov_disable_work_fn);
                 INIT_LIST_HEAD(&dw->node);
                 dw->pdev = pci_dev_get(pdev);
                 mutex_lock(&nv_rs_sriov_guard_lock);
                 list_add_tail(&dw->node, &nv_rs_sriov_disabling_list);
-                queue_work(nv_rs_sriov_wq, &dw->work);
+                queue_delayed_work(nv_rs_sriov_wq, &dw->dwork, 0);
                 mutex_unlock(&nv_rs_sriov_guard_lock);
             } else {
                 dev_warn(&pdev->dev,
