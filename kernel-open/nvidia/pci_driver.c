@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
@@ -140,22 +141,63 @@ fail_lease:
     nv_rs_pci_put(lease);
     return error;
 }
+#ifdef CONFIG_PCI_IOV
+static struct workqueue_struct *nv_rs_sriov_wq;
+
+struct nv_rs_sriov_disable_work {
+    struct work_struct work;
+    struct pci_dev *pdev;
+};
+
+static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
+{
+    struct nv_rs_sriov_disable_work *dw =
+        container_of(work, struct nv_rs_sriov_disable_work, work);
+    struct pci_dev *pdev = dw->pdev;
+
+    device_lock(&pdev->dev);
+    if (!pdev->driver && pdev->is_physfn && pci_num_vf(pdev) > 0) {
+        if (pci_vfs_assigned(pdev)) {
+            dev_warn(&pdev->dev,
+                     "leaving %d assigned SR-IOV VF(s) enabled after PF unbind\n",
+                     pci_num_vf(pdev));
+        } else {
+            pci_disable_sriov(pdev);
+        }
+    }
+    device_unlock(&pdev->dev);
+    pci_dev_put(pdev);
+    kfree(dw);
+}
+#endif
+
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
-        /* Never call pci_disable_sriov() from .remove(): physical PF removal
-         * invokes .remove() with pci_rescan_remove_lock already held, and
-         * sriov_del_vfs() reacquires that mutex, deadlocking teardown before
-         * the GPU owner is released. Explicit disable remains supported via
-         * nv_rs_sriov_configure(pdev, 0) (sriov_numvfs=0), which still rejects
-         * disable while VFs are assigned. */
-        dev_warn(&pdev->dev,
-                 "removing PF with %d VFs enabled (%s); skipping pci_disable_sriov in .remove() to avoid pci_rescan_remove_lock deadlock\n",
-                 pci_num_vf(pdev),
-                 pci_vfs_assigned(pdev) ? "assigned" : "unassigned");
+        if (pci_vfs_assigned(pdev)) {
+            dev_warn(&pdev->dev,
+                     "removing PF with %d assigned VFs enabled; leaving assigned VFs intact\n",
+                     pci_num_vf(pdev));
+        } else if (nv_rs_sriov_wq) {
+            /* Defer pci_disable_sriov() to nv_rs_sriov_wq so physical PF removal
+             * (which invokes .remove() with pci_rescan_remove_lock held) cannot
+             * self-deadlock inside sriov_del_vfs(), while ordinary unbind and
+             * rmmod (which flushes nv_rs_sriov_wq in driver_unregister) disable
+             * all unassigned VFs once device_lock/rescan_remove_lock drop. */
+            struct nv_rs_sriov_disable_work *dw = kzalloc(sizeof(*dw), GFP_KERNEL);
+            if (dw) {
+                INIT_WORK(&dw->work, nv_rs_sriov_disable_work_fn);
+                dw->pdev = pci_dev_get(pdev);
+                queue_work(nv_rs_sriov_wq, &dw->work);
+            } else {
+                dev_warn(&pdev->dev,
+                         "failed to queue deferred SR-IOV disable for %d unassigned VFs; disable via sriov_numvfs=0 after rebind\n",
+                         pci_num_vf(pdev));
+            }
+        }
     }
 #endif
     /* No engines/IRQs are active during current preparation. Future runtime
@@ -524,17 +566,36 @@ static struct pci_driver nv_rs_driver = {
 int nv_rs_pci_driver_register(void)
 {
     int error;
+#ifdef CONFIG_PCI_IOV
+    nv_rs_sriov_wq = alloc_ordered_workqueue("nv_rs_sriov", 0);
+    if (!nv_rs_sriov_wq)
+        return -ENOMEM;
+#endif
     error = nv_rs_gpu_owner_queue_init();
-    if (error) return error;
+    if (error) {
+#ifdef CONFIG_PCI_IOV
+        destroy_workqueue(nv_rs_sriov_wq);
+        nv_rs_sriov_wq = NULL;
+#endif
+        return error;
+    }
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
         nv_rs_gpu_owner_queue_destroy();
+#ifdef CONFIG_PCI_IOV
+        destroy_workqueue(nv_rs_sriov_wq);
+        nv_rs_sriov_wq = NULL;
+#endif
         return error;
     }
     error = nv_rs_platform_driver_register();
     if (error) {
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_gpu_owner_queue_destroy();
+#ifdef CONFIG_PCI_IOV
+        destroy_workqueue(nv_rs_sriov_wq);
+        nv_rs_sriov_wq = NULL;
+#endif
     }
     return error;
 }
@@ -542,6 +603,12 @@ void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+#ifdef CONFIG_PCI_IOV
+    if (nv_rs_sriov_wq) {
+        destroy_workqueue(nv_rs_sriov_wq);
+        nv_rs_sriov_wq = NULL;
+    }
+#endif
     /* External GPU leases pin the module. Base-only removal may queue cleanup
      * during exit; the owner queue waits for every pending timer/worker owner. */
     nv_rs_gpu_owner_queue_destroy();

@@ -18,7 +18,7 @@ struct pci_dev;
 
 bool nv_rs_sriov_is_armed(void);
 bool nv_rs_sriov_is_target_dev(const struct pci_dev *pdev);
-bool nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *pdev);
+int nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *pdev);
 int nv_rs_sriov_effective_limit(const struct pci_dev *pdev);
 void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev);
 int nv_rs_sriov_reveal_init(void);

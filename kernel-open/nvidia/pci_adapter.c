@@ -297,14 +297,26 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
     if (enable_resizable_bar) {
         bool skip_rebar = false;
+        bool sriov_layout_err = false;
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
-        skip_rebar = pdev->is_physfn || nv_rs_sriov_is_verified_reveal_target(pdev);
+        int reveal_target = nv_rs_sriov_is_verified_reveal_target(pdev);
+
+        skip_rebar = pdev->is_physfn || reveal_target > 0;
 #ifdef CONFIG_PCI_ATS
         if (pdev->sriov != NULL)
             skip_rebar = true;
 #endif
+        if (!skip_rebar && reveal_target < 0) {
+            sriov_layout_err = true;
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: failed to read GA10x SR-IOV capability layout (%d); skipping BAR1 ReBAR expansion\n",
+                     reveal_target);
+        }
 #endif
-        if (skip_rebar) {
+        if (sriov_layout_err) {
+            /* Layout verification failed transiently on a matched GA10x target;
+             * avoid growing BAR1 into bridge window space that VF BARs may need. */
+        } else if (skip_rebar) {
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
             const int bar1 = 1;
             const int bar3 = 3;
@@ -431,29 +443,38 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 }
 #ifdef CONFIG_PCI_IOV
                 if (pdev->is_physfn && pdev->bus && pdev->bus->self) {
+                    struct nv_rs_vf_bar_snap {
+                        unsigned long flags;
+                        resource_size_t size;
+                        bool populated;
+                    };
                     struct pci_dev *bridge = pdev->bus->self;
                     int sriov_cap = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
                     u16 total_vfs = (u16)pci_sriov_get_totalvfs(pdev);
+                    struct nv_rs_vf_bar_snap vf_snaps[PCI_SRIOV_NUM_BARS];
                     bool need_mem = false;
                     bool need_pref = false;
                     bool any_populated = false;
                     int iov_idx;
 
+                    memset(vf_snaps, 0, sizeof(vf_snaps));
                     if (sriov_cap && total_vfs > 0) {
                         for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
                             struct resource *r = &pdev->resource[PCI_IOV_RESOURCES + iov_idx];
+                            resource_size_t sz = resource_size(r);
 
-                            if (r->flags == 0)
+                            if (r->flags == 0 || sz == 0)
                                 continue;
                             any_populated = true;
-                            if (r->parent)
+                            vf_snaps[iov_idx].flags = r->flags;
+                            vf_snaps[iov_idx].size = sz;
+                            vf_snaps[iov_idx].populated = true;
+                            if (nv_rs_pci_bar_is_assigned(pdev, PCI_IOV_RESOURCES + iov_idx))
                                 continue;
-                            if (resource_size(r) > 0 && ((r->flags & IORESOURCE_UNSET) || !r->start)) {
-                                if (r->flags & IORESOURCE_PREFETCH)
-                                    need_pref = true;
-                                else if (r->flags & IORESOURCE_MEM)
-                                    need_mem = true;
-                            }
+                            if (r->flags & IORESOURCE_PREFETCH)
+                                need_pref = true;
+                            else if (r->flags & IORESOURCE_MEM)
+                                need_mem = true;
                         }
                         if (!any_populated) {
                             dev_warn(&pdev->dev,
@@ -474,14 +495,38 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                         } else {
                             bool had_bar1_before = nv_rs_pci_bar_is_assigned(pdev, bar1);
                             bool had_bar3_before = nv_rs_pci_bar_is_assigned(pdev, bar3);
-                            bool still_need_mem = false;
-                            bool still_need_pref = false;
+                            unsigned int pending_mem = 0;
+                            unsigned int pending_pref = 0;
 
-                            /* Assign unassigned VF BARs only into existing free space on
-                             * pdev->bus without releasing bridge windows or touching sibling
-                             * devices. Probe may already hold pci_rescan_remove_lock and
-                             * cannot exclude concurrent sibling BAR claims or mappings. */
-                            pci_assign_unassigned_bus_resources(pdev->bus);
+                            /* Assign only this PF's own unassigned VF BARs into existing
+                             * free space on pdev->bus via pci_assign_resource(); never
+                             * touch sibling devices, subordinate buses, or bridge windows. */
+                            for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
+                                int resno = PCI_IOV_RESOURCES + iov_idx;
+                                struct resource *r = &pdev->resource[resno];
+                                int assign_rc;
+
+                                if (!vf_snaps[iov_idx].populated ||
+                                    nv_rs_pci_bar_is_assigned(pdev, resno))
+                                    continue;
+                                assign_rc = pci_assign_resource(pdev, resno);
+                                if (assign_rc != 0 || !nv_rs_pci_bar_is_assigned(pdev, resno)) {
+                                    /* Restore cleared VF BAR metadata so a subsequent probe
+                                     * can still see and retry the unassigned VF BAR. */
+                                    if (r->flags == 0 &&
+                                        (vf_snaps[iov_idx].flags & IORESOURCE_MEM) &&
+                                        vf_snaps[iov_idx].size != 0) {
+                                        r->flags = (vf_snaps[iov_idx].flags & ~IORESOURCE_BUSY) |
+                                                   IORESOURCE_UNSET;
+                                        r->start = 0;
+                                        r->end = vf_snaps[iov_idx].size - 1;
+                                    }
+                                    if (vf_snaps[iov_idx].flags & IORESOURCE_PREFETCH)
+                                        pending_pref++;
+                                    else if (vf_snaps[iov_idx].flags & IORESOURCE_MEM)
+                                        pending_mem++;
+                                }
+                            }
 
                             if (!nv_rs_pci_bar_is_assigned(pdev, 0) ||
                                 (had_bar1_before && !nv_rs_pci_bar_is_assigned(pdev, bar1)) ||
@@ -491,22 +536,11 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                                 return -ENOSPC;
                             }
 
-                            for (iov_idx = 0; iov_idx < PCI_SRIOV_NUM_BARS; iov_idx++) {
-                                struct resource *r = &pdev->resource[PCI_IOV_RESOURCES + iov_idx];
-                                if (r->flags == 0 || r->parent)
-                                    continue;
-                                if (resource_size(r) > 0 && ((r->flags & IORESOURCE_UNSET) || !r->start)) {
-                                    if (r->flags & IORESOURCE_PREFETCH)
-                                        still_need_pref = true;
-                                    else if (r->flags & IORESOURCE_MEM)
-                                        still_need_mem = true;
-                                }
-                            }
-                            if (still_need_mem || still_need_pref) {
+                            if (pending_mem > 0 || pending_pref > 0) {
                                 dev_warn(&pdev->dev,
-                                         "nvidia_rs: SR-IOV VF BARs (mem=%d pref=%d) still unassigned in bridge %s windows; "
+                                         "nvidia_rs: %u non-prefetch / %u prefetch SR-IOV VF BAR(s) still unassigned in bridge %s windows; "
                                          "deferring occupied bridge-window resize until PCI hierarchy is quiesced\n",
-                                         still_need_mem ? 1 : 0, still_need_pref ? 1 : 0, pci_name(bridge));
+                                         pending_mem, pending_pref, pci_name(bridge));
                             }
                         }
                     }

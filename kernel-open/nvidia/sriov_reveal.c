@@ -11,15 +11,22 @@
  * hardware and cap exposed VFs to 4 when the upstream bridge lacks ARIFwd.
  *
  * Supported bring-up procedure:
- *   1. Load nvidia_rs with sriov_bdfs=<bdf> (and optional sriov_vfs=<1..16>,
- *      sriov_unhide_msix=1) before PCI core enumeration of the target PF
- *      (for example during boot/initramfs or approved VFIO guest bring-up).
- *      Module init arms the ftrace hooks and, when sriov_unhide_msix=1, clears
- *      NV_XVE_PRIV_MISC_1 bit 29 so PCI discovery caches MSI-X.
- *   2. PCI core discovery executes pci_configure_ari(), pci_msi_setup_pci_dev(),
- *      and sriov_init() with the reveal active, populating pdev->is_physfn,
- *      sriov->barsz[], and pdev->msix_cap. Devices without pdev->is_physfn are
- *      rejected with -ENODEV by nv_rs_sriov_configure().
+ *   1. Load nvidia_rs with sriov_bdfs=<bdf> (and optional sriov_vfs=<1..16>)
+ *      before PCI core enumeration of the target PF (for example during
+ *      boot/initramfs or approved VFIO guest bring-up). Module init arms the
+ *      ftrace hooks for PCI discovery.
+ *   2. PCI core discovery executes pci_configure_ari() and sriov_init() with
+ *      the reveal active, populating pdev->is_physfn and sriov->barsz[].
+ *      Devices without pdev->is_physfn are rejected with -ENODEV by
+ *      nv_rs_sriov_configure().
+ *   3. MSI-X note (sriov_unhide_msix=1): loading nvidia_rs before enumeration
+ *      does NOT make MSI-X usable on first discovery because the module-init
+ *      pci_get_device() walk can only clear NV_XVE_PRIV_MISC_1 (0x41c) bit 29
+ *      on already-enumerated devices, and driver probe runs after
+ *      pci_msi_setup_pci_dev() has cached pdev->msix_cap. First-discovery
+ *      MSI-X requires platform/firmware/hypervisor setup that clears 0x41c
+ *      bit 29 before Linux PCI discovery; otherwise pdev->msix_cap remains 0
+ *      and the driver warns and falls back to MSI/INTx.
  */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -37,7 +44,7 @@
 #if defined(NV_RS_HAVE_FTRACE_REGS_SET_IP)
 #define NV_RS_SRIOV_HAVE_FTRACE_SET_IP 1
 #endif
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
 #define NV_RS_SRIOV_HAVE_FTRACE_SET_IP 1
 #endif
 
@@ -62,7 +69,7 @@ MODULE_PARM_DESC(sriov_vfs,
 static bool sriov_unhide_msix;
 module_param(sriov_unhide_msix, bool, 0444);
 MODULE_PARM_DESC(sriov_unhide_msix,
-		 "Clear config dword 0x41c bit 29 (NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP) on matched verified GA10x PF before PCI discovery");
+		 "Clear config dword 0x41c bit 29 (NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP) on already-enumerated verified GA10x PFs (does not populate pdev->msix_cap on first discovery)");
 
 static bool sriov_reveal_armed;
 static int nv_rs_sriov_armed_set(const char *val, const struct kernel_param *kp)
@@ -169,11 +176,15 @@ bool nv_rs_sriov_is_target_dev(const struct pci_dev *pdev)
 	return nv_rs_sriov_matches_dev(pdev);
 }
 
-bool nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *pdev)
+/* Returns:
+ *   1   if reveal is armed, pdev matches sriov_bdfs, and GA10x layout is verified,
+ *   0   if reveal is disarmed, pdev does not match, or readable headers do not match,
+ *  -EIO if pdev matches sriov_bdfs while armed but layout config reads failed. */
+int nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *pdev)
 {
-	return sriov_reveal_armed &&
-	       nv_rs_sriov_matches_dev(pdev) &&
-	       nv_rs_sriov_has_ga10x_sriov_cap(pdev);
+	if (!sriov_reveal_armed || !nv_rs_sriov_matches_dev(pdev))
+		return 0;
+	return nv_rs_sriov_check_ga10x_layout(pdev);
 }
 
 static notrace unsigned int nv_rs_sriov_clamped_param_vfs(void)
@@ -298,7 +309,7 @@ static notrace bool nv_rs_ftrace_regs_ready(struct ftrace_regs *fregs)
 	if (!fregs)
 		return false;
 #if defined(NV_RS_HAVE_FTRACE_REGS_HAS_ARGS) || \
-    (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+    (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 	return ftrace_regs_has_args(fregs);
 #else
 	return ftrace_get_regs(fregs) != NULL;
@@ -536,8 +547,8 @@ int nv_rs_sriov_reveal_init(void)
 	if (sriov_unhide_msix) {
 		struct pci_dev *pdev = NULL;
 
-		/* Clear CYA_HIDE_MSIX_CAP at module init so subsequent PCI discovery
-		 * caches pdev->msix_cap cleanly. */
+		/* Clear CYA_HIDE_MSIX_CAP on already-enumerated matching PFs; this
+		 * cannot reach devices that have not yet been discovered. */
 		while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
 			if (nv_rs_sriov_matches_dev(pdev))
 				nv_rs_sriov_maybe_unhide_msix(pdev);
