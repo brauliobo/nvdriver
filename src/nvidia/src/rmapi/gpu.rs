@@ -9622,6 +9622,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"
+            // 83/85 C; stock 580.178.04 shows N/A for both on a Tesla P100 [O]) and only the two
+            // GPU thermal channels, no memory channel.
+            CMD_THERMAL_POLICY_GET_INFO | CMD_THERMAL_POLICY_GET_CONTROL if gpu.is_gp100() => {
+                status::NOT_SUPPORTED
+            }
+            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
+            }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)

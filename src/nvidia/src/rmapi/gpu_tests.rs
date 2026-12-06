@@ -9621,6 +9621,32 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
 }
 
+/// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
+/// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
+/// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
+/// only. GV100 keeps its tables and its memory channel.
+#[test]
+fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(v100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+    }
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3, "GPU_AVG and GPU_MAX only");
+    assert_eq!(params[0x027], 0xff, "no memory primary channel");
+    assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
+    assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x1000_0003);
+    assert_eq!(params[0x027], 0x1c);
+}
+
 mod pr10_tests {
     extern crate alloc;
     use super::*;
