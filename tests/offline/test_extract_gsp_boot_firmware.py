@@ -387,6 +387,82 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
             extractor.build_pack_from_object(blob, bad_stor_syms, "ga102")
         self.assertIn("Sec2GenericBl descriptor size", str(ctx.exception))
 
+    def test_rejects_empty_sec2_image_input_overwrite_and_distinguishes_stdout_error(self) -> None:
+        blob, _expected = _make_bindata_pvt_elf64("ga102")
+        syms = extractor._parse_elf_symbols(blob)
+        bl_img_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data"
+        bl_img_stor = bl_img_sym[:-5] + "_storage_pvt"
+
+        # 1. Empty uncompressed SEC2 bootloader image (declared actualSize=0) must be rejected.
+        empty_img_syms = dict(syms)
+        empty_img_syms[bl_img_sym] = b"\x00" * 8
+        empty_img_syms[bl_img_stor] = struct.pack("<IIQII", 0, 0, 0, 0, 0)
+        with self.assertRaises(SystemExit) as ctx:
+            extractor.build_pack_from_object(blob, empty_img_syms, "ga102")
+        self.assertIn("empty Sec2GenericBl image", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            obj = root / "nv-kernel.o_binary"
+            obj.write_bytes(blob)
+
+            # 2a. Destination pointing at the --rm-object input must be rejected before overwrite.
+            with self.assertRaises(SystemExit) as ctx_ow:
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga102", "-o", str(obj)],
+                ):
+                    extractor.main()
+            self.assertIn("refusing to overwrite input", str(ctx_ow.exception))
+            self.assertEqual(obj.read_bytes(), blob)
+
+            # 2b. Destination pointing at a consumed --620-src bindata file must be rejected.
+            src_root = root / "open-620"
+            gen_dir = src_root / "src/nvidia/generated"
+            gen_dir.mkdir(parents=True)
+            consumed_bindata = gen_dir / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c"
+            consumed_bindata.write_text("/* original bindata */\n")
+            with self.assertRaises(SystemExit) as ctx_ow_src:
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "extract_gsp_boot_firmware.py",
+                        "--620-src",
+                        str(src_root),
+                        "--chip",
+                        "ga102",
+                        "-o",
+                        str(consumed_bindata),
+                    ],
+                ):
+                    extractor.main()
+            self.assertIn("refusing to overwrite input", str(ctx_ow_src.exception))
+            self.assertEqual(consumed_bindata.read_text(), "/* original bindata */\n")
+
+            # 3. A stdout OSError after atomic commit returns EXIT_REPORT_ERROR_AFTER_WRITE (3)
+            #    while leaving the committed pack intact on disk.
+            out = root / "ga102_boot.fw"
+
+            class _BrokenStdout:
+                def write(self, _s: str) -> int:
+                    raise BrokenPipeError("broken pipe")
+
+                def flush(self) -> None:
+                    pass
+
+            err_buf = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga102", "-o", str(out)],
+            ), mock.patch.object(sys, "stdout", _BrokenStdout()), mock.patch.object(sys, "stderr", err_buf):
+                rc = extractor.main()
+            self.assertEqual(rc, extractor.EXIT_REPORT_ERROR_AFTER_WRITE)
+            self.assertTrue(out.read_bytes().startswith(b"NVRSGB01"))
+            self.assertIn("atomically committed", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

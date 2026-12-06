@@ -38,6 +38,14 @@ Container layout (little endian, all section payloads 8-byte aligned):
           offset: u32
           size: u32
           reserved: u32
+
+Exit codes:
+  0  Pack validated, atomically committed to `--out`, and reported on stdout.
+  1  Validation, input, or atomic-write error before commit (any prior `--out` file is intact).
+  2  CLI argument error.
+  3  Pack was atomically committed to `--out`, but writing the stdout summary failed;
+     callers can confirm the committed artifact by verifying the `NVRSGB01` header and
+     digest on `--out`.
 """
 from __future__ import annotations
 
@@ -46,6 +54,7 @@ import hashlib
 import os
 import re
 import struct
+import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -53,6 +62,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MAGIC = b"NVRSGB01"
 SEC2_BL_DESC_SIZE = struct.calcsize("<6I")
+EXIT_REPORT_ERROR_AFTER_WRITE = 3
 
 CHIPS = {
     "tu102": (1, "TU102"),
@@ -198,6 +208,35 @@ def _parse_c_bindata_file(path: Path) -> dict[str, bytes]:
     return out
 
 
+def _source_620_bindata_files(src_root: Path, chip_key: str) -> list[Path]:
+    chip_key = resolve_chip_key(chip_key)
+    _chip_id, chip_upper = CHIPS[chip_key]
+    boot_chip = "TU102" if chip_key == "tu116" else chip_upper
+    gen_dir = src_root / "src/nvidia/generated"
+    return [
+        gen_dir / f"g_bindata_kgspGetBinArchiveGspRmBoot_{boot_chip}.c",
+        gen_dir / f"g_bindata_kgspGetBinArchiveBooterLoadUcode_{chip_upper}.c",
+        gen_dir / f"g_bindata_kgspGetBinArchiveBooterUnloadUcode_{chip_upper}.c",
+        gen_dir / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c",
+    ]
+
+
+def _reject_output_overwriting_inputs(out_path: Path, input_paths: list[Path]) -> None:
+    out_resolved = out_path.resolve()
+    out_exists = out_path.exists()
+    for inp in input_paths:
+        if out_resolved == inp.resolve():
+            raise SystemExit(f"refusing to overwrite input file {inp} with output pack {out_path}")
+        if out_exists and inp.exists():
+            try:
+                if os.path.samefile(out_path, inp):
+                    raise SystemExit(
+                        f"refusing to overwrite input file {inp} with output pack {out_path}"
+                    )
+            except OSError:
+                pass
+
+
 def build_pack_from_620_src(src_root: Path, chip_key: str) -> tuple[bytes, bytes]:
     chip_key = resolve_chip_key(chip_key)
     chip_id, chip_upper = CHIPS[chip_key]
@@ -206,12 +245,7 @@ def build_pack_from_620_src(src_root: Path, chip_key: str) -> tuple[bytes, bytes
     if not gen_dir.is_dir():
         raise SystemExit(f"missing generated bindata dir: {gen_dir}")
 
-    files = [
-        gen_dir / f"g_bindata_kgspGetBinArchiveGspRmBoot_{boot_chip}.c",
-        gen_dir / f"g_bindata_kgspGetBinArchiveBooterLoadUcode_{chip_upper}.c",
-        gen_dir / f"g_bindata_kgspGetBinArchiveBooterUnloadUcode_{chip_upper}.c",
-        gen_dir / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c",
-    ]
+    files = _source_620_bindata_files(src_root, chip_key)
     syms: dict[str, bytes] = {}
     for f in files:
         if not f.exists():
@@ -243,8 +277,11 @@ def build_pack_from_620_src(src_root: Path, chip_key: str) -> tuple[bytes, bytes
             f"invalid Sec2GenericBl descriptor size for {bl_desc_sym}: "
             f"got {len(bl_desc)} bytes, expected {SEC2_BL_DESC_SIZE} (6 x u32 RM_FLCN_BL_DESC)"
         )
+    bl_img = syms[bl_img_sym]
+    if not bl_img:
+        raise SystemExit(f"empty Sec2GenericBl image payload for {bl_img_sym}")
     sections.append((30, bl_desc))
-    sections.append((31, syms[bl_img_sym]))
+    sections.append((31, bl_img))
 
     h = hashlib.sha256()
     for _, data in sections:
@@ -463,8 +500,11 @@ def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -
             f"invalid Sec2GenericBl descriptor size for {bl_desc_sym}: "
             f"got {len(bl_desc)} bytes, expected {SEC2_BL_DESC_SIZE} (6 x u32 RM_FLCN_BL_DESC)"
         )
+    bl_img = _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")
+    if not bl_img:
+        raise SystemExit(f"empty Sec2GenericBl image payload for {bl_img_sym}")
     sections.append((30, bl_desc))
-    sections.append((31, _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")))
+    sections.append((31, bl_img))
 
     digest = hashlib.sha256(blob).digest()
     return _assemble_pack(chip_id, sections, digest)
@@ -539,23 +579,36 @@ def main() -> int:
         rm_object = Path(env_rm_obj) if env_rm_obj else None
 
     if src_620 is not None:
-        pack, src_sha = build_pack_from_620_src(src_620, chip_key)
         out_path = args.out or (ROOT / f"target/firmware/nvidia/nvdriver/{chip_key}_boot.fw")
+        _reject_output_overwriting_inputs(out_path, _source_620_bindata_files(src_620, chip_key))
+        pack, src_sha = build_pack_from_620_src(src_620, chip_key)
         source_desc = f"620-src={src_620} payload_sha256={src_sha.hex()[:16]}..."
     elif rm_object is not None:
+        out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{chip_key}_boot.fw")
+        _reject_output_overwriting_inputs(out_path, [rm_object])
         blob = rm_object.read_bytes()
         syms = _parse_elf_symbols(blob)
         pack = build_pack_from_object(blob, syms, chip_key)
-        out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{chip_key}_boot.fw")
         source_desc = f"rm-object={rm_object}"
     else:
         ap.error("pass --620-src (or set NV_RS_620_SRC) or --rm-object (or set NV_RS_ORIGINAL_BINARY)")
 
     _atomic_write_bytes(out_path, pack)
-    print(
-        f"wrote {out_path} ({len(pack)} bytes, {source_desc}, "
-        f"pack_sha256={hashlib.sha256(pack).hexdigest()[:16]}...)"
-    )
+    try:
+        print(
+            f"wrote {out_path} ({len(pack)} bytes, {source_desc}, "
+            f"pack_sha256={hashlib.sha256(pack).hexdigest()[:16]}...)"
+        )
+    except OSError as exc:
+        try:
+            print(
+                f"warning: pack was atomically committed to {out_path}, "
+                f"but writing stdout summary failed: {exc}",
+                file=sys.stderr,
+            )
+        except OSError:
+            pass
+        return EXIT_REPORT_ERROR_AFTER_WRITE
     return 0
 
 
