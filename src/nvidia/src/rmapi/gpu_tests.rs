@@ -9629,7 +9629,9 @@ mod pr10_tests {
         RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
     };
     use crate::rmapi::ctrl_ext10;
-    use crate::rmapi::memory::{self, MappingContext, NoOs, OsMemory, OsToken, VideoRegion};
+    use crate::rmapi::memory::{
+        self, Backing, MappingContext, NoOs, OsMemory, OsToken, VideoRegion,
+    };
     use alloc::vec;
 
     #[derive(Default)]
@@ -9644,6 +9646,7 @@ mod pr10_tests {
         fail_user_map: bool,
         fail_match_offset: bool,
         fail_add_context: bool,
+        ctl_fds: Vec<(i32, u64)>,
     }
 
     impl OsMemory for TestOs {
@@ -9742,6 +9745,12 @@ mod pr10_tests {
         }
         fn release_shared_pages(&mut self, pages: OsToken) {
             self.released_shared.push(pages);
+        }
+        fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+            self.ctl_fds
+                .iter()
+                .find(|&&(f, _)| f == fd)
+                .map(|&(_, owner)| owner)
         }
     }
 
@@ -10267,8 +10276,8 @@ mod pr10_tests {
         );
         assert_eq!(node.classes.space_directory(cl, 0x9002), Some(vas_pdb));
 
-        // 0x50a0 virtual allocation allows the top-of-40-bit guard page 0xff_ffff_0000
-        // while still reserving [0xf0_0000_0000, 0xfe_ffff_ffff].
+        // 0x50a0 virtual allocation allows ONLY the fixed top-of-40-bit guard page 0xff_ffff_0000
+        // while keeping [0xf0_0000_0000, 0xff_ffff_ffff] reserved for ordinary allocations and DMA maps.
         let mut guard_p = [0u8; memory::PARAMS];
         guard_p[0..4].copy_from_slice(&1u32.to_le_bytes());
         guard_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
@@ -10288,6 +10297,59 @@ mod pr10_tests {
                 &mut guard_p,
             ),
             0
+        );
+        match node.classes.memory.find(cl, 0x50a1).unwrap().backing {
+            Backing::Virtual {
+                range: Some(ext), ..
+            } => {
+                assert_eq!(ext.base, 0x0000_00ff_ffff_0000);
+                assert_eq!(ext.last, 0x0000_00ff_ffff_ffff);
+            }
+            other => panic!("expected fixed guard-page Virtual range, got {other:?}"),
+        }
+        // R3-T3: ordinary allocations cannot land in [0xff_0000_0000, 0xff_ffff_0000).
+        let mut bad_fixed = [0u8; memory::PARAMS];
+        bad_fixed[0..4].copy_from_slice(&1u32.to_le_bytes());
+        bad_fixed[8..12]
+            .copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        bad_fixed[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        bad_fixed[80..88].copy_from_slice(&0x0000_00ff_0000_0000u64.to_le_bytes());
+        bad_fixed[108..112].copy_from_slice(&0x9001u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50a2,
+                memory::CLASS_VIRTUAL,
+                &mut bad_fixed,
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        let mut bad_range = [0u8; memory::PARAMS];
+        bad_range[0..4].copy_from_slice(&1u32.to_le_bytes());
+        bad_range[8..12]
+            .copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_USE_BEGIN_END).to_le_bytes());
+        bad_range[48..56].copy_from_slice(&0x0000_00ff_0000_0000u64.to_le_bytes());
+        bad_range[56..64].copy_from_slice(&0x0000_00ff_fffe_ffffu64.to_le_bytes());
+        bad_range[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        bad_range[108..112].copy_from_slice(&0x9001u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50a3,
+                memory::CLASS_VIRTUAL,
+                &mut bad_range,
+            ),
+            status::INSUFFICIENT_RESOURCES.0
         );
 
         // Allocate VRAM (verifies kind-aware scrub_video_memory_for_kind) and dynamic 0x70 virtual handle.
@@ -10311,6 +10373,26 @@ mod pr10_tests {
         );
         assert_eq!(eng.scrub_kinds.len(), 1);
         assert_eq!(eng.scrub_kinds[0].3, 0x06);
+
+        // R3-T3: DMA-mapping into the fixed guard-page 0x50a1 must fail with INVALID_ARGUMENT.
+        let mut guard_map = [0u8; 0x40];
+        guard_map[0..4].copy_from_slice(&cl.to_le_bytes());
+        guard_map[4..8].copy_from_slice(&dev.to_le_bytes());
+        guard_map[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
+        guard_map[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        guard_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut guard_map,
+                &mut [],
+            ),
+            status::INVALID_ARGUMENT.0
+        );
 
         let mut dyn_p = [0u8; 24];
         dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
@@ -10632,7 +10714,7 @@ mod pr10_tests {
         );
         assert_eq!(
             u64::from_le_bytes(local_top[32..40].try_into().unwrap()),
-            0x3_0000_0000u64 - 1
+            (0x3_0000_0000u64 - (0x4_4780u64 << 10)) - 1
         );
 
         // NV_ESC_RM_VID_HEAP_CONTROL FUNC_GET_MEM_ALIGNMENT (18) stays unsupported
@@ -11676,7 +11758,7 @@ mod pr10_tests {
         assert_eq!(u64::from_le_bytes(user_top[24..32].try_into().unwrap()), 0);
         assert_eq!(
             u64::from_le_bytes(user_top[32..40].try_into().unwrap()),
-            0x3_0000_0000u64 - 1
+            (0x3_0000_0000u64 - (0x4_4780u64 << 10)) - 1
         );
     }
 
@@ -12119,5 +12201,668 @@ mod pr10_tests {
             .classes
             .find_dma_map(cl, 0x7050, 0x4010, mapped_va)
             .is_none());
+    }
+
+    #[test]
+    fn r3_fb_unverified_indices_vid_heap_info_fallback_and_idle_channels_mode1() {
+        use crate::rmapi::gpu::fb_info_v2_with_heap;
+
+        let bars = PciBars {
+            bar0: 0xde00_0000,
+            bar0_size: 0x100_0000,
+            bar1: 0x40_0000_0000,
+            bar1_size: 0x1000_0000, // 256 MiB BAR1
+            bar2: 0x50_0000_0000,
+            bar2_size: 0x200_0000,
+        };
+        // R3-T1: unverified FB_GET_INFO_V2 indices (0x3c..=0x44) stay rejected with INVALID_ARGUMENT.
+        for bad_idx in [0x3cu32, 0x40, 0x44] {
+            let mut fb_params = [0u8; 12];
+            fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+            fb_params[4..8].copy_from_slice(&bad_idx.to_le_bytes());
+            assert_eq!(
+                fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb_params),
+                status::INVALID_ARGUMENT
+            );
+        }
+
+        // R3-T7: NVOS32_FUNCTION_INFO (5) fallback when `gpu.video` is `None` uses
+        // `gpu.vram_total_bytes` rather than falling back to 32 GiB via BAR1 < 1 GiB.
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1080u32;
+        let mut g = ga106(0, gpu_id);
+        {
+            let f = g.facts.as_mut().unwrap();
+            f.video = None;
+            f.vram_total_bytes = 0x2_0000_0000; // 8 GiB
+            f.bars = Some(bars);
+        }
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(80, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        let mut info_top = [0u8; 0xb8];
+        info_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        info_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        info_top[8..12].copy_from_slice(&5u32.to_le_bytes()); // NVOS32_FUNCTION_INFO
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut info_top,
+                &mut [],
+            ),
+            0
+        );
+        let expected_heap = 0x2_0000_0000u64 - (0x4_4780u64 << 10);
+        assert_eq!(
+            u64::from_le_bytes(info_top[0x18..0x20].try_into().unwrap()),
+            expected_heap
+        );
+        assert_eq!(
+            u64::from_le_bytes(info_top[0x20..0x28].try_into().unwrap()),
+            expected_heap
+        );
+
+        // R3-T8: RM_IDLE_CHANNELS mode 0 (num_channels == 0) returns OK, num_channels != 0
+        // returns NOT_SUPPORTED, and mode 1 returns NOT_SUPPORTED rather than immediate TIMEOUT.
+        let mut idle_ok = [0u8; 0x38];
+        idle_ok[0..4].copy_from_slice(&cl.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_IDLE_CHANNELS,
+                &mut idle_ok,
+                &mut [],
+            ),
+            0
+        );
+        let mut idle_m1 = [0u8; 0x38];
+        idle_m1[0..4].copy_from_slice(&cl.to_le_bytes());
+        idle_m1[4..8].copy_from_slice(&dev.to_le_bytes());
+        idle_m1[8..12].copy_from_slice(&0x9999u32.to_le_bytes());
+        idle_m1[40..44].copy_from_slice(&(1u32 << 4).to_le_bytes()); // mode 1
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_IDLE_CHANNELS,
+                &mut idle_m1,
+                &mut [],
+            ),
+            status::OBJECT_NOT_FOUND.0
+        );
+    }
+
+    #[test]
+    fn r3_unconfirmed_exact_remap_retires_live_record_and_wildcard_unmap_frees_va_table() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1081u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(81, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4001,
+                memory::CLASS_VIDEO,
+                &mut vid_p,
+            ),
+            0
+        );
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7001, 0x70, &mut dyn_p),
+            0
+        );
+
+        // R3-T2: Map at a fixed VA, then perform an exact remap that fails unconfirmed.
+        let fixed_va = 0x2_2000_0000u64;
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+        map_top[0x30..0x38].copy_from_slice(&fixed_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7001, 0x4001, fixed_va)
+            .is_some());
+
+        // Exact remap fails unconfirmed: live record must be retired in-place into pending_cleanup
+        // (never leaving both a live record and a pending_cleanup record for the same VA).
+        eng.fail_map_unconfirmed = true;
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::TIMEOUT.0
+        );
+        eng.fail_map_unconfirmed = false;
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7001, 0x4001, fixed_va)
+            .is_none());
+        // Attempting another map at the same VA must be rejected while pending_cleanup is active.
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Drain pending cleanups: hardware unmaps once, pending record clears, VA is reusable.
+        eng.unmaps.clear();
+        {
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut os,
+                engine: &mut eng,
+                nested: &mut [],
+            };
+            bound.drain_pending_unmap_cleanups();
+        }
+        assert_eq!(eng.unmaps, vec![(gpu_id, 0, fixed_va, 0x1_0000)]);
+        assert!(node
+            .classes
+            .memory
+            .take_dma_va(cl, 0, 0x7001, 0x4001, fixed_va, 0)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+
+        // R3-T6: Wildcard RM_UNMAP_MEMORY_DMA (`hMemory == 0`) must remove BOTH the dma_maps
+        // record AND the `classes.memory` DmaMapping entry (using `rec.memory`).
+        let mut dyn_map = [0u8; 0x40];
+        dyn_map[0..4].copy_from_slice(&cl.to_le_bytes());
+        dyn_map[4..8].copy_from_slice(&dev.to_le_bytes());
+        dyn_map[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+        dyn_map[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        dyn_map[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut dyn_map,
+                &mut []
+            ),
+            0
+        );
+        let dyn_va = u64::from_le_bytes(dyn_map[0x30..0x38].try_into().unwrap());
+        let mut wild_unmap = [0u8; 0x30];
+        wild_unmap[0..4].copy_from_slice(&cl.to_le_bytes());
+        wild_unmap[4..8].copy_from_slice(&dev.to_le_bytes());
+        wild_unmap[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+        wild_unmap[12..16].copy_from_slice(&0u32.to_le_bytes()); // wildcard hMemory == 0
+        wild_unmap[24..32].copy_from_slice(&dyn_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut wild_unmap,
+                &mut []
+            ),
+            0
+        );
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7001, 0x4001, dyn_va)
+            .is_none());
+        // DmaMapping entry must already have been consumed by wildcard unmap.
+        assert!(node
+            .classes
+            .memory
+            .take_dma_va(cl, 0, 0x7001, 0x4001, dyn_va, 0)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn r3_live_dma_excludes_cross_client_virtual_alloc_dup_rusd_poll_and_export_scrub() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1082u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who1 = caller(82, false, 1);
+        let who2 = caller(83, false, 1);
+        let mut os = TestOs::default();
+        let fd_owner_a = 0x9000_0001u64;
+        let fd_owner_b = 0x9000_0002u64;
+        os.ctl_fds.push((11, fd_owner_a));
+        os.ctl_fds.push((12, fd_owner_b));
+        let mut eng = TestEngine::active();
+        eng.rusd_backing = Some((gpu_id, 0xfeed_face));
+
+        let cl1 = root(&mut node, &who1);
+        let (st, dev1) = alloc(&mut node, &who1, cl1, CLASS_DEVICE, &device_block(cl1));
+        assert_eq!(st, 0);
+        let (st, sub1) = alloc(&mut node, &who1, dev1, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let cl2 = root(&mut node, &who2);
+        let mut dev2_p = device_block(cl2);
+        dev2_p[48] = 0; // default VA mode so handle 0 uses device-default VA space
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                cl2,
+                0x8002,
+                CLASS_DEVICE,
+                &mut dev2_p,
+            ),
+            0
+        );
+        let dev2 = 0x8002u32;
+
+        // R3-T4: Two clients with distinct default_space_id values share the same hardware root
+        // (`space_pdb == 0`). Client 1's live `0x70` DMA map must exclude Client 2's fixed `0x50a0`
+        // reservation at that VA until Client 1 unmaps it.
+        let mut vid1 = [0u8; memory::PARAMS];
+        vid1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid1[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid1[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev1,
+                0x4001,
+                memory::CLASS_VIDEO,
+                &mut vid1,
+            ),
+            0
+        );
+        let mut dyn1 = [0u8; 24];
+        dyn1[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who1, cl1, dev1, 0x7001, 0x70, &mut dyn1),
+            0
+        );
+        let shared_va = 0x2_4000_0000u64;
+        let mut map1 = [0u8; 0x40];
+        map1[0..4].copy_from_slice(&cl1.to_le_bytes());
+        map1[4..8].copy_from_slice(&dev1.to_le_bytes());
+        map1[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+        map1[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        map1[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        map1[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+        map1[0x30..0x38].copy_from_slice(&shared_va.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who1, 0x57, &mut map1, &mut []),
+            0
+        );
+        let mut virt2 = [0u8; memory::PARAMS];
+        virt2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt2[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        virt2[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        virt2[80..88].copy_from_slice(&shared_va.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                dev2,
+                0x50b1,
+                memory::CLASS_VIRTUAL,
+                &mut virt2,
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        let mut unmap1 = [0u8; 0x30];
+        unmap1[0..4].copy_from_slice(&cl1.to_le_bytes());
+        unmap1[4..8].copy_from_slice(&dev1.to_le_bytes());
+        unmap1[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+        unmap1[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        unmap1[24..32].copy_from_slice(&shared_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                0x58,
+                &mut unmap1,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                dev2,
+                0x50b1,
+                memory::CLASS_VIRTUAL,
+                &mut virt2,
+            ),
+            0
+        );
+
+        // R3-T5: RM_DUP_OBJECT of a CLASS_USER_SHARED_DATA (`0x00de`) handle preserves poll state
+        // for the duplicated alias; freeing either handle preserves the surviving handle's mask.
+        let mut rusd_p = [0u8; 8];
+        rusd_p[0..8].copy_from_slice(&0x05u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                sub1,
+                0xde01,
+                memory::CLASS_USER_SHARED_DATA,
+                &mut rusd_p,
+            ),
+            0
+        );
+        assert_eq!(eng.rusd_polls.last(), Some(&(gpu_id, 0x05)));
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&sub1.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0xde02u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl1.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&0xde01u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut [],
+            ),
+            0
+        );
+        // Control 0x00de_0001 on the duplicated handle succeeds and unions masks (0x05 | 0x0c = 0x0d).
+        let mut ctrl_top = [0u8; 32];
+        ctrl_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        ctrl_top[4..8].copy_from_slice(&0xde02u32.to_le_bytes());
+        ctrl_top[8..12].copy_from_slice(&ctrl_ext10::CMD_CLS_00DE_0001.to_le_bytes());
+        ctrl_top[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+        ctrl_top[24..28].copy_from_slice(&8u32.to_le_bytes());
+        let mut mask_req = [0u8; 8];
+        mask_req[0..8].copy_from_slice(&0x0cu64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut mask_req,
+            ),
+            0
+        );
+        assert_eq!(eng.rusd_polls.last(), Some(&(gpu_id, 0x0d)));
+        // Free original handle 0xde01: surviving alias 0xde02 retains mask 0x0c and shared pages.
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        free_top[4..8].copy_from_slice(&sub1.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0xde01u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(eng.rusd_polls.last(), Some(&(gpu_id, 0x0c)));
+        assert!(os.released_shared.is_empty());
+        // Free surviving alias 0xde02: poll union drops to 0 and shared pages are released.
+        free_top[8..12].copy_from_slice(&0xde02u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(eng.rusd_polls.last(), Some(&(gpu_id, 0)));
+        assert_eq!(os.released_shared, vec![0xfeed_face]);
+
+        // R3-T10: Final release of exported VRAM (via FD close and via export-slot overwrite)
+        // submits `async_scrub_video_memory` for each VRAM extent before releasing the backing.
+        let vram_offset = match node.classes.memory.find(cl1, 0x4001).unwrap().backing {
+            Backing::Video { offset, .. } => offset,
+            other => panic!("expected Video backing, got {other:?}"),
+        };
+        let mut exp_top = [0u8; 32];
+        exp_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        exp_top[4..8].copy_from_slice(&cl1.to_le_bytes());
+        exp_top[8..12].copy_from_slice(&0x0000_3d05u32.to_le_bytes()); // CMD_OS_UNIX_EXPORT_OBJECT_TO_FD
+        exp_top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+        exp_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+        let mut exp_p = [0u8; 24];
+        exp_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // obj_type = 1
+        exp_p[4..8].copy_from_slice(&dev1.to_le_bytes());
+        exp_p[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        exp_p[16..20].copy_from_slice(&11i32.to_le_bytes()); // fd = 11 -> fd_owner_a
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_CONTROL,
+                &mut exp_top,
+                &mut exp_p,
+            ),
+            0
+        );
+        // Free client's handle 0x4001: export FD still pins the backing, so NO async scrub yet.
+        eng.async_scrubs.clear();
+        free_top[4..8].copy_from_slice(&dev1.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x4001u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.async_scrubs.is_empty());
+        // Close export FD: last pin drops -> async_scrub_video_memory must be submitted.
+        node.close_full(&mut os, &mut eng, fd_owner_a);
+        assert_eq!(eng.async_scrubs, vec![(gpu_id, vram_offset, 0x1_0000)]);
+
+        // Also test slot overwrite via CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD (0x0000_3d0b).
+        let mut vid_a = [0u8; memory::PARAMS];
+        vid_a[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_a[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_a[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev1,
+                0x4002,
+                memory::CLASS_VIDEO,
+                &mut vid_a,
+            ),
+            0
+        );
+        let vram_offset_a = match node.classes.memory.find(cl1, 0x4002).unwrap().backing {
+            Backing::Video { offset, .. } => offset,
+            other => panic!("expected Video backing, got {other:?}"),
+        };
+        let mut vid_b = [0u8; memory::PARAMS];
+        vid_b[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_b[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_b[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev1,
+                0x4003,
+                memory::CLASS_VIDEO,
+                &mut vid_b,
+            ),
+            0
+        );
+        let mut multi_top = [0u8; 32];
+        multi_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        multi_top[4..8].copy_from_slice(&cl1.to_le_bytes());
+        multi_top[8..12].copy_from_slice(&0x0000_3d0bu32.to_le_bytes()); // CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD
+        multi_top[16..24].copy_from_slice(&0x7ffe_4000u64.to_le_bytes());
+        multi_top[24..28].copy_from_slice(&2128u32.to_le_bytes());
+        let mut multi_p = vec![0u8; 2128];
+        multi_p[0..4].copy_from_slice(&12i32.to_le_bytes()); // fd = 12 -> fd_owner_b
+        multi_p[4..8].copy_from_slice(&dev1.to_le_bytes());
+        multi_p[8..10].copy_from_slice(&1u16.to_le_bytes()); // max_objects = 1
+        multi_p[0x4c..0x50].copy_from_slice(&0x4002u32.to_le_bytes());
+        multi_p[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes()); // num_objects = 1
+        multi_p[0x84e..0x850].copy_from_slice(&0u16.to_le_bytes()); // index = 0
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_CONTROL,
+                &mut multi_top,
+                &mut multi_p,
+            ),
+            0
+        );
+        eng.async_scrubs.clear();
+        free_top[8..12].copy_from_slice(&0x4002u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.async_scrubs.is_empty());
+        // Overwrite slot 0 with 0x4003 -> old exported 0x4002 drops last pin and scrubs!
+        multi_p[0x4c..0x50].copy_from_slice(&0x4003u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_CONTROL,
+                &mut multi_top,
+                &mut multi_p,
+            ),
+            0
+        );
+        assert_eq!(eng.async_scrubs, vec![(gpu_id, vram_offset_a, 0x1_0000)]);
     }
 }

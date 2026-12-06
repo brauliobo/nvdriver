@@ -819,16 +819,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
-        if cmd == 0x2080_1301 && params.len() == 16 {
-            // NV2080_CTRL_CMD_FB_GET_INFO: { u32 fbInfoListSize; u32 pad; NvP64 fbInfoList; }
-            let count = word(params, 0);
-            let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
-        }
         if cmd == 0x2080_0101 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_INFO: { u32 gpuInfoListSize; u32 pad; NvP64 gpuInfoList; }
             let count = word(params, 0);
@@ -887,17 +877,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             });
         }
         if cmd == 0x80_1b01 && params.len() == 16 {
-            let len = word(params, 0);
-            let ptr = quad(params, 8);
-            return (len != 0 && len <= 64 && ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: len as usize,
-            });
-        }
-        if matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701)
-            && params.len() == 16
-        {
             let len = word(params, 0);
             let ptr = quad(params, 8);
             return (len != 0 && len <= 64 && ptr != 0).then_some(Nested {
@@ -1024,9 +1003,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        let src_rusd_poll = self
+            .classes
+            .find_user_shared_data_poll(src_client, src_handle);
         if !self.classes.has_entry_room()
             || (src_mem.is_some() && !self.classes.memory.has_room())
             || (src_entry.kind == Kind::VaSpace && !self.classes.has_space_room())
+            || (src_rusd_poll.is_some() && !self.classes.has_user_shared_data_poll_room())
         {
             return status::INSUFFICIENT_RESOURCES;
         }
@@ -1075,6 +1058,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if st != status::OK {
                 rollback(self);
                 return st;
+            }
+        }
+        if let Some((gpu_id, polled_data_mask)) = src_rusd_poll {
+            if self
+                .classes
+                .insert_user_shared_data_poll(obj.client, obj.handle, gpu_id, polled_data_mask)
+                .is_err()
+            {
+                rollback(self);
+                return status::INSUFFICIENT_RESOURCES;
             }
         }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
@@ -1697,6 +1690,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 this.classes.memory.rollback_dma_va(slot, prev);
             }
         };
+        let clear_va_table = |this: &mut Self| {
+            if let Some((slot, _)) = dma_va_slot {
+                this.classes.memory.rollback_dma_va(slot, None);
+            }
+        };
         if let Some(range) = virt_range {
             if map_len_aligned != 0 {
                 let Some(va_end) = va_aligned.checked_add(map_len_aligned - 1) else {
@@ -1726,15 +1724,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         };
-        if virt_range.is_none()
-            && map_len_aligned != 0
+        if map_len_aligned != 0
             && self
                 .gpus
                 .facts_mut(gpu)
                 .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm())
         {
             let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
+            if virt_range.is_none() && va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             }
@@ -1744,7 +1741,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .space(client, va_space_handle)
                     .is_some_and(|s| s.externally_owned);
             if !externally_owned
-                && va_aligned <= 0x0000_00fe_ffff_ffff
+                && va_aligned <= 0x0000_00ff_ffff_ffff
                 && va_end_incl >= 0x0000_00f0_0000_0000
             {
                 rollback_va_table(self);
@@ -2028,39 +2025,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         hw_mapped: engine.has_engine(),
                     }) {
                     Ok(Some((old_gpu, old_size, old_backing))) => {
-                        self.classes.memory.unpin_export(old_gpu, old_backing);
-                        if !self.classes.memory.has_backing_ref(old_gpu, old_backing) {
-                            if let Backing::Video {
-                                offset,
-                                bytes,
-                                scatter_id,
-                                ..
-                            } = old_backing
-                            {
-                                let _ = self.classes.memory.visit_video_extents(
-                                    offset,
-                                    bytes,
-                                    scatter_id,
-                                    |ext| {
-                                        let len =
-                                            ext.last.saturating_sub(ext.base).saturating_add(1);
-                                        engine.async_scrub_video_memory(old_gpu, ext.base, len);
-                                        Ok(())
-                                    },
-                                );
-                            }
-                            self.classes.memory.release_video_scatter(old_backing);
-                            let tmp = memory::Object {
-                                client: 0,
-                                handle: 0,
-                                gpu: old_gpu,
-                                size: old_size,
-                                backing: old_backing,
-                                p2p: 0,
-                                duped: false,
-                            };
-                            memory::release(&tmp, os);
-                        }
+                        Self::unpin_and_release_backing_raw(
+                            &mut self.classes,
+                            os,
+                            engine,
+                            old_gpu,
+                            old_size,
+                            old_backing,
+                        );
                     }
                     Ok(None) => {}
                     Err(rec_st) => {
@@ -2091,7 +2063,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             return rec_st;
                         } else {
                             self.classes.cancel_dma_map(client, dma, va_aligned);
-                            let _ = self
+                            if let Ok(Some((old_gpu, old_size, old_backing))) = self
                                 .classes
                                 .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
                                     client: 0,
@@ -2107,36 +2079,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     phys_backing: Some(backing),
                                     pending_cleanup: true,
                                     hw_mapped: engine.has_engine(),
-                                });
-                            rollback_va_table(self);
+                                })
+                            {
+                                clear_va_table(self);
+                                Self::unpin_and_release_backing_raw(
+                                    &mut self.classes,
+                                    os,
+                                    engine,
+                                    old_gpu,
+                                    old_size,
+                                    old_backing,
+                                );
+                            } else {
+                                rollback_va_table(self);
+                            }
                             return undo;
                         }
                     }
                 }
             }
         } else {
-            rollback_va_table(self);
             if map_len_aligned != 0 {
                 if engine.take_last_map_unconfirmed(gpu) {
                     self.classes.cancel_dma_map(client, dma, va_aligned);
-                    let _ = self
-                        .classes
-                        .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                            client: 0,
-                            dma: 0,
-                            memory: 0,
-                            resolved_mem: 0,
-                            gpu,
-                            space_pdb,
-                            va: va_aligned,
-                            size: map_len_aligned,
-                            phys_gpu,
-                            phys_size: size,
-                            phys_backing: Some(backing),
-                            pending_cleanup: true,
-                            hw_mapped: engine.has_engine(),
-                        });
+                    if let Ok(Some((old_gpu, old_size, old_backing))) =
+                        self.classes
+                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
+                                client: 0,
+                                dma: 0,
+                                memory: 0,
+                                resolved_mem: 0,
+                                gpu,
+                                space_pdb,
+                                va: va_aligned,
+                                size: map_len_aligned,
+                                phys_gpu,
+                                phys_size: size,
+                                phys_backing: Some(backing),
+                                pending_cleanup: true,
+                                hw_mapped: engine.has_engine(),
+                            })
+                    {
+                        clear_va_table(self);
+                        Self::unpin_and_release_backing_raw(
+                            &mut self.classes,
+                            os,
+                            engine,
+                            old_gpu,
+                            old_size,
+                            old_backing,
+                        );
+                    } else {
+                        clear_va_table(self);
+                    }
                 } else {
+                    rollback_va_table(self);
                     self.classes.memory.unpin_export(phys_gpu, backing);
                     if !self.classes.memory.has_backing_ref(phys_gpu, backing) {
                         self.classes.memory.release_video_scatter(backing);
@@ -2153,6 +2150,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                 }
                 self.classes.cancel_dma_map(client, dma, va_aligned);
+            } else {
+                rollback_va_table(self);
             }
         }
         st
@@ -2247,52 +2246,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             client,
             va_space_handle,
             dma,
-            memory,
+            rec.memory,
             va,
             req_size_for_table,
         );
         if let Some((removed_rec, removed_full)) = self
             .classes
-            .consume_dma_map(client, dma, memory, va, unmap_size)
+            .consume_dma_map(client, dma, rec.memory, va, unmap_size)
         {
             if removed_full {
                 if let Some(b) = removed_rec.phys_backing {
-                    self.classes.memory.unpin_export(removed_rec.phys_gpu, b);
-                    if !self.classes.memory.has_backing_ref(removed_rec.phys_gpu, b) {
-                        if let Backing::Video {
-                            offset,
-                            bytes,
-                            scatter_id,
-                            ..
-                        } = b
-                        {
-                            let _ = self.classes.memory.visit_video_extents(
-                                offset,
-                                bytes,
-                                scatter_id,
-                                |ext| {
-                                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                                    engine.async_scrub_video_memory(
-                                        removed_rec.phys_gpu,
-                                        ext.base,
-                                        len,
-                                    );
-                                    Ok(())
-                                },
-                            );
-                        }
-                        self.classes.memory.release_video_scatter(b);
-                        let tmp = memory::Object {
-                            client: 0,
-                            handle: 0,
-                            gpu: removed_rec.phys_gpu,
-                            size: removed_rec.phys_size,
-                            backing: b,
-                            p2p: 0,
-                            duped: false,
-                        };
-                        memory::release(&tmp, os);
-                    }
+                    Self::unpin_and_release_backing_raw(
+                        &mut self.classes,
+                        os,
+                        engine,
+                        removed_rec.phys_gpu,
+                        removed_rec.phys_size,
+                        b,
+                    );
                 }
             }
         }
@@ -2554,10 +2525,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(&mut fb_params, 28, 0x11); // HEAP_BASE_KB
                 set_word(&mut fb_params, 36, 0x12); // LARGEST_FREE_REGION_SIZE_KB
                 set_word(&mut fb_params, 44, 0x13); // LARGEST_FREE_REGION_BASE_KB
+                let usable_vram = gpu.vram_total_bytes;
                 let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
                     gpu,
                     &bars,
-                    0,
+                    usable_vram,
                     alloc_bytes,
                     &mut fb_params,
                 );
@@ -2984,7 +2956,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `NV_ESC_RM_IDLE_CHANNELS` (`_nv000657rm` -> `RmIdleChannels`, NVOS30_PARAMETERS, 56 bytes).
-    fn idle_channels(&mut self, engine: &mut dyn Engine, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn idle_channels(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
@@ -3011,20 +2983,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if ch.gpu != dev_entry.gpu_id {
                     return status::INVALID_OBJECT_PARENT;
                 }
-                if !engine.present(ch.gpu) {
-                    return status::NOT_SUPPORTED;
-                }
-                engine.channel_idle(ch.gpu, ch.id);
-                let raw = engine.channel_status(ch.gpu, ch.id);
-                if raw == u32::MAX {
-                    return status::RESOURCE_LOST;
-                }
-                let ch_flags = crate::mmu::gv100_channel::channel_status_flags(raw);
-                if (ch_flags & (2 | 4 | 8 | 16 | 64)) != 0 {
-                    status::TIMEOUT
-                } else {
-                    status::OK
-                }
+                // Single-channel idle wait with the caller timeout (`top + 0x2c`) is not yet wired
+                // into `Engine`; fail closed instead of returning an immediate `TIMEOUT` after a
+                // no-op `channel_idle`.
+                status::NOT_SUPPORTED
             }
             _ => status::INVALID_FLAGS,
         }
@@ -3102,7 +3064,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
-        set_word(&mut fb_params, 4, 0x08); // TOTAL_RAM_SIZE_KB
+        set_word(&mut fb_params, 4, 0x09); // heap size in KiB
         let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
             gpu,
             &bars,
@@ -3685,7 +3647,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             // 0x41 NV_ESC_RM_IDLE_CHANNELS (`_nv000657rm`): NVOS30_PARAMETERS (0x38 B, status at +0x30).
-            escape::RM_IDLE_CHANNELS => self.idle_channels(engine, caller, top),
+            escape::RM_IDLE_CHANNELS => self.idle_channels(caller, top),
             // 0x54 NV_ESC_RM_ALLOC_CONTEXT_DMA2 (`RmDeprecatedAllocContextDma`): NVOS39_PARAMETERS (0x38 B, status at +0x30).
             escape::RM_ALLOC_CONTEXT_DMA2 => {
                 let st = self.alloc_context_dma2(os, engine, caller, top);
@@ -3794,7 +3756,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     | CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD
                     | CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD
             ) {
-                return self.handle_os_unix_fd_control(os, caller, request, params);
+                return self.handle_os_unix_fd_control(os, engine, caller, request, params);
             }
             // Commands of the client object read the GPU table and no object state.
             self.server.control_with_version(
@@ -4581,25 +4543,71 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     #[inline(never)]
+    fn unpin_and_release_backing_raw(
+        classes: &mut GpuClasses<R, A>,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        size: u64,
+        backing: Backing,
+    ) {
+        classes.memory.unpin_export(gpu, backing);
+        if !classes.memory.has_backing_ref(gpu, backing) {
+            if let Backing::Video {
+                offset,
+                bytes,
+                scatter_id,
+                ..
+            } = backing
+            {
+                let _ = classes
+                    .memory
+                    .visit_video_extents(offset, bytes, scatter_id, |ext| {
+                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                        engine.async_scrub_video_memory(gpu, ext.base, len);
+                        Ok(())
+                    });
+            }
+            classes.memory.release_video_scatter(backing);
+            let tmp = memory::Object {
+                client: 0,
+                handle: 0,
+                gpu,
+                size,
+                backing,
+                p2p: 0,
+                duped: false,
+            };
+            memory::release(&tmp, os);
+        }
+    }
+
+    #[inline(never)]
     fn release_exported_object(
         classes: &mut GpuClasses<R, A>,
         os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
         exp: &ExportedObject,
     ) {
         if let Some(ref mem) = exp.mem {
-            classes.memory.unpin_export(mem.gpu, mem.backing);
-            if !classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                classes.memory.release_video_scatter(mem.backing);
-                memory::release(mem, os);
-            }
+            Self::unpin_and_release_backing_raw(
+                classes,
+                os,
+                engine,
+                mem.gpu,
+                mem.size,
+                mem.backing,
+            );
         }
     }
 
     /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`).
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn export_slot(
         &mut self,
         os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
         fd_owner: u64,
         index: u16,
         client: u32,
@@ -4631,7 +4639,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
-            Self::release_exported_object(&mut self.classes, os, old_exp);
+            Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
         self.exports.slots[slot_idx] = Some(ExportedObject {
             fd_owner,
@@ -4746,6 +4754,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     fn handle_os_unix_fd_control(
         &mut self,
         os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
         caller: &Caller,
         request: &Control,
         params: &mut [u8],
@@ -4773,7 +4782,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if st != status::OK {
                     return st;
                 }
-                let st = self.export_slot(os, fd_owner, 0, request.client, h_object);
+                let st = self.export_slot(os, engine, fd_owner, 0, request.client, h_object);
                 if st != status::OK {
                     self.exports.purge_owner(fd_owner);
                 }
@@ -4899,7 +4908,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
                     if h_obj != 0 {
-                        let st = self.export_slot(os, fd_owner, index + i, request.client, h_obj);
+                        let st = self.export_slot(
+                            os,
+                            engine,
+                            fd_owner,
+                            index + i,
+                            request.client,
+                            h_obj,
+                        );
                         if st != status::OK {
                             return st;
                         }
@@ -5018,7 +5034,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .is_some_and(|s| s.fd_owner == owner)
             {
                 if let Some(ref exp) = self.exports.slots[idx] {
-                    Self::release_exported_object(&mut self.classes, os, exp);
+                    Self::release_exported_object(&mut self.classes, os, engine, exp);
                 }
                 self.exports.slots[idx] = None;
             }

@@ -3794,8 +3794,7 @@ fn fb_info_v2_with_arch_heap_opt(
             | 0x24..=0x29
             | 0x2c..=0x38
             | 0x39
-            | 0x3a
-            | 0x3c..=0x44 => 0,
+            | 0x3a => 0,
             0x4 | 0x19 => match topology {
                 Some(t) => t.fbp_count,
                 None => return status::NOT_SUPPORTED,
@@ -5465,6 +5464,37 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn has_space_room(&self) -> bool {
         self.spaces.has_room()
     }
+    /// Whether the RUSD poll slab can accept another `UserSharedDataPoll` entry.
+    pub fn has_user_shared_data_poll_room(&self) -> bool {
+        self.user_shared_data_polls.has_room()
+    }
+    /// Looks up the registered `(gpu_id, polled_data_mask)` for a `CLASS_USER_SHARED_DATA` handle.
+    pub fn find_user_shared_data_poll(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
+        self.user_shared_data_polls
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle)
+            .map(|e| (e.gpu_id, e.polled_data_mask))
+    }
+    /// Registers a `UserSharedDataPoll` entry for a duplicated `CLASS_USER_SHARED_DATA` handle.
+    pub fn insert_user_shared_data_poll(
+        &mut self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        polled_data_mask: u64,
+    ) -> Result<(), NvStatus> {
+        let Some(slot) = self.user_shared_data_polls.ensure_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        *slot = Some(UserSharedDataPoll {
+            client,
+            handle,
+            gpu_id,
+            polled_data_mask,
+        });
+        Ok(())
+    }
     /// Whether `(client, handle)` is a channel object (native Volta `Kind::Channel` or
     /// GSP-RM GPFIFO placeholder `Kind::BinaryApi` with a GPFIFO class).
     pub fn is_channel(&self, client: u32, handle: u32) -> bool {
@@ -6025,6 +6055,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.va == rec.va
                         && existing.gpu == rec.gpu
                         && existing.space_pdb == rec.space_pdb
+                    {
+                        let prev = existing
+                            .phys_backing
+                            .map(|b| (existing.phys_gpu, existing.phys_size, b));
+                        *existing = rec;
+                        return Ok(prev);
+                    }
+                }
+            }
+        } else if rec.size != 0 {
+            let end = rec
+                .va
+                .checked_add(rec.size)
+                .ok_or(status::INVALID_ARGUMENT)?;
+            for slot in self.dma_maps.iter_mut() {
+                if let Some(existing) = slot.as_mut() {
+                    if !existing.pending_cleanup
+                        && existing.size != 0
+                        && existing.gpu == rec.gpu
+                        && existing.space_pdb == rec.space_pdb
+                        && existing.va < end
+                        && existing.va.saturating_add(existing.size) > rec.va
                     {
                         let prev = existing
                             .phys_backing
@@ -6914,18 +6966,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        // Reserve `[0x0000_00f0_0000_0000, 0x0000_00fe_ffff_ffff]` inside the 40-bit GR VA
-        // range on kernel-managed GSP-RM VA spaces for per-TSG and global GR context buffers
-        // without clamping `heap.limit` below `0x0000_00ff_ffff_0000`, which `libnvidia-eglcore.so`
-        // reserves as a fixed-address guard page at the top of the 40-bit VA space.
+        // Reserve `[0x0000_00f0_0000_0000, 0x0000_00ff_ffff_ffff]` (`KERNEL_CTX_VA_START..=END`,
+        // matching `ga10x_objects.rs` and `gsp_route.rs`) inside the 40-bit GR VA range on
+        // kernel-managed GSP-RM VA spaces for per-TSG and global GR context buffers. Allow only
+        // the explicit fixed unmapped guard-page reservation at `0x0000_00ff_ffff_0000`
+        // (`<= 64 KiB`) that `libnvidia-eglcore.so` places at the top of the 40-bit VA space.
         const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
-        const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
+        const KERNEL_CTX_VA_END: u64 = 0x0000_00ff_ffff_ffff;
+        const GUARD_PAGE_VA: u64 = 0x0000_00ff_ffff_0000;
+        const GUARD_PAGE_MAX_SIZE: u64 = 0x1_0000;
+        let req_flags = get(params, 8);
+        let req_size = quad(params, 64);
+        let req_offset = quad(params, 80);
+        let is_guard_page_reservation = (req_flags & memory::FLAG_FIXED) != 0
+            && req_offset == GUARD_PAGE_VA
+            && req_size != 0
+            && req_size <= GUARD_PAGE_MAX_SIZE;
         let is_gsp_rm = self
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| f.uses_gsp_rm() || f.is_gsp_rm());
         if is_gsp_rm
             && !space.externally_owned
+            && !is_guard_page_reservation
             && space.start >= KERNEL_CTX_VA_START
             && space.limit <= KERNEL_CTX_VA_END
         {
@@ -6954,7 +7017,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let kernel_ctx_reserved = if is_gsp_rm && !space.externally_owned {
             Some(memory::Extent {
                 base: KERNEL_CTX_VA_START,
-                last: KERNEL_CTX_VA_END,
+                last: if is_guard_page_reservation {
+                    GUARD_PAGE_VA - 1
+                } else {
+                    KERNEL_CTX_VA_END
+                },
             })
         } else {
             None
@@ -7012,8 +7079,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
             |push| {
                 for rec in dma_maps.iter().flatten() {
-                    if rec.pending_cleanup
-                        && rec.gpu == device.gpu_id
+                    if rec.gpu == device.gpu_id
                         && rec.space_pdb == target_space_pdb
                         && rec.size != 0
                         && !push(memory::Extent {
