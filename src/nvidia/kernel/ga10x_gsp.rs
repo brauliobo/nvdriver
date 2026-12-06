@@ -3357,20 +3357,33 @@ impl Ga10xGsp {
         }
     }
 
-    /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped (otherwise it is
-    /// kept: a leak rather than a device writing into reused pages), then bus mastering and the DMA context.
+    /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
+    /// PCI bus-master shutdown is verified (otherwise `bus_master` and DMA backing are preserved: a
+    /// leak rather than a device writing into reused pages), then the flush register and DMA context.
     /// Reports both DMA closure and any unrestored GA100 HBM baseline so callers quarantine the slot rather
     /// than silently dropping an unrestored clock state.
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
-        let stopped = self.unload();
-        if stopped {
-            if self.bus_master {
-                unsafe { nv_rs_pci_bus_master(self.pci, false) };
+        let mut quiesced = self.unload();
+        if quiesced && self.bus_master {
+            let rc = unsafe { nv_rs_pci_bus_master(self.pci, false) };
+            if rc == 0 {
                 self.bus_master = false;
+            } else {
+                quiesced = false;
+                self.error(
+                    b"fini: PCI bus-master disable failed (errno): system memory kept\0",
+                    rc as u64,
+                    0,
+                    0,
+                    0,
+                );
             }
-            // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
-            // IOVA is left for a later flush (a fault under a translating IOMMU)
+        }
+        if quiesced {
+            // the falcons are stopped and bus mastering is disabled with no pending PCIe
+            // transactions: point the flush registers away from the page before it is freed,
+            // so no stale IOVA is left for a later flush (a fault under a translating IOMMU)
             if self.sysmem_flush.live && self.rd(0) != u32::MAX {
                 if fsp::boots_through_fsp(self.fw_family) {
                     let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci), 0);
@@ -3388,7 +3401,7 @@ impl Ga10xGsp {
         }
         self.release_os();
         FiniStatus {
-            dma_closed: !self.dma_open,
+            dma_closed: quiesced && !self.dma_open,
             pending_hbm_baseline: self.ga100_hbm_baseline,
         }
     }
