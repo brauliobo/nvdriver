@@ -4052,39 +4052,54 @@ pub const fn turing_uncompressed_kind(kind: u8) -> u8 {
     }
 }
 
-/// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
-/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
-/// (`virt_mem_allocator_gm107.c:1323-1342`).
-pub fn resolve_mapping_pte_attrs(
+/// Resolves the effective PTE kind for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
+/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`), normalizing legacy Volta
+/// kinds (`0xfe` -> `0x06`, `0xca` -> `0x0f`) on Turing+ to match `ga10x_kind` and
+/// downgrading compressible kinds when the physical backing is uncompressed or sysmem.
+pub fn resolve_mapping_pte_kind(
     turing_plus: bool,
     dma_flags: u32,
     kind_override: u32,
     is_sysmem: bool,
-    default_gpu_cacheable: bool,
     backing_kind: u8,
     virt_kind: u8,
-) -> Result<(u8, bool, bool), NvStatus> {
+) -> Result<u8, NvStatus> {
     let page_kind_override = (dma_flags & 0x8_0000) != 0;
     let page_kind_virtual = (dma_flags & 0x08) != 0;
     if page_kind_override && page_kind_virtual {
         return Err(status::INVALID_ARGUMENT);
     }
     let raw_kind = if page_kind_override {
-        if turing_plus && !matches!(kind_override, 0x00..=0x06 | 0x08..=0x0f) {
-            return Err(status::INVALID_ARGUMENT);
+        if turing_plus {
+            match kind_override {
+                0x00..=0x06 | 0x08..=0x0f => kind_override as u8,
+                // Translate legacy Volta explicit overrides identically to `ga10x_kind`.
+                0xfe => 0x06,
+                0xca => 0x0f,
+                _ => return Err(status::INVALID_ARGUMENT),
+            }
+        } else {
+            u8::try_from(kind_override).map_err(|_| status::INVALID_ARGUMENT)?
         }
-        u8::try_from(kind_override).map_err(|_| status::INVALID_ARGUMENT)?
     } else if page_kind_virtual {
-        if turing_plus && (virt_kind == 0 || virt_kind == 0xfe) {
-            0x06
+        if turing_plus {
+            match virt_kind {
+                0 | 0xfe => 0x06,
+                0xca => 0x0f,
+                k => k,
+            }
         } else {
             virt_kind
         }
     } else if turing_plus {
-        if is_sysmem || backing_kind == 0 || backing_kind == 0xfe {
+        if is_sysmem {
             0x06
         } else {
-            backing_kind
+            match backing_kind {
+                0 | 0xfe => 0x06,
+                0xca => 0x0f,
+                k => k,
+            }
         }
     } else if is_sysmem {
         0x00
@@ -4106,10 +4121,35 @@ pub fn resolve_mapping_pte_attrs(
     } else {
         raw_kind
     };
+    Ok(pte_kind)
+}
+
+/// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
+/// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
+/// (`virt_mem_allocator_gm107.c:1323-1342`).
+pub fn resolve_mapping_pte_attrs(
+    turing_plus: bool,
+    dma_flags: u32,
+    kind_override: u32,
+    is_sysmem: bool,
+    default_gpu_cacheable: bool,
+    backing_kind: u8,
+    virt_kind: u8,
+) -> Result<(u8, bool, bool), NvStatus> {
+    let pte_kind = resolve_mapping_pte_kind(
+        turing_plus,
+        dma_flags,
+        kind_override,
+        is_sysmem,
+        backing_kind,
+        virt_kind,
+    )?;
     let read_only = match dma_flags & 0x3 {
-        0 => false, // NVOS46_FLAGS_ACCESS_READ_WRITE
-        1 => true,  // NVOS46_FLAGS_ACCESS_READ_ONLY
-        // NVOS46_FLAGS_ACCESS_WRITE_ONLY (2) cannot be enforced by MMU v2 PTEs (no read-disable bit).
+        // `dmaUpdateVASpace_GF100`: `NVOS46_FLAGS_ACCESS_WRITE_ONLY` (2) sets the
+        // read-disable bit only when the MMU format defines it; MMU v2 has no
+        // read-disable bit, so write-only succeeds without setting `read_only`.
+        0 | 2 => false, // NVOS46_FLAGS_ACCESS_READ_WRITE / WRITE_ONLY
+        1 => true,      // NVOS46_FLAGS_ACCESS_READ_ONLY
         _ => return Err(status::INVALID_ARGUMENT),
     };
     let volatile = match (dma_flags >> 17) & 3 {
@@ -5271,6 +5311,30 @@ mod tests {
         assert_eq!(
             resolve_mapping_pte_attrs(true, 0x08, 0, false, true, 0x08, 0x0c),
             Ok((0x0c, false, false))
+        );
+        // Write-only (`flags & 3 == 2`) succeeds without setting read_only, matching 580.178.04
+        // `dmaUpdateVASpace_GF100`, while invalid access (3) is rejected.
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 2, 0, false, true, 0x06, 0),
+            Ok((0x06, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 3, 0, false, true, 0x06, 0),
+            Err(status::INVALID_ARGUMENT)
+        );
+        // Legacy Volta explicit kind overrides (`0xfe` -> `0x06`, `0xca` -> `0x0f`) translate
+        // consistently with `ga10x_kind`, while unknown Turing+ overrides remain rejected.
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x8_0000, 0xfe, false, true, 0x06, 0),
+            Ok((0x06, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x8_0000, 0xca, false, true, 0x06, 0),
+            Ok((0x0f, false, false))
+        );
+        assert_eq!(
+            resolve_mapping_pte_attrs(true, 0x8_0000, 0xff, false, true, 0x06, 0),
+            Err(status::INVALID_ARGUMENT)
         );
     }
 

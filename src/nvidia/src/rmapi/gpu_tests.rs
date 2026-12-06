@@ -4488,6 +4488,64 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         eng.0,
         std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
     );
+
+    // Write-only Video DMA mapping (`flags = 2`, NVOS46_FLAGS_ACCESS_WRITE_ONLY) must
+    // succeed with OK and the expected PTE kind (matching 580.178.04 dmaUpdateVASpace_GF100).
+    eng.0.clear();
+    let mut write_only_map = map_dma;
+    write_only_map[0x20..0x24].copy_from_slice(&2u32.to_le_bytes());
+    let rc_wo = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut write_only_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_wo, word(&write_only_map, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x09)]
+    );
+
+    // Legacy Volta explicit overrides (`0xfe` -> `0x06`, `0xca` -> `0x0f`) translate
+    // consistently with the GA10x page-table writer (`ga10x_kind`).
+    eng.0.clear();
+    let mut legacy_override = map_dma;
+    legacy_override[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+    legacy_override[0x28..0x2c].copy_from_slice(&0xfeu32.to_le_bytes());
+    let rc_fe = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut legacy_override,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_fe, word(&legacy_override, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)]
+    );
+
+    eng.0.clear();
+    legacy_override[0x28..0x2c].copy_from_slice(&0xcau32.to_le_bytes());
+    let rc_ca = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut legacy_override,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_ca, word(&legacy_override, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x0f)]
+    );
 }
 
 #[test]

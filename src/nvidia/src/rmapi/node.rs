@@ -1532,16 +1532,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) {
                     return st;
                 }
-                match memory::resolve_mapping_pte_attrs(
+                match memory::resolve_mapping_pte_kind(
                     is_turing_plus,
                     flags,
                     kind_override,
                     false,
-                    true,
                     pte_kind,
                     dma_pte_kind,
                 ) {
-                    Ok((eff_kind, _, _)) => eff_kind,
+                    Ok(eff_kind) => eff_kind,
                     Err(st) => return st,
                 }
             } else {
