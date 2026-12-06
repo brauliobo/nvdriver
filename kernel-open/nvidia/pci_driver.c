@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
@@ -79,12 +80,36 @@ static struct pci_driver nv_rs_driver;
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_sriov_drain_wq);
 
 struct nv_rs_sriov_disable_work {
     struct delayed_work dwork;
     struct list_head node;
     struct pci_dev *pdev;
 };
+
+static bool nv_rs_sriov_disabling_empty(void)
+{
+    bool empty;
+
+    mutex_lock(&nv_rs_sriov_guard_lock);
+    empty = list_empty(&nv_rs_sriov_disabling_list);
+    mutex_unlock(&nv_rs_sriov_guard_lock);
+    return empty;
+}
+
+static void nv_rs_sriov_drain_and_destroy_wq(void)
+{
+    if (!nv_rs_sriov_wq)
+        return;
+    /* Wait for all tracked deferred VF teardowns (including any armed 10 ms
+     * delayed_work retry timers) to complete and unlink themselves before
+     * calling destroy_workqueue(), since destroy_workqueue() on Linux 6.6
+     * does not drain timer-pending delayed work. */
+    wait_event(nv_rs_sriov_drain_wq, nv_rs_sriov_disabling_empty());
+    destroy_workqueue(nv_rs_sriov_wq);
+    nv_rs_sriov_wq = NULL;
+}
 
 static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 {
@@ -215,6 +240,7 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
     mutex_lock(&nv_rs_sriov_guard_lock);
     list_del(&dw->node);
     mutex_unlock(&nv_rs_sriov_guard_lock);
+    wake_up_all(&nv_rs_sriov_drain_wq);
 
     pci_dev_put(pdev);
     kfree(dw);
@@ -627,28 +653,25 @@ int nv_rs_pci_driver_register(void)
     error = nv_rs_gpu_owner_queue_init();
     if (error) {
 #ifdef CONFIG_PCI_IOV
-        destroy_workqueue(nv_rs_sriov_wq);
-        nv_rs_sriov_wq = NULL;
+        nv_rs_sriov_drain_and_destroy_wq();
 #endif
         return error;
     }
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
-        nv_rs_gpu_owner_queue_destroy();
 #ifdef CONFIG_PCI_IOV
-        destroy_workqueue(nv_rs_sriov_wq);
-        nv_rs_sriov_wq = NULL;
+        nv_rs_sriov_drain_and_destroy_wq();
 #endif
+        nv_rs_gpu_owner_queue_destroy();
         return error;
     }
     error = nv_rs_platform_driver_register();
     if (error) {
         pci_unregister_driver(&nv_rs_driver);
-        nv_rs_gpu_owner_queue_destroy();
 #ifdef CONFIG_PCI_IOV
-        destroy_workqueue(nv_rs_sriov_wq);
-        nv_rs_sriov_wq = NULL;
+        nv_rs_sriov_drain_and_destroy_wq();
 #endif
+        nv_rs_gpu_owner_queue_destroy();
     }
     return error;
 }
@@ -657,10 +680,7 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
 #ifdef CONFIG_PCI_IOV
-    if (nv_rs_sriov_wq) {
-        destroy_workqueue(nv_rs_sriov_wq);
-        nv_rs_sriov_wq = NULL;
-    }
+    nv_rs_sriov_drain_and_destroy_wq();
 #endif
     /* External GPU leases pin the module. Base-only removal may queue cleanup
      * during exit; the owner queue waits for every pending timer/worker owner. */
