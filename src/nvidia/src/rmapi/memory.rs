@@ -444,6 +444,11 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
+    } else if effective_compr == 1 && space == Space::Virtual {
+        // Virtual allocations reserve VA space without physical backing or CBC comptags;
+        // actual compression at map time is conditional on the mapped backing
+        // (`virtual_mem.c:1264-1299`), so report COMPR_ANY (2) instead of COMPR_REQUIRED (1).
+        params.attr = (params.attr & !(3 << 12)) | (2 << 12);
     } else if effective_compr == 0 {
         params.attr &= !(3 << 12);
     }
@@ -5336,6 +5341,17 @@ mod tests {
             resolve_mapping_pte_attrs(true, 0x8_0000, 0xff, false, true, 0x06, 0),
             Err(status::INVALID_ARGUMENT)
         );
+
+        // Turing+ Virtual allocation with COMPR_REQUIRED (1) downgrades the returned attr
+        // field to COMPR_ANY (2) because compression is conditional on the mapped backing,
+        // while keeping the compressible virtual PTE kind (0x08).
+        let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
+        let mut virt_params = Params::read(&virt_req);
+        virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
+        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
+        assert_eq!((virt_params.attr >> 12) & 3, 2);
+        assert_eq!(virt_params.format, 0x08);
+        virt_params.write(&mut virt_req);
     }
 
     #[test]
