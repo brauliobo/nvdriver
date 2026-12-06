@@ -4561,7 +4561,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         let mut gsp_mirror_free_status: Option<u32> = None;
         #[cfg(not(nv_rs_edu_guest))]
-        let mut gsp_mirror_dup_status: Option<(u32, u32)> = None;
+        let mut gsp_mirror_dup_status: Option<(u32, u32, bool)> = None;
         #[cfg(not(nv_rs_edu_guest))]
         let mut gsp_alloc_handled_gpu: Option<u32> = None;
         #[cfg(not(nv_rs_edu_guest))]
@@ -4829,7 +4829,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                         crate::gsp_route::post_forwarded_free(handled_gpu, top);
                                         gsp_mirror_free_status = Some(gsp_st.0);
                                     } else if mirror_dup {
-                                        gsp_mirror_dup_status = Some((gsp_st.0, handled_gpu));
+                                        let src_client = u32::from_le_bytes([
+                                            top[12], top[13], top[14], top[15],
+                                        ]);
+                                        let src_obj = u32::from_le_bytes([
+                                            top[16], top[17], top[18], top[19],
+                                        ]);
+                                        let src_mirrored =
+                                            (&*node).server.object(src_client, src_obj).is_some();
+                                        gsp_mirror_dup_status =
+                                            Some((gsp_st.0, handled_gpu, src_mirrored));
                                     } else {
                                         return 0;
                                     }
@@ -5046,25 +5055,37 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     top[14] = b[2];
                     top[15] = b[3];
                 }
-            } else if let Some((gsp_st, handled_gpu)) = gsp_mirror_dup_status {
+            } else if let Some((gsp_st, handled_gpu, src_mirrored)) = gsp_mirror_dup_status {
                 if top.len() >= 28 {
-                    if gsp_st == 0 {
-                        let dst_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                        let dst_parent = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
-                        let dst_obj = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                        record_gsp_dup_routing_if_unmirrored(
-                            &mut *node,
+                    let dst_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                    let dst_parent = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                    let dst_obj = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                    let local_st = u32::from_le_bytes([top[24], top[25], top[26], top[27]]);
+                    if gsp_st == 0 && src_mirrored && local_st != 0 {
+                        // Local mirror dup failed for a mirrored source: compensate the
+                        // remote GSP dup and preserve `local_st` instead of reporting OK.
+                        let _ = crate::gsp_bringup::retire_or_track_remote_alloc(
                             handled_gpu,
                             dst_client,
                             dst_parent,
                             dst_obj,
                         );
+                    } else {
+                        if gsp_st == 0 {
+                            record_gsp_dup_routing_if_unmirrored(
+                                &mut *node,
+                                handled_gpu,
+                                dst_client,
+                                dst_parent,
+                                dst_obj,
+                            );
+                        }
+                        let b = gsp_st.to_le_bytes();
+                        top[24] = b[0];
+                        top[25] = b[1];
+                        top[26] = b[2];
+                        top[27] = b[3];
                     }
-                    let b = gsp_st.to_le_bytes();
-                    top[24] = b[0];
-                    top[25] = b[1];
-                    top[26] = b[2];
-                    top[27] = b[3];
                 }
             }
             v

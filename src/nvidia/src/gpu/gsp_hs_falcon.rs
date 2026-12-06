@@ -719,6 +719,9 @@ fn dma_transfer_ga102(
     max_polls: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
+    if size.checked_add(0xff).is_none() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
     wait_dmatrf(io, regs, false, max_polls, delay_us)?;
     io.write32(
         regs.reg_base + flcn_off::DMATRFBASE,
@@ -1113,10 +1116,11 @@ pub fn handle_exec_generic_bootloader_ga102(
     if let Err(err) = bl_res {
         // Quiesce the Falcon before restoring `transcfg_reg` so a timed-out or
         // partially started core cannot issue DMA against the restored mapping.
-        if cpu_started {
-            let _ = reset_falcon_ga102(io, gsp, 200_000, &mut delay_us);
+        let safe_to_restore =
+            !cpu_started || reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).is_ok();
+        if safe_to_restore {
+            let _ = io.write32(transcfg_reg, saved_transcfg);
         }
-        let _ = io.write32(transcfg_reg, saved_transcfg);
         return Err(err);
     }
     io.write32(transcfg_reg, saved_transcfg)?;
@@ -1329,6 +1333,7 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
     let image_offset = desc_off + desc_sz;
     let aligned_size = (stored_size + 0xff) & !0xff;
     if sigs_total < usize::from(sig_count) * sig_entry_size
+        || (imem_load_size & 0xff) != 0
         || image_offset + aligned_size > vbios.len()
         || (imem_load_size as usize) + (dmem_load_size as usize) > aligned_size
     {
@@ -1738,10 +1743,12 @@ mod tests {
             .insert(FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG, 0x100);
         let transcfg_reg = FalconRegs::GA102_GSP.fbif_base + bl_params.ctx_dma * 4;
         timeout_io.regs.insert(transcfg_reg, 0x1234_0002);
-        // Force wait_falcon_halt to fail by clearing CPUCTL_STARTCPU via a wrapper IO.
+        // Let STARTCPU succeed and force wait_falcon_halt to time out (CPUCTL_HALTED stays clear).
         struct HaltFailIo {
             inner: MockFalconIo,
             transcfg_reg: u32,
+            fail_reset_after_start: bool,
+            started: bool,
         }
         impl RegisterIo for HaltFailIo {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -1754,6 +1761,12 @@ mod tests {
                 if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL
                     && value == flcn_off::CPUCTL_STARTCPU
                 {
+                    self.started = true;
+                }
+                if self.fail_reset_after_start
+                    && self.started
+                    && offset == FalconRegs::GA102_GSP.reg_base + flcn_off::ENGINE
+                {
                     return Err(NvStatus(0x65));
                 }
                 self.inner.write32(offset, value)
@@ -1762,6 +1775,8 @@ mod tests {
         let mut hio = HaltFailIo {
             inner: timeout_io,
             transcfg_reg,
+            fail_reset_after_start: false,
+            started: false,
         };
         assert_eq!(
             handle_exec_generic_bootloader_ga102(
@@ -1775,7 +1790,69 @@ mod tests {
             ),
             Err(NvStatus(0x65))
         );
+        assert!(hio.started);
         assert_eq!(hio.inner.regs[&hio.transcfg_reg], 0x1234_0002);
+        let start_idx = hio
+            .inner
+            .writes
+            .iter()
+            .position(|&(r, v)| {
+                r == FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL
+                    && v == flcn_off::CPUCTL_STARTCPU
+            })
+            .expect("STARTCPU write must occur");
+        let reset_idx = hio
+            .inner
+            .writes
+            .iter()
+            .enumerate()
+            .skip(start_idx + 1)
+            .find(|&(_, &(r, v))| {
+                r == FalconRegs::GA102_GSP.reg_base + flcn_off::ENGINE && (v & 1) != 0
+            })
+            .map(|(i, _)| i)
+            .expect("Falcon reset must occur after halt timeout");
+        let restore_idx = hio
+            .inner
+            .writes
+            .iter()
+            .enumerate()
+            .skip(start_idx + 1)
+            .find(|&(_, &(r, v))| r == transcfg_reg && v == 0x1234_0002)
+            .map(|(i, _)| i)
+            .expect("transcfg_reg must be restored after reset");
+        assert!(start_idx < reset_idx && reset_idx < restore_idx);
+
+        // If quiesce reset fails after STARTCPU + halt timeout, transcfg_reg must NOT be restored.
+        let mut reset_fail_io = MockFalconIo::new();
+        reset_fail_io.regs.insert(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+            0x8000_0000,
+        );
+        reset_fail_io
+            .regs
+            .insert(FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG, 0x100);
+        reset_fail_io.regs.insert(transcfg_reg, 0x1234_0002);
+        let mut rfio = HaltFailIo {
+            inner: reset_fail_io,
+            transcfg_reg,
+            fail_reset_after_start: true,
+            started: false,
+        };
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut rfio,
+                &bl_params,
+                &bl_desc,
+                &bl_img,
+                0x2_0000_0000,
+                0x43,
+                |_| {},
+            ),
+            Err(NvStatus(0x65))
+        );
+        assert!(rfio.started);
+        assert_ne!(rfio.inner.regs[&rfio.transcfg_reg], 0x1234_0002);
     }
 
     #[test]
@@ -1867,6 +1944,10 @@ mod tests {
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x20), 0x002f_fe00);
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x24), 0x100);
         assert_eq!(rd_u32_le(dmem, 0x300 + 0x28), 2);
+
+        // Unaligned imem_load_size must be rejected before returning a descriptor.
+        wr_u32_le(&mut vbios, 0xa14, 0x101);
+        assert_eq!(parse_fwsec_from_vbios(&vbios), Err(NvStatus(0x25)));
     }
 
     #[test]
@@ -1886,5 +1967,6 @@ mod tests {
             ),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+        assert!(io.writes.is_empty());
     }
 }

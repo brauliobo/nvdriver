@@ -2466,6 +2466,7 @@ const VF_MMU_INVALIDATE_REG: u32 = 0x00b8_30b0;
 #[derive(Clone, Copy)]
 struct GspVaSpace {
     client: u32,
+    parent: u32,
     handle: u32,
     pde3: u64,
     pde2: u64,
@@ -2477,6 +2478,7 @@ impl GspVaSpace {
     const fn empty() -> Self {
         Self {
             client: 0,
+            parent: 0,
             handle: 0,
             pde3: 0,
             pde2: 0,
@@ -2543,6 +2545,8 @@ struct GspChannel {
 #[derive(Clone, Copy)]
 struct GspComputeObj {
     client: u32,
+    parent: u32,
+    device: u32,
     handle: u32,
     chid: u32,
 }
@@ -2551,6 +2555,8 @@ impl GspComputeObj {
     const fn empty() -> Self {
         Self {
             client: 0,
+            parent: 0,
+            device: 0,
             handle: 0,
             chid: 0,
         }
@@ -2981,40 +2987,54 @@ impl LiveGspSession {
         }
     }
 
+    fn has_va_space_capacity(&self, client: u32, handle: u32) -> bool {
+        client != 0
+            && handle != 0
+            && (self
+                .va_spaces
+                .iter()
+                .any(|s| s.client == client && s.handle == handle)
+                || self.va_spaces.iter().any(|s| s.client == 0))
+    }
+
     fn record_va_space(
         &mut self,
         client: u32,
+        parent: u32,
         handle: u32,
         pde3: u64,
         pde2: u64,
         pde1: u64,
         pde0: u64,
-    ) {
+    ) -> bool {
         if client == 0 || handle == 0 || pde3 == 0 {
-            return;
+            return false;
         }
         for s in self.va_spaces.iter_mut() {
             if s.client == client && s.handle == handle {
+                s.parent = parent;
                 s.pde3 = pde3;
                 s.pde2 = pde2;
                 s.pde1 = pde1;
                 s.pde0 = pde0;
-                return;
+                return true;
             }
         }
         for s in self.va_spaces.iter_mut() {
             if s.client == 0 {
                 *s = GspVaSpace {
                     client,
+                    parent,
                     handle,
                     pde3,
                     pde2,
                     pde1,
                     pde0,
                 };
-                return;
+                return true;
             }
         }
+        false
     }
 
     fn find_va_space_entry(&self, client: u32, handle: u32) -> Option<GspVaSpace> {
@@ -3042,6 +3062,7 @@ impl LiveGspSession {
         }
         for s in self.device_default_vas.iter_mut() {
             if s.client == client && s.handle == device {
+                s.parent = client;
                 s.pde3 = pde3;
                 s.pde2 = pde2;
                 s.pde1 = pde1;
@@ -3053,6 +3074,7 @@ impl LiveGspSession {
             if s.client == 0 {
                 *s = GspVaSpace {
                     client,
+                    parent: client,
                     handle: device,
                     pde3,
                     pde2,
@@ -3099,11 +3121,9 @@ impl LiveGspSession {
             if retired.pde3 == 0 {
                 continue;
             }
-            if is_in_use(retired.pde3) {
+            if is_in_use(retired.pde3) || !self.reclaim_vaspace_if_unreferenced(retired) {
                 self.deferred_vas_reclaims.as_mut_slice()[keep_len] = retired;
                 keep_len += 1;
-            } else {
-                self.reclaim_vaspace_if_unreferenced(retired);
             }
         }
         while self.deferred_vas_reclaims.len() > keep_len {
@@ -3111,9 +3131,9 @@ impl LiveGspSession {
         }
     }
 
-    fn reclaim_vaspace_if_unreferenced(&mut self, retired: GspVaSpace) {
+    fn reclaim_vaspace_if_unreferenced(&mut self, retired: GspVaSpace) -> bool {
         if retired.pde3 == 0 {
-            return;
+            return true;
         }
         let still_held = self
             .va_spaces
@@ -3121,11 +3141,19 @@ impl LiveGspSession {
             .chain(self.device_default_vas.iter())
             .any(|s| s.client != 0 && s.pde3 == retired.pde3);
         if still_held {
-            return;
+            return true;
         }
         let pci = self.pci;
         let gpu_id = self.gpu_id;
         if !pci.is_null() {
+            let tlb_ok = {
+                let mut host = GspPciHost::new(pci);
+                try_host_flush_bus(&mut host).is_ok()
+                    && host_flush_tlb_ga102(&mut host, retired.pde3) == NvStatus::OK
+            };
+            if !tlb_ok {
+                return false;
+            }
             let mut adapter = SessionV2Host::new(self, pci, gpu_id, 0);
             nv_rs_core::mmu::v2_map::reclaim_v2_tables(&mut adapter, retired.pde3);
         } else {
@@ -3143,6 +3171,7 @@ impl LiveGspSession {
             }
         }
         self.drain_pending_table_frees(retired.pde3);
+        true
     }
 
     fn drain_pending_table_frees(&mut self, pde3: u64) {
@@ -3244,12 +3273,21 @@ impl LiveGspSession {
             .find(|c| c.client == client && c.handle == handle)
     }
 
-    fn record_compute_obj(&mut self, client: u32, handle: u32, chid: u32) {
+    fn record_compute_obj(
+        &mut self,
+        client: u32,
+        parent: u32,
+        device: u32,
+        handle: u32,
+        chid: u32,
+    ) {
         if client == 0 || handle == 0 {
             return;
         }
         for slot in self.compute_objs.iter_mut() {
             if slot.client == client && slot.handle == handle {
+                slot.parent = parent;
+                slot.device = device;
                 slot.chid = chid;
                 return;
             }
@@ -3258,6 +3296,8 @@ impl LiveGspSession {
             if slot.client == 0 {
                 *slot = GspComputeObj {
                     client,
+                    parent,
+                    device,
                     handle,
                     chid,
                 };
@@ -3275,7 +3315,9 @@ impl LiveGspSession {
 
     fn remove_object_tracking(&mut self, client: u32, object: u32) {
         for idx in 0..self.va_spaces.len() {
-            if self.va_spaces[idx].client == client && self.va_spaces[idx].handle == object {
+            if self.va_spaces[idx].client == client
+                && (self.va_spaces[idx].handle == object || self.va_spaces[idx].parent == object)
+            {
                 let retired = self.va_spaces[idx];
                 self.va_spaces[idx] = GspVaSpace::empty();
                 self.defer_vaspace_reclaim(retired);
@@ -3308,11 +3350,17 @@ impl LiveGspSession {
                     || self.channels[idx].parent == object
                     || self.channels[idx].device == object)
             {
+                let removed_ch = self.channels[idx].handle;
                 let inst = self.channels[idx].inst_vram;
                 let mb = self.channels[idx].mthdbuf;
                 let sz = self.channels[idx].mthdbuf_size;
                 release_channel_pins(&mut self.channels[idx]);
                 self.channels[idx] = GspChannel::empty();
+                for o in self.compute_objs.iter_mut() {
+                    if o.client == client && o.parent == removed_ch {
+                        *o = GspComputeObj::empty();
+                    }
+                }
                 if inst != 0 {
                     self.free_vram(inst, 0x1000);
                 }
@@ -3322,7 +3370,9 @@ impl LiveGspSession {
             }
         }
         for o in self.compute_objs.iter_mut() {
-            if o.client == client && o.handle == object {
+            if o.client == client
+                && (o.handle == object || o.parent == object || o.device == object)
+            {
                 *o = GspComputeObj::empty();
             }
         }
@@ -3341,6 +3391,10 @@ impl LiveGspSession {
     }
 
     fn purge_client_tracking(&mut self, client: u32) {
+        self.purge_client_tracking_inner(client, true);
+    }
+
+    fn purge_client_tracking_inner(&mut self, client: u32, tlb_flushed: bool) {
         for idx in 0..self.va_spaces.len() {
             if self.va_spaces[idx].client == client {
                 let retired = self.va_spaces[idx];
@@ -3360,8 +3414,17 @@ impl LiveGspSession {
                 let (mb, sz) = (self.tsgs[idx].mthdbuf, self.tsgs[idx].mthdbuf_size);
                 self.tsgs[idx] = GspTsg::empty();
                 if sz != 0 {
-                    self.free_vram(mb[0], sz);
-                    self.free_vram(mb[1], sz);
+                    if tlb_flushed {
+                        self.free_vram(mb[0], sz);
+                        self.free_vram(mb[1], sz);
+                    } else {
+                        if mb[0] != 0 {
+                            let _ = self.pending_table_frees.push((0, mb[0], sz));
+                        }
+                        if mb[1] != 0 {
+                            let _ = self.pending_table_frees.push((0, mb[1], sz));
+                        }
+                    }
                 }
             }
         }
@@ -3375,10 +3438,18 @@ impl LiveGspSession {
                 release_channel_pins(&mut self.channels[idx]);
                 self.channels[idx] = GspChannel::empty();
                 if inst != 0 {
-                    self.free_vram(inst, 0x1000);
+                    if tlb_flushed {
+                        self.free_vram(inst, 0x1000);
+                    } else {
+                        let _ = self.pending_table_frees.push((0, inst, 0x1000));
+                    }
                 }
                 if mb != 0 && sz != 0 {
-                    self.free_vram(mb, sz);
+                    if tlb_flushed {
+                        self.free_vram(mb, sz);
+                    } else {
+                        let _ = self.pending_table_frees.push((0, mb, sz));
+                    }
                 }
             }
         }
@@ -3496,6 +3567,10 @@ impl LiveGspSession {
             Err(e) => {
                 if e == NvStatus(0x65) {
                     dump_gsp_timeout_once(self, host, ws);
+                    let free_st = send_gsp_free(self, host, ws, client, 0, client);
+                    if free_st != NvStatus::OK && free_st != NvStatus(0x57) {
+                        self.registered_clients[slot_idx] = client;
+                    }
                 }
                 return Err(e);
             }
@@ -3569,9 +3644,12 @@ impl LiveGspSession {
             return Err(st);
         }
         self.remove_client(client);
-        host_flush_bus(&mut host);
-        host_flush_tlb_ga102_all(&mut host);
-        self.purge_client_tracking(client);
+        let tlb_flushed =
+            try_host_flush_bus(&mut host).is_ok() && host_flush_tlb_ga102_all(&mut host);
+        self.purge_client_tracking_inner(client, tlb_flushed);
+        if tlb_flushed {
+            self.drain_pending_table_frees(0);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         {
             self.remove_client_subdevices(client);
@@ -4088,21 +4166,40 @@ fn host_flush_bus(host: &mut GspPciHost) {
 }
 
 #[inline(never)]
-fn host_flush_tlb_ga102_all(host: &mut GspPciHost) {
+fn host_flush_tlb_ga102_all(host: &mut GspPciHost) -> bool {
     for reg in [0x0010_0cbc_u32, VF_MMU_INVALIDATE_REG] {
+        let mut ready = false;
         for _ in 0..10_000 {
-            if host.read32(reg).unwrap_or(0) & 0x8000_0000 == 0 {
+            let Ok(v) = host.read32(reg) else {
+                return false;
+            };
+            if v & 0x8000_0000 == 0 {
+                ready = true;
                 break;
             }
+        }
+        if !ready {
+            return false;
         }
         // TRIGGER(31) | ACK_GLOBALLY(8:7=1) | SYS_MEMBAR(6=1) | ALL_PDB(1=1) | ALL_VA(0=1)
-        let _ = host.write32(reg, 0x8000_00c3);
+        if host.write32(reg, 0x8000_00c3).is_err() {
+            return false;
+        }
+        let mut done = false;
         for _ in 0..10_000 {
-            if host.read32(reg).unwrap_or(0) & 0x8000_0000 == 0 {
+            let Ok(v) = host.read32(reg) else {
+                return false;
+            };
+            if v & 0x8000_0000 == 0 {
+                done = true;
                 break;
             }
         }
+        if !done {
+            return false;
+        }
     }
+    true
 }
 
 #[inline(never)]
@@ -8570,6 +8667,10 @@ fn setup_split_vas_after_alloc(
     if index != 0 || (flags & 0x8) != 0 {
         return NvStatus::OK;
     }
+    if !session.has_va_space_capacity(client, h_vaspace) {
+        retire_or_track_remote_object(session, host, ws, client, parent, h_vaspace);
+        return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+    }
     let Some(pde3) = session.alloc_vram(0x1000, 0x1000) else {
         retire_or_track_remote_object(session, host, ws, client, parent, h_vaspace);
         return nv_rs_core::rmapi::status::NO_MEMORY;
@@ -8636,7 +8737,7 @@ fn setup_split_vas_after_alloc(
         wr_u32_le(&mut ws.tx_payload, off + 16, 1); // GMMU_APERTURE_VIDEO
         ws.tx_payload[off + 20] = shift;
     }
-    let st = match send_gsp_rm_control_in_ws(
+    let mut st = match send_gsp_rm_control_in_ws(
         session,
         host,
         ws,
@@ -8649,7 +8750,20 @@ fn setup_split_vas_after_alloc(
         Err(e) => e,
     };
     if st == NvStatus::OK {
-        session.record_va_space(client, h_vaspace, pde3, pde2, pde1, pde0);
+        if !session.record_va_space(client, parent, h_vaspace, pde3, pde2, pde1, pde0) {
+            st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+            let free_st = send_gsp_free(session, host, ws, client, parent, h_vaspace);
+            if free_st == NvStatus::OK || free_st == NvStatus(0x57) {
+                session.free_vram(pde0, 0x2000);
+                session.free_vram(pde1, 0x1000);
+                session.free_vram(pde2, 0x1000);
+                session.free_vram(pde3, 0x1000);
+            } else {
+                let _ = session
+                    .leaked_remote_objects
+                    .push((client, parent, h_vaspace));
+            }
+        }
     } else {
         // Retire the remote 0x90f1 VA-space object before reclaiming host directory pages.
         let free_st = send_gsp_free(session, host, ws, client, parent, h_vaspace);
@@ -8658,8 +8772,10 @@ fn setup_split_vas_after_alloc(
             session.free_vram(pde1, 0x1000);
             session.free_vram(pde2, 0x1000);
             session.free_vram(pde3, 0x1000);
-        } else {
-            session.record_va_space(client, h_vaspace, pde3, pde2, pde1, pde0);
+        } else if !session.record_va_space(client, parent, h_vaspace, pde3, pde2, pde1, pde0) {
+            let _ = session
+                .leaked_remote_objects
+                .push((client, parent, h_vaspace));
         }
     }
     if st != NvStatus::OK {
@@ -8863,6 +8979,7 @@ fn ensure_fault_mthdbuf_size(
         return session.fault_mthdbuf_size;
     }
     let mut size = 0x1000u32;
+    let mut queried_ok = false;
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(subdev) =
         unsafe { crate::rmapi_node::lookup_first_subdevice(client, session.gpu_id) }
@@ -8876,12 +8993,15 @@ fn ensure_fault_mthdbuf_size(
                 let queried = rd_u32_le(&ws.rx_payload, base);
                 if (0x1000..=(u32::MAX - 0xfff)).contains(&queried) {
                     size = queried;
+                    queried_ok = true;
                 }
             }
         }
     }
     let aligned = size.checked_add(0xfff).map_or(0x1000, |v| v & !0xfff);
-    session.fault_mthdbuf_size = aligned;
+    if queried_ok {
+        session.fault_mthdbuf_size = aligned;
+    }
     aligned
 }
 
@@ -9699,10 +9819,10 @@ fn forward_alloc_escape(
             return pde_st;
         }
     } else if st == NvStatus::OK && is_compute_class(class) {
-        let chid = session
+        let (chid, device) = session
             .find_channel_mut(client, parent)
-            .map_or(1, |c| c.chid);
-        session.record_compute_obj(client, object, chid);
+            .map_or((1, 0), |c| (c.chid, c.device));
+        session.record_compute_obj(client, parent, device, object, chid);
     }
     #[cfg(not(nv_rs_edu_guest))]
     if st == NvStatus::OK {
@@ -9872,7 +9992,14 @@ pub fn forward_escape_with_gpu(
                 wr_u32_le(top, 24, st.0);
                 return Some((st, handled_gpu));
             }
-            let st = if let Err(e) = session.ensure_client_registered(client, &mut host, ws) {
+            if session.find_va_space_entry(client_src, object_src).is_some()
+                && !session.has_va_space_capacity(client, object)
+            {
+                let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                wr_u32_le(top, 24, st.0);
+                return Some((st, handled_gpu));
+            }
+            let mut st = if let Err(e) = session.ensure_client_registered(client, &mut host, ws) {
                 e
             } else if let Err(e) = session.ensure_client_registered(client_src, &mut host, ws) {
                 e
@@ -9907,19 +10034,26 @@ pub fn forward_escape_with_gpu(
             };
             if st == NvStatus::OK {
                 if let Some(vas) = session.find_va_space_entry(client_src, object_src) {
-                    session.record_va_space(client, object, vas.pde3, vas.pde2, vas.pde1, vas.pde0);
+                    if !session.record_va_space(
+                        client, parent, object, vas.pde3, vas.pde2, vas.pde1, vas.pde0,
+                    ) {
+                        retire_or_track_remote_object(session, &mut host, ws, client, parent, object);
+                        st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                    }
                 }
-                #[cfg(not(nv_rs_edu_guest))]
-                {
-                    let _ = ws.legacy_objects.record(client, parent, object, 0);
-                    unsafe {
-                        crate::rmapi_node::on_gsp_legacy_object_alloc(
-                            session.gpu_id,
-                            client,
-                            parent,
-                            object,
-                            0,
-                        );
+                if st == NvStatus::OK {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        let _ = ws.legacy_objects.record(client, parent, object, 0);
+                        unsafe {
+                            crate::rmapi_node::on_gsp_legacy_object_alloc(
+                                session.gpu_id,
+                                client,
+                                parent,
+                                object,
+                                0,
+                            );
+                        }
                     }
                 }
             }
@@ -10346,6 +10480,8 @@ fn ensure_wpr2_frts_ga102(
         .map_err(status_errno)?;
     if (wpr2_hi >> 4) != 0 {
         unsafe { nv_rs_gsp_log(pci, 50, wpr2_hi, 0) };
+        nv_rs_core::gpu::gsp_boot::verify_frts_wpr2(regs, frts_offset, true)
+            .map_err(status_errno)?;
         return Ok(());
     }
     let mut vbios_buf = HeapBuf::allocate(VBIOS_MAX_BYTES)?;
@@ -11520,6 +11656,8 @@ fn stage_execute_and_wait_gsp(
                         }
                         if st_info != NvStatus::OK {
                             Err(status_errno(st_info))
+                        } else if !session.has_static_info {
+                            Err(status_errno(nv_rs_core::rmapi::status::INVALID_DATA))
                         } else {
                             Ok(seq_cmds)
                         }
@@ -13766,5 +13904,96 @@ mod tests {
         assert!(!gpu_has_client_or_dma_retained(GPU_A, CLIENT_A));
 
         test_clear_sessions();
+    }
+
+    #[test]
+    fn parent_free_clears_va_spaces_and_compute_objs_and_capacity_rejects_overflow() {
+        let mut s = LiveGspSession::empty();
+        s.vram_floor = 0x10_0000;
+        s.vram_cursor = 0x20_0000;
+
+        // Fill all MAX_GSP_VA_SPACES slots under device 0x8001.
+        for i in 0..MAX_GSP_VA_SPACES {
+            let h = 0x2000 + i as u32;
+            let pde3 = 0x30_0000 + (i as u64) * 0x1000;
+            assert!(s.has_va_space_capacity(0x100, h));
+            assert!(s.record_va_space(0x100, 0x8001, h, pde3, 0, 0, 0));
+        }
+        // 33rd distinct handle must be rejected, while updating an existing handle succeeds.
+        assert!(!s.has_va_space_capacity(0x100, 0x9999));
+        assert!(!s.record_va_space(0x100, 0x8001, 0x9999, 0x50_0000, 0, 0, 0));
+        assert!(s.has_va_space_capacity(0x100, 0x2000));
+        assert!(s.record_va_space(0x100, 0x8001, 0x2000, 0x30_0000, 0, 0, 0));
+
+        // Record a channel under device 0x8001 and a compute object under that channel.
+        s.channels[0] = GspChannel {
+            client: 0x100,
+            parent: 0x8001,
+            device: 0x8001,
+            handle: 0x4001,
+            chid: 7,
+            engine_type: 1,
+            internal_grp_id: 1,
+            notif_index: 0,
+            err_has: false,
+            err_is_video: false,
+            err_tok_or_phys: 0,
+            err_off: 0,
+            err_len: 0,
+            inst_vram: 0,
+            mthdbuf: 0,
+            mthdbuf_size: 0,
+            userd_pin: None,
+            err_pin: None,
+            ecc_pin: None,
+        };
+        s.record_compute_obj(0x100, 0x4001, 0x8001, 0x5001, 7);
+        assert_eq!(s.find_compute_obj_chid(0x100, 0x5001), Some(7));
+
+        // Freeing the parent device must retire all child VA spaces and clear child channel + compute obj.
+        s.remove_object_tracking(0x100, 0x8001);
+        assert_eq!(s.find_va_space_pdb(0x100, 0x2000), None);
+        assert_eq!(s.find_compute_obj_chid(0x100, 0x5001), None);
+        assert!(s.has_va_space_capacity(0x100, 0x9999));
+        assert_eq!(s.deferred_vas_reclaims.len(), MAX_GSP_VA_SPACES);
+    }
+
+    #[test]
+    fn purge_client_tracking_defers_vram_when_tlb_flush_fails() {
+        let mut s = LiveGspSession::empty();
+        s.vram_floor = 0x10_0000;
+        s.vram_cursor = 0x10_0000;
+        s.channels[0] = GspChannel {
+            client: 0x200,
+            parent: 0x8001,
+            device: 0x8001,
+            handle: 0x4001,
+            chid: 1,
+            engine_type: 1,
+            internal_grp_id: 1,
+            notif_index: 0,
+            err_has: false,
+            err_is_video: false,
+            err_tok_or_phys: 0,
+            err_off: 0,
+            err_len: 0,
+            inst_vram: 0x10_1000,
+            mthdbuf: 0x10_2000,
+            mthdbuf_size: 0x1000,
+            userd_pin: None,
+            err_pin: None,
+            ecc_pin: None,
+        };
+        s.purge_client_tracking_inner(0x200, false);
+        // VRAM must not be returned to free blocks yet when TLB flush did not succeed.
+        assert_eq!(s.alloc_vram(0x1000, 0x1000), None);
+        assert_eq!(s.pending_table_frees.len(), 2);
+        // Draining a non-zero PDB must NOT drain global-flush-pending (entry.0 == 0) blocks.
+        s.drain_pending_table_frees(0x30_0000);
+        assert_eq!(s.alloc_vram(0x1000, 0x1000), None);
+        // Global drain after a confirmed flush releases both blocks.
+        s.drain_pending_table_frees(0);
+        assert!(s.alloc_vram(0x1000, 0x1000).is_some());
+        assert!(s.alloc_vram(0x1000, 0x1000).is_some());
     }
 }
