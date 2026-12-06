@@ -888,32 +888,52 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
         self.assertIn('export VK_DRIVER_FILES="$EFFECTIVE_ICD_JSON"', no_gpu_script)
         self.assertIn('ICD_JSON="$EFFECTIVE_ICD_JSON"', no_gpu_script)
 
-        # Extract and execute the embedded manifest translation Python snippet against a fake
-        # manifest referencing /lib/libGLX_nvidia.so.0 where only /usr/lib/... exists.
-        marker_start = 'TRANSLATED_ICD_JSON=$(python3 - "$EFFECTIVE_ICD_JSON" /tmp/nvidia_icd.json <<\'PYEOF\'\n'
+        # Extract and execute the embedded manifest discovery + compatibility + translation
+        # Python snippet: verify that a 32-bit `nvidia_icd.i686.json` is skipped, an x86_64
+        # manifest under `/etc/vulkan/icd.d` is selected, and `/lib/...` is translated to `/usr/lib/...`.
+        marker_start = "EFFECTIVE_ICD_JSON=$(python3 - /tmp/nvidia_icd.json <<'PYEOF'\n"
         i0 = no_gpu_script.index(marker_start) + len(marker_start)
         i1 = no_gpu_script.index("\nPYEOF\n", i0)
         py_snippet = no_gpu_script[i0:i1]
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            src_manifest = root / "nvidia_icd.json"
-            dst_manifest = root / "translated_nvidia_icd.json"
-            src_manifest.write_text(
+            usr_icd_dir = root / "usr_icd"
+            etc_icd_dir = root / "etc_icd"
+            usr_icd_dir.mkdir()
+            etc_icd_dir.mkdir()
+            # 32-bit manifest in usr_icd_dir must be skipped via ctypes.CDLL OSError.
+            (usr_icd_dir / "nvidia_icd.i686.json").write_text(
+                json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": "/usr/lib32/libGLX_nvidia.so.0"}})
+            )
+            # 64-bit manifest in etc_icd_dir with /lib path needing /usr/lib translation.
+            (etc_icd_dir / "nvidia_icd.x86_64.json").write_text(
                 json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/libGLX_nvidia.so.0"}})
             )
+            dst_manifest = root / "translated_nvidia_icd.json"
+            patched_snippet = py_snippet.replace(
+                '("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")',
+                f"({str(usr_icd_dir)!r}, {str(etc_icd_dir)!r})",
+            )
             wrapper = (
-                "import os, sys\n"
+                "import ctypes, os, sys\n"
                 "_orig_exists = os.path.exists\n"
                 "def _fake_exists(p):\n"
                 "    if p == '/lib/libGLX_nvidia.so.0': return False\n"
                 "    if p == '/usr/lib/libGLX_nvidia.so.0': return True\n"
                 "    return _orig_exists(p)\n"
                 "os.path.exists = _fake_exists\n"
-                + py_snippet
+                "class _FakeLib:\n"
+                "    vk_icdGetInstanceProcAddr = object()\n"
+                "def _fake_cdll(path):\n"
+                "    if 'lib32' in path: raise OSError('wrong ELF class: ELFCLASS32')\n"
+                "    if path == '/usr/lib/libGLX_nvidia.so.0': return _FakeLib()\n"
+                "    raise OSError('unexpected library ' + path)\n"
+                "ctypes.CDLL = _fake_cdll\n"
+                + patched_snippet
             )
             res = subprocess.run(
-                [sys.executable, "-c", wrapper, str(src_manifest), str(dst_manifest)],
+                [sys.executable, "-c", wrapper, str(dst_manifest)],
                 text=True,
                 capture_output=True,
                 check=True,
@@ -921,6 +941,12 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             self.assertEqual(res.stdout.strip(), str(dst_manifest))
             translated = json.loads(dst_manifest.read_text())
             self.assertEqual(translated["ICD"]["library_path"], "/usr/lib/libGLX_nvidia.so.0")
+
+            # Also verify _stage_host_etc_nvidia_icds copies host /etc manifests into guest /etc/vulkan/icd.d.
+            fs = root / "guest_fs"
+            staged = harness._stage_host_etc_nvidia_icds(fs, host_etc_icd_dir=etc_icd_dir)
+            self.assertEqual([p.name for p in staged], ["nvidia_icd.x86_64.json"])
+            self.assertTrue((fs / "etc/vulkan/icd.d/nvidia_icd.x86_64.json").is_file())
 
     def test_embedded_helpers_future_annotations_and_no_numeric_pid_kill_fallback(self) -> None:
         self.assertTrue(
@@ -985,7 +1011,7 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
         self.assertIn("/usr/lib/x86_64-linux-gnu/vkmark", no_gpu_script)
         # Multiarch NVIDIA ICD manifests (e.g. nvidia_icd.x86_64.json) are discovered before
         # translation and matched dynamically by basename in the no-GPU loader check.
-        self.assertIn("/usr/share/vulkan/icd.d/nvidia_icd.*.json", no_gpu_script)
+        self.assertIn('"nvidia_icd.*.json"', no_gpu_script)
         self.assertIn('ICD_BASENAME=$(basename "$EFFECTIVE_ICD_JSON"', no_gpu_script)
         self.assertIn('grep -Fq "$ICD_BASENAME" /tmp/vkpeak_nogpu.txt', no_gpu_script)
 
@@ -1224,6 +1250,68 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             report = json.loads(json_out.read_text())
             self.assertFalse(report["vulkan_nvidia_ok"])
             self.assertFalse(report["passed"])
+
+            # 3. Timeout followed by successful post-kill communicate() must NOT duplicate early lines.
+            json_to = root / "to_out.json"
+            log_to = root / "to_out.log"
+
+            class _TimeoutThenDrainPopen:
+                stdout = None
+                stderr = None
+                returncode = -9
+
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def communicate(self, timeout=None):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise subprocess.TimeoutExpired(
+                            cmd=["qemu-system-x86_64"],
+                            timeout=10,
+                            output="EARLY_SERIAL_LINE\n",
+                            stderr="",
+                        )
+                    return ("EARLY_SERIAL_LINE\nLATE_TAIL_LINE\n", "")
+
+                def kill(self):
+                    pass
+
+            def _to_popen(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "qemu-system-x86_64" in cmd:
+                    return _TimeoutThenDrainPopen()
+                return real_popen(cmd, *args, **kwargs)
+
+            with mock.patch.object(harness, "OUT_BASE", runs_dir), mock.patch.object(
+                harness, "find_kernel", return_value=(fake_kernel, "6.18.0-test")
+            ), mock.patch.object(harness, "collect_9p_kmods", return_value=[]), mock.patch.object(
+                harness, "build_initramfs", side_effect=_fake_build_initramfs
+            ), mock.patch.object(
+                harness, "ensure_qemu_exited"
+            ), mock.patch.object(
+                harness.subprocess,
+                "Popen",
+                side_effect=_to_popen,
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "run_vgpu_vkpeak.py",
+                    "--no-gpu",
+                    "--vkpeak-dir",
+                    str(vkpeak_dir),
+                    "--json-out",
+                    str(json_to),
+                    "--log-out",
+                    str(log_to),
+                ],
+            ):
+                with redirect_stdout(io.StringIO()):
+                    rc_to = harness.main()
+            self.assertEqual(rc_to, 1)
+            logged = log_to.read_text()
+            self.assertEqual(logged.count("EARLY_SERIAL_LINE"), 1)
+            self.assertIn("LATE_TAIL_LINE", logged)
 
 
 if __name__ == "__main__":

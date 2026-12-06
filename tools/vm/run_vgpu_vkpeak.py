@@ -973,51 +973,80 @@ export PATH="/usr/bin:/usr/sbin:/bin:/mnt/vkpeak"
 export LD_LIBRARY_PATH="/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu"
 export HOME="/tmp"
 
-# Discover the installed NVIDIA Vulkan ICD manifest (including distro multiarch names such as
-# `nvidia_icd.x86_64.json`) before translating absolute/relative /lib or /lib64 library paths
-# into /usr/lib* when host /usr is usr-merged.
+# Discover an x86_64-compatible NVIDIA Vulkan ICD manifest (skipping 32-bit/i686 manifests and
+# translating absolute/relative /lib or /lib64 library paths into /usr/lib* when host /usr is
+# usr-merged while keeping guest /lib and /lib64 separate for pre-mount ELF interpreters).
 EFFECTIVE_ICD_JSON=""
-for cand in \
-    /usr/share/vulkan/icd.d/nvidia_icd.json \
-    /usr/share/vulkan/icd.d/nvidia_icd.*.json \
-    /etc/vulkan/icd.d/nvidia_icd.json \
-    /etc/vulkan/icd.d/nvidia_icd.*.json; do
-    if [ -r "$cand" ]; then
-        EFFECTIVE_ICD_JSON="$cand"
-        break
-    fi
-done
-if [ -r "$EFFECTIVE_ICD_JSON" ] && command -v python3 >/dev/null 2>&1; then
-    TRANSLATED_ICD_JSON=$(python3 - "$EFFECTIVE_ICD_JSON" /tmp/nvidia_icd.json <<'PYEOF'
-import json, os, sys
-src_path, dst_path = sys.argv[1], sys.argv[2]
-with open(src_path, "r", encoding="utf-8") as f:
-    data = json.load(f)
-icd = data.get("ICD")
-lib_path = icd.get("library_path", "") if isinstance(icd, dict) else ""
-if isinstance(lib_path, str) and lib_path:
+if command -v python3 >/dev/null 2>&1; then
+    EFFECTIVE_ICD_JSON=$(python3 - /tmp/nvidia_icd.json <<'PYEOF'
+import ctypes, glob, json, os, sys
+
+dst_path = sys.argv[1]
+candidates = []
+for base_dir in ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"):
+    for fixed in ("nvidia_icd.json", "nvidia_icd.x86_64.json"):
+        p = os.path.join(base_dir, fixed)
+        if p not in candidates:
+            candidates.append(p)
+    for p in sorted(glob.glob(os.path.join(base_dir, "nvidia_icd.*.json"))):
+        if p not in candidates:
+            candidates.append(p)
+
+for src_path in candidates:
+    if not os.path.isfile(src_path) or not os.access(src_path, os.R_OK):
+        continue
+    try:
+        with open(src_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        continue
+    icd = data.get("ICD")
+    lib_path = icd.get("library_path", "") if isinstance(icd, dict) else ""
+    if not isinstance(lib_path, str) or not lib_path:
+        continue
     if os.path.isabs(lib_path):
         target = os.path.normpath(lib_path)
     elif "/" in lib_path:
         target = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(src_path)), lib_path))
     else:
         target = lib_path
+    translated = False
     if os.path.isabs(target) and not os.path.exists(target):
         for prefix in ("/lib/", "/lib64/"):
             if target.startswith(prefix):
                 cand = "/usr" + target
                 if os.path.exists(cand):
+                    target = cand
                     icd["library_path"] = cand
-                    with open(dst_path, "w", encoding="utf-8") as out:
-                        json.dump(data, out, indent=2)
-                    print(dst_path)
-                    raise SystemExit(0)
-print(src_path)
+                    translated = True
+                    break
+    try:
+        lib = ctypes.CDLL(target)
+        if not hasattr(lib, "vk_icdGetInstanceProcAddr"):
+            continue
+    except OSError:
+        # Skip incompatible architectures (e.g. nvidia_icd.i686.json on x86_64) or broken manifests.
+        continue
+    if translated:
+        with open(dst_path, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2)
+        print(dst_path)
+    else:
+        print(src_path)
+    raise SystemExit(0)
 PYEOF
-) || TRANSLATED_ICD_JSON="$EFFECTIVE_ICD_JSON"
-    if [ -n "$TRANSLATED_ICD_JSON" ]; then
-        EFFECTIVE_ICD_JSON="$TRANSLATED_ICD_JSON"
-    fi
+) || EFFECTIVE_ICD_JSON=""
+else
+    for cand in \
+        /usr/share/vulkan/icd.d/nvidia_icd.json \
+        /usr/share/vulkan/icd.d/nvidia_icd.x86_64.json \
+        /etc/vulkan/icd.d/nvidia_icd.json \
+        /etc/vulkan/icd.d/nvidia_icd.x86_64.json; do
+        if [ -r "$cand" ]; then
+            EFFECTIVE_ICD_JSON="$cand"
+            break
+        fi
+    done
 fi
 if [ -r "$EFFECTIVE_ICD_JSON" ]; then
     export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"
@@ -1615,6 +1644,28 @@ def _pack_initramfs_archive(fs: Path, initramfs_path: Path) -> None:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _stage_host_etc_nvidia_icds(
+    fs: Path,
+    host_etc_icd_dir: Path = Path("/etc/vulkan/icd.d"),
+) -> list[Path]:
+    """Stage readable host `/etc/vulkan/icd.d/nvidia_icd*.json` manifests into guest `/etc/vulkan/icd.d`.
+
+    Preserves the `/etc/vulkan/icd.d` directory so relative `library_path` entries keep working,
+    while `/usr/share/vulkan/icd.d` manifests remain reachable via the mounted host `/usr`.
+    """
+    staged: list[Path] = []
+    if not host_etc_icd_dir.is_dir():
+        return staged
+    dst_dir = fs / "etc/vulkan/icd.d"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(host_etc_icd_dir.glob("nvidia_icd*.json")):
+        if src.is_file() and os.access(src, os.R_OK):
+            dst = dst_dir / src.name
+            shutil.copy2(src, dst)
+            staged.append(dst)
+    return staged
+
+
 def build_initramfs(
     out_dir: Path,
     kver: str,
@@ -1667,9 +1718,7 @@ def build_initramfs(
     if ld_cache.is_file():
         shutil.copy2(ld_cache, fs / "etc/ld.so.cache")
 
-    nv_icd = Path("/usr/share/vulkan/icd.d/nvidia_icd.json")
-    if nv_icd.is_file():
-        shutil.copy2(nv_icd, fs / "etc/vulkan/icd.d/nvidia_icd.json")
+    _stage_host_etc_nvidia_icds(fs)
 
     (fs / "etc/modprobe.d/nvidia-utils.conf").write_text(
         "blacklist nouveau\n"
@@ -2590,18 +2639,11 @@ def main() -> int:
                     # handles privileged pidfd signaling or retains the VFIO lock.
                     pass
                 try:
-                    out_tail, err_tail = proc.communicate(timeout=5)
+                    stdout, stderr = proc.communicate(timeout=5)
                 except (subprocess.TimeoutExpired, OSError):
-                    out_tail, err_tail = "", ""
-                stdout = (
-                    (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-                    + (out_tail or "")
-                )
-                stderr = (
-                    (exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
-                    + (err_tail or "")
-                )
-                serial = stdout + stderr
+                    stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                    stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                serial = (stdout or "") + (stderr or "")
                 qemu_rc = None
         finally:
             if proc is not None:
