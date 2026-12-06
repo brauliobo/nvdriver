@@ -1452,6 +1452,14 @@ pub(crate) fn any_active() -> bool {
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
+
+/// Returns `true` while any GA10x slot for `gpu_id` is non-`FREE` (`BOOTING`, `ACTIVE`,
+/// `ENDING`, or `QUARANTINED`).
+pub(crate) fn has_slot_for(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Acquire) == gpu_id
+    })
+}
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
@@ -1620,6 +1628,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     if get(gpu_id).is_none() {
         boot(pci, gpu_id)?;
     }
+    crate::gsp_bringup::on_ga10x_boot_complete(gpu_id);
     publish_facts(gpu_id);
     if level >= 9 {
         unsafe {
@@ -1641,6 +1650,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
 /// The GPU goes away (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
 #[inline(never)]
 pub(crate) fn end(gpu_id: u32) {
+    let mut cleared_slot = false;
     for s in SLOTS.iter() {
         if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
             continue;
@@ -1686,6 +1696,9 @@ pub(crate) fn end(gpu_id: u32) {
                 if quarantine { QUARANTINED } else { FREE },
                 Ordering::Release,
             );
+            if !quarantine {
+                cleared_slot = true;
+            }
             continue;
         }
         // Also retry any previously quarantined HBM-only slot while `pci_token` is still live.
@@ -1703,6 +1716,7 @@ pub(crate) fn end(gpu_id: u32) {
                 s.dsn.store(0, Ordering::Relaxed);
                 s.dma_leaked.store(false, Ordering::Relaxed);
                 s.state.store(FREE, Ordering::Release);
+                cleared_slot = true;
             } else {
                 if !pci_raw.is_null() {
                     ga10x_gsp::error(
@@ -1718,6 +1732,9 @@ pub(crate) fn end(gpu_id: u32) {
                 s.state.store(QUARANTINED, Ordering::Release);
             }
         }
+    }
+    if cleared_slot && !has_slot_for(gpu_id) {
+        crate::gsp_bringup::release_ga10x_ownership(gpu_id);
     }
 }
 
