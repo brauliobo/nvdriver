@@ -3975,6 +3975,21 @@ fn pre_free_virtual_sparse(
         explicit_space
     };
     let (root, space_id) = objs::vas_root_and_space_id(g, client, space)?;
+    let node_space_id = node
+        .classes
+        .resolve_space_id(client, explicit_space, raw_parent, handle);
+    if node.classes.has_other_sparse_virtual_ref(
+        client,
+        handle,
+        mem.gpu,
+        explicit_space,
+        root,
+        node_space_id,
+        range,
+        mem.duped,
+    ) {
+        return None;
+    }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
     let flush_ok = g.mem.fb_flush().is_ok();

@@ -808,7 +808,8 @@ pub trait Engine {
         self.address_space_active(gpu)
     }
 
-    /// Clears any stale unconfirmed-rollback marker for `gpu` before starting a new map attempt.
+    /// Clears any stale unconfirmed-rollback and touched-PTE markers for `gpu` before starting a
+    /// new map attempt.
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
 
     /// Consumes and returns `true` if the most recent mapping failure on `gpu` left newly written
@@ -816,6 +817,13 @@ pub trait Engine {
     /// confirmed.
     fn take_last_map_unconfirmed(&mut self, _gpu: u32) -> bool {
         self.last_map_unconfirmed()
+    }
+
+    /// Consumes and returns `true` if the most recent mapping failure on `gpu` wrote at least one
+    /// PTE before failing (even when prefix rollback succeeded and cleared/sparsified those PTEs
+    /// instead of restoring a prior live mapping).
+    fn take_last_map_touched_ptes(&mut self, _gpu: u32) -> bool {
+        false
     }
 
     /// Returns `true` if the most recent mapping failure left newly written PTEs installed in an

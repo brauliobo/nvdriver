@@ -3725,6 +3725,32 @@ impl<A: RmAlloc> Table<A> {
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
     }
+    /// Returns `true` if any other live (non-orphan) memory handle besides `(client, handle)`
+    /// holds a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu` with exact range `ext` whose
+    /// `(other.client, other.handle, other_space, other.duped)` satisfies `same_space`.
+    pub fn has_other_sparse_virtual(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu: u32,
+        ext: Extent,
+        mut same_space: impl FnMut(u32, u32, u32, bool) -> bool,
+    ) -> bool {
+        self.objects.iter().flatten().any(|obj| {
+            obj.handle != 0
+                && (obj.client != client || obj.handle != handle)
+                && obj.gpu == gpu
+                && matches!(
+                    obj.backing,
+                    Backing::Virtual {
+                        space,
+                        range: Some(other_ext),
+                        sparse: true,
+                        ..
+                    } if other_ext == ext && same_space(obj.client, obj.handle, space, obj.duped)
+                )
+        })
+    }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
     pub fn drop_orphans(&mut self, client: u32, space: u32) {

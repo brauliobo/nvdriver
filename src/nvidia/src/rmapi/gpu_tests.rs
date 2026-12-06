@@ -9792,8 +9792,11 @@ mod pr10_tests {
         fail_rusd_poll: bool,
         fail_unmap: bool,
         fail_map_unconfirmed: bool,
+        fail_map_before_write: bool,
+        fail_map_touched_confirmed: bool,
         fail_vram_map_after: Option<usize>,
         last_unconfirmed: bool,
+        last_touched_ptes: bool,
         clear_unconfirmed_on_unmap: bool,
         reject_compressible_scrub: bool,
         fail_all_scrub: bool,
@@ -10014,8 +10017,19 @@ mod pr10_tests {
             restore_sparse: bool,
         ) -> nv_rs_abi::NvStatus {
             self.map_sparse_log.push(restore_sparse);
+            if self.fail_map_before_write {
+                self.last_unconfirmed = false;
+                self.last_touched_ptes = false;
+                return status::NO_MEMORY;
+            }
+            if self.fail_map_touched_confirmed {
+                self.last_unconfirmed = false;
+                self.last_touched_ptes = true;
+                return status::NO_MEMORY;
+            }
             if self.fail_map_unconfirmed {
                 self.last_unconfirmed = true;
+                self.last_touched_ptes = true;
                 return status::TIMEOUT;
             }
             self.sysmem_maps
@@ -10038,11 +10052,26 @@ mod pr10_tests {
             if let Some(remaining) = self.fail_vram_map_after.as_mut() {
                 if *remaining == 0 {
                     self.last_unconfirmed = self.fail_map_unconfirmed;
-                    return status::TIMEOUT;
+                    self.last_touched_ptes =
+                        self.fail_map_unconfirmed || self.fail_map_touched_confirmed;
+                    return if self.fail_map_before_write {
+                        status::NO_MEMORY
+                    } else {
+                        status::TIMEOUT
+                    };
                 }
                 *remaining -= 1;
+            } else if self.fail_map_before_write {
+                self.last_unconfirmed = false;
+                self.last_touched_ptes = false;
+                return status::NO_MEMORY;
+            } else if self.fail_map_touched_confirmed {
+                self.last_unconfirmed = false;
+                self.last_touched_ptes = true;
+                return status::NO_MEMORY;
             } else if self.fail_map_unconfirmed {
                 self.last_unconfirmed = true;
+                self.last_touched_ptes = true;
                 return status::TIMEOUT;
             }
             self.vram_maps
@@ -10109,10 +10138,16 @@ mod pr10_tests {
         }
         fn clear_last_map_unconfirmed(&mut self, _: u32) {
             self.last_unconfirmed = false;
+            self.last_touched_ptes = false;
         }
         fn take_last_map_unconfirmed(&mut self, _: u32) -> bool {
             let v = self.last_unconfirmed;
             self.last_unconfirmed = false;
+            v
+        }
+        fn take_last_map_touched_ptes(&mut self, _: u32) -> bool {
+            let v = self.last_touched_ptes;
+            self.last_touched_ptes = false;
             v
         }
         fn request_user_shared_data_poll(&mut self, gpu: u32, mask: u64) -> nv_rs_abi::NvStatus {
@@ -15050,6 +15085,597 @@ mod pr10_tests {
         assert!(
             os.freed_pages.contains(&tok_b),
             "new backing B must be freed once retirement is confirmed"
+        );
+    }
+
+    #[test]
+    fn r8_exact_remap_touched_ptes_confirmed_rollback_retires_full_span_and_demotes_on_unmap_fail()
+    {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1086u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(86, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f1, 0x70, &mut dyn_p),
+            0
+        );
+
+        let alloc_sys = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, h: u32| -> u64 {
+            let mut sp = [0u8; memory::PARAMS];
+            sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+            sp[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+            sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    node,
+                    os,
+                    eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sp
+                ),
+                0
+            );
+            match node.classes.memory.find(cl, h).unwrap().backing {
+                Backing::System { pages, .. } => pages,
+                _ => panic!("expected sysmem backing"),
+            }
+        };
+
+        // Case 1: exact sysmem remap writes page 0, fails on page 1 with confirmed prefix rollback
+        // (`touched = true, unconfirmed = false`) and full-span retirement succeeds.
+        let tok_a = alloc_sys(&mut node, &mut os, &mut eng, 0x3e41);
+        let tok_b = alloc_sys(&mut node, &mut os, &mut eng, 0x3e42);
+        let va1 = 0x2_c000_0000u64;
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x70f1u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x3e41u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+        map_top[0x30..0x38].copy_from_slice(&va1.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        // Drop handle ref to A so only the live DMA record pins A, and rebind 0x3e41 to B.
+        let mem_b = node.classes.memory.find(cl, 0x3e42).unwrap();
+        let _ = node.classes.memory.remove(cl, 0x3e41);
+        let mut rebound = mem_b;
+        rebound.handle = 0x3e41;
+        rebound.duped = true;
+        node.classes.memory.insert(rebound).unwrap();
+
+        eng.unmaps.clear();
+        eng.fail_map_touched_confirmed = true;
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::NO_MEMORY.0
+        );
+        eng.fail_map_touched_confirmed = false;
+        assert_eq!(
+            eng.unmaps,
+            vec![(gpu_id, 0, va1, 0x2000)],
+            "touched exact remap with confirmed prefix rollback must retire full span"
+        );
+        assert!(
+            node.classes.find_dma_map(cl, 0x70f1, 0x3e41, va1).is_none(),
+            "old live DMA record must be removed after full-span retirement"
+        );
+        assert!(
+            node.classes
+                .memory
+                .take_dma_va(cl, 0, 0x70f1, 0x3e41, va1, 0)
+                .unwrap()
+                .is_none(),
+            "old VA-table entry must be discarded after full-span retirement"
+        );
+        assert!(
+            os.freed_pages.contains(&tok_a),
+            "old backing A must be unpinned and freed once full span is retired"
+        );
+
+        // Case 2: same touched exact remap (`touched = true, unconfirmed = false`), but full-span
+        // unmap fails -> old live record is demoted in place to `pending_cleanup` keeping A pinned
+        // until drain confirms retirement, while new backing B is released because `!unconfirmed`.
+        let tok_c = alloc_sys(&mut node, &mut os, &mut eng, 0x3e43);
+        let tok_d = alloc_sys(&mut node, &mut os, &mut eng, 0x3e44);
+        let va2 = 0x2_c100_0000u64;
+        map_top[12..16].copy_from_slice(&0x3e43u32.to_le_bytes());
+        map_top[0x30..0x38].copy_from_slice(&va2.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        let mem_d = node.classes.memory.find(cl, 0x3e44).unwrap();
+        let _ = node.classes.memory.remove(cl, 0x3e43);
+        let _ = node.classes.memory.remove(cl, 0x3e44);
+        let mut rebound_d = mem_d;
+        rebound_d.handle = 0x3e43;
+        rebound_d.duped = true;
+        node.classes.memory.insert(rebound_d).unwrap();
+
+        eng.unmaps.clear();
+        eng.fail_map_touched_confirmed = true;
+        eng.fail_unmap = true;
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::TIMEOUT.0
+        );
+        eng.fail_map_touched_confirmed = false;
+        assert!(
+            node.classes.find_dma_map(cl, 0x70f1, 0x3e43, va2).is_none(),
+            "old record must be demoted from live even when full-span unmap fails"
+        );
+        assert!(
+            !os.freed_pages.contains(&tok_c),
+            "old backing C must remain pinned in pending_cleanup until full-span unmap succeeds"
+        );
+        assert!(
+            node.classes
+                .memory
+                .take_dma_va(cl, 0, 0x70f1, 0x3e43, va2, 0)
+                .unwrap()
+                .is_none(),
+            "stale VA-table entry for demoted record C must be discarded"
+        );
+        // Free handle 0x3e43 (which points to D): since `!failed_unconfirmed`, D is freed right away
+        // while C stays pinned until drain recovers.
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x3e43u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            os.freed_pages.contains(&tok_d),
+            "new backing D was confirmed rolled back and must not leak a pin"
+        );
+        assert!(!os.freed_pages.contains(&tok_c));
+
+        eng.fail_unmap = false;
+        eng.unmaps.clear();
+        {
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut os,
+                engine: &mut eng,
+                nested: &mut [],
+            };
+            bound.drain_pending_unmap_cleanups();
+        }
+        assert_eq!(eng.unmaps, vec![(gpu_id, 0, va2, 0x2000)]);
+        assert!(
+            os.freed_pages.contains(&tok_c),
+            "old backing C must be freed once drain confirms full-span unmap"
+        );
+        assert!(!os.freed_pages.contains(&tok_b));
+    }
+
+    #[test]
+    fn r8_exact_remap_failure_before_any_pte_write_preserves_old_live_mapping() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1087u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(87, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut dyn_p),
+            0
+        );
+
+        let mut sp = [0u8; memory::PARAMS];
+        sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sp[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x3e51,
+                memory::CLASS_SYSTEM,
+                &mut sp
+            ),
+            0
+        );
+        let tok_a = match node.classes.memory.find(cl, 0x3e51).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            _ => panic!("expected sysmem backing"),
+        };
+
+        let va = 0x2_d000_0000u64;
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x3e51u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+        map_top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+
+        // Fail exact remap BEFORE any PTE write (`touched = false, unconfirmed = false`).
+        eng.unmaps.clear();
+        eng.fail_map_before_write = true;
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::NO_MEMORY.0
+        );
+        eng.fail_map_before_write = false;
+
+        assert!(
+            eng.unmaps.is_empty(),
+            "failure before any PTE write must not unmap the untouched old mapping"
+        );
+        assert!(
+            node.classes.find_dma_map(cl, 0x70f2, 0x3e51, va).is_some(),
+            "old live DMA record must stay intact on failure before any PTE write"
+        );
+        assert!(!os.freed_pages.contains(&tok_a));
+        // Old VA-table entry must still be intact too (unmap succeeds cleanly).
+        let mut unmap_top = [0u8; 0x30];
+        unmap_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        unmap_top[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        unmap_top[12..16].copy_from_slice(&0x3e51u32.to_le_bytes());
+        unmap_top[0x18..0x20].copy_from_slice(&va.to_le_bytes());
+        unmap_top[0x20..0x28].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(eng.unmaps, vec![(gpu_id, 0, va, 0x2000)]);
+    }
+
+    #[test]
+    fn r8_freeing_duped_sparse_reservation_preserves_original_until_last_ref() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1088u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(88, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        // Allocate sparse 0x50a0 reservation at fixed VA.
+        let va = 0x2_e000_0000u64;
+        let sparse_len = 0x20_0000u64;
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50a1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            0
+        );
+
+        // Duplicate the sparse reservation via RM_DUP_OBJECT (0x34).
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0x50a2u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&0x50a1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut []
+            ),
+            0
+        );
+
+        // Map backing through the original sparse handle `0x50a1`.
+        let mut sp = [0u8; memory::PARAMS];
+        sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sp[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        sp[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x3e61,
+                memory::CLASS_SYSTEM,
+                &mut sp
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x3e61u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+        map_top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(node.classes.find_dma_map(cl, 0x50a1, 0x3e61, va).is_some());
+
+        // Free the duplicate `0x50a2`: must NOT unmap sparse PTEs or drop `0x50a1`'s live mapping!
+        eng.unmaps.clear();
+        eng.unmap_sparse_log.clear();
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x50a2u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.unmaps.is_empty(),
+            "freeing duplicate sparse reservation must not clear original's PTEs"
+        );
+        assert!(
+            node.classes.find_dma_map(cl, 0x50a1, 0x3e61, va).is_some(),
+            "original handle's live DMA mapping must remain intact"
+        );
+
+        // Now free the original (LAST reference `0x50a1`): must tear down its live mapping AND
+        // clear the whole sparse reservation range with `restore_sparse = false`.
+        free_top[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.unmap_sparse_log
+                .contains(&(gpu_id, 0, va, sparse_len, false)),
+            "freeing the last sparse reference must clear whole-range sparse PTEs"
+        );
+        assert!(node.classes.find_dma_map(cl, 0x50a1, 0x3e61, va).is_none());
+    }
+
+    #[test]
+    fn r8_unconfirmed_sparse_free_record_oom_retains_orphan_va_reservation() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1089u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(89, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let va = 0x1_2000_0000u64;
+        let sparse_len = 0x20_0000u64;
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50b1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            0
+        );
+
+        // Simulate unmap failure (`!retired`) AND `record_dma_map` OOM on free.
+        eng.fail_unmap = true;
+        node.classes.fail_dma_map_record = true;
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x50b1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        node.classes.fail_dma_map_record = false;
+        eng.fail_unmap = false;
+
+        // Re-allocating the same fixed VA range via 0x50a0 must be rejected because the orphan
+        // `client: 0, handle: 0` reservation still quarantines `[va, va + sparse_len)`.
+        let mut retry_p = [0u8; memory::PARAMS];
+        retry_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        retry_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        retry_p[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        retry_p[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_ne!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50b2,
+                memory::CLASS_VIRTUAL,
+                &mut retry_p
+            ),
+            0,
+            "fixed 0x50a0 must not reuse quarantined orphan VA range"
+        );
+
+        // Dynamic `alloc_dma_va` (which starts at `0x1_2000_0000`) must skip past the quarantined
+        // `[0x1_2000_0000, 0x1_2020_0000)` orphan range as well.
+        let (dyn_va, _) = node
+            .classes
+            .alloc_dma_va(cl, 0, 0x70f9, 0x3e99, gpu_id, 0, 0x1_0000, 0x1_0000)
+            .expect("dynamic VA alloc must succeed outside quarantined range");
+        assert!(
+            dyn_va >= va + sparse_len,
+            "alloc_dma_va returned {dyn_va:#x} overlapping quarantined [{va:#x}, {:#x})",
+            va + sparse_len
         );
     }
 }

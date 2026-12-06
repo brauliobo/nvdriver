@@ -2254,6 +2254,76 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     #[inline(never)]
+    fn retire_failed_touched_exact_remap(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+        old: crate::rmapi::gpu::DmaMapRecord,
+        map_status: NvStatus,
+    ) -> NvStatus {
+        let full_span = old.size.max(plan.map_len_aligned);
+        let undo = if !engine.has_engine() {
+            status::OK
+        } else if plan.space_pdb != 0 {
+            engine.unmap_space_checked(
+                plan.gpu,
+                plan.space_pdb,
+                plan.space_id,
+                plan.va_aligned,
+                full_span,
+                plan.dma_sparse,
+            )
+        } else {
+            engine.unmap_default_vram_checked(plan.gpu, plan.va_aligned, full_span, plan.dma_sparse)
+        };
+        self.classes
+            .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+        if undo == status::OK {
+            let _ = self
+                .classes
+                .consume_dma_map(old.client, old.dma, old.memory, old.va, old.size);
+            self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
+            if let Some(old_b) = old.phys_backing {
+                Self::unpin_and_release_backing_raw(
+                    &mut self.classes,
+                    os,
+                    engine,
+                    old.phys_gpu,
+                    old.phys_size,
+                    old_b,
+                );
+            }
+            Self::unpin_and_release_backing_raw(
+                &mut self.classes,
+                os,
+                engine,
+                plan.phys_gpu,
+                plan.size,
+                plan.mem.backing,
+            );
+            return map_status;
+        }
+        // Full-span retirement failed. Because `!failed_unconfirmed` already confirmed the new
+        // backing's partial prefix was rolled back and TLB-invalidated, demote `old` in place
+        // (zero allocation) so `old`'s full span and backing pin remain quarantined until drain
+        // confirms unmap, and release the new backing's temporary pin.
+        let _ = self
+            .classes
+            .demote_dma_map_pending(&old, full_span, engine.has_engine());
+        self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
+        Self::unpin_and_release_backing_raw(
+            &mut self.classes,
+            os,
+            engine,
+            plan.phys_gpu,
+            plan.size,
+            plan.mem.backing,
+        );
+        undo
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn map_dma_video_scatter(
         &mut self,
@@ -2325,11 +2395,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(()) => Ok(status::OK),
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
+                let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
                 let pending_client = if plan.dma_sparse { plan.client } else { 0 };
                 let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
-                    if mapped_bytes == 0 && !failed_unconfirmed {
+                    if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
                         return Ok(st);
+                    }
+                    if mapped_bytes == 0 && !failed_unconfirmed && failed_touched {
+                        return Err(
+                            self.retire_failed_touched_exact_remap(os, engine, plan, old, st)
+                        );
                     }
                     // Failed exact remap that already touched PTEs: retire the FULL old/new span
                     // so untouched trailing extents (e.g. extent 2 of 3) are never orphaned and
@@ -2679,7 +2755,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         } else {
             if plan.map_len_aligned != 0 {
-                if engine.take_last_map_unconfirmed(plan.gpu) {
+                let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
+                let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
+                if failed_unconfirmed {
                     let existing_live = self.classes.find_dma_map(
                         plan.client,
                         plan.dma,
@@ -2730,22 +2808,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             self.rollback_dma_va_table_after_pending(plan.dma_va_slot, None);
                         }
                     }
+                } else if failed_touched {
+                    let existing_live = self.classes.find_dma_map(
+                        plan.client,
+                        plan.dma,
+                        plan.handle,
+                        plan.va_aligned,
+                    );
+                    if let Some(old) = existing_live {
+                        return self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
+                    }
+                    rollback_va_table(self);
+                    Self::unpin_and_release_backing_raw(
+                        &mut self.classes,
+                        os,
+                        engine,
+                        plan.phys_gpu,
+                        plan.size,
+                        backing,
+                    );
                 } else {
                     rollback_va_table(self);
-                    self.classes.memory.unpin_export(plan.phys_gpu, backing);
-                    if !self.classes.memory.has_backing_ref(plan.phys_gpu, backing) {
-                        self.classes.memory.release_video_scatter(backing);
-                        let tmp = memory::Object {
-                            client: 0,
-                            handle: 0,
-                            gpu: plan.phys_gpu,
-                            size: plan.size,
-                            backing,
-                            p2p: 0,
-                            duped: false,
-                        };
-                        memory::release(&tmp, os);
-                    }
+                    Self::unpin_and_release_backing_raw(
+                        &mut self.classes,
+                        os,
+                        engine,
+                        plan.phys_gpu,
+                        plan.size,
+                        backing,
+                    );
                 }
                 self.classes
                     .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);

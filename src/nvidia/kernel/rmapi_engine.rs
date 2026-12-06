@@ -459,6 +459,9 @@ pub struct LiveEngine {
     pub rm_default_pdb: u64,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
+    /// True if the most recent failed default-space map wrote at least one PTE before failing
+    /// (even when prefix rollback succeeded and cleared/sparsified those PTEs).
+    pub last_map_touched_ptes: bool,
     /// Two alternating runlist VRAM buffers per runlist `[runlist][buf_idx]`.
     pub runlist_bufs: [[u64; 2]; MAX_RUNLISTS],
     pub runlist_flip: [u8; MAX_RUNLISTS],
@@ -542,6 +545,7 @@ impl LiveEngine {
             dummy_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
+            last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
             runlist_flip: [0; MAX_RUNLISTS],
             runlist_pending: [[false; 2]; MAX_RUNLISTS],
@@ -1349,6 +1353,7 @@ impl LiveEngine {
         if written_pages == 0 {
             return;
         }
+        self.last_map_touched_ptes = true;
         if self.unmap_rm_default_vram_checked(va_base, written_pages * 0x1000, restore_sparse)
             != status::OK
         {
@@ -1373,6 +1378,8 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         if page_count == 0 {
             return Ok(());
@@ -1564,6 +1571,8 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         let page_count = size.div_ceil(0x1000);
         if page_count == 0 {
@@ -3049,6 +3058,7 @@ impl LiveEngine {
         self.bar1_identity_base = 0;
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
         if self.pascal_userd_bar1.is_none() {
             self.gpu_id = 0;
         }
@@ -4397,11 +4407,18 @@ impl Engine for LiveEngine {
 
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {
         self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
     }
 
     fn take_last_map_unconfirmed(&mut self, _gpu: u32) -> bool {
         let was = self.last_map_unconfirmed;
         self.last_map_unconfirmed = false;
+        was
+    }
+
+    fn take_last_map_touched_ptes(&mut self, _gpu: u32) -> bool {
+        let was = self.last_map_touched_ptes;
+        self.last_map_touched_ptes = false;
         was
     }
 
@@ -6670,6 +6687,11 @@ impl Engine for LiveEnginePool {
             .is_some_and(|e| e.take_last_map_unconfirmed(gpu))
     }
 
+    fn take_last_map_touched_ptes(&mut self, gpu: u32) -> bool {
+        self.by_gpu_mut(gpu)
+            .is_some_and(|e| e.take_last_map_touched_ptes(gpu))
+    }
+
     fn last_map_unconfirmed(&self) -> bool {
         self.engines
             .iter()
@@ -6807,15 +6829,21 @@ mod tests {
             status::NOT_SUPPORTED
         );
 
-        // `last_map_unconfirmed` lifecycle on LiveEngine and LiveEnginePool.
+        // `last_map_unconfirmed` and `last_map_touched_ptes` lifecycle on LiveEngine.
         assert!(!eng.last_map_unconfirmed());
+        assert!(!eng.take_last_map_touched_ptes(1));
         eng.last_map_unconfirmed = true;
+        eng.last_map_touched_ptes = true;
         assert!(eng.last_map_unconfirmed());
         assert!(eng.take_last_map_unconfirmed(1));
         assert!(!eng.last_map_unconfirmed());
+        assert!(eng.take_last_map_touched_ptes(1));
+        assert!(!eng.take_last_map_touched_ptes(1));
         eng.last_map_unconfirmed = true;
+        eng.last_map_touched_ptes = true;
         eng.clear_last_map_unconfirmed(1);
         assert!(!eng.last_map_unconfirmed());
+        assert!(!eng.take_last_map_touched_ptes(1));
 
         // Verify MMU v2 PTE encoding bits for default-space sysmem & VRAM (`read_only` bit 6,
         // `volatile` bit 3, `APERTURE` bits 2:1, `VALID` bit 0, `KIND` bits 63:56).
