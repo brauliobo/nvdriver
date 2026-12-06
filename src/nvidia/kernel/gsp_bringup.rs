@@ -16,17 +16,18 @@ pub use gsp_boot_ga102::set_gsp_boot_fw_override;
 use crate::{dma::LinuxDma, gpu::GpuLease};
 use core::{ffi::c_void, mem, ptr, ptr::NonNull};
 use gsp_boot_ga102::{
-    gsp_log, gsp_queue_sync_page, gsp_queue_sync_read, gsp_queue_sync_write,
-    query_ga10x_extra_pci_info, query_gsp_pci_info, resolved_abi_tag, run_fwsec_sb_ga102,
-    run_ga102_boot_sequence, sysmem_rpc_call, sysmem_rpc_call_tracked, DmaBuffer,
-    Ga10xExtraPciInfo, GspPciHost, LoadedFirmware, NvRsGspPciInfo, Radix3Owned, SharedQueueOwned,
+    clear_sysmem_flush_regs, gsp_log, gsp_queue_sync_page, gsp_queue_sync_read,
+    gsp_queue_sync_write, query_ga10x_extra_pci_info, query_gsp_pci_info, resolved_abi_tag,
+    run_fwsec_sb_ga102, run_ga102_boot_sequence, sysmem_rpc_call, sysmem_rpc_call_tracked,
+    DmaBuffer, Ga10xExtraPciInfo, GspPciHost, LoadedFirmware, NvRsGspPciInfo, Radix3Owned,
+    SharedQueueOwned,
 };
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 use gsp_boot_ga102::probe_gsp_fb_topology;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     chip_arch::{ArchFamily, BootId},
-    gsp_boot::{riscv_reg, GspFirmwareChipFamily, GspFwWprMeta},
+    gsp_boot::{riscv_reg, GspBootMode, GspFirmwareChipFamily, GspFwWprMeta},
     gsp_hs_falcon::{
         execute_hs_falcon_ga102, flcn_off, is_riscv_active_ga102, reset_falcon_ga102, FalconRegs,
         GenericBlDesc, GspBootPack, HsFalconExecError, HsFalconExecParams,
@@ -62,7 +63,6 @@ pub const GSP_MAX_RPC_PAYLOAD: usize = 0x2_0000 + MSG_PAGE_BYTES;
 /// legacy ring unit tests.
 #[cfg(test)]
 pub const GSP_PACKET_MAX_RPC_BYTES: usize = MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES;
-const GSP_DEFAULT_FB_SIZE: u64 = 12u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 1_500_000;
 const GSP_RPC_POLL_ITERS: u32 = 600_000;
 const MAX_GSP_SESSIONS: usize = 8;
@@ -103,6 +103,8 @@ unsafe extern "C" {
     fn nv_rs_os_capable_nice() -> bool;
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
     fn nv_rs_runtime_park(pci: *mut c_void);
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_is_runtime_kthread() -> bool;
     #[cfg(not(test))]
     fn nv_rs_rm_api_lock();
     #[cfg(not(test))]
@@ -983,6 +985,10 @@ impl GspRpcEngine {
 /// Persistent live GSP-RM RPC session for one Turing–Blackwell GPU.
 struct LiveGspSession {
     active: bool,
+    /// `true` while a boot has claimed this slot before releasing `GSP_SESSIONS` for
+    /// DMA setup / PCI bus-master enable, preventing concurrent boots from racing or
+    /// tearing down an in-progress session.
+    booting: bool,
     gpu_id: u32,
     pci: *mut c_void,
     family: ArchFamily,
@@ -1011,13 +1017,17 @@ struct LiveGspSession {
     notify_op_dma: Option<DmaBuffer>,
     crash_report_dma: Option<DmaBuffer>,
     sysmem_flush_dma: Option<DmaBuffer>,
+    /// Set before programming `REG_PFB_NISO_FLUSH_SYSMEM_ADDR{,_HI}` so teardown always
+    /// clears the register pair before releasing `sysmem_flush_dma` (or retains DMA on error).
+    sysmem_flush_programmed: bool,
     booter_unload_dma: Option<DmaBuffer>,
     booter_load_dma: Option<DmaBuffer>,
     boot_img_dma: Option<DmaBuffer>,
     boot_sig_dma: Option<DmaBuffer>,
     dma_retained: bool,
-    /// Latched `true` whenever `#664`/`#703` returns `HsFalconExecError::Unquiesced`.
-    /// Forces fail-closed teardown (never releasing DMA backing or slot).
+    /// Latched `true` whenever `#664`/`#703` returns `HsFalconExecError::Unquiesced`
+    /// or SEC2 teardown fails to confirm Falcon quiescence and WPR2 clear.
+    /// Forces fail-closed RPC rejection and DMA/slot retention.
     hs_unquiesced: bool,
     booter_unload_params: Option<HsFalconExecParams>,
     has_static_info: bool,
@@ -1035,6 +1045,7 @@ impl LiveGspSession {
     const fn empty() -> Self {
         Self {
             active: false,
+            booting: false,
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Ampere,
@@ -1063,6 +1074,7 @@ impl LiveGspSession {
             notify_op_dma: None,
             crash_report_dma: None,
             sysmem_flush_dma: None,
+            sysmem_flush_programmed: false,
             booter_unload_dma: None,
             booter_load_dma: None,
             boot_img_dma: None,
@@ -1078,6 +1090,12 @@ impl LiveGspSession {
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_owners: [(0, 0); 32],
         }
+    }
+
+    #[inline]
+    fn latch_unquiesced(&mut self) {
+        self.hs_unquiesced = true;
+        self.dma_retained = true;
     }
 
     fn reset_queue_in_place(&mut self) {
@@ -1165,8 +1183,21 @@ impl LiveGspSession {
                 .any(|&(c, h)| c == client && h == handle)
     }
 
+    #[inline]
+    fn sec2_teardown_confirmed(
+        gsp_reset_ok: bool,
+        unload_mb0: Option<u32>,
+        wpr2_hi_read: Result<u32, NvStatus>,
+    ) -> bool {
+        gsp_reset_ok
+            && unload_mb0 == Some(0)
+            && matches!(wpr2_hi_read, Ok(v) if (v >> 4) == 0)
+    }
+
     #[inline(never)]
     fn teardown_inner(&mut self, notify_rmapi_node: bool) {
+        let mut active_sec2_teardown_attempted = false;
+        let mut active_sec2_teardown_ok = false;
         if self.active && !self.pci.is_null() && !self.workspace.is_null() && !self.hs_unquiesced {
             let ws = unsafe { &mut *self.workspace };
             let mut host = GspPciHost::with_ws(self.pci, ws);
@@ -1254,56 +1285,88 @@ impl LiveGspSession {
             // SEC2 `BooterUnload` (`0xff/0xff`) -> verify `WPR2_ADDR_HI[31:4] == 0`.
             if !self.hs_unquiesced {
                 if let Some(params) = self.booter_unload_params {
-                    let _ =
-                        reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
+                    active_sec2_teardown_attempted = true;
+                    let gsp_reset_ok = reset_falcon_ga102(
+                        &mut host,
+                        FalconRegs::GA102_GSP,
+                        200_000,
+                        |us| unsafe {
                             nv_rs_os_busy_us(us);
-                        });
-                    if let Some(dma) = self.dma.as_mut() {
-                        if let Err(sb_err) = run_fwsec_sb_ga102(self.pci, dma, &mut host) {
-                            if sb_err.unquiesced {
-                                self.hs_unquiesced = true;
-                            }
-                        }
-                    }
-                    if !self.hs_unquiesced {
-                        let res = execute_hs_falcon_ga102(
-                            &mut host,
-                            FalconRegs::GA102_SEC2,
-                            &params,
-                            |us| unsafe { nv_rs_os_busy_us(us) },
-                        );
-                        let (mb0, mb1) = match res {
-                            Ok(o) => (o.mailbox0, o.mailbox1),
-                            Err(e) => {
-                                if matches!(e, HsFalconExecError::Unquiesced { .. }) {
+                        },
+                    )
+                    .is_ok();
+                    if gsp_reset_ok {
+                        if let Some(dma) = self.dma.as_mut() {
+                            if let Err(sb_err) = run_fwsec_sb_ga102(self.pci, dma, &mut host) {
+                                if sb_err.unquiesced {
                                     self.hs_unquiesced = true;
                                 }
-                                (0x8000_0000 | e.status().0, 0)
                             }
-                        };
-                        let whi_after = host
-                            .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
-                            .unwrap_or(0);
-                        unsafe {
-                            gsp_log(self.pci, 91, mb0, mb1);
-                            gsp_log(self.pci, 92, whi_after >> 4, 0);
                         }
+                        if !self.hs_unquiesced {
+                            let res = execute_hs_falcon_ga102(
+                                &mut host,
+                                FalconRegs::GA102_SEC2,
+                                &params,
+                                |us| unsafe { nv_rs_os_busy_us(us) },
+                            );
+                            let (mb0, mb1, unload_mb0) = match res {
+                                Ok(o) => (o.mailbox0, o.mailbox1, Some(o.mailbox0)),
+                                Err(e) => {
+                                    if matches!(e, HsFalconExecError::Unquiesced { .. }) {
+                                        self.hs_unquiesced = true;
+                                    }
+                                    (0x8000_0000 | e.status().0, 0, None)
+                                }
+                            };
+                            let wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+                            let whi_log = match wpr2_hi_read {
+                                Ok(v) => v >> 4,
+                                Err(_) => u32::MAX,
+                            };
+                            unsafe {
+                                gsp_log(self.pci, 91, mb0, mb1);
+                                gsp_log(self.pci, 92, whi_log, 0);
+                            }
+                            active_sec2_teardown_ok = !self.hs_unquiesced
+                                && Self::sec2_teardown_confirmed(
+                                    gsp_reset_ok,
+                                    unload_mb0,
+                                    wpr2_hi_read,
+                                );
+                        }
+                    }
+                    if !active_sec2_teardown_ok {
+                        // Fail closed: keep DMA backing and session slot quarantined when
+                        // GSP Falcon reset, Booter Unload (`mailbox0 == 0`), or checked
+                        // WPR2 clear (`WPR2_ADDR_HI[31:4] == 0`) did not succeed.
+                        self.hs_unquiesced = true;
                     }
                 }
             }
         }
 
-        // Fail closed on `#664`/`#703` `HsFalconExecError::Unquiesced`: never free DMA backing
-        // or release the session slot if any HS-Falcon/sequencer op left quiescence unconfirmed.
+        // Fail closed on `#664`/`#703` `HsFalconExecError::Unquiesced` or unconfirmed SEC2
+        // teardown: never free DMA backing or release the session slot if quiescence is
+        // unconfirmed.
         let has_dma_resources = !self.shared.handle.is_null()
             || self.dma.is_some()
             || self.fw_radix3.is_some()
             || self.ucodes_radix3.is_some();
-        let (quiesced, bm_rc, rd_rc) = if self.hs_unquiesced {
-            (false, -16, -16)
+        let (mut quiesced, bm_rc, rd_rc) = if self.hs_unquiesced {
+            if !self.pci.is_null() && active_sec2_teardown_attempted {
+                let bm = unsafe { nv_rs_pci_bus_master(self.pci, false) };
+                let mut drain_val = 0u32;
+                let rd = unsafe { nv_rs_pci_read32(self.pci, 0, &mut drain_val) };
+                (false, bm, rd)
+            } else {
+                (false, -16, -16)
+            }
         } else if !self.pci.is_null() {
             let mut engines_ok = true;
-            if !self.active || self.booter_unload_params.is_none() {
+            if active_sec2_teardown_attempted {
+                engines_ok = active_sec2_teardown_ok;
+            } else {
                 let mut host = GspPciHost::new(self.pci);
                 if reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
                     nv_rs_os_busy_us(us);
@@ -1325,8 +1388,19 @@ impl LiveGspSession {
             let rd = unsafe { nv_rs_pci_read32(self.pci, 0, &mut drain_val) };
             (engines_ok && bm == 0 && rd == 0 && drain_val != u32::MAX, bm, rd)
         } else {
-            (!has_dma_resources, 0, 0)
+            (!has_dma_resources && !self.sysmem_flush_programmed, 0, 0)
         };
+
+        // Clear `REG_PFB_NISO_FLUSH_SYSMEM_ADDR{,_HI}` before releasing `sysmem_flush_dma`
+        // so no freed IOVA remains live in hardware registers across a reprobe when bus
+        // mastering is re-enabled. If the clear writes fail, retain DMA fail-closed.
+        if quiesced && (self.sysmem_flush_programmed || self.sysmem_flush_dma.is_some()) {
+            if !self.pci.is_null() && unsafe { clear_sysmem_flush_regs(self.pci) } {
+                self.sysmem_flush_programmed = false;
+            } else {
+                quiesced = false;
+            }
+        }
 
         if quiesced {
             self.shared.free_now();
@@ -1401,6 +1475,8 @@ impl LiveGspSession {
             drop(self.fw_radix3.take());
             self.dma_retained = false;
             self.hs_unquiesced = false;
+            self.sysmem_flush_programmed = false;
+            self.booter_unload_params = None;
         } else {
             if !self.pci.is_null() {
                 unsafe {
@@ -1423,10 +1499,10 @@ impl LiveGspSession {
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = notify_rmapi_node;
-        self.booter_unload_params = None;
         self.has_static_info = false;
         self.reset_queue_in_place();
         self.active = false;
+        self.booting = false;
         if quiesced {
             self.gpu_id = 0;
             self.pci = ptr::null_mut();
@@ -1471,15 +1547,32 @@ impl GspSessionPool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
 
-    /// Acquires or reclaims a session slot for `gpu_id`, returning `-EBUSY` (`-16`) if an
-    /// existing slot for `gpu_id` is `dma_retained` / `hs_unquiesced` and cannot be quiesced.
+    /// Returns `true` when `gpu_id` owns any active, booting, or retained/unquiesced slot in
+    /// `GSP_SESSIONS` so a GA10x fallback must not touch hardware over it.
+    fn has_occupied_slot(&self, gpu_id: u32) -> bool {
+        self.sessions.iter().any(|s| {
+            (s.active || s.booting || s.dma_retained || s.hs_unquiesced) && s.gpu_id == gpu_id
+        })
+    }
+
+    /// Atomically claims a boot-in-progress slot for `gpu_id` under `GspSessionsGuard`.
+    ///
+    /// - Rejects with `-EBUSY` (`-16`) if `gpu_id` already has an active or booting session
+    ///   (never tearing down another boot's session or disabling its bus mastering).
+    /// - If `gpu_id` has a `dma_retained` slot (and not `hs_unquiesced`), retries quiescence
+    ///   and rejects with `-EBUSY` (`-16`) if DMA remains retained.
+    /// - Marks `booting = true` and `gpu_id = gpu_id` before returning so concurrent boots
+    ///   observe the reservation immediately.
     #[inline(never)]
-    fn acquire_slot(&mut self, gpu_id: u32) -> Result<&mut LiveGspSession, i32> {
+    fn claim_boot_slot(&mut self, gpu_id: u32) -> Result<usize, i32> {
         let mut idx = None;
         for (i, s) in self.sessions.iter_mut().enumerate() {
-            if (s.active || s.dma_retained) && s.gpu_id == gpu_id {
+            if (s.active || s.booting || s.dma_retained || s.hs_unquiesced) && s.gpu_id == gpu_id {
+                if s.active || s.booting {
+                    return Err(-16);
+                }
                 s.teardown_inner(false);
-                if s.dma_retained {
+                if s.dma_retained || s.hs_unquiesced {
                     return Err(-16);
                 }
                 idx = Some(i);
@@ -1488,7 +1581,7 @@ impl GspSessionPool {
         }
         if idx.is_none() {
             for (i, s) in self.sessions.iter().enumerate() {
-                if !s.active && !s.dma_retained {
+                if !s.active && !s.booting && !s.dma_retained && !s.hs_unquiesced {
                     idx = Some(i);
                     break;
                 }
@@ -1496,11 +1589,69 @@ impl GspSessionPool {
         }
         let i = idx.ok_or(-12)?;
         self.sessions[i].teardown_inner(false);
-        if self.sessions[i].dma_retained {
+        if self.sessions[i].dma_retained || self.sessions[i].hs_unquiesced {
             return Err(-16);
         }
-        Ok(&mut self.sessions[i])
+        self.sessions[i].gpu_id = gpu_id;
+        self.sessions[i].active = false;
+        self.sessions[i].booting = true;
+        Ok(i)
     }
+
+    fn release_boot_claim(&mut self, slot: usize) {
+        if let Some(s) = self.sessions.get_mut(slot) {
+            s.booting = false;
+            if !s.active && !s.dma_retained && !s.hs_unquiesced {
+                s.gpu_id = 0;
+                s.pci = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// RAII guard for an in-progress GSP boot reservation in `GSP_SESSIONS`.
+/// Releases the `booting` claim on early return before the boot sequence takes ownership.
+struct BootSlotClaim {
+    slot: usize,
+    armed: bool,
+}
+
+impl BootSlotClaim {
+    #[inline(never)]
+    fn acquire(gpu_id: u32) -> Result<Self, i32> {
+        let _guard = GspSessionsGuard::acquire();
+        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        let slot = pool.claim_boot_slot(gpu_id)?;
+        Ok(Self { slot, armed: true })
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BootSlotClaim {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            pool.release_boot_claim(self.slot);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn check_ga10x_fallback_allowed(gpu_id: u32) -> Result<(), i32> {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    if pool.has_occupied_slot(gpu_id) {
+        return Err(-16);
+    }
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -1699,6 +1850,10 @@ fn send_gsp_rm_control_in_ws(
     cmd: u32,
     params_len: usize,
 ) -> Result<(NvStatus, usize), NvStatus> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err(NvStatus(0x40));
+    }
     let total = RM_CONTROL_HEADER_BYTES.saturating_add(params_len);
     if total > ws.tx_payload.len() || total > ws.rx_payload.len() {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -1710,7 +1865,7 @@ fn send_gsp_rm_control_in_ws(
     wr_u32_le(&mut ws.tx_payload, 0x0c, 0);
     wr_u32_le(&mut ws.tx_payload, 0x10, params_len as u32);
     wr_u32_le(&mut ws.tx_payload, 0x14, 0);
-    let (rpc_st, rx_len) = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1722,7 +1877,11 @@ fn send_gsp_rm_control_in_ws(
         &mut ws.rx_payload,
         total,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (rpc_st, rx_len) = rpc_res?;
     let mut ctrl_st = rpc_st;
     if rx_len >= RM_CONTROL_HEADER_BYTES {
         let hdr_st = NvStatus(rd_u32_le(&ws.rx_payload, 0x0c));
@@ -1744,6 +1903,10 @@ fn sysmem_rm_control_staged(
     cmd: u32,
     params: &mut [u8],
 ) -> Result<NvStatus, (NvStatus, bool)> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err((NvStatus(0x40), false));
+    }
     let total = RM_CONTROL_HEADER_BYTES
         .checked_add(params.len())
         .ok_or((NvStatus::INVALID_ARGUMENT, false))?;
@@ -1757,7 +1920,7 @@ fn sysmem_rm_control_staged(
     wr_u32_le(&mut ws.tx_payload, 0x0c, 0);
     wr_u32_le(&mut ws.tx_payload, 0x10, params.len() as u32);
     copy_bytes_novec(&mut ws.tx_payload[RM_CONTROL_HEADER_BYTES..total], params);
-    let (st, rx_len) = sysmem_rpc_call_tracked(
+    let rpc_res = sysmem_rpc_call_tracked(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1769,7 +1932,11 @@ fn sysmem_rm_control_staged(
         &mut ws.rx_payload,
         total,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, rx_len) = rpc_res?;
     if rx_len >= RM_CONTROL_HEADER_BYTES {
         if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&ws.rx_payload[..rx_len]) {
             let n = out_params.len().min(params.len());
@@ -1791,6 +1958,10 @@ fn sysmem_rm_control_with_copyback(
     cmd: u32,
     params: &mut [u8],
 ) -> Result<(NvStatus, usize), NvStatus> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err(NvStatus(0x40));
+    }
     let total = RM_CONTROL_HEADER_BYTES
         .checked_add(params.len())
         .ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -1804,7 +1975,7 @@ fn sysmem_rm_control_with_copyback(
     wr_u32_le(&mut ws.tx_payload, 0x0c, 0);
     wr_u32_le(&mut ws.tx_payload, 0x10, params.len() as u32);
     copy_bytes_novec(&mut ws.tx_payload[RM_CONTROL_HEADER_BYTES..total], params);
-    let (st, rx_len) = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1816,7 +1987,11 @@ fn sysmem_rm_control_with_copyback(
         &mut ws.rx_payload,
         total,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, rx_len) = rpc_res?;
     let mut copied_back = 0usize;
     if st == NvStatus::OK && rx_len >= RM_CONTROL_HEADER_BYTES {
         if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&ws.rx_payload[..rx_len]) {
@@ -1839,6 +2014,10 @@ fn sysmem_rm_alloc_with_copyback(
     class: u32,
     params: &mut [u8],
 ) -> Result<(NvStatus, usize), NvStatus> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err(NvStatus(0x40));
+    }
     let total = RM_ALLOC_HEADER_BYTES
         .checked_add(params.len())
         .ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -1853,7 +2032,7 @@ fn sysmem_rm_alloc_with_copyback(
     wr_u32_le(&mut ws.tx_payload, 0x10, 0);
     wr_u32_le(&mut ws.tx_payload, 0x14, params.len() as u32);
     copy_bytes_novec(&mut ws.tx_payload[RM_ALLOC_HEADER_BYTES..total], params);
-    let (st, rx_len) = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1865,7 +2044,11 @@ fn sysmem_rm_alloc_with_copyback(
         &mut ws.rx_payload,
         total,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, rx_len) = rpc_res?;
     let mut copied_back = 0usize;
     if rx_len >= RM_ALLOC_HEADER_BYTES {
         if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&ws.rx_payload[..rx_len]) {
@@ -1884,6 +2067,10 @@ fn sysmem_rm_free_staged(
     client: u32,
     object: u32,
 ) -> Result<NvStatus, (NvStatus, bool)> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err((NvStatus(0x40), false));
+    }
     let payload = FreePayload {
         client,
         parent: 0,
@@ -1893,7 +2080,7 @@ fn sysmem_rm_free_staged(
     let n = payload
         .encode(&mut ws.tx_payload)
         .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
-    let (st, _) = sysmem_rpc_call_tracked(
+    let rpc_res = sysmem_rpc_call_tracked(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1905,7 +2092,11 @@ fn sysmem_rm_free_staged(
         &mut ws.rx_payload,
         FREE_PAYLOAD_BYTES,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, _) = rpc_res?;
     Ok(st)
 }
 
@@ -1918,6 +2109,10 @@ fn sysmem_alloc_root(
     process_id: u32,
     name: &[u8],
 ) -> Result<NvStatus, NvStatus> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err(NvStatus(0x40));
+    }
     if ws.tx_payload.len() < ALLOC_ROOT_PAYLOAD_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -1926,7 +2121,7 @@ fn sysmem_alloc_root(
     wr_u32_le(&mut ws.tx_payload, 0x04, process_id);
     let copy_len = name.len().min(99);
     copy_bytes_novec(&mut ws.tx_payload[0x08..0x08 + copy_len], &name[..copy_len]);
-    let (st, _) = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1938,7 +2133,11 @@ fn sysmem_alloc_root(
         &mut ws.rx_payload,
         ALLOC_ROOT_PAYLOAD_BYTES,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, _) = rpc_res?;
     Ok(st)
 }
 
@@ -1949,10 +2148,14 @@ fn sysmem_rm_dup_object(
     ws: &mut GspWorkspace,
     payload: DupObjectPayload,
 ) -> Result<NvStatus, NvStatus> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err(NvStatus(0x40));
+    }
     let n = payload
         .encode(&mut ws.tx_payload)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let (st, _) = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1964,7 +2167,11 @@ fn sysmem_rm_dup_object(
         &mut ws.rx_payload,
         DUP_OBJECT_PAYLOAD_BYTES,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, _) = rpc_res?;
     Ok(st)
 }
 
@@ -1975,10 +2182,14 @@ fn sysmem_map_memory_dma(
     ws: &mut GspWorkspace,
     payload: &mut MapMemoryDmaPayload,
 ) -> Result<NvStatus, NvStatus> {
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return Err(NvStatus(0x40));
+    }
     let n = payload
         .encode(&mut ws.tx_payload)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let (st, rx_len) = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -1990,7 +2201,11 @@ fn sysmem_map_memory_dma(
         &mut ws.rx_payload,
         MAP_MEMORY_DMA_PAYLOAD_BYTES,
         GSP_RPC_POLL_ITERS,
-    )?;
+    );
+    if host.unquiesced {
+        session.latch_unquiesced();
+    }
+    let (st, rx_len) = rpc_res?;
     if st == NvStatus::OK && rx_len >= MAP_MEMORY_DMA_PAYLOAD_BYTES {
         if let Ok(decoded) = MapMemoryDmaPayload::decode(&ws.rx_payload[..rx_len]) {
             payload.dma_offset = decoded.dma_offset;
@@ -2047,7 +2262,7 @@ pub(crate) fn access_bits_buf_alloc(
     let Some(class_id) = access_bits_buf_class(session.family) else {
         return Err(NvStatus::NOT_SUPPORTED);
     };
-    if session.pci.is_null() || session.workspace.is_null() {
+    if session.hs_unquiesced || session.pci.is_null() || session.workspace.is_null() {
         return Err(NV_ERR_INVALID_STATE);
     }
     let Some(&(client, subdev)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0)
@@ -2075,14 +2290,16 @@ pub(crate) fn access_bits_buf_alloc(
         alloc_params,
     );
     if host.unquiesced {
-        session.hs_unquiesced = true;
-        session.dma_retained = true;
+        session.latch_unquiesced();
     }
     let (st, copied_back) = match res {
         Ok(res) => res,
         Err(st) => {
-            if st == NvStatus(0x65) {
+            if st == NvStatus(0x65) && !session.hs_unquiesced && !host.unquiesced {
                 let _ = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
+                if host.unquiesced {
+                    session.latch_unquiesced();
+                }
             }
             session.access_bits_owners[owner_slot] = (0, 0);
             return Err(st);
@@ -2093,7 +2310,12 @@ pub(crate) fn access_bits_buf_alloc(
         return Err(st);
     }
     if copied_back < NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES {
-        let _ = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
+        if !session.hs_unquiesced && !host.unquiesced {
+            let _ = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
+            if host.unquiesced {
+                session.latch_unquiesced();
+            }
+        }
         session.access_bits_owners[owner_slot] = (0, 0);
         return Err(NV_ERR_INVALID_STATE);
     }
@@ -2135,6 +2357,9 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return NvStatus::OK;
     };
+    if session.hs_unquiesced {
+        return NV_ERR_INVALID_STATE;
+    }
     if session.pci.is_null() || session.workspace.is_null() {
         return NvStatus::OK;
     }
@@ -2186,7 +2411,7 @@ pub(crate) fn access_bits_buf_dump(
     if access_bits_buf_class(session.family).is_none() {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    if session.pci.is_null() || session.workspace.is_null() {
+    if session.hs_unquiesced || session.pci.is_null() || session.workspace.is_null() {
         return Err(NV_ERR_INVALID_STATE);
     }
     let Some(&(_, client)) = session
@@ -2988,6 +3213,18 @@ pub(crate) fn apply_gpu_nice_sync(
             false,
         );
     }
+    if session.hs_unquiesced {
+        return (
+            SchedSyncOutcome::UnchangedFailed,
+            if action.preempt_now {
+                PreemptSyncOutcome::Rejected
+            } else {
+                PreemptSyncOutcome::Applied
+            },
+            !action.channel_preempt_now,
+            false,
+        );
+    }
     let ws = unsafe { &mut *session.workspace };
     let mut host = GspPciHost::with_ws(session.pci, ws);
     if action.free_pending {
@@ -3074,12 +3311,15 @@ pub(crate) fn apply_gpu_nice_sync(
     }
     let mut channels_ok = true;
     if action.channel_preempt_now {
-        if action.subdevice_handle == 0 {
+        if session.hs_unquiesced || host.unquiesced {
+            session.latch_unquiesced();
+            channels_ok = false;
+        } else if action.subdevice_handle == 0 {
             channels_ok = false;
         } else {
             let mut chans = [nv_rs_core::gpu_nice::ChannelPreemptState::empty(); 16];
             let mut ch_cursor = 0usize;
-            loop {
+            'chan_batch: loop {
                 let (n, next_cursor) = gpu_nice.tsg_channel_states_from(
                     action.client,
                     action.handle,
@@ -3091,6 +3331,11 @@ pub(crate) fn apply_gpu_nice_sync(
                 }
                 ch_cursor = next_cursor;
                 for ch in &chans[..n] {
+                    if session.hs_unquiesced || host.unquiesced {
+                        session.latch_unquiesced();
+                        channels_ok = false;
+                        break 'chan_batch;
+                    }
                     let needs_ch = ch.preempt_needs_sync
                         || ch.gfx_unknown
                         || ch.compute_unknown
@@ -3205,6 +3450,21 @@ pub fn forward_escape(
         let session = pool.by_gpu_mut(gpu_id)?;
         if !session.active || session.pci.is_null() || session.workspace.is_null() {
             return None;
+        }
+        if session.hs_unquiesced {
+            let st = NvStatus(0x40); // NV_ERR_INVALID_STATE
+            let status_off = match escape {
+                0x29 if top.len() >= 0x10 => Some(12),
+                0x2a if top.len() >= 0x20 => Some(28),
+                0x2b if top.len() >= 0x20 => Some(if top.len() >= 0x30 { 40 } else { 28 }),
+                0x34 if top.len() >= 0x1c => Some(24),
+                0x57 if top.len() >= 0x40 => Some(0x38),
+                _ => None,
+            };
+            return status_off.map(|off| {
+                wr_u32_le(top, off, st.0);
+                st
+            });
         }
         let ws = unsafe { &mut *session.workspace };
         let mut host = GspPciHost::with_ws(session.pci, ws);
@@ -3683,20 +3943,52 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     if level == 0 {
         return Err(-95);
     }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     // Coexistence with the 580.178.04 split-RM runtime (`ga10x*.rs` + `gsp_route.rs`):
+    // - Never route into `ga10x::open` when `GSP_SESSIONS` holds an active, booting, or
+    //   retained/unquiesced slot for this GPU (`-EBUSY`).
+    // - Hopper/Blackwell FMC families route directly to `ga10x::open` BEFORE any GA102
+    //   boot-pack lookup (matching merge-base `c3788cd`).
     // - Explicit `gsp_abi=580` with `ga10x_gsp=1` routes immediately to `ga10x::open`.
     // - Default `gsp_abi=620` checks for R620 GSP firmware + boot pack (`ga102_boot.fw` /
     //   `gsp_boot_fw`); when absent on a 580-only host, it seamlessly falls back to `ga10x::open`.
+    #[cfg(not(nv_rs_edu_guest))]
+    if fw_family.boot_mode() == Some(GspBootMode::Fmc) && crate::ga10x::gsp_enabled() {
+        check_ga10x_fallback_allowed(gpu_id)?;
+        return crate::ga10x::open(pci, level);
+    }
     #[cfg(not(nv_rs_edu_guest))]
     if fw_family.boot_mode().is_some()
         && crate::ga10x::gsp_enabled()
         && gsp_abi() == GspAbiVersion::R580
     {
+        check_ga10x_fallback_allowed(gpu_id)?;
         return crate::ga10x::open(pci, level);
     }
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if level >= 9 && has_session_for(gpu_id) {
-        return Ok(());
+    {
+        #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+        let is_runtime_worker = unsafe { nv_rs_is_runtime_kthread() };
+        #[cfg(any(nv_rs_edu_guest, test))]
+        let is_runtime_worker = false;
+        let _sessions_guard = GspSessionsGuard::acquire();
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+        if let Some(existing) = pool
+            .sessions
+            .iter()
+            .find(|s| {
+                (s.active || s.booting || s.dma_retained || s.hs_unquiesced) && s.gpu_id == gpu_id
+            })
+        {
+            if existing.booting || existing.dma_retained || existing.hs_unquiesced {
+                return Err(-16);
+            }
+            if existing.active {
+                if level >= 9 && !is_runtime_worker {
+                    return Ok(());
+                }
+                return Err(-16);
+            }
+        }
     }
 
     let (loaded_gsp, loaded_ucodes, resolved_abi, resolved_release) =
@@ -3711,6 +4003,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             Err(err) => {
                 #[cfg(not(nv_rs_edu_guest))]
                 if fw_family.boot_mode().is_some() && crate::ga10x::gsp_enabled() {
+                    check_ga10x_fallback_allowed(gpu_id)?;
                     return crate::ga10x::open(pci, level);
                 }
                 unsafe {
@@ -3728,6 +4021,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     {
         drop(loaded_ucodes);
         drop(loaded_gsp);
+        check_ga10x_fallback_allowed(gpu_id)?;
         return crate::ga10x::open(pci, level);
     }
 
@@ -3741,6 +4035,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             if fw_family.boot_mode().is_some() && crate::ga10x::gsp_enabled() {
                 drop(loaded_ucodes);
                 drop(loaded_gsp);
+                check_ga10x_fallback_allowed(gpu_id)?;
                 return crate::ga10x::open(pci, level);
             }
             unsafe { gsp_log(pci, 3, err as u32, 0xffff) };
@@ -3764,14 +4059,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     }
     unsafe { query_ga10x_extra_pci_info(pci, &mut ws.as_mut().extra_pci) };
 
-    // Acquire and quiesce any retained session slot BEFORE enabling bus mastering or
-    // allocating replacement DMA resources, so a successful teardown cannot disable bus
-    // mastering after the new boot enabled it, and an unquiesced slot aborts with -EBUSY.
-    {
-        let _sessions_guard = GspSessionsGuard::acquire();
-        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        pool.acquire_slot(gpu_id)?;
-    }
+    // Atomically claim this GPU's session slot (`booting = true`) BEFORE releasing the
+    // session guard for DMA setup and PCI bus-master enable, so concurrent boots (from
+    // device open or runtime start) observe the reservation and return `-EBUSY` (-16)
+    // without tearing down an active/in-progress session or disabling its bus mastering.
+    let mut boot_claim = BootSlotClaim::acquire(gpu_id)?;
 
     let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 40) } {
         Ok(d) => d,
@@ -3821,18 +4113,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let keep_window = {
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        let session = match pool.acquire_slot(gpu_id) {
-            Ok(s) => s,
-            Err(e) => {
-                let mut sh = shared;
-                sh.free_now();
-                drop(ucodes_radix3);
-                drop(radix3);
-                let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
-                let _ = dma.close_in_place();
-                return Err(e);
-            }
-        };
+        let session = &mut pool.sessions[boot_claim.slot];
+        boot_claim.disarm();
         session.gpu_id = gpu_id;
         session.pci = pci;
         session.family = family;
@@ -3869,6 +4151,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         drop(loaded_pack);
         drop(loaded_gsp);
         session.dma = Some(dma);
+        session.booting = false;
         match boot_res {
             Ok(_seq_cmds) => {
                 let non_wpr = if session.abi == GspAbiVersion::R620
@@ -3984,6 +4267,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     if let Some((usable_base, client_end, vram_total_bytes, fb_topology)) = keep_window {
         #[cfg(all(not(nv_rs_edu_guest), not(test)))]
         {
+            let is_runtime_worker = unsafe { nv_rs_is_runtime_kthread() };
             publish_gsp_session_facts(
                 gpu_id,
                 usable_base,
@@ -3991,8 +4275,18 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 vram_total_bytes,
                 fb_topology,
             );
-            let _park_guard = GspSessionsGuard::acquire();
-            unsafe { nv_rs_runtime_park(pci) };
+            {
+                let _park_guard = GspSessionsGuard::acquire();
+                unsafe { nv_rs_runtime_park(pci) };
+            }
+            // Only the dedicated runtime kthread tears down the session on stop-request exit;
+            // a direct diagnostic VFS open returns immediately from `nv_rs_runtime_park` and
+            // leaves the session alive. Always take `NodeLockGuard` before `GspSessionsGuard`
+            // (inside `teardown_gsp_rm`), preserving the DMA-retaining teardown path.
+            if is_runtime_worker {
+                let _node_guard = NodeLockGuard::acquire();
+                teardown_gsp_rm(gpu_id);
+            }
         }
         #[cfg(any(nv_rs_edu_guest, test))]
         let _ = (usable_base, client_end, vram_total_bytes, fb_topology);
@@ -4027,8 +4321,9 @@ pub(crate) fn test_set_session(slot: usize, gpu_id: u32, active: bool, dma_retai
 mod tests {
     use super::*;
     use gsp_boot_ga102::{
-        build_r620_system_info, decode_fb_topology_reply, encode_fb_topology_query,
-        gsp_boot_fw_override_bytes, install_validated_r620_static_config, BootExecError,
+        boot_pack_candidates, build_r620_system_info, decode_fb_topology_reply,
+        encode_fb_topology_query, gsp_boot_fw_override_bytes,
+        install_validated_r620_static_config, validated_fb_size_from_cstatus, BootExecError,
         GspCallHost, FB_TOPOLOGY_V2_BYTES,
     };
     use nv_rs_core::gpu::{
@@ -5452,7 +5747,7 @@ mod tests {
         assert!(unq.unquiesced);
 
         // Once a session latches `hs_unquiesced = true`, teardown MUST fail closed:
-        // `dma_retained` stays true, `gpu_id` stays occupied, and `acquire_slot(GPU_A)`
+        // `dma_retained` stays true, `gpu_id` stays occupied, and `claim_boot_slot(GPU_A)`
         // returns `-EBUSY` (-16) instead of reusing the slot.
         {
             let _guard = GspSessionsGuard::acquire();
@@ -5466,7 +5761,7 @@ mod tests {
             assert!(s.dma_retained);
             assert!(s.hs_unquiesced);
             assert_eq!(s.gpu_id, GPU_A);
-            assert_eq!(pool.acquire_slot(GPU_A).err(), Some(-16));
+            assert_eq!(pool.claim_boot_slot(GPU_A).err(), Some(-16));
         }
         assert!(gpu_has_dma_retained(GPU_A));
         assert!(any_dma_retained_session());
@@ -5702,5 +5997,396 @@ mod tests {
         session.reset_queue_in_place();
         assert_eq!(session.queue, SysmemGspQueue::new());
         assert!(!session.queue.cmdq_inited);
+    }
+
+    #[test]
+    fn boot_pack_candidates_restricts_ga102_pack_to_ga10x_and_rejects_fmc_families() {
+        assert!(boot_pack_candidates(GspFirmwareChipFamily::Ga10x)
+            .iter()
+            .any(|c| *c == b"nvidia/nvdriver/ga102_boot.fw\0"));
+        assert!(boot_pack_candidates(GspFirmwareChipFamily::Tu10x)
+            .iter()
+            .any(|c| *c == b"nvidia/nvdriver/tu102_boot.fw\0"));
+        assert!(boot_pack_candidates(GspFirmwareChipFamily::Tu11x)
+            .iter()
+            .any(|c| *c == b"nvidia/nvdriver/tu116_boot.fw\0"));
+        assert!(boot_pack_candidates(GspFirmwareChipFamily::Ga100)
+            .iter()
+            .any(|c| *c == b"nvidia/nvdriver/ga100_boot.fw\0"));
+        assert!(boot_pack_candidates(GspFirmwareChipFamily::Ad10x)
+            .iter()
+            .any(|c| *c == b"nvidia/nvdriver/ad102_boot.fw\0"));
+        for fmc in [
+            GspFirmwareChipFamily::Null,
+            GspFirmwareChipFamily::Gh100,
+            GspFirmwareChipFamily::Gb10x,
+            GspFirmwareChipFamily::Gb20x,
+            GspFirmwareChipFamily::Gb10y,
+            GspFirmwareChipFamily::Gb20y,
+        ] {
+            assert!(
+                boot_pack_candidates(fmc).is_empty(),
+                "FMC/Null family {fmc:?} must not fall through to ga102_boot.fw"
+            );
+        }
+    }
+
+    #[test]
+    fn validated_fb_size_from_cstatus_propagates_read_error_and_rejects_small_fb() {
+        assert_eq!(validated_fb_size_from_cstatus(Err(-19)), Err(-19));
+        assert_eq!(validated_fb_size_from_cstatus(Ok(0)), Err(-22));
+        // 32 MiB (< 64 MiB minimum: lower_mag=32, lower_scale=0 -> 0x200) must fail with -EINVAL.
+        assert_eq!(validated_fb_size_from_cstatus(Ok(0x0000_0200)), Err(-22));
+        // 8 GiB (lower_mag=32, lower_scale=8 -> 0x208) and 12 GiB (0x308) decode cleanly.
+        assert_eq!(
+            validated_fb_size_from_cstatus(Ok(0x0000_0208)),
+            Ok(8u64 << 30)
+        );
+        assert_eq!(
+            validated_fb_size_from_cstatus(Ok(0x0000_0308)),
+            Ok(12u64 << 30)
+        );
+    }
+
+    #[test]
+    fn sec2_teardown_confirmed_requires_gsp_reset_zero_mailbox0_and_checked_clear_wpr2() {
+        assert!(LiveGspSession::sec2_teardown_confirmed(
+            true,
+            Some(0),
+            Ok(0)
+        ));
+        // Low bits [3:0] of WPR2_ADDR_HI are flags; bits [31:4] must be zero.
+        assert!(LiveGspSession::sec2_teardown_confirmed(
+            true,
+            Some(0),
+            Ok(0x0000_000f)
+        ));
+        assert!(!LiveGspSession::sec2_teardown_confirmed(
+            false,
+            Some(0),
+            Ok(0)
+        ));
+        assert!(!LiveGspSession::sec2_teardown_confirmed(
+            true,
+            Some(1),
+            Ok(0)
+        ));
+        assert!(!LiveGspSession::sec2_teardown_confirmed(true, None, Ok(0)));
+        assert!(!LiveGspSession::sec2_teardown_confirmed(
+            true,
+            Some(0),
+            Ok(0x0000_0010)
+        ));
+        assert!(!LiveGspSession::sec2_teardown_confirmed(
+            true,
+            Some(0),
+            Err(NvStatus(0x40))
+        ));
+    }
+
+    #[test]
+    fn sysmem_rpc_call_tracked_bounds_receive_wait_on_unrelated_event_flood() {
+        use nv_rs_core::gpu::gsp_msgq::{
+            GSP_SHARED_QUEUE_BYTES, GSP_SHARED_QUEUE_BYTES_620, GSP_STATQ_OFFSET,
+        };
+        use nv_rs_core::gpu::gsp_rpc::RpcHeader;
+
+        // 1) R620: flood status queue with more unrelated events than `max_polls` (never empty).
+        {
+            let mut shared_buf = std::vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+            let mut scratch = std::vec![0u8; GSP_SCRATCH_BYTES];
+            let mut nvdm_buf = std::vec![0u8; GSP_SCRATCH_BYTES];
+            let mut rx_out = std::vec![0u8; 4096];
+            let mut host = MockGspHost::new();
+            let mut queue = SysmemGspQueue::new();
+            init_sysmem_statq_620(&mut shared_buf, &mut queue, &mut host);
+            let mut statq_head = 0u32;
+            for i in 0..12u32 {
+                let ev = RpcHeader::request(event::FIRST_EVENT + 1, 0, i, 0);
+                push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &ev, &[]);
+            }
+            let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+            let res = sysmem_rpc_call_tracked(
+                GspAbiVersion::R620,
+                &mut queue,
+                &mut shared,
+                &mut host,
+                &mut scratch,
+                &mut nvdm_buf,
+                func::FREE,
+                &[0u8; 16],
+                &mut rx_out,
+                32,
+                5,
+            );
+            assert_eq!(res, Err((NvStatus(0x65), true)));
+            // Consumed exactly 5 occupied events and entered stale-request path.
+            assert_eq!(queue.rx_read_ptr, 5);
+        }
+
+        // 2) R580: flood status queue with more unrelated events than `max_polls` (never empty).
+        {
+            use nv_rs_core::gpu::gsp_msgq::{
+                GSP_STATQ_BYTES, MSGQ_ENTRY_OFF, MSGQ_FLAGS_SWAP_RX, MSGQ_MSG_COUNT,
+                MSGQ_RX_HDR_OFF,
+            };
+            let mut shared_buf = std::vec![0u8; GSP_SHARED_QUEUE_BYTES];
+            let mut scratch = std::vec![0u8; GSP_SCRATCH_BYTES];
+            let mut nvdm_buf = std::vec![0u8; GSP_SCRATCH_BYTES];
+            let mut rx_out = std::vec![0u8; 4096];
+            let mut host = MockGspHost::new();
+            let mut queue = SysmemGspQueue::new();
+            queue.init_cmdq(&mut shared_buf).unwrap();
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET, 0);
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 16, 12); // 12 pending event pages
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
+            wr_u32_le(&mut shared_buf, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+            assert!(queue.try_link_statq(&shared_buf).unwrap());
+            for i in 0..12u32 {
+                let ev = RpcHeader::request(event::FIRST_EVENT + 1, 0, i, 0);
+                let mut frame = [0u8; MSG_PAGE_BYTES];
+                let (len, _) = pack_message(&mut frame, i, &ev, &[]).unwrap();
+                let dst = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + (i as usize) * MSG_PAGE_BYTES;
+                shared_buf[dst..dst + len].copy_from_slice(&frame[..len]);
+            }
+            let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+            let res = sysmem_rpc_call_tracked(
+                GspAbiVersion::R580,
+                &mut queue,
+                &mut shared,
+                &mut host,
+                &mut scratch,
+                &mut nvdm_buf,
+                func::FREE,
+                &[0u8; 16],
+                &mut rx_out,
+                32,
+                5,
+            );
+            assert_eq!(res, Err((NvStatus(0x65), true)));
+            assert_eq!(queue.rx_read_ptr, 5);
+        }
+
+        // 3) Unquiesced host rejects publication before touching the queue.
+        {
+            struct UnquiescedHost(MockGspHost);
+            impl RegisterIo for UnquiescedHost {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    self.0.read32(offset)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    self.0.write32(offset, value)
+                }
+            }
+            impl SequencerHost for UnquiescedHost {
+                fn delay_us(&mut self, _us: u32) {}
+                fn store_reg(&mut self, _index: u32, _value: u32) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+            }
+            impl GspCallHost for UnquiescedHost {
+                fn is_unquiesced(&self) -> bool {
+                    true
+                }
+            }
+            let mut shared_buf = std::vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+            let mut scratch = std::vec![0u8; GSP_SCRATCH_BYTES];
+            let mut nvdm_buf = std::vec![0u8; GSP_SCRATCH_BYTES];
+            let mut rx_out = std::vec![0u8; 4096];
+            let mut mock = MockGspHost::new();
+            let mut queue = SysmemGspQueue::new();
+            init_sysmem_statq_620(&mut shared_buf, &mut queue, &mut mock);
+            let mut host = UnquiescedHost(mock);
+            let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+            let res = sysmem_rpc_call_tracked(
+                GspAbiVersion::R620,
+                &mut queue,
+                &mut shared,
+                &mut host,
+                &mut scratch,
+                &mut nvdm_buf,
+                func::FREE,
+                &[0u8; 16],
+                &mut rx_out,
+                32,
+                5,
+            );
+            assert_eq!(res, Err((NvStatus(0x40), false)));
+            assert_eq!(queue.tx_write_ptr, 0);
+        }
+    }
+
+    #[test]
+    fn boot_slot_claim_prevents_concurrent_boot_and_ga10x_fallback_over_retained_slot() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x000a_0000;
+
+        // Claiming a boot slot sets `booting = true` and rejects concurrent claims and GA10x fallback.
+        {
+            let claim = BootSlotClaim::acquire(GPU_A).expect("first boot claim succeeds");
+            assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
+            #[cfg(not(nv_rs_edu_guest))]
+            assert_eq!(check_ga10x_fallback_allowed(GPU_A), Err(-16));
+
+            // Dropping an armed claim releases the slot cleanly so a subsequent boot succeeds.
+            drop(claim);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(check_ga10x_fallback_allowed(GPU_A), Ok(()));
+
+        // Active session rejects concurrent boot claim without tearing down the active session.
+        test_set_session(0, GPU_A, true, false);
+        assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
+        assert!(has_session_for(GPU_A));
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(check_ga10x_fallback_allowed(GPU_A), Err(-16));
+
+        // Retained DMA session rejects GA10x fallback with -EBUSY.
+        test_set_session(0, GPU_A, false, true);
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(check_ga10x_fallback_allowed(GPU_A), Err(-16));
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn teardown_retains_dma_when_sysmem_flush_clear_cannot_run() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x000b_0000;
+
+        let _guard = GspSessionsGuard::acquire();
+        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        let s = &mut pool.sessions[0];
+        *s = LiveGspSession::empty();
+        s.gpu_id = GPU_A;
+        s.sysmem_flush_programmed = true;
+        // With null `pci`, clearing the flush register pair cannot be verified, so teardown
+        // must fail closed (`dma_retained = true`) rather than releasing the slot.
+        s.teardown();
+        assert!(s.dma_retained);
+        assert_eq!(s.gpu_id, GPU_A);
+        drop(_guard);
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn unquiesced_session_or_host_rejects_runtime_rpcs_without_publishing() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x000c_0000;
+
+        // Allocate a zeroed heap workspace via Box so no C allocator stub is required.
+        let mut ws_box: std::boxed::Box<GspWorkspace> = unsafe {
+            let layout = std::alloc::Layout::new::<GspWorkspace>();
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<GspWorkspace>();
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+        session.gpu_id = GPU_A;
+        session.hs_unquiesced = true;
+        session.dma_retained = true;
+
+        let mut host = GspPciHost::new(ptr::null_mut());
+        let mut params = [0u8; 16];
+        assert_eq!(
+            sysmem_rm_control_staged(
+                &mut session,
+                &mut host,
+                ws_box.as_mut(),
+                1,
+                2,
+                0x2080_0100,
+                &mut params,
+            ),
+            Err((NvStatus(0x40), false))
+        );
+        assert_eq!(
+            sysmem_rm_free_staged(&mut session, &mut host, ws_box.as_mut(), 1, 2),
+            Err((NvStatus(0x40), false))
+        );
+        assert_eq!(
+            sysmem_rm_alloc_with_copyback(
+                &mut session,
+                &mut host,
+                ws_box.as_mut(),
+                1,
+                2,
+                3,
+                0xc763,
+                &mut params,
+            ),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            send_gsp_rm_control_in_ws(
+                &mut session,
+                &mut host,
+                ws_box.as_mut(),
+                1,
+                2,
+                0x2080_1303,
+                16,
+            ),
+            Err(NvStatus(0x40))
+        );
+        // Also verify `host.unquiesced = true` on a previously clean session latches the session
+        // and rejects publication immediately before touching the queue.
+        session.hs_unquiesced = false;
+        session.dma_retained = false;
+        host.unquiesced = true;
+        assert_eq!(
+            sysmem_rm_control_staged(
+                &mut session,
+                &mut host,
+                ws_box.as_mut(),
+                1,
+                2,
+                0x2080_0100,
+                &mut params,
+            ),
+            Err((NvStatus(0x40), false))
+        );
+        assert!(session.hs_unquiesced);
+        assert!(session.dma_retained);
+
+        // Verify `forward_escape` rejects an unquiesced session fail-closed with NV_ERR_INVALID_STATE
+        // while keeping the session record available for DMA-retaining teardown.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.active = true;
+            s.gpu_id = GPU_A;
+            s.pci = core::ptr::without_provenance_mut(0x1000);
+            s.workspace = (&mut *ws_box) as *mut GspWorkspace;
+            s.hs_unquiesced = true;
+            s.dma_retained = true;
+        }
+        let mut top = [0u8; 0x10];
+        let mut escape_params = [0u8; 16];
+        let res = forward_escape(GPU_A, 0x29, &mut top, &mut escape_params);
+        assert_eq!(res, Some(NvStatus(0x40)));
+        assert_eq!(rd_u32_le(&top, 12), 0x40);
+        // Clear workspace pointer before clearing sessions so teardown does not call C free on Box.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            pool.sessions[0].workspace = ptr::null_mut();
+            pool.sessions[0].pci = ptr::null_mut();
+        }
+        test_clear_sessions();
     }
 }

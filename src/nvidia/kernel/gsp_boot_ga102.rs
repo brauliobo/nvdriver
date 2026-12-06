@@ -15,8 +15,8 @@
 
 use super::{
     copy_bytes_novec, gsp_abi, rd_u32_le, rd_u64_le, status_errno, wr_u32_le, zero_bytes_novec,
-    GspWorkspace, LiveGspSession, GSP_BOOT_POLL_ITERS, GSP_DEFAULT_FB_SIZE, GSP_RPC_POLL_ITERS,
-    NOTE_GSP_SEQ_CMDS, NOTE_GSP_STAGE,
+    GspWorkspace, LiveGspSession, GSP_BOOT_POLL_ITERS, GSP_RPC_POLL_ITERS, NOTE_GSP_SEQ_CMDS,
+    NOTE_GSP_STAGE,
 };
 use crate::{
     dma::LinuxDma,
@@ -67,7 +67,6 @@ use nv_rs_core::{
     },
 };
 
-#[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::gpu::gsp_msgq::{
     GSP_CMDQ_BYTES, GSP_SHARED_QUEUE_BYTES, GSP_SHARED_QUEUE_BYTES_620, GSP_STATQ_BYTES,
     GSP_STATQ_BYTES_620,
@@ -178,7 +177,6 @@ unsafe extern "C" {
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
 
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_radix3_alloc(
         pci: *mut c_void,
         fw_bytes: *const u8,
@@ -186,10 +184,8 @@ unsafe extern "C" {
         out_lvl0_dma: *mut u64,
         out_handle: *mut *mut c_void,
     ) -> i32;
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_radix3_free(handle: *mut c_void);
 
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_alloc(
         pci: *mut c_void,
         cmdq_bytes: u32,
@@ -200,29 +196,20 @@ unsafe extern "C" {
         out_pt_entries: *mut u32,
         out_handle: *mut *mut c_void,
     ) -> i32;
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_sync_write(handle: *mut c_void);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_sync_write_range(handle: *mut c_void, byte_off: usize, len: usize);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_sync_page(handle: *mut c_void, byte_off: usize);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_sync_read(handle: *mut c_void);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_sync_read_range(handle: *mut c_void, byte_off: usize, len: usize);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_queue_free(handle: *mut c_void);
 
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_pci_info(pci: *mut c_void, out: *mut NvRsGspPciInfo) -> i32;
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_read_vbios(
         pci: *mut c_void,
         dst: *mut u8,
         max_bytes: usize,
         out_bytes: *mut usize,
     ) -> i32;
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut crate::ga10x_gsp::PciInfo) -> i32;
@@ -230,75 +217,64 @@ unsafe extern "C" {
 
 #[inline]
 pub(super) unsafe fn gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32) {
-    #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         nv_rs_gsp_log(pci, stage, a, b);
     }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (pci, stage, a, b);
 }
 
 #[inline]
 pub(super) unsafe fn gsp_queue_sync_write(handle: *mut c_void) {
-    #[cfg(not(nv_rs_edu_guest))]
     if !handle.is_null() {
         unsafe { nv_rs_gsp_queue_sync_write(handle) };
     }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = handle;
 }
 
 #[inline]
 pub(super) unsafe fn gsp_queue_sync_write_range(handle: *mut c_void, off: usize, len: usize) {
-    #[cfg(not(nv_rs_edu_guest))]
     if !handle.is_null() {
         unsafe { nv_rs_gsp_queue_sync_write_range(handle, off, len) };
     }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (handle, off, len);
 }
 
 #[inline]
 pub(super) unsafe fn gsp_queue_sync_page(handle: *mut c_void, off: usize) {
-    #[cfg(not(nv_rs_edu_guest))]
     if !handle.is_null() {
         unsafe { nv_rs_gsp_queue_sync_page(handle, off) };
     }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (handle, off);
 }
 
 #[inline]
 pub(super) unsafe fn gsp_queue_sync_read(handle: *mut c_void) {
-    #[cfg(not(nv_rs_edu_guest))]
     if !handle.is_null() {
         unsafe { nv_rs_gsp_queue_sync_read(handle) };
     }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = handle;
 }
 
 #[inline]
 pub(super) unsafe fn gsp_queue_sync_read_range(handle: *mut c_void, off: usize, len: usize) {
-    #[cfg(not(nv_rs_edu_guest))]
     if !handle.is_null() {
         unsafe { nv_rs_gsp_queue_sync_read_range(handle, off, len) };
     }
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (handle, off, len);
 }
 
 #[inline]
 pub(super) unsafe fn query_gsp_pci_info(pci: *mut c_void, out: &mut NvRsGspPciInfo) -> i32 {
-    #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        nv_rs_gsp_pci_info(pci, out)
+    unsafe { nv_rs_gsp_pci_info(pci, out) }
+}
+
+/// Clears `REG_PFB_NISO_FLUSH_SYSMEM_ADDR` and `REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI` and
+/// flushes the posted MMIO writes with a BAR0 readback. Returns `true` only when both
+/// writes and the flush readback succeed on a present device (`val != u32::MAX`).
+#[inline(never)]
+pub(super) unsafe fn clear_sysmem_flush_regs(pci: *mut c_void) -> bool {
+    if pci.is_null() {
+        return false;
     }
-    #[cfg(nv_rs_edu_guest)]
-    {
-        let _ = (pci, out);
-        -95
-    }
+    let w_lo = unsafe { nv_rs_pci_write32(pci, u64::from(REG_PFB_NISO_FLUSH_SYSMEM_ADDR), 0) };
+    let w_hi = unsafe { nv_rs_pci_write32(pci, u64::from(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI), 0) };
+    let mut rd_val = 0u32;
+    let rd = unsafe { nv_rs_pci_read32(pci, 0, &mut rd_val) };
+    w_lo == 0 && w_hi == 0 && rd == 0 && rd_val != u32::MAX
 }
 
 /// Queries extended PCI/host metadata (`bar[5]` I/O BAR, FLR, 64-bit BAR0, hypervisor type)
@@ -331,15 +307,7 @@ unsafe fn gsp_read_vbios(
     max_bytes: usize,
     out_bytes: *mut usize,
 ) -> i32 {
-    #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        nv_rs_gsp_read_vbios(pci, dst, max_bytes, out_bytes)
-    }
-    #[cfg(nv_rs_edu_guest)]
-    {
-        let _ = (pci, dst, max_bytes, out_bytes);
-        -95
-    }
+    unsafe { nv_rs_gsp_read_vbios(pci, dst, max_bytes, out_bytes) }
 }
 
 #[inline]
@@ -389,33 +357,39 @@ impl From<i32> for BootExecError {
     }
 }
 
-fn boot_pack_candidates(family: GspFirmwareChipFamily) -> [&'static [u8]; 3] {
+pub(super) fn boot_pack_candidates(family: GspFirmwareChipFamily) -> &'static [&'static [u8]] {
     match family {
-        GspFirmwareChipFamily::Tu10x => [
+        GspFirmwareChipFamily::Tu10x => &[
             b"nvidia/nvdriver/tu102_boot.fw\0",
             b"nvidia-rs/620.73.04/tu102_boot.fw\0",
             b"nvidia-rs/580.178.04/tu102_boot.fw\0",
         ],
-        GspFirmwareChipFamily::Tu11x => [
+        GspFirmwareChipFamily::Tu11x => &[
             b"nvidia/nvdriver/tu116_boot.fw\0",
             b"nvidia-rs/620.73.04/tu116_boot.fw\0",
             b"nvidia-rs/580.178.04/tu116_boot.fw\0",
         ],
-        GspFirmwareChipFamily::Ga100 => [
+        GspFirmwareChipFamily::Ga100 => &[
             b"nvidia/nvdriver/ga100_boot.fw\0",
             b"nvidia-rs/620.73.04/ga100_boot.fw\0",
             b"nvidia-rs/580.178.04/ga100_boot.fw\0",
         ],
-        GspFirmwareChipFamily::Ad10x => [
-            b"nvidia/nvdriver/ad102_boot.fw\0",
-            b"nvidia-rs/620.73.04/ad102_boot.fw\0",
-            b"nvidia-rs/580.178.04/ad102_boot.fw\0",
-        ],
-        _ => [
+        GspFirmwareChipFamily::Ga10x => &[
             b"nvidia/nvdriver/ga102_boot.fw\0",
             b"nvidia-rs/620.73.04/ga102_boot.fw\0",
             b"nvidia-rs/580.178.04/ga102_boot.fw\0",
         ],
+        GspFirmwareChipFamily::Ad10x => &[
+            b"nvidia/nvdriver/ad102_boot.fw\0",
+            b"nvidia-rs/620.73.04/ad102_boot.fw\0",
+            b"nvidia-rs/580.178.04/ad102_boot.fw\0",
+        ],
+        GspFirmwareChipFamily::Null
+        | GspFirmwareChipFamily::Gh100
+        | GspFirmwareChipFamily::Gb10x
+        | GspFirmwareChipFamily::Gb20x
+        | GspFirmwareChipFamily::Gb10y
+        | GspFirmwareChipFamily::Gb20y => &[],
     }
 }
 
@@ -504,6 +478,10 @@ impl LoadedFirmware {
         pci: *mut c_void,
         family: GspFirmwareChipFamily,
     ) -> Result<Self, i32> {
+        let candidates = boot_pack_candidates(family);
+        if candidates.is_empty() {
+            return Err(-95);
+        }
         unsafe {
             let ov_len = *ptr::addr_of!(GSP_BOOT_FW_LEN);
             if ov_len > 0 {
@@ -514,7 +492,7 @@ impl LoadedFirmware {
                 return Self::request_name(pci, ov);
             }
             let mut last = -2;
-            for cand in boot_pack_candidates(family) {
+            for &cand in candidates {
                 match Self::request_name(pci, cand) {
                     Ok(fw) => return Ok(fw),
                     Err(e) => last = e,
@@ -542,29 +520,21 @@ pub(super) struct Radix3Owned {
 
 impl Radix3Owned {
     pub(super) fn allocate(pci: *mut c_void, fwimage: &[u8]) -> Result<Self, i32> {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let mut lvl0_dma = 0u64;
-            let mut handle = ptr::null_mut();
-            let err = unsafe {
-                nv_rs_gsp_radix3_alloc(
-                    pci,
-                    fwimage.as_ptr(),
-                    fwimage.len(),
-                    &mut lvl0_dma,
-                    &mut handle,
-                )
-            };
-            if err != 0 || handle.is_null() {
-                return Err(if err != 0 { err } else { -12 });
-            }
-            Ok(Self { handle, lvl0_dma })
+        let mut lvl0_dma = 0u64;
+        let mut handle = ptr::null_mut();
+        let err = unsafe {
+            nv_rs_gsp_radix3_alloc(
+                pci,
+                fwimage.as_ptr(),
+                fwimage.len(),
+                &mut lvl0_dma,
+                &mut handle,
+            )
+        };
+        if err != 0 || handle.is_null() {
+            return Err(if err != 0 { err } else { -12 });
         }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = (pci, fwimage);
-            Err(-95)
-        }
+        Ok(Self { handle, lvl0_dma })
     }
 }
 
@@ -573,12 +543,9 @@ impl Drop for Radix3Owned {
         if !self.handle.is_null() {
             let h = self.handle;
             self.handle = ptr::null_mut();
-            #[cfg(not(nv_rs_edu_guest))]
             unsafe {
                 nv_rs_gsp_radix3_free(h);
             }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = h;
         }
     }
 }
@@ -614,36 +581,28 @@ impl SharedQueueOwned {
     }
 
     pub(super) fn allocate(pci: *mut c_void, abi: GspAbiVersion) -> Result<Self, i32> {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let (statq_bytes, min_total) = match abi {
-                GspAbiVersion::R620 => (GSP_STATQ_BYTES_620 as u32, GSP_SHARED_QUEUE_BYTES_620),
-                GspAbiVersion::R580 => (GSP_STATQ_BYTES as u32, GSP_SHARED_QUEUE_BYTES),
-            };
-            let mut q = Self::empty();
-            let err = unsafe {
-                nv_rs_gsp_queue_alloc(
-                    pci,
-                    GSP_CMDQ_BYTES as u32,
-                    statq_bytes,
-                    &mut q.pt_dma,
-                    &mut q.vmap,
-                    &mut q.total_bytes,
-                    &mut q.pt_entries,
-                    &mut q.handle,
-                )
-            };
-            if err != 0 || q.handle.is_null() || q.vmap.is_null() || q.total_bytes < min_total {
-                q.free_now();
-                return Err(if err != 0 { err } else { -12 });
-            }
-            Ok(q)
+        let (statq_bytes, min_total) = match abi {
+            GspAbiVersion::R620 => (GSP_STATQ_BYTES_620 as u32, GSP_SHARED_QUEUE_BYTES_620),
+            GspAbiVersion::R580 => (GSP_STATQ_BYTES as u32, GSP_SHARED_QUEUE_BYTES),
+        };
+        let mut q = Self::empty();
+        let err = unsafe {
+            nv_rs_gsp_queue_alloc(
+                pci,
+                GSP_CMDQ_BYTES as u32,
+                statq_bytes,
+                &mut q.pt_dma,
+                &mut q.vmap,
+                &mut q.total_bytes,
+                &mut q.pt_entries,
+                &mut q.handle,
+            )
+        };
+        if err != 0 || q.handle.is_null() || q.vmap.is_null() || q.total_bytes < min_total {
+            q.free_now();
+            return Err(if err != 0 { err } else { -12 });
         }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = (pci, abi);
-            Err(-95)
-        }
+        Ok(q)
     }
 
     pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -664,12 +623,9 @@ impl SharedQueueOwned {
             self.handle = ptr::null_mut();
             self.vmap = ptr::null_mut();
             self.total_bytes = 0;
-            #[cfg(not(nv_rs_edu_guest))]
             unsafe {
                 nv_rs_gsp_queue_free(h);
             }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = h;
         }
     }
 }
@@ -731,6 +687,9 @@ pub(super) trait GspCallHost: SequencerHost {
     fn handle_gmcapi(&mut self, _cid: u32, _body: &[u8]) -> Result<(), NvStatus> {
         Ok(())
     }
+    fn is_unquiesced(&self) -> bool {
+        false
+    }
 }
 
 /// BAR0 + sequencer host operating over `LockedGpuRegisters` during boot.
@@ -780,7 +739,11 @@ impl SequencerHost for BootBar0Host<'_> {
     }
 }
 
-impl GspCallHost for BootBar0Host<'_> {}
+impl GspCallHost for BootBar0Host<'_> {
+    fn is_unquiesced(&self) -> bool {
+        self.unquiesced
+    }
+}
 
 /// Live PCI BAR0 + sequencer host used by `LiveGspSession` under `GspSessionsGuard`.
 pub(super) struct GspPciHost {
@@ -887,6 +850,10 @@ impl GspCallHost for GspPciHost {
         }
     }
 
+    fn is_unquiesced(&self) -> bool {
+        self.unquiesced
+    }
+
     fn handle_gmcapi(&mut self, cid: u32, body: &[u8]) -> Result<(), NvStatus> {
         match cid {
             gmcapi_cmd::EXEC_GENERIC_BOOTLOADER => {
@@ -989,6 +956,9 @@ pub(super) fn sysmem_rpc_call_tracked<H: GspCallHost>(
     expected_rx_len: usize,
     max_polls: u32,
 ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+    if host.is_unquiesced() {
+        return Err((NvStatus(0x40), false));
+    }
     let q_handle = shared.handle;
     let shared_mem = shared.as_mut_slice();
     let (start_seq, _packets) = match abi {
@@ -1024,10 +994,13 @@ pub(super) fn sysmem_rpc_call_tracked<H: GspCallHost>(
     let sync_w_page = |off: usize| unsafe { gsp_queue_sync_page(q_handle, off) };
 
     // Spin briefly before calling udelay (matching stock `kgspRecvPoll_IMPL`'s `osSpinLoop()`),
-    // keeping the full `polls * 10 us` wall-time budget for long boot/unload RPCs.
+    // keeping the full `polls * 10 us` wall-time budget for long boot/unload RPCs while also
+    // bounding total occupied + empty receives so a flood of unrelated events/sequencer/stale
+    // messages cannot livelock the caller.
     let mut empty_spin = 0u32;
     let mut delay_polls = 0u32;
-    while delay_polls < polls {
+    let mut occupied_msgs = 0u32;
+    while delay_polls.saturating_add(occupied_msgs) < polls {
         let shared_mem = shared.as_mut_slice();
         match abi {
             GspAbiVersion::R620 => {
@@ -1036,6 +1009,7 @@ pub(super) fn sysmem_rpc_call_tracked<H: GspCallHost>(
                     .map_err(|e| (e, true))?;
                 match recv {
                     Some((nvdm_type, nvdm_len)) => {
+                        occupied_msgs = occupied_msgs.saturating_add(1);
                         if nvdm_type == NVDM_TYPE_GMCAPI {
                             let gmc_slice = &scratch[MSG_620_NVDM_PAYLOAD_OFFSET
                                 ..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len];
@@ -1134,6 +1108,7 @@ pub(super) fn sysmem_rpc_call_tracked<H: GspCallHost>(
                     .map_err(|e| (e, true))?;
                 match recv {
                     Some((_seq, rpc, plen)) => {
+                        occupied_msgs = occupied_msgs.saturating_add(1);
                         if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
                             let _ = execute_rpc_sequencer(
                                 host,
@@ -2124,6 +2099,19 @@ fn maybe_unlock_ada_tensor(guard: &mut LockedGpuRegisters, gpu_id: u32) {
     let _ = final_rate;
 }
 
+/// Decodes and validates usable framebuffer size from a checked `REG_PFB_CSTATUS` read.
+/// Propagates MMIO read errors and rejects decoded sizes below 64 MiB (`-EINVAL`) rather
+/// than fabricating a default size that could place `frts_offset` past physical VRAM.
+#[inline]
+pub(super) fn validated_fb_size_from_cstatus(cstatus_read: Result<u32, i32>) -> Result<u64, i32> {
+    let local_mem_range = cstatus_read?;
+    let decoded_fb = decode_usable_fb_size_gp102(local_mem_range);
+    if decoded_fb < (64u64 << 20) {
+        return Err(-22);
+    }
+    Ok(decoded_fb)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn stage_wpr_and_init_rpcs(
@@ -2142,23 +2130,20 @@ fn stage_wpr_and_init_rpcs(
     sig_dma_addr: u64,
     sig_len: u64,
 ) -> Result<(), i32> {
-    let local_mem_range = guard.read(REG_PFB_CSTATUS).unwrap_or(0);
+    let fb_size = validated_fb_size_from_cstatus(guard.read(REG_PFB_CSTATUS))?;
     // Program a live 4 KiB sysmem flush page (`kmemsysProgramSysmemFlushBuffer_GA100`)
     // before any Falcon/GSP boot so stale IOVAs left in `0x100c10`/`0x100c40` from a
     // prior driver load cannot trigger periodic AMD-Vi/DMAR read faults on FB flushes.
+    // Latch `sysmem_flush_programmed` before writing so any partial write error forces
+    // teardown to clear the register pair (or retain `sysmem_flush_dma`) before freeing.
     if let Some(ref flush) = session.sysmem_flush_dma {
         let shifted = flush.mapping.address >> 8;
         let lo = shifted as u32;
         let hi = ((shifted >> 32) as u32) & 0x7f;
-        let _ = guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, hi);
-        let _ = guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, lo);
+        session.sysmem_flush_programmed = true;
+        guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, hi)?;
+        guard.write(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, lo)?;
     }
-    let decoded_fb = decode_usable_fb_size_gp102(local_mem_range);
-    let fb_size = if decoded_fb >= (64u64 << 20) {
-        decoded_fb
-    } else {
-        GSP_DEFAULT_FB_SIZE
-    };
     let fb_mb = (fb_size >> 20) as u32;
     let vga_reg = guard.read(REG_PDISP_VGA_WORKSPACE_BASE).unwrap_or(0);
     let vga_workspace_offset = if (vga_reg & (1 << 3)) != 0 {
@@ -2668,13 +2653,23 @@ fn stage_execute_and_wait_gsp(
         // starting a secondary unload sequence against an unconfirmed engine.
         if !err.unquiesced {
             if let Some(ul_params) = session.booter_unload_params {
-                let _ =
-                    reset_falcon_ga102(host.regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
+                let gsp_reset_ok = reset_falcon_ga102(
+                    host.regs,
+                    FalconRegs::GA102_GSP,
+                    200_000,
+                    |us| unsafe {
                         nv_rs_os_busy_us(us);
-                    });
-                if let Err(sb_err) = run_fwsec_sb_ga102(pci, dma, host.regs) {
-                    if sb_err.unquiesced {
-                        err.unquiesced = true;
+                    },
+                )
+                .is_ok();
+                if !gsp_reset_ok {
+                    err.unquiesced = true;
+                }
+                if !err.unquiesced {
+                    if let Err(sb_err) = run_fwsec_sb_ga102(pci, dma, host.regs) {
+                        if sb_err.unquiesced {
+                            err.unquiesced = true;
+                        }
                     }
                 }
                 if !err.unquiesced {
@@ -2684,14 +2679,25 @@ fn stage_execute_and_wait_gsp(
                         &ul_params,
                         |us| unsafe { nv_rs_os_busy_us(us) },
                     );
-                    match ul_res {
-                        Ok(o) => unsafe { gsp_log(pci, 91, o.mailbox0, o.mailbox1) },
+                    let unload_ok = match ul_res {
+                        Ok(o) => {
+                            unsafe { gsp_log(pci, 91, o.mailbox0, o.mailbox1) };
+                            o.mailbox0 == 0
+                        }
                         Err(er) => {
                             unsafe { gsp_log(pci, 91, 0x8000_0000 | er.status().0, 0) };
                             if matches!(er, HsFalconExecError::Unquiesced { .. }) {
                                 err.unquiesced = true;
                             }
+                            false
                         }
+                    };
+                    let wpr2_cleared = matches!(
+                        host.regs.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI),
+                        Ok(v) if (v >> 4) == 0
+                    );
+                    if !unload_ok || !wpr2_cleared {
+                        err.unquiesced = true;
                     }
                 }
             }
@@ -2916,7 +2922,7 @@ pub(super) fn probe_gsp_fb_topology(
             session.static_info.internal_subdevice,
         )
     };
-    if ic == 0 || isub == 0 || session.pci.is_null() {
+    if ic == 0 || isub == 0 || session.pci.is_null() || session.hs_unquiesced {
         return None;
     }
     let base = RM_CONTROL_HEADER_BYTES;
@@ -2953,7 +2959,9 @@ pub(super) fn probe_gsp_fb_topology(
     let main_reply_len = main_reply.len();
     copy_bytes_novec(&mut main_reply, &ws.rx_payload[base..base + main_reply_len]);
 
-    let bank_swizzle_alignment = {
+    let bank_swizzle_alignment = if session.hs_unquiesced {
+        None
+    } else {
         zero_bytes_novec(&mut ws.tx_payload[base..base + FB_TOPOLOGY_V2_BYTES]);
         wr_u32_le(&mut ws.tx_payload, base, 1);
         wr_u32_le(&mut ws.tx_payload, base + 4, 0x06); // BANK_SWIZZLE_ALIGNMENT
