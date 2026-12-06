@@ -224,34 +224,21 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 struct nv_rs_gsp_queue {
 	struct nv_rs_pci *pci;
 	struct device *dev;
-	struct page **pages;
-	dma_addr_t *dmas;
-	size_t num_host_pages;
+	void *coherent_cpu;
+	dma_addr_t coherent_dma;
 	size_t total_bytes;
 	size_t cmdq_bytes;
-	u8 *vmap_ptr;
 };
 
 void nv_rs_gsp_queue_free(void *handle)
 {
 	struct nv_rs_gsp_queue *q = handle;
-	size_t i;
 
 	if (!q)
 		return;
-	if (q->vmap_ptr)
-		vunmap(q->vmap_ptr);
-	if (q->pages && q->dmas) {
-		for (i = 0; i < q->num_host_pages; ++i) {
-			if (q->dmas[i] != DMA_MAPPING_ERROR && q->pages[i])
-				dma_unmap_page(q->dev, q->dmas[i], PAGE_SIZE,
-					       DMA_BIDIRECTIONAL);
-			if (q->pages[i])
-				__free_page(q->pages[i]);
-		}
-	}
-	kvfree(q->pages);
-	kvfree(q->dmas);
+	if (q->coherent_cpu)
+		dma_free_coherent(q->dev, q->total_bytes, q->coherent_cpu,
+				  q->coherent_dma);
 	if (q->pci)
 		nv_rs_pci_put(q->pci);
 	kfree(q);
@@ -263,7 +250,7 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 			  void **out_handle)
 {
 	struct nv_rs_gsp_queue *q;
-	size_t q_pages, pt_pages, total_gsp_pages, total_bytes, num_host_pages, i;
+	size_t q_pages, pt_pages, total_gsp_pages, total_bytes, i;
 	u64 *pt;
 
 	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
@@ -302,7 +289,6 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 		return -EINVAL;
 	}
 	total_bytes = total_gsp_pages << NV_GSP_PAGE_SHIFT;
-	num_host_pages = (total_bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
 	q = kzalloc(sizeof(*q), GFP_KERNEL);
 	if (!q) {
@@ -311,105 +297,38 @@ int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 	}
 	q->pci = pci;
 	q->dev = nv_rs_pci_device(pci);
-	q->num_host_pages = num_host_pages;
 	q->total_bytes = total_bytes;
 	q->cmdq_bytes = cmdq_bytes;
-	q->pages = kvcalloc(num_host_pages, sizeof(*q->pages), GFP_KERNEL);
-	q->dmas = kvcalloc(num_host_pages, sizeof(*q->dmas), GFP_KERNEL);
-	if (!q->pages || !q->dmas) {
+
+	/* Allocate the GSP message queue with coherent DMA so the firmware-owned
+	 * RX read pointer at +0x20 (MSGQ_RX_HDR_OFF) and host-owned TX header at
+	 * +0x00..+0x1f never share a CPU cache line on noncoherent backends and
+	 * are never subject to SWIOTLB bounce-buffer clobbering or reordering. */
+	q->coherent_cpu = dma_alloc_coherent(q->dev, total_bytes,
+					     &q->coherent_dma,
+					     GFP_KERNEL | __GFP_ZERO);
+	if (!q->coherent_cpu) {
 		nv_rs_gsp_queue_free(q);
 		return -ENOMEM;
 	}
-	for (i = 0; i < num_host_pages; ++i)
-		q->dmas[i] = DMA_MAPPING_ERROR;
+	memset(q->coherent_cpu, 0, total_bytes);
 
-	for (i = 0; i < num_host_pages; ++i) {
-		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		dma_addr_t dma;
+	pt = (u64 *)q->coherent_cpu;
+	for (i = 0; i < total_gsp_pages; ++i)
+		pt[i] = (u64)q->coherent_dma + ((u64)i << NV_GSP_PAGE_SHIFT);
 
-		if (!pg) {
-			nv_rs_gsp_queue_free(q);
-			return -ENOMEM;
-		}
-		dma = dma_map_page(q->dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-		if (dma_mapping_error(q->dev, dma)) {
-			__free_page(pg);
-			nv_rs_gsp_queue_free(q);
-			return -EIO;
-		}
-		q->pages[i] = pg;
-		q->dmas[i] = dma;
-	}
-
-	q->vmap_ptr = vmap(q->pages, num_host_pages, VM_MAP, PAGE_KERNEL);
-	if (!q->vmap_ptr) {
-		nv_rs_gsp_queue_free(q);
-		return -ENOMEM;
-	}
-	pt = (u64 *)q->vmap_ptr;
-	for (i = 0; i < total_gsp_pages; ++i) {
-		size_t gsp_off = i << NV_GSP_PAGE_SHIFT;
-		size_t hp = gsp_off >> PAGE_SHIFT;
-		size_t page_off = gsp_off & (PAGE_SIZE - 1);
-
-		pt[i] = (u64)q->dmas[hp] + (u64)page_off;
-	}
-
-	for (i = 0; i < num_host_pages; ++i)
-		dma_sync_single_for_device(q->dev, q->dmas[i], PAGE_SIZE,
-					   DMA_BIDIRECTIONAL);
 	dma_wmb();
 
 	nv_rs_gsp_log(pci, 123, (u32)(pt[1] >> 32), (u32)pt[1]);
 	nv_rs_gsp_log(pci, 124, (u32)(pt[total_gsp_pages - 1] >> 32),
 		      (u32)pt[total_gsp_pages - 1]);
 
-	*out_pt_dma = (u64)q->dmas[0];
-	*out_vmap = q->vmap_ptr;
+	*out_pt_dma = (u64)q->coherent_dma;
+	*out_vmap = (u8 *)q->coherent_cpu;
 	*out_total_bytes = total_bytes;
 	*out_pt_entries = (u32)total_gsp_pages;
 	*out_handle = q;
 	return 0;
-}
-
-static void gsp_queue_sync_range_for_device(struct nv_rs_gsp_queue *q,
-					    size_t off, size_t len)
-{
-	size_t end;
-
-	if (!q || len == 0 || off >= q->total_bytes)
-		return;
-	end = min_t(size_t, q->total_bytes,
-		    len > q->total_bytes - off ? q->total_bytes : off + len);
-	while (off < end) {
-		size_t hp = off >> PAGE_SHIFT;
-		size_t page_off = off & (PAGE_SIZE - 1);
-		size_t chunk = min_t(size_t, PAGE_SIZE - page_off, end - off);
-
-		dma_sync_single_for_device(q->dev, q->dmas[hp] + page_off,
-					   chunk, DMA_BIDIRECTIONAL);
-		off += chunk;
-	}
-}
-
-static void gsp_queue_sync_range_for_cpu(struct nv_rs_gsp_queue *q,
-					 size_t off, size_t len)
-{
-	size_t end;
-
-	if (!q || len == 0 || off >= q->total_bytes)
-		return;
-	end = min_t(size_t, q->total_bytes,
-		    len > q->total_bytes - off ? q->total_bytes : off + len);
-	while (off < end) {
-		size_t hp = off >> PAGE_SHIFT;
-		size_t page_off = off & (PAGE_SIZE - 1);
-		size_t chunk = min_t(size_t, PAGE_SIZE - page_off, end - off);
-
-		dma_sync_single_for_cpu(q->dev, q->dmas[hp] + page_off,
-					chunk, DMA_BIDIRECTIONAL);
-		off += chunk;
-	}
 }
 
 void nv_rs_gsp_queue_sync_write(void *handle)
@@ -418,17 +337,9 @@ void nv_rs_gsp_queue_sync_write(void *handle)
 
 	if (!q)
 		return;
+	/* Coherent DMA requires no cache clean or bounce copy; order all prior
+	 * slot and tx_write_ptr stores before the subsequent MMIO doorbell. */
 	dma_wmb();
-	/* Sync only host-written cmdq regions: the 32-byte TX header (including
-	 * tx_write_ptr at +0x10) and the entry slots [cmdq_off + 4 KiB, cmdq_off + cmdq_bytes).
-	 * Keep cmdq_off + 0x20 (MSGQ_RX_HDR_OFF) out of this sync so non-SWAP_RX
-	 * firmware-written cmdq read pointers are never overwritten under bounced DMA;
-	 * host RX read pointer acks sync explicitly via nv_rs_gsp_queue_sync_page. */
-	gsp_queue_sync_range_for_device(q, NV_GSP_PAGE_SIZE, 0x20);
-	if (q->cmdq_bytes > NV_GSP_PAGE_SIZE) {
-		gsp_queue_sync_range_for_device(q, NV_GSP_PAGE_SIZE * 2,
-						q->cmdq_bytes - NV_GSP_PAGE_SIZE);
-	}
 }
 
 void nv_rs_gsp_queue_sync_write_range(void *handle, size_t byte_off, size_t len)
@@ -438,7 +349,6 @@ void nv_rs_gsp_queue_sync_write_range(void *handle, size_t byte_off, size_t len)
 	if (!q || len == 0 || byte_off >= q->total_bytes)
 		return;
 	dma_wmb();
-	gsp_queue_sync_range_for_device(q, byte_off, len);
 }
 
 void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
@@ -448,21 +358,14 @@ void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off)
 	if (!q || byte_off >= q->total_bytes)
 		return;
 	dma_wmb();
-	/* Sync the exact 4-byte word (marker or RX read pointer), splitting across
-	 * host/GSP page boundaries if needed without clobbering adjacent fields. */
-	gsp_queue_sync_range_for_device(q, byte_off, 4);
 }
 
 void nv_rs_gsp_queue_sync_read(void *handle)
 {
 	struct nv_rs_gsp_queue *q = handle;
-	size_t i;
 
 	if (!q)
 		return;
-	for (i = 0; i < q->num_host_pages; ++i)
-		dma_sync_single_for_cpu(q->dev, q->dmas[i], PAGE_SIZE,
-					DMA_BIDIRECTIONAL);
 	dma_rmb();
 }
 
@@ -472,7 +375,6 @@ void nv_rs_gsp_queue_sync_read_range(void *handle, size_t byte_off, size_t len)
 
 	if (!q || len == 0 || byte_off >= q->total_bytes)
 		return;
-	gsp_queue_sync_range_for_cpu(q, byte_off, len);
 	dma_rmb();
 }
 
@@ -533,21 +435,40 @@ static int prom_read_u32(struct nv_rs_pci *pci, size_t off, u32 *out)
 
 static int prom_read_u16(struct nv_rs_pci *pci, size_t off, u16 *out)
 {
-	u32 v = 0;
-	int err = prom_read_u32(pci, off, &v);
+	u32 lo = 0, hi = 0;
+	size_t aligned = off & ~3ULL;
+	unsigned int byte_off = (unsigned int)(off & 3ULL);
+	int err;
+
+	if (off > 0x100000U - 2U)
+		return -ERANGE;
+	err = nv_rs_pci_read32(pci, 0x300000ULL + aligned, &lo);
 	if (err)
 		return err;
-	*out = (u16)(v & 0xffffU);
+	if (byte_off <= 2U) {
+		*out = (u16)((lo >> (byte_off * 8U)) & 0xffffU);
+		return 0;
+	}
+	err = nv_rs_pci_read32(pci, 0x300000ULL + aligned + 4, &hi);
+	if (err)
+		return err;
+	*out = (u16)(((lo >> 24) & 0xffU) | ((hi & 0xffU) << 8));
 	return 0;
 }
 
 static int prom_read_u8(struct nv_rs_pci *pci, size_t off, u8 *out)
 {
-	u32 v = 0;
-	int err = prom_read_u32(pci, off, &v);
+	u32 lo = 0;
+	size_t aligned = off & ~3ULL;
+	unsigned int shift = (unsigned int)(off & 3ULL) * 8U;
+	int err;
+
+	if (off >= 0x100000U)
+		return -ERANGE;
+	err = nv_rs_pci_read32(pci, 0x300000ULL + aligned, &lo);
 	if (err)
 		return err;
-	*out = (u8)(v & 0xffU);
+	*out = (u8)((lo >> shift) & 0xffU);
 	return 0;
 }
 
@@ -613,65 +534,87 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 
 	/* Walk PCI Expansion ROM images from `bios_start` honoring NPDE overrides. */
 	off = bios_start;
-	for (img = 0; img < 16; ++img) {
-		u16 pcir_rel = 0, pcir_len = 0, img_blocks = 0;
-		u32 pcir_sig = 0, npde_sig = 0;
-		u8 indicator = 0, last_img = 0;
-		size_t pcir_off, npde_off, img_bytes;
+	{
+		bool walk_ok = false;
 
-		err = prom_read_u16(pci, off + 0x18U, &pcir_rel);
-		if (err)
-			break;
-		pcir_off = off + (size_t)pcir_rel;
-		err = prom_read_u32(pci, pcir_off, &pcir_sig);
-		if (err || (pcir_sig != 0x52494350U && /* "PCIR" */
-			    pcir_sig != 0x5344504eU && /* "NPDS" */
-			    pcir_sig != 0x53494752U))  /* "RGIS" */
-			break;
-		err = prom_read_u8(pci, pcir_off + 0x15U, &indicator);
-		if (err)
-			break;
-		last_img = (indicator >> 7) & 1U;
-		err = prom_read_u16(pci, pcir_off + 0x10U, &img_blocks);
-		if (err)
-			break;
-		err = prom_read_u16(pci, pcir_off + 0x0aU, &pcir_len);
-		if (err)
-			break;
+		for (img = 0; img < 16; ++img) {
+			u16 pcir_rel = 0, pcir_len = 0, img_blocks = 0;
+			u32 pcir_sig = 0, npde_sig = 0;
+			u8 indicator = 0, last_img = 0;
+			size_t pcir_off, npde_off, img_bytes;
 
-		npde_off = (pcir_off + (size_t)pcir_len + 0xfU) & ~0xfULL;
-		if (prom_read_u32(pci, npde_off, &npde_sig) == 0 &&
-		    npde_sig == 0x4544504eU) { /* "NPDE" */
-			u16 npde_rev = 0, npde_len = 0, npde_sub = 0;
-			if (prom_read_u16(pci, npde_off + 4U, &npde_rev) == 0 &&
-			    (npde_rev == 0x0100U || npde_rev == 0x0101U) &&
-			    prom_read_u16(pci, npde_off + 6U, &npde_len) == 0 &&
-			    prom_read_u16(pci, npde_off + 8U, &npde_sub) == 0) {
-				if (npde_len > 0x0aU) {
-					u8 npde_ind = 0;
-					if (prom_read_u8(pci, npde_off + 0x0aU,
-							 &npde_ind) == 0)
-						last_img = (npde_ind >> 7) & 1U;
-					img_blocks = npde_sub;
-				} else {
-					if (img_blocks > npde_sub)
-						last_img = 0;
-					img_blocks = npde_sub;
+			err = prom_read_u16(pci, off + 0x18U, &pcir_rel);
+			if (err)
+				goto fallback_rom;
+			pcir_off = off + (size_t)pcir_rel;
+			err = prom_read_u32(pci, pcir_off, &pcir_sig);
+			if (err || (pcir_sig != 0x52494350U && /* "PCIR" */
+				    pcir_sig != 0x5344504eU && /* "NPDS" */
+				    pcir_sig != 0x53494752U)) { /* "RGIS" */
+				if (!err)
+					err = -EINVAL;
+				goto fallback_rom;
+			}
+			err = prom_read_u8(pci, pcir_off + 0x15U, &indicator);
+			if (err)
+				goto fallback_rom;
+			last_img = (indicator >> 7) & 1U;
+			err = prom_read_u16(pci, pcir_off + 0x10U, &img_blocks);
+			if (err)
+				goto fallback_rom;
+			err = prom_read_u16(pci, pcir_off + 0x0aU, &pcir_len);
+			if (err)
+				goto fallback_rom;
+
+			npde_off = (pcir_off + (size_t)pcir_len + 0xfU) & ~0xfULL;
+			if (prom_read_u32(pci, npde_off, &npde_sig) == 0 &&
+			    npde_sig == 0x4544504eU) { /* "NPDE" */
+				u16 npde_rev = 0, npde_len = 0, npde_sub = 0;
+				if (prom_read_u16(pci, npde_off + 4U, &npde_rev) == 0 &&
+				    (npde_rev == 0x0100U || npde_rev == 0x0101U) &&
+				    prom_read_u16(pci, npde_off + 6U, &npde_len) == 0 &&
+				    prom_read_u16(pci, npde_off + 8U, &npde_sub) == 0) {
+					if (npde_len > 0x0aU) {
+						u8 npde_ind = 0;
+						if (prom_read_u8(pci, npde_off + 0x0aU,
+								 &npde_ind) == 0)
+							last_img = (npde_ind >> 7) & 1U;
+						img_blocks = npde_sub;
+					} else {
+						if (img_blocks > npde_sub)
+							last_img = 0;
+						img_blocks = npde_sub;
+					}
 				}
 			}
-		}
 
-		img_bytes = (size_t)img_blocks << 9;
-		if (img_bytes == 0 || (off - bios_start) + img_bytes > max_bytes)
-			break;
-		off += img_bytes;
-		total = off - bios_start;
-		if (last_img)
-			break;
+			img_bytes = (size_t)img_blocks << 9;
+			if (img_bytes == 0) {
+				err = -EINVAL;
+				goto fallback_rom;
+			}
+			if (img_bytes > 0x100000U - off) {
+				/* Declared image extends beyond the 1 MiB PROM aperture:
+				 * fall back to the PCI Expansion ROM BAR instead of truncating. */
+				err = -ERANGE;
+				goto fallback_rom;
+			}
+			if ((off - bios_start) + img_bytes > max_bytes) {
+				err = -ENOSPC;
+				goto fallback_rom;
+			}
+			off += img_bytes;
+			total = off - bios_start;
+			if (last_img) {
+				walk_ok = true;
+				break;
+			}
+		}
+		if (!walk_ok || total < 512) {
+			err = -EINVAL;
+			goto fallback_rom;
+		}
 	}
-	if (total < 512)
-		total = min_t(size_t, 0x100000, max_bytes);
-	total = min_t(size_t, total, 0x100000 - bios_start);
 
 	for (off = 0; off + 4 <= total; off += 4) {
 		u32 val = 0;
