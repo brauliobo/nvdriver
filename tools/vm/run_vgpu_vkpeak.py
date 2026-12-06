@@ -147,7 +147,7 @@ def _extract_bzimage_release(kernel_path: Path) -> str | None:
     return token if re.match(r"^[0-9]+\.[0-9]+", token) else None
 
 
-def detect_kernel_release(kernel_path: Path, default_kver: str) -> str:
+def detect_kernel_release(kernel_path: Path, default_kver: str | None = None) -> str | None:
     """Resolve the kernel release for `kernel_path` so staged modules match the booted image."""
     bz_rel = _extract_bzimage_release(kernel_path)
     if bz_rel:
@@ -174,7 +174,13 @@ def find_kernel(kver: str, explicit: str | None) -> tuple[Path, str]:
         p = Path(explicit)
         if not p.is_file():
             raise FileNotFoundError(f"Kernel image not found: {p}")
-        guest_kver = detect_kernel_release(p, kver)
+        guest_kver = detect_kernel_release(p, default_kver=None)
+        if not guest_kver:
+            raise RuntimeError(
+                f"Unable to determine kernel release from explicit kernel image {p}; "
+                "provide a bzImage with an embedded version string or a vmlinuz-<release> path "
+                "matching /lib/modules/<release>."
+            )
         mod_dir = Path(f"/lib/modules/{guest_kver}")
         if not mod_dir.is_dir():
             raise FileNotFoundError(
@@ -195,7 +201,7 @@ def find_kernel(kver: str, explicit: str | None) -> tuple[Path, str]:
 
     for c in candidates:
         if c.is_file():
-            detected = detect_kernel_release(c, kver)
+            detected = detect_kernel_release(c, default_kver=None)
             if detected == kver:
                 return c, kver
     raise FileNotFoundError(f"Could not locate vmlinuz for kernel {kver}; pass --kernel explicitly")
@@ -289,48 +295,154 @@ def resolve_vfio_group(bdf: str) -> int:
 
 
 def check_vfio_group_idle(vfio_dev: Path) -> None:
-    """Verify no process (including root-owned QEMU) currently holds `vfio_dev`."""
+    """Verify `fuser` is available and no process (including root-owned QEMU) holds `vfio_dev`."""
+    if shutil.which("fuser") is None:
+        raise RuntimeError(f"'fuser' is required to verify {vfio_dev} is idle before binding or launching QEMU")
     if not vfio_dev.exists():
         return
-    if shutil.which("fuser") is None:
-        raise RuntimeError(f"'fuser' is required to verify {vfio_dev} is idle before launching QEMU")
     cmd = ["fuser", str(vfio_dev)] if os.geteuid() == 0 else ["sudo", "-n", "fuser", str(vfio_dev)]
     chk = sh(cmd, check=False, timeout=10)
-    if chk.returncode == 0 and chk.stdout.strip():
+    stdout = (chk.stdout or "").strip()
+    stderr = (chk.stderr or "").strip()
+    if chk.returncode == 0 and stdout:
         raise RuntimeError(
-            f"{vfio_dev} is already held by PID(s) {chk.stdout.strip()}; "
+            f"{vfio_dev} is already held by PID(s) {stdout}; "
             "refusing to launch a second QEMU that would block on vfio_group_fops_open."
         )
-    if chk.returncode not in (0, 1) or (chk.returncode == 1 and "sudo:" in (chk.stderr or "").lower()):
-        raise RuntimeError(
-            f"Unable to verify {vfio_dev} is idle via {' '.join(cmd)} "
-            f"(rc={chk.returncode}, stderr={(chk.stderr or '').strip()!r}); "
-            "refusing to launch QEMU without privileged VFIO holder verification."
+    # psmisc `fuser` returns exit code 1 with empty stdout and empty stderr only for a confirmed
+    # no-match scan. Any stderr diagnostic (e.g. `Cannot open /proc`, `sudo:` errors) or unexpected
+    # return code / output is treated as an unverified scan and rejected.
+    if chk.returncode == 1 and not stdout and not stderr:
+        return
+    raise RuntimeError(
+        f"Unable to verify {vfio_dev} is idle via {' '.join(cmd)} "
+        f"(rc={chk.returncode}, stdout={stdout!r}, stderr={stderr!r}); "
+        "refusing to proceed without confirmed privileged VFIO holder verification."
+    )
+
+
+_LOCK_HOLD_SUPERVISOR_CODE = """
+import fcntl, os, sys, time
+from pathlib import Path
+
+fd = int(sys.argv[1])
+pid = int(sys.argv[2])
+marker = sys.argv[3]
+
+def pid_alive() -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return True
+    if not raw:
+        return True
+    text = raw.decode("utf-8", errors="ignore")
+    return ("qemu-system" in text) and (marker in text)
+
+try:
+    while pid_alive():
+        time.sleep(0.25)
+finally:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+"""
+
+
+class VfioGroupReservation:
+    """Active `flock` reservation for a VFIO IOMMU group that can be handed to a supervisor."""
+
+    def __init__(self, group_num: int, lock_path: Path, fd: int) -> None:
+        self.group_num = group_num
+        self.lock_path = lock_path
+        self.fd = fd
+        self.transferred = False
+        self.closed = False
+
+    def transfer_to_supervisor(self, pid: int, marker: str) -> None:
+        """Hand the open locked descriptor to a detached supervisor until `pid` exits."""
+        if self.closed or self.transferred:
+            return
+        os.set_inheritable(self.fd, True)
+        subprocess.Popen(
+            [sys.executable, "-c", _LOCK_HOLD_SUPERVISOR_CODE, str(self.fd), str(pid), marker],
+            pass_fds=(self.fd,),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
         )
+        # Mark transferred BEFORE closing the parent's duplicate fd without LOCK_UN so the
+        # kernel flock remains continuously held by the detached supervisor child.
+        self.transferred = True
+        os.close(self.fd)
+        self.closed = True
+
+    def release(self) -> None:
+        if self.closed:
+            return
+        try:
+            if not self.transferred:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.closed = True
 
 
 @contextlib.contextmanager
-def acquire_vfio_group_lock(group_num: int, lock_dir: Path | None = None) -> Iterator[Path]:
-    """Serialize concurrent harness invocations targeting the same VFIO IOMMU group."""
+def acquire_vfio_group_lock(group_num: int, lock_dir: Path | None = None) -> Iterator[VfioGroupReservation]:
+    """Serialize concurrent harness invocations targeting the same VFIO IOMMU group.
+
+    Uses a shared lock file that both root and unprivileged runs can open and `flock(2)` on the
+    same inode (never unlinked on release).
+    """
     base = lock_dir or (OUT_BASE / ".locks")
     base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o777)
+    except OSError:
+        pass
     lock_path = base / f"vfio-group-{group_num}.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o660)
+    writable = True
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    except PermissionError:
+        # Existing root-owned lock file with tighter permissions: Linux flock(2) works on O_RDONLY
+        # descriptors on the exact same inode.
+        fd = os.open(lock_path, os.O_RDONLY)
+        writable = False
+    if writable:
+        try:
+            os.fchmod(fd, 0o666)
+        except OSError:
+            pass
+    reservation = VfioGroupReservation(group_num=group_num, lock_path=lock_path, fd=fd)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
+            os.close(fd)
+            reservation.closed = True
             raise RuntimeError(
                 f"VFIO group {group_num} is already reserved by another harness run ({lock_path})"
             ) from exc
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-        yield lock_path
+        if writable:
+            try:
+                os.ftruncate(fd, 0)
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            except OSError:
+                pass
+        yield reservation
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        reservation.release()
 
 
 def _sysfs_write_privileged(path: Path, value: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -349,7 +461,8 @@ def _sysfs_write_privileged(path: Path, value: str, check: bool = True) -> subpr
 def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
     group_num = resolve_vfio_group(bdf)
 
-    # Guard 1: never launch a second QEMU if another process already holds /dev/vfio/<group>.
+    # Guard 1: verify `fuser` is installed and no process already holds /dev/vfio/<group>
+    # BEFORE changing any PCI driver binding.
     check_vfio_group_idle(Path(f"/dev/vfio/{group_num}"))
 
     dev_dir = Path(f"/sys/bus/pci/devices/{bdf}")
@@ -399,7 +512,13 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
     except Exception:
         if override_set:
             try:
-                _sysfs_write_privileged(override_path, prev_override, check=False)
+                res = _sysfs_write_privileged(override_path, prev_override, check=False)
+                if res.returncode != 0:
+                    print(
+                        f"WARNING: failed to restore driver_override for {bdf} "
+                        f"(rc={res.returncode}, stderr={(res.stderr or '').strip()!r})",
+                        file=sys.stderr,
+                    )
             except Exception as restore_exc:
                 print(
                     f"WARNING: failed to restore driver_override for {bdf}: {restore_exc}",
@@ -407,7 +526,13 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
                 )
         if unbound and current_drv is not None:
             try:
-                _sysfs_write_privileged(Path(f"/sys/bus/pci/drivers/{current_drv}/bind"), bdf, check=False)
+                res = _sysfs_write_privileged(Path(f"/sys/bus/pci/drivers/{current_drv}/bind"), bdf, check=False)
+                if res.returncode != 0:
+                    print(
+                        f"WARNING: failed to rebind {bdf} back to {current_drv} "
+                        f"(rc={res.returncode}, stderr={(res.stderr or '').strip()!r})",
+                        file=sys.stderr,
+                    )
             except Exception as restore_exc:
                 print(
                     f"WARNING: failed to rebind {bdf} back to {current_drv}: {restore_exc}",
@@ -456,7 +581,7 @@ mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 vkpeak /mnt/vkpeak
 
 export PATH="/usr/bin:/usr/sbin:/bin:/mnt/vkpeak"
-export LD_LIBRARY_PATH="/usr/lib:/usr/lib64"
+export LD_LIBRARY_PATH="/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu"
 export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/nvidia_icd.json"
 export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json"
 export HOME="/tmp"
@@ -551,19 +676,28 @@ fi
 # libvulkan and drives the Vulkan loader through nvidia_icd.json without ICD load errors.
 ICD_JSON="/usr/share/vulkan/icd.d/nvidia_icd.json"
 ICD_LIB_OK=0
-if [ -r "$ICD_JSON" ]; then
-    ICD_LIB=$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$ICD_JSON" | head -n 1)
-    echo "NVIDIA_ICD_LIBRARY_PATH=$ICD_LIB"
-    if [ -n "$ICD_LIB" ] && command -v python3 >/dev/null 2>&1; then
-        if python3 - "$ICD_LIB" <<'PYEOF'
-import ctypes, sys
-lib = ctypes.CDLL(sys.argv[1])
+if [ -r "$ICD_JSON" ] && command -v python3 >/dev/null 2>&1; then
+    if python3 - "$ICD_JSON" <<'PYEOF'
+import ctypes, json, os, sys
+manifest_path = sys.argv[1]
+with open(manifest_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+lib_path = data.get("ICD", {}).get("library_path", "")
+if not isinstance(lib_path, str) or not lib_path:
+    raise SystemExit("missing ICD.library_path in manifest")
+if os.path.isabs(lib_path):
+    target = lib_path
+elif "/" in lib_path:
+    target = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(manifest_path)), lib_path))
+else:
+    target = lib_path
+print(f"NVIDIA_ICD_LIBRARY_PATH={target}")
+lib = ctypes.CDLL(target)
 if not hasattr(lib, "vk_icdGetInstanceProcAddr"):
     raise SystemExit("missing vk_icdGetInstanceProcAddr symbol")
 PYEOF
-        then
-            ICD_LIB_OK=1
-        fi
+    then
+        ICD_LIB_OK=1
     fi
 fi
 echo "NVIDIA_ICD_LOAD_OK=$ICD_LIB_OK"
@@ -691,11 +825,6 @@ if [ ! -x /usr/bin/vkmark ]; then
 else
     for ws in {vkm_ws_candidates}; do
         VKMARK_CANDIDATE_COUNT=$((VKMARK_CANDIDATE_COUNT + 1))
-        if [ -d /usr/lib/vkmark ] && [ ! -e "/usr/lib/vkmark/${{ws}}.so" ]; then
-            echo "VKMARK_WINSYS_MISSING=$ws"
-            VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
-            continue
-        fi
         echo "VKMARK_TRY_WINSYS=$ws"
         echo "VKMARK_ATTEMPT_BEGIN=$ws"
         /usr/bin/timeout {vkmark_timeout} /usr/bin/vkmark --winsys-dir /usr/lib/vkmark --winsys "$ws"{vkm_extra} > /tmp/vkmark_out.txt 2>&1
@@ -709,13 +838,19 @@ else
             VKMARK_UNSUPPORTED=0
             break
         fi
-        # Classify timeouts (124) and execution/signal failures (>=126) before checking capability diagnostics.
+        # Classify timeouts (124), execution/signal failures (>=126), and plugin load failures
+        # before treating a backend as missing/unsupported.
         if [ "$rc" -eq 124 ] || [ "$rc" -ge 126 ]; then
             VKMARK_HAD_EXEC_ERROR=1
             VKMARK_UNSUPPORTED=0
             break
         fi
-        if grep -qiE "ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|Failed to find usable window system|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
+        if grep -qiE "dlopen|cannot open shared object|undefined symbol|failed to load" /tmp/vkmark_out.txt; then
+            VKMARK_HAD_EXEC_ERROR=1
+            VKMARK_UNSUPPORTED=0
+            break
+        fi
+        if grep -qiE "Failed to find window system|Failed to find usable window system|No such window system|ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
             VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
             continue
         fi
@@ -931,12 +1066,10 @@ def _read_elf_interp(binary: Path) -> str | None:
 
 
 def _copy_into_initramfs_path(fs: Path, guest_abs_path: str, src: Path) -> None:
-    """Copy a host shared library or interpreter into `fs`, routing /lib* under usr/lib."""
+    """Copy a host shared library or ELF interpreter into `fs` at its exact guest path."""
     rel = guest_abs_path.lstrip("/")
-    if rel.startswith("lib64/"):
-        rel = "usr/lib/" + rel[len("lib64/") :]
-    elif rel.startswith("lib/"):
-        rel = "usr/lib/" + rel[len("lib/") :]
+    if not rel:
+        raise ValueError(f"Invalid empty guest path: {guest_abs_path!r}")
     dst = fs / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src.resolve(), dst)
@@ -1048,6 +1181,8 @@ def build_initramfs(
         "etc/vulkan",
         "etc/vulkan/icd.d",
         "etc/modprobe.d",
+        "lib",
+        "lib64",
         "proc",
         "sys",
         "tmp",
@@ -1062,10 +1197,20 @@ def build_initramfs(
     ):
         (fs / d).mkdir(parents=True, exist_ok=True)
 
-    for link_name, target in (("lib", "usr/lib"), ("lib64", "usr/lib"), ("sbin", "usr/bin")):
-        (fs / link_name).symlink_to(target)
+    # Keep /lib and /lib64 as distinct directories outside /usr so pre-boot and post-mount
+    # ELF interpreters remain available at their exact guest paths even after host /usr is
+    # mounted over /usr, while forwarding /lib/modules and /lib/firmware into /usr/lib.
+    (fs / "lib/modules").symlink_to("../usr/lib/modules")
+    (fs / "lib/firmware").symlink_to("../usr/lib/firmware")
+    (fs / "sbin").symlink_to("usr/bin")
 
     _stage_busybox(fs)
+
+    # Ensure standard x86_64 dynamic linker path stays reachable outside /usr for host tools
+    # run after mounting /usr even when busybox itself is static.
+    default_interp = Path("/lib64/ld-linux-x86-64.so.2")
+    if default_interp.is_file() and not (fs / "lib64/ld-linux-x86-64.so.2").exists():
+        _copy_into_initramfs_path(fs, str(default_interp), default_interp)
 
     ld_cache = Path("/etc/ld.so.cache")
     if ld_cache.is_file():
@@ -1407,35 +1552,74 @@ def compute_default_qemu_timeout(
     return max(120, budget)
 
 
-def _pid_is_our_qemu(pid: int, marker: str) -> bool:
+class QemuStillAliveError(RuntimeError):
+    """Raised when the recorded QEMU PID is still alive or unconfirmed dead after SIGKILL."""
+
+    def __init__(self, pid: int, message: str) -> None:
+        super().__init__(message)
+        self.pid = pid
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _inspect_qemu_pid(pid: int, marker: str) -> str:
+    """Return 'match', 'other', 'unreadable', or 'not_found' for `pid`."""
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     try:
         raw = cmdline_path.read_bytes()
     except OSError:
-        return False
+        return "unreadable" if _pid_exists(pid) else "not_found"
+    if not raw:
+        return "unreadable" if _pid_exists(pid) else "not_found"
     text = raw.decode("utf-8", errors="ignore")
-    return ("qemu-system" in text) and (marker in text)
+    if ("qemu-system" in text) and (marker in text):
+        return "match"
+    return "other"
+
+
+def _pid_is_our_qemu(pid: int, marker: str) -> bool:
+    return _inspect_qemu_pid(pid, marker) == "match"
 
 
 def ensure_qemu_exited(pidfile: Path, marker: str, use_sudo: bool, grace_sec: float = 5.0) -> None:
-    """Confirm the QEMU process recorded in `pidfile` has exited, killing it with privileges if needed."""
+    """Confirm the QEMU process recorded in `pidfile` has exited, killing it with privileges if needed.
+
+    Only returns early when the PID no longer exists or has a readable command line belonging to
+    another process; an existing PID with an unreadable `/proc/<pid>/cmdline` (e.g. under hidepid)
+    is handled via the same wait and signal path so the VFIO reservation is never dropped while
+    QEMU may still be running.
+    """
     if not pidfile.is_file():
         return
     try:
         pid = int(pidfile.read_text().strip())
     except (OSError, ValueError):
         return
-    if pid <= 1 or not _pid_is_our_qemu(pid, marker):
+    if pid <= 1:
+        return
+
+    def _needs_wait_or_kill() -> bool:
+        return _inspect_qemu_pid(pid, marker) in ("match", "unreadable")
+
+    if not _needs_wait_or_kill():
         return
 
     deadline = time.monotonic() + grace_sec
     while time.monotonic() < deadline:
-        if not _pid_is_our_qemu(pid, marker):
+        if not _needs_wait_or_kill():
             return
         time.sleep(0.1)
 
     for sig_num in (signal.SIGTERM, signal.SIGKILL):
-        if not _pid_is_our_qemu(pid, marker):
+        if not _needs_wait_or_kill():
             return
         if use_sudo and os.geteuid() != 0:
             sh(["sudo", "-n", "kill", f"-{int(sig_num)}", str(pid)], check=False, timeout=10)
@@ -1448,12 +1632,16 @@ def ensure_qemu_exited(pidfile: Path, marker: str, use_sudo: bool, grace_sec: fl
                 sh(["sudo", "-n", "kill", f"-{int(sig_num)}", str(pid)], check=False, timeout=10)
         wait_until = time.monotonic() + 3.0
         while time.monotonic() < wait_until:
-            if not _pid_is_our_qemu(pid, marker):
+            if not _needs_wait_or_kill():
                 return
             time.sleep(0.1)
 
-    if _pid_is_our_qemu(pid, marker):
-        raise RuntimeError(f"QEMU PID {pid} is still alive after SIGKILL; refusing to release VFIO lock")
+    state = _inspect_qemu_pid(pid, marker)
+    if state in ("match", "unreadable"):
+        raise QemuStillAliveError(
+            pid,
+            f"QEMU PID {pid} is still alive (state={state}) after SIGKILL; retaining VFIO lock",
+        )
 
 
 def build_qemu_supervisor_cmd(
@@ -1645,9 +1833,10 @@ def main() -> int:
 
     with contextlib.ExitStack() as stack:
         need_sudo = args.sudo
+        vfio_reservation: VfioGroupReservation | None = None
         if args.vfio_bdf:
             group_num = resolve_vfio_group(args.vfio_bdf)
-            stack.enter_context(acquire_vfio_group_lock(group_num))
+            vfio_reservation = stack.enter_context(acquire_vfio_group_lock(group_num))
             ensure_vfio_bound(args.vfio_bdf, allow_bind=args.bind_vfio)
             vfio_dev = Path(f"/dev/vfio/{group_num}")
             if not os.access(vfio_dev, os.R_OK | os.W_OK):
@@ -1726,7 +1915,12 @@ def main() -> int:
             serial = stdout + stderr
             qemu_rc = None
         finally:
-            ensure_qemu_exited(pidfile, marker=str(initramfs_path), use_sudo=need_sudo)
+            try:
+                ensure_qemu_exited(pidfile, marker=str(initramfs_path), use_sudo=need_sudo)
+            except QemuStillAliveError as exc:
+                if vfio_reservation is not None:
+                    vfio_reservation.transfer_to_supervisor(exc.pid, str(initramfs_path))
+                raise
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.parent.mkdir(parents=True, exist_ok=True)
