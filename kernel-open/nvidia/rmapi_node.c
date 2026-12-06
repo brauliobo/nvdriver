@@ -3516,73 +3516,121 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token)
 }
 
 struct nv_rs_dma_sync_ctx {
-    u64 start_pg;
-    u64 end_pg;
+    u64 offset;
+    u64 length;
     u32 gpu_id;
     bool filter_gpu;
     enum dma_data_direction dir;
 };
 
-static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
+static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
+                                 const struct nv_rs_dma_sync_ctx *ctx,
+                                 bool for_device)
 {
-    struct nv_rs_rmapi_dma_map *dm = dm_ptr;
-    struct nv_rs_dma_sync_ctx *ctx = ctx_ptr;
-    u64 end = ctx->end_pg < dm->count ? ctx->end_pg : (dm->count ? dm->count - 1 : 0);
-    u64 i;
-    if (dm->coherent)
+    u64 req_start = ctx->offset;
+    u64 req_end;
+
+    if (dm->coherent || !ctx->length)
         return;
     if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
         return;
-    if (dm->sg_mapped) {
-        dma_sync_sgtable_for_cpu(dm->dev, &dm->sgt, ctx->dir);
+    if (ctx->length > U64_MAX - req_start)
         return;
-    }
-    if (dm->map_bytes) {
-        if (dm->count && dm->encoded[0]) {
-            dma_sync_single_for_cpu(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
-                                    (size_t)dm->map_bytes, ctx->dir);
+    req_end = req_start + ctx->length;
+
+    if (dm->sg_mapped) {
+        struct scatterlist *sg;
+        unsigned int i;
+        u64 seg_off = 0;
+
+        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+            u64 seg_len = sg_dma_len(sg);
+            u64 seg_end = seg_off + seg_len;
+
+            if (seg_off >= req_end)
+                break;
+            if (seg_end > req_start) {
+                u64 ov_start = seg_off > req_start ? seg_off : req_start;
+                u64 ov_end = seg_end < req_end ? seg_end : req_end;
+                u64 seg_rel_off = ov_start - seg_off;
+                size_t chunk_len = (size_t)(ov_end - ov_start);
+                dma_addr_t addr = sg_dma_address(sg) + (dma_addr_t)seg_rel_off;
+
+                if (for_device)
+                    dma_sync_single_for_device(dm->dev, addr, chunk_len, ctx->dir);
+                else
+                    dma_sync_single_for_cpu(dm->dev, addr, chunk_len, ctx->dir);
+            }
+            seg_off = seg_end;
         }
         return;
     }
-    if (!dm->count || ctx->start_pg >= dm->count)
+    if (dm->map_bytes) {
+        if (dm->count && dm->encoded[0] && req_start < dm->map_bytes) {
+            u64 ov_end = req_end < dm->map_bytes ? req_end : dm->map_bytes;
+            dma_addr_t addr = (dma_addr_t)(dm->encoded[0] - 1) + (dma_addr_t)req_start;
+            size_t chunk_len = (size_t)(ov_end - req_start);
+
+            if (for_device)
+                dma_sync_single_for_device(dm->dev, addr, chunk_len, ctx->dir);
+            else
+                dma_sync_single_for_cpu(dm->dev, addr, chunk_len, ctx->dir);
+        }
         return;
-    for (i = ctx->start_pg; i <= end; i++) {
-        if (dm->encoded[i]) {
-            dma_sync_single_for_cpu(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                                    PAGE_SIZE, ctx->dir);
+    }
+    if (dm->contiguous) {
+        u64 total_bytes = dm->count << PAGE_SHIFT;
+
+        if (dm->count && dm->encoded[0] && req_start < total_bytes) {
+            u64 ov_end = req_end < total_bytes ? req_end : total_bytes;
+            dma_addr_t addr = (dma_addr_t)(dm->encoded[0] - 1) + (dma_addr_t)req_start;
+            size_t chunk_len = (size_t)(ov_end - req_start);
+
+            if (for_device)
+                dma_sync_single_for_device(dm->dev, addr, chunk_len, ctx->dir);
+            else
+                dma_sync_single_for_cpu(dm->dev, addr, chunk_len, ctx->dir);
+        }
+        return;
+    }
+    if (!dm->count)
+        return;
+    {
+        u64 start_pg = req_start >> PAGE_SHIFT;
+        u64 end_pg = (req_end - 1) >> PAGE_SHIFT;
+        u64 p;
+
+        if (start_pg >= dm->count)
+            return;
+        if (end_pg >= dm->count)
+            end_pg = dm->count - 1;
+        for (p = start_pg; p <= end_pg; p++) {
+            if (dm->encoded[p]) {
+                u64 page_base = p << PAGE_SHIFT;
+                u64 ov_start = req_start > page_base ? req_start : page_base;
+                u64 page_end = page_base + PAGE_SIZE;
+                u64 ov_end = req_end < page_end ? req_end : page_end;
+                u64 in_page_off = ov_start - page_base;
+                size_t chunk_len = (size_t)(ov_end - ov_start);
+                dma_addr_t addr = (dma_addr_t)(dm->encoded[p] - 1) + (dma_addr_t)in_page_off;
+
+                if (for_device)
+                    dma_sync_single_for_device(dm->dev, addr, chunk_len, ctx->dir);
+                else
+                    dma_sync_single_for_cpu(dm->dev, addr, chunk_len, ctx->dir);
+            }
         }
     }
 }
 
+static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
+{
+    nv_rs_dma_sync_range(dm_ptr, ctx_ptr, false);
+}
+
 static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
 {
-    struct nv_rs_rmapi_dma_map *dm = dm_ptr;
-    struct nv_rs_dma_sync_ctx *ctx = ctx_ptr;
-    u64 end = ctx->end_pg < dm->count ? ctx->end_pg : (dm->count ? dm->count - 1 : 0);
-    u64 i;
-    if (dm->coherent)
-        return;
-    if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
-        return;
-    if (dm->sg_mapped) {
-        dma_sync_sgtable_for_device(dm->dev, &dm->sgt, ctx->dir);
-        return;
-    }
-    if (dm->map_bytes) {
-        if (dm->count && dm->encoded[0]) {
-            dma_sync_single_for_device(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
-                                       (size_t)dm->map_bytes, ctx->dir);
-        }
-        return;
-    }
-    if (!dm->count || ctx->start_pg >= dm->count)
-        return;
-    for (i = ctx->start_pg; i <= end; i++) {
-        if (dm->encoded[i]) {
-            dma_sync_single_for_device(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                                       PAGE_SIZE, ctx->dir);
-        }
-    }
+    nv_rs_dma_sync_range(dm_ptr, ctx_ptr, true);
 }
 
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
@@ -3610,8 +3658,8 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
             }
             if (!rc && length > 0) {
                 struct nv_rs_dma_sync_ctx sync_ctx = {
-                    .start_pg = offset >> PAGE_SHIFT,
-                    .end_pg = (offset + length - 1) >> PAGE_SHIFT,
+                    .offset = offset,
+                    .length = (u64)length,
                     .gpu_id = gpu_id,
                     .filter_gpu = true,
                     .dir = DMA_BIDIRECTIONAL,
@@ -3663,11 +3711,11 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
             }
             if (!rc && length > 0) {
                 struct nv_rs_dma_sync_ctx sync_ctx = {
-                    .start_pg = offset >> PAGE_SHIFT,
-                    .end_pg = (offset + length - 1) >> PAGE_SHIFT,
+                    .offset = offset,
+                    .length = (u64)length,
                     .gpu_id = gpu_id,
                     .filter_gpu = true,
-                    .dir = DMA_FROM_DEVICE,
+                    .dir = DMA_BIDIRECTIONAL,
                 };
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
                 memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
@@ -6763,7 +6811,9 @@ int nv_rs_rmapi_node_init(void)
         } else if (nv_rs_runtime_engines()) {
             /* Claim standard major 195 when stock nvidia.ko is not loaded so NVML/Vulkan
              * userspace sees native device numbers; skip silently on -EBUSY to preserve
-             * Dual-GPU coexistence when stock nvidia.ko owns major 195. */
+             * Dual-GPU coexistence when stock nvidia.ko owns major 195. Roll back the
+             * control cdev if the GPU range cannot also be registered so we never leave
+             * a split major-195 namespace. */
             if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1, "nvidiactl") == 0) {
                 cdev_init(&nv_rs_rmapi_ctl_cdev, &nv_rs_rmapi_operations);
                 nv_rs_rmapi_ctl_cdev.owner = THIS_MODULE;
@@ -6773,17 +6823,24 @@ int nv_rs_rmapi_node_init(void)
                     unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                 }
             }
-            if (nv_rs_chrdev_ctl_registered &&
-                register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS, "nvidia") == 0) {
-                cdev_init(&nv_rs_rmapi_gpu_cdev, &nv_rs_rmapi_gpu_cdev_operations);
-                nv_rs_rmapi_gpu_cdev.owner = THIS_MODULE;
-                if (cdev_add(&nv_rs_rmapi_gpu_cdev, MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS) == 0) {
-                    nv_rs_chrdev_gpu_registered = true;
-                } else {
-                    unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
+            if (nv_rs_chrdev_ctl_registered) {
+                if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS, "nvidia") == 0) {
+                    cdev_init(&nv_rs_rmapi_gpu_cdev, &nv_rs_rmapi_gpu_cdev_operations);
+                    nv_rs_rmapi_gpu_cdev.owner = THIS_MODULE;
+                    if (cdev_add(&nv_rs_rmapi_gpu_cdev, MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS) == 0) {
+                        nv_rs_chrdev_gpu_registered = true;
+                    } else {
+                        unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
+                    }
+                }
+                if (!nv_rs_chrdev_gpu_registered) {
+                    cdev_del(&nv_rs_rmapi_ctl_cdev);
+                    unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
+                    nv_rs_chrdev_ctl_registered = false;
                 }
             }
-            if (nv_rs_chrdev_ctl_registered && THIS_MODULE->mkobj.kobj.parent) {
+            if (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered &&
+                THIS_MODULE->mkobj.kobj.parent) {
                 if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
                                              &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
                     nv_rs_sysfs_nvidia_linked = true;

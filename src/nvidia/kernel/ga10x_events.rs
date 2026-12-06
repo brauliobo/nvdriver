@@ -22,7 +22,7 @@
 //! past the thread's tries, a deferred work item (rmapi_node.c `nv_rs_rmapi_engine_events_later`) posts what is
 //! still pending once the lock is free ([`retry`]), so delivery never waits for another interrupt.
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
@@ -1003,13 +1003,18 @@ pub(crate) fn retry(
             modeset_n += 1;
         }
     });
-    for cell in GSP_EVENTS.0.iter() {
-        let e = unsafe { &*cell.get() };
-        if e.on.load(Ordering::Acquire) {
-            let p = e.pending.swap(0, Ordering::AcqRel);
+    for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
+        if GSP_EVENT_STATE[idx].load(Ordering::Acquire) != GSP_SLOT_ACTIVE {
+            continue;
+        }
+        let ptr = cell.get();
+        let on = unsafe { &*core::ptr::addr_of!((*ptr).on) };
+        if on.load(Ordering::Acquire) {
+            let gpu = unsafe { &*core::ptr::addr_of!((*ptr).gpu) }.load(Ordering::Acquire);
+            let p = unsafe { &*core::ptr::addr_of!((*ptr).pending) }.swap(0, Ordering::AcqRel);
             if p != 0 {
-                post_now(e.gpu.load(Ordering::Relaxed), p);
-                e.posts.fetch_add(1, Ordering::Relaxed);
+                post_now(gpu, p);
+                unsafe { &*core::ptr::addr_of!((*ptr).posts) }.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1079,7 +1084,14 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
 });
+const GSP_SLOT_FREE: u8 = 0;
+const GSP_SLOT_INIT: u8 = 1;
+const GSP_SLOT_ACTIVE: u8 = 2;
+const GSP_SLOT_STOPPING: u8 = 3;
+
 static GSP_EVENTS: GspEventsTable = GspEventsTable([GSP_EVENT_EMPTY; MAX_GSP_EVENT_SLOTS]);
+static GSP_EVENT_STATE: [AtomicU8; MAX_GSP_EVENT_SLOTS] =
+    [const { AtomicU8::new(GSP_SLOT_FREE) }; MAX_GSP_EVENT_SLOTS];
 
 /// Prepares and arms non-stall GR0/CE MSI delivery for a live `gsp_bringup` session
 /// using the `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`) reply.
@@ -1095,9 +1107,16 @@ pub(crate) fn setup_and_arm_gsp(
         return Err(ENODEV);
     }
     let mut slot_idx = None;
-    for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
-        let e = unsafe { &*cell.get() };
-        if e.irq.load(Ordering::Acquire).is_null() && !e.on.load(Ordering::Acquire) {
+    for (idx, state) in GSP_EVENT_STATE.iter().enumerate() {
+        if state
+            .compare_exchange(
+                GSP_SLOT_FREE,
+                GSP_SLOT_INIT,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
             slot_idx = Some(idx);
             break;
         }
@@ -1105,83 +1124,105 @@ pub(crate) fn setup_and_arm_gsp(
     let Some(idx) = slot_idx else {
         return Err(EINVAL);
     };
-    let e = unsafe { &mut *GSP_EVENTS.0[idx].get() };
-    e.pci = pci;
-    e.pending.store(0, Ordering::Release);
-    e.irqs.store(0, Ordering::Relaxed);
-    e.posts.store(0, Ordering::Relaxed);
-    e.busy.store(0, Ordering::Relaxed);
-    for s in e.seen.iter() {
-        s.store(0, Ordering::Relaxed);
-    }
-    for v in e.vec.iter_mut() {
-        *v = u32::MAX;
-    }
-    let n = fw::rd32(table_bytes, 0).unwrap_or(0).min(128) as usize;
-    for i in 0..n {
-        let r = 4 + 16 * i;
-        if r + 16 > table_bytes.len() {
-            break;
+    let ptr = GSP_EVENTS.0[idx].get();
+    let nleaf = {
+        // Exclusive access while slot is in `GSP_SLOT_INIT` (`retry` and `stop_gsp_slot`
+        // ignore non-ACTIVE slots, and no IRQ handler has been registered yet).
+        let e = unsafe { &mut *ptr };
+        e.pci = pci;
+        e.on.store(false, Ordering::Release);
+        e.armed.store(false, Ordering::Release);
+        e.pending.store(0, Ordering::Release);
+        e.irqs.store(0, Ordering::Relaxed);
+        e.posts.store(0, Ordering::Relaxed);
+        e.busy.store(0, Ordering::Relaxed);
+        for s in e.seen.iter() {
+            s.store(0, Ordering::Relaxed);
         }
-        let idx_eng = fw::rd16(table_bytes, r).unwrap_or(0);
-        let nonstall = fw::rd32(table_bytes, r + 12).unwrap_or(u32::MAX);
-        let slot = match idx_eng {
-            84 => 0,
-            15..=24 => 1 + usize::from(idx_eng - 15),
-            _ => continue,
-        };
-        if nonstall != u32::MAX && nonstall < 32 * 64 {
-            e.vec[slot] = nonstall;
+        for v in e.vec.iter_mut() {
+            *v = u32::MAX;
         }
-    }
-    e.nleaf = 0;
-    for slot in 0..SLOTS {
-        let v = e.vec[slot];
-        if v == u32::MAX {
-            continue;
+        let n = fw::rd32(table_bytes, 0).unwrap_or(0).min(128) as usize;
+        for i in 0..n {
+            let r = 4 + 16 * i;
+            if r + 16 > table_bytes.len() {
+                break;
+            }
+            let idx_eng = fw::rd16(table_bytes, r).unwrap_or(0);
+            let nonstall = fw::rd32(table_bytes, r + 12).unwrap_or(u32::MAX);
+            let slot = match idx_eng {
+                84 => 0,
+                15..=24 => 1 + usize::from(idx_eng - 15),
+                _ => continue,
+            };
+            if nonstall != u32::MAX && nonstall < 32 * 64 {
+                e.vec[slot] = nonstall;
+            }
         }
-        if !e.leaf[..e.nleaf].contains(&(v / 32)) {
-            e.leaf[e.nleaf] = v / 32;
-            e.nleaf += 1;
+        e.nleaf = 0;
+        for slot in 0..SLOTS {
+            let v = e.vec[slot];
+            if v == u32::MAX {
+                continue;
+            }
+            if !e.leaf[..e.nleaf].contains(&(v / 32)) {
+                e.leaf[e.nleaf] = v / 32;
+                e.nleaf += 1;
+            }
         }
-    }
-    e.top = 0;
-    for &leaf in e.leaf[..e.nleaf].iter() {
-        e.top |= 1 << (leaf / 2);
-    }
-    ga10x_gsp::note(
-        pci,
-        b"events: GR0, CE2, CE3 non-stall vectors, leaf registers\0",
-        u64::from(e.vec[0]),
-        u64::from(e.vec[3]),
-        u64::from(e.vec[4]),
-        e.nleaf as u64,
-    );
-    if e.nleaf == 0 {
-        e.pci = core::ptr::null_mut();
+        e.top = 0;
+        for &leaf in e.leaf[..e.nleaf].iter() {
+            e.top |= 1 << (leaf / 2);
+        }
+        ga10x_gsp::note(
+            pci,
+            b"events: GR0, CE2, CE3 non-stall vectors, leaf registers\0",
+            u64::from(e.vec[0]),
+            u64::from(e.vec[3]),
+            u64::from(e.vec[4]),
+            e.nleaf as u64,
+        );
+        if e.nleaf == 0 {
+            e.pci = core::ptr::null_mut();
+        }
+        e.nleaf
+    };
+    if nleaf == 0 {
+        GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE, Ordering::Release);
         return Err(ENODEV);
     }
     let mut irq = core::ptr::null_mut();
-    let ctx = (e as *mut Events).cast::<c_void>();
+    let ctx = ptr.cast::<c_void>();
     let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GA10X_OPS, ctx, &mut irq) };
     if rc != 0 {
-        e.pci = core::ptr::null_mut();
+        unsafe { (*ptr).pci = core::ptr::null_mut() };
+        GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE, Ordering::Release);
         return Err(rc);
     }
+    let e = unsafe { &*ptr };
     e.irq.store(irq, Ordering::Release);
-    e.gpu.store(gpu_id, Ordering::Relaxed);
+    e.gpu.store(gpu_id, Ordering::Release);
     e.on.store(true, Ordering::Release);
     let arm_rc = unsafe { nv_rs_irq_arm(irq) };
     if arm_rc != 0 {
         e.on.store(false, Ordering::Release);
+        e.pending.store(0, Ordering::Release);
         let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !old.is_null() {
-            unsafe { nv_rs_irq_close(old) };
+        let mut closed = true;
+        if !old.is_null() && unsafe { nv_rs_irq_close(old) } != 0 {
+            e.irq.store(old, Ordering::Release);
+            closed = false;
         }
-        e.pci = core::ptr::null_mut();
+        if closed {
+            unsafe { (*ptr).pci = core::ptr::null_mut() };
+            GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE, Ordering::Release);
+        } else {
+            GSP_EVENT_STATE[idx].store(GSP_SLOT_STOPPING, Ordering::Release);
+        }
         return Err(arm_rc);
     }
     e.armed.store(true, Ordering::Release);
+    GSP_EVENT_STATE[idx].store(GSP_SLOT_ACTIVE, Ordering::Release);
     ga10x_gsp::note(
         pci,
         b"events: on (rc, GPU, TOP_EN)\0",
@@ -1200,13 +1241,39 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
     if slot_idx >= MAX_GSP_EVENT_SLOTS {
         return;
     }
-    let e = unsafe { &mut *GSP_EVENTS.0[slot_idx].get() };
+    if GSP_EVENT_STATE[slot_idx]
+        .compare_exchange(
+            GSP_SLOT_ACTIVE,
+            GSP_SLOT_STOPPING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let ptr = GSP_EVENTS.0[slot_idx].get();
+    let e = unsafe { &*ptr };
     e.on.store(false, Ordering::Release);
     e.pending.store(0, Ordering::Release);
+    let mut closed = true;
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
-        unsafe { nv_rs_irq_close(irq) };
-        if !e.pci.is_null() {
+        let close_rc = unsafe { nv_rs_irq_close(irq) };
+        if close_rc != 0 {
+            e.irq.store(irq, Ordering::Release);
+            closed = false;
+            if !e.pci.is_null() {
+                ga10x_gsp::note(
+                    e.pci,
+                    b"events: irq close failed (rc, GPU)\0",
+                    close_rc as u64,
+                    u64::from(e.gpu.load(Ordering::Relaxed)),
+                    0,
+                    0,
+                );
+            }
+        } else if !e.pci.is_null() {
             ga10x_gsp::note(
                 e.pci,
                 b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
@@ -1217,8 +1284,13 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
             );
         }
     }
-    e.armed.store(false, Ordering::Release);
-    e.pci = core::ptr::null_mut();
+    if closed {
+        e.armed.store(false, Ordering::Release);
+        unsafe { (*ptr).pci = core::ptr::null_mut() };
+        GSP_EVENT_STATE[slot_idx].store(GSP_SLOT_FREE, Ordering::Release);
+    } else {
+        GSP_EVENT_STATE[slot_idx].store(GSP_SLOT_ACTIVE, Ordering::Release);
+    }
 }
 
 /// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.
