@@ -374,6 +374,14 @@ impl StaleReplyRecord {
     }
 }
 
+/// Firmware queue protocol established on `SysmemGspQueue` TX/RX rings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsgqProtocol {
+    None,
+    R580,
+    R620,
+}
+
 /// Live sysmem-backed GSP-RM message queue supporting BOTH R620 (`msgq` v2.0 + MCTP+NVDM)
 /// and R580 (`SWAP_RX` = 1) protocols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +395,8 @@ pub struct SysmemGspQueue {
     pub statq_swap_rx: bool,
     pub statq_linked: bool,
     pub cmdq_inited: bool,
+    cmdq_proto: MsgqProtocol,
+    statq_proto: MsgqProtocol,
     pub tx_write_ptr: u32,
     pub tx_read_ptr: u32,
     pub rx_write_ptr: u32,
@@ -398,7 +408,8 @@ pub struct SysmemGspQueue {
     pub rx_broken: bool,
     stale_requests: [StaleReplyRecord; MAX_SYSMEM_STALE_REQUESTS],
     stale_next: usize,
-    evicted_cont_seq: Option<u32>,
+    evicted_cont_seqs: [Option<u32>; MAX_SYSMEM_STALE_REQUESTS],
+    evicted_cont_next: usize,
 }
 
 impl SysmemGspQueue {
@@ -413,6 +424,8 @@ impl SysmemGspQueue {
             statq_swap_rx: true,
             statq_linked: false,
             cmdq_inited: false,
+            cmdq_proto: MsgqProtocol::None,
+            statq_proto: MsgqProtocol::None,
             tx_write_ptr: 0,
             tx_read_ptr: 0,
             rx_write_ptr: 0,
@@ -424,17 +437,43 @@ impl SysmemGspQueue {
             rx_broken: false,
             stale_requests: [const { StaleReplyRecord::empty() }; MAX_SYSMEM_STALE_REQUESTS],
             stale_next: 0,
-            evicted_cont_seq: None,
+            evicted_cont_seqs: [None; MAX_SYSMEM_STALE_REQUESTS],
+            evicted_cont_next: 0,
         }
     }
 
     pub fn reset_stale_replies(&mut self) {
         self.stale_next = 0;
-        self.evicted_cont_seq = None;
+        self.evicted_cont_next = 0;
         let mut i = 0usize;
         while i < MAX_SYSMEM_STALE_REQUESTS {
             self.stale_requests[i] = StaleReplyRecord::empty();
+            self.evicted_cont_seqs[i] = None;
             i += 1;
+        }
+    }
+
+    fn push_evicted_cont_seq(&mut self, seq: u32) {
+        for slot in self.evicted_cont_seqs.iter() {
+            if *slot == Some(seq) {
+                return;
+            }
+        }
+        for slot in self.evicted_cont_seqs.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(seq);
+                return;
+            }
+        }
+        let idx = self.evicted_cont_next % MAX_SYSMEM_STALE_REQUESTS;
+        self.evicted_cont_seqs[idx] = Some(seq);
+        self.evicted_cont_next = idx.wrapping_add(1) % MAX_SYSMEM_STALE_REQUESTS;
+    }
+
+    fn clear_evicted_cont_seqs(&mut self) {
+        self.evicted_cont_next = 0;
+        for slot in self.evicted_cont_seqs.iter_mut() {
+            *slot = None;
         }
     }
 
@@ -465,7 +504,7 @@ impl SysmemGspQueue {
         let idx = chosen.unwrap_or(self.stale_next % MAX_SYSMEM_STALE_REQUESTS);
         let prev = self.stale_requests[idx];
         if prev.active && prev.awaiting_cont {
-            self.evicted_cont_seq = Some(prev.next_cont_seq);
+            self.push_evicted_cont_seq(prev.next_cont_seq);
         }
         self.stale_requests[idx] = StaleReplyRecord {
             active: true,
@@ -485,9 +524,11 @@ impl SysmemGspQueue {
                     return true;
                 }
             }
-            if self.evicted_cont_seq == Some(rpc.sequence) {
-                self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
-                return true;
+            for slot in self.evicted_cont_seqs.iter_mut() {
+                if *slot == Some(rpc.sequence) {
+                    *slot = Some(rpc.sequence.wrapping_add(1));
+                    return true;
+                }
             }
             return false;
         }
@@ -504,16 +545,17 @@ impl SysmemGspQueue {
             {
                 s.awaiting_cont = true;
                 s.next_cont_seq = s.start_seq.wrapping_add(1);
-                self.evicted_cont_seq = None;
+                self.clear_evicted_cont_seqs();
                 return true;
             }
         }
         let behind = current_start_seq.wrapping_sub(rpc.sequence);
         if behind != 0 && behind < 0x8000_0000 {
-            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+            self.clear_evicted_cont_seqs();
+            self.push_evicted_cont_seq(rpc.sequence.wrapping_add(1));
             return true;
         }
-        self.evicted_cont_seq = None;
+        self.clear_evicted_cont_seqs();
         false
     }
 
@@ -564,6 +606,8 @@ impl SysmemGspQueue {
         self.statq_linked = false;
         self.statq_swap_rx = false;
         self.cmdq_inited = true;
+        self.cmdq_proto = MsgqProtocol::R620;
+        self.statq_proto = MsgqProtocol::None;
         self.tx_broken = false;
         self.rx_broken = false;
         self.reset_stale_replies();
@@ -582,7 +626,11 @@ impl SysmemGspQueue {
             return Err(NvStatus(0x2f));
         }
         if self.statq_linked {
-            return Ok(true);
+            return if self.statq_proto == MsgqProtocol::R620 {
+                Ok(true)
+            } else {
+                Err(NvStatus(0x40))
+            };
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -612,6 +660,7 @@ impl SysmemGspQueue {
         self.statq_entry_off = entry_off;
         self.statq_swap_rx = false;
         self.statq_linked = true;
+        self.statq_proto = MsgqProtocol::R620;
         self.rx_read_ptr = 0;
         self.rx_write_ptr = 0;
         Ok(true)
@@ -761,7 +810,11 @@ impl SysmemGspQueue {
         nvdm_payload: &[u8],
         mut sync_write_range: impl FnMut(usize, usize),
     ) -> Result<(), (NvStatus, bool)> {
-        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited
+            || self.cmdq_proto != MsgqProtocol::R620
+            || self.tx_broken
+            || self.rx_broken
+        {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
@@ -1006,7 +1059,11 @@ impl SysmemGspQueue {
         max_rpc_bytes: usize,
         mut sync_write_range: impl FnMut(usize, usize),
     ) -> Result<(u32, u32), (NvStatus, bool)> {
-        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited
+            || self.cmdq_proto != MsgqProtocol::R620
+            || self.tx_broken
+            || self.rx_broken
+        {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
@@ -1183,6 +1240,9 @@ impl SysmemGspQueue {
         if !self.statq_linked || self.statq_count == 0 {
             return Ok(None);
         }
+        if self.statq_proto != MsgqProtocol::R620 {
+            return Err(NvStatus(0x40));
+        }
         if self.rx_broken {
             return Err(NvStatus(0x2f));
         }
@@ -1332,6 +1392,8 @@ impl SysmemGspQueue {
         self.statq_linked = false;
         self.statq_swap_rx = true;
         self.cmdq_inited = true;
+        self.cmdq_proto = MsgqProtocol::R580;
+        self.statq_proto = MsgqProtocol::None;
         self.tx_broken = false;
         self.rx_broken = false;
         self.reset_stale_replies();
@@ -1343,7 +1405,11 @@ impl SysmemGspQueue {
             return Err(NvStatus(0x2f));
         }
         if self.statq_linked {
-            return Ok(true);
+            return if self.statq_proto == MsgqProtocol::R580 {
+                Ok(true)
+            } else {
+                Err(NvStatus(0x40))
+            };
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1376,6 +1442,7 @@ impl SysmemGspQueue {
         };
         self.statq_swap_rx = (flags & MSGQ_FLAGS_SWAP_RX) != 0;
         self.statq_linked = true;
+        self.statq_proto = MsgqProtocol::R580;
         Ok(true)
     }
 
@@ -1407,7 +1474,11 @@ impl SysmemGspQueue {
         mut ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
         mut sync_write: impl FnMut(),
     ) -> Result<u32, (NvStatus, bool)> {
-        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited
+            || self.cmdq_proto != MsgqProtocol::R580
+            || self.tx_broken
+            || self.rx_broken
+        {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
@@ -1480,7 +1551,11 @@ impl SysmemGspQueue {
         mut ring_doorbell: impl FnMut() -> Result<(), NvStatus>,
         mut sync_write: impl FnMut(),
     ) -> Result<(u32, u32), (NvStatus, bool)> {
-        if !self.cmdq_inited || self.tx_broken || self.rx_broken {
+        if !self.cmdq_inited
+            || self.cmdq_proto != MsgqProtocol::R580
+            || self.tx_broken
+            || self.rx_broken
+        {
             return Err((NvStatus(0x40), false));
         }
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
@@ -1566,6 +1641,9 @@ impl SysmemGspQueue {
     ) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
         if !self.statq_linked || self.statq_count == 0 {
             return Ok(None);
+        }
+        if self.statq_proto != MsgqProtocol::R580 {
+            return Err(NvStatus(0x40));
         }
         if self.rx_broken {
             return Err(NvStatus(0x2f));
