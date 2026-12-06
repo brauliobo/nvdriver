@@ -2107,11 +2107,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 this.classes.memory.rollback_dma_va(slot, prev);
             }
         };
-        let clear_va_table = |this: &mut Self| {
-            if let Some((slot, _)) = plan.dma_va_slot {
-                this.classes.memory.rollback_dma_va(slot, None);
-            }
-        };
+        let rollback_va_table_after_pending =
+            |this: &mut Self, superseded: Option<&crate::rmapi::gpu::DmaMapRecord>| {
+                if let Some((slot, prev)) = plan.dma_va_slot {
+                    // Discard `prev` only when it represents the live record just moved to
+                    // `pending_cleanup`; if `prev` belongs to a different mapping (e.g. another
+                    // GPU at the same `(client, space=0, base)`), restore it so that GPU's
+                    // VA-table entry stays intact.
+                    let restore = prev.filter(|p| {
+                        !superseded.is_some_and(|old| {
+                            p.client == old.client
+                                && p.dma == old.dma
+                                && p.memory == old.memory
+                                && p.base == old.va
+                                && p.mapped_size == old.size
+                        })
+                    });
+                    this.classes.memory.rollback_dma_va(slot, restore);
+                }
+            };
         let st = match self.map_dma_backing_to_engine(engine, plan) {
             Ok(st) => st,
             Err(early) => return early,
@@ -2139,15 +2153,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         hw_mapped: engine.has_engine(),
                         dma_sparse: plan.dma_sparse,
                     }) {
-                    Ok(Some((old_gpu, old_size, old_backing))) => {
-                        Self::unpin_and_release_backing_raw(
-                            &mut self.classes,
-                            os,
-                            engine,
-                            old_gpu,
-                            old_size,
-                            old_backing,
-                        );
+                    Ok(Some(old)) => {
+                        if let Some(old_backing) = old.phys_backing {
+                            Self::unpin_and_release_backing_raw(
+                                &mut self.classes,
+                                os,
+                                engine,
+                                old.phys_gpu,
+                                old.phys_size,
+                                old_backing,
+                            );
+                        }
                     }
                     Ok(None) => {}
                     Err(rec_st) => {
@@ -2191,37 +2207,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         } else {
                             self.classes
                                 .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                            if let Ok(Some((old_gpu, old_size, old_backing))) = self
-                                .classes
-                                .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                    client: 0,
-                                    dma: 0,
-                                    memory: 0,
-                                    resolved_mem: 0,
-                                    gpu: plan.gpu,
-                                    space_pdb: plan.space_pdb,
-                                    space_id: plan.space_id,
-                                    va: plan.va_aligned,
-                                    size: plan.map_len_aligned,
-                                    phys_gpu: plan.phys_gpu,
-                                    phys_size: plan.size,
-                                    phys_backing: Some(backing),
-                                    pending_cleanup: true,
-                                    hw_mapped: engine.has_engine(),
-                                    dma_sparse: plan.dma_sparse,
-                                })
+                            if let Ok(Some(old)) =
+                                self.classes
+                                    .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
+                                        client: 0,
+                                        dma: 0,
+                                        memory: 0,
+                                        resolved_mem: 0,
+                                        gpu: plan.gpu,
+                                        space_pdb: plan.space_pdb,
+                                        space_id: plan.space_id,
+                                        va: plan.va_aligned,
+                                        size: plan.map_len_aligned,
+                                        phys_gpu: plan.phys_gpu,
+                                        phys_size: plan.size,
+                                        phys_backing: Some(backing),
+                                        pending_cleanup: true,
+                                        hw_mapped: engine.has_engine(),
+                                        dma_sparse: plan.dma_sparse,
+                                    })
                             {
-                                clear_va_table(self);
-                                Self::unpin_and_release_backing_raw(
-                                    &mut self.classes,
-                                    os,
-                                    engine,
-                                    old_gpu,
-                                    old_size,
-                                    old_backing,
-                                );
+                                rollback_va_table_after_pending(self, Some(&old));
+                                if let Some(old_backing) = old.phys_backing {
+                                    Self::unpin_and_release_backing_raw(
+                                        &mut self.classes,
+                                        os,
+                                        engine,
+                                        old.phys_gpu,
+                                        old.phys_size,
+                                        old_backing,
+                                    );
+                                }
                             } else {
-                                rollback_va_table(self);
+                                rollback_va_table_after_pending(self, None);
                             }
                             return undo;
                         }
@@ -2233,7 +2251,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if engine.take_last_map_unconfirmed(plan.gpu) {
                     self.classes
                         .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                    if let Ok(Some((old_gpu, old_size, old_backing))) =
+                    if let Ok(Some(old)) =
                         self.classes
                             .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
                                 client: 0,
@@ -2253,17 +2271,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 dma_sparse: plan.dma_sparse,
                             })
                     {
-                        clear_va_table(self);
-                        Self::unpin_and_release_backing_raw(
-                            &mut self.classes,
-                            os,
-                            engine,
-                            old_gpu,
-                            old_size,
-                            old_backing,
-                        );
+                        rollback_va_table_after_pending(self, Some(&old));
+                        if let Some(old_backing) = old.phys_backing {
+                            Self::unpin_and_release_backing_raw(
+                                &mut self.classes,
+                                os,
+                                engine,
+                                old.phys_gpu,
+                                old.phys_size,
+                                old_backing,
+                            );
+                        }
                     } else {
-                        clear_va_table(self);
+                        rollback_va_table_after_pending(self, None);
                     }
                 } else {
                     rollback_va_table(self);

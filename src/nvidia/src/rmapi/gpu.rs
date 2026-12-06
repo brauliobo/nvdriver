@@ -6146,10 +6146,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     #[inline(never)]
-    pub fn record_dma_map(
-        &mut self,
-        rec: DmaMapRecord,
-    ) -> Result<Option<(u32, u64, Backing)>, NvStatus> {
+    pub fn record_dma_map(&mut self, rec: DmaMapRecord) -> Result<Option<DmaMapRecord>, NvStatus> {
         if rec.size == 0 && !rec.pending_cleanup {
             self.cancel_dma_map(rec.client, rec.dma, rec.va);
             return Ok(None);
@@ -6196,11 +6193,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.space_pdb == rec.space_pdb
                         && existing.space_id == rec.space_id
                     {
-                        let prev = existing
-                            .phys_backing
-                            .map(|b| (existing.phys_gpu, existing.phys_size, b));
+                        let prev = *existing;
                         *existing = rec;
-                        return Ok(prev);
+                        return Ok(Some(prev));
                     }
                 }
             }
@@ -6219,11 +6214,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.va < end
                         && existing.va.saturating_add(existing.size) > rec.va
                     {
-                        let prev = existing
-                            .phys_backing
-                            .map(|b| (existing.phys_gpu, existing.phys_size, b));
+                        let prev = *existing;
                         *existing = rec;
-                        return Ok(prev);
+                        return Ok(Some(prev));
                     }
                 }
             }
@@ -7120,6 +7113,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let req_size = quad(params, 64);
         let req_offset = quad(params, 80);
         let is_guard_page_reservation = (req_flags & memory::FLAG_FIXED) != 0
+            && (req_flags & memory::FLAG_SPARSE) == 0
             && req_offset == GUARD_PAGE_VA
             && req_size != 0
             && req_size <= GUARD_PAGE_MAX_SIZE;
