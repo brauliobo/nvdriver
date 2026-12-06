@@ -1074,6 +1074,8 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
     u64 pos = 0;
+    resource_size_t bar1_start = 0;
+    int err = 0;
 #endif
     if (!p || ((offset | bytes) & 3))
         return -EINVAL;
@@ -1082,21 +1084,31 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
 #if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
     return -ENODEV;
 #else
+    mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
-        return -ENODEV;
-    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
-        !pci_resource_start(p->pdev, 1) ||
-        bytes > pci_resource_len(p->pdev, 1) ||
-        offset > pci_resource_len(p->pdev, 1) - bytes)
-        return -ENXIO;
+        err = -ENODEV;
+    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, 1) ||
+             bytes > pci_resource_len(p->pdev, 1) ||
+             offset > pci_resource_len(p->pdev, 1) - bytes)
+        err = -ENXIO;
+    else
+        bar1_start = pci_resource_start(p->pdev, 1);
+    mutex_unlock(&p->access);
+    if (err)
+        return err;
     while (pos < bytes) {
         u64 want = min_t(u64, bytes - pos, 64ULL << 20);
-        resource_size_t phys = pci_resource_start(p->pdev, 1) + offset + pos;
+        resource_size_t phys = bar1_start + offset + pos;
         void __iomem *map;
         u64 off = 0;
 
-        if (nv_rs_pci_is_removed(p))
+        mutex_lock(&p->access);
+        if (nv_rs_pci_is_removed(p)) {
+            mutex_unlock(&p->access);
             return -ENODEV;
+        }
+        mutex_unlock(&p->access);
         map = ioremap_wc(phys, (unsigned long)want);
         if (!map && want > (2ULL << 20)) {
             want = min_t(u64, bytes - pos, 2ULL << 20);
@@ -1108,7 +1120,9 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
             u64 sub_end = min_t(u64, want, off + (2ULL << 20));
             char __iomem *dst = (char __iomem *)map;
 
+            mutex_lock(&p->access);
             if (nv_rs_pci_is_removed(p)) {
+                mutex_unlock(&p->access);
                 iounmap(map);
                 return -ENODEV;
             }
@@ -1127,10 +1141,11 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
                 writel(0, dst + off);
                 off += 4;
             }
+            nv_rs_pci_context_wc_flush();
+            mutex_unlock(&p->access);
             if (off < want)
                 cond_resched();
         }
-        nv_rs_pci_context_wc_flush();
         iounmap(map);
         pos += want;
         if (pos < bytes)
