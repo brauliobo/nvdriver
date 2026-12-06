@@ -320,6 +320,13 @@ impl Ga10xMem {
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
     pub fn fill(&self, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
+        if (fb & 3) != 0 || (bytes & 3) != 0 {
+            return Err(EINVAL);
+        }
+        let end = fb.checked_add(bytes).ok_or(EINVAL)?;
+        if bytes > 0 && ((end - 1) >> 16) > 0x00ff_ffff {
+            return Err(EINVAL);
+        }
         if bytes > 0 && bytes <= u64::from(u32::MAX) * 4 {
             if let Some(rel) = self.pt_wc_off(fb, bytes) {
                 if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, v, (bytes / 4) as u32) } == 0
@@ -761,18 +768,20 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
-    /// rely on it being zero. Only what the 1:1 window shows: the BAR0 window is too slow for the rest of a large block.
+    /// Zeroes newly allocated video memory (4-byte aligned, typically 4 KiB granular): it may hold
+    /// what another process left there, and programs rely on it being zero. Uses the fast 1:1 BAR1
+    /// window for the prefix below `bar1_mapped` and falls back to the verified BAR0/PRAMIN window
+    /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
-        while let Some(len) = fw::bar1_zero_len(at, end, self.bar1_mapped) {
-            if unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } != 0 {
-                self.fill(at, 0, len)?;
-            }
-            at += len;
-        }
-        Ok(())
+        fw::zero_vram_range(
+            phys,
+            bytes,
+            self.bar1_mapped,
+            EINVAL,
+            |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
+            |at, len| self.fill(at, 0, len),
+        )
     }
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.

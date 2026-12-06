@@ -768,6 +768,26 @@ pub trait Engine {
         status::NOT_SUPPORTED
     }
 
+    /// Unmaps `[va, va + size)` from `pdb_phys` bound to monotonic `space_id` (`0` when untracked),
+    /// optionally restoring sparse PTEs when `restore_sparse` is true.
+    fn unmap_space_checked(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        size: u64,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        self.unmap_space(gpu, pdb_phys, va, size)
+    }
+
+    /// Returns `true` if the specific address space `(gpu, pdb_phys, space_id)` may still have
+    /// active hardware/GSP PTEs or cached TLB entries.
+    fn space_active(&self, gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        self.address_space_active(gpu)
+    }
+
     /// Clears any stale unconfirmed-rollback marker for `gpu` before starting a new map attempt.
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
 

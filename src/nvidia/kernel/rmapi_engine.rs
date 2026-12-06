@@ -1293,9 +1293,11 @@ impl LiveEngine {
             return None;
         }
         if self.rm_default_pdb == 0 {
+            let saved_cursor = self.vram_cursor;
             let pde3 = self.alloc_vram(0x1000, 0x1000)?;
             if self.pramin_zero_checked(pde3, 0x1000).is_err() || self.flush_bus_checked().is_err()
             {
+                self.vram_cursor = saved_cursor;
                 return None;
             }
             self.rm_default_pdb = pde3;
@@ -1315,8 +1317,14 @@ impl LiveEngine {
             if (existing & 0x3) == 2 {
                 Ok((existing >> 8) << 12)
             } else {
+                let saved_cursor = self.vram_cursor;
                 let page = self.alloc_vram(bytes, 0x1000).ok_or(status::NO_MEMORY)?;
-                self.pramin_zero_checked(page, bytes)?;
+                if let Err(st) = self.pramin_zero_checked(page, bytes) {
+                    self.vram_cursor = saved_cursor;
+                    return Err(st);
+                }
+                // Once the parent PDE write is attempted, retain the child page unless
+                // retirement is confirmed (do not roll back `vram_cursor`).
                 self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)?;
                 Ok(page)
             }
@@ -6448,15 +6456,31 @@ impl Engine for LiveEnginePool {
             return e.unmap_default_vram_checked(gpu, va, size);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::take_pre_unmapped_dma(gpu, va, size) {
-            return status::OK;
+        {
+            if crate::gsp_route::take_pre_unmapped_dma(gpu, 0, 0, va, size) {
+                return status::OK;
+            }
+            if let Some(st) = crate::gsp_route::ga10x_unmap_default_root(gpu, va, size) {
+                return st;
+            }
         }
-        // Fail closed when no live engine slot retired these PTEs (including active GA10x/GSP
-        // sessions whose default-root PTEs are managed outside `LiveEnginePool`).
+        // Fail closed when no live engine slot retired these PTEs.
         status::NOT_SUPPORTED
     }
 
     fn unmap_space(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        self.unmap_space_checked(gpu, pdb_phys, 0, va, size, false)
+    }
+
+    fn unmap_space_checked(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
         if size == 0 {
             return status::OK;
         }
@@ -6465,10 +6489,17 @@ impl Engine for LiveEnginePool {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if crate::gsp_route::take_pre_unmapped_dma(gpu, va, size) {
+            if crate::gsp_route::take_pre_unmapped_dma(gpu, pdb_phys, space_id, va, size) {
                 return status::OK;
             }
-            if let Some(st) = crate::gsp_route::ga10x_unmap_root(gpu, pdb_phys, va, size) {
+            if let Some(st) = crate::gsp_route::ga10x_unmap_root(
+                gpu,
+                pdb_phys,
+                space_id,
+                va,
+                size,
+                restore_sparse,
+            ) {
                 return st;
             }
         }
@@ -6562,6 +6593,21 @@ impl Engine for LiveEnginePool {
             return true;
         }
         false
+    }
+
+    fn space_active(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+        if self.by_gpu(gpu).is_some() {
+            return true;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::ga10x_space_active(gpu, pdb_phys, space_id);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (pdb_phys, space_id);
+            false
+        }
     }
 }
 

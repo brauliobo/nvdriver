@@ -9770,7 +9770,10 @@ mod pr10_tests {
         last_unconfirmed: bool,
         clear_unconfirmed_on_unmap: bool,
         reject_compressible_scrub: bool,
+        fail_all_scrub: bool,
         space_active: bool,
+        retired_space_ids: Vec<u64>,
+        unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
     }
 
     impl TestEngine {
@@ -9918,6 +9921,9 @@ mod pr10_tests {
             _: &dyn RunlistOwner,
         ) -> nv_rs_abi::NvStatus {
             self.scrub_kinds.push((gpu, offset, bytes, pte_kind));
+            if self.fail_all_scrub {
+                return status::TIMEOUT;
+            }
             if self.reject_compressible_scrub && matches!(pte_kind, 0x08..=0x0e) {
                 return status::NOT_SUPPORTED;
             }
@@ -10002,6 +10008,25 @@ mod pr10_tests {
             self.unmaps.push((gpu, pdb_phys, va, size));
             status::OK
         }
+        fn unmap_space_checked(
+            &mut self,
+            gpu: u32,
+            pdb_phys: u64,
+            space_id: u64,
+            va: u64,
+            size: u64,
+            _restore_sparse: bool,
+        ) -> nv_rs_abi::NvStatus {
+            if space_id != 0 && self.retired_space_ids.contains(&space_id) {
+                return status::NOT_SUPPORTED;
+            }
+            let st = self.unmap_space(gpu, pdb_phys, va, size);
+            if st == status::OK {
+                self.unmap_space_ids
+                    .push((gpu, pdb_phys, space_id, va, size));
+            }
+            st
+        }
         fn clear_last_map_unconfirmed(&mut self, _: u32) {
             self.last_unconfirmed = false;
         }
@@ -10023,6 +10048,9 @@ mod pr10_tests {
         }
         fn address_space_active(&self, _: u32) -> bool {
             self.space_active
+        }
+        fn space_active(&self, _: u32, _: u64, space_id: u64) -> bool {
+            self.space_active && !(space_id != 0 && self.retired_space_ids.contains(&space_id))
         }
     }
 
@@ -10594,7 +10622,9 @@ mod pr10_tests {
             status::TIMEOUT.0
         );
         eng.fail_rusd_poll = false;
-        // 0xde02 must union with the rolled-back 0xde01 mask (0x03), not the failed 0x30.
+        // 0xde02 must union with the rolled-back 0xde01 mask (0x03), not the failed 0x30,
+        // and must actually issue a new poll (not merely preserve the pre-failure `0x0f`).
+        let polls_before_sibling = eng.rusd_polls.len();
         ctrl_top[4..8].copy_from_slice(&0xde02u32.to_le_bytes());
         let mut other_req = 0x0cu64.to_le_bytes();
         assert_eq!(
@@ -10609,6 +10639,7 @@ mod pr10_tests {
             ),
             0
         );
+        assert_eq!(eng.rusd_polls.len(), polls_before_sibling + 1);
         assert_eq!(eng.rusd_polls.last(), Some(&(gpu_id, 0x0f)));
         ctrl_top[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
         assert_eq!(
@@ -11985,7 +12016,8 @@ mod pr10_tests {
             ),
             0
         );
-        let first_dyn_va = 0x1_0000_0000u64;
+        // First slot of the dynamic allocator window (`DYN_VA_BASE`).
+        let first_dyn_va = 0x1_2000_0000u64;
         assert!(node
             .classes
             .memory
@@ -12864,5 +12896,419 @@ mod pr10_tests {
             0
         );
         assert_eq!(eng.async_scrubs, vec![(gpu_id, vram_offset_a, 0x1_0000)]);
+    }
+
+    #[test]
+    fn r4_fb_info_0x6_parity_space_id_pending_cleanup_isolation_and_scrub_fail_closed() {
+        // 1. GV100 FB_GET_INFO v1 (0x2080_1301) and v2 (0x2080_1303) agree on index 0x6
+        //    (BANK_SWIZZLE_ALIGNMENT): both return NOT_SUPPORTED without a provider while still
+        //    populating later indices in the same batch, and both return OK + alignment when set.
+        let mut v100_node = Box::new(Node::new());
+        let mut v100_gpu = v100(0);
+        v100_gpu.facts.as_mut().unwrap().bars = Some(PciBars {
+            bar0: 0xa900_0000,
+            bar0_size: 0x100_0000,
+            bar1: 0x3870_0000_0000,
+            bar1_size: 0x4_0000_0000,
+            bar2: 0x3874_0000_0000,
+            bar2_size: 0x200_0000,
+        });
+        v100_node.gpus.add(v100_gpu).unwrap();
+        v100_node.gpu_open(0).unwrap();
+        let who = caller(40, false, 1);
+        let cl = root(&mut v100_node, &who);
+        let (st, dev) = alloc(&mut v100_node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut v100_node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let run_v2 = |node: &mut Node, indices: &[u32]| -> (u32, Vec<u32>) {
+            let mut fb = [0u8; 1028];
+            fb[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+            for (i, &idx) in indices.iter().enumerate() {
+                fb[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+            }
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&sub.to_le_bytes());
+            top[8..12].copy_from_slice(&CMD_FB_INFO_V2.to_le_bytes());
+            top[16..24].copy_from_slice(&0x7ffe_0000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(fb.len() as u32).to_le_bytes());
+            let mut writes = UserWrites::default();
+            let rc = node.execute_full(
+                &mut memory::NoOs,
+                &mut crate::rmapi::channel::NoEngine,
+                &Call {
+                    caller: who,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                },
+                &mut top,
+                &mut fb,
+                &mut [],
+                &mut writes,
+            );
+            assert_eq!(rc, 0);
+            let st = u32::from_le_bytes(top[28..32].try_into().unwrap());
+            let vals = (0..indices.len())
+                .map(|i| u32::from_le_bytes(fb[8 + 8 * i..12 + 8 * i].try_into().unwrap()))
+                .collect();
+            (st, vals)
+        };
+        let run_v1 = |node: &mut Node, indices: &[u32]| -> (u32, Vec<u32>) {
+            let mut p1 = [0u8; 16];
+            p1[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+            p1[8..16].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+            let mut nested = vec![0u8; 8 * indices.len()];
+            for (i, &idx) in indices.iter().enumerate() {
+                nested[8 * i..4 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+            }
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&sub.to_le_bytes());
+            top[8..12].copy_from_slice(&CMD_FB_INFO_V1.to_le_bytes());
+            top[16..24].copy_from_slice(&0x7ffe_0000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(p1.len() as u32).to_le_bytes());
+            let mut writes = UserWrites::default();
+            let rc = node.execute_full(
+                &mut memory::NoOs,
+                &mut crate::rmapi::channel::NoEngine,
+                &Call {
+                    caller: who,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                },
+                &mut top,
+                &mut p1,
+                &mut nested,
+                &mut writes,
+            );
+            assert_eq!(rc, 0);
+            let st = u32::from_le_bytes(top[28..32].try_into().unwrap());
+            let vals = (0..indices.len())
+                .map(|i| u32::from_le_bytes(nested[4 + 8 * i..8 + 8 * i].try_into().unwrap()))
+                .collect();
+            (st, vals)
+        };
+
+        let batch = [0x05u32, 0x06, 0x1d, 0x08];
+        let (st_v2, vals_v2) = run_v2(&mut v100_node, &batch);
+        let (st_v1, vals_v1) = run_v1(&mut v100_node, &batch);
+        assert_eq!(st_v2, status::NOT_SUPPORTED.0);
+        assert_eq!(st_v1, status::NOT_SUPPORTED.0);
+        assert_eq!(vals_v1, vals_v2);
+        // Indices after 0x6 (0x1d BAR1_AVAIL_SIZE and 0x08 RAM_SIZE) must still be populated!
+        assert!(vals_v2[0] > 0 && vals_v2[2] > 0 && vals_v2[3] > 0);
+        assert_eq!(vals_v2[1], 0);
+
+        // When bank_swizzle_alignment IS provided, both v1 and v2 return OK with identical data.
+        let v100_gpu_id = v100_node.classes.find(cl, dev).unwrap().gpu_id;
+        v100_node.gpus.facts_mut(v100_gpu_id).unwrap().fb_topology = Some(FbTopology {
+            bus_width: 4096,
+            ram_type: 0xf,
+            fbp_count: 8,
+            fbp_mask: 0xff,
+            ltc_count: 16,
+            ltc_mask: 0xffff,
+            lts_count: 64,
+            l2_size: 6 * 1024 * 1024,
+            bank_swizzle_alignment: Some(0x1_0000),
+        });
+        let (st_v2_ok, vals_v2_ok) = run_v2(&mut v100_node, &batch);
+        let (st_v1_ok, vals_v1_ok) = run_v1(&mut v100_node, &batch);
+        assert_eq!(st_v2_ok, 0);
+        assert_eq!(st_v1_ok, 0);
+        assert_eq!(vals_v1_ok, vals_v2_ok);
+        assert_eq!(vals_v2_ok[1], 0x1_0000);
+
+        // 2. Pending cleanup `space_id` isolation: Client A fails unmap on `reused_pdb`, frees its
+        //    VA space, and Client B allocates a new VA space reusing the exact same `reused_pdb`
+        //    and maps the same VA. Draining pending cleanups must NEVER unmap Client B's space
+        //    and must cleanly release Client A's stale pending record once space A is retired.
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1090u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who_a = caller(91, false, 1);
+        let who_b = caller(92, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl_a = root(&mut node, &who_a);
+        let (st, dev_a) = alloc(&mut node, &who_a, cl_a, CLASS_DEVICE, &device_block(cl_a));
+        assert_eq!(st, 0);
+        let mut vas_p = [0u8; 56];
+        vas_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node, &mut os, &mut eng, who_a, cl_a, dev_a, 0x90a1, 0x90f1, &mut vas_p
+            ),
+            0
+        );
+        let space_id_a = node.classes.space_id_of(cl_a, 0x90a1);
+        assert_ne!(space_id_a, 0);
+        let reused_pdb = PageDir {
+            address: 0x5500_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_split_vas_directory(cl_a, 0x90a1, Some(reused_pdb)),
+            status::OK
+        );
+
+        let shared_va = 0x0000_0002_0000_0000u64;
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        virt_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&shared_va.to_le_bytes());
+        virt_p[108..112].copy_from_slice(&0x90a1u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                dev_a,
+                0x70a1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p,
+            ),
+            0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                dev_a,
+                0x3ea1,
+                memory::CLASS_SYSTEM,
+                &mut sys_p,
+            ),
+            0
+        );
+        let mut map_a = [0u8; 0x40];
+        map_a[0..4].copy_from_slice(&cl_a.to_le_bytes());
+        map_a[4..8].copy_from_slice(&dev_a.to_le_bytes());
+        map_a[8..12].copy_from_slice(&0x70a1u32.to_le_bytes());
+        map_a[12..16].copy_from_slice(&0x3ea1u32.to_le_bytes());
+        map_a[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        map_a[32..36].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        map_a[48..56].copy_from_slice(&shared_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                0x57,
+                &mut map_a,
+                &mut [],
+            ),
+            0
+        );
+
+        // Fail unmap during Client A's memory free -> leaves pending_cleanup bound to space_id_a.
+        eng.fail_unmap = true;
+        let mut free_a = [0u8; 16];
+        free_a[0..4].copy_from_slice(&cl_a.to_le_bytes());
+        free_a[4..8].copy_from_slice(&dev_a.to_le_bytes());
+        free_a[8..12].copy_from_slice(&0x3ea1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                escape::RM_FREE,
+                &mut free_a,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            os.freed_pages.is_empty(),
+            "backing must stay pinned while pending_cleanup"
+        );
+
+        // Free Client A's VA space and mark space_id_a retired (simulating confirmed vas_release).
+        free_a[8..12].copy_from_slice(&0x90a1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                escape::RM_FREE,
+                &mut free_a,
+                &mut []
+            ),
+            0
+        );
+        eng.retired_space_ids.push(space_id_a);
+        eng.fail_unmap = false;
+
+        // Client B allocates a new VA space that reuses the exact same `reused_pdb` and maps `shared_va`.
+        let cl_b = root(&mut node, &who_b);
+        let dev_b = 0x80b1u32;
+        let mut dev_b_p = device_block(cl_b);
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                cl_b,
+                dev_b,
+                CLASS_DEVICE,
+                &mut dev_b_p,
+            ),
+            0
+        );
+        let mut vas_b = [0u8; 56];
+        vas_b[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_b[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node, &mut os, &mut eng, who_b, cl_b, dev_b, 0x90b1, 0x90f1, &mut vas_b
+            ),
+            0
+        );
+        let space_id_b = node.classes.space_id_of(cl_b, 0x90b1);
+        assert_ne!(space_id_b, space_id_a);
+        assert_eq!(
+            node.classes
+                .set_split_vas_directory(cl_b, 0x90b1, Some(reused_pdb)),
+            status::OK
+        );
+        let mut virt_b = [0u8; memory::PARAMS];
+        virt_b[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_b[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        virt_b[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        virt_b[80..88].copy_from_slice(&shared_va.to_le_bytes());
+        virt_b[108..112].copy_from_slice(&0x90b1u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                dev_b,
+                0x70b1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_b,
+            ),
+            0
+        );
+        let mut sys_b = [0u8; memory::PARAMS];
+        sys_b[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_b[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        sys_b[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                dev_b,
+                0x3eb1,
+                memory::CLASS_SYSTEM,
+                &mut sys_b,
+            ),
+            0
+        );
+        let mut map_b = [0u8; 0x40];
+        map_b[0..4].copy_from_slice(&cl_b.to_le_bytes());
+        map_b[4..8].copy_from_slice(&dev_b.to_le_bytes());
+        map_b[8..12].copy_from_slice(&0x70b1u32.to_le_bytes());
+        map_b[12..16].copy_from_slice(&0x3eb1u32.to_le_bytes());
+        map_b[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        map_b[32..36].copy_from_slice(&0x0000_0010u32.to_le_bytes());
+        map_b[48..56].copy_from_slice(&shared_va.to_le_bytes());
+        // Must NOT collide with Client A's pending cleanup on the same `reused_pdb`!
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                0x57,
+                &mut map_b,
+                &mut [],
+            ),
+            0
+        );
+
+        // Drain pending cleanups: Client A's stale record is released and its backing unpinned,
+        // while Client B's mapping on `(reused_pdb, space_id_b)` is NEVER unmapped!
+        eng.unmaps.clear();
+        eng.unmap_space_ids.clear();
+        {
+            let mut empty_nested = [];
+            let mut bound = crate::rmapi::gpu::Bound {
+                gpus: &mut node.gpus,
+                classes: &mut node.classes,
+                os: &mut os,
+                engine: &mut eng,
+                nested: &mut empty_nested,
+            };
+            bound.drain_pending_unmap_cleanups();
+        }
+        assert!(
+            eng.unmaps.is_empty(),
+            "stale pending cleanup for space_id_a must never unmap reused_pdb owned by space_id_b"
+        );
+        assert_eq!(
+            os.freed_pages.len(),
+            1,
+            "Client A's backing must be released once space_id_a is retired"
+        );
+        assert!(
+            node.classes
+                .find_dma_map(cl_b, 0x70b1, 0x3eb1, shared_va)
+                .is_some(),
+            "Client B's live DMA mapping must remain intact"
+        );
+
+        // 3. Synchronous VRAM scrub failure fails closed (allocation rejected and VRAM extent freed).
+        let used_before = node.classes.memory.video_allocated_bytes(gpu_id).unwrap();
+        eng.fail_all_scrub = true;
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                dev_b,
+                0x40b9,
+                memory::CLASS_VIDEO,
+                &mut vid_p,
+            ),
+            status::TIMEOUT.0
+        );
+        assert_eq!(
+            node.classes.memory.video_allocated_bytes(gpu_id).unwrap(),
+            used_before,
+            "failed VRAM scrub must roll back VRAM allocation"
+        );
     }
 }

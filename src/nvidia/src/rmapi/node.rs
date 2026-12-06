@@ -231,6 +231,30 @@ struct NegotiatedVersion {
     version: [u8; 64],
 }
 
+struct DmaMapExecPlan {
+    client: u32,
+    dma: u32,
+    handle: u32,
+    mem_h: u32,
+    gpu: u32,
+    phys_gpu: u32,
+    space_pdb: u64,
+    space_id: u64,
+    va_aligned: u64,
+    out_va: u64,
+    mem_off_aligned: u64,
+    map_len: u64,
+    map_len_aligned: u64,
+    size: u64,
+    flags: u32,
+    kind_override: u32,
+    virt_kind: u8,
+    turing_plus: bool,
+    dma_sparse: bool,
+    mem: memory::Object,
+    dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
+}
+
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     pub server: Server<C, R, A>,
     pub gpus: GpuTable,
@@ -1547,15 +1571,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         let dma_gpu = explicit_dma_gpu.or(dev_gpu);
-        let (va_space_handle, virt_range, virt_kind) =
+        let (va_space_handle, virt_range, virt_kind, dma_sparse) =
             match self.classes.memory.find(client, dma).map(|m| m.backing) {
                 Some(Backing::Virtual {
                     space,
                     range,
                     pte_kind,
+                    sparse,
                     ..
-                }) => (space, range, pte_kind),
-                _ => (0, None, 0),
+                }) => (space, range, pte_kind, sparse),
+                _ => (0, None, 0, false),
             };
         let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
             client,
@@ -1568,6 +1593,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(None) => (0, 0),
             Err(st) => return st,
         };
+        let space_id = self
+            .classes
+            .resolve_space_id(client, va_space_handle, dev_handle, dma);
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -1690,11 +1718,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 this.classes.memory.rollback_dma_va(slot, prev);
             }
         };
-        let clear_va_table = |this: &mut Self| {
-            if let Some((slot, _)) = dma_va_slot {
-                this.classes.memory.rollback_dma_va(slot, None);
-            }
-        };
         if let Some(range) = virt_range {
             if map_len_aligned != 0 {
                 let Some(va_end) = va_aligned.checked_add(map_len_aligned - 1) else {
@@ -1763,6 +1786,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle,
                 gpu,
                 space_pdb,
+                space_id,
                 va_aligned,
                 map_len_aligned,
             ) {
@@ -1779,7 +1803,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpus
             .facts_mut(gpu)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
-        engine.clear_last_map_unconfirmed(gpu);
+        let plan = DmaMapExecPlan {
+            client,
+            dma,
+            handle,
+            mem_h,
+            gpu,
+            phys_gpu,
+            space_pdb,
+            space_id,
+            va_aligned,
+            out_va,
+            mem_off_aligned,
+            map_len,
+            map_len_aligned,
+            size,
+            flags,
+            kind_override,
+            virt_kind,
+            turing_plus,
+            dma_sparse,
+            mem,
+            dma_va_slot,
+        };
+        self.finish_map_memory_dma(os, engine, top, &plan)
+    }
+
+    #[inline(never)]
+    fn map_dma_backing_to_engine(
+        &mut self,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+    ) -> Result<NvStatus, NvStatus> {
+        let backing = plan.mem.backing;
+        engine.clear_last_map_unconfirmed(plan.gpu);
         let st = match backing {
             Backing::System {
                 pages,
@@ -1788,21 +1845,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ..
             } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    turing_plus,
-                    flags,
-                    kind_override,
+                    plan.turing_plus,
+                    plan.flags,
+                    plan.kind_override,
                     true,
                     gpu_cacheable,
                     0,
-                    virt_kind,
+                    plan.virt_kind,
                 ) {
                     engine.map_space_sysmem_with_flags(
-                        gpu,
-                        space_pdb,
-                        va_aligned,
+                        plan.gpu,
+                        plan.space_pdb,
+                        plan.va_aligned,
                         pages,
-                        mem_off_aligned / 0x1000,
-                        map_len.div_ceil(0x1000),
+                        plan.mem_off_aligned / 0x1000,
+                        plan.map_len.div_ceil(0x1000),
                         pte_kind,
                         read_only || shared,
                         volatile,
@@ -1813,21 +1870,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             Backing::UserPages { pages, .. } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    turing_plus,
-                    flags,
-                    kind_override,
+                    plan.turing_plus,
+                    plan.flags,
+                    plan.kind_override,
                     true,
                     false,
                     0,
-                    virt_kind,
+                    plan.virt_kind,
                 ) {
                     engine.map_space_sysmem_with_flags(
-                        gpu,
-                        space_pdb,
-                        va_aligned,
+                        plan.gpu,
+                        plan.space_pdb,
+                        plan.va_aligned,
                         pages,
-                        mem_off_aligned / 0x1000,
-                        map_len.div_ceil(0x1000),
+                        plan.mem_off_aligned / 0x1000,
+                        plan.map_len.div_ceil(0x1000),
                         pte_kind,
                         read_only,
                         volatile,
@@ -1838,18 +1895,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             Backing::Video { pte_kind, .. } => {
                 if let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    turing_plus,
-                    flags,
-                    kind_override,
+                    plan.turing_plus,
+                    plan.flags,
+                    plan.kind_override,
                     false,
                     true,
                     pte_kind,
-                    virt_kind,
+                    plan.virt_kind,
                 ) {
-                    if (va_aligned & 0xfff) != 0 || (mem_off_aligned & 0xfff) != 0 {
+                    if (plan.va_aligned & 0xfff) != 0 || (plan.mem_off_aligned & 0xfff) != 0 {
                         status::INVALID_ARGUMENT
-                    } else if map_len_aligned != 0
-                        && va_aligned.checked_add(map_len_aligned - 1).is_none()
+                    } else if plan.map_len_aligned != 0
+                        && plan
+                            .va_aligned
+                            .checked_add(plan.map_len_aligned - 1)
+                            .is_none()
                     {
                         status::NO_MEMORY
                     } else if let Backing::Video {
@@ -1859,144 +1919,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     } = backing
                     {
                         engine.map_space_vram_with_flags(
-                            gpu,
-                            space_pdb,
-                            va_aligned,
-                            offset.saturating_add(mem_off_aligned),
-                            map_len,
+                            plan.gpu,
+                            plan.space_pdb,
+                            plan.va_aligned,
+                            offset.saturating_add(plan.mem_off_aligned),
+                            plan.map_len,
                             kind,
                             read_only,
                             volatile,
                         )
-                    } else if (map_len_aligned & 0xfff) != 0 {
-                        status::INVALID_ARGUMENT
-                    } else if let Err(st) = self.classes.memory.visit_video_range(
-                        &mem,
-                        mem_off_aligned,
-                        map_len_aligned,
-                        |cur, phys, chunk| {
-                            if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
-                                Err(status::INVALID_ARGUMENT)
-                            } else {
-                                Ok(())
-                            }
-                        },
-                    ) {
-                        st
                     } else {
-                        let prep_st =
-                            engine.prepare_space_map(gpu, space_pdb, va_aligned, map_len_aligned);
-                        if prep_st != status::OK {
-                            prep_st
-                        } else {
-                            let mut mapped_bytes = 0u64;
-                            let mut failed_extent_len = 0u64;
-                            match self.classes.memory.visit_video_range(
-                                &mem,
-                                mem_off_aligned,
-                                map_len_aligned,
-                                |cur, phys, chunk| {
-                                    let dst_va =
-                                        va_aligned.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                                    let seg_len = chunk.min(map_len.saturating_sub(cur));
-                                    let st = engine.map_space_vram_with_flags(
-                                        gpu, space_pdb, dst_va, phys, seg_len, kind, read_only,
-                                        volatile,
-                                    );
-                                    if st == status::OK {
-                                        mapped_bytes = mapped_bytes.saturating_add(chunk);
-                                        Ok(())
-                                    } else {
-                                        failed_extent_len = chunk;
-                                        Err(st)
-                                    }
-                                },
-                            ) {
-                                Ok(()) => status::OK,
-                                Err(st) => {
-                                    let failed_unconfirmed = engine.take_last_map_unconfirmed(gpu);
-                                    if mapped_bytes > 0 {
-                                        let undo = if !engine.has_engine() {
-                                            status::OK
-                                        } else if space_pdb != 0 {
-                                            engine.unmap_space(
-                                                gpu,
-                                                space_pdb,
-                                                va_aligned,
-                                                mapped_bytes,
-                                            )
-                                        } else {
-                                            engine.unmap_default_vram_checked(
-                                                gpu,
-                                                va_aligned,
-                                                mapped_bytes,
-                                            )
-                                        };
-                                        if undo != status::OK {
-                                            let pending_len = mapped_bytes.saturating_add(
-                                                if failed_unconfirmed {
-                                                    failed_extent_len
-                                                } else {
-                                                    0
-                                                },
-                                            );
-                                            self.classes.cancel_dma_map(client, dma, va_aligned);
-                                            let _ = self.classes.record_dma_map(
-                                                crate::rmapi::gpu::DmaMapRecord {
-                                                    client: 0,
-                                                    dma: 0,
-                                                    memory: 0,
-                                                    resolved_mem: 0,
-                                                    gpu,
-                                                    space_pdb,
-                                                    va: va_aligned,
-                                                    size: pending_len,
-                                                    phys_gpu,
-                                                    phys_size: size,
-                                                    phys_backing: Some(backing),
-                                                    pending_cleanup: true,
-                                                    hw_mapped: engine.has_engine(),
-                                                },
-                                            );
-                                            rollback_va_table(self);
-                                            return undo;
-                                        }
-                                    }
-                                    if failed_unconfirmed {
-                                        let unconfirmed_va =
-                                            va_aligned.saturating_add(mapped_bytes);
-                                        let unconfirmed_len = if failed_extent_len != 0 {
-                                            failed_extent_len
-                                        } else {
-                                            map_len_aligned.saturating_sub(mapped_bytes)
-                                        };
-                                        if unconfirmed_len != 0 {
-                                            self.classes.cancel_dma_map(client, dma, va_aligned);
-                                            let _ = self.classes.record_dma_map(
-                                                crate::rmapi::gpu::DmaMapRecord {
-                                                    client: 0,
-                                                    dma: 0,
-                                                    memory: 0,
-                                                    resolved_mem: 0,
-                                                    gpu,
-                                                    space_pdb,
-                                                    va: unconfirmed_va,
-                                                    size: unconfirmed_len,
-                                                    phys_gpu,
-                                                    phys_size: size,
-                                                    phys_backing: Some(backing),
-                                                    pending_cleanup: true,
-                                                    hw_mapped: engine.has_engine(),
-                                                },
-                                            );
-                                            rollback_va_table(self);
-                                            return st;
-                                        }
-                                    }
-                                    st
-                                }
-                            }
-                        }
+                        return self.map_dma_video_scatter(engine, plan, kind, read_only, volatile);
                     }
                 } else {
                     status::INVALID_ARGUMENT
@@ -2004,25 +1937,207 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => status::INVALID_ARGUMENT,
         };
+        Ok(st)
+    }
+
+    #[inline(never)]
+    fn map_dma_video_scatter(
+        &mut self,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<NvStatus, NvStatus> {
+        if (plan.map_len_aligned & 0xfff) != 0 {
+            return Ok(status::INVALID_ARGUMENT);
+        }
+        if let Err(st) = self.classes.memory.visit_video_range(
+            &plan.mem,
+            plan.mem_off_aligned,
+            plan.map_len_aligned,
+            |cur, phys, chunk| {
+                if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
+                    Err(status::INVALID_ARGUMENT)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            return Ok(st);
+        }
+        let prep_st = engine.prepare_space_map(
+            plan.gpu,
+            plan.space_pdb,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        );
+        if prep_st != status::OK {
+            return Ok(prep_st);
+        }
+        let mut mapped_bytes = 0u64;
+        let mut failed_extent_len = 0u64;
+        match self.classes.memory.visit_video_range(
+            &plan.mem,
+            plan.mem_off_aligned,
+            plan.map_len_aligned,
+            |cur, phys, chunk| {
+                let dst_va = plan.va_aligned.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                let seg_len = chunk.min(plan.map_len.saturating_sub(cur));
+                let st = engine.map_space_vram_with_flags(
+                    plan.gpu,
+                    plan.space_pdb,
+                    dst_va,
+                    phys,
+                    seg_len,
+                    kind,
+                    read_only,
+                    volatile,
+                );
+                if st == status::OK {
+                    mapped_bytes = mapped_bytes.saturating_add(chunk);
+                    Ok(())
+                } else {
+                    failed_extent_len = chunk;
+                    Err(st)
+                }
+            },
+        ) {
+            Ok(()) => Ok(status::OK),
+            Err(st) => {
+                let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
+                if mapped_bytes > 0 {
+                    let undo = if !engine.has_engine() {
+                        status::OK
+                    } else if plan.space_pdb != 0 {
+                        engine.unmap_space_checked(
+                            plan.gpu,
+                            plan.space_pdb,
+                            plan.space_id,
+                            plan.va_aligned,
+                            mapped_bytes,
+                            plan.dma_sparse,
+                        )
+                    } else {
+                        engine.unmap_default_vram_checked(plan.gpu, plan.va_aligned, mapped_bytes)
+                    };
+                    if undo != status::OK {
+                        let pending_len = mapped_bytes.saturating_add(if failed_unconfirmed {
+                            failed_extent_len
+                        } else {
+                            0
+                        });
+                        self.classes
+                            .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+                        let _ = self
+                            .classes
+                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
+                                client: 0,
+                                dma: 0,
+                                memory: 0,
+                                resolved_mem: 0,
+                                gpu: plan.gpu,
+                                space_pdb: plan.space_pdb,
+                                space_id: plan.space_id,
+                                va: plan.va_aligned,
+                                size: pending_len,
+                                phys_gpu: plan.phys_gpu,
+                                phys_size: plan.size,
+                                phys_backing: Some(plan.mem.backing),
+                                pending_cleanup: true,
+                                hw_mapped: engine.has_engine(),
+                                dma_sparse: plan.dma_sparse,
+                            });
+                        if let Some((slot, prev)) = plan.dma_va_slot {
+                            self.classes.memory.rollback_dma_va(slot, prev);
+                        }
+                        return Err(undo);
+                    }
+                }
+                if failed_unconfirmed {
+                    let unconfirmed_va = plan.va_aligned.saturating_add(mapped_bytes);
+                    let unconfirmed_len = if failed_extent_len != 0 {
+                        failed_extent_len
+                    } else {
+                        plan.map_len_aligned.saturating_sub(mapped_bytes)
+                    };
+                    if unconfirmed_len != 0 {
+                        self.classes
+                            .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+                        let _ = self
+                            .classes
+                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
+                                client: 0,
+                                dma: 0,
+                                memory: 0,
+                                resolved_mem: 0,
+                                gpu: plan.gpu,
+                                space_pdb: plan.space_pdb,
+                                space_id: plan.space_id,
+                                va: unconfirmed_va,
+                                size: unconfirmed_len,
+                                phys_gpu: plan.phys_gpu,
+                                phys_size: plan.size,
+                                phys_backing: Some(plan.mem.backing),
+                                pending_cleanup: true,
+                                hw_mapped: engine.has_engine(),
+                                dma_sparse: plan.dma_sparse,
+                            });
+                        if let Some((slot, prev)) = plan.dma_va_slot {
+                            self.classes.memory.rollback_dma_va(slot, prev);
+                        }
+                        return Err(st);
+                    }
+                }
+                Ok(st)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_map_memory_dma(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        top: &mut [u8],
+        plan: &DmaMapExecPlan,
+    ) -> NvStatus {
+        let rollback_va_table = |this: &mut Self| {
+            if let Some((slot, prev)) = plan.dma_va_slot {
+                this.classes.memory.rollback_dma_va(slot, prev);
+            }
+        };
+        let clear_va_table = |this: &mut Self| {
+            if let Some((slot, _)) = plan.dma_va_slot {
+                this.classes.memory.rollback_dma_va(slot, None);
+            }
+        };
+        let st = match self.map_dma_backing_to_engine(engine, plan) {
+            Ok(st) => st,
+            Err(early) => return early,
+        };
+        let backing = plan.mem.backing;
         if st == status::OK {
-            top[0x30..0x38].copy_from_slice(&out_va.to_le_bytes());
-            if map_len_aligned != 0 {
+            top[0x30..0x38].copy_from_slice(&plan.out_va.to_le_bytes());
+            if plan.map_len_aligned != 0 {
                 match self
                     .classes
                     .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                        client,
-                        dma,
-                        memory: handle,
-                        resolved_mem: mem_h,
-                        gpu,
-                        space_pdb,
-                        va: va_aligned,
-                        size: map_len_aligned,
-                        phys_gpu,
-                        phys_size: size,
+                        client: plan.client,
+                        dma: plan.dma,
+                        memory: plan.handle,
+                        resolved_mem: plan.mem_h,
+                        gpu: plan.gpu,
+                        space_pdb: plan.space_pdb,
+                        space_id: plan.space_id,
+                        va: plan.va_aligned,
+                        size: plan.map_len_aligned,
+                        phys_gpu: plan.phys_gpu,
+                        phys_size: plan.size,
                         phys_backing: Some(backing),
                         pending_cleanup: false,
                         hw_mapped: engine.has_engine(),
+                        dma_sparse: plan.dma_sparse,
                     }) {
                     Ok(Some((old_gpu, old_size, old_backing))) => {
                         Self::unpin_and_release_backing_raw(
@@ -2038,31 +2153,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(rec_st) => {
                         let undo = if !engine.has_engine() {
                             status::OK
-                        } else if space_pdb != 0 {
-                            engine.unmap_space(gpu, space_pdb, va_aligned, map_len_aligned)
+                        } else if plan.space_pdb != 0 {
+                            engine.unmap_space_checked(
+                                plan.gpu,
+                                plan.space_pdb,
+                                plan.space_id,
+                                plan.va_aligned,
+                                plan.map_len_aligned,
+                                plan.dma_sparse,
+                            )
                         } else {
-                            engine.unmap_default_vram_checked(gpu, va_aligned, map_len_aligned)
+                            engine.unmap_default_vram_checked(
+                                plan.gpu,
+                                plan.va_aligned,
+                                plan.map_len_aligned,
+                            )
                         };
                         if undo == status::OK {
-                            self.classes.memory.unpin_export(phys_gpu, backing);
-                            if !self.classes.memory.has_backing_ref(phys_gpu, backing) {
+                            self.classes.memory.unpin_export(plan.phys_gpu, backing);
+                            if !self.classes.memory.has_backing_ref(plan.phys_gpu, backing) {
                                 self.classes.memory.release_video_scatter(backing);
                                 let tmp = memory::Object {
                                     client: 0,
                                     handle: 0,
-                                    gpu: phys_gpu,
-                                    size,
+                                    gpu: plan.phys_gpu,
+                                    size: plan.size,
                                     backing,
                                     p2p: 0,
                                     duped: false,
                                 };
                                 memory::release(&tmp, os);
                             }
-                            self.classes.cancel_dma_map(client, dma, va_aligned);
+                            self.classes
+                                .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
                             rollback_va_table(self);
                             return rec_st;
                         } else {
-                            self.classes.cancel_dma_map(client, dma, va_aligned);
+                            self.classes
+                                .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
                             if let Ok(Some((old_gpu, old_size, old_backing))) = self
                                 .classes
                                 .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
@@ -2070,15 +2198,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     dma: 0,
                                     memory: 0,
                                     resolved_mem: 0,
-                                    gpu,
-                                    space_pdb,
-                                    va: va_aligned,
-                                    size: map_len_aligned,
-                                    phys_gpu,
-                                    phys_size: size,
+                                    gpu: plan.gpu,
+                                    space_pdb: plan.space_pdb,
+                                    space_id: plan.space_id,
+                                    va: plan.va_aligned,
+                                    size: plan.map_len_aligned,
+                                    phys_gpu: plan.phys_gpu,
+                                    phys_size: plan.size,
                                     phys_backing: Some(backing),
                                     pending_cleanup: true,
                                     hw_mapped: engine.has_engine(),
+                                    dma_sparse: plan.dma_sparse,
                                 })
                             {
                                 clear_va_table(self);
@@ -2099,9 +2229,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         } else {
-            if map_len_aligned != 0 {
-                if engine.take_last_map_unconfirmed(gpu) {
-                    self.classes.cancel_dma_map(client, dma, va_aligned);
+            if plan.map_len_aligned != 0 {
+                if engine.take_last_map_unconfirmed(plan.gpu) {
+                    self.classes
+                        .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
                     if let Ok(Some((old_gpu, old_size, old_backing))) =
                         self.classes
                             .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
@@ -2109,15 +2240,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 dma: 0,
                                 memory: 0,
                                 resolved_mem: 0,
-                                gpu,
-                                space_pdb,
-                                va: va_aligned,
-                                size: map_len_aligned,
-                                phys_gpu,
-                                phys_size: size,
+                                gpu: plan.gpu,
+                                space_pdb: plan.space_pdb,
+                                space_id: plan.space_id,
+                                va: plan.va_aligned,
+                                size: plan.map_len_aligned,
+                                phys_gpu: plan.phys_gpu,
+                                phys_size: plan.size,
                                 phys_backing: Some(backing),
                                 pending_cleanup: true,
                                 hw_mapped: engine.has_engine(),
+                                dma_sparse: plan.dma_sparse,
                             })
                     {
                         clear_va_table(self);
@@ -2134,14 +2267,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                 } else {
                     rollback_va_table(self);
-                    self.classes.memory.unpin_export(phys_gpu, backing);
-                    if !self.classes.memory.has_backing_ref(phys_gpu, backing) {
+                    self.classes.memory.unpin_export(plan.phys_gpu, backing);
+                    if !self.classes.memory.has_backing_ref(plan.phys_gpu, backing) {
                         self.classes.memory.release_video_scatter(backing);
                         let tmp = memory::Object {
                             client: 0,
                             handle: 0,
-                            gpu: phys_gpu,
-                            size,
+                            gpu: plan.phys_gpu,
+                            size: plan.size,
                             backing,
                             p2p: 0,
                             duped: false,
@@ -2149,7 +2282,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         memory::release(&tmp, os);
                     }
                 }
-                self.classes.cancel_dma_map(client, dma, va_aligned);
+                self.classes
+                    .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
             } else {
                 rollback_va_table(self);
             }
@@ -2233,7 +2367,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             if engine.has_engine() || rec.hw_mapped {
                 let st = if rec.space_pdb != 0 {
-                    engine.unmap_space(rec.gpu, rec.space_pdb, va, unmap_size)
+                    engine.unmap_space_checked(
+                        rec.gpu,
+                        rec.space_pdb,
+                        rec.space_id,
+                        va,
+                        unmap_size,
+                        rec.dma_sparse,
+                    )
                 } else {
                     engine.unmap_default_vram_checked(rec.gpu, va, unmap_size)
                 };

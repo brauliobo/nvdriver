@@ -170,6 +170,33 @@ pub const fn bar1_zero_len(at: u64, end: u64, mapped: u64) -> Option<u64> {
     Some(if left < chunk { left } else { chunk })
 }
 
+/// Zeroes the full `[phys, phys + bytes)` VRAM range using `bar1_zero` for the fast 1:1 BAR1
+/// prefix below `bar1_mapped` and `bar0_fill` for both BAR1 fallbacks and any tail at or above
+/// `bar1_mapped`. Fails closed on alignment/overflow errors or if `bar0_fill` fails.
+pub fn zero_vram_range<E>(
+    phys: u64,
+    bytes: u64,
+    bar1_mapped: u64,
+    einval: E,
+    mut bar1_zero: impl FnMut(u64, u64) -> bool,
+    mut bar0_fill: impl FnMut(u64, u64) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    if (phys & 3) != 0 || (bytes & 3) != 0 {
+        return Err(einval);
+    }
+    let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(einval)?);
+    while let Some(len) = bar1_zero_len(at, end, bar1_mapped) {
+        if !bar1_zero(at, len) {
+            bar0_fill(at, len)?;
+        }
+        at += len;
+    }
+    if at < end {
+        bar0_fill(at, end - at)?;
+    }
+    Ok(())
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -2819,6 +2846,88 @@ mod tests {
         // No window, an empty block.
         assert_eq!(pieces(0, MIB, 0), []);
         assert_eq!(pieces(MIB, MIB, 256 * MIB), []);
+    }
+
+    #[test]
+    fn zero_vram_range_zeroes_tail_above_bar1_and_fails_closed_on_error() {
+        const MIB: u64 = 1 << 20;
+        // Straddling 256 MiB BAR1 boundary: prefix via BAR1, tail via BAR0.
+        let mut bar1_ops = Vec::new();
+        let mut bar0_ops = Vec::new();
+        assert_eq!(
+            zero_vram_range(
+                255 * MIB,
+                45 * MIB,
+                256 * MIB,
+                -22i32,
+                |at, len| {
+                    bar1_ops.push((at, len));
+                    true
+                },
+                |at, len| {
+                    bar0_ops.push((at, len));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(bar1_ops, vec![(255 * MIB, MIB)]);
+        assert_eq!(bar0_ops, vec![(256 * MIB, 44 * MIB)]);
+
+        // Completely above BAR1 window (or bar1_mapped == 0): full extent goes through BAR0.
+        let mut bar0_only = Vec::new();
+        assert_eq!(
+            zero_vram_range(
+                256 * MIB,
+                8 * MIB,
+                256 * MIB,
+                -22i32,
+                |_, _| panic!("BAR1 must not be called above bar1_mapped"),
+                |at, len| {
+                    bar0_only.push((at, len));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(bar0_only, vec![(256 * MIB, 8 * MIB)]);
+
+        // BAR0 failure on the tail above BAR1 fails closed (never reports Ok).
+        assert_eq!(
+            zero_vram_range(
+                255 * MIB,
+                2 * MIB,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Err(-5i32),
+            ),
+            Err(-5)
+        );
+
+        // Unaligned / overflowing spans fail closed with EINVAL before touching hardware.
+        assert_eq!(
+            zero_vram_range(
+                0x1001,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(())
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            zero_vram_range(
+                u64::MAX - 0xfff,
+                0x2000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(())
+            ),
+            Err(-22)
+        );
     }
 
     #[test]
