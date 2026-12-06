@@ -95,8 +95,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #ifdef CONFIG_PCI_IOV
     if (nv_rs_sriov_is_armed() && nv_rs_sriov_is_target_dev(pdev) && !pdev->is_physfn) {
         dev_warn(&pdev->dev,
-                 "sriov_reveal: PF was pre-scanned before reveal hooks armed (is_physfn=0); "
-                 "re-enumerate PF (remove + rescan) before enabling VFs\n");
+                 "sriov_reveal: SR-IOV is uninitialized on this device (is_physfn=0); "
+                 "verify hardware support and follow the approved SR-IOV bring-up procedure before enabling VFs\n");
     }
 #endif
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
@@ -146,12 +146,16 @@ static void nv_rs_remove(struct pci_dev *pdev)
     if (!owner) return;
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
-        if (!pci_vfs_assigned(pdev))
-            pci_disable_sriov(pdev);
-        else
-            dev_warn(&pdev->dev,
-                     "removing PF with %d assigned VFs still active; skipping pci_disable_sriov\n",
-                     pci_num_vf(pdev));
+        /* Never call pci_disable_sriov() from .remove(): physical PF removal
+         * invokes .remove() with pci_rescan_remove_lock already held, and
+         * sriov_del_vfs() reacquires that mutex, deadlocking teardown before
+         * the GPU owner is released. Explicit disable remains supported via
+         * nv_rs_sriov_configure(pdev, 0) (sriov_numvfs=0), which still rejects
+         * disable while VFs are assigned. */
+        dev_warn(&pdev->dev,
+                 "removing PF with %d VFs enabled (%s); skipping pci_disable_sriov in .remove() to avoid pci_rescan_remove_lock deadlock\n",
+                 pci_num_vf(pdev),
+                 pci_vfs_assigned(pdev) ? "assigned" : "unassigned");
     }
 #endif
     /* No engines/IRQs are active during current preparation. Future runtime
@@ -166,7 +170,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 {
     int error;
-    u16 max_vfs;
+    int max_vfs;
 
     if (num_vfs < 0)
         return -EINVAL;
@@ -181,15 +185,21 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 
     if (!pdev->is_physfn) {
         dev_err(&pdev->dev,
-                "SR-IOV is not initialized on this PF (is_physfn=0); "
-                "re-enumerate PF after loading nvidia_rs with sriov_bdfs\n");
+                "SR-IOV is uninitialized on this device (is_physfn=0); "
+                "verify hardware support and follow the approved SR-IOV bring-up procedure before enabling VFs\n");
         return -ENODEV;
     }
 
     max_vfs = nv_rs_sriov_effective_limit(pdev);
-    if (max_vfs > 0 && (u32)num_vfs > (u32)max_vfs) {
+    if (max_vfs < 0) {
         dev_err(&pdev->dev,
-                "requested %d VFs exceeds effective SR-IOV limit %u (ARI=%d)\n",
+                "failed to verify SR-IOV capability layout/InitialVFs (%d); refusing to enable VFs\n",
+                max_vfs);
+        return max_vfs;
+    }
+    if (max_vfs > 0 && num_vfs > max_vfs) {
+        dev_err(&pdev->dev,
+                "requested %d VFs exceeds effective SR-IOV limit %d (ARI=%d)\n",
                 num_vfs, max_vfs,
                 (pdev->bus && pci_ari_enabled(pdev->bus)) ? 1 : 0);
         return -ERANGE;
