@@ -2351,20 +2351,35 @@ def build_qemu_supervisor_cmd(
     return [*timeout_prefix, *qemu_args]
 
 
+def _split_posix_components(path_str: str) -> list[str]:
+    """Split a POSIX path into components, preserving `.` and trailing `/` semantics."""
+    parts = [p for p in path_str.split("/") if p]
+    if path_str.endswith("/"):
+        parts.append(".")
+    return parts
+
+
 def _resolve_within_guest_usr(host_usr: Path, rel_path: str, max_hops: int = 40) -> Path | None:
     """Resolve `rel_path` strictly inside `host_usr` (mounted at `/usr` in the guest).
 
-    Follows symlinks component-by-component and rejects any link that escapes
-    guest `/usr` (for example `/etc/alternatives/python3` or `../../etc/...`),
-    because the guest mounts only host `/usr` and has an isolated `/etc`.
+    Follows symlinks component-by-component with POSIX directory enforcement
+    (rejecting any non-directory intermediate component, including before `.`,
+    `..`, or a trailing `/`) and rejects any link that escapes guest `/usr`
+    (for example `/etc/alternatives/python3` or `../../etc/...`), because the
+    guest mounts only host `/usr` and has an isolated `/etc`.
     """
     root = host_usr.resolve()
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode):
+            return None
+    except OSError:
+        return None
     cur = root
-    queue = [p for p in rel_path.split("/") if p and p != "."]
+    queue = _split_posix_components(rel_path)
     hops = 0
     while queue:
         part = queue.pop(0)
-        if part in ("", "."):
+        if part == ".":
             continue
         if part == "..":
             if cur == root:
@@ -2384,16 +2399,21 @@ def _resolve_within_guest_usr(host_usr: Path, rel_path: str, max_hops: int = 40)
                 target = os.readlink(nxt)
             except OSError:
                 return None
+            if not target:
+                return None
+            parts = _split_posix_components(target)
             if target.startswith("/"):
-                parts = [p for p in target.split("/") if p and p != "."]
+                while parts and parts[0] == ".":
+                    parts.pop(0)
                 if not parts or parts[0] != "usr":
                     return None
                 cur = root
                 queue = parts[1:] + queue
             else:
-                parts = [p for p in target.split("/") if p and p != "."]
                 queue = parts + queue
         else:
+            if queue and not stat.S_ISDIR(st.st_mode):
+                return None
             cur = nxt
     try:
         final_st = os.lstat(cur)

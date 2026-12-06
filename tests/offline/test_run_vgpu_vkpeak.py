@@ -998,6 +998,13 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             (empty_usr / "bin/python3").symlink_to("python3.12")
             self.assertEqual(harness.require_guest_python3(empty_usr), fake_py312.resolve())
 
+            # Non-directory intermediate components (file/../file, file/., file/) must be rejected.
+            for bad_target in ("python3.12/../python3.12", "python3.12/.", "python3.12/"):
+                (empty_usr / "bin/python3").unlink()
+                (empty_usr / "bin/python3").symlink_to(bad_target)
+                with self.assertRaises(RuntimeError):
+                    harness.require_guest_python3(empty_usr)
+
             # Absolute guest-/usr symlink (/usr/bin/python3.12) is also accepted.
             (empty_usr / "bin/python3").unlink()
             (empty_usr / "bin/python3").symlink_to("/usr/bin/python3.12")
