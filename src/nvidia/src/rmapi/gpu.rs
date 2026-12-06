@@ -6011,7 +6011,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
-        let virt_page_size = quad(&reply, 96);
+        let virt_page_size = memory::virtual_selected_page_size(params, is_gsp_rm);
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
             object,

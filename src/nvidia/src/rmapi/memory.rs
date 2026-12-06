@@ -974,6 +974,48 @@ fn free_blocks_sorted<R>(
             None
         };
     }
+    let has_overlap = sorted.windows(2).any(|w| w[1].base <= w[0].last);
+    if has_overlap {
+        let mut cursor = last;
+        loop {
+            let mut max_last: Option<u64> = None;
+            for &extent in sorted {
+                if extent.base <= cursor && extent.last >= first {
+                    let clamped = extent.last.min(cursor);
+                    max_last = Some(match max_last {
+                        Some(cur) => cur.max(clamped),
+                        None => clamped,
+                    });
+                }
+            }
+            let Some(occ_end) = max_last else {
+                return visit(first, cursor);
+            };
+            if occ_end < cursor {
+                if let Some(result) = visit(occ_end + 1, cursor) {
+                    return Some(result);
+                }
+            }
+            // Collapse across all extents covering `occ_end` (and any chained overlaps).
+            let mut block_base = occ_end;
+            loop {
+                let mut next_base = block_base;
+                for &extent in sorted {
+                    if extent.base <= block_base && extent.last >= block_base {
+                        next_base = next_base.min(extent.base);
+                    }
+                }
+                if next_base == block_base {
+                    break;
+                }
+                block_base = next_base;
+            }
+            if block_base <= first {
+                return None;
+            }
+            cursor = block_base - 1;
+        }
+    }
     let mut cursor = last;
     for &extent in sorted.iter().rev() {
         if extent.base > cursor || extent.last < first {
@@ -1699,7 +1741,7 @@ fn virtual_request(
         size = size.wrapping_sub(pad);
         if let Some(srv) = server_reserved {
             if size != 0 && offset <= srv.last && offset.saturating_add(size - 1) >= srv.base {
-                return Err(status::INVALID_PARAMETER);
+                return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
     }
@@ -3971,6 +4013,26 @@ pub fn map_protection(flags: u32) -> u32 {
     }
 }
 
+/// Returns the effective page size selected for a virtual memory allocation request
+/// (`gvaspaceApplyDefaultAlignment`), preserving explicit 4K/64K/2M requests and
+/// default-page selections whose reply clears `NVOS32_ATTR_PAGE_SIZE`.
+pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
+    if block.len() < PARAMS {
+        return PAGE_64K;
+    }
+    let mut params = Params::read(block);
+    let request_page = params.page_attr();
+    match request_page {
+        1 => PAGE_4K,
+        2 => PAGE_64K,
+        3 => PAGE_2M,
+        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false) {
+            Ok((PAGE_2M, _)) => PAGE_2M,
+            _ => PAGE_64K,
+        },
+    }
+}
+
 /// Returns whether `kind` is a Turing+ compressible PTE kind (`0x08..=0x0e`).
 pub const fn is_turing_compressible_kind(kind: u8) -> bool {
     matches!(kind, 0x08..=0x0e)
@@ -5142,6 +5204,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(ext.base > srv.last);
+
+        // Fixed placement overlapping `server_reserved` must fail with INSUFFICIENT_RESOURCES.
+        let mut fixed_block = [0u8; PARAMS];
+        put(&mut fixed_block, 0, 0xc1d0_0001);
+        put(&mut fixed_block, 8, FLAG_VIRTUAL | FLAG_FIXED);
+        put(&mut fixed_block, 24, 2 << 23);
+        put_quad(&mut fixed_block, 80, srv.base);
+        put_quad(&mut fixed_block, 64, 0x0010_0000);
+        assert_eq!(virtual_selected_page_size(&fixed_block, true), PAGE_64K);
+        assert_eq!(
+            virtual_memory_sorted_for_arch(&mut fixed_block, &heap, &[], Some(srv), true),
+            Err(status::INSUFFICIENT_RESOURCES)
+        );
+
+        // Reverse contiguous search over nested overlapping extents ([4, 12) + [6, 8) MiB
+        // in 16 MiB) must not allocate inside [10, 16) MiB.
+        let region16 = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let nested = [
+            Extent {
+                base: 0x0040_0000,
+                last: 0x00bf_ffff,
+            },
+            Extent {
+                base: 0x0060_0000,
+                last: 0x007f_ffff,
+            },
+        ];
+        let mut rev_req = make_video_block(0x0060_0000, 1, FLAG_REVERSE, 0);
+        assert_eq!(
+            video_sorted(&mut rev_req, &region16, &nested),
+            Err(status::NOT_SUPPORTED)
+        );
 
         // Non-Turing path must reject `kind_override > 0xff` instead of truncating.
         assert_eq!(
