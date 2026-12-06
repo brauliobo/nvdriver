@@ -4,8 +4,12 @@ source (`--620-src`) or an unstripped open-gpu-kernel-modules `nv-kernel.o_binar
 
 Packs the decompressed per-chip GSP RISC-V bootloader (`GspRmBoot`), SEC2 HS booter
 load/unload (`BooterLoadUcode` / `BooterUnloadUcode`), and SEC2 generic bootloader
-(`Sec2GenericBl`) into a compact binary container (`NVRSGB01`) loaded by `nvidia_rs.ko`
-via `request_firmware`.
+(`Sec2GenericBl`) into an offline `NVRSGB01` binary container pending kernel runtime
+integration (installing a `*_boot.fw` pack does not change the firmware currently
+loaded by `nvidia_rs.ko`).
+
+GA103/GA104/GA106/GA107 share the `ga102` boot pack (`chip_id = 4`, `ga102_boot.fw`),
+so `--chip ga106` (and sibling aliases) resolves to canonical `ga102`.
 
 Only signed GPU ucode data payloads are copied; no x86_64 CPU code is extracted.
 Licensing note: the source `g_bindata_*.c` tables in NVIDIA open-gpu-kernel-modules carry
@@ -42,6 +46,7 @@ import hashlib
 import os
 import re
 import struct
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -55,6 +60,18 @@ CHIPS = {
     "ga102": (4, "GA102"),
     "ad102": (5, "AD102"),
 }
+
+# Consumer Ampere (GA103/GA104/GA106/GA107) shares the GA102 GSP/SEC2 boot pack (`ga102_boot.fw`, chip_id=4).
+CHIP_ALIASES = {
+    "ga103": "ga102",
+    "ga104": "ga102",
+    "ga106": "ga102",
+    "ga107": "ga102",
+}
+
+
+def resolve_chip_key(chip: str) -> str:
+    return CHIP_ALIASES.get(chip, chip)
 
 # (kind_id, archive_prefix, label_suffix)
 SECTION_SPECS = [
@@ -181,6 +198,7 @@ def _parse_c_bindata_file(path: Path) -> dict[str, bytes]:
 
 
 def build_pack_from_620_src(src_root: Path, chip_key: str) -> tuple[bytes, bytes]:
+    chip_key = resolve_chip_key(chip_key)
     chip_id, chip_upper = CHIPS[chip_key]
     boot_chip = "TU102" if chip_key == "tu116" else chip_upper
     gen_dir = src_root / "src/nvidia/generated"
@@ -358,6 +376,7 @@ def _decode_object_symbol(
 
 
 def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -> bytes:
+    chip_key = resolve_chip_key(chip_key)
     chip_id, chip_upper = CHIPS[chip_key]
     boot_chip = "TU102" if chip_key == "tu116" else chip_upper
     sections: list[tuple[int, bytes]] = []
@@ -413,15 +432,46 @@ def _assemble_pack(chip_id: int, sections: list[tuple[int, bytes]], digest: byte
     return bytes(hdr + table + pad_hdr + body)
 
 
+def _atomic_write_bytes(out_path: Path, data: bytes) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--620-src", dest="src_620", type=Path, default=None,
                     help="Path to NVIDIA 620.73.04 open-gpu-kernel-modules source root (or set NV_RS_620_SRC)")
     ap.add_argument("--rm-object", type=Path, default=None,
                     help="Path to unstripped 580.178.04 nv-kernel.o_binary (or set NV_RS_ORIGINAL_BINARY)")
-    ap.add_argument("--chip", choices=sorted(CHIPS), default="ga102")
+    ap.add_argument(
+        "--chip",
+        choices=sorted([*CHIPS, *CHIP_ALIASES]),
+        default="ga102",
+        help="Target chip (ga103/ga104/ga106/ga107 alias to the shared ga102 boot pack)",
+    )
     ap.add_argument("-o", "--out", type=Path, default=None)
     args = ap.parse_args()
+    chip_key = resolve_chip_key(args.chip)
 
     env_620 = os.environ.get("NV_RS_620_SRC")
     env_rm_obj = os.environ.get("NV_RS_ORIGINAL_BINARY")
@@ -433,20 +483,19 @@ def main() -> int:
         rm_object = Path(env_rm_obj) if env_rm_obj else None
 
     if src_620 is not None:
-        pack, src_sha = build_pack_from_620_src(src_620, args.chip)
-        out_path = args.out or (ROOT / f"target/firmware/nvidia/nvdriver/{args.chip}_boot.fw")
+        pack, src_sha = build_pack_from_620_src(src_620, chip_key)
+        out_path = args.out or (ROOT / f"target/firmware/nvidia/nvdriver/{chip_key}_boot.fw")
         source_desc = f"620-src={src_620} payload_sha256={src_sha.hex()[:16]}..."
     elif rm_object is not None:
         blob = rm_object.read_bytes()
         syms = _parse_elf_symbols(blob)
-        pack = build_pack_from_object(blob, syms, args.chip)
-        out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{args.chip}_boot.fw")
+        pack = build_pack_from_object(blob, syms, chip_key)
+        out_path = args.out or (ROOT / f"target/firmware/nvidia-rs/580.178.04/{chip_key}_boot.fw")
         source_desc = f"rm-object={rm_object}"
     else:
         ap.error("pass --620-src (or set NV_RS_620_SRC) or --rm-object (or set NV_RS_ORIGINAL_BINARY)")
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(pack)
+    _atomic_write_bytes(out_path, pack)
     print(
         f"wrote {out_path} ({len(pack)} bytes, {source_desc}, "
         f"pack_sha256={hashlib.sha256(pack).hexdigest()[:16]}...)"

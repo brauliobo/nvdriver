@@ -273,6 +273,40 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                 self.assertEqual(pack[off : off + size], expected[kind])
             self.assertEqual(seen_kinds_env, set(expected.keys()))
 
+    def test_ga106_alias_produces_shared_ga102_pack_and_atomic_write_preserves_existing(self) -> None:
+        blob, _expected = _make_bindata_pvt_elf64("ga102")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            obj = root / "nv-kernel.o_binary"
+            out_ga102 = root / "ga102_boot.fw"
+            out_ga106 = root / "ga106_boot.fw"
+            obj.write_bytes(blob)
+
+            with redirect_stdout(io.StringIO()):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga102", "-o", str(out_ga102)],
+                ):
+                    self.assertEqual(extractor.main(), 0)
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga106", "-o", str(out_ga106)],
+                ):
+                    self.assertEqual(extractor.main(), 0)
+
+            self.assertEqual(out_ga106.read_bytes(), out_ga102.read_bytes())
+            self.assertEqual(extractor.resolve_chip_key("ga106"), "ga102")
+
+            # Simulated failure during write must leave the existing output pack intact.
+            prev = out_ga106.read_bytes()
+            with mock.patch.object(extractor.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    extractor._atomic_write_bytes(out_ga106, b"corrupt")
+            self.assertEqual(out_ga106.read_bytes(), prev)
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
