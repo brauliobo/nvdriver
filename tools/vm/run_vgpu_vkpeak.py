@@ -324,6 +324,7 @@ def check_vfio_group_idle(vfio_dev: Path) -> None:
 
 
 _LOCK_HOLD_SUPERVISOR_CODE = """
+from __future__ import annotations
 import fcntl, json, os, sys, time
 from pathlib import Path
 
@@ -686,28 +687,40 @@ def acquire_vfio_group_lock(group_num: int, lock_dir: Path | None = None) -> Ite
     trusted_uids = _trusted_lock_uids()
     base = lock_dir or (OUT_BASE / ".locks")
     base.parent.mkdir(parents=True, exist_ok=True)
-    created_base = False
-    try:
-        os.mkdir(base, 0o700)
-        created_base = True
-    except FileExistsError:
-        pass
-    if created_base and os.geteuid() == 0:
-        sudo_uid_s = os.environ.get("SUDO_UID")
-        sudo_gid_s = os.environ.get("SUDO_GID")
-        if sudo_uid_s and sudo_gid_s:
-            try:
-                os.chown(base, int(sudo_uid_s), int(sudo_gid_s))
-            except (OSError, ValueError):
-                pass
 
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     if hasattr(os, "O_CLOEXEC"):
         dir_flags |= os.O_CLOEXEC
+
+    created_base = False
+    parent_fd = -1
+    dir_fd = -1
+    parent_st: os.stat_result | None = None
     try:
-        dir_fd = os.open(base, dir_flags)
-    except OSError as exc:
-        raise RuntimeError(f"Refusing to use untrusted VFIO lock directory {base}: {exc}") from exc
+        try:
+            parent_fd = os.open(base.parent, dir_flags)
+            parent_st = os.fstat(parent_fd)
+        except OSError as exc:
+            raise RuntimeError(f"Refusing to use untrusted VFIO lock parent directory {base.parent}: {exc}") from exc
+        if not base.name:
+            raise RuntimeError(f"Refusing to use invalid VFIO lock directory {base}")
+        try:
+            os.mkdir(base.name, 0o700, dir_fd=parent_fd)
+            created_base = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(f"Unable to create VFIO lock directory {base}: {exc}") from exc
+        try:
+            dir_fd = os.open(base.name, dir_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise RuntimeError(f"Refusing to use untrusted VFIO lock directory {base}: {exc}") from exc
+    finally:
+        if parent_fd >= 0:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
 
     lock_name = f"vfio-group-{group_num}.lock"
     lock_path = base / lock_name
@@ -725,6 +738,29 @@ def acquire_vfio_group_lock(group_num: int, lock_dir: Path | None = None) -> Ite
                 f"VFIO lock directory {base} must not be group/world writable "
                 f"(mode={oct(dir_st.st_mode & 0o777)})"
             )
+        # Only chown via the validated directory fd (never by pathname) when we freshly created it
+        # as root inside a trusted parent directory.
+        if (
+            created_base
+            and os.geteuid() == 0
+            and dir_st.st_uid == 0
+            and parent_st is not None
+            and parent_st.st_uid in trusted_uids
+            and (
+                (parent_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) == 0
+                or (parent_st.st_mode & stat.S_ISVTX) != 0
+            )
+        ):
+            sudo_uid_s = os.environ.get("SUDO_UID")
+            sudo_gid_s = os.environ.get("SUDO_GID")
+            if sudo_uid_s and sudo_gid_s:
+                try:
+                    sudo_uid = int(sudo_uid_s)
+                    sudo_gid = int(sudo_gid_s)
+                    if sudo_uid in trusted_uids and sudo_gid >= 0:
+                        os.fchown(dir_fd, sudo_uid, sudo_gid)
+                except (OSError, ValueError):
+                    pass
 
         open_flags = os.O_NOFOLLOW
         if hasattr(os, "O_CLOEXEC"):
@@ -975,8 +1011,10 @@ PYEOF
         EFFECTIVE_ICD_JSON="$TRANSLATED_ICD_JSON"
     fi
 fi
-export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"
-export VK_DRIVER_FILES="$EFFECTIVE_ICD_JSON"
+if [ -r "$EFFECTIVE_ICD_JSON" ]; then
+    export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"
+    export VK_DRIVER_FILES="$EFFECTIVE_ICD_JSON"
+fi
 
 echo "=== SECTION:ENV ==="
 uname -a
@@ -1114,8 +1152,15 @@ else
     echo "VKMARK_HELP_OK=0"
     FAIL=1
 fi
-if [ -d /usr/lib/vkmark ]; then
-    ls -la --color=never /usr/lib/vkmark 2>/dev/null || ls -la /usr/lib/vkmark 2>&1 || true
+VKMARK_WINSYS_DIR=""
+for d in /usr/lib/vkmark /usr/lib/x86_64-linux-gnu/vkmark; do
+    if [ -d "$d" ]; then
+        VKMARK_WINSYS_DIR="$d"
+        break
+    fi
+done
+if [ -n "$VKMARK_WINSYS_DIR" ]; then
+    ls -la --color=never "$VKMARK_WINSYS_DIR" 2>/dev/null || ls -la "$VKMARK_WINSYS_DIR" 2>&1 || true
     echo "VKMARK_WINSYS_DIR_OK=1"
 else
     echo "VKMARK_WINSYS_DIR_OK=0"
@@ -1219,7 +1264,7 @@ else
         VKMARK_CANDIDATE_COUNT=$((VKMARK_CANDIDATE_COUNT + 1))
         echo "VKMARK_TRY_WINSYS=$ws"
         echo "VKMARK_ATTEMPT_BEGIN=$ws"
-        /usr/bin/timeout {vkmark_timeout} /usr/bin/vkmark --winsys-dir /usr/lib/vkmark --winsys "$ws"{vkm_extra} > /tmp/vkmark_out.txt 2>&1
+        /usr/bin/timeout {vkmark_timeout} /usr/bin/vkmark --winsys "$ws"{vkm_extra} > /tmp/vkmark_out.txt 2>&1
         rc=$?
         cat /tmp/vkmark_out.txt
         echo "VKMARK_ATTEMPT_END=$ws rc=$rc"
@@ -1953,6 +1998,7 @@ class QemuStillAliveError(RuntimeError):
 
 
 _PRIVILEGED_CHECK_AND_SIGNAL_CODE = """
+from __future__ import annotations
 import os, signal, sys
 from pathlib import Path
 
@@ -2017,22 +2063,9 @@ try:
             raise SystemExit(0)
         except OSError:
             pass
-    status2, text2 = read_cmdline(pid)
-    if status2 == "not_found":
-        print("NOT_FOUND")
-        raise SystemExit(0)
-    if status2 == "unreadable":
-        print("UNREADABLE")
-        raise SystemExit(0)
-    if ("qemu-system" not in text2) or (marker not in text2):
-        print("OTHER")
-        raise SystemExit(0)
-    try:
-        os.kill(pid, sig_num)
-    except ProcessLookupError:
-        print("NOT_FOUND")
-        raise SystemExit(0)
-    print("SIGNALED")
+    # Never fall back to numeric-PID os.kill(), which can hit a reused PID if QEMU exits
+    # between the /proc cmdline check and signal delivery.
+    print("UNAVAILABLE")
 finally:
     if pidfd is not None:
         try:
@@ -2109,6 +2142,7 @@ def _privileged_inspect_or_signal(pid: int, marker: str, sig_num: int) -> tuple[
         "MATCH": "match",
         "UNREADABLE": "unreadable",
         "SIGNALED": "signaled",
+        "UNAVAILABLE": "unavailable",
     }
     if token in mapping:
         return mapping[token], None
@@ -2116,7 +2150,11 @@ def _privileged_inspect_or_signal(pid: int, marker: str, sig_num: int) -> tuple[
 
 
 def _verified_local_signal(pid: int, marker: str, sig_num: int) -> str:
-    """Deliver `sig_num` locally ONLY after pinning `pidfd` (when available) and verifying cmdline."""
+    """Deliver `sig_num` locally ONLY via pinned `pidfd` after verifying cmdline.
+
+    Returns 'unavailable' rather than falling back to numeric-PID `os.kill()`, so a PID reused
+    between verification and signaling can never be signaled.
+    """
     pidfd: int | None = None
     if hasattr(os, "pidfd_open"):
         try:
@@ -2138,15 +2176,8 @@ def _verified_local_signal(pid: int, marker: str, sig_num: int) -> str:
             except PermissionError:
                 raise
             except OSError:
-                pass
-        state = _inspect_qemu_pid(pid, marker)
-        if state != "match":
-            return state
-        try:
-            os.kill(pid, sig_num)
-        except ProcessLookupError:
-            return "not_found"
-        return "signaled"
+                return "unavailable"
+        return "unavailable"
     finally:
         if pidfd is not None:
             try:
@@ -2216,7 +2247,11 @@ def ensure_qemu_exited(
                 last_signal_error = err
             elif res_state in ("not_found", "other"):
                 return
-            elif res_state == "unreadable":
+            elif res_state in ("unreadable", "unavailable"):
+                if res_state == "unavailable":
+                    last_signal_error = RuntimeError(
+                        f"pidfd-based verified signaling unavailable for QEMU PID {pid}; refusing numeric-PID kill"
+                    )
                 break
         else:
             try:
@@ -2227,6 +2262,10 @@ def ensure_qemu_exited(
             if res_state in ("not_found", "other"):
                 return
             if res_state != "signaled":
+                if res_state == "unavailable":
+                    last_signal_error = RuntimeError(
+                        f"pidfd-based verified signaling unavailable for QEMU PID {pid}; refusing numeric-PID kill"
+                    )
                 break
 
         wait_until = time.monotonic() + 3.0
@@ -2510,6 +2549,7 @@ def main() -> int:
         t0 = time.monotonic()
         timed_out = False
         qemu_cmd_returned = False
+        launch_failed_pre_exec = False
         try:
             proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=qemu_timeout + 20)
             qemu_cmd_returned = True
@@ -2524,37 +2564,41 @@ def main() -> int:
             stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             serial = stdout + stderr
             qemu_rc = None
+        except OSError:
+            launch_failed_pre_exec = True
+            raise
         finally:
-            try:
-                ensure_qemu_exited(
-                    pidfile,
-                    marker=str(initramfs_path),
-                    use_sudo=need_sudo,
-                    require_confirmed_exit=not qemu_cmd_returned,
-                )
-            except QemuStillAliveError as exc:
-                if vfio_reservation is not None:
-                    vfio_reservation.transfer_to_supervisor(
-                        exc.pid,
-                        str(initramfs_path),
-                        pidfile=pidfile,
+            if not (launch_failed_pre_exec and _read_pidfile_best_effort(pidfile) is None):
+                try:
+                    ensure_qemu_exited(
+                        pidfile,
+                        marker=str(initramfs_path),
                         use_sudo=need_sudo,
+                        require_confirmed_exit=not qemu_cmd_returned,
                     )
-                raise
-            except Exception:
-                pid_candidate = _read_pidfile_best_effort(pidfile)
-                unconfirmed = (
-                    (pid_candidate is not None and _inspect_qemu_pid(pid_candidate, str(initramfs_path)) in ("match", "unreadable"))
-                    or (pid_candidate is None and not qemu_cmd_returned)
-                )
-                if unconfirmed and vfio_reservation is not None:
-                    vfio_reservation.transfer_to_supervisor(
-                        pid_candidate,
-                        str(initramfs_path),
-                        pidfile=pidfile,
-                        use_sudo=need_sudo,
+                except QemuStillAliveError as exc:
+                    if vfio_reservation is not None:
+                        vfio_reservation.transfer_to_supervisor(
+                            exc.pid,
+                            str(initramfs_path),
+                            pidfile=pidfile,
+                            use_sudo=need_sudo,
+                        )
+                    raise
+                except Exception:
+                    pid_candidate = _read_pidfile_best_effort(pidfile)
+                    unconfirmed = (
+                        (pid_candidate is not None and _inspect_qemu_pid(pid_candidate, str(initramfs_path)) in ("match", "unreadable"))
+                        or (pid_candidate is None and not qemu_cmd_returned)
                     )
-                raise
+                    if unconfirmed and vfio_reservation is not None:
+                        vfio_reservation.transfer_to_supervisor(
+                            pid_candidate,
+                            str(initramfs_path),
+                            pidfile=pidfile,
+                            use_sudo=need_sudo,
+                        )
+                    raise
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.parent.mkdir(parents=True, exist_ok=True)

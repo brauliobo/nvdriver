@@ -900,6 +900,141 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             translated = json.loads(dst_manifest.read_text())
             self.assertEqual(translated["ICD"]["library_path"], "/usr/lib/libGLX_nvidia.so.0")
 
+    def test_embedded_helpers_future_annotations_and_no_numeric_pid_kill_fallback(self) -> None:
+        self.assertTrue(
+            harness._LOCK_HOLD_SUPERVISOR_CODE.lstrip().startswith("from __future__ import annotations")
+        )
+        self.assertTrue(
+            harness._PRIVILEGED_CHECK_AND_SIGNAL_CODE.lstrip().startswith("from __future__ import annotations")
+        )
+        self.assertNotIn("os.kill(pid, sig_num)", harness._PRIVILEGED_CHECK_AND_SIGNAL_CODE)
+        self.assertIn('print("UNAVAILABLE")', harness._PRIVILEGED_CHECK_AND_SIGNAL_CODE)
+
+        # When pidfd_open is unavailable locally, _verified_local_signal must return "unavailable"
+        # without calling numeric-PID os.kill(), and ensure_qemu_exited must raise QemuStillAliveError.
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "qemu.pid"
+            pidfile.write_text("777777\n")
+            kill_calls: list[tuple[int, int]] = []
+
+            def _forbidden_kill(pid: int, sig: int) -> None:
+                kill_calls.append((pid, int(sig)))
+
+            clock = [0.0]
+
+            def _tick() -> float:
+                clock[0] += 10.0
+                return clock[0]
+
+            with mock.patch.object(harness, "_inspect_qemu_pid", return_value="match"), mock.patch.object(
+                harness.os, "pidfd_open", side_effect=OSError("ENOSYS"), create=True
+            ), mock.patch.object(harness.os, "kill", side_effect=_forbidden_kill), mock.patch.object(
+                harness.time, "monotonic", side_effect=_tick
+            ), mock.patch.object(harness.time, "sleep"):
+                with self.assertRaises(harness.QemuStillAliveError) as ctx:
+                    harness.ensure_qemu_exited(pidfile, marker="initramfs.cpio.gz", use_sudo=False, grace_sec=0.1)
+            self.assertEqual(kill_calls, [])
+            self.assertEqual(ctx.exception.pid, 777777)
+            self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+            self.assertIn("refusing numeric-PID kill", str(ctx.exception.__cause__))
+
+    def test_init_script_conditional_icd_exports_and_default_vkmark_winsys_dir(self) -> None:
+        gpu_script = harness.build_init_script(
+            kmods=["9pnet.ko"],
+            mode="vfio",
+            nv_modparams=[],
+            extra_modules=[],
+            vkpeak_args="",
+            vkpeak_timeout=60,
+            run_vkmark=True,
+        )
+        self.assertIn('if [ -r "$EFFECTIVE_ICD_JSON" ]; then\n    export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"', gpu_script)
+        self.assertNotIn("--winsys-dir /usr/lib/vkmark", gpu_script)
+        self.assertIn('/usr/bin/vkmark --winsys "$ws"', gpu_script)
+
+        no_gpu_script = harness.build_init_script(
+            kmods=["9pnet.ko"],
+            mode="no-gpu",
+            nv_modparams=[],
+            extra_modules=[],
+            vkpeak_args="",
+            vkpeak_timeout=60,
+        )
+        self.assertIn("/usr/lib/x86_64-linux-gnu/vkmark", no_gpu_script)
+
+    def test_vfio_lock_dir_uses_fchown_not_pathname_chown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fresh_dir = root / "sudo_created_locks"
+            fchown_calls: list[tuple[int, int, int]] = []
+            real_fstat = os.fstat
+
+            def _fake_fstat(fd: int) -> os.stat_result:
+                st = real_fstat(fd)
+                # Simulate root ownership (uid=0) on parent and created dir while running unprivileged.
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+            with mock.patch.object(harness.os, "geteuid", return_value=0), mock.patch.dict(
+                os.environ, {"SUDO_UID": "1000", "SUDO_GID": "1000"}, clear=False
+            ), mock.patch.object(harness.os, "fstat", side_effect=_fake_fstat), mock.patch.object(
+                harness.os, "chown", side_effect=AssertionError("pathname os.chown must not be used")
+            ), mock.patch.object(
+                harness.os, "fchown", side_effect=lambda fd, uid, gid: fchown_calls.append((fd, uid, gid))
+            ):
+                with harness.acquire_vfio_group_lock(65, lock_dir=fresh_dir):
+                    pass
+            self.assertEqual(len(fchown_calls), 1)
+            self.assertEqual(fchown_calls[0][1:], (1000, 1000))
+
+    def test_pre_exec_launch_failure_preserves_oserror_and_releases_vfio_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vkpeak_dir = root / "vkpeak"
+            vkpeak_dir.mkdir()
+            vkpeak_bin = vkpeak_dir / "vkpeak"
+            vkpeak_bin.write_bytes(b"#!/bin/sh\n")
+            vkpeak_bin.chmod(0o755)
+            fake_kernel = root / "vmlinuz"
+            fake_kernel.write_bytes(b"K")
+            runs_dir = root / "runs"
+
+            def _fake_build_initramfs(out_dir: Path, kver: str, init_script: str, staged_kmods_dir=None) -> Path:
+                p = out_dir / "initramfs.cpio.gz"
+                p.write_bytes(b"G")
+                return p
+
+            with mock.patch.object(harness, "OUT_BASE", runs_dir), mock.patch.object(
+                harness, "find_kernel", return_value=(fake_kernel, "6.18.0-test")
+            ), mock.patch.object(harness, "collect_9p_kmods", return_value=[]), mock.patch.object(
+                harness, "build_initramfs", side_effect=_fake_build_initramfs
+            ), mock.patch.object(
+                harness, "resolve_vfio_group", return_value=77
+            ), mock.patch.object(
+                harness, "ensure_vfio_bound", return_value=77
+            ), mock.patch.object(
+                harness.os, "access", return_value=True
+            ), mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=FileNotFoundError(2, "No such file or directory", "qemu-system-x86_64"),
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "run_vgpu_vkpeak.py",
+                    "--vfio-bdf",
+                    "0000:01:00.4",
+                    "--vkpeak-dir",
+                    str(vkpeak_dir),
+                ],
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    harness.main()
+
+            # VFIO group 77 lock must be released cleanly (no standby supervisor holding it).
+            with harness.acquire_vfio_group_lock(77, lock_dir=runs_dir / ".locks"):
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()
