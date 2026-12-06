@@ -194,6 +194,10 @@ pub fn encode_virtual_memset_zero_push(
         return Some((0, 0));
     }
     let total = bytes.min(MAX_PUSH_BYTES);
+    let end = dst_va.checked_add(total)?;
+    if end > (1u64 << 49) {
+        return None;
+    }
     let aligned_bytes = if (dst_va & 15) == 0 { total & !15 } else { 0 };
     let tail_bytes = total - aligned_bytes;
     let plc_bit = if disable_plc {
@@ -492,30 +496,71 @@ pub const fn scrub_seq_reached(done: u32, target: u32) -> bool {
 pub struct AsyncScrubExtent {
     pub base: u64,
     pub len: u64,
+    /// Hardware 32-bit CE semaphore fence when `pending` is `true`; ignored when `false`.
     pub seq: u32,
+    /// `true` while the CE scrub fence `seq` is still in flight; `false` once confirmed scrubbed.
+    pub pending: bool,
+}
+
+impl AsyncScrubExtent {
+    #[inline]
+    pub const fn pending_seq(&self) -> Option<u32> {
+        if self.pending {
+            Some(self.seq)
+        } else {
+            None
+        }
+    }
+}
+
+/// Outcome of [`AsyncScrubTracker::take_covering`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrubCoverage {
+    /// All bytes in the requested range are already confirmed scrubbed by hardware.
+    Completed,
+    /// Covered by one or more in-flight scrubs; caller must wait for this 32-bit fence.
+    Pending(u32),
 }
 
 /// Bounded, sorted, non-overlapping tracker of freed VRAM ranges queued for (or already
 /// completed by) the background Copy Engine scrubber.
 ///
-/// Every entry `(base, len, seq)` guarantees that once the CE semaphore reaches `seq`,
-/// `[base, base + len)` contains zeroed DRAM and cleared CBC metadata. Evicting an entry
-/// is always safe (it only forces a synchronous re-scrub on a later allocation).
+/// Every entry `(base, len, seq, pending)` guarantees that `[base, base + len)` contains
+/// zeroed DRAM and cleared CBC metadata once `!pending` (confirmed completed) or once the
+/// CE semaphore reaches `seq`. Completed extents are retired out of pending fence
+/// comparisons via `retire_completed(done_seq)` so they can never outlive the 32-bit
+/// wrapping half-range window. All-zero storage (`vzalloc`/`kzalloc`) is a valid empty
+/// tracker, and [`Self::init_in_place`] resets an existing slot without stack temporaries.
 pub struct AsyncScrubTracker {
     entries: [AsyncScrubExtent; ASYNC_SCRUB_CAPACITY],
     len: usize,
 }
 
 impl AsyncScrubTracker {
+    const EMPTY_EXTENT: AsyncScrubExtent = AsyncScrubExtent {
+        base: 0,
+        len: 0,
+        seq: 0,
+        pending: false,
+    };
+
     pub const fn new() -> Self {
         Self {
-            entries: [AsyncScrubExtent {
-                base: 0,
-                len: 0,
-                seq: 0,
-            }; ASYNC_SCRUB_CAPACITY],
+            entries: [Self::EMPTY_EXTENT; ASYNC_SCRUB_CAPACITY],
             len: 0,
         }
+    }
+
+    /// Initializes or resets an `AsyncScrubTracker` in place without materializing a large
+    /// stack temporary or calling `memset`.
+    #[inline(never)]
+    pub fn init_in_place(&mut self) {
+        let mut i = 0usize;
+        while i < ASYNC_SCRUB_CAPACITY {
+            self.entries[i] = core::hint::black_box(Self::EMPTY_EXTENT);
+            i += 1;
+        }
+        self.len = 0;
     }
 
     #[inline]
@@ -558,6 +603,36 @@ impl AsyncScrubTracker {
         self.len += 1;
     }
 
+    /// Marks every pending extent whose fence has been reached by `done_seq` as confirmed
+    /// completed (`pending = false`) and coalesces adjacent completed extents.
+    ///
+    /// Callers must invoke this (directly or via `insert` / `take_covering`) before more
+    /// than `2^31 - 1` fences elapse so completed extents never remain in wrapping comparisons.
+    #[inline(never)]
+    pub fn retire_completed(&mut self, done_seq: u32) {
+        let mut i = 0usize;
+        while i < self.len {
+            if self.entries[i].pending && scrub_seq_reached(done_seq, self.entries[i].seq) {
+                self.entries[i].pending = false;
+                self.entries[i].seq = 0;
+            }
+            if i > 0
+                && !self.entries[i - 1].pending
+                && !self.entries[i].pending
+                && self.entries[i - 1]
+                    .base
+                    .saturating_add(self.entries[i - 1].len)
+                    == self.entries[i].base
+            {
+                let add_len = self.entries[i].len;
+                self.entries[i - 1].len = self.entries[i - 1].len.saturating_add(add_len);
+                self.delete_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Removes `[base, base + len)` from all tracked intervals, splitting or trimming
     /// partially overlapping entries.
     #[inline(never)]
@@ -587,11 +662,13 @@ impl AsyncScrubTracker {
                     base: e.base,
                     len: base - e.base,
                     seq: e.seq,
+                    pending: e.pending,
                 };
                 let right = AsyncScrubExtent {
                     base: end,
                     len: e_end - end,
                     seq: e.seq,
+                    pending: e.pending,
                 };
                 if self.len < ASYNC_SCRUB_CAPACITY {
                     self.entries[i] = left;
@@ -613,12 +690,16 @@ impl AsyncScrubTracker {
         }
     }
 
-    /// Records that `[base, base + len)` is scrubbed once the CE semaphore reaches `seq`.
+    /// Records that `[base, base + len)` is scrubbed once the CE semaphore reaches `seq`,
+    /// given the latest observed hardware semaphore value `done_seq`.
     #[inline(never)]
-    pub fn insert(&mut self, base: u64, len: u64, seq: u32) {
+    pub fn insert(&mut self, base: u64, len: u64, seq: u32, done_seq: u32) {
+        self.retire_completed(done_seq);
         if len == 0 || base.checked_add(len).is_none() {
             return;
         }
+        let pending = !scrub_seq_reached(done_seq, seq);
+        let stored_seq = if pending { seq } else { 0 };
         self.remove_range(base, len);
         let end = base + len;
         let mut pos = 0usize;
@@ -630,9 +711,12 @@ impl AsyncScrubTracker {
                 .base
                 .saturating_add(self.entries[pos - 1].len)
                 == base
-            && self.entries[pos - 1].seq == seq;
-        let merge_right =
-            pos < self.len && end == self.entries[pos].base && self.entries[pos].seq == seq;
+            && self.entries[pos - 1].pending == pending
+            && self.entries[pos - 1].seq == stored_seq;
+        let merge_right = pos < self.len
+            && end == self.entries[pos].base
+            && self.entries[pos].pending == pending
+            && self.entries[pos].seq == stored_seq;
         if merge_left && merge_right {
             let right_len = self.entries[pos].len;
             self.entries[pos - 1].len = self.entries[pos - 1]
@@ -670,19 +754,29 @@ impl AsyncScrubTracker {
                 pos -= 1;
             }
         }
-        self.insert_at(pos, AsyncScrubExtent { base, len, seq });
+        self.insert_at(
+            pos,
+            AsyncScrubExtent {
+                base,
+                len,
+                seq: stored_seq,
+                pending,
+            },
+        );
     }
 
     /// If `[base, base + len)` is completely covered by tracked scrubbed intervals,
-    /// consumes `[base, base + len)` and returns the highest `seq` that must complete.
+    /// retires any completed fences against `done_seq`, consumes `[base, base + len)`,
+    /// and returns either [`ScrubCoverage::Completed`] or the farthest-ahead pending fence.
     #[inline(never)]
-    pub fn take_covering(&mut self, base: u64, len: u64) -> Option<u32> {
+    pub fn take_covering(&mut self, base: u64, len: u64, done_seq: u32) -> Option<ScrubCoverage> {
+        self.retire_completed(done_seq);
         if len == 0 {
             return None;
         }
         let end = base.checked_add(len)?;
         let mut cur = base;
-        let mut max_seq: Option<u32> = None;
+        let mut max_pending: Option<u32> = None;
         let mut i = 0usize;
         while i < self.len {
             let e = self.entries[i];
@@ -694,16 +788,20 @@ impl AsyncScrubTracker {
             if e.base > cur {
                 return None;
             }
-            max_seq = Some(match max_seq {
-                None => e.seq,
-                Some(m) => {
-                    if scrub_seq_reached(e.seq, m) {
-                        e.seq
-                    } else {
-                        m
+            if let Some(seq) = e.pending_seq() {
+                // Every remaining pending fence is strictly ahead of `done_seq`, so
+                // modular distance `seq.wrapping_sub(done_seq)` defines a total order.
+                max_pending = Some(match max_pending {
+                    None => seq,
+                    Some(m) => {
+                        if seq.wrapping_sub(done_seq) > m.wrapping_sub(done_seq) {
+                            seq
+                        } else {
+                            m
+                        }
                     }
-                }
-            });
+                });
+            }
             cur = e_end.min(end);
             if cur == end {
                 break;
@@ -714,7 +812,10 @@ impl AsyncScrubTracker {
             return None;
         }
         self.remove_range(base, len);
-        max_seq
+        Some(match max_pending {
+            None => ScrubCoverage::Completed,
+            Some(seq) => ScrubCoverage::Pending(seq),
+        })
     }
 }
 
@@ -876,32 +977,97 @@ mod tests {
         // Trailing semaphore release payload == 9
         assert_eq!(buf[21], 9);
         assert_eq!(buf[23], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+
+        // Exact 49-bit boundary end is valid.
+        let exact_va = (1u64 << 49) - 0x2000_0000;
+        assert!(encode_virtual_memset_zero_push(
+            exact_va,
+            0x2000_0000,
+            0x10_6000,
+            10,
+            true,
+            &mut buf
+        )
+        .is_some());
+        // Crossing 2^49 or overflowing u64 must return None before writing any words.
+        let mut untouched = [0xdead_beefu32; MAX_PUSH_DWORDS];
+        assert_eq!(
+            encode_virtual_memset_zero_push(
+                exact_va,
+                0x2000_0010,
+                0x10_6000,
+                11,
+                true,
+                &mut untouched,
+            ),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xdead_beef));
+        assert_eq!(
+            encode_virtual_memset_zero_push(u64::MAX - 8, 16, 0x10_6000, 12, true, &mut untouched),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xdead_beef));
     }
 
     #[test]
     fn async_scrub_tracker_covers_splits_coalesces_and_wraps() {
         let mut t = AsyncScrubTracker::new();
-        t.insert(0x1000_0000, 0x0ac0_0000, 10);
-        t.insert(0x1ac0_0000, 0x0540_0000, 11);
-        // Combined range covered across two entries -> returns max seq (11).
-        assert_eq!(t.take_covering(0x1000_0000, 0x1000_0000), Some(11));
+        t.insert(0x0010_0000, 0x1000, 1, 0);
+        t.init_in_place();
+        assert!(t.is_empty());
+
+        t.insert(0x1000_0000, 0x0ac0_0000, 10, 0);
+        t.insert(0x1ac0_0000, 0x0540_0000, 11, 0);
+        // Combined range covered across two entries -> returns max pending seq (11).
+        assert_eq!(
+            t.take_covering(0x1000_0000, 0x1000_0000, 0),
+            Some(ScrubCoverage::Pending(11))
+        );
         assert!(t.is_empty());
 
         // Partial sub-range consumes middle and preserves both sides.
-        t.insert(0x2000_0000, 0x0040_0000, 20);
-        assert_eq!(t.take_covering(0x2010_0000, 0x0010_0000), Some(20));
+        t.insert(0x2000_0000, 0x0040_0000, 20, 0);
+        assert_eq!(
+            t.take_covering(0x2010_0000, 0x0010_0000, 0),
+            Some(ScrubCoverage::Pending(20))
+        );
         assert_eq!(t.len(), 2);
         // Gap in the middle must fail coverage.
-        assert_eq!(t.take_covering(0x2000_0000, 0x0040_0000), None);
-        assert_eq!(t.take_covering(0x2000_0000, 0x0010_0000), Some(20));
-        assert_eq!(t.take_covering(0x2020_0000, 0x0020_0000), Some(20));
+        assert_eq!(t.take_covering(0x2000_0000, 0x0040_0000, 0), None);
+        assert_eq!(
+            t.take_covering(0x2000_0000, 0x0010_0000, 20),
+            Some(ScrubCoverage::Completed)
+        );
+        assert_eq!(
+            t.take_covering(0x2020_0000, 0x0020_0000, 20),
+            Some(ScrubCoverage::Completed)
+        );
         assert!(t.is_empty());
 
         // Same-seq adjacent ranges coalesce.
-        t.insert(0x3000_0000, 0x10_0000, 30);
-        t.insert(0x3010_0000, 0x10_0000, 30);
+        t.insert(0x3000_0000, 0x10_0000, 30, 0);
+        t.insert(0x3010_0000, 0x10_0000, 30, 0);
         assert_eq!(t.len(), 1);
-        assert_eq!(t.take_covering(0x3000_0000, 0x20_0000), Some(30));
+        assert_eq!(
+            t.take_covering(0x3000_0000, 0x20_0000, 0),
+            Some(ScrubCoverage::Pending(30))
+        );
+
+        // Completed extent from seq=0 must be retired and never beat a live pending
+        // fence at 0x8000_0000 when done=0x7fff_ffff.
+        t.insert(0x4000_0000, 0x10_0000, 0, u32::MAX);
+        t.insert(0x4010_0000, 0x10_0000, 0x8000_0000, 0x7fff_ffff);
+        assert_eq!(
+            t.take_covering(0x4000_0000, 0x20_0000, 0x7fff_ffff),
+            Some(ScrubCoverage::Pending(0x8000_0000))
+        );
+        t.insert(0x5000_0000, 0x10_0000, 0, u32::MAX);
+        t.insert(0x5010_0000, 0x10_0000, 0x8000_0000, 0x7fff_ffff);
+        assert_eq!(
+            t.take_covering(0x5000_0000, 0x20_0000, 0x8000_0000),
+            Some(ScrubCoverage::Completed)
+        );
 
         // Wrap-safe sequence comparison across u32::MAX -> 0.
         assert!(scrub_seq_reached(0, u32::MAX));
