@@ -388,10 +388,14 @@ VKMARK_RC=0
 
             # Simulate --vkmark-args=--help returning rc=0 with zero parsed scenes.
             fake_serial = """
+NVIDIA_ICD_JSON=/usr/share/vulkan/icd.d/nvidia_icd.json
+NVIDIA_ICD_MISSING=0
 VGPU_VKPEAK_BOOT_OK
 KVM_CPUID_VISIBLE=1
 MODPROBE_NVIDIA_RC=0
 NVIDIA_SMI_RC=0
+=== SECTION:VULKANINFO ===
+deviceName = NVIDIA GeForce RTX 3060
 VULKANINFO_RC=0
 === SECTION:VKPEAK ===
 device = NVIDIA GeForce RTX 3060
@@ -417,6 +421,24 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
                 p.write_bytes(b"G")
                 return p
 
+            real_popen = subprocess.Popen
+
+            class _FakeQemuPopen:
+                stdout = None
+                stderr = None
+                returncode = 0
+
+                def communicate(self, timeout=None):
+                    return (fake_serial, "")
+
+                def kill(self):
+                    pass
+
+            def _dispatch_popen(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "qemu-system-x86_64" in cmd:
+                    return _FakeQemuPopen()
+                return real_popen(cmd, *args, **kwargs)
+
             with mock.patch.object(harness, "OUT_BASE", root / "runs"), mock.patch.object(
                 harness, "find_kernel", return_value=(fake_kernel, "6.18.0-test")
             ), mock.patch.object(harness, "collect_9p_kmods", return_value=[]), mock.patch.object(
@@ -429,8 +451,8 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
                 harness.os, "access", return_value=True
             ), mock.patch.object(
                 harness.subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess(["qemu"], 0, stdout=fake_serial, stderr=""),
+                "Popen",
+                side_effect=_dispatch_popen,
             ), mock.patch.object(
                 sys,
                 "argv",
@@ -961,6 +983,11 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             vkpeak_timeout=60,
         )
         self.assertIn("/usr/lib/x86_64-linux-gnu/vkmark", no_gpu_script)
+        # Multiarch NVIDIA ICD manifests (e.g. nvidia_icd.x86_64.json) are discovered before
+        # translation and matched dynamically by basename in the no-GPU loader check.
+        self.assertIn("/usr/share/vulkan/icd.d/nvidia_icd.*.json", no_gpu_script)
+        self.assertIn('ICD_BASENAME=$(basename "$EFFECTIVE_ICD_JSON"', no_gpu_script)
+        self.assertIn('grep -Fq "$ICD_BASENAME" /tmp/vkpeak_nogpu.txt', no_gpu_script)
 
     def test_vfio_lock_dir_uses_fchown_not_pathname_chown(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1003,6 +1030,13 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
                 p.write_bytes(b"G")
                 return p
 
+            real_popen = subprocess.Popen
+
+            def _pre_exec_fail_popen(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "qemu-system-x86_64" in cmd:
+                    raise FileNotFoundError(2, "No such file or directory", "qemu-system-x86_64")
+                return real_popen(cmd, *args, **kwargs)
+
             with mock.patch.object(harness, "OUT_BASE", runs_dir), mock.patch.object(
                 harness, "find_kernel", return_value=(fake_kernel, "6.18.0-test")
             ), mock.patch.object(harness, "collect_9p_kmods", return_value=[]), mock.patch.object(
@@ -1015,8 +1049,8 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
                 harness.os, "access", return_value=True
             ), mock.patch.object(
                 harness.subprocess,
-                "run",
-                side_effect=FileNotFoundError(2, "No such file or directory", "qemu-system-x86_64"),
+                "Popen",
+                side_effect=_pre_exec_fail_popen,
             ), mock.patch.object(
                 sys,
                 "argv",
@@ -1034,6 +1068,162 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             # VFIO group 77 lock must be released cleanly (no standby supervisor holding it).
             with harness.acquire_vfio_group_lock(77, lock_dir=runs_dir / ".locks"):
                 pass
+
+    def test_post_launch_oserror_retains_vfio_lock_and_gpu_verdict_rejects_software_icd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vkpeak_dir = root / "vkpeak"
+            vkpeak_dir.mkdir()
+            vkpeak_bin = vkpeak_dir / "vkpeak"
+            vkpeak_bin.write_bytes(b"#!/bin/sh\n")
+            vkpeak_bin.chmod(0o755)
+            fake_kernel = root / "vmlinuz"
+            fake_kernel.write_bytes(b"K")
+            runs_dir = root / "runs"
+
+            def _fake_build_initramfs(out_dir: Path, kver: str, init_script: str, staged_kmods_dir=None) -> Path:
+                p = out_dir / "initramfs.cpio.gz"
+                p.write_bytes(b"G")
+                return p
+
+            real_popen = subprocess.Popen
+
+            # 1. Post-launch TimeoutExpired + PermissionError on proc.kill() with missing pidfile
+            #    must NOT treat the failure as pre-exec: ensure_qemu_exited must run and raise
+            #    QemuStillAliveError, handing the VFIO reservation to the standby supervisor.
+            class _TimeoutKillEpermPopen:
+                stdout = None
+                stderr = None
+                returncode = None
+
+                def communicate(self, timeout=None):
+                    raise subprocess.TimeoutExpired(cmd=["sudo", "qemu-system-x86_64"], timeout=10)
+
+                def kill(self):
+                    raise PermissionError("cannot kill sudo child")
+
+            def _post_launch_fail_popen(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "qemu-system-x86_64" in cmd:
+                    return _TimeoutKillEpermPopen()
+                return real_popen(cmd, *args, **kwargs)
+
+            transferred: list[tuple[int | None, str]] = []
+            orig_transfer = harness.VfioGroupReservation.transfer_to_supervisor
+
+            def _record_transfer(self_res, pid, marker, pidfile=None, use_sudo=False):
+                transferred.append((pid, marker))
+                # Do not actually leave a long-lived background process holding lock in unit test.
+                return None
+
+            with mock.patch.object(harness, "OUT_BASE", runs_dir), mock.patch.object(
+                harness, "find_kernel", return_value=(fake_kernel, "6.18.0-test")
+            ), mock.patch.object(harness, "collect_9p_kmods", return_value=[]), mock.patch.object(
+                harness, "build_initramfs", side_effect=_fake_build_initramfs
+            ), mock.patch.object(
+                harness, "resolve_vfio_group", return_value=78
+            ), mock.patch.object(
+                harness, "ensure_vfio_bound", return_value=78
+            ), mock.patch.object(
+                harness.os, "access", return_value=True
+            ), mock.patch.object(
+                harness.subprocess,
+                "Popen",
+                side_effect=_post_launch_fail_popen,
+            ), mock.patch.object(
+                harness.VfioGroupReservation,
+                "transfer_to_supervisor",
+                _record_transfer,
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "run_vgpu_vkpeak.py",
+                    "--vfio-bdf",
+                    "0000:01:00.4",
+                    "--vkpeak-dir",
+                    str(vkpeak_dir),
+                ],
+            ):
+                with self.assertRaises(harness.QemuStillAliveError):
+                    harness.main()
+            self.assertEqual(len(transferred), 1)
+            self.assertIsNone(transferred[0][0])
+            _ = orig_transfer
+
+            # 2. GPU mode must fail (`passed=False`, rc=1) when Vulkan ran on software llvmpipe
+            #    or when NVIDIA_ICD_MISSING=1 even though vulkaninfo and vkpeak exited 0.
+            sw_serial = """
+NVIDIA_ICD_JSON=
+NVIDIA_ICD_MISSING=1
+VGPU_VKPEAK_BOOT_OK
+KVM_CPUID_VISIBLE=1
+MODPROBE_NVIDIA_RC=0
+NVIDIA_SMI_RC=0
+=== SECTION:VULKANINFO ===
+deviceName = llvmpipe (LLVM 19.1.7, 256 bits)
+VULKANINFO_RC=0
+=== SECTION:VKPEAK ===
+device = llvmpipe (LLVM 19.1.7, 256 bits)
+fp32-scalar = 100.0 GFLOPS
+VKPEAK_RC=0
+=== SECTION:UNLOAD ===
+RMMOD_NVIDIA_RC=0
+VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
+"""
+            json_out = root / "sw_out.json"
+            log_out = root / "sw_out.log"
+
+            class _SwIcdPopen:
+                stdout = None
+                stderr = None
+                returncode = 0
+
+                def communicate(self, timeout=None):
+                    return (sw_serial, "")
+
+                def kill(self):
+                    pass
+
+            def _sw_popen(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "qemu-system-x86_64" in cmd:
+                    return _SwIcdPopen()
+                return real_popen(cmd, *args, **kwargs)
+
+            with mock.patch.object(harness, "OUT_BASE", runs_dir), mock.patch.object(
+                harness, "find_kernel", return_value=(fake_kernel, "6.18.0-test")
+            ), mock.patch.object(harness, "collect_9p_kmods", return_value=[]), mock.patch.object(
+                harness, "build_initramfs", side_effect=_fake_build_initramfs
+            ), mock.patch.object(
+                harness, "resolve_vfio_group", return_value=79
+            ), mock.patch.object(
+                harness, "ensure_vfio_bound", return_value=79
+            ), mock.patch.object(
+                harness.os, "access", return_value=True
+            ), mock.patch.object(
+                harness.subprocess,
+                "Popen",
+                side_effect=_sw_popen,
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "run_vgpu_vkpeak.py",
+                    "--vfio-bdf",
+                    "0000:01:00.4",
+                    "--vkpeak-dir",
+                    str(vkpeak_dir),
+                    "--json-out",
+                    str(json_out),
+                    "--log-out",
+                    str(log_out),
+                ],
+            ):
+                with redirect_stdout(io.StringIO()):
+                    rc = harness.main()
+            self.assertEqual(rc, 1)
+            report = json.loads(json_out.read_text())
+            self.assertFalse(report["vulkan_nvidia_ok"])
+            self.assertFalse(report["passed"])
 
 
 if __name__ == "__main__":

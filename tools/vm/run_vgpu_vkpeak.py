@@ -973,12 +973,20 @@ export PATH="/usr/bin:/usr/sbin:/bin:/mnt/vkpeak"
 export LD_LIBRARY_PATH="/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu"
 export HOME="/tmp"
 
-# Translate absolute/relative /lib or /lib64 ICD library paths into /usr/lib* when host /usr
-# is usr-merged while keeping guest /lib and /lib64 separate for pre-mount ELF interpreters.
-EFFECTIVE_ICD_JSON="/usr/share/vulkan/icd.d/nvidia_icd.json"
-if [ ! -r "$EFFECTIVE_ICD_JSON" ] && [ -r /etc/vulkan/icd.d/nvidia_icd.json ]; then
-    EFFECTIVE_ICD_JSON="/etc/vulkan/icd.d/nvidia_icd.json"
-fi
+# Discover the installed NVIDIA Vulkan ICD manifest (including distro multiarch names such as
+# `nvidia_icd.x86_64.json`) before translating absolute/relative /lib or /lib64 library paths
+# into /usr/lib* when host /usr is usr-merged.
+EFFECTIVE_ICD_JSON=""
+for cand in \
+    /usr/share/vulkan/icd.d/nvidia_icd.json \
+    /usr/share/vulkan/icd.d/nvidia_icd.*.json \
+    /etc/vulkan/icd.d/nvidia_icd.json \
+    /etc/vulkan/icd.d/nvidia_icd.*.json; do
+    if [ -r "$cand" ]; then
+        EFFECTIVE_ICD_JSON="$cand"
+        break
+    fi
+done
 if [ -r "$EFFECTIVE_ICD_JSON" ] && command -v python3 >/dev/null 2>&1; then
     TRANSLATED_ICD_JSON=$(python3 - "$EFFECTIVE_ICD_JSON" /tmp/nvidia_icd.json <<'PYEOF'
 import json, os, sys
@@ -1014,6 +1022,11 @@ fi
 if [ -r "$EFFECTIVE_ICD_JSON" ]; then
     export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"
     export VK_DRIVER_FILES="$EFFECTIVE_ICD_JSON"
+    echo "NVIDIA_ICD_JSON=$EFFECTIVE_ICD_JSON"
+    echo "NVIDIA_ICD_MISSING=0"
+else
+    echo "NVIDIA_ICD_JSON="
+    echo "NVIDIA_ICD_MISSING=1"
 fi
 
 echo "=== SECTION:ENV ==="
@@ -1135,7 +1148,8 @@ echo "NVIDIA_ICD_LOAD_OK=$ICD_LIB_OK"
 VK_LOADER_DEBUG=driver,error /mnt/vkpeak/vkpeak > /tmp/vkpeak_nogpu.txt 2>&1
 VK_NOGPU_RC=$?
 cat /tmp/vkpeak_nogpu.txt
-if [ "$ICD_LIB_OK" -eq 1 ] && grep -q "nvidia_icd.json" /tmp/vkpeak_nogpu.txt && ! grep -qiE "Failed to open|dlopen failed|invalid manifest" /tmp/vkpeak_nogpu.txt && grep -qi "no vulkan device" /tmp/vkpeak_nogpu.txt; then
+ICD_BASENAME=$(basename "$EFFECTIVE_ICD_JSON" 2>/dev/null || true)
+if [ "$ICD_LIB_OK" -eq 1 ] && [ -n "$ICD_BASENAME" ] && grep -Fq "$ICD_BASENAME" /tmp/vkpeak_nogpu.txt && ! grep -qiE "Failed to open|dlopen failed|invalid manifest" /tmp/vkpeak_nogpu.txt && grep -qi "no vulkan device" /tmp/vkpeak_nogpu.txt; then
     echo "VKPEAK_VULKAN_LINK_OK=1 rc=$VK_NOGPU_RC"
 else
     echo "VKPEAK_VULKAN_LINK_OK=0 rc=$VK_NOGPU_RC"
@@ -2549,26 +2563,55 @@ def main() -> int:
         t0 = time.monotonic()
         timed_out = False
         qemu_cmd_returned = False
-        launch_failed_pre_exec = False
+        child_started = False
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=qemu_timeout + 20)
-            qemu_cmd_returned = True
-            serial = proc.stdout + proc.stderr
-            qemu_rc = proc.returncode
-            if qemu_rc == 124 or (qemu_rc == 137 and (time.monotonic() - t0) >= max(1, qemu_timeout - 1)):
+            proc = subprocess.Popen(
+                qemu_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            child_started = True
+            try:
+                stdout, stderr = proc.communicate(timeout=qemu_timeout + 20)
+                qemu_cmd_returned = True
+                serial = (stdout or "") + (stderr or "")
+                qemu_rc = proc.returncode
+                if qemu_rc == 124 or (qemu_rc == 137 and (time.monotonic() - t0) >= max(1, qemu_timeout - 1)):
+                    timed_out = True
+                    qemu_rc = None
+            except subprocess.TimeoutExpired as exc:
                 timed_out = True
+                try:
+                    proc.kill()
+                except OSError:
+                    # e.g. PermissionError killing a sudo-elevated child; ensure_qemu_exited()
+                    # handles privileged pidfd signaling or retains the VFIO lock.
+                    pass
+                try:
+                    out_tail, err_tail = proc.communicate(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    out_tail, err_tail = "", ""
+                stdout = (
+                    (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+                    + (out_tail or "")
+                )
+                stderr = (
+                    (exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+                    + (err_tail or "")
+                )
+                serial = stdout + stderr
                 qemu_rc = None
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            serial = stdout + stderr
-            qemu_rc = None
-        except OSError:
-            launch_failed_pre_exec = True
-            raise
         finally:
-            if not (launch_failed_pre_exec and _read_pidfile_best_effort(pidfile) is None):
+            if proc is not None:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            if child_started:
                 try:
                     ensure_qemu_exited(
                         pidfile,
@@ -2687,6 +2730,18 @@ def main() -> int:
         done_marker = "VGPU_VKPEAK_GPU_DONE" in serial
 
         vkpeak_parsed = parse_vkpeak_metrics(sections.get("VKPEAK", ""))
+        nvidia_icd_json = parse_kv_str(serial, "NVIDIA_ICD_JSON")
+        nvidia_icd_missing = parse_kv_int(serial, "NVIDIA_ICD_MISSING") == 1
+        vkinfo_section = sections.get("VULKANINFO", "")
+        vkinfo_nvidia_ok = "nvidia" in vkinfo_section.lower()
+        vkpeak_device = str(vkpeak_parsed.get("device") or "")
+        vkpeak_nvidia_ok = "nvidia" in vkpeak_device.lower()
+        vulkan_nvidia_ok = (
+            bool(nvidia_icd_json)
+            and not nvidia_icd_missing
+            and vkinfo_nvidia_ok
+            and vkpeak_nvidia_ok
+        )
 
         extra_mod_rcs = {
             mod: parse_kv_int(serial, f"MODPROBE_{mod.upper()}_RC")
@@ -2736,6 +2791,7 @@ def main() -> int:
             and smi_rc == 0
             and vkinfo_rc == 0
             and vkpeak_rc == 0
+            and vulkan_nvidia_ok
             and gl_ok
             and vkmark_ok
             and rmmod_rc == 0
@@ -2746,6 +2802,8 @@ def main() -> int:
                 "modprobe_nvidia_rc": modprobe_rc,
                 "extra_module_rcs": extra_mod_rcs,
                 "nvidia_smi_rc": smi_rc,
+                "nvidia_icd_json": nvidia_icd_json,
+                "vulkan_nvidia_ok": vulkan_nvidia_ok,
                 "vulkaninfo_rc": vkinfo_rc,
                 "vkpeak_rc": vkpeak_rc,
                 "vkpeak": vkpeak_parsed,
