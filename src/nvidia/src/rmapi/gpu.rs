@@ -3623,6 +3623,25 @@ pub fn fb_info_v2_with_usable(
     fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
 }
 
+fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
+    let ltc_mask = if geo.ltc_count < 32 {
+        (1u32 << geo.ltc_count) - 1
+    } else {
+        u32::MAX
+    };
+    FbTopology {
+        bus_width: geo.bus_width,
+        ram_type: geo.ram_type,
+        fbp_count: geo.fbp_count,
+        fbp_mask: geo.fbp_mask,
+        ltc_count: geo.ltc_count,
+        ltc_mask,
+        lts_count: geo.lts_count,
+        l2_size: geo.l2_cache_bytes,
+        bank_swizzle_alignment: None,
+    }
+}
+
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit effective total VRAM size and
 /// optional client heap size (supporting sub-1 GiB `vram_limit_mb` caps where the reserved
 /// top window scales below 512 MiB).
@@ -3633,16 +3652,13 @@ pub fn fb_info_v2_with_heap(
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
-    fb_info_v2_with_arch(
+    fb_info_v2_with_arch_heap_opt(
         bars,
         usable_vram_bytes,
         explicit_heap_bytes,
         allocated_vram_bytes,
-        0x1000,    // 4096-bit HBM2 bus width
-        0xf,       // NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2
-        8,         // FBP count
-        0xff,      // LTC mask
-        0x60_0000, // 6 MiB L2 cache
+        None,
+        Some(fb_topology_from_geometry(FbGeometry::gv100_default())),
         params,
     )
 }
@@ -3706,22 +3722,7 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
         None
     } else {
         let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);
-        let ltc_mask = if geo.ltc_count < 32 {
-            (1u32 << geo.ltc_count) - 1
-        } else {
-            u32::MAX
-        };
-        Some(FbTopology {
-            bus_width: geo.bus_width,
-            ram_type: geo.ram_type,
-            fbp_count: geo.fbp_count,
-            fbp_mask: geo.fbp_mask,
-            ltc_count: geo.ltc_count,
-            ltc_mask,
-            lts_count: geo.lts_count,
-            l2_size: geo.l2_cache_bytes,
-            bank_swizzle_alignment: None,
-        })
+        Some(fb_topology_from_geometry(geo))
     };
     fb_info_v2_with_arch_heap_opt(
         bars,
@@ -3730,74 +3731,6 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
         allocated_vram_bytes,
         heap_stats,
         topology,
-        params,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fb_info_v2_with_arch(
-    bars: &PciBars,
-    usable_vram_bytes: u64,
-    explicit_heap_bytes: Option<u64>,
-    allocated_vram_bytes: u64,
-    bus_width: u32,
-    ram_type: u32,
-    fbp_count: u32,
-    ltc_mask: u32,
-    l2_size: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    fb_info_v2_with_arch_heap(
-        bars,
-        usable_vram_bytes,
-        explicit_heap_bytes,
-        allocated_vram_bytes,
-        None,
-        bus_width,
-        ram_type,
-        fbp_count,
-        ltc_mask,
-        l2_size,
-        params,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fb_info_v2_with_arch_heap(
-    bars: &PciBars,
-    usable_vram_bytes: u64,
-    explicit_heap_bytes: Option<u64>,
-    allocated_vram_bytes: u64,
-    heap_stats: Option<(u64, u64, u64)>,
-    bus_width: u32,
-    ram_type: u32,
-    fbp_count: u32,
-    ltc_mask: u32,
-    l2_size: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    let fbp_mask = if fbp_count < 32 {
-        (1u32 << fbp_count) - 1
-    } else {
-        u32::MAX
-    };
-    fb_info_v2_with_arch_heap_opt(
-        bars,
-        usable_vram_bytes,
-        explicit_heap_bytes,
-        allocated_vram_bytes,
-        heap_stats,
-        Some(FbTopology {
-            bus_width,
-            ram_type,
-            fbp_count,
-            fbp_mask,
-            ltc_count: ltc_mask.count_ones(),
-            ltc_mask,
-            lts_count: 0x40,
-            l2_size,
-            bank_swizzle_alignment: None,
-        }),
         params,
     )
 }
@@ -4202,7 +4135,9 @@ pub fn gr_info_for_arch(
 ) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 0x3f || nested.len() < 8 * count {
+    // Keep the native 580.178.04 handler limited to the 58 verified indices (`0x00..=0x39`);
+    // R620-only indices (`0x3a..=0x3e`) are answered in `gsp_route` via `r620::gr_info_fill_r620_only`.
+    if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
         return status::INVALID_ARGUMENT;
     }
     let gpc_count = fs.gpc_mask.count_ones();
@@ -4214,7 +4149,7 @@ pub fn gr_info_for_arch(
     let sm_count = tpc_count * sms_per_tpc;
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        if idx > 0x3e {
+        if idx > 0x39 {
             return status::INVALID_ARGUMENT;
         }
         let val: u32 = match idx {
@@ -5013,7 +4948,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.entries
                 .iter()
                 .flatten()
-                .find(|e| e.client == client && e.kind == Kind::Device && e.default_space_id != 0)
+                .find(|e| {
+                    e.client == client
+                        && e.kind == Kind::Device
+                        && e.gpu_id == gpu
+                        && e.default_space_id != 0
+                })
                 .map(|e| e.default_space_id)
         } else {
             self.spaces
@@ -5041,7 +4981,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if s == 0 {
                         (c == client && space == 0)
                             || entries.iter().flatten().any(|e| {
-                                e.client == c && e.kind == Kind::Device && e.default_space_id == id
+                                e.client == c
+                                    && e.kind == Kind::Device
+                                    && e.gpu_id == gpu
+                                    && e.default_space_id == id
                             })
                     } else {
                         spaces
@@ -5667,13 +5610,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         return Err(status::INVALID_ARGUMENT);
                     }
                 }
-                Some((_, Constructed::New(vas))) => {
-                    if vas.externally_owned
-                        || device_default.is_some_and(|d| d.default_pdb.is_some())
-                    {
-                        return Err(status::OBJECT_NOT_FOUND);
-                    }
-                    return Ok(None);
+                Some((_, Constructed::New(_))) => {
+                    return Err(status::OBJECT_NOT_FOUND);
                 }
                 None => return Err(status::OBJECT_NOT_FOUND),
             }
@@ -5771,20 +5709,71 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         status::OK
     }
-    /// Records the page directory for a Device (`0x80`) default VA space (`hVASpace == 0`).
+    /// Records the page directory for a Device (`0x80`) default VA space (`hVASpace == 0`)
+    /// and propagates it to all Devices sharing the same nonzero `default_space_id` on that GPU.
     pub fn set_device_default_directory(
         &mut self,
         client: u32,
         handle: u32,
         directory: Option<PageDir>,
     ) -> NvStatus {
-        let Some(entry) = self.entries.iter_mut().flatten().find(|entry| {
-            entry.client == client && entry.handle == handle && entry.kind == Kind::Device
-        }) else {
+        let Some((gpu_id, space_id)) = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| {
+                entry.client == client && entry.handle == handle && entry.kind == Kind::Device
+            })
+            .map(|entry| (entry.gpu_id, entry.default_space_id))
+        else {
             return status::OBJECT_NOT_FOUND;
         };
-        entry.default_pdb = directory;
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.kind == Kind::Device
+                && ((entry.client == client && entry.handle == handle)
+                    || (space_id != 0
+                        && entry.gpu_id == gpu_id
+                        && entry.default_space_id == space_id))
+            {
+                entry.default_pdb = directory;
+            }
+        }
         status::OK
+    }
+    /// Returns `(default_space_id, default_pdb)` of an existing Device owned by `share_client`
+    /// on `gpu_id` (used when another client allocates a Device with `hClientShare` pointing at it).
+    pub fn shared_device_default_space(
+        &self,
+        share_client: u32,
+        gpu_id: u32,
+    ) -> Option<(u64, Option<PageDir>)> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| {
+                e.client == share_client
+                    && e.kind == Kind::Device
+                    && e.gpu_id == gpu_id
+                    && e.default_space_id != 0
+            })
+            .map(|e| (e.default_space_id, e.default_pdb))
+    }
+    /// Visits every live (non-pending) `DmaMapRecord` owned by `client` referencing `handle`
+    /// as the virtual DMA object, memory handle, or resolved backing memory handle.
+    pub fn for_each_dma_map_for_handle(
+        &self,
+        client: u32,
+        handle: u32,
+        mut f: impl FnMut(&DmaMapRecord),
+    ) {
+        for rec in self.dma_maps.iter().flatten() {
+            if !rec.pending_cleanup
+                && rec.client == client
+                && (rec.dma == handle || rec.memory == handle || rec.resolved_mem == handle)
+            {
+                f(rec);
+            }
+        }
     }
     /// Returns the Device (`0x80`) default VA space page directory, if recorded.
     pub fn device_default_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
@@ -6364,17 +6353,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
-        let shared_space_id = if share != 0 && share != object.client {
+        let (default_space_id, default_pdb) = if share != 0 && share != object.client {
             self.classes
-                .entries
-                .iter()
-                .flatten()
-                .find(|e| e.client == share && e.kind == Kind::Device && e.gpu_id == gpu_id)
-                .map(|e| e.default_space_id)
+                .shared_device_default_space(share, gpu_id)
+                .unwrap_or_else(|| (self.classes.alloc_space_id(), None))
         } else {
-            None
+            (self.classes.alloc_space_id(), None)
         };
-        let default_space_id = shared_space_id.unwrap_or_else(|| self.classes.alloc_space_id());
         self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -6388,7 +6373,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
             dma_offset: 0,
             dma_limit: 0,
-            default_pdb: None,
+            default_pdb,
             default_space_id,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
@@ -6701,6 +6686,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let compr_req = (get(params, 24) >> 12) & 3;
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let granted = match self.classes.memory.video_alloc_for_arch(
@@ -6712,9 +6698,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
+        let mut pte_kind = granted.pte_kind;
         let engine = &mut *self.engine;
         let channels = &self.classes.channels;
-        let scrub_res = self.classes.memory.visit_video_extents(
+        let mut scrub_res = self.classes.memory.visit_video_extents(
             granted.offset,
             granted.size,
             granted.scatter_id,
@@ -6724,7 +6711,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     device.gpu_id,
                     ext.base,
                     len,
-                    granted.pte_kind,
+                    pte_kind,
                     channels,
                 );
                 if st == status::OK {
@@ -6734,11 +6721,50 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             },
         );
+        // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
+        // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+        // fall back to the matching uncompressed Turing+ kind, clear the granted compression
+        // and ZBC flags in `reply`, and scrub with the uncompressed kind.
+        // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
+        if scrub_res == Err(status::NOT_SUPPORTED)
+            && matches!(pte_kind, 0x08..=0x0e)
+            && compr_req != 1
+        {
+            let alloc_kind = get(&reply, 4);
+            let out_attr = get(&reply, 24) & !(3 << 12);
+            pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            reply[24..28].copy_from_slice(&out_attr.to_le_bytes());
+            reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
+            let out_attr2 = get(&reply, 28);
+            if out_attr2 & 0x2_0000 == 0 {
+                let updated_attr2 = (out_attr2 & !3) | 1; // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
+                reply[28..32].copy_from_slice(&updated_attr2.to_le_bytes());
+            }
+            scrub_res = self.classes.memory.visit_video_extents(
+                granted.offset,
+                granted.size,
+                granted.scatter_id,
+                |ext| {
+                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                    let st = engine.scrub_video_memory_for_kind(
+                        device.gpu_id,
+                        ext.base,
+                        len,
+                        pte_kind,
+                        channels,
+                    );
+                    if st == status::OK {
+                        Ok(())
+                    } else {
+                        Err(st)
+                    }
+                },
+            );
+        }
         if let Err(scrub_status) = scrub_res {
             self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
         }
-        let mut pte_kind = granted.pte_kind;
         // On Turing+ (GSP-RM) GPUs, select exact uncompressed VRAM PTE kind matching
         // 580.196.07 `memmgrChooseKind_TU102` (0x23d030) / `memmgrChooseKindZ_TU102` (0x23cf50):
         // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
@@ -8379,6 +8405,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             rc
                         }
                     }
+                } else if self.engine.has_engine() {
+                    // Live hardware/GSP engines must attach the real GSP RUSD telemetry
+                    // backing rather than fabricating private synthetic pages.
+                    status::NOT_SUPPORTED
                 } else {
                     let mut synth = [0u8; memory::PARAMS];
                     put(&mut synth, 0, 0x4e56_5253);

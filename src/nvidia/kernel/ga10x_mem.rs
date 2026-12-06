@@ -1156,6 +1156,7 @@ impl Ga10xMem {
     /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
     /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
     /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_vram(
         &mut self,
@@ -1165,7 +1166,30 @@ impl Ga10xMem {
         pages_n: u64,
         kind: u8,
     ) -> Result<(), i32> {
-        let flags = 1u64 | (u64::from(kind) << 56);
+        self.map4k_range_vram_flags(root, va, phys_start, pages_n, kind, false, false)
+    }
+
+    /// Variant of [`Self::map4k_range_vram`] programming explicit MMU v2 `read_only` (bit 6)
+    /// and `volatile` (bit 3) PTE attributes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_vram_flags(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        let mut flags = 1u64 | (u64::from(kind) << 56);
+        if volatile {
+            flags |= 1 << 3;
+        }
+        if read_only {
+            flags |= 1 << 6;
+        }
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
@@ -1240,6 +1264,7 @@ impl Ga10xMem {
     /// Maps a slice of 4 KiB coherent system-memory DMA addresses starting at `va` with MMU v2
     /// PTE `kind` (bits 63:56), demoting any overlapping 2 MiB / 64 KiB entries and writing PTEs
     /// via BAR1 WC (or BAR0 fallback).
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_sysmem(
         &mut self,
@@ -1248,7 +1273,28 @@ impl Ga10xMem {
         dmas: &[u64],
         kind: u8,
     ) -> Result<(), i32> {
-        let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
+        self.map4k_range_sysmem_flags(root, va, dmas, kind, false, true)
+    }
+
+    /// Variant of [`Self::map4k_range_sysmem`] programming explicit MMU v2 `read_only` (bit 6)
+    /// and `volatile` (bit 3) PTE attributes.
+    #[inline(never)]
+    pub fn map4k_range_sysmem_flags(
+        &mut self,
+        root: u64,
+        va: u64,
+        dmas: &[u64],
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
+        if volatile {
+            flags |= 1 << 3;
+        }
+        if read_only {
+            flags |= 1 << 6;
+        }
         let total = dmas.len() as u64;
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;

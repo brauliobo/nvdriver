@@ -1228,6 +1228,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     parent: u32,
     object: u32,
     class: u32,
+    h_client_share: u32,
 ) {
     if client == 0 || object == 0 || object == client {
         return;
@@ -1250,10 +1251,17 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
-        let default_space_id = if class == 0x0080 {
-            (&mut *ptr).classes.alloc_space_id()
+        let (default_space_id, default_pdb) = if class == 0x0080 {
+            if h_client_share != 0 && h_client_share != client {
+                (&*ptr)
+                    .classes
+                    .shared_device_default_space(h_client_share, gpu_id)
+                    .unwrap_or_else(|| ((&mut *ptr).classes.alloc_space_id(), None))
+            } else {
+                ((&mut *ptr).classes.alloc_space_id(), None)
+            }
         } else {
-            0
+            (0, None)
         };
         let _ = (&mut *ptr)
             .classes
@@ -1270,7 +1278,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
                 va_plain: false,
                 dma_offset: 0,
                 dma_limit: 0,
-                default_pdb: None,
+                default_pdb,
                 default_space_id,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,

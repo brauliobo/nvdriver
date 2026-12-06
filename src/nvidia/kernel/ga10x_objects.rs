@@ -402,6 +402,11 @@ pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
         .find(|v| v.client == client && v.handle == handle && v.root != 0)
         .map(|v| v.root)
 }
+
+/// Returns `true` if `root` is a live kernel-managed VA-space PD3 root on `g`.
+pub(crate) fn has_vas_root(g: &Ga10xGpu, root: u64) -> bool {
+    root != 0 && g.objs.vas.iter().any(|v| v.root == root)
+}
 /// Base of kernel-internal `FERMI_VASPACE_A` handles backing each `Device`'s implicit default VA
 /// space (`hVASpace == 0`, used by standalone RM channels such as NVENC/NVDEC). Each slot uses a
 /// distinct `DEV_DEFAULT_VAS_BASE + slot + 1` handle so clients with multiple devices never collide.

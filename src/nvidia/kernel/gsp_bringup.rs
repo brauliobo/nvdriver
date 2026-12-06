@@ -3585,6 +3585,11 @@ pub fn forward_escape(
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
                     let _ = ws.legacy_objects.record(client, parent, object, class);
+                    let h_client_share = if class == 0x0080 && params.len() >= 8 {
+                        rd_u32_le(params, 4)
+                    } else {
+                        0
+                    };
                     unsafe {
                         crate::rmapi_node::on_gsp_legacy_object_alloc(
                             session.gpu_id,
@@ -3592,6 +3597,7 @@ pub fn forward_escape(
                             parent,
                             object,
                             class,
+                            h_client_share,
                         );
                     }
                     if class == 0x2080 {
@@ -3729,6 +3735,7 @@ pub fn forward_escape(
                         payload.client,
                         payload.parent,
                         payload.object,
+                        0,
                         0,
                     );
                 }

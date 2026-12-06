@@ -2221,10 +2221,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let Some(aligned) = span.div_ceil(0x1000).checked_mul(0x1000) else {
                 return status::INVALID_ARGUMENT;
             };
-            if aligned > rec.size {
-                return status::INVALID_ARGUMENT;
-            }
-            aligned
+            aligned.min(rec.size)
         } else {
             rec.size
         };

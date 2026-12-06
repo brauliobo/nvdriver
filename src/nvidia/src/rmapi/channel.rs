@@ -610,8 +610,13 @@ pub trait Engine {
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
-    /// Best-effort background hardware scrub submitted when a VRAM extent is freed so the next
-    /// allocation reusing that range only needs to fence on completion (`pmaFreePages -> scrubSubmitPages`).
+    /// Optional background-scrub optimization hook called when a VRAM extent is freed
+    /// (`pmaFreePages -> scrubSubmitPages`).
+    ///
+    /// Defaults to a no-op; `LiveEnginePool` defers live GSP CE background scrubbing to a
+    /// follow-up change (PR-16). Correctness does not rely on this hook because synchronous
+    /// allocation-time scrubbing via [`Self::scrub_video_memory_for_kind`] zeroes every newly
+    /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->

@@ -4410,7 +4410,32 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             self.0.push((va, vram_phys, size, pte_kind));
             status::OK
         }
+        fn map_space_vram(
+            &mut self,
+            _: u32,
+            _: u64,
+            va: u64,
+            vram_phys: u64,
+            size: u64,
+            pte_kind: u8,
+        ) -> nv_rs_abi::NvStatus {
+            self.0.push((va, vram_phys, size, pte_kind));
+            status::OK
+        }
     }
+    // Explicit 0x90f1 space `vas1` requires a registered page directory before mapping.
+    assert_eq!(
+        node.classes.set_split_vas_directory(
+            cl,
+            vas1,
+            Some(crate::rmapi::channel::PageDir {
+                address: 0x3000_0000,
+                entries: 512,
+                sysmem: false,
+            }),
+        ),
+        status::OK
+    );
     let base_phys = match node.classes.memory.find(cl, mem_h).unwrap().backing {
         memory::Backing::Video { offset, .. } => offset,
         other => panic!("expected Video backing for mem_h, got {other:?}"),
@@ -9735,6 +9760,7 @@ mod pr10_tests {
         fail_vram_map_after: Option<usize>,
         last_unconfirmed: bool,
         clear_unconfirmed_on_unmap: bool,
+        reject_compressible_scrub: bool,
         space_active: bool,
     }
 
@@ -9883,6 +9909,9 @@ mod pr10_tests {
             _: &dyn RunlistOwner,
         ) -> nv_rs_abi::NvStatus {
             self.scrub_kinds.push((gpu, offset, bytes, pte_kind));
+            if self.reject_compressible_scrub && matches!(pte_kind, 0x08..=0x0e) {
+                return status::NOT_SUPPORTED;
+            }
             status::OK
         }
         fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
@@ -10483,6 +10512,23 @@ mod pr10_tests {
             status::TIMEOUT.0
         );
         eng.fail_rusd_poll = false;
+        // 0xde02 must union with the rolled-back 0xde01 mask (0x03), not the failed 0x30.
+        ctrl_top[4..8].copy_from_slice(&0xde02u32.to_le_bytes());
+        let mut other_req = 0x0cu64.to_le_bytes();
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut other_req,
+            ),
+            0
+        );
+        assert_eq!(eng.rusd_polls.last(), Some(&(gpu_id, 0x0f)));
+        ctrl_top[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
         assert_eq!(
             run_escape(
                 &mut node,
@@ -11632,5 +11678,446 @@ mod pr10_tests {
             u64::from_le_bytes(user_top[32..40].try_into().unwrap()),
             0x3_0000_0000u64 - 1
         );
+    }
+
+    #[test]
+    fn r2_fb_info_gv100_ltc_16_and_gr_info_rejects_unverified_indices() {
+        use crate::rmapi::gpu::{fb_info_v2_with_heap, gr_info_for_arch};
+
+        // R2-T7: legacy GV100 fb_info_v2 wrapper derives topology from FbGeometry::gv100_default()
+        // so index 0x22 (LTC_COUNT) reports 16, matching fb_info_v2_for_gpu.
+        let bars = PciBars {
+            bar0: 0xde00_0000,
+            bar0_size: 0x100_0000,
+            bar1: 0x40_0000_0000,
+            bar1_size: 0x8_0000_0000,
+            bar2: 0x48_0000_0000,
+            bar2_size: 0x200_0000,
+        };
+        let mut fb_params = [0u8; 4 + 4 + 2 * 8];
+        fb_params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fb_params[4..8].copy_from_slice(&0x22u32.to_le_bytes()); // LTC_COUNT
+        fb_params[12..16].copy_from_slice(&0x19u32.to_le_bytes()); // FBP_COUNT
+        assert_eq!(
+            fb_info_v2_with_heap(&bars, 0x8_0000_0000, None, 0, &mut fb_params),
+            status::OK
+        );
+        assert_eq!(u32::from_le_bytes(fb_params[8..12].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(fb_params[16..20].try_into().unwrap()), 8);
+
+        // R2-T8: gr_info_for_arch accepts verified indices 0x00..=0x39 and rejects unverified
+        // indices 0x3a..=0x3e (and count > 0x3a) with INVALID_ARGUMENT.
+        let fs = GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0, 0],
+        };
+        let mut ok_params = [0u8; 16];
+        ok_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ok_params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut ok_nested = [0u8; 8];
+        ok_nested[0..4].copy_from_slice(&0x39u32.to_le_bytes());
+        assert_eq!(
+            gr_info_for_arch([0x140, 0, 0], &fs, &ok_params, &mut ok_nested),
+            status::OK
+        );
+        for bad_idx in 0x3au32..=0x3eu32 {
+            let mut bad_nested = [0u8; 8];
+            bad_nested[0..4].copy_from_slice(&bad_idx.to_le_bytes());
+            assert_eq!(
+                gr_info_for_arch([0x140, 0, 0], &fs, &ok_params, &mut bad_nested),
+                status::INVALID_ARGUMENT
+            );
+        }
+        let mut too_many = [0u8; 16];
+        too_many[0..4].copy_from_slice(&0x3bu32.to_le_bytes());
+        too_many[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut big_nested = [0u8; 0x3b * 8];
+        assert_eq!(
+            gr_info_for_arch([0x140, 0, 0], &fs, &too_many, &mut big_nested),
+            status::INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn r2_multi_gpu_alloc_dma_va_explicit_vas_pdb_and_shared_device_pdb_propagation() {
+        let mut node = Box::new(Node::new());
+        let gpu0 = 0x1080u32;
+        let gpu1 = 0x1081u32;
+        node.gpus.add(ga106(0, gpu0)).unwrap();
+        node.gpus.add(ga106(1, gpu1)).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_open(1).unwrap();
+        let who = caller(80, false, 3);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl1 = root(&mut node, &who);
+        let cl2 = root(&mut node, &who);
+        let cl3 = root(&mut node, &who);
+        let cl4 = root(&mut node, &who);
+
+        // Client 1 allocates Device on GPU 0 (instance 0) and Device on GPU 1 (instance 1).
+        let (st, dev0) = alloc(&mut node, &who, cl1, CLASS_DEVICE, &device_block(cl1));
+        assert_eq!(st, 0);
+        let mut dev1_p = device_block(cl1);
+        dev1_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // deviceId = 1 (gpu1)
+        dev1_p[48] = 0; // VAMODE_OPTIONAL so GPU_DEVICE_DEFAULT (index = 3) alias is valid
+        let dev1 = 0x8002u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl1,
+                cl1,
+                dev1,
+                CLASS_DEVICE,
+                &mut dev1_p,
+            ),
+            0
+        );
+
+        // R2-T11: Client 2 shares Client 1's GPU 1 Device (`hClientShare = cl1`).
+        // Client 4 has a distinct GPU 1 Device (no share).
+        let mut dev2_p = device_block(cl1);
+        dev2_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        dev2_p[4..8].copy_from_slice(&cl1.to_le_bytes()); // hClientShare = cl1
+        let dev2 = 0x8003u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl2,
+                cl2,
+                dev2,
+                CLASS_DEVICE,
+                &mut dev2_p,
+            ),
+            0
+        );
+        let mut dev4_p = device_block(cl4);
+        dev4_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let dev4 = 0x8005u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl4,
+                cl4,
+                dev4,
+                CLASS_DEVICE,
+                &mut dev4_p,
+            ),
+            0
+        );
+
+        // R2-T10: Explicit internally owned 0x90f1 VA space without a registered page directory
+        // MUST return OBJECT_NOT_FOUND even when the Device has default_pdb == None!
+        let mut vas_new_p = [0u8; 56];
+        vas_new_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_new_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl1,
+                dev1,
+                0x9010,
+                0x90f1,
+                &mut vas_new_p,
+            ),
+            0
+        );
+        assert_eq!(
+            node.classes
+                .resolve_space_page_dir_checked_with_gpu(cl1, 0x9010, dev1, 0),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+
+        // R2-T11: Setting default_pdb on dev1 propagates to existing sharing dev2, leaves distinct
+        // dev4 untouched, and a later sharing Device (cl3/dev3) inherits default_pdb at creation!
+        let pdb1 = PageDir {
+            address: 0x4400_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl1, dev1, Some(pdb1)),
+            status::OK
+        );
+        assert_eq!(node.classes.device_default_directory(cl1, dev1), Some(pdb1));
+        assert_eq!(node.classes.device_default_directory(cl2, dev2), Some(pdb1));
+        assert_eq!(node.classes.device_default_directory(cl4, dev4), None);
+
+        let mut dev3_p = device_block(cl1);
+        dev3_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        dev3_p[4..8].copy_from_slice(&cl1.to_le_bytes()); // hClientShare = cl1
+        let dev3 = 0x8004u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl3,
+                cl3,
+                dev3,
+                CLASS_DEVICE,
+                &mut dev3_p,
+            ),
+            0
+        );
+        assert_eq!(node.classes.device_default_directory(cl3, dev3), Some(pdb1));
+        assert_eq!(
+            node.classes
+                .resolve_space_page_dir_checked_with_gpu(cl3, 0, dev3, 0),
+            Ok(Some((gpu1, pdb1)))
+        );
+
+        // R2-T9: Client 1 creates an explicit DeviceDefault alias (`index = 3`) on GPU 1 and
+        // reserves the first dynamic VA window [0x1_0000_0000, 0x1_0000_ffff] via that alias.
+        // Dynamic DMA allocation (`space == 0`) on GPU 1 must look up GPU 1's `default_space_id`
+        // (not GPU 0's `dev0`) and therefore skip the reserved VA on GPU 1!
+        let _ = dev0;
+        let mut alias_p = [0u8; 56];
+        alias_p[0..4].copy_from_slice(&3u32.to_le_bytes()); // GPU_DEVICE_DEFAULT
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl1,
+                dev1,
+                0x9020,
+                0x90f1,
+                &mut alias_p,
+            ),
+            0
+        );
+        let first_dyn_va = 0x1_0000_0000u64;
+        assert!(node
+            .classes
+            .memory
+            .record_dma_va_transactional(
+                cl1,
+                0x9020,
+                0x7001,
+                0x3e01,
+                first_dyn_va,
+                0x1_0000,
+                0x1_0000,
+                true,
+            )
+            .is_some());
+        let (alloc_va, _) = node
+            .classes
+            .alloc_dma_va(cl1, 0, 0x7002, 0x3e02, gpu1, 0, 0x1_0000, 0x1_0000)
+            .expect("dynamic VA allocation on GPU 1");
+        assert!(
+            alloc_va >= first_dyn_va + 0x1_0000,
+            "GPU 1 dynamic VA {alloc_va:#x} must not overlap GPU 1 default-space alias reservation"
+        );
+    }
+
+    #[test]
+    fn r2_compr_any_fallback_rusd_fail_closed_and_oversized_unmap_clamp() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1082u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(82, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        eng.reject_compressible_scrub = true;
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        // R2-T12a: COMPR_ANY color VRAM allocation falls back to uncompressed 0x06 when engine
+        // cannot perform compression-aware scrubbing, clearing compression bits in attr and
+        // scrubbing with 0x06.
+        let mut color_any = [0u8; memory::PARAMS];
+        color_any[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        color_any[24..28].copy_from_slice(&((2u32 << 23) | (2u32 << 12)).to_le_bytes()); // PAGE_64K | COMPR_ANY
+        color_any[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4010,
+                memory::CLASS_VIDEO,
+                &mut color_any,
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(color_any[32..36].try_into().unwrap()),
+            0x06
+        );
+        assert_eq!(
+            (u32::from_le_bytes(color_any[24..28].try_into().unwrap()) >> 12) & 3,
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(color_any[28..32].try_into().unwrap()) & 3,
+            1
+        );
+        assert_eq!(eng.scrub_kinds.last().map(|&(_, _, _, k)| k), Some(0x06));
+
+        // R2-T12b: COMPR_ANY Z24S8 depth VRAM allocation falls back to uncompressed 0x03.
+        let mut depth_any = [0u8; memory::PARAMS];
+        depth_any[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        depth_any[4..8].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
+        depth_any[24..28].copy_from_slice(&((2u32 << 23) | 0x000a_2004u32).to_le_bytes()); // PAGE_64K | Z24S8 | COMPR_ANY
+        depth_any[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4011,
+                memory::CLASS_VIDEO,
+                &mut depth_any,
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(depth_any[32..36].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(
+            (u32::from_le_bytes(depth_any[24..28].try_into().unwrap()) >> 12) & 3,
+            0
+        );
+        assert_eq!(eng.scrub_kinds.last().map(|&(_, _, _, k)| k), Some(0x03));
+
+        // R2-T12c: COMPR_REQUIRED fails closed with NOT_SUPPORTED when engine cannot scrub
+        // compressible kinds.
+        let mut color_req = [0u8; memory::PARAMS];
+        color_req[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        color_req[24..28].copy_from_slice(&((2u32 << 23) | (1u32 << 12)).to_le_bytes()); // PAGE_64K | COMPR_REQUIRED
+        color_req[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4012,
+                memory::CLASS_VIDEO,
+                &mut color_req,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        assert!(node.classes.memory.find(cl, 0x4012).is_none());
+
+        // R2-T13: CLASS_USER_SHARED_DATA (`0x00de`) with zero initial mask fails closed on an
+        // active engine when `user_shared_data_backing` is `None`, while succeeding with synthetic
+        // pages on `NoEngine`.
+        let mut rusd_p = [0u8; 8];
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xde10,
+                memory::CLASS_USER_SHARED_DATA,
+                &mut rusd_p,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        assert!(node.classes.memory.find(cl, 0xde10).is_none());
+        let mut no_eng = NoEngine;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                who,
+                cl,
+                sub,
+                0xde11,
+                memory::CLASS_USER_SHARED_DATA,
+                &mut rusd_p,
+            ),
+            0
+        );
+        assert!(node.classes.memory.find(cl, 0xde11).is_some());
+
+        // R2-T15: Oversized RM_UNMAP_MEMORY_DMA (`size > rec.size`) clamps to `rec.size`,
+        // unmaps `rec.size`, removes the record, and returns OK.
+        let mut dma_p = [0u8; 24];
+        dma_p[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7050, 0x70, &mut dma_p),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x7050u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x4010u32.to_le_bytes());
+        map_top[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes()); // length = 64 KiB
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut [],
+            ),
+            0
+        );
+        let mapped_va = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+        let mut unmap_top = [0u8; 0x30];
+        unmap_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        unmap_top[8..12].copy_from_slice(&0x7050u32.to_le_bytes());
+        unmap_top[12..16].copy_from_slice(&0x4010u32.to_le_bytes());
+        unmap_top[24..32].copy_from_slice(&mapped_va.to_le_bytes());
+        unmap_top[32..40].copy_from_slice(&0x4_0000u64.to_le_bytes()); // oversized 256 KiB > 64 KiB
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap_top,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(eng.unmaps.last(), Some(&(gpu_id, 0, mapped_va, 0x1_0000)));
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7050, 0x4010, mapped_va)
+            .is_none());
     }
 }
