@@ -45,7 +45,7 @@ Exit codes:
   2  CLI argument error.
   3  Pack was atomically committed to `--out`, but writing the stdout summary failed;
      the stderr warning prints the committed file's full `pack_sha256`, and callers can
-     confirm the destination bytes by verifying `sha256sum --out` against that digest
+     confirm the destination bytes by verifying `sha256sum -- /path/to/ga102_boot.fw` against that digest
      (or re-running with a fresh `--out` path and comparing file bytes) rather than
      relying solely on the container header digest.
 """
