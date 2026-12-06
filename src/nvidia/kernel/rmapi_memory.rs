@@ -138,6 +138,9 @@ unsafe extern "C" {
         bytes: *mut u8,
         length: usize,
     ) -> u32;
+    fn nv_rs_rmapi_os_mem_check_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
+    fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
+    fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
     fn nv_rs_rmapi_os_kernel_cmpxchg_u64(
         gpu_id: u32,
         token: u64,
@@ -513,6 +516,36 @@ impl OsMemory for KernelOs {
         NvStatus(unsafe {
             nv_rs_rmapi_os_kernel_read(gpu, pages, offset, bytes.as_mut_ptr(), bytes.len())
         })
+    }
+    fn check_atomic_backing(
+        &self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), NvStatus> {
+        // SAFETY: C bridge validates token and byte range under `nv_rs_rmapi_alloc_lock`.
+        match unsafe { nv_rs_rmapi_os_mem_check_atomic(gpu, pages, offset, len) } {
+            0 => Ok(()),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn pin_atomic_backing(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), NvStatus> {
+        // SAFETY: C bridge validates token and byte range and increments pin count under lock.
+        match unsafe { nv_rs_rmapi_os_mem_pin_atomic(gpu, pages, offset, len) } {
+            0 => Ok(()),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn unpin_atomic_backing(&mut self, _gpu: u32, pages: OsToken) {
+        // SAFETY: C bridge looks up token under lock and decrements pin count if present.
+        unsafe { nv_rs_rmapi_os_mem_unpin_atomic(pages) };
     }
     fn kernel_cmpxchg_u64(
         &mut self,

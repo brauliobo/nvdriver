@@ -6683,6 +6683,20 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 status::INVALID_ARGUMENT
             }
         }
+        fn check_atomic_backing(
+            &self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), NvStatus> {
+            let off = offset as usize;
+            let len = len as usize;
+            if len == 0 || off.saturating_add(len) > self.sem_buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
         fn kernel_cmpxchg_u64(
             &mut self,
             _: u32,
@@ -7619,6 +7633,20 @@ fn semsurf_32bit_max_submitted_stride() {
             } else {
                 status::INVALID_ARGUMENT
             }
+        }
+        fn check_atomic_backing(
+            &self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), NvStatus> {
+            let off = offset as usize;
+            let len = len as usize;
+            if len == 0 || off.saturating_add(len) > self.buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            Ok(())
         }
         fn kernel_cmpxchg_u64(
             &mut self,
@@ -10064,8 +10092,13 @@ mod pr10_tests {
         fail_match_offset: bool,
         fail_add_context: bool,
         pub(super) fail_kernel_write: bool,
+        pub(super) non_atomic_tokens: Vec<OsToken>,
+        pub(super) atomic_pins: Vec<OsToken>,
+        pub(super) atomic_unpins: Vec<OsToken>,
+        pub(super) write_calls: usize,
         pub(super) race_before_cmpxchg_u64: Option<(OsToken, u64, u64)>,
         pub(super) race_before_cmpxchg_u32: Option<(OsToken, u64, u32)>,
+        pub(super) race_after_max_read: Option<(OsToken, u64, u64, OsToken, u64, u32)>,
         pub(super) ctl_fds: Vec<(i32, u64)>,
     }
 
@@ -10208,6 +10241,7 @@ mod pr10_tests {
             if off.saturating_add(bytes.len()) > buf.len() {
                 return status::INVALID_ARGUMENT;
             }
+            self.write_calls += 1;
             buf[off..off + bytes.len()].copy_from_slice(bytes);
             status::OK
         }
@@ -10226,7 +10260,51 @@ mod pr10_tests {
                 return status::INVALID_ARGUMENT;
             }
             bytes.copy_from_slice(&buf[off..off + bytes.len()]);
+            if let Some((mtok, moff, new_max, stok, soff, new_sem)) = self.race_after_max_read {
+                if mtok == pages && moff == offset && bytes.len() == 8 {
+                    self.race_after_max_read = None;
+                    self.write_u64(mtok, moff, new_max);
+                    if let Some((_, sbuf)) = self.pages.iter_mut().find(|(t, _)| *t == stok) {
+                        let so = soff as usize;
+                        sbuf[so..so + 4].copy_from_slice(&new_sem.to_le_bytes());
+                    }
+                }
+            }
             status::OK
+        }
+        fn check_atomic_backing(
+            &self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            let Some((_, buf)) = self.pages.iter().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            let len = len as usize;
+            if len == 0 || off.saturating_add(len) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            if self.non_atomic_tokens.contains(&pages) {
+                return Err(status::NOT_SUPPORTED);
+            }
+            Ok(())
+        }
+        fn pin_atomic_backing(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            self.check_atomic_backing(gpu, pages, offset, len)?;
+            self.atomic_pins.push(pages);
+            Ok(())
+        }
+        fn unpin_atomic_backing(&mut self, _: u32, pages: OsToken) {
+            self.atomic_unpins.push(pages);
         }
         fn kernel_cmpxchg_u64(
             &mut self,
@@ -10236,6 +10314,9 @@ mod pr10_tests {
             expected: u64,
             desired: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if self.non_atomic_tokens.contains(&pages) {
+                return Err(status::NOT_SUPPORTED);
+            }
             if let Some((rtok, roff, rval)) = self.race_before_cmpxchg_u64 {
                 if rtok == pages && roff == offset {
                     self.race_before_cmpxchg_u64 = None;
@@ -10254,6 +10335,7 @@ mod pr10_tests {
                 if self.fail_kernel_write {
                     return Err(status::INVALID_STATE);
                 }
+                self.write_calls += 1;
                 buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
             }
             Ok(prev)
@@ -10266,6 +10348,9 @@ mod pr10_tests {
             expected: u32,
             desired: u32,
         ) -> Result<u32, nv_rs_abi::NvStatus> {
+            if self.non_atomic_tokens.contains(&pages) {
+                return Err(status::NOT_SUPPORTED);
+            }
             if let Some((rtok, roff, rval)) = self.race_before_cmpxchg_u32 {
                 if rtok == pages && roff == offset {
                     self.race_before_cmpxchg_u32 = None;
@@ -10287,6 +10372,7 @@ mod pr10_tests {
                 if self.fail_kernel_write {
                     return Err(status::INVALID_STATE);
                 }
+                self.write_calls += 1;
                 buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
             }
             Ok(prev)
@@ -19333,5 +19419,708 @@ mod pr11_sem_surf_tests {
         );
         assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 40);
         assert_eq!(os.read_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF), 40);
+    }
+
+    #[test]
+    fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_aliasing() {
+        use super::super::gpu::{
+            FiredSemWaiter, SEMSURF_MAX_SUBMITTED_OFF, SEMSURF_MONITORED_FENCE_OFF, SEMSURF_STRIDE,
+        };
+        use super::super::memory::{MappingContext, NoOs, OsMemory, OsToken};
+
+        // Default OsMemory::check_atomic_backing / pin_atomic_backing must return NOT_SUPPORTED.
+        assert_eq!(
+            NoOs.check_atomic_backing(0, 1, 0, 8),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            NoOs.pin_atomic_backing(0, 1, 0, 8),
+            Err(status::NOT_SUPPORTED)
+        );
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1106u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(160, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        for h in [0x3e20u32, 0x3e21, 0x3e22, 0x3e23, 0x3e24, 0x3e25] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let tok_64 = os.pages[0].0;
+        let tok_x = os.pages[1].0;
+        let tok_m1 = os.pages[2].0;
+        let tok_y = os.pages[3].0;
+        let tok_m2 = os.pages[4].0;
+        let tok_z = os.pages[5].0;
+
+        // Create 64-bit semaphore surface on 0x3e20 (tok_64) and split surface (0x3e21, 0x3e22).
+        let mut p64 = [0u8; 16];
+        p64[0..4].copy_from_slice(&0x3e20u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda40,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p64,
+            ),
+            0
+        );
+        let mut p_xm1 = [0u8; 16];
+        p_xm1[0..4].copy_from_slice(&0x3e21u32.to_le_bytes());
+        p_xm1[4..8].copy_from_slice(&0x3e22u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda41,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_xm1,
+            ),
+            0
+        );
+
+        // 1) Equal SET_VALUE on a non-atomic/bounced backing returns NOT_SUPPORTED, while
+        //    supported backing returns OK without writing.
+        os.write_u64(tok_64, 0, 10);
+        os.non_atomic_tokens.push(tok_64);
+        let mut sv_eq = [0u8; 16];
+        sv_eq[8..16].copy_from_slice(&10u64.to_le_bytes());
+        let writes_before = os.write_calls;
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0004,
+                0,
+                &mut sv_eq,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(os.write_calls, writes_before);
+
+        // Also check split 32-bit equal SET_VALUE on bounced sem or bounced max backing.
+        os.write_u64(tok_x, 0, 10);
+        os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
+        os.non_atomic_tokens.push(tok_m1);
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda41,
+                0x00da_0004,
+                0,
+                &mut sv_eq,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(os.write_calls, writes_before);
+        os.non_atomic_tokens.clear();
+
+        // Now supported backing: equal SET_VALUE returns OK without issuing any write.
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0004,
+                0,
+                &mut sv_eq,
+            ),
+            0
+        );
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda41,
+                0x00da_0004,
+                0,
+                &mut sv_eq,
+            ),
+            0
+        );
+        assert_eq!(os.write_calls, writes_before);
+
+        // 2) Auto-update REGISTER_WAITER on a non-atomic/bounced backing is rejected upfront
+        //    with NOT_SUPPORTED and NOT enqueued.
+        let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 80);
+        os.non_atomic_tokens.push(tok_64);
+        let mut auto_wait = [0u8; 32];
+        auto_wait[8..16].copy_from_slice(&20u64.to_le_bytes());
+        auto_wait[16..24].copy_from_slice(&30u64.to_le_bytes());
+        auto_wait[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0003,
+                0,
+                &mut auto_wait,
+            ),
+            status::NOT_SUPPORTED.0
+        );
+        assert!(!node.classes.has_semsurf_waiters());
+        // Plain waiter (new_val == 0) is still accepted on non-atomic backing.
+        let mut plain_wait = [0u8; 32];
+        plain_wait[8..16].copy_from_slice(&20u64.to_le_bytes());
+        plain_wait[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0003,
+                0,
+                &mut plain_wait,
+            ),
+            0
+        );
+        let mut unreg = [0u8; 24];
+        unreg[8..16].copy_from_slice(&20u64.to_le_bytes());
+        unreg[16..24].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0005,
+                0,
+                &mut unreg,
+            ),
+            0
+        );
+        os.non_atomic_tokens.clear();
+
+        // Defense-in-depth: if an accepted auto-update waiter later hits NOT_SUPPORTED during
+        // servicing/polling, it is retired (event posted at most once, threshold refreshed,
+        // atomic pin released) instead of spinning forever.
+        os.atomic_pins.clear();
+        os.atomic_unpins.clear();
+        os.posted_event_files.clear();
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0003,
+                0,
+                &mut auto_wait,
+            ),
+            0
+        );
+        assert_eq!(os.atomic_pins, vec![tok_64]);
+        os.write_u64(tok_64, 0, 20);
+        os.non_atomic_tokens.push(tok_64);
+        node.classes
+            .service_user_semsurf_waiters(None, None, None, &mut os);
+        assert!(!node.classes.has_semsurf_waiters());
+        assert_eq!(os.posted_event_files, vec![who.owner]);
+        assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+        assert_eq!(os.atomic_unpins, vec![tok_64]);
+        // Also verify poll_semsurf_waiters defense-in-depth retirement.
+        os.non_atomic_tokens.clear();
+        os.atomic_pins.clear();
+        os.atomic_unpins.clear();
+        os.write_u64(tok_64, 0, 10);
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda40,
+                0x00da_0003,
+                0,
+                &mut auto_wait,
+            ),
+            0
+        );
+        os.write_u64(tok_64, 0, 20);
+        os.non_atomic_tokens.push(tok_64);
+        let mut fired = [FiredSemWaiter::default(); 4];
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            1
+        );
+        assert!(!node.classes.has_semsurf_waiters());
+        assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+        assert_eq!(os.atomic_unpins, vec![tok_64]);
+        os.non_atomic_tokens.clear();
+
+        // 3) Split-counter epoch-change race:
+        //    max=0xffff_ffff, payload=0xffff_fffe advancing to max=0x1_0000_0002, payload=2
+        //    after max1 read and before payload read during SET_VALUE(3):
+        //    SET_VALUE(3) must detect the epoch change and reject with INVALID_ARGUMENT
+        //    without writing 3.
+        os.write_u64(tok_x, 0, 0xffff_fffe);
+        os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 0xffff_ffff);
+        os.race_after_max_read = Some((
+            tok_m1,
+            SEMSURF_MAX_SUBMITTED_OFF,
+            0x1_0000_0002,
+            tok_x,
+            0,
+            2,
+        ));
+        let mut sv3 = [0u8; 16];
+        sv3[8..16].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda41,
+                0x00da_0004,
+                0,
+                &mut sv3,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 2);
+        assert_eq!(
+            os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+            0x1_0000_0002
+        );
+
+        // 4) Split-counter reader isolation during failed/rolled-back SET_VALUE(0x1_0000_0014)
+        //    from 10: read_semsurf_value called mid-update (after maxSubmitted is raised to
+        //    0x1_0000_0014 and before payload CAS fails and rolls back maxSubmitted to 10)
+        //    must observe 10 (never 0x1_0000_000a / retracted progress!).
+        os.write_u64(tok_x, 0, 10);
+        os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
+        let entry_split = node.classes.find(cl, 0xda41).unwrap();
+        let rec_split = node.classes.find_semsurf(entry_split.instance).unwrap();
+
+        struct MidUpdateReaderOs<'a> {
+            inner: &'a mut TestOs,
+            classes: &'a crate::rmapi::gpu::GpuClasses<64>,
+            rec: crate::rmapi::gpu::SemSurfEntry,
+            max_tok: OsToken,
+            observed_mid_read: Option<u64>,
+            raw_max_mid: Option<u64>,
+            fail_u32: bool,
+        }
+        impl OsMemory for MidUpdateReaderOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                f: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, f)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+                let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == pages)?;
+                let off = offset as usize;
+                Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+            }
+            fn kernel_read(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &mut [u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_read(g, p, o, b)
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn check_atomic_backing(
+                &self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                l: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.check_atomic_backing(g, p, o, l)
+            }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u64,
+                d: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+            }
+            fn kernel_cmpxchg_u32(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u32,
+                d: u32,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
+                // Capture what read_semsurf_value observes AFTER maxSubmitted was raised
+                // and BEFORE payload CAS fails and rolls back maxSubmitted.
+                self.raw_max_mid =
+                    Some(self.inner.read_u64(self.max_tok, SEMSURF_MAX_SUBMITTED_OFF));
+                self.observed_mid_read = self.classes.read_semsurf_value(&self.rec, 0, self);
+                if self.fail_u32 {
+                    return Err(status::INVALID_STATE);
+                }
+                self.inner.kernel_cmpxchg_u32(g, p, o, e, d)
+            }
+        }
+        {
+            let mut probe = MidUpdateReaderOs {
+                inner: &mut os,
+                classes: &node.classes,
+                rec: rec_split,
+                max_tok: tok_m1,
+                observed_mid_read: None,
+                raw_max_mid: None,
+                fail_u32: true,
+            };
+            assert_eq!(
+                node.classes
+                    .set_semsurf_value_monotonic(&rec_split, 0, 0x1_0000_0014, &mut probe),
+                status::INVALID_STATE
+            );
+            // Confirm maxSubmitted was raised in backing memory at the exact instant of the
+            // mid-update read, yet read_semsurf_value still returned the prior value 10.
+            assert_eq!(probe.raw_max_mid, Some(0x1_0000_0014));
+            assert_eq!(probe.observed_mid_read, Some(10));
+        }
+        // After rollback, both raw backing words and read_semsurf_value_mut remain 10.
+        assert_eq!(os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF), 10);
+        assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 10);
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_split, 0, &mut os),
+            Some(10)
+        );
+        // And a subsequent valid SET_VALUE(0x1_0000_0014) succeeds cleanly.
+        assert_eq!(
+            node.classes
+                .set_semsurf_value_monotonic(&rec_split, 0, 0x1_0000_0014, &mut os),
+            status::OK
+        );
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_split, 0, &mut os),
+            Some(0x1_0000_0014)
+        );
+
+        // 5) service_user_semsurf_waiters with 20 (>= 17) monitored slots satisfied in one pass
+        //    refreshes ALL 20 slot thresholds from 10 to 20 (and then to u64::MAX).
+        let num_slots = 20u64;
+        for slot_i in 0..num_slots {
+            os.write_u64(tok_64, slot_i * SEMSURF_STRIDE, 0);
+            for wv in [10u64, 20u64] {
+                let mut reg = [0u8; 32];
+                reg[0..8].copy_from_slice(&slot_i.to_le_bytes());
+                reg[8..16].copy_from_slice(&wv.to_le_bytes());
+                reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+                assert_eq!(
+                    ctrl_with_flags(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        cl,
+                        0xda40,
+                        0x00da_0003,
+                        0,
+                        &mut reg,
+                    ),
+                    0
+                );
+            }
+            assert_eq!(
+                os.read_u64(
+                    tok_64,
+                    slot_i * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF
+                ),
+                10
+            );
+        }
+        // Complete all 20 slots to 10 in one GPU completion and service all userspace waiters.
+        for slot_i in 0..num_slots {
+            os.write_u64(tok_64, slot_i * SEMSURF_STRIDE, 10);
+        }
+        node.classes
+            .service_user_semsurf_waiters(None, None, None, &mut os);
+        for slot_i in 0..num_slots {
+            assert_eq!(
+                os.read_u64(
+                    tok_64,
+                    slot_i * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF
+                ),
+                20,
+                "slot {slot_i} threshold must refresh from 10 to 20 across batch overflow"
+            );
+        }
+        for slot_i in 0..num_slots {
+            os.write_u64(tok_64, slot_i * SEMSURF_STRIDE, 20);
+        }
+        node.classes
+            .service_user_semsurf_waiters(None, None, None, &mut os);
+        for slot_i in 0..num_slots {
+            assert_eq!(
+                os.read_u64(
+                    tok_64,
+                    slot_i * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF
+                ),
+                u64::MAX,
+                "slot {slot_i} threshold must reset to u64::MAX after final waiter completes"
+            );
+        }
+        assert!(!node.classes.has_semsurf_waiters());
+
+        // 6) construct_semsurf rejects split counters sharing only maxSubmitted ((X, M1) vs (Y, M1))
+        //    and cross-aliased sem/max, while admitting compatible (X, M1) aliases and
+        //    independent (Y, M2) surfaces.
+        let _ = (tok_y, tok_m2, tok_z);
+        // (Y, M1) shares only maxSubmitted with existing (X, M1) -> rejected!
+        let mut p_ym1 = [0u8; 16];
+        p_ym1[0..4].copy_from_slice(&0x3e23u32.to_le_bytes());
+        p_ym1[4..8].copy_from_slice(&0x3e22u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda42,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_ym1,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Cross-alias: 64-bit on M1 (existing maxSubmitted) -> rejected!
+        let mut p_m1_as_64 = [0u8; 16];
+        p_m1_as_64[0..4].copy_from_slice(&0x3e22u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda43,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_m1_as_64,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Cross-alias: (M1, Z) uses existing maxSubmitted as sem -> rejected!
+        let mut p_m1z = [0u8; 16];
+        p_m1z[0..4].copy_from_slice(&0x3e22u32.to_le_bytes());
+        p_m1z[4..8].copy_from_slice(&0x3e25u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda44,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_m1z,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Cross-alias: (Y, tok_64) uses existing 64-bit sem as maxSubmitted -> rejected!
+        let mut p_y64 = [0u8; 16];
+        p_y64[0..4].copy_from_slice(&0x3e23u32.to_le_bytes());
+        p_y64[4..8].copy_from_slice(&0x3e20u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda45,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_y64,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Compatible alias (X, M1) -> admitted!
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda46,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_xm1,
+            ),
+            0
+        );
+        // Independent (Y, M2) sharing neither word -> admitted!
+        let mut p_ym2 = [0u8; 16];
+        p_ym2[0..4].copy_from_slice(&0x3e23u32.to_le_bytes());
+        p_ym2[4..8].copy_from_slice(&0x3e24u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda47,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_ym2,
+            ),
+            0
+        );
     }
 }

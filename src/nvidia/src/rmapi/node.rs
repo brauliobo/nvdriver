@@ -4969,6 +4969,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
                 }
+                let atomic_pinned = new_val != 0;
+                if atomic_pinned {
+                    if let Err(st) = self.classes.pin_semsurf_atomic_backing(&rec, index, os) {
+                        return if st == status::NOT_SUPPORTED {
+                            status::NOT_SUPPORTED
+                        } else {
+                            status::INVALID_STATE
+                        };
+                    }
+                }
                 let waiter = crate::rmapi::gpu::SemSurfWaiter {
                     semsurf_id: rec.id,
                     gpu: rec.gpu,
@@ -4982,9 +4992,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_arg,
                     os_record,
                     notified: false,
+                    atomic_pinned,
                     order: 0,
                 };
                 if !self.classes.add_semsurf_waiter(waiter) {
+                    if atomic_pinned {
+                        self.classes.unpin_semsurf_atomic_backing(&rec, os);
+                    }
                     return status::NO_MEMORY;
                 }
                 self.classes.update_semsurf_threshold(&rec, index, os);
@@ -5033,6 +5047,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     index,
                     wait_val,
                     notify_handle,
+                    os,
                 ) {
                     self.classes.update_semsurf_threshold(&rec, index, os);
                     status::OK

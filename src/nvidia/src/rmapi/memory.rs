@@ -2202,6 +2202,33 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Checks whether `[offset, offset + len)` of `pages` supports atomic compare-and-exchange
+    /// (`kernel_cmpxchg_u64` / `kernel_cmpxchg_u32`) without bounce-buffer or non-coherent DMA
+    /// synchronization hazards. Providers implementing CAS must override this alongside
+    /// `kernel_cmpxchg_*`; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn check_atomic_backing(
+        &self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Validates atomic CAS support on `[offset, offset + len)` of `pages` and pins the
+    /// allocation against later bounced / non-coherent DMA mappings until a matching
+    /// [`Self::unpin_atomic_backing`] call.
+    fn pin_atomic_backing(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), NvStatus> {
+        self.check_atomic_backing(gpu, pages, offset, len)
+    }
+    /// Releases one atomic-CAS pin acquired via [`Self::pin_atomic_backing`].
+    fn unpin_atomic_backing(&mut self, _gpu: u32, _pages: OsToken) {}
     /// Atomically compares the 8-byte little-endian word at `offset` against `expected` and,
     /// if equal, replaces it with `desired`, returning the observed prior value.
     /// Providers must implement atomic compare-and-exchange explicitly; the default returns
