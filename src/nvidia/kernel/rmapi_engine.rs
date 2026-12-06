@@ -1340,11 +1340,17 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn rollback_default_map_prefix(&mut self, va_base: u64, written_pages: u64) {
+    fn rollback_default_map_prefix(
+        &mut self,
+        va_base: u64,
+        written_pages: u64,
+        restore_sparse: bool,
+    ) {
         if written_pages == 0 {
             return;
         }
-        if self.unmap_rm_default_vram_checked(va_base, written_pages * 0x1000, false) != status::OK
+        if self.unmap_rm_default_vram_checked(va_base, written_pages * 0x1000, restore_sparse)
+            != status::OK
         {
             self.last_map_unconfirmed = true;
         }
@@ -1352,9 +1358,11 @@ impl LiveEngine {
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
     /// default VA space with explicit MMU v2 `read_only` and `volatile` PTE attributes and
-    /// invalidates the MMU TLB. Rolls back any partially written PTE prefix on failure and
-    /// sets `last_map_unconfirmed` if rollback invalidation cannot be confirmed.
+    /// invalidates the MMU TLB. Rolls back any partially written PTE prefix on failure
+    /// (restoring `SPARSE_PTE` when `restore_sparse` is true) and sets `last_map_unconfirmed`
+    /// if rollback invalidation cannot be confirmed.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn map_rm_default_sysmem_with_flags(
         &mut self,
         va_base: u64,
@@ -1363,6 +1371,7 @@ impl LiveEngine {
         page_count: u64,
         read_only: bool,
         volatile: bool,
+        restore_sparse: bool,
     ) -> Result<(), NvStatus> {
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         if page_count == 0 {
@@ -1379,7 +1388,7 @@ impl LiveEngine {
             let pte4k = match self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
                 Ok(p) => p,
                 Err(st) => {
-                    self.rollback_default_map_prefix(va_base, written);
+                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
                     return Err(st);
                 }
             };
@@ -1391,13 +1400,13 @@ impl LiveEngine {
                     nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + idx + i, &mut phys)
                 } != 0
                 {
-                    self.rollback_default_map_prefix(va_base, written);
+                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
                     return Err(status::NO_MEMORY);
                 }
                 let pte = default_space_sysmem_pte(phys, read_only, volatile);
                 if let Err(st) = self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte) {
                     // Include the current page in rollback in case the low 32-bit write landed.
-                    self.rollback_default_map_prefix(va_base, written + 1);
+                    self.rollback_default_map_prefix(va_base, written + 1, restore_sparse);
                     return Err(st);
                 }
                 written += 1;
@@ -1405,11 +1414,11 @@ impl LiveEngine {
             idx += chunk;
         }
         if let Err(st) = self.flush_bus_checked() {
-            self.rollback_default_map_prefix(va_base, written);
+            self.rollback_default_map_prefix(va_base, written, restore_sparse);
             return Err(st);
         }
         if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_default_map_prefix(va_base, written);
+            self.rollback_default_map_prefix(va_base, written, restore_sparse);
             return Err(st);
         }
         Ok(())
@@ -1425,8 +1434,10 @@ impl LiveEngine {
         start_page: u64,
         page_count: u64,
     ) -> Option<()> {
-        self.map_rm_default_sysmem_with_flags(va_base, os_token, start_page, page_count, false, true)
-            .ok()
+        self.map_rm_default_sysmem_with_flags(
+            va_base, os_token, start_page, page_count, false, true, false,
+        )
+        .ok()
     }
 
     /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
@@ -1538,9 +1549,11 @@ impl LiveEngine {
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
     /// RM-managed default VA space with explicit MMU v2 `pte_kind`, `read_only`, and `volatile`
-    /// attributes and invalidates the MMU TLB. Rolls back any partially written PTEs on error and
-    /// sets `last_map_unconfirmed` if rollback cannot be confirmed.
+    /// attributes and invalidates the MMU TLB. Rolls back any partially written PTEs on error
+    /// (restoring `SPARSE_PTE` when `restore_sparse` is true) and sets `last_map_unconfirmed`
+    /// if rollback cannot be confirmed.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn map_rm_default_vram_with_flags(
         &mut self,
         va_base: u64,
@@ -1549,6 +1562,7 @@ impl LiveEngine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        restore_sparse: bool,
     ) -> Result<(), NvStatus> {
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
         let page_count = size.div_ceil(0x1000);
@@ -1567,7 +1581,7 @@ impl LiveEngine {
             let pte4k = match self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
                 Ok(p) => p,
                 Err(st) => {
-                    self.rollback_default_map_prefix(va_base, written);
+                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
                     return Err(st);
                 }
             };
@@ -1577,7 +1591,7 @@ impl LiveEngine {
                 let phys = vram_phys + (idx + i) * 0x1000;
                 let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
                 if let Err(st) = self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte) {
-                    self.rollback_default_map_prefix(va_base, written + 1);
+                    self.rollback_default_map_prefix(va_base, written + 1, restore_sparse);
                     return Err(st);
                 }
                 written += 1;
@@ -1585,11 +1599,11 @@ impl LiveEngine {
             idx += chunk;
         }
         if let Err(st) = self.flush_bus_checked() {
-            self.rollback_default_map_prefix(va_base, written);
+            self.rollback_default_map_prefix(va_base, written, restore_sparse);
             return Err(st);
         }
         if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_default_map_prefix(va_base, written);
+            self.rollback_default_map_prefix(va_base, written, restore_sparse);
             return Err(st);
         }
         Ok(())
@@ -1606,8 +1620,10 @@ impl LiveEngine {
         size: u64,
         pte_kind: u8,
     ) -> Option<()> {
-        self.map_rm_default_vram_with_flags(va_base, vram_phys, size, pte_kind, false, false)
-            .ok()
+        self.map_rm_default_vram_with_flags(
+            va_base, vram_phys, size, pte_kind, false, false, false,
+        )
+        .ok()
     }
 
     /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
@@ -4330,12 +4346,19 @@ impl Engine for LiveEngine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        restore_sparse: bool,
     ) -> NvStatus {
         if pdb_phys != 0 || pte_kind != 0 {
             return status::NOT_SUPPORTED;
         }
         match self.map_rm_default_sysmem_with_flags(
-            va, os_token, start_page, page_count, read_only, volatile,
+            va,
+            os_token,
+            start_page,
+            page_count,
+            read_only,
+            volatile,
+            restore_sparse,
         ) {
             Ok(()) => status::OK,
             Err(st) => st,
@@ -4353,12 +4376,20 @@ impl Engine for LiveEngine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        restore_sparse: bool,
     ) -> NvStatus {
         if pdb_phys != 0 {
             return status::NOT_SUPPORTED;
         }
-        match self.map_rm_default_vram_with_flags(va, vram_phys, size, pte_kind, read_only, volatile)
-        {
+        match self.map_rm_default_vram_with_flags(
+            va,
+            vram_phys,
+            size,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        ) {
             Ok(()) => status::OK,
             Err(st) => st,
         }
@@ -6560,10 +6591,20 @@ impl Engine for LiveEnginePool {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        restore_sparse: bool,
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.map_space_sysmem_with_flags(
-                gpu, pdb_phys, va, os_token, start_page, page_count, pte_kind, read_only, volatile,
+                gpu,
+                pdb_phys,
+                va,
+                os_token,
+                start_page,
+                page_count,
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
             ),
             None => {
                 #[cfg(not(nv_rs_edu_guest))]
@@ -6590,10 +6631,19 @@ impl Engine for LiveEnginePool {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        restore_sparse: bool,
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.map_space_vram_with_flags(
-                gpu, pdb_phys, va, vram_phys, size, pte_kind, read_only, volatile,
+                gpu,
+                pdb_phys,
+                va,
+                vram_phys,
+                size,
+                pte_kind,
+                read_only,
+                volatile,
+                restore_sparse,
             ),
             None => {
                 #[cfg(not(nv_rs_edu_guest))]
@@ -6729,27 +6779,31 @@ mod tests {
         // `ensure_rm_default_pdb` -> NO_MEMORY when inactive), while still rejecting nonzero
         // sysmem pte_kind or nonzero explicit PDBs with NOT_SUPPORTED.
         assert_eq!(
-            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x06, false, true),
+            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x06, false, true, false),
             status::NOT_SUPPORTED
         );
         assert_eq!(
-            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, true, true),
+            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, true, true, false),
             status::NO_MEMORY
         );
         assert_eq!(
-            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, false, false),
+            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, false, false, true),
             status::NO_MEMORY
         );
         assert_eq!(
-            eng.map_space_sysmem_with_flags(1, 0x2000, 0x1_0000, 1, 0, 1, 0x00, false, true),
+            eng.map_space_sysmem_with_flags(1, 0x2000, 0x1_0000, 1, 0, 1, 0x00, false, true, false),
             status::NOT_SUPPORTED
         );
         assert_eq!(
-            eng.map_space_vram_with_flags(1, 0, 0x1_0000, 0x2_0000, 0x1000, 0xfe, true, true),
+            eng.map_space_vram_with_flags(
+                1, 0, 0x1_0000, 0x2_0000, 0x1000, 0xfe, true, true, true
+            ),
             status::NO_MEMORY
         );
         assert_eq!(
-            eng.map_space_vram_with_flags(1, 0x2000, 0x1_0000, 0x2_0000, 0x1000, 0xfe, false, false),
+            eng.map_space_vram_with_flags(
+                1, 0x2000, 0x1_0000, 0x2_0000, 0x1000, 0xfe, false, false, false
+            ),
             status::NOT_SUPPORTED
         );
 
@@ -6791,18 +6845,53 @@ mod tests {
 
         // LiveEnginePool allows GA10x default-root generic sysmem (0x06) and VRAM flags when
         // GSP-routed (no LiveEngine entry), while rejecting unrepresentable kinds and unknown
-        // nonzero PDBs, and failing closed on nonzero unmap without a live engine or GSP retirement.
+        // nonzero PDBs, returning OK on default-root unmap when no GPU or GSP session exists,
+        // and failing closed with NOT_SUPPORTED when retirement on an explicit PDB cannot be
+        // confirmed.
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.map_space_sysmem_with_flags(0x1060, 0, 0x1_2000_0000, 1, 0, 1, 0x06, false, true),
+            pool.map_space_sysmem_with_flags(
+                0x1060,
+                0,
+                0x1_2000_0000,
+                1,
+                0,
+                1,
+                0x06,
+                false,
+                true,
+                false
+            ),
             status::OK
         );
         assert_eq!(
-            pool.map_space_sysmem_with_flags(0x1060, 0, 0x1_2000_0000, 1, 0, 1, 0x06, true, false),
+            pool.map_space_sysmem_with_flags(
+                0x1060,
+                0,
+                0x1_2000_0000,
+                1,
+                0,
+                1,
+                0x06,
+                true,
+                false,
+                true
+            ),
             status::OK
         );
         assert_eq!(
-            pool.map_space_sysmem_with_flags(0x1060, 0, 0x1_2000_0000, 1, 0, 1, 0x08, false, true),
+            pool.map_space_sysmem_with_flags(
+                0x1060,
+                0,
+                0x1_2000_0000,
+                1,
+                0,
+                1,
+                0x08,
+                false,
+                true,
+                false
+            ),
             status::NOT_SUPPORTED
         );
         assert_eq!(
@@ -6815,7 +6904,8 @@ mod tests {
                 1,
                 0x06,
                 false,
-                true
+                true,
+                false
             ),
             status::NOT_SUPPORTED
         );
@@ -6827,6 +6917,7 @@ mod tests {
                 0x4000_0000,
                 0x1000,
                 0x06,
+                true,
                 true,
                 true
             ),
@@ -6841,6 +6932,7 @@ mod tests {
                 0x1000,
                 0x06,
                 false,
+                false,
                 false
             ),
             status::NOT_SUPPORTED
@@ -6849,8 +6941,20 @@ mod tests {
             pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0, false),
             status::OK
         );
+        #[cfg(not(nv_rs_edu_guest))]
         assert_eq!(
             pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0x1000, false),
+            status::OK
+        );
+        #[cfg(nv_rs_edu_guest)]
+        assert_eq!(
+            pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0x1000, false),
+            status::NOT_SUPPORTED
+        );
+        // An explicit non-zero PDB with no live engine or active GSP VAS cannot confirm
+        // retirement and must fail closed with NOT_SUPPORTED.
+        assert_eq!(
+            pool.unmap_space_checked(0x1060, 0x2000_0000, 1, 0x1_2000_0000, 0x1000, false),
             status::NOT_SUPPORTED
         );
     }

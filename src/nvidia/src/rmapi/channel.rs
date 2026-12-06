@@ -716,6 +716,8 @@ pub trait Engine {
 
     /// Maps a `0x3e` / `0x71` system-memory allocation with explicit `NV_MMU_VER2_PTE` attributes
     /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    /// When `restore_sparse` is true, any confirmed partial-map prefix rollback restores
+    /// `SPARSE_PTE` instead of invalid `0`.
     #[allow(clippy::too_many_arguments)]
     fn map_space_sysmem_with_flags(
         &mut self,
@@ -728,6 +730,7 @@ pub trait Engine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        _restore_sparse: bool,
     ) -> NvStatus {
         let kind_ok = pte_kind == 0 || (pdb_phys == 0 && pte_kind == 0x06);
         if !kind_ok || read_only || !volatile {
@@ -755,6 +758,8 @@ pub trait Engine {
 
     /// Maps a `0x40` VRAM allocation with explicit `NV_MMU_VER2_PTE` attributes
     /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    /// When `restore_sparse` is true, any confirmed partial-map prefix rollback restores
+    /// `SPARSE_PTE` instead of invalid `0`.
     #[allow(clippy::too_many_arguments)]
     fn map_space_vram_with_flags(
         &mut self,
@@ -766,6 +771,7 @@ pub trait Engine {
         pte_kind: u8,
         read_only: bool,
         volatile: bool,
+        _restore_sparse: bool,
     ) -> NvStatus {
         if read_only || volatile {
             return status::NOT_SUPPORTED;

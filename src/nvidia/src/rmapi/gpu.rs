@@ -6151,6 +6151,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.cancel_dma_map(rec.client, rec.dma, rec.va);
             return Ok(None);
         }
+        let mut demote_idx = None;
         if !rec.pending_cleanup {
             let end = rec
                 .va
@@ -6206,7 +6207,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .va
                 .checked_add(rec.size)
                 .ok_or(status::INVALID_ARGUMENT)?;
-            for slot in self.dma_maps.iter_mut() {
+            for (idx, slot) in self.dma_maps.iter_mut().enumerate() {
                 if let Some(existing) = slot.as_mut() {
                     let same_space =
                         dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id);
@@ -6230,10 +6231,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             };
                             return Ok(Some(prev));
                         } else {
-                            // Distinct backings: demote `existing` in-place keeping its full span
-                            // and backing pin, and append `rec` in a separate pending slot so
-                            // neither untouched extents nor either backing pin can be leaked.
-                            existing.pending_cleanup = true;
+                            // Distinct backings: defer demoting `existing` until `ensure_slot()`
+                            // succeeds so `INSUFFICIENT_RESOURCES` never partially mutates state.
+                            demote_idx = Some(idx);
                             break;
                         }
                     }
@@ -6244,6 +6244,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         *slot = Some(rec);
+        if let Some(idx) = demote_idx {
+            if let Some(existing) = self.dma_maps[idx].as_mut() {
+                // Keep `existing`'s full span and backing pin in its own pending-cleanup record
+                // alongside `rec` so neither untouched extents nor either backing pin is leaked.
+                existing.pending_cleanup = true;
+                existing.memory = 0;
+                existing.resolved_mem = 0;
+                if !existing.dma_sparse {
+                    existing.client = 0;
+                    existing.dma = 0;
+                }
+            }
+        }
         Ok(None)
     }
     pub fn has_overlapping_dma_map(&self, client: u32, dma: u32, va: u64, size: u64) -> bool {
@@ -8988,6 +9001,72 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         dma_sparse: restore_sparse,
                         ..rec
                     });
+                }
+            }
+        }
+        // When freeing a `FLAG_SPARSE` virtual reservation itself on a live engine, clear any
+        // restored `SPARSE_PTE` entries back to invalid `0` and confirm retirement BEFORE
+        // releasing the software VA range. If retirement cannot be confirmed, record a
+        // `pending_cleanup` entry (`dma_sparse: false, phys_backing: None`) covering the sparse
+        // VA range so it is not reused while `SPARSE_PTE` remains installed.
+        if self.engine.has_engine() {
+            if let Some(mem) = self.classes.memory.find(object.client, object.handle) {
+                if let Backing::Virtual {
+                    space,
+                    range: Some(ext),
+                    sparse: true,
+                    ..
+                } = mem.backing
+                {
+                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                    if len != 0 {
+                        if let Ok(resolved_dir) =
+                            self.classes.resolve_space_page_dir_checked_with_gpu(
+                                object.client,
+                                space,
+                                object.parent,
+                                object.handle,
+                            )
+                        {
+                            let space_pdb_opt = match resolved_dir {
+                                Some((_, dir)) if dir.sysmem => None,
+                                Some((_, dir)) => Some(dir.address),
+                                None => Some(0),
+                            };
+                            if let Some(space_pdb) = space_pdb_opt {
+                                let space_id = self.classes.resolve_space_id(
+                                    object.client,
+                                    space,
+                                    object.parent,
+                                    object.handle,
+                                );
+                                let st = self.unmap_range_for_space(
+                                    mem.gpu, space_pdb, space_id, ext.base, len, false,
+                                );
+                                let retired = st == status::OK
+                                    || !self.engine.space_active(mem.gpu, space_pdb, space_id);
+                                if !retired {
+                                    let _ = self.classes.record_dma_map(DmaMapRecord {
+                                        client: 0,
+                                        dma: 0,
+                                        memory: 0,
+                                        resolved_mem: 0,
+                                        gpu: mem.gpu,
+                                        space_pdb,
+                                        space_id,
+                                        va: ext.base,
+                                        size: len,
+                                        phys_gpu: mem.gpu,
+                                        phys_size: 0,
+                                        phys_backing: None,
+                                        pending_cleanup: true,
+                                        hw_mapped: true,
+                                        dma_sparse: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

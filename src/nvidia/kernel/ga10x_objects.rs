@@ -540,7 +540,9 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
         g.objs.unretired_vas_oom = false;
     }
     if !remaining && !g.objs.unretired_vas_oom {
-        g.objs.unretired_vas.clear_and_free();
+        // Keep pre-reserved quarantine capacity while VA roots may still be live so a later
+        // failed invalidation never needs a heap allocation; `release_all` frees the buffer.
+        g.objs.unretired_vas.clear();
     }
     Some(true)
 }

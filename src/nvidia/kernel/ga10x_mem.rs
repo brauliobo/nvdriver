@@ -1180,6 +1180,7 @@ impl Ga10xMem {
 
     /// Variant of [`Self::map4k_range_vram`] programming explicit MMU v2 `read_only` (bit 6)
     /// and `volatile` (bit 3) PTE attributes.
+    #[allow(dead_code)]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn map4k_range_vram_flags(
@@ -1192,6 +1193,33 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), i32> {
+        self.map4k_range_vram_flags_tracked(
+            root,
+            va,
+            phys_start,
+            pages_n,
+            kind,
+            read_only,
+            volatile,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    /// Like [`Self::map4k_range_vram_flags`], returning `Err((errno, written_pages))` on failure
+    /// where `written_pages` is the exact count of 4 KiB-equivalent pages whose PTEs were written
+    /// before the error (0 if the first writer call rejected before modifying any PTE).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_vram_flags_tracked(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), (i32, u64)> {
         let mut flags = 1u64 | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
@@ -1211,7 +1239,7 @@ impl Ga10xMem {
             let pd0 = if pd0_key == cached_pd0_key {
                 cached_pd0
             } else {
-                let p = self.ensure_pd0(root, cur_va)?;
+                let p = self.ensure_pd0(root, cur_va).map_err(|e| (e, done))?;
                 cached_pd0_key = pd0_key;
                 cached_pd0 = p;
                 p
@@ -1237,22 +1265,24 @@ impl Ga10xMem {
                 let n_big = slot_rem >> 4;
                 let big_idx = pt_idx >> 4;
                 let big_pt = if (low & 1) != 0 {
-                    self.demote_2m_to_64k(pd0, slot_off)?
+                    self.demote_2m_to_64k(pd0, slot_off)
+                        .map_err(|e| (e, done))?
                 } else if (low >> 1) & 3 != 0 {
                     ((low >> 8) & ((1 << 46) - 1)) << 12
                 } else {
-                    let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+                    let p = self.alloc(0x1000, 0x1000).ok_or((ENOMEM, done))?;
                     if low == SPARSE_PDE && high == 0 {
                         self.fill_ptes(p, 0, 32, SPARSE_PTE);
                     }
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
+                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
+                    .map_err(|e| (e, done))?;
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
                     self.zero_ptes(small_pt, pt_idx, n_big * 16);
                 }
-                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)?;
                 done += n_big * 16;
                 continue;
             }
@@ -1263,8 +1293,11 @@ impl Ga10xMem {
             } else {
                 slot_rem
             };
-            let small_pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
-            self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            let small_pt = self
+                .prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+                .map_err(|e| (e, done))?;
+            self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)
+                .map_err(|e| (e, done))?;
             done += chunk;
         }
         Ok(())
@@ -1287,6 +1320,7 @@ impl Ga10xMem {
 
     /// Variant of [`Self::map4k_range_sysmem`] programming explicit MMU v2 `read_only` (bit 6)
     /// and `volatile` (bit 3) PTE attributes.
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_sysmem_flags(
         &mut self,
@@ -1297,6 +1331,22 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), i32> {
+        self.map4k_range_sysmem_flags_tracked(root, va, dmas, kind, read_only, volatile)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Like [`Self::map4k_range_sysmem_flags`], returning `Err((errno, written_pages))` on failure
+    /// where `written_pages` is the exact count of pages whose PTEs were written before the error.
+    #[inline(never)]
+    pub fn map4k_range_sysmem_flags_tracked(
+        &mut self,
+        root: u64,
+        va: u64,
+        dmas: &[u64],
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), (i32, u64)> {
         let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
@@ -1316,14 +1366,17 @@ impl Ga10xMem {
             let pd0 = if pd0_key == cached_pd0_key {
                 cached_pd0
             } else {
-                let p = self.ensure_pd0(root, cur_va)?;
+                let p = self.ensure_pd0(root, cur_va).map_err(|e| (e, done))?;
                 cached_pd0_key = pd0_key;
                 cached_pd0 = p;
                 p
             };
-            let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
+            let pt = self
+                .prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+                .map_err(|e| (e, done))?;
             let slice = &dmas[done as usize..(done + chunk) as usize];
-            self.write_sysmem_ptes(pt, pt_idx, slice, flags)?;
+            self.write_sysmem_ptes(pt, pt_idx, slice, flags)
+                .map_err(|e| (e, done))?;
             done += chunk;
         }
         Ok(())
