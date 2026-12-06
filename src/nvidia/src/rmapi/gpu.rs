@@ -4895,6 +4895,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector simulating `dma_maps.ensure_slot()` OOM in `record_dma_map`.
     #[cfg(test)]
     pub fail_dma_map_record: bool,
+    /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
+    #[cfg(test)]
+    pub alloc_dma_va_calls: usize,
 }
 
 impl<const N: usize, A: RmAlloc> Default for GpuClasses<N, A> {
@@ -4925,6 +4928,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             destroyed: std::vec::Vec::new(),
             #[cfg(test)]
             fail_dma_map_record: false,
+            #[cfg(test)]
+            alloc_dma_va_calls: 0,
         }
     }
     pub fn alloc_space_id(&mut self) -> u64 {
@@ -5091,6 +5096,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
         mapped_size: u64,
     ) -> Option<(u64, usize)> {
+        #[cfg(test)]
+        {
+            self.alloc_dma_va_calls += 1;
+        }
         let target_explicit_new = space != 0
             && self.spaces.iter().flatten().any(|e| {
                 e.client == client && e.handle == space && matches!(e.space, Constructed::New(_))

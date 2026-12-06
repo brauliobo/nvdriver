@@ -16350,21 +16350,31 @@ mod pr10_tests {
             "independent SplitVAS root must not be blocked by dev2's QuarantinedVirtual extent"
         );
 
-        // 3. PRRT_kwDOV-kH5s7AXRYB & PRRT_kwDOV-kH5s7AXq0D: Nonempty DMA_MAP with unsupported
-        //    backing (Backing::Virtual) must return INVALID_ARGUMENT BEFORE attempting either
-        //    fixed or dynamic VA reservation (and without pinning an export slot). Using a
-        //    fixed VA that collides with an existing VA-table entry (where reservation would fail
-        //    with NO_MEMORY) distinguishes early rejection from reserve-then-rollback.
+        // 3. PRRT_kwDOV-kH5s7AXRYB, PRRT_kwDOV-kH5s7AXq0D & PRRT_kwDOV-kH5s7AX6Uo: Nonempty
+        //    DMA_MAP with unsupported backing (Backing::Virtual) must return INVALID_ARGUMENT
+        //    BEFORE attempting either fixed or dynamic VA reservation (and without pinning an
+        //    export slot). On un-ranged `0x70d2` (`virt_range.is_none()`), a fixed VA of
+        //    `0xffff_ffff_ffff_f000` with `req_len = 0x2000` overflows `base + span - 1` inside
+        //    `record_dma_va_transactional`, which would return `NO_MEMORY` if reservation ran
+        //    before the backing check; returning `INVALID_ARGUMENT` proves early rejection.
+        assert!(
+            matches!(
+                node.classes.memory.find(cl, 0x70d2).map(|m| m.backing),
+                Some(Backing::Virtual { range: None, .. })
+            ),
+            "0x70d2 must be an un-ranged virtual handle"
+        );
         let before_va_count = node.classes.memory.dma_mappings.iter().flatten().count();
         let before_pin_count = node.classes.memory.export_pin_count();
+        let before_dyn_calls = node.classes.alloc_dma_va_calls;
         let mut bad_map = [0u8; 0x40];
         bad_map[0..4].copy_from_slice(&cl.to_le_bytes());
         bad_map[4..8].copy_from_slice(&dev2.to_le_bytes());
         bad_map[8..12].copy_from_slice(&0x70d2u32.to_le_bytes());
-        bad_map[12..16].copy_from_slice(&0x50d1u32.to_le_bytes()); // Backing::Virtual
-        bad_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        bad_map[12..16].copy_from_slice(&0x50d1u32.to_le_bytes()); // Backing::Virtual (size 0x1_0000)
+        bad_map[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
         bad_map[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
-        bad_map[0x30..0x38].copy_from_slice(&mapped_va.to_le_bytes()); // already occupied VA!
+        bad_map[0x30..0x38].copy_from_slice(&0xffff_ffff_ffff_f000u64.to_le_bytes());
         assert_eq!(
             run_escape(
                 &mut node,
@@ -16376,9 +16386,10 @@ mod pr10_tests {
                 &mut []
             ),
             status::INVALID_ARGUMENT.0,
-            "unsupported Backing::Virtual at an occupied fixed VA must return INVALID_ARGUMENT before VA reservation (not NO_MEMORY)"
+            "unsupported Backing::Virtual with overflowing fixed VA must return INVALID_ARGUMENT before record_dma_va_transactional (not NO_MEMORY)"
         );
-        // Also verify dynamic path rejects before reserving or leaking an export pin.
+        // Also verify dynamic path rejects BEFORE entering alloc_dma_va and leaks no export pin.
+        bad_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
         bad_map[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
         bad_map[0x30..0x38].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(
@@ -16392,6 +16403,10 @@ mod pr10_tests {
                 &mut []
             ),
             status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            node.classes.alloc_dma_va_calls, before_dyn_calls,
+            "rejected Virtual-backing dynamic DMA_MAP must not call alloc_dma_va"
         );
         assert_eq!(
             node.classes.memory.dma_mappings.iter().flatten().count(),
