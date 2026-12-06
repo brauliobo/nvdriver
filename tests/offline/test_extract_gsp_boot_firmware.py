@@ -48,9 +48,19 @@ def _make_bindata_pvt_elf64(chip_key: str) -> tuple[bytes, dict[int, bytes]]:
 
     bl_desc = struct.pack("<6I", 0xfd, 0, 0, 0x200, 0x200, 0x100)
     bl_img = bytes(range(128))
-    # Keep compressed kind 31 on a direct-symbol relocation and put uncompressed
-    # kind 30 (with non-8-byte size padded in .rodata) last so STT_SECTION + addend
-    # relocation loss causes a metadata/length mismatch instead of silent fallback.
+    # Put kind 30 (24-byte RM_FLCN_BL_DESC) before compressed kind 31 and keep an
+    # uncompressed non-8-byte-aligned scalar (`NUM_SIGS`, 4 bytes padded to 8 in
+    # .rodata) last so STT_SECTION + addend relocation loss causes a metadata/length
+    # mismatch instead of silent fallback.
+    payloads.append(
+        (
+            30,
+            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data",
+            bl_desc,
+            bl_desc,
+            0,
+        )
+    )
     payloads.append(
         (
             31,
@@ -60,16 +70,12 @@ def _make_bindata_pvt_elf64(chip_key: str) -> tuple[bytes, dict[int, bytes]]:
             0x01 | 0x08,
         )
     )
-    bl_desc_unaligned = bl_desc + b"\xaa\xbb\xcc"
-    payloads.append(
-        (
-            30,
-            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data",
-            bl_desc_unaligned,
-            bl_desc_unaligned,
-            0,
-        )
-    )
+    # Move kind 29 (BooterUnloadUcode NUM_SIGS, 4 bytes padded to 8 in .rodata) to
+    # the end so the STT_SECTION + addend relocation below exercises exact size trimming.
+    num_sigs_idx = next(i for i, p in enumerate(payloads) if p[0] == 29)
+    k29, sym29, _plain29, _stored29, flags29 = payloads.pop(num_sigs_idx)
+    plain29 = struct.pack("<I", 1)
+    payloads.append((k29, sym29, plain29, plain29, flags29))
 
     rodata = bytearray()
     pvt = bytearray(24)  # index 0 dummy entry
@@ -357,6 +363,29 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                     extractor.main()
             self.assertIn("truncated ELF64 payload", str(ctx.exception))
             self.assertEqual(out.read_bytes(), original_pack)
+
+    def test_rm_object_rejects_invalid_sec2_descriptor_size(self) -> None:
+        blob, _expected = _make_bindata_pvt_elf64("ga102")
+        syms = extractor._parse_elf_symbols(blob)
+        bl_desc_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data"
+        bl_desc_stor = bl_desc_sym[:-5] + "_storage_pvt"
+
+        # 1. Raw symbol without storage metadata: truncated (< 24B) or oversized (> 24B).
+        for bad_desc in (b"\x00" * 16, b"\x00" * 28):
+            bad_syms = dict(syms)
+            bad_syms.pop(bl_desc_stor, None)
+            bad_syms[bl_desc_sym] = bad_desc
+            with self.assertRaises(SystemExit) as ctx:
+                extractor.build_pack_from_object(blob, bad_syms, "ga102")
+            self.assertIn("Sec2GenericBl descriptor size", str(ctx.exception))
+
+        # 2. Storage metadata present declaring an incomplete 16-byte descriptor.
+        bad_stor_syms = dict(syms)
+        bad_stor_syms[bl_desc_sym] = b"\x00" * 16
+        bad_stor_syms[bl_desc_stor] = struct.pack("<IIQII", 16, 16, 0, 0, 0)
+        with self.assertRaises(SystemExit) as ctx:
+            extractor.build_pack_from_object(blob, bad_stor_syms, "ga102")
+        self.assertIn("Sec2GenericBl descriptor size", str(ctx.exception))
 
 
 if __name__ == "__main__":

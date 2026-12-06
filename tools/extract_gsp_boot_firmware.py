@@ -52,6 +52,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAGIC = b"NVRSGB01"
+SEC2_BL_DESC_SIZE = struct.calcsize("<6I")
 
 CHIPS = {
     "tu102": (1, "TU102"),
@@ -236,7 +237,13 @@ def build_pack_from_620_src(src_root: Path, chip_key: str) -> tuple[bytes, bytes
     bl_img_sym = "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data"
     if bl_desc_sym not in syms or bl_img_sym not in syms:
         raise SystemExit(f"missing Sec2GenericBl bindata symbols ({bl_desc_sym}, {bl_img_sym})")
-    sections.append((30, syms[bl_desc_sym]))
+    bl_desc = syms[bl_desc_sym]
+    if len(bl_desc) != SEC2_BL_DESC_SIZE:
+        raise SystemExit(
+            f"invalid Sec2GenericBl descriptor size for {bl_desc_sym}: "
+            f"got {len(bl_desc)} bytes, expected {SEC2_BL_DESC_SIZE} (6 x u32 RM_FLCN_BL_DESC)"
+        )
+    sections.append((30, bl_desc))
     sections.append((31, syms[bl_img_sym]))
 
     h = hashlib.sha256()
@@ -451,6 +458,11 @@ def build_pack_from_object(blob: bytes, syms: dict[str, bytes], chip_key: str) -
         if bl_desc_stor in syms
         else syms[bl_desc_sym]
     )
+    if len(bl_desc) != SEC2_BL_DESC_SIZE:
+        raise SystemExit(
+            f"invalid Sec2GenericBl descriptor size for {bl_desc_sym}: "
+            f"got {len(bl_desc)} bytes, expected {SEC2_BL_DESC_SIZE} (6 x u32 RM_FLCN_BL_DESC)"
+        )
     sections.append((30, bl_desc))
     sections.append((31, _decode_object_symbol(syms, bl_img_sym, "UCODE_IMAGE")))
 
