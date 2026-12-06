@@ -6683,6 +6683,42 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 status::INVALID_ARGUMENT
             }
         }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            let off = offset as usize;
+            if off + 8 > self.sem_buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u64::from_le_bytes(self.sem_buf[off..off + 8].try_into().unwrap());
+            if prev == expected {
+                self.sem_buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, NvStatus> {
+            let off = offset as usize;
+            if off + 4 > self.sem_buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u32::from_le_bytes(self.sem_buf[off..off + 4].try_into().unwrap());
+            if prev == expected {
+                self.sem_buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
         fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
             if addr == 0xffff_8880_0000_5550 {
                 Some((0xffff_ffff_c002_1110, 0xffff_8880_cafe_babe))
@@ -7583,6 +7619,42 @@ fn semsurf_32bit_max_submitted_stride() {
             } else {
                 status::INVALID_ARGUMENT
             }
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            let off = offset as usize;
+            if off + 8 > self.buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u64::from_le_bytes(self.buf[off..off + 8].try_into().unwrap());
+            if prev == expected {
+                self.buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, NvStatus> {
+            let off = offset as usize;
+            if off + 4 > self.buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u32::from_le_bytes(self.buf[off..off + 4].try_into().unwrap());
+            if prev == expected {
+                self.buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
         }
     }
 
@@ -18226,9 +18298,7 @@ mod pr11_sem_surf_tests {
 
     #[test]
     fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
-        use super::super::control_table::ControlMethod;
         use super::super::gpu::{FiredSemWaiter, SEMSURF_MONITORED_FENCE_OFF};
-        use super::super::server::{ObjectRef, Objects};
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1105u32;
@@ -18290,7 +18360,7 @@ mod pr11_sem_surf_tests {
         assert!(sem_entry.same_as_sem && sem_entry.is_64bit);
         let hi_val = 0x0000_0001_0000_0005u64;
         // Register waiter for 0x1_0000_0005 through Node::control (semsurf_waiters),
-        // then write 0x1_0000_0005 via Bound::control (sem_surf_slot_write_raw) and verify satisfaction!
+        // then write 0x1_0000_0005 via SET_VALUE and verify 64-bit slot layout + satisfaction!
         let ser_ev = alloc_os_event_for(&mut node, &mut os, &mut eng, who_a, cl_a, 50);
         let mut reg_hi = [0u8; 32];
         reg_hi[8..16].copy_from_slice(&hi_val.to_le_bytes());
@@ -18309,33 +18379,22 @@ mod pr11_sem_surf_tests {
             ),
             0
         );
-        {
-            let mut set_hi = [0u8; 16];
-            set_hi[8..16].copy_from_slice(&hi_val.to_le_bytes());
-            let mut bound = super::super::gpu::Bound {
-                classes: &mut node.classes,
-                gpus: &mut node.gpus,
-                os: &mut os,
-                engine: &mut eng,
-                nested: &mut [],
-            };
-            let obj = ObjectRef {
-                client: cl_a,
-                handle: 0xda01,
-                parent: sub_a,
-                class: CLASS_SEMAPHORE_SURFACE,
-                internal_class: 0,
-            };
-            let method = ControlMethod {
-                class: CLASS_SEMAPHORE_SURFACE,
-                id: 0x00da_0004,
-                flags: 0,
-                access_right: 0,
-                param_size: 16,
-                handler: 0,
-            };
-            assert_eq!(bound.control(&obj, &method, &mut set_hi), status::OK);
-        }
+        let mut set_hi = [0u8; 16];
+        set_hi[8..16].copy_from_slice(&hi_val.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda01,
+                0x00da_0004,
+                0,
+                &mut set_hi,
+            ),
+            0
+        );
         assert_eq!(os.read_u64(tok_alias64, 0), hi_val);
         let rec_alias = node
             .classes
@@ -18345,7 +18404,6 @@ mod pr11_sem_surf_tests {
             node.classes.read_semsurf_value_mut(&rec_alias, 0, &mut os),
             Some(hi_val)
         );
-        node.semsurf_event_callback(&mut os, gpu_id, 0);
         assert_eq!(os.posted_event_files, vec![who_a.owner]);
         assert!(!node.classes.has_semsurf_waiters());
 
@@ -18393,46 +18451,29 @@ mod pr11_sem_surf_tests {
         );
 
         // 3) PRRT_kwDOV-kH5s7AZKJs: Concurrent GPU release raising slot above waiter `new_value`
-        // between read and store must NOT be overwritten backwards in EITHER control path or user/split paths.
-        // (a) 64-bit control path (`Bound::service_sem_waiters`)
+        // between read and store must NOT be overwritten backwards in EITHER 64-bit or split paths.
+        // (a) 64-bit path (`service_user_semsurf_waiters`)
         let cur_slot = w_new;
         let wait_t = cur_slot + 10;
         let new_t = cur_slot + 20;
         let race_t = cur_slot + 35;
-        {
-            let mut reg_ctrl = [0u8; 32];
-            reg_ctrl[8..16].copy_from_slice(&wait_t.to_le_bytes());
-            reg_ctrl[16..24].copy_from_slice(&new_t.to_le_bytes());
-            let mut bound = super::super::gpu::Bound {
-                classes: &mut node.classes,
-                gpus: &mut node.gpus,
-                os: &mut os,
-                engine: &mut eng,
-                nested: &mut [],
-            };
-            let obj = ObjectRef {
-                client: cl_a,
-                handle: 0xda01,
-                parent: sub_a,
-                class: CLASS_SEMAPHORE_SURFACE,
-                internal_class: 0,
-            };
-            assert_eq!(
-                bound.control(
-                    &obj,
-                    &ControlMethod {
-                        class: CLASS_SEMAPHORE_SURFACE,
-                        id: 0x00da_0003,
-                        flags: 0,
-                        access_right: 0,
-                        param_size: 32,
-                        handler: 0,
-                    },
-                    &mut reg_ctrl,
-                ),
-                status::OK
-            );
-        }
+        let mut reg_ctrl = [0u8; 32];
+        reg_ctrl[8..16].copy_from_slice(&wait_t.to_le_bytes());
+        reg_ctrl[16..24].copy_from_slice(&new_t.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda01,
+                0x00da_0003,
+                0,
+                &mut reg_ctrl,
+            ),
+            0
+        );
         os.write_u64(tok_alias64, 0, wait_t);
         os.race_before_cmpxchg_u64 = Some((tok_alias64, 0, race_t));
         node.semsurf_event_callback(&mut os, gpu_id, 0);
@@ -18941,5 +18982,356 @@ mod pr11_sem_surf_tests {
         assert_eq!(node.close_full(&mut os, &mut eng, 0xfd00_0007), 0);
         assert!(node.classes.find_semsurf(src_id).is_none());
         assert!(os.freed_pages.contains(&tok_thresh));
+    }
+
+    #[test]
+    fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() {
+        use super::super::gpu::{
+            SEMSURF_MAX_SUBMITTED_OFF, SEMSURF_MONITORED_FENCE_OFF, SEMSURF_STRIDE,
+        };
+        use super::super::memory::{NoOs, OsMemory};
+
+        // 1) Default OsMemory::kernel_cmpxchg_{u64,u32} must return NOT_SUPPORTED.
+        assert_eq!(
+            NoOs.kernel_cmpxchg_u64(0, 1, 0, 0, 1),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            NoOs.kernel_cmpxchg_u32(0, 1, 0, 0, 1),
+            Err(status::NOT_SUPPORTED)
+        );
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1106u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(150, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        for h in [0x3e10u32, 0x3e11, 0x3e12, 0x3e13] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let tok_a = os.pages[0].0;
+        let tok_split_sem = os.pages[1].0;
+        let tok_split_max1 = os.pages[2].0;
+
+        // Create 64-bit semaphore surface on 0x3e10.
+        let mut p64 = [0u8; 16];
+        p64[0..4].copy_from_slice(&0x3e10u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda20,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p64,
+            ),
+            0
+        );
+
+        // 2) REGISTER_WAITER with notificationHandle=0 raising the counter must notify
+        // an already-registered userspace waiter on the same slot.
+        let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 70);
+        os.posted_event_files.clear();
+        let mut wait_a = [0u8; 32];
+        wait_a[8..16].copy_from_slice(&10u64.to_le_bytes());
+        wait_a[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda20,
+                0x00da_0003,
+                0,
+                &mut wait_a,
+            ),
+            0
+        );
+        assert!(os.posted_event_files.is_empty());
+        // Register auto-update waiter (wait=0, new=10, notify=0): raises counter 0 -> 10
+        // and immediately wakes wait_a!
+        let mut auto_b = [0u8; 32];
+        auto_b[8..16].copy_from_slice(&0u64.to_le_bytes());
+        auto_b[16..24].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda20,
+                0x00da_0003,
+                0,
+                &mut auto_b,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_a, 0), 10);
+        assert_eq!(os.posted_event_files, vec![who.owner]);
+        assert!(!node.classes.has_semsurf_waiters());
+        assert_eq!(os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+
+        // 3) Shared-backing layout compatibility + O(waiters + slots) multi-slot threshold init.
+        // Incompatible split 32-bit surface on the same 64-bit backing (0x3e10 + 0x3e12) is rejected.
+        let mut p_incompat = [0u8; 16];
+        p_incompat[0..4].copy_from_slice(&0x3e10u32.to_le_bytes());
+        p_incompat[4..8].copy_from_slice(&0x3e12u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda21,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_incompat,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Register waiters across multiple slots on 0xda20:
+        // slot 0: waiters at 30 and 20 -> min 20
+        // slot 3: waiters at 50 and 15 -> min 15
+        for (slot_idx, wv) in [(0u64, 30u64), (0, 20), (3, 50), (3, 15)] {
+            let mut reg = [0u8; 32];
+            reg[0..8].copy_from_slice(&slot_idx.to_le_bytes());
+            reg[8..16].copy_from_slice(&wv.to_le_bytes());
+            assert_eq!(
+                ctrl_with_flags(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    0xda20,
+                    0x00da_0003,
+                    0,
+                    &mut reg,
+                ),
+                0
+            );
+        }
+        // Compatible 64-bit alias (h_sem == h_max == 0x3e10 on is_64bit GPU) is admitted and
+        // preserves exact per-slot minimum thresholds while setting unused slots to u64::MAX.
+        let mut p64_alias = [0u8; 16];
+        p64_alias[0..4].copy_from_slice(&0x3e10u32.to_le_bytes());
+        p64_alias[4..8].copy_from_slice(&0x3e10u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda22,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p64_alias,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF), 20);
+        assert_eq!(
+            os.read_u64(tok_a, SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX
+        );
+        assert_eq!(
+            os.read_u64(tok_a, 3 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+            15
+        );
+
+        // Split 32-bit surface on (0x3e11, 0x3e12):
+        let mut p_split1 = [0u8; 16];
+        p_split1[0..4].copy_from_slice(&0x3e11u32.to_le_bytes());
+        p_split1[4..8].copy_from_slice(&0x3e12u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda30,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_split1,
+            ),
+            0
+        );
+        // Split 32-bit surface on same sem (0x3e11) with DIFFERENT maxSubmitted (0x3e13) -> rejected.
+        let mut p_split_bad_max = [0u8; 16];
+        p_split_bad_max[0..4].copy_from_slice(&0x3e11u32.to_le_bytes());
+        p_split_bad_max[4..8].copy_from_slice(&0x3e13u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda31,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_split_bad_max,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // 64-bit surface on split 32-bit backing (0x3e11, 0) -> rejected.
+        let mut p_split_as_64 = [0u8; 16];
+        p_split_as_64[0..4].copy_from_slice(&0x3e11u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda32,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_split_as_64,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Compatible split 32-bit alias with SAME (0x3e11, 0x3e12) -> admitted.
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda33,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_split1,
+            ),
+            0
+        );
+
+        // 4) SET_VALUE atomic monotonic raise (both 64-bit and split 32-bit):
+        // (a) 64-bit: slot 1 currently 0; SET_VALUE(0) is a clean no-op (OK).
+        let mut sv = [0u8; 16];
+        sv[0..8].copy_from_slice(&1u64.to_le_bytes());
+        sv[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda20,
+                0x00da_0004,
+                0,
+                &mut sv,
+            ),
+            0
+        );
+        // Raise slot 1 to 10, then simulate concurrent GPU advance to 50 before CAS of SET_VALUE(20):
+        // must reject with INVALID_ARGUMENT and preserve 50!
+        sv[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda20,
+                0x00da_0004,
+                0,
+                &mut sv,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 10);
+        os.race_before_cmpxchg_u64 = Some((tok_a, SEMSURF_STRIDE, 50));
+        sv[8..16].copy_from_slice(&20u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda20,
+                0x00da_0004,
+                0,
+                &mut sv,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 50);
+        // Downward update (49 < 50) rejected cleanly.
+        sv[8..16].copy_from_slice(&49u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda20,
+                0x00da_0004,
+                0,
+                &mut sv,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 50);
+
+        // (b) Split 32-bit: set slot 0 to 10, then simulate concurrent GPU advance to 40
+        // before CAS of SET_VALUE(25): must reject with INVALID_ARGUMENT and preserve 40!
+        os.write_u64(tok_split_sem, 0, 10);
+        os.write_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF, 40);
+        os.race_before_cmpxchg_u32 = Some((tok_split_sem, 0, 40));
+        let mut sv_split = [0u8; 16];
+        sv_split[8..16].copy_from_slice(&25u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xda30,
+                0x00da_0004,
+                0,
+                &mut sv_split,
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 40);
+        assert_eq!(os.read_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF), 40);
     }
 }

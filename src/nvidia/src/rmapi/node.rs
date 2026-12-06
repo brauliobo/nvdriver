@@ -4940,14 +4940,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_STATE;
                 };
                 if cur >= wait_val {
-                    if new_val != 0
-                        && new_val > cur
-                        && self
+                    if new_val != 0 && new_val > cur {
+                        if let Err(st) = self
                             .classes
                             .raise_semsurf_value(&rec, index, cur, new_val, os)
-                            .is_err()
-                    {
-                        return status::INVALID_STATE;
+                        {
+                            return if st == status::NOT_SUPPORTED {
+                                status::NOT_SUPPORTED
+                            } else {
+                                status::INVALID_STATE
+                            };
+                        }
+                        if !caller.is_kernel() {
+                            self.classes.service_user_semsurf_waiters(
+                                Some(rec.id),
+                                Some(index),
+                                None,
+                                os,
+                            );
+                        }
                     }
                     // Match 580.178.04 `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26c4ca..0x26c4d9`):
                     // only return NV_ERR_ALREADY_SIGNALLED (0x7b) when a notification was requested;
@@ -4990,13 +5001,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                if let Some(cur) = self.classes.read_semsurf_value_mut(&rec, index, os) {
-                    if new_val < cur {
-                        return status::INVALID_ARGUMENT;
-                    }
-                }
-                if !self.classes.write_semsurf_value(&rec, index, new_val, os) {
-                    return status::INVALID_STATE;
+                let st = self
+                    .classes
+                    .set_semsurf_value_monotonic(&rec, index, new_val, os);
+                if st != status::OK {
+                    return st;
                 }
                 // Immediately service satisfied userspace waiters on this slot and shared-backing
                 // aliases; kernel callers drain kernel/auto waiters via `poll_semsurf_waiters`.
