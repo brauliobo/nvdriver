@@ -859,27 +859,69 @@ const fn unquiesced_early(err: NvStatus) -> HsFalconExecError {
     }
 }
 
-/// Quiesces a Falcon engine (including any in-flight DMA transfers or running core)
-/// after an execution error so callers never reclaim or reuse DMA backing while the
-/// engine may still access it. Distinguishes confirmed quiescence (`Quiesced(orig_err)`)
-/// from a failed quiesce reset (`Unquiesced { exec_err, cleanup_err, .. }`).
+/// Restores saved FBIF registers (`FBIF_TRANSCFG` and `FBIF_CTL`) on a confirmed-quiesced
+/// error path so `HsFalconExecError::Quiesced` always guarantees the prior FBIF configuration
+/// has been restored.
 #[inline(never)]
-fn quiesce_falcon_on_error(
+fn restore_fbif_on_error(
     io: &mut impl RegisterIo,
-    regs: FalconRegs,
-    max_polls: u32,
-    delay_us: &mut impl FnMut(u32),
+    fbif_ctl_reg: u32,
+    saved_fbif_ctl: Option<u32>,
+    transcfg_reg: u32,
+    saved_transcfg: Option<u32>,
     orig_err: NvStatus,
 ) -> HsFalconExecError {
-    match reset_falcon_ga102(io, regs, max_polls, delay_us) {
+    let mut restore_res = Ok(());
+    if let Some(prev) = saved_transcfg {
+        restore_res = restore_res.and_then(|()| io.write32(transcfg_reg, prev));
+    }
+    if let Some(prev) = saved_fbif_ctl {
+        restore_res = restore_res.and_then(|()| io.write32(fbif_ctl_reg, prev));
+    }
+    match restore_res {
         Ok(()) => HsFalconExecError::Quiesced(orig_err),
         Err(cleanup_err) => HsFalconExecError::Unquiesced {
             exec_err: orig_err,
             cleanup_err,
-            engine_quiesced: false,
-            transcfg_restored: true,
+            engine_quiesced: true,
+            transcfg_restored: false,
         },
     }
+}
+
+/// Quiesces a Falcon engine (including any in-flight DMA transfers or running core)
+/// after an execution error and restores its saved FBIF configuration before returning
+/// `Quiesced(orig_err)`. Distinguishes confirmed quiescence+restore (`Quiesced`) from
+/// a failed quiesce reset (`Unquiesced { engine_quiesced: false, .. }`) or failed FBIF
+/// restore (`Unquiesced { engine_quiesced: true, transcfg_restored: false, .. }`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn quiesce_falcon_on_error(
+    io: &mut impl RegisterIo,
+    regs: FalconRegs,
+    saved_fbif_ctl: Option<u32>,
+    transcfg_reg: u32,
+    saved_transcfg: Option<u32>,
+    max_polls: u32,
+    delay_us: &mut impl FnMut(u32),
+    orig_err: NvStatus,
+) -> HsFalconExecError {
+    if let Err(cleanup_err) = reset_falcon_ga102(io, regs, max_polls, delay_us) {
+        return HsFalconExecError::Unquiesced {
+            exec_err: orig_err,
+            cleanup_err,
+            engine_quiesced: false,
+            transcfg_restored: saved_fbif_ctl.is_none() && saved_transcfg.is_none(),
+        };
+    }
+    restore_fbif_on_error(
+        io,
+        regs.fbif_base + flcn_off::FBIF_CTL,
+        saved_fbif_ctl,
+        transcfg_reg,
+        saved_transcfg,
+        orig_err,
+    )
 }
 
 /// Polls `NV_PGSP_FALCON_MAILBOX0` for exact `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED`
@@ -911,22 +953,51 @@ pub fn execute_hs_falcon_ga102(
 ) -> Result<HsFalconOutcome, HsFalconExecError> {
     reset_falcon_ga102(io, regs, params.max_poll_iters, &mut delay_us).map_err(unquiesced_early)?;
 
-    // Falcon is now confirmed reset and idle; setup failures before DMA/STARTCPU stay quiesced.
+    // Falcon is now confirmed reset and idle; any error after mutating FBIF restores it
+    // before returning `Quiesced`.
+    let fbif_ctl_reg = regs.fbif_base + flcn_off::FBIF_CTL;
+    let transcfg_reg = regs.fbif_base + flcn_off::FBIF_TRANSCFG0;
     let fbif_ctl = io
-        .read32(regs.fbif_base + flcn_off::FBIF_CTL)
+        .read32(fbif_ctl_reg)
         .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(regs.fbif_base + flcn_off::FBIF_CTL, fbif_ctl | (1 << 7))
+    io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7))
         .map_err(HsFalconExecError::Quiesced)?;
-    let transcfg = io
-        .read32(regs.fbif_base + flcn_off::FBIF_TRANSCFG0)
-        .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(
-        regs.fbif_base + flcn_off::FBIF_TRANSCFG0,
+    let transcfg = match io.read32(transcfg_reg) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                None,
+                err,
+            ));
+        }
+    };
+    if let Err(err) = io.write32(
+        transcfg_reg,
         (transcfg & !7) | 5, // TARGET_COHERENT_SYSMEM (1) | MEM_TYPE_PHYSICAL (4)
-    )
-    .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(regs.reg_base + flcn_off::DMACTL, 0)
-        .map_err(HsFalconExecError::Quiesced)?;
+    ) {
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            None,
+            err,
+        ));
+    }
+    if let Err(err) = io.write32(regs.reg_base + flcn_off::DMACTL, 0) {
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            Some(transcfg),
+            err,
+        ));
+    }
 
     let imem_base = params
         .image_dma
@@ -997,27 +1068,58 @@ pub fn execute_hs_falcon_ga102(
         wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us)
     })();
     if let Err(err) = exec_res {
-        // Quiesce the DMA engine and core before the caller can release or reuse image backing.
+        // Quiesce the DMA engine and core, then restore FBIF before the caller can
+        // release or reuse image backing or reuse the Falcon's DMA aperture.
         return Err(quiesce_falcon_on_error(
             io,
             regs,
+            Some(fbif_ctl),
+            transcfg_reg,
+            Some(transcfg),
             params.max_poll_iters,
             &mut delay_us,
             err,
         ));
     }
 
-    // Falcon is confirmed halted after `wait_falcon_halt`.
-    let mailbox0 = io
-        .read32(regs.reg_base + flcn_off::MAILBOX0)
-        .map_err(HsFalconExecError::Quiesced)?;
-    let mailbox1 = io
-        .read32(regs.reg_base + flcn_off::MAILBOX1)
-        .map_err(HsFalconExecError::Quiesced)?;
+    // Falcon is confirmed halted after `wait_falcon_halt`; restore FBIF on mailbox read error.
+    let mailbox0 = match io.read32(regs.reg_base + flcn_off::MAILBOX0) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                Some(transcfg),
+                err,
+            ));
+        }
+    };
+    let mailbox1 = match io.read32(regs.reg_base + flcn_off::MAILBOX1) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                Some(transcfg),
+                err,
+            ));
+        }
+    };
     Ok(HsFalconOutcome { mailbox0, mailbox1 })
 }
 
 /// Resumes GSP RISC-V core via SEC2 reloader using a caller-supplied boot-argument programming step.
+///
+/// # Precondition
+/// SEC2 MUST already be halted (`CPUCTL_HALTED != 0`) before calling this helper (for example
+/// after booter-reload completed or an earlier failure was quiesced). If SEC2 is still running
+/// or its `CPUCTL` cannot be read, this helper returns `Err(HsFalconExecError::Unquiesced { .. })`
+/// before resetting GSP or touching GSP boot-argument mailboxes so a retry cannot overlap with
+/// a previous SEC2 reloader execution.
 #[inline(never)]
 pub fn execute_core_resume_ga102_with<I: RegisterIo>(
     io: &mut I,
@@ -1027,6 +1129,12 @@ pub fn execute_core_resume_ga102_with<I: RegisterIo>(
 ) -> Result<(), HsFalconExecError> {
     let gsp = FalconRegs::GA102_GSP;
     let sec2 = FalconRegs::GA102_SEC2;
+    let sec2_cpuctl = io
+        .read32(sec2.reg_base + flcn_off::CPUCTL)
+        .map_err(unquiesced_early)?;
+    if (sec2_cpuctl & flcn_off::CPUCTL_HALTED) == 0 {
+        return Err(unquiesced_early(NvStatus(0x55)));
+    }
     reset_into_riscv_ga102(io, gsp, 200_000, &mut delay_us).map_err(unquiesced_early)?;
     let resume_res: Result<(), NvStatus> = (|| {
         program_boot_args(io)?;
@@ -1136,26 +1244,62 @@ pub fn handle_exec_hs_binary_ga102(
     wait_gsp_processor_suspended(io, 400_000, &mut delay_us).map_err(unquiesced_early)?;
     reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).map_err(unquiesced_early)?;
 
-    // GSP Falcon is now confirmed reset and idle; setup errors before DMA/STARTCPU stay quiesced.
+    // GSP Falcon is now confirmed reset and idle; any error after mutating FBIF restores it
+    // before returning `Quiesced`.
+    let fbif_ctl_reg = gsp.fbif_base + flcn_off::FBIF_CTL;
+    let transcfg_reg = gsp.fbif_base + flcn_off::FBIF_TRANSCFG0;
     let fbif_ctl = io
-        .read32(gsp.fbif_base + flcn_off::FBIF_CTL)
+        .read32(fbif_ctl_reg)
         .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(gsp.fbif_base + flcn_off::FBIF_CTL, fbif_ctl | (1 << 7))
+    io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7))
         .map_err(HsFalconExecError::Quiesced)?;
-    let transcfg = io
-        .read32(gsp.fbif_base + flcn_off::FBIF_TRANSCFG0)
-        .map_err(HsFalconExecError::Quiesced)?;
+    let transcfg = match io.read32(transcfg_reg) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                None,
+                err,
+            ));
+        }
+    };
     // TARGET = LOCAL_FB (0), MEM_TYPE = PHYSICAL (1<<2), ENGINE_ID_FLAG = BAR2_FN0 (0 at bit 16)
-    io.write32(
-        gsp.fbif_base + flcn_off::FBIF_TRANSCFG0,
-        (transcfg & !0x1_0007) | 4,
-    )
-    .map_err(HsFalconExecError::Quiesced)?;
-    let dmactl = io
-        .read32(gsp.reg_base + flcn_off::DMACTL)
-        .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(gsp.reg_base + flcn_off::DMACTL, dmactl & !1)
-        .map_err(HsFalconExecError::Quiesced)?;
+    if let Err(err) = io.write32(transcfg_reg, (transcfg & !0x1_0007) | 4) {
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            None,
+            err,
+        ));
+    }
+    let dmactl = match io.read32(gsp.reg_base + flcn_off::DMACTL) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                Some(transcfg),
+                err,
+            ));
+        }
+    };
+    if let Err(err) = io.write32(gsp.reg_base + flcn_off::DMACTL, dmactl & !1) {
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            Some(transcfg),
+            err,
+        ));
+    }
 
     let (dmem_cmd, mem_off) = if params.ucode_dmem_va != u32::MAX {
         (
@@ -1215,10 +1359,13 @@ pub fn handle_exec_hs_binary_ga102(
         wait_falcon_halt(io, gsp, 200_000, &mut delay_us)
     })();
     if let Err(err) = exec_res {
-        // Quiesce the DMA engine and core before the caller can release or reuse image backing.
+        // Quiesce the DMA engine and core, then restore FBIF before returning `Quiesced`.
         return Err(quiesce_falcon_on_error(
             io,
             gsp,
+            Some(fbif_ctl),
+            transcfg_reg,
+            Some(transcfg),
             200_000,
             &mut delay_us,
             err,
@@ -1265,24 +1412,62 @@ pub fn handle_exec_generic_bootloader_ga102(
     wait_gsp_processor_suspended(io, 400_000, &mut delay_us).map_err(unquiesced_early)?;
     reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).map_err(unquiesced_early)?;
 
-    // GSP Falcon is now confirmed reset and idle; setup errors before writing `transcfg_reg` stay quiesced.
-    let fbif_ctl = io
-        .read32(gsp.fbif_base + flcn_off::FBIF_CTL)
-        .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(gsp.fbif_base + flcn_off::FBIF_CTL, fbif_ctl | (1 << 7))
-        .map_err(HsFalconExecError::Quiesced)?;
-    let dmactl = io
-        .read32(gsp.reg_base + flcn_off::DMACTL)
-        .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(gsp.reg_base + flcn_off::DMACTL, dmactl & !1)
-        .map_err(HsFalconExecError::Quiesced)?;
-
+    // GSP Falcon is now confirmed reset and idle; any error after mutating FBIF restores it
+    // before returning `Quiesced`.
+    let fbif_ctl_reg = gsp.fbif_base + flcn_off::FBIF_CTL;
     let transcfg_reg = gsp.fbif_base + params.ctx_dma * 4;
-    let saved_transcfg = io
-        .read32(transcfg_reg)
+    let fbif_ctl = io
+        .read32(fbif_ctl_reg)
         .map_err(HsFalconExecError::Quiesced)?;
-    io.write32(transcfg_reg, (saved_transcfg & !7) | target | 4)
+    io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7))
         .map_err(HsFalconExecError::Quiesced)?;
+    let dmactl = match io.read32(gsp.reg_base + flcn_off::DMACTL) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                None,
+                err,
+            ));
+        }
+    };
+    if let Err(err) = io.write32(gsp.reg_base + flcn_off::DMACTL, dmactl & !1) {
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            None,
+            err,
+        ));
+    }
+
+    let saved_transcfg = match io.read32(transcfg_reg) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(restore_fbif_on_error(
+                io,
+                fbif_ctl_reg,
+                Some(fbif_ctl),
+                transcfg_reg,
+                None,
+                err,
+            ));
+        }
+    };
+    if let Err(err) = io.write32(transcfg_reg, (saved_transcfg & !7) | target | 4) {
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            None,
+            err,
+        ));
+    }
 
     let mut cpu_started = false;
     let bl_res: Result<(), NvStatus> = (|| {
@@ -1332,8 +1517,8 @@ pub fn handle_exec_generic_bootloader_ga102(
     })();
 
     if let Err(err) = bl_res {
-        // Quiesce the Falcon before restoring `transcfg_reg` so a timed-out or
-        // partially started core cannot issue DMA against the restored mapping.
+        // Quiesce the Falcon before restoring `transcfg_reg` and `FBIF_CTL` so a timed-out
+        // or partially started core cannot issue DMA against the restored mapping.
         if cpu_started {
             if let Err(cleanup_err) = reset_falcon_ga102(io, gsp, 200_000, &mut delay_us) {
                 return Err(HsFalconExecError::Unquiesced {
@@ -1344,15 +1529,14 @@ pub fn handle_exec_generic_bootloader_ga102(
                 });
             }
         }
-        if let Err(cleanup_err) = io.write32(transcfg_reg, saved_transcfg) {
-            return Err(HsFalconExecError::Unquiesced {
-                exec_err: err,
-                cleanup_err,
-                engine_quiesced: true,
-                transcfg_restored: false,
-            });
-        }
-        return Err(HsFalconExecError::Quiesced(err));
+        return Err(restore_fbif_on_error(
+            io,
+            fbif_ctl_reg,
+            Some(fbif_ctl),
+            transcfg_reg,
+            Some(saved_transcfg),
+            err,
+        ));
     }
     if let Err(cleanup_err) = io.write32(transcfg_reg, saved_transcfg) {
         return Err(HsFalconExecError::Unquiesced {
@@ -1940,6 +2124,10 @@ mod tests {
         io.regs.insert(
             FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG,
             0x100, // 256 IMEM blocks
+        );
+        io.regs.insert(
+            FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL,
+            flcn_off::CPUCTL_HALTED, // SEC2 halted after booter_load
         );
         let mut hs_buf = [0u8; 80];
         hs_buf[0..8].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
@@ -2640,7 +2828,7 @@ mod tests {
                 exec_err: NvStatus(0x65),
                 cleanup_err: NvStatus(0x55),
                 engine_quiesced: false,
-                transcfg_restored: true,
+                transcfg_restored: false,
             }
         );
         assert!(!fail_err.is_quiesced());
@@ -2710,8 +2898,13 @@ mod tests {
                 self.inner.write32(offset, value)
             }
         }
+        let mut halted_sec2 = MockFalconIo::new();
+        halted_sec2.regs.insert(
+            FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL,
+            flcn_off::CPUCTL_HALTED,
+        );
         let mut resume_io = Sec2RunningResumeIo {
-            inner: MockFalconIo::new(),
+            inner: halted_sec2.clone(),
             sec2_started: false,
             fail_sec2_reset: false,
         };
@@ -2751,7 +2944,7 @@ mod tests {
         // If SEC2 quiesce reset fails after failed resume, Unquiesced { engine_quiesced: false }
         // tells the caller not to reuse boot-argument backing yet.
         let mut resume_fail_sec2 = Sec2RunningResumeIo {
-            inner: MockFalconIo::new(),
+            inner: halted_sec2,
             sec2_started: false,
             fail_sec2_reset: true,
         };
@@ -2916,6 +3109,10 @@ mod tests {
 
         let mut active_inner = MockFalconIo::new();
         active_inner.regs.insert(
+            FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL,
+            flcn_off::CPUCTL_HALTED,
+        );
+        active_inner.regs.insert(
             NV_PGC6_BSI_SECURE_SCRATCH_14,
             NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE,
         );
@@ -2956,12 +3153,11 @@ mod tests {
             0
         );
 
-        // 4. Retry of execute_core_resume_ga102_with where SEC2 was left running by a prior
-        //    failed resume and `program_boot_args` fails before this invocation starts SEC2:
-        //    rollback MUST still verify/reset SEC2 and must NOT claim `Quiesced` if SEC2 reset fails.
+        // 4. Retry of execute_core_resume_ga102_with while SEC2 is still running from a prior
+        //    unquiesced resume MUST fail immediately with `Unquiesced` BEFORE resetting GSP or
+        //    invoking `program_boot_args` / touching GSP boot-argument mailboxes.
         struct PriorSec2RunningIo {
             inner: MockFalconIo,
-            fail_sec2_reset: bool,
         }
         impl RegisterIo for PriorSec2RunningIo {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -2971,47 +3167,130 @@ mod tests {
                 self.inner.read32(offset)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                if self.fail_sec2_reset
-                    && offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
-                {
-                    return Err(NvStatus(0x55));
-                }
                 self.inner.write32(offset, value)
             }
         }
-        let mut prior_fail_io = PriorSec2RunningIo {
+        let mut prior_running_io = PriorSec2RunningIo {
             inner: MockFalconIo::new(),
-            fail_sec2_reset: true,
         };
+        let mut boot_args_called = false;
         assert_eq!(
             execute_core_resume_ga102_with(
-                &mut prior_fail_io,
+                &mut prior_running_io,
                 0x42,
                 |_| {},
-                |_| { Err(NvStatus(0x25)) }
+                |_| {
+                    boot_args_called = true;
+                    Ok(())
+                }
             ),
             Err(HsFalconExecError::Unquiesced {
-                exec_err: NvStatus(0x25),
+                exec_err: NvStatus(0x55),
                 cleanup_err: NvStatus(0x55),
                 engine_quiesced: false,
                 transcfg_restored: true,
             })
         );
-        let mut prior_reset_ok_io = PriorSec2RunningIo {
-            inner: MockFalconIo::new(),
-            fail_sec2_reset: false,
+        assert!(
+            !boot_args_called,
+            "program_boot_args must not run while SEC2 is not halted"
+        );
+        assert!(
+            prior_running_io.inner.writes.is_empty(),
+            "no GSP reset or mailbox writes may occur while SEC2 is still running"
+        );
+
+        // 5. Setup error after modifying FBIF_CTL / FBIF_TRANSCFG0 in `execute_hs_falcon_ga102`:
+        //    (a) when DMACTL write fails and FBIF restore succeeds, both FBIF_TRANSCFG0 and
+        //        FBIF_CTL are restored to their prior values before returning `Quiesced`;
+        //    (b) when FBIF_TRANSCFG0 restore also fails, report `Unquiesced { engine_quiesced: true, transcfg_restored: false }`.
+        struct FbifSetupFailIo {
+            inner: MockFalconIo,
+            fail_transcfg_restore: bool,
+            transcfg_writes: u32,
+        }
+        impl RegisterIo for FbifSetupFailIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::DMACTL {
+                    return Err(NvStatus(0x25));
+                }
+                if offset == FalconRegs::GA102_SEC2.fbif_base + flcn_off::FBIF_TRANSCFG0 {
+                    self.transcfg_writes += 1;
+                    if self.fail_transcfg_restore && self.transcfg_writes == 2 {
+                        return Err(NvStatus(0x55));
+                    }
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let sec2 = FalconRegs::GA102_SEC2;
+        let hs_params = HsFalconExecParams {
+            image_dma: 0x1000_0000,
+            imem_off: 0,
+            imem_size: 0x100,
+            imem_pa: 0,
+            imem_va: 0x100,
+            dmem_off: 0x100,
+            dmem_size: 0x100,
+            dmem_pa: 0,
+            dmem_va: u32::MAX,
+            pkc_data_offset: 0,
+            engine_id_mask: 1,
+            ucode_id: 1,
+            mailbox0_in: 0,
+            mailbox1_in: 0,
+            max_poll_iters: 10,
         };
+        let mut fbif_ok_io = FbifSetupFailIo {
+            inner: MockFalconIo::new(),
+            fail_transcfg_restore: false,
+            transcfg_writes: 0,
+        };
+        fbif_ok_io
+            .inner
+            .regs
+            .insert(sec2.fbif_base + flcn_off::FBIF_CTL, 0x1234);
+        fbif_ok_io
+            .inner
+            .regs
+            .insert(sec2.fbif_base + flcn_off::FBIF_TRANSCFG0, 0x5670);
         assert_eq!(
-            execute_core_resume_ga102_with(
-                &mut prior_reset_ok_io,
-                0x42,
-                |_| {},
-                |_| { Err(NvStatus(0x25)) }
-            ),
+            execute_hs_falcon_ga102(&mut fbif_ok_io, sec2, &hs_params, |_| {}),
             Err(HsFalconExecError::Quiesced(NvStatus(0x25)))
         );
-        assert!(prior_reset_ok_io.inner.writes.iter().any(|&(r, v)| r
-            == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
-            && (v & 1) != 0));
+        assert_eq!(
+            fbif_ok_io.inner.regs[&(sec2.fbif_base + flcn_off::FBIF_TRANSCFG0)],
+            0x5670
+        );
+        assert_eq!(
+            fbif_ok_io.inner.regs[&(sec2.fbif_base + flcn_off::FBIF_CTL)],
+            0x1234
+        );
+
+        let mut fbif_restore_fail_io = FbifSetupFailIo {
+            inner: MockFalconIo::new(),
+            fail_transcfg_restore: true,
+            transcfg_writes: 0,
+        };
+        fbif_restore_fail_io
+            .inner
+            .regs
+            .insert(sec2.fbif_base + flcn_off::FBIF_CTL, 0x1234);
+        fbif_restore_fail_io
+            .inner
+            .regs
+            .insert(sec2.fbif_base + flcn_off::FBIF_TRANSCFG0, 0x5670);
+        assert_eq!(
+            execute_hs_falcon_ga102(&mut fbif_restore_fail_io, sec2, &hs_params, |_| {}),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x25),
+                cleanup_err: NvStatus(0x55),
+                engine_quiesced: true,
+                transcfg_restored: false,
+            })
+        );
     }
 }
