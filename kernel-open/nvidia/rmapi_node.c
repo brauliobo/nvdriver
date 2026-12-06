@@ -582,6 +582,7 @@ static const struct file_operations nv_rs_rmapi_gpu_cdev_operations;
 #define NV_RS_NV_CTL_MINOR 255
 static bool nv_rs_chrdev_ctl_registered;
 static bool nv_rs_chrdev_gpu_registered;
+static bool nv_rs_std_major_ready;
 static struct cdev nv_rs_rmapi_ctl_cdev;
 static struct cdev nv_rs_rmapi_gpu_cdev;
 static bool nv_rs_sysfs_nvidia_linked;
@@ -4903,7 +4904,11 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
-    struct nv_rs_rmapi_file *context = nv_rs_rmapi_context(file, -1);
+    struct nv_rs_rmapi_file *context;
+    if (!compat_chardev_major && imajor(inode) == (unsigned int)NV_RS_NV_MAJOR &&
+        !smp_load_acquire(&nv_rs_std_major_ready))
+        return -ENODEV;
+    context = nv_rs_rmapi_context(file, -1);
     if (!context)
         return -ENOMEM;
     file->private_data = context;
@@ -4990,6 +4995,8 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
 
 static int nv_rs_rmapi_gpu_cdev_open(struct inode *inode, struct file *file)
 {
+    if (!smp_load_acquire(&nv_rs_std_major_ready))
+        return -ENODEV;
     return nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
 }
 
@@ -6823,8 +6830,10 @@ int nv_rs_rmapi_node_init(void)
             /* Claim standard major 195 when stock nvidia.ko is not loaded so NVML/Vulkan
              * userspace sees native device numbers; skip silently on -EBUSY to preserve
              * Dual-GPU coexistence when stock nvidia.ko owns major 195. Reserve both
-             * regions before adding either cdev so a concurrent opener never observes a
-             * partial major-195 namespace. */
+             * regions before adding either cdev and gate fallback major-195 opens on
+             * nv_rs_std_major_ready until both cdevs are published so a concurrent opener
+             * never observes a partial major-195 namespace. */
+            smp_store_release(&nv_rs_std_major_ready, false);
             if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1, "nvidiactl") == 0) {
                 if (register_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS, "nvidia") == 0) {
                     cdev_init(&nv_rs_rmapi_ctl_cdev, &nv_rs_rmapi_operations);
@@ -6835,16 +6844,20 @@ int nv_rs_rmapi_node_init(void)
                         if (cdev_add(&nv_rs_rmapi_gpu_cdev, MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS) == 0) {
                             nv_rs_chrdev_ctl_registered = true;
                             nv_rs_chrdev_gpu_registered = true;
+                            smp_store_release(&nv_rs_std_major_ready, true);
                         } else {
+                            smp_store_release(&nv_rs_std_major_ready, false);
                             cdev_del(&nv_rs_rmapi_ctl_cdev);
                             unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
                             unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                         }
                     } else {
+                        smp_store_release(&nv_rs_std_major_ready, false);
                         unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
                         unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                     }
                 } else {
+                    smp_store_release(&nv_rs_std_major_ready, false);
                     unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                 }
             }
@@ -6865,6 +6878,7 @@ void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
         return;
+    smp_store_release(&nv_rs_std_major_ready, false);
 #ifndef NV_RS_PCI_TEST_EDU
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);

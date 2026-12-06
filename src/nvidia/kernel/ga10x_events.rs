@@ -1039,8 +1039,17 @@ pub(crate) fn retry(
             }
         };
         // Release the reader refcount before `post_now` so `stop_gsp_slot` never blocks
-        // waiting on a callback while the caller may hold RMAPI locks.
-        GSP_EVENT_STATE[idx].fetch_sub(1, Ordering::Release);
+        // waiting on a callback while the caller may hold RMAPI locks. If `stop_gsp_slot`
+        // already closed the IRQ and handed off reclamation (`GSP_SLOT_STOPPING_IRQ_CLOSED`),
+        // the last exiting reader owns resetting slot storage and freeing the slot.
+        let prev = GSP_EVENT_STATE[idx].fetch_sub(1, Ordering::AcqRel);
+        if (prev >> GSP_SLOT_STATE_SHIFT) == GSP_SLOT_STOPPING_IRQ_CLOSED
+            && (prev & GSP_SLOT_READER_MASK) == 1
+        {
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe { clear_gsp_slot_storage(idx) };
+            GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        }
         if p != 0 {
             post_now(gpu, p);
         }
@@ -1115,6 +1124,7 @@ const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
 const GSP_SLOT_ACTIVE: u32 = 2;
 const GSP_SLOT_STOPPING: u32 = 3;
+const GSP_SLOT_STOPPING_IRQ_CLOSED: u32 = 4;
 const GSP_SLOT_STATE_SHIFT: u32 = 28;
 const GSP_SLOT_READER_MASK: u32 = (1u32 << GSP_SLOT_STATE_SHIFT) - 1;
 
@@ -1122,6 +1132,19 @@ static GSP_EVENTS: GspEventsTable = GspEventsTable([GSP_EVENT_EMPTY; MAX_GSP_EVE
 /// Packed `(state << GSP_SLOT_STATE_SHIFT) | retry_reader_count` per GSP event slot.
 static GSP_EVENT_STATE: [AtomicU32; MAX_GSP_EVENT_SLOTS] =
     [const { AtomicU32::new(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT) }; MAX_GSP_EVENT_SLOTS];
+
+/// Clears a closed, reader-free GSP event slot's fields before transitioning it back to
+/// `GSP_SLOT_FREE`.
+///
+/// # Safety
+/// Caller must hold exclusive ownership of `slot_idx`: its IRQ handler is closed, its
+/// state prevents concurrent `retry()` / `setup_and_arm_gsp()` / `stop_gsp_slot()` access,
+/// and all prior `retry()` readers have exited with Acquire visibility.
+unsafe fn clear_gsp_slot_storage(slot_idx: usize) {
+    let e = unsafe { &mut *GSP_EVENTS.0[slot_idx].get() };
+    e.armed.store(false, Ordering::Release);
+    e.pci = core::ptr::null_mut();
+}
 
 /// Prepares and arms non-stall GR0/CE MSI delivery for a live `gsp_bringup` session
 /// using the `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`) reply.
@@ -1334,23 +1357,45 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
         }
         closed
     };
-    let mut drained = false;
+    if !closed {
+        // Keep the IRQ-active slot quarantined in `GSP_SLOT_STOPPING` (preserving any
+        // reader bits) so neither `retry()` nor `setup_and_arm_gsp()` touches it.
+        return;
+    }
+    let mut cur = GSP_EVENT_STATE[slot_idx].load(Ordering::Acquire);
     for _ in 0..1_000_000u32 {
-        if (GSP_EVENT_STATE[slot_idx].load(Ordering::Acquire) & GSP_SLOT_READER_MASK) == 0 {
-            drained = true;
+        if (cur & GSP_SLOT_READER_MASK) == 0 {
             break;
         }
         core::hint::spin_loop();
+        cur = GSP_EVENT_STATE[slot_idx].load(Ordering::Acquire);
     }
-    if closed && drained {
-        // IRQ handler is closed and all `retry()` readers have exited; exclusive access is guaranteed.
-        let e = unsafe { &mut *ptr };
-        e.armed.store(false, Ordering::Release);
-        e.pci = core::ptr::null_mut();
-        GSP_EVENT_STATE[slot_idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+    loop {
+        if (cur & GSP_SLOT_READER_MASK) == 0 {
+            // IRQ handler is closed and all `retry()` readers have exited; exclusive access
+            // is guaranteed.
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe { clear_gsp_slot_storage(slot_idx) };
+            GSP_EVENT_STATE[slot_idx]
+                .store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+            return;
+        }
+        let handoff =
+            (GSP_SLOT_STOPPING_IRQ_CLOSED << GSP_SLOT_STATE_SHIFT) | (cur & GSP_SLOT_READER_MASK);
+        match GSP_EVENT_STATE[slot_idx].compare_exchange_weak(
+            cur,
+            handoff,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Readers remain active past the drain budget; the last exiting `retry()`
+                // reader will clear slot storage and transition the slot back to `GSP_SLOT_FREE`.
+                return;
+            }
+            Err(next) => cur = next,
+        }
     }
-    // If `nv_rs_irq_close` failed or readers did not drain, leave the slot in `GSP_SLOT_STOPPING`
-    // (preserving any reader bits) so neither `retry()` nor `setup_and_arm_gsp()` touches it.
 }
 
 /// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.
