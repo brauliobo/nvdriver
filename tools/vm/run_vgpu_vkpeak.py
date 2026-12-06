@@ -12,16 +12,22 @@ and `/lib/firmware/nvidia/<ver>/` remains accessible over 9p via `/lib -> /usr/l
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,12 +123,65 @@ def ensure_vkpeak(vkpeak_dir: Path, force_fetch: bool = False) -> Path:
     return vkpeak_bin
 
 
-def find_kernel(kver: str, explicit: str | None) -> Path:
+def _extract_bzimage_release(kernel_path: Path) -> str | None:
+    """Read Linux x86 bzImage setup header version string (first token = utsname.release)."""
+    try:
+        with kernel_path.open("rb") as f:
+            hdr = f.read(0x220)
+            if len(hdr) < 0x210 or hdr[0x202:0x206] != b"HdrS":
+                return None
+            (ver_off,) = struct.unpack_from("<H", hdr, 0x20E)
+            if ver_off == 0:
+                return None
+            f.seek(0x200 + ver_off)
+            raw = f.read(256)
+    except OSError:
+        return None
+    nul = raw.find(b"\x00")
+    if nul != -1:
+        raw = raw[:nul]
+    text = raw.decode("ascii", errors="ignore").strip()
+    if not text:
+        return None
+    token = text.split()[0]
+    return token if re.match(r"^[0-9]+\.[0-9]+", token) else None
+
+
+def detect_kernel_release(kernel_path: Path, default_kver: str) -> str:
+    """Resolve the kernel release for `kernel_path` so staged modules match the booted image."""
+    bz_rel = _extract_bzimage_release(kernel_path)
+    if bz_rel:
+        return bz_rel
+
+    resolved = kernel_path.resolve()
+    parts = resolved.parts
+    for idx, part in enumerate(parts):
+        if part == "modules" and idx + 1 < len(parts) and resolved.name.startswith("vmlinuz"):
+            cand = parts[idx + 1]
+            if re.match(r"^[0-9]+\.[0-9]+", cand):
+                return cand
+
+    if kernel_path.name.startswith("vmlinuz-"):
+        suffix = kernel_path.name[len("vmlinuz-") :]
+        if re.match(r"^[0-9]+\.[0-9]+", suffix):
+            return suffix
+
+    return default_kver
+
+
+def find_kernel(kver: str, explicit: str | None) -> tuple[Path, str]:
     if explicit:
         p = Path(explicit)
         if not p.is_file():
             raise FileNotFoundError(f"Kernel image not found: {p}")
-        return p
+        guest_kver = detect_kernel_release(p, kver)
+        mod_dir = Path(f"/lib/modules/{guest_kver}")
+        if not mod_dir.is_dir():
+            raise FileNotFoundError(
+                f"Kernel image {p} targets release {guest_kver!r}, but {mod_dir} does not exist; "
+                "install matching kernel modules or choose a kernel matching /lib/modules."
+            )
+        return p, guest_kver
 
     candidates: list[Path] = [
         Path(f"/usr/lib/modules/{kver}/vmlinuz"),
@@ -136,7 +195,9 @@ def find_kernel(kver: str, explicit: str | None) -> Path:
 
     for c in candidates:
         if c.is_file():
-            return c
+            detected = detect_kernel_release(c, kver)
+            if detected == kver:
+                return c, kver
     raise FileNotFoundError(f"Could not locate vmlinuz for kernel {kver}; pass --kernel explicitly")
 
 
@@ -220,27 +281,83 @@ def collect_9p_kmods(kver: str, kmods_dir: Path) -> list[str]:
     return copied_names
 
 
-def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
+def resolve_vfio_group(bdf: str) -> int:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on/amd_iommu=on active?)")
-    group_num = int(Path(f"/sys/bus/pci/devices/{bdf}/iommu_group").resolve().name)
+    return int(Path(f"/sys/bus/pci/devices/{bdf}/iommu_group").resolve().name)
+
+
+def check_vfio_group_idle(vfio_dev: Path) -> None:
+    """Verify no process (including root-owned QEMU) currently holds `vfio_dev`."""
+    if not vfio_dev.exists():
+        return
+    if shutil.which("fuser") is None:
+        raise RuntimeError(f"'fuser' is required to verify {vfio_dev} is idle before launching QEMU")
+    cmd = ["fuser", str(vfio_dev)] if os.geteuid() == 0 else ["sudo", "-n", "fuser", str(vfio_dev)]
+    chk = sh(cmd, check=False, timeout=10)
+    if chk.returncode == 0 and chk.stdout.strip():
+        raise RuntimeError(
+            f"{vfio_dev} is already held by PID(s) {chk.stdout.strip()}; "
+            "refusing to launch a second QEMU that would block on vfio_group_fops_open."
+        )
+    if chk.returncode not in (0, 1) or (chk.returncode == 1 and "sudo:" in (chk.stderr or "").lower()):
+        raise RuntimeError(
+            f"Unable to verify {vfio_dev} is idle via {' '.join(cmd)} "
+            f"(rc={chk.returncode}, stderr={(chk.stderr or '').strip()!r}); "
+            "refusing to launch QEMU without privileged VFIO holder verification."
+        )
+
+
+@contextlib.contextmanager
+def acquire_vfio_group_lock(group_num: int, lock_dir: Path | None = None) -> Iterator[Path]:
+    """Serialize concurrent harness invocations targeting the same VFIO IOMMU group."""
+    base = lock_dir or (OUT_BASE / ".locks")
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = base / f"vfio-group-{group_num}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o660)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"VFIO group {group_num} is already reserved by another harness run ({lock_path})"
+            ) from exc
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _sysfs_write_privileged(path: Path, value: str, check: bool = True) -> subprocess.CompletedProcess:
+    cmd = ["tee", str(path)] if os.geteuid() == 0 else ["sudo", "-n", "tee", str(path)]
+    return subprocess.run(
+        cmd,
+        input=f"{value}\n",
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=check,
+        timeout=30,
+    )
+
+
+def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
+    group_num = resolve_vfio_group(bdf)
 
     # Guard 1: never launch a second QEMU if another process already holds /dev/vfio/<group>.
-    vfio_dev = Path(f"/dev/vfio/{group_num}")
-    if vfio_dev.exists():
-        chk = sh(["fuser", str(vfio_dev)], check=False, timeout=10)
-        if chk.returncode == 0 and chk.stdout.strip():
-            raise RuntimeError(
-                f"{vfio_dev} is already held by PID(s) {chk.stdout.strip()}; "
-                "refusing to launch a second QEMU that would block on vfio_group_fops_open."
-            )
+    check_vfio_group_idle(Path(f"/dev/vfio/{group_num}"))
 
-    drv_link = Path(f"/sys/bus/pci/devices/{bdf}/driver")
+    dev_dir = Path(f"/sys/bus/pci/devices/{bdf}")
+    drv_link = dev_dir / "driver"
     current_drv = drv_link.resolve().name if drv_link.exists() else None
     if current_drv in ("vfio-pci", "nvidia_rs_vfio_pci"):
         # Guard 2: on nvidia_rs_vfio_pci (GA10x VF), hardware FLR hangs the VF; verify reset_method is cleared.
-        reset_method_path = Path(f"/sys/bus/pci/devices/{bdf}/reset_method")
+        reset_method_path = dev_dir / "reset_method"
         if current_drv == "nvidia_rs_vfio_pci" and reset_method_path.is_file():
             methods = reset_method_path.read_text().strip()
             if methods:
@@ -256,10 +373,49 @@ def ensure_vfio_bound(bdf: str, allow_bind: bool) -> int:
             "Bind it to vfio-pci/nvidia_rs_vfio_pci first or pass --bind-vfio."
         )
 
-    if current_drv is not None:
-        sh(f"echo {shlex.quote(bdf)} | sudo -n tee /sys/bus/pci/drivers/{shlex.quote(current_drv)}/unbind >/dev/null")
-    sh(f"echo vfio-pci | sudo -n tee /sys/bus/pci/devices/{shlex.quote(bdf)}/driver_override >/dev/null")
-    sh(f"echo {shlex.quote(bdf)} | sudo -n tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+    vfio_bind_path = Path("/sys/bus/pci/drivers/vfio-pci/bind")
+    if not vfio_bind_path.exists():
+        raise RuntimeError(
+            f"Target driver path {vfio_bind_path} does not exist (is vfio-pci loaded?); "
+            f"refusing to unbind {bdf} from {current_drv!r}."
+        )
+
+    override_path = dev_dir / "driver_override"
+    prev_override = ""
+    if override_path.is_file():
+        raw_ovr = override_path.read_text().strip()
+        if raw_ovr and raw_ovr != "(null)":
+            prev_override = raw_ovr
+
+    unbound = False
+    override_set = False
+    try:
+        if current_drv is not None:
+            _sysfs_write_privileged(Path(f"/sys/bus/pci/drivers/{current_drv}/unbind"), bdf, check=True)
+            unbound = True
+        _sysfs_write_privileged(override_path, "vfio-pci", check=True)
+        override_set = True
+        _sysfs_write_privileged(vfio_bind_path, bdf, check=True)
+    except Exception:
+        if override_set:
+            try:
+                _sysfs_write_privileged(override_path, prev_override, check=False)
+            except Exception as restore_exc:
+                print(
+                    f"WARNING: failed to restore driver_override for {bdf}: {restore_exc}",
+                    file=sys.stderr,
+                )
+        if unbound and current_drv is not None:
+            try:
+                _sysfs_write_privileged(Path(f"/sys/bus/pci/drivers/{current_drv}/bind"), bdf, check=False)
+            except Exception as restore_exc:
+                print(
+                    f"WARNING: failed to rebind {bdf} back to {current_drv}: {restore_exc}",
+                    file=sys.stderr,
+                )
+        raise
+
+    check_vfio_group_idle(Path(f"/dev/vfio/{group_num}"))
     return group_num
 
 
@@ -391,11 +547,31 @@ else
     FAIL=1
 fi
 
-# Also verify vkpeak dynamically links libvulkan + nvidia_icd.json cleanly with no GPU
-/mnt/vkpeak/vkpeak > /tmp/vkpeak_nogpu.txt 2>&1
+# Verify NVIDIA ICD manifest + shared library load cleanly, AND that vkpeak links
+# libvulkan and drives the Vulkan loader through nvidia_icd.json without ICD load errors.
+ICD_JSON="/usr/share/vulkan/icd.d/nvidia_icd.json"
+ICD_LIB_OK=0
+if [ -r "$ICD_JSON" ]; then
+    ICD_LIB=$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$ICD_JSON" | head -n 1)
+    echo "NVIDIA_ICD_LIBRARY_PATH=$ICD_LIB"
+    if [ -n "$ICD_LIB" ] && command -v python3 >/dev/null 2>&1; then
+        if python3 - "$ICD_LIB" <<'PYEOF'
+import ctypes, sys
+lib = ctypes.CDLL(sys.argv[1])
+if not hasattr(lib, "vk_icdGetInstanceProcAddr"):
+    raise SystemExit("missing vk_icdGetInstanceProcAddr symbol")
+PYEOF
+        then
+            ICD_LIB_OK=1
+        fi
+    fi
+fi
+echo "NVIDIA_ICD_LOAD_OK=$ICD_LIB_OK"
+
+VK_LOADER_DEBUG=driver,error /mnt/vkpeak/vkpeak > /tmp/vkpeak_nogpu.txt 2>&1
 VK_NOGPU_RC=$?
 cat /tmp/vkpeak_nogpu.txt
-if grep -qi "no vulkan device" /tmp/vkpeak_nogpu.txt; then
+if [ "$ICD_LIB_OK" -eq 1 ] && grep -q "nvidia_icd.json" /tmp/vkpeak_nogpu.txt && ! grep -qiE "Failed to open|dlopen failed|invalid manifest" /tmp/vkpeak_nogpu.txt && grep -qi "no vulkan device" /tmp/vkpeak_nogpu.txt; then
     echo "VKPEAK_VULKAN_LINK_OK=1 rc=$VK_NOGPU_RC"
 else
     echo "VKPEAK_VULKAN_LINK_OK=0 rc=$VK_NOGPU_RC"
@@ -505,19 +681,27 @@ VKMARK_RC=1
 VKMARK_WINSYS_USED=""
 VKMARK_SUPPORTED=0
 VKMARK_UNSUPPORTED=0
+VKMARK_HAD_EXEC_ERROR=0
+VKMARK_CANDIDATE_COUNT=0
+VKMARK_UNSUPPORTED_COUNT=0
 if [ ! -x /usr/bin/vkmark ]; then
     echo "VKMARK_MISSING=1"
     VKMARK_RC=127
+    VKMARK_HAD_EXEC_ERROR=1
 else
     for ws in {vkm_ws_candidates}; do
+        VKMARK_CANDIDATE_COUNT=$((VKMARK_CANDIDATE_COUNT + 1))
         if [ -d /usr/lib/vkmark ] && [ ! -e "/usr/lib/vkmark/${{ws}}.so" ]; then
             echo "VKMARK_WINSYS_MISSING=$ws"
+            VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
             continue
         fi
         echo "VKMARK_TRY_WINSYS=$ws"
+        echo "VKMARK_ATTEMPT_BEGIN=$ws"
         /usr/bin/timeout {vkmark_timeout} /usr/bin/vkmark --winsys-dir /usr/lib/vkmark --winsys "$ws"{vkm_extra} > /tmp/vkmark_out.txt 2>&1
         rc=$?
         cat /tmp/vkmark_out.txt
+        echo "VKMARK_ATTEMPT_END=$ws rc=$rc"
         VKMARK_RC=$rc
         VKMARK_WINSYS_USED="$ws"
         if [ "$rc" -eq 0 ]; then
@@ -525,12 +709,23 @@ else
             VKMARK_UNSUPPORTED=0
             break
         fi
+        # Classify timeouts (124) and execution/signal failures (>=126) before checking capability diagnostics.
+        if [ "$rc" -eq 124 ] || [ "$rc" -ge 126 ]; then
+            VKMARK_HAD_EXEC_ERROR=1
+            VKMARK_UNSUPPORTED=0
+            break
+        fi
         if grep -qiE "ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|Failed to find usable window system|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
-            VKMARK_UNSUPPORTED=1
+            VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
             continue
         fi
+        VKMARK_HAD_EXEC_ERROR=1
+        VKMARK_UNSUPPORTED=0
         break
     done
+    if [ "$VKMARK_SUPPORTED" -eq 0 ] && [ "$VKMARK_HAD_EXEC_ERROR" -eq 0 ] && [ "$VKMARK_CANDIDATE_COUNT" -gt 0 ] && [ "$VKMARK_UNSUPPORTED_COUNT" -eq "$VKMARK_CANDIDATE_COUNT" ]; then
+        VKMARK_UNSUPPORTED=1
+    fi
 fi
 echo "VKMARK_WINSYS_USED=$VKMARK_WINSYS_USED"
 echo "VKMARK_SUPPORTED=$VKMARK_SUPPORTED"
@@ -561,27 +756,42 @@ echo "=== SECTION:GLMARK2 ==="
 GLMARK2_RC=1
 GLMARK2_BIN_USED=""
 GLMARK2_DRM_DEV=""
-if [ -e /dev/dri/card0 ]; then
-    GLMARK2_DRM_DEV="/dev/dri/card0"
-elif [ -e /dev/dri/renderD128 ]; then
-    GLMARK2_DRM_DEV="/dev/dri/renderD128"
+GLMARK2_NVIDIA_DRM_MISSING=0
+if [ -d /sys/class/drm ]; then
+    for d in /sys/class/drm/card[0-9]* /sys/class/drm/renderD[0-9]*; do
+        [ -e "$d/dev" ] || continue
+        case "$(basename "$d")" in
+            *-*) continue ;;
+        esac
+        v=$(cat "$d/device/vendor" 2>/dev/null || true)
+        if [ "$v" = "0x10de" ]; then
+            node="/dev/dri/$(basename "$d")"
+            if [ -e "$node" ]; then
+                GLMARK2_DRM_DEV="$node"
+                break
+            fi
+        fi
+    done
 fi
 echo "GLMARK2_DRM_DEV=$GLMARK2_DRM_DEV"
-for gm_bin in {gm_candidates}; do
-    [ -x "$gm_bin" ] || continue
-    GLMARK2_BIN_USED="$gm_bin"
-    echo "GLMARK2_TRY_BIN=$gm_bin"
-    if [ -n "$GLMARK2_DRM_DEV" ]; then
+if [ -z "$GLMARK2_DRM_DEV" ]; then
+    echo "GLMARK2_NVIDIA_DRM_MISSING=1"
+    GLMARK2_NVIDIA_DRM_MISSING=1
+else
+    for gm_bin in {gm_candidates}; do
+        [ -x "$gm_bin" ] || continue
+        GLMARK2_BIN_USED="$gm_bin"
+        echo "GLMARK2_TRY_BIN=$gm_bin"
+        echo "GLMARK2_ATTEMPT_BEGIN=$gm_bin"
         /usr/bin/timeout {glmark2_timeout} "$gm_bin" --off-screen --winsys-options "drm-device=$GLMARK2_DRM_DEV"{gm_extra} > /tmp/glmark2_out.txt 2>&1
-    else
-        /usr/bin/timeout {glmark2_timeout} "$gm_bin" --off-screen{gm_extra} > /tmp/glmark2_out.txt 2>&1
-    fi
-    GLMARK2_RC=$?
-    cat /tmp/glmark2_out.txt
-    if [ "$GLMARK2_RC" -eq 0 ]; then
-        break
-    fi
-done
+        GLMARK2_RC=$?
+        cat /tmp/glmark2_out.txt
+        echo "GLMARK2_ATTEMPT_END=$gm_bin rc=$GLMARK2_RC"
+        if [ "$GLMARK2_RC" -eq 0 ]; then
+            break
+        fi
+    done
+fi
 echo "GLMARK2_BIN_USED=$GLMARK2_BIN_USED"
 echo "GLMARK2_RC=$GLMARK2_RC"
 """
@@ -685,10 +895,147 @@ echo "VGPU_VKPEAK_GPU_DONE modprobe_rc=$MODPROBE_NV_RC nvidia_smi_rc=$NVIDIA_SMI
     return common_header + body + "\n/bin/sync\n/bin/poweroff -f\n"
 
 
+def _read_elf_interp(binary: Path) -> str | None:
+    """Return the ELF PT_INTERP path if `binary` is dynamically linked, or None if static."""
+    data = binary.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise RuntimeError(f"busybox binary {binary} is not an ELF executable")
+    ei_class = data[4]
+    ei_data = data[5]
+    endian = "<" if ei_data == 1 else ">"
+    if ei_class == 2:  # ELF64
+        (e_phoff,) = struct.unpack_from(f"{endian}Q", data, 32)
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 54)
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            p_type, _flags, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from(
+                f"{endian}IIQQQQ", data, off
+            )
+            if p_type == 3:  # PT_INTERP
+                raw = data[p_offset : p_offset + p_filesz]
+                return raw.split(b"\x00", 1)[0].decode("ascii", errors="strict")
+    elif ei_class == 1:  # ELF32
+        (e_phoff,) = struct.unpack_from(f"{endian}I", data, 28)
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 42)
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            p_type, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from(
+                f"{endian}IIIII", data, off
+            )
+            if p_type == 3:
+                raw = data[p_offset : p_offset + p_filesz]
+                return raw.split(b"\x00", 1)[0].decode("ascii", errors="strict")
+    else:
+        raise RuntimeError(f"Unsupported ELF class {ei_class} in {binary}")
+    return None
+
+
+def _copy_into_initramfs_path(fs: Path, guest_abs_path: str, src: Path) -> None:
+    """Copy a host shared library or interpreter into `fs`, routing /lib* under usr/lib."""
+    rel = guest_abs_path.lstrip("/")
+    if rel.startswith("lib64/"):
+        rel = "usr/lib/" + rel[len("lib64/") :]
+    elif rel.startswith("lib/"):
+        rel = "usr/lib/" + rel[len("lib/") :]
+    dst = fs / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src.resolve(), dst)
+
+
+def _stage_busybox(fs: Path) -> Path:
+    """Find busybox, preferring a static binary; if dynamic, stage its interpreter and libs."""
+    candidates: list[Path] = []
+    for raw in ("/usr/bin/busybox.static", "/bin/busybox.static", "/usr/bin/busybox", "/bin/busybox"):
+        p = Path(raw)
+        if p.is_file() and p not in candidates:
+            candidates.append(p)
+    which_bb = shutil.which("busybox")
+    if which_bb:
+        p = Path(which_bb)
+        if p.is_file() and p not in candidates:
+            candidates.append(p)
+    if not candidates:
+        raise FileNotFoundError("busybox binary not found on host; install busybox (prefer static)")
+
+    chosen: Path | None = None
+    chosen_interp: str | None = None
+    for cand in candidates:
+        interp = _read_elf_interp(cand)
+        if interp is None:
+            chosen = cand
+            chosen_interp = None
+            break
+        if chosen is None:
+            chosen = cand
+            chosen_interp = interp
+
+    assert chosen is not None
+    shutil.copy2(chosen, fs / "bin/busybox")
+    (fs / "bin/busybox").chmod(0o755)
+
+    if chosen_interp is not None:
+        interp_src = Path(chosen_interp)
+        if not interp_src.is_file():
+            raise RuntimeError(
+                f"Dynamic busybox {chosen} requires ELF interpreter {chosen_interp}, which is missing"
+            )
+        _copy_into_initramfs_path(fs, chosen_interp, interp_src)
+        ldd = sh(["ldd", str(chosen)], check=False, timeout=15)
+        if ldd.returncode != 0:
+            raise RuntimeError(
+                f"Dynamic busybox {chosen} needs shared libraries, but ldd failed: {ldd.stderr.strip()}"
+            )
+        for line in ldd.stdout.splitlines():
+            s = line.strip()
+            if not s or "linux-vdso" in s:
+                continue
+            if "not found" in s:
+                raise RuntimeError(f"Dynamic busybox {chosen} has unresolved dependency: {s}")
+            m = re.search(r"=>\s+(/\S+)", s)
+            lib_path_str = m.group(1) if m else (s.split()[0] if s.startswith("/") else None)
+            if lib_path_str:
+                lib_src = Path(lib_path_str)
+                if not lib_src.is_file():
+                    raise RuntimeError(f"Missing busybox shared library {lib_path_str}")
+                _copy_into_initramfs_path(fs, lib_path_str, lib_src)
+    return chosen
+
+
+def _pack_initramfs_archive(fs: Path, initramfs_path: Path) -> None:
+    """Create gzipped cpio archive checking each producer stage independently before publishing."""
+    stage_dir = Path(tempfile.mkdtemp(prefix=".initramfs-stage.", dir=initramfs_path.parent))
+    try:
+        files_list = stage_dir / "files"
+        cpio_archive = stage_dir / "archive.cpio"
+        gz_tmp = stage_dir / "archive.cpio.gz"
+
+        with files_list.open("wb") as f_out:
+            subprocess.run(["find", ".", "-print0"], cwd=fs, stdout=f_out, check=True, timeout=60)
+        with files_list.open("rb") as f_in, cpio_archive.open("wb") as c_out:
+            res = subprocess.run(
+                ["cpio", "--null", "-o", "-H", "newc"],
+                cwd=fs,
+                stdin=f_in,
+                stdout=c_out,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=60,
+            )
+            if res.returncode != 0:
+                err = res.stderr.decode(errors="replace").strip()
+                raise RuntimeError(f"cpio failed while building initramfs (rc={res.returncode}): {err}")
+        with cpio_archive.open("rb") as c_in, gz_tmp.open("wb") as g_out:
+            subprocess.run(["gzip", "-n", "-1"], stdin=c_in, stdout=g_out, check=True, timeout=60)
+        os.replace(gz_tmp, initramfs_path)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 def build_initramfs(
     out_dir: Path,
     kver: str,
     init_script: str,
+    staged_kmods_dir: Path | None = None,
 ) -> Path:
     fs = out_dir / "root"
     if fs.exists():
@@ -705,6 +1052,7 @@ def build_initramfs(
         "sys",
         "tmp",
         "usr",
+        "usr/lib",
         "mnt",
         "mnt/vkpeak",
         "run",
@@ -717,8 +1065,7 @@ def build_initramfs(
     for link_name, target in (("lib", "usr/lib"), ("lib64", "usr/lib"), ("sbin", "usr/bin")):
         (fs / link_name).symlink_to(target)
 
-    shutil.copy2("/usr/bin/busybox", fs / "bin/busybox")
-    (fs / "bin/busybox").chmod(0o755)
+    _stage_busybox(fs)
 
     ld_cache = Path("/etc/ld.so.cache")
     if ld_cache.is_file():
@@ -738,16 +1085,19 @@ def build_initramfs(
     (fs / "etc/group").write_text("root:x:0:\n")
     (fs / "etc/nsswitch.conf").write_text("passwd: files\ngroup: files\nhosts: files\n")
 
-    collect_9p_kmods(kver, fs / "kmods")
+    if staged_kmods_dir is not None and staged_kmods_dir.is_dir():
+        for mod_file in staged_kmods_dir.iterdir():
+            if mod_file.is_file():
+                shutil.copy2(mod_file, fs / "kmods" / mod_file.name)
+    else:
+        collect_9p_kmods(kver, fs / "kmods")
 
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
 
     initramfs_path = out_dir / "initramfs.cpio.gz"
-    sh(
-        f"cd {shlex.quote(str(fs))} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {shlex.quote(str(initramfs_path))}"
-    )
+    _pack_initramfs_archive(fs, initramfs_path)
     return initramfs_path
 
 
@@ -783,30 +1133,36 @@ def parse_kv_str(text: str, key: str) -> str | None:
 
 
 def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
-    device: str | None = None
+    selected_device: str | None = None
+    listed_device: str | None = None
     gflops: dict[str, float] = {}
     bandwidth_gbps: dict[str, float] = {}
     for line in section_text.splitlines():
         s = line.strip()
         if not s:
             continue
-        m_dev = re.match(r"^\[0\]\s+(.+)$", s)
-        if m_dev and device is None:
-            device = m_dev.group(1).strip()
+        m_sel = re.match(r"^device\s*=\s*(.+)$", s, flags=re.IGNORECASE)
+        if m_sel:
+            selected_device = m_sel.group(1).strip()
+            continue
+        m_dev = re.match(r"^\[\d+\]\s+(.+)$", s)
+        if m_dev and listed_device is None:
+            listed_device = m_dev.group(1).strip()
             continue
         m = re.match(
-            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GB/s)\b",
+            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GB/s|GBPS)\b",
             s,
+            flags=re.IGNORECASE,
         )
         if m:
-            metric, val_str, unit = m.group(1), m.group(2), m.group(3)
+            metric, val_str, unit = m.group(1), m.group(2), m.group(3).upper()
             val = float(val_str)
             if unit == "GFLOPS":
                 gflops[metric] = val
             else:
                 bandwidth_gbps[metric] = val
     return {
-        "device": device,
+        "device": selected_device or listed_device,
         "gflops": gflops,
         "bandwidth_gbps": bandwidth_gbps,
     }
@@ -893,13 +1249,52 @@ def parse_eglinfo(section_text: str) -> dict[str, object]:
     }
 
 
+def _extract_selected_attempt(
+    section_text: str,
+    begin_key: str,
+    end_key: str,
+    selected_target: str | None,
+) -> str:
+    """Return output lines belonging only to the selected fallback attempt, if markers exist."""
+    attempts: list[tuple[str, str]] = []
+    cur_target: str | None = None
+    cur_lines: list[str] = []
+    for raw_line in section_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith(f"{begin_key}="):
+            if cur_target is not None:
+                attempts.append((cur_target, "\n".join(cur_lines)))
+            cur_target = stripped.split("=", 1)[1].strip()
+            cur_lines = []
+        elif stripped.startswith(f"{end_key}="):
+            if cur_target is not None:
+                attempts.append((cur_target, "\n".join(cur_lines)))
+                cur_target = None
+                cur_lines = []
+        elif cur_target is not None:
+            cur_lines.append(raw_line)
+    if cur_target is not None:
+        attempts.append((cur_target, "\n".join(cur_lines)))
+    if not attempts:
+        return section_text
+    if selected_target:
+        for target, body in reversed(attempts):
+            if target == selected_target:
+                return body
+    return attempts[-1][1]
+
+
 def parse_glmark2(section_text: str) -> dict[str, object]:
+    selected_bin = parse_kv_str(section_text, "GLMARK2_BIN_USED")
+    selected_text = _extract_selected_attempt(
+        section_text, "GLMARK2_ATTEMPT_BEGIN", "GLMARK2_ATTEMPT_END", selected_bin
+    )
     gl_vendor: str | None = None
     gl_renderer: str | None = None
     gl_version: str | None = None
     score: int | None = None
     scenes: list[dict[str, object]] = []
-    for raw_line in section_text.splitlines():
+    for raw_line in selected_text.splitlines():
         line = raw_line.strip()
         if line.startswith("GL_VENDOR:"):
             gl_vendor = line.split(":", 1)[1].strip()
@@ -925,8 +1320,9 @@ def parse_glmark2(section_text: str) -> dict[str, object]:
             if m_score:
                 score = int(m_score.group(1))
     return {
-        "bin": parse_kv_str(section_text, "GLMARK2_BIN_USED"),
+        "bin": selected_bin,
         "drm_device": parse_kv_str(section_text, "GLMARK2_DRM_DEV"),
+        "nvidia_drm_missing": parse_kv_int(section_text, "GLMARK2_NVIDIA_DRM_MISSING") == 1,
         "gl_vendor": gl_vendor,
         "gl_renderer": gl_renderer,
         "gl_version": gl_version,
@@ -936,13 +1332,17 @@ def parse_glmark2(section_text: str) -> dict[str, object]:
 
 
 def parse_vkmark(section_text: str) -> dict[str, object]:
+    selected_ws = parse_kv_str(section_text, "VKMARK_WINSYS_USED")
+    selected_text = _extract_selected_attempt(
+        section_text, "VKMARK_ATTEMPT_BEGIN", "VKMARK_ATTEMPT_END", selected_ws
+    )
     vendor_id: str | None = None
     device_id: str | None = None
     device_name: str | None = None
     driver_version: str | None = None
     score: int | None = None
     scenes: list[dict[str, object]] = []
-    for raw_line in section_text.splitlines():
+    for raw_line in selected_text.splitlines():
         line = raw_line.strip()
         if line.startswith("Vendor ID:"):
             vendor_id = line.split(":", 1)[1].strip()
@@ -970,8 +1370,8 @@ def parse_vkmark(section_text: str) -> dict[str, object]:
             if m_score:
                 score = int(m_score.group(1))
     return {
-        "winsys": parse_kv_str(section_text, "VKMARK_WINSYS_USED"),
-        "supported": parse_kv_int(section_text, "VKMARK_SUPPORTED") == 1,
+        "winsys": selected_ws,
+        "supported": (parse_kv_int(section_text, "VKMARK_SUPPORTED") == 1) and bool(scenes),
         "unsupported": parse_kv_int(section_text, "VKMARK_UNSUPPORTED") == 1,
         "vendor_id": vendor_id,
         "device_id": device_id,
@@ -980,6 +1380,92 @@ def parse_vkmark(section_text: str) -> dict[str, object]:
         "score": score,
         "scenes": scenes,
     }
+
+
+def compute_default_qemu_timeout(
+    mode: str,
+    vkpeak_timeout: int,
+    run_gl: bool,
+    eglinfo_timeout: int,
+    glmark2_timeout: int,
+    glmark2_bin: str,
+    run_vkmark: bool,
+    vkmark_timeout: int,
+    vkmark_winsys: str,
+) -> int:
+    """Derive a default QEMU deadline covering all sequential tool budgets, fallbacks, and boot/teardown."""
+    if mode == "no-gpu":
+        return 120
+    # Base tools: nvidia-smi (15s) + vulkaninfo (15s) + vkpeak + 60s boot/modprobe/rmmod headroom.
+    budget = 15 + 15 + vkpeak_timeout + 60
+    if run_vkmark:
+        vkmark_attempts = 2 if vkmark_winsys == "auto" else 1
+        budget += vkmark_timeout * vkmark_attempts
+    if run_gl:
+        glmark2_attempts = 2 if glmark2_bin == "auto" else 1
+        budget += eglinfo_timeout + glmark2_timeout * glmark2_attempts
+    return max(120, budget)
+
+
+def _pid_is_our_qemu(pid: int, marker: str) -> bool:
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        raw = cmdline_path.read_bytes()
+    except OSError:
+        return False
+    text = raw.decode("utf-8", errors="ignore")
+    return ("qemu-system" in text) and (marker in text)
+
+
+def ensure_qemu_exited(pidfile: Path, marker: str, use_sudo: bool, grace_sec: float = 5.0) -> None:
+    """Confirm the QEMU process recorded in `pidfile` has exited, killing it with privileges if needed."""
+    if not pidfile.is_file():
+        return
+    try:
+        pid = int(pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return
+    if pid <= 1 or not _pid_is_our_qemu(pid, marker):
+        return
+
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if not _pid_is_our_qemu(pid, marker):
+            return
+        time.sleep(0.1)
+
+    for sig_num in (signal.SIGTERM, signal.SIGKILL):
+        if not _pid_is_our_qemu(pid, marker):
+            return
+        if use_sudo and os.geteuid() != 0:
+            sh(["sudo", "-n", "kill", f"-{int(sig_num)}", str(pid)], check=False, timeout=10)
+        else:
+            try:
+                os.kill(pid, sig_num)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                sh(["sudo", "-n", "kill", f"-{int(sig_num)}", str(pid)], check=False, timeout=10)
+        wait_until = time.monotonic() + 3.0
+        while time.monotonic() < wait_until:
+            if not _pid_is_our_qemu(pid, marker):
+                return
+            time.sleep(0.1)
+
+    if _pid_is_our_qemu(pid, marker):
+        raise RuntimeError(f"QEMU PID {pid} is still alive after SIGKILL; refusing to release VFIO lock")
+
+
+def build_qemu_supervisor_cmd(
+    qemu_args: list[str],
+    need_sudo: bool,
+    qemu_timeout: int,
+) -> list[str]:
+    """Run `timeout` inside the privileged boundary so elevated QEMU is killed on expiry."""
+    timeout_prefix = ["timeout", "--signal=TERM", "--kill-after=10", str(qemu_timeout)]
+    if need_sudo:
+        return ["sudo", "-n", *timeout_prefix, *qemu_args]
+    return [*timeout_prefix, *qemu_args]
 
 
 def main() -> int:
@@ -1030,7 +1516,11 @@ def main() -> int:
     ap.add_argument("--with-all-modules", action="store_true", help="Load nvidia_uvm, nvidia_modeset, and nvidia_drm (also enables OpenGL/EGL checks)")
     ap.add_argument("--with-gl", action="store_true", help="Run OpenGL/EGL checks (eglinfo -B and glmark2 off-screen; implies --with-drm) in GPU mode")
     ap.add_argument("--with-vkmark", action="store_true", help="Run vkmark benchmark in GPU mode (uses headless/display winsys if supported)")
-    ap.add_argument("--require-vkmark", action="store_true", help="Fail if vkmark winsys is unsupported in GPU mode")
+    ap.add_argument(
+        "--require-vkmark",
+        action="store_true",
+        help="Enable vkmark and fail if vkmark winsys is unsupported in GPU mode",
+    )
     ap.add_argument("--bind-vfio", action="store_true", help="Bind --vfio-bdf to vfio-pci if not already bound")
     ap.add_argument("--sudo", action="store_true", help="Run qemu-system-x86_64 via sudo -n")
     ap.add_argument("--kernel", help="Guest vmlinuz path (default: auto-detect matching uname -r)")
@@ -1040,7 +1530,7 @@ def main() -> int:
         "--timeout",
         type=int,
         default=None,
-        help="Overall QEMU wall-clock timeout in seconds (default: 120 for quick, 180 when GL/vkmark enabled)",
+        help="Overall QEMU wall-clock timeout in seconds (default: derived from enabled tool budgets + fallbacks + boot headroom)",
     )
     ap.add_argument("--vkpeak-args", default="", help="Arguments passed to vkpeak in GPU mode")
     ap.add_argument("--vkpeak-timeout", type=int, default=60, help="Guest timeout for vkpeak in seconds (default: 60)")
@@ -1075,19 +1565,21 @@ def main() -> int:
 
     if not args.no_gpu and not args.vfio_bdf and not args.fetch_vkpeak:
         ap.error("Specify --no-gpu, --vfio-bdf <bdf>, or --fetch-vkpeak")
+    if args.no_gpu and args.require_vkmark:
+        ap.error("--require-vkmark requires GPU mode (--vfio-bdf)")
 
     vkpeak_bin = ensure_vkpeak(args.vkpeak_dir, force_fetch=args.fetch_vkpeak)
     if args.fetch_vkpeak and not args.no_gpu and not args.vfio_bdf:
         print(json.dumps({"vkpeak_bin": str(vkpeak_bin), "fetched": True}, indent=2))
         return 0
 
-    kver = os.uname().release
-    kernel_path = find_kernel(kver, args.kernel)
+    host_kver = os.uname().release
+    kernel_path, guest_kver = find_kernel(host_kver, args.kernel)
 
     mode = "no-gpu" if args.no_gpu else "vfio"
     tag = "no-gpu" if args.no_gpu else args.vfio_bdf.replace(":", "_").replace(".", "_")
-    out_dir = OUT_BASE / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
+    OUT_BASE.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(tempfile.mkdtemp(prefix=f"{tag}-{os.getpid()}-", dir=OUT_BASE))
     log_out = args.log_out or (out_dir / "serial.log")
     json_out = args.json_out or (out_dir / "result.json")
 
@@ -1095,9 +1587,23 @@ def main() -> int:
         args.suite == "full" or args.with_gl or args.with_drm or args.with_all_modules
     )
     run_vkmark = (mode == "vfio") and (
-        args.suite == "full" or args.with_vkmark or args.with_all_modules
+        args.suite == "full" or args.with_vkmark or args.require_vkmark or args.with_all_modules
     )
-    qemu_timeout = args.timeout if args.timeout is not None else (180 if (run_gl or run_vkmark) else 120)
+    qemu_timeout = (
+        args.timeout
+        if args.timeout is not None
+        else compute_default_qemu_timeout(
+            mode=mode,
+            vkpeak_timeout=args.vkpeak_timeout,
+            run_gl=run_gl,
+            eglinfo_timeout=args.eglinfo_timeout,
+            glmark2_timeout=args.glmark2_timeout,
+            glmark2_bin=args.glmark2_bin,
+            run_vkmark=run_vkmark,
+            vkmark_timeout=args.vkmark_timeout,
+            vkmark_winsys=args.vkmark_winsys,
+        )
+    )
 
     extra_modules: list[str] = []
     if args.suite == "full" or args.with_all_modules:
@@ -1110,13 +1616,10 @@ def main() -> int:
         if args.with_drm or args.with_gl:
             extra_modules.append("nvidia_drm")
 
-    # Collect 9p modules list once so init script matches exactly
-    probe_kmods_dir = out_dir / "kmods_tmp"
-    if probe_kmods_dir.exists():
-        shutil.rmtree(probe_kmods_dir)
-    probe_kmods_dir.mkdir(parents=True, exist_ok=True)
-    kmod_names = collect_9p_kmods(kver, probe_kmods_dir)
-    shutil.rmtree(probe_kmods_dir)
+    # Collect 9p modules once for the guest kernel release so init script and archive match exactly.
+    staged_kmods_dir = out_dir / "kmods_staged"
+    staged_kmods_dir.mkdir(parents=True, exist_ok=True)
+    kmod_names = collect_9p_kmods(guest_kver, staged_kmods_dir)
 
     init_script = build_init_script(
         kmods=kmod_names,
@@ -1135,85 +1638,96 @@ def main() -> int:
         vkmark_args=args.vkmark_args,
         vkmark_timeout=args.vkmark_timeout,
     )
-    initramfs_path = build_initramfs(out_dir, kver, init_script)
+    initramfs_path = build_initramfs(out_dir, guest_kver, init_script, staged_kmods_dir=staged_kmods_dir)
+    shutil.rmtree(staged_kmods_dir, ignore_errors=True)
 
-    need_sudo = args.sudo
-    if args.vfio_bdf:
-        group_num = ensure_vfio_bound(args.vfio_bdf, allow_bind=args.bind_vfio)
-        vfio_dev = Path(f"/dev/vfio/{group_num}")
-        if not os.access(vfio_dev, os.R_OK | os.W_OK):
-            need_sudo = True
+    pidfile = out_dir / "qemu.pid"
 
-    qemu_cmd: list[str] = []
-    if need_sudo:
-        qemu_cmd += ["sudo", "-n"]
+    with contextlib.ExitStack() as stack:
+        need_sudo = args.sudo
+        if args.vfio_bdf:
+            group_num = resolve_vfio_group(args.vfio_bdf)
+            stack.enter_context(acquire_vfio_group_lock(group_num))
+            ensure_vfio_bound(args.vfio_bdf, allow_bind=args.bind_vfio)
+            vfio_dev = Path(f"/dev/vfio/{group_num}")
+            if not os.access(vfio_dev, os.R_OK | os.W_OK):
+                need_sudo = True
 
-    qemu_cmd += [
-        "qemu-system-x86_64",
-        "-enable-kvm",
-        "-machine",
-        "q35,accel=kvm",
-        "-cpu",
-        "host",
-        "-smp",
-        str(args.smp),
-        "-m",
-        str(args.mem),
-        "-nographic",
-        "-monitor",
-        "none",
-        "-no-reboot",
-        "-nic",
-        "none",
-    ]
-
-    append_opts = "console=ttyS0 rdinit=/init panic=-1 nokaslr"
-
-    if args.vfio_bdf:
-        vfio_opt = f"vfio-pci,host={args.vfio_bdf},bus=rp0"
-        if args.romfile:
-            vfio_opt += f",romfile={args.romfile}"
-        if args.x_vga:
-            vfio_opt += ",x-vga=on"
-        qemu_cmd += [
-            "-global",
-            "q35-pcihost.pci-hole64-size=64G",
-            "-device",
-            "pcie-root-port,id=rp0,slot=1,chassis=1",
-            "-device",
-            vfio_opt,
+        qemu_args: list[str] = [
+            "qemu-system-x86_64",
+            "-enable-kvm",
+            "-machine",
+            "q35,accel=kvm",
+            "-cpu",
+            "host",
+            "-smp",
+            str(args.smp),
+            "-m",
+            str(args.mem),
+            "-nographic",
+            "-monitor",
+            "none",
+            "-no-reboot",
+            "-nic",
+            "none",
+            "-pidfile",
+            str(pidfile),
         ]
-        append_opts += " pci=realloc"
 
-    qemu_cmd += [
-        "-virtfs",
-        "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
-        "-virtfs",
-        f"local,path={args.vkpeak_dir.resolve()},mount_tag=vkpeak,security_model=none,readonly=on",
-        "-kernel",
-        str(kernel_path),
-        "-initrd",
-        str(initramfs_path),
-        "-append",
-        append_opts,
-    ]
+        append_opts = "console=ttyS0 rdinit=/init panic=-1 nokaslr"
 
-    if args.extra_qemu_arg:
-        qemu_cmd += args.extra_qemu_arg
+        if args.vfio_bdf:
+            vfio_opt = f"vfio-pci,host={args.vfio_bdf},bus=rp0"
+            if args.romfile:
+                vfio_opt += f",romfile={args.romfile}"
+            if args.x_vga:
+                vfio_opt += ",x-vga=on"
+            qemu_args += [
+                "-global",
+                "q35-pcihost.pci-hole64-size=64G",
+                "-device",
+                "pcie-root-port,id=rp0,slot=1,chassis=1",
+                "-device",
+                vfio_opt,
+            ]
+            append_opts += " pci=realloc"
 
-    t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=qemu_timeout)
-        serial = proc.stdout + proc.stderr
-        qemu_rc = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        serial = stdout + stderr
-        qemu_rc = None
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        qemu_args += [
+            "-virtfs",
+            "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+            "-virtfs",
+            f"local,path={args.vkpeak_dir.resolve()},mount_tag=vkpeak,security_model=none,readonly=on",
+            "-kernel",
+            str(kernel_path),
+            "-initrd",
+            str(initramfs_path),
+            "-append",
+            append_opts,
+        ]
+
+        if args.extra_qemu_arg:
+            qemu_args += args.extra_qemu_arg
+
+        qemu_cmd = build_qemu_supervisor_cmd(qemu_args, need_sudo=need_sudo, qemu_timeout=qemu_timeout)
+
+        t0 = time.monotonic()
+        timed_out = False
+        try:
+            proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=qemu_timeout + 20)
+            serial = proc.stdout + proc.stderr
+            qemu_rc = proc.returncode
+            if qemu_rc == 124 or (qemu_rc == 137 and (time.monotonic() - t0) >= max(1, qemu_timeout - 1)):
+                timed_out = True
+                qemu_rc = None
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            serial = stdout + stderr
+            qemu_rc = None
+        finally:
+            ensure_qemu_exited(pidfile, marker=str(initramfs_path), use_sudo=need_sudo)
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.parent.mkdir(parents=True, exist_ok=True)
     log_out.write_text(serial)
@@ -1227,7 +1741,9 @@ def main() -> int:
         "suite": args.suite,
         "vfio_bdf": args.vfio_bdf,
         "kernel": str(kernel_path),
+        "kernel_release": guest_kver,
         "vkpeak_bin": str(vkpeak_bin),
+        "workspace": str(out_dir),
         "elapsed_ms": elapsed_ms,
         "timed_out": timed_out,
         "qemu_rc": qemu_rc,
@@ -1241,6 +1757,7 @@ def main() -> int:
         smi_ok = parse_kv_int(serial, "NVIDIA_SMI_HELP_OK") == 1
         vkinfo_ok = parse_kv_int(serial, "VULKANINFO_HELP_OK") == 1
         vkpeak_usage_ok = parse_kv_int(serial, "VKPEAK_USAGE_OK") == 1
+        nv_icd_load_ok = parse_kv_int(serial, "NVIDIA_ICD_LOAD_OK") == 1
         vkpeak_link_ok = parse_kv_int(serial, "VKPEAK_VULKAN_LINK_OK") == 1
         vkmark_ok = parse_kv_int(serial, "VKMARK_HELP_OK") == 1
         vkmark_winsys_dir_ok = parse_kv_int(serial, "VKMARK_WINSYS_DIR_OK") == 1
@@ -1258,6 +1775,7 @@ def main() -> int:
             and smi_ok
             and vkinfo_ok
             and vkpeak_usage_ok
+            and nv_icd_load_ok
             and vkpeak_link_ok
             and vkmark_ok
             and eglinfo_ok
@@ -1278,6 +1796,7 @@ def main() -> int:
                 "nvidia_smi_help_ok": smi_ok,
                 "vulkaninfo_help_ok": vkinfo_ok,
                 "vkpeak_usage_ok": vkpeak_usage_ok,
+                "nvidia_icd_load_ok": nv_icd_load_ok,
                 "vkpeak_vulkan_link_ok": vkpeak_link_ok,
                 "vkmark_help_ok": vkmark_ok,
                 "vkmark_winsys_dir_ok": vkmark_winsys_dir_ok,
@@ -1313,7 +1832,13 @@ def main() -> int:
             eglinfo_parsed = parse_eglinfo(sections.get("EGLINFO", ""))
             glmark2_rc = parse_kv_int(serial, "GLMARK2_RC")
             glmark2_parsed = parse_glmark2(sections.get("GLMARK2", ""))
-            gl_ok = (eglinfo_rc == 0) and (glmark2_rc == 0)
+            glmark2_has_scenes = bool(glmark2_parsed.get("scenes"))
+            gl_ok = (
+                (eglinfo_rc == 0)
+                and (glmark2_rc == 0)
+                and not glmark2_parsed.get("nvidia_drm_missing")
+                and glmark2_has_scenes
+            )
 
         vkmark_rc: int | None = None
         vkmark_parsed: dict[str, object] | None = None
@@ -1321,9 +1846,10 @@ def main() -> int:
         if run_vkmark:
             vkmark_rc = parse_kv_int(serial, "VKMARK_RC")
             vkmark_parsed = parse_vkmark(sections.get("VKMARK", ""))
-            if vkmark_rc == 0:
+            vkmark_has_scenes = bool(vkmark_parsed.get("scenes"))
+            if vkmark_rc == 0 and vkmark_has_scenes:
                 vkmark_ok = True
-            elif vkmark_parsed.get("unsupported") and not args.require_vkmark:
+            elif vkmark_rc != 0 and vkmark_parsed.get("unsupported") and not args.require_vkmark:
                 vkmark_ok = True
             else:
                 vkmark_ok = False
