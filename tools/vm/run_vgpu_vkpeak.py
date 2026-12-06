@@ -1037,16 +1037,7 @@ for src_path in candidates:
 PYEOF
 ) || EFFECTIVE_ICD_JSON=""
 else
-    for cand in \
-        /usr/share/vulkan/icd.d/nvidia_icd.json \
-        /usr/share/vulkan/icd.d/nvidia_icd.x86_64.json \
-        /etc/vulkan/icd.d/nvidia_icd.json \
-        /etc/vulkan/icd.d/nvidia_icd.x86_64.json; do
-        if [ -r "$cand" ]; then
-            EFFECTIVE_ICD_JSON="$cand"
-            break
-        fi
-    done
+    echo "GUEST_PYTHON3_MISSING=1"
 fi
 if [ -r "$EFFECTIVE_ICD_JSON" ]; then
     export VK_ICD_FILENAMES="$EFFECTIVE_ICD_JSON"
@@ -2360,6 +2351,24 @@ def build_qemu_supervisor_cmd(
     return [*timeout_prefix, *qemu_args]
 
 
+def require_guest_python3(host_usr: Path = Path("/usr")) -> Path:
+    """Ensure guest `python3` is available via the read-only host `/usr` 9p mount.
+
+    Guest NVIDIA Vulkan ICD manifest discovery (suffixed manifests, ELF/arch
+    compatibility via `ctypes.CDLL`, and `/lib*` -> `/usr/lib*` path translation)
+    and the no-GPU ICD load check both rely on guest `python3`. Fail fast before
+    binding VFIO or launching QEMU when it is absent.
+    """
+    for rel in ("bin/python3", "sbin/python3"):
+        cand = host_usr / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError(
+        f"Guest requires executable python3 under {host_usr}/bin or {host_usr}/sbin "
+        "(mounted read-only at /usr inside the VM) for NVIDIA Vulkan ICD discovery."
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Run a disposable QEMU/KVM VM to validate SR-IOV/vGPU VF with Vulkan (vulkaninfo, vkpeak, vkmark) + OpenGL/EGL (eglinfo, glmark2)"
@@ -2464,6 +2473,8 @@ def main() -> int:
     if args.fetch_vkpeak and not args.no_gpu and not args.vfio_bdf:
         print(json.dumps({"vkpeak_bin": str(vkpeak_bin), "fetched": True}, indent=2))
         return 0
+
+    require_guest_python3()
 
     host_kver = os.uname().release
     kernel_path, guest_kver = find_kernel(host_kver, args.kernel)

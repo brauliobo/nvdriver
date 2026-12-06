@@ -948,6 +948,35 @@ VGPU_VKPEAK_GPU_DONE modprobe_rc=0 nvidia_smi_rc=0 vulkaninfo_rc=0 vkpeak_rc=0
             self.assertEqual([p.name for p in staged], ["nvidia_icd.x86_64.json"])
             self.assertTrue((fs / "etc/vulkan/icd.d/nvidia_icd.x86_64.json").is_file())
 
+            # Verify suffixed manifest (e.g. nvidia_icd.vendor.json) is selected while i686 is skipped.
+            (etc_icd_dir / "nvidia_icd.x86_64.json").unlink()
+            (etc_icd_dir / "nvidia_icd.vendor.json").write_text(
+                json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": "/usr/lib/libGLX_nvidia.so.0"}})
+            )
+            dst_vendor = root / "vendor_nvidia_icd.json"
+            res_vendor = subprocess.run(
+                [sys.executable, "-c", wrapper, str(dst_vendor)],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(res_vendor.stdout.strip(), str(etc_icd_dir / "nvidia_icd.vendor.json"))
+
+            # Guest init script must require python3 (no divergent shell fallback).
+            self.assertIn('echo "GUEST_PYTHON3_MISSING=1"', no_gpu_script)
+            self.assertNotIn("for cand in \\", no_gpu_script)
+
+            # Host prerequisite check fails fast when /usr/bin/python3 is absent.
+            empty_usr = root / "empty_usr"
+            (empty_usr / "bin").mkdir(parents=True)
+            with self.assertRaises(RuntimeError) as ctx_py:
+                harness.require_guest_python3(empty_usr)
+            self.assertIn("python3", str(ctx_py.exception))
+            fake_py = empty_usr / "bin/python3"
+            fake_py.write_text("#!/bin/sh\n")
+            fake_py.chmod(0o755)
+            self.assertEqual(harness.require_guest_python3(empty_usr), fake_py)
+
     def test_embedded_helpers_future_annotations_and_no_numeric_pid_kill_fallback(self) -> None:
         self.assertTrue(
             harness._LOCK_HOLD_SUPERVISOR_CODE.lstrip().startswith("from __future__ import annotations")
