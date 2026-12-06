@@ -254,6 +254,39 @@ impl<T: Copy> KernelVec<T> {
         self.len -= 1;
         Some(unsafe { ptr::read_volatile(self.ptr.add(self.len)) })
     }
+
+    /// Retains only elements satisfying `keep`, preserving order in-place without
+    /// reallocating or emitting `memcpy`/`memmove` relocations.
+    #[inline(never)]
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
+        if self.ptr.is_null() || self.len == 0 {
+            return;
+        }
+        let elem_size = mem::size_of::<T>();
+        if elem_size == 0 {
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.len {
+            // SAFETY: `read < self.len <= self.cap` and `self.ptr` is valid.
+            let keep_elem = unsafe { keep(&*self.ptr.add(read)) };
+            if keep_elem {
+                if write != read {
+                    // SAFETY: `write < read < self.len <= self.cap`, so source and destination
+                    // slots are disjoint within `self.ptr[..self.cap]`.
+                    let src = unsafe { self.ptr.add(read) }.cast::<MaybeUninit<u8>>();
+                    let dst = unsafe { self.ptr.add(write) }.cast::<MaybeUninit<u8>>();
+                    for i in 0..elem_size {
+                        unsafe {
+                            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+                        }
+                    }
+                }
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
 }
 
 /// Scope-guarded [`KernelVec`] that frees its kernel allocation when dropped.
@@ -294,15 +327,52 @@ impl KernelVec<usize> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_oom {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static FAIL_REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn should_fail() -> bool {
+        FAIL_REMAINING.with(|cell| match cell.get() {
+            Some(0) => true,
+            Some(n) => {
+                cell.set(Some(n - 1));
+                false
+            }
+            None => false,
+        })
+    }
+
+    pub(crate) struct FailAfterGuard(Option<usize>);
+
+    impl FailAfterGuard {
+        /// Fails all `nv_rs_uvm_kvzalloc` calls on the current thread after `succeed_count`
+        /// allocations succeed, restoring the prior state on drop.
+        pub(crate) fn fail_after(succeed_count: usize) -> Self {
+            let prev = FAIL_REMAINING.with(|cell| cell.replace(Some(succeed_count)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for FailAfterGuard {
+        fn drop(&mut self) {
+            FAIL_REMAINING.with(|cell| cell.set(self.0));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
 
     const HDR: usize = mem::size_of::<usize>() * 2;
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
-        if size == 0 {
+        if size == 0 || test_oom::should_fail() {
             return ptr::null_mut();
         }
         let Some(total) = size.checked_add(HDR) else {
@@ -368,5 +438,24 @@ mod tests {
         v.clear_and_free();
         assert_eq!(v.len(), 0);
         assert_eq!(v.cap(), 0);
+    }
+
+    #[test]
+    fn retain_compacts_in_place_without_reallocation() {
+        let mut v: KernelVec<(u64, u64)> = KernelVec::new();
+        for i in 0..6u64 {
+            assert_eq!(v.push((i, i * 10)), Some(i as usize));
+        }
+        let cap_before = v.cap();
+        {
+            let _oom = test_oom::FailAfterGuard::fail_after(0);
+            v.retain(|&(k, _)| k % 2 == 1);
+        }
+        assert_eq!(v.cap(), cap_before);
+        assert_eq!(v.as_slice(), &[(1, 10), (3, 30), (5, 50)]);
+        v.retain(|_| false);
+        assert!(v.is_empty());
+        assert_eq!(v.cap(), cap_before);
+        v.clear_and_free();
     }
 }

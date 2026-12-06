@@ -2440,7 +2440,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             },
         ) {
-            Ok(()) => Ok(status::OK),
+            Ok(()) => {
+                engine.finish_space_map(plan.gpu, plan.space_pdb, true);
+                Ok(status::OK)
+            }
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
@@ -2448,12 +2451,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
                     if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
+                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Ok(st);
                     }
                     if mapped_bytes == 0 && !failed_unconfirmed && failed_touched {
-                        return Err(
-                            self.retire_failed_touched_exact_remap(os, engine, plan, old, st)
-                        );
+                        let err = self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
+                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
+                        return Err(err);
                     }
                     // Failed exact remap that already touched PTEs: retire the FULL old/new span
                     // so untouched trailing extents (e.g. extent 2 of 3) are never orphaned and
@@ -2503,6 +2507,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             plan.size,
                             plan.mem.backing,
                         );
+                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(st);
                     }
                     let pending_rec = crate::rmapi::gpu::DmaMapRecord {
@@ -2546,6 +2551,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             self.rollback_dma_va_table_after_pending(plan.dma_va_slot, None);
                         }
                     }
+                    engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                     return Err(undo);
                 }
                 if mapped_bytes > 0 {
@@ -2598,6 +2604,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
+                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(undo);
                     }
                 }
@@ -2633,9 +2640,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
+                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(st);
                     }
                 }
+                engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                 Ok(st)
             }
         }

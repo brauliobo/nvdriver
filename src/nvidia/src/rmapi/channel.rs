@@ -701,6 +701,12 @@ pub trait Engine {
         status::OK
     }
 
+    /// Finalizes a scatter-map preparation started by [`Self::prepare_space_map`].
+    /// When `commit` is `true`, keeps prepared page tables for the committed mapping.
+    /// When `commit` is `false`, reclaims (or quarantines) newly prepared tables that contain
+    /// no live or sparse translations, leaving pre-existing tables and sparse branches intact.
+    fn finish_space_map(&mut self, _gpu: u32, _pdb_phys: u64, _commit: bool) {}
+
     /// Maps a `0x3e` / `0x71` system-memory allocation into the explicit page directory `pdb_phys`.
     fn map_space_sysmem(
         &mut self,
