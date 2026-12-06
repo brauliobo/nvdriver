@@ -1250,6 +1250,11 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
+        let default_space_id = if class == 0x0080 {
+            (&mut *ptr).classes.alloc_space_id()
+        } else {
+            0
+        };
         let _ = (&mut *ptr)
             .classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
@@ -1266,7 +1271,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
-                default_space_id: 0,
+                default_space_id,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,

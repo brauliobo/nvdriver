@@ -1115,14 +1115,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(target) = self.classes.find(client, handle) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if !caller.admin
-            && self
-                .server
-                .object(client, handle)
-                .is_some_and(|o| o.class == memory::CLASS_LOCAL_PRIVILEGED)
-        {
-            return status::INSUFFICIENT_PERMISSIONS;
-        }
         // The device handle names a device or a subdevice of the client.
         if device == client {
             return status::INVALID_OBJECT_PARENT;
@@ -1657,7 +1649,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let map_len_for_va = map_len_aligned.max(0x1000);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
-            let tracked = self.classes.memory.record_dma_va_transactional(
+            let Some(tracked) = self.classes.memory.record_dma_va_transactional(
                 client,
                 va_space_handle,
                 dma,
@@ -1666,8 +1658,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 map_len_for_va,
                 map_len_aligned,
                 virt_range.is_none(),
-            );
-            (aligned, tracked)
+            ) else {
+                return status::NO_MEMORY;
+            };
+            (aligned, Some(tracked))
         } else {
             // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
             // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
@@ -1677,6 +1671,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_space_handle,
                 dma,
                 handle,
+                gpu,
+                space_pdb,
                 map_len_for_va,
                 map_len_aligned,
             ) {
@@ -1897,6 +1893,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             prep_st
                         } else {
                             let mut mapped_bytes = 0u64;
+                            let mut failed_extent_len = 0u64;
                             match self.classes.memory.visit_video_range(
                                 &mem,
                                 mem_off_aligned,
@@ -1913,14 +1910,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                         mapped_bytes = mapped_bytes.saturating_add(chunk);
                                         Ok(())
                                     } else {
+                                        failed_extent_len = chunk;
                                         Err(st)
                                     }
                                 },
                             ) {
                                 Ok(()) => status::OK,
                                 Err(st) => {
+                                    let failed_unconfirmed = engine.take_last_map_unconfirmed(gpu);
                                     if mapped_bytes > 0 {
-                                        let undo = if space_pdb != 0 {
+                                        let undo = if !engine.has_engine() {
+                                            status::OK
+                                        } else if space_pdb != 0 {
                                             engine.unmap_space(
                                                 gpu,
                                                 space_pdb,
@@ -1935,6 +1936,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                             )
                                         };
                                         if undo != status::OK {
+                                            let pending_len = mapped_bytes.saturating_add(
+                                                if failed_unconfirmed {
+                                                    failed_extent_len
+                                                } else {
+                                                    0
+                                                },
+                                            );
+                                            self.classes.cancel_dma_map(client, dma, va_aligned);
                                             let _ = self.classes.record_dma_map(
                                                 crate::rmapi::gpu::DmaMapRecord {
                                                     client: 0,
@@ -1944,16 +1953,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                                     gpu,
                                                     space_pdb,
                                                     va: va_aligned,
-                                                    size: mapped_bytes,
+                                                    size: pending_len,
                                                     phys_gpu,
                                                     phys_size: size,
                                                     phys_backing: Some(backing),
                                                     pending_cleanup: true,
+                                                    hw_mapped: engine.has_engine(),
                                                 },
                                             );
-                                            self.classes.cancel_dma_map(client, dma, va_aligned);
                                             rollback_va_table(self);
                                             return undo;
+                                        }
+                                    }
+                                    if failed_unconfirmed {
+                                        let unconfirmed_va =
+                                            va_aligned.saturating_add(mapped_bytes);
+                                        let unconfirmed_len = if failed_extent_len != 0 {
+                                            failed_extent_len
+                                        } else {
+                                            map_len_aligned.saturating_sub(mapped_bytes)
+                                        };
+                                        if unconfirmed_len != 0 {
+                                            self.classes.cancel_dma_map(client, dma, va_aligned);
+                                            let _ = self.classes.record_dma_map(
+                                                crate::rmapi::gpu::DmaMapRecord {
+                                                    client: 0,
+                                                    dma: 0,
+                                                    memory: 0,
+                                                    resolved_mem: 0,
+                                                    gpu,
+                                                    space_pdb,
+                                                    va: unconfirmed_va,
+                                                    size: unconfirmed_len,
+                                                    phys_gpu,
+                                                    phys_size: size,
+                                                    phys_backing: Some(backing),
+                                                    pending_cleanup: true,
+                                                    hw_mapped: engine.has_engine(),
+                                                },
+                                            );
+                                            rollback_va_table(self);
+                                            return st;
                                         }
                                     }
                                     st
@@ -1985,6 +2025,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         phys_size: size,
                         phys_backing: Some(backing),
                         pending_cleanup: false,
+                        hw_mapped: engine.has_engine(),
                     }) {
                     Ok(Some((old_gpu, old_size, old_backing))) => {
                         self.classes.memory.unpin_export(old_gpu, old_backing);
@@ -2023,7 +2064,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                     Ok(None) => {}
                     Err(rec_st) => {
-                        let undo = if space_pdb != 0 {
+                        let undo = if !engine.has_engine() {
+                            status::OK
+                        } else if space_pdb != 0 {
                             engine.unmap_space(gpu, space_pdb, va_aligned, map_len_aligned)
                         } else {
                             engine.unmap_default_vram_checked(gpu, va_aligned, map_len_aligned)
@@ -2047,6 +2090,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             rollback_va_table(self);
                             return rec_st;
                         } else {
+                            self.classes.cancel_dma_map(client, dma, va_aligned);
                             let _ = self
                                 .classes
                                 .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
@@ -2062,8 +2106,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     phys_size: size,
                                     phys_backing: Some(backing),
                                     pending_cleanup: true,
+                                    hw_mapped: engine.has_engine(),
                                 });
-                            self.classes.cancel_dma_map(client, dma, va_aligned);
                             rollback_va_table(self);
                             return undo;
                         }
@@ -2074,6 +2118,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback_va_table(self);
             if map_len_aligned != 0 {
                 if engine.take_last_map_unconfirmed(gpu) {
+                    self.classes.cancel_dma_map(client, dma, va_aligned);
                     let _ = self
                         .classes
                         .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
@@ -2089,6 +2134,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             phys_size: size,
                             phys_backing: Some(backing),
                             pending_cleanup: true,
+                            hw_mapped: engine.has_engine(),
                         });
                 } else {
                     self.classes.memory.unpin_export(phys_gpu, backing);
@@ -2189,13 +2235,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             {
                 return status::INVALID_ARGUMENT;
             }
-            let st = if rec.space_pdb != 0 {
-                engine.unmap_space(rec.gpu, rec.space_pdb, va, unmap_size)
-            } else {
-                engine.unmap_default_vram_checked(rec.gpu, va, unmap_size)
-            };
-            if st != status::OK {
-                return st;
+            if engine.has_engine() || rec.hw_mapped {
+                let st = if rec.space_pdb != 0 {
+                    engine.unmap_space(rec.gpu, rec.space_pdb, va, unmap_size)
+                } else {
+                    engine.unmap_default_vram_checked(rec.gpu, va, unmap_size)
+                };
+                if st != status::OK {
+                    return st;
+                }
             }
         }
         let _ = self.classes.memory.take_dma_va(
@@ -2532,33 +2580,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_quad(top, 0x40, base_b);
                 status::OK
             }
-            // NVOS32_FUNCTION_GET_MEM_ALIGNMENT (18): forwards to NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT.
-            18 => {
-                let Some(parent_entry) = self.classes.find(h_root, h_parent) else {
-                    return status::INVALID_OBJECT_PARENT;
-                };
-                if !matches!(parent_entry.kind, Kind::Device | Kind::Subdevice) {
-                    return status::INVALID_OBJECT_PARENT;
-                }
-                if self.gpus.facts_mut(parent_entry.gpu_id).is_none() {
-                    return status::INVALID_STATE;
-                }
-                let mut fb_params = [0u8; 56];
-                fb_params[0..12].copy_from_slice(&top[40..52]);
-                // NV2080_CTRL_FB_GET_MEM_ALIGNMENT_PARAMS.alignHead (+12) is not in NVOS32; keep 0.
-                fb_params[16..56].copy_from_slice(&top[56..96]);
-                let st = crate::rmapi::ctrl_ext7::dispatch(
-                    crate::rmapi::ctrl_ext7::CMD_SUBDEV_1342,
-                    &mut fb_params,
-                )
-                .unwrap_or(status::NOT_SUPPORTED);
-                if st == status::OK {
-                    top[40..52].copy_from_slice(&fb_params[0..12]);
-                    top[56..96].copy_from_slice(&fb_params[16..56]);
-                    set_word(top, 88, 0);
-                }
-                st
-            }
             // NVOS32_FUNCTION_HW_FREE (20): data.HwFree { hResourceHandle(+0x28), flags(+0x2c) }.
             20 => {
                 let h_mem = word(top, 0x28);
@@ -2694,46 +2715,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return result;
             }
             if result == status::INSUFFICIENT_PERMISSIONS {
-                let Some(dev) = self.classes.find(root, parent) else {
-                    return status::INVALID_OBJECT_PARENT;
-                };
-                let fb_len = self.gpus.facts_mut(dev.gpu_id).map_or(0, |f| {
-                    if let Some(v) = f.video {
-                        if v.base <= v.last {
-                            v.last.saturating_sub(v.base).saturating_add(1)
-                        } else {
-                            0
-                        }
-                    } else if let Some(b) = &f.bars {
-                        b.bar1_size
-                    } else {
-                        0
-                    }
-                });
-                let mut vp = [0u8; 24];
-                set_word(&mut vp, 16, u32::MAX);
-                let mut valloc = Alloc {
-                    root,
-                    parent,
-                    new,
-                    class: 0x70,
-                    flags: 0,
-                };
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os,
-                    engine,
-                    nested: &mut [],
-                };
-                let rc = self
-                    .server
-                    .alloc(caller, &mut valloc, true, &mut vp, &mut bound);
-                if rc == status::OK {
-                    set_word(top, 8, valloc.new);
-                    top[32..40].copy_from_slice(&fb_len.saturating_sub(1).to_le_bytes());
-                }
-                return rc;
+                return self.alloc_local_user(os, engine, caller, top);
             }
             return result;
         }
@@ -2829,6 +2811,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::OK;
         };
         if !self.classes.memory.mapping_room() {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, root, alloc.new, &mut bound);
             return status::INSUFFICIENT_RESOURCES;
         }
         if caller.is_kernel() {
@@ -2849,7 +2839,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             top[24..32].copy_from_slice(&address.to_le_bytes());
             let _ = self.classes.memory.add_mapping(memory::Mapping {
                 client: root,
-                memory: new,
+                memory: alloc.new,
                 address,
                 video: false,
                 kernel: true,
@@ -2861,12 +2851,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let address = match os.user_map(pages, 0, 0, size, 3) {
             Ok(address) => address,
-            Err(status) => return status,
+            Err(status) => {
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let _ = self.server.free(caller, root, alloc.new, &mut bound);
+                return status;
+            }
         };
         top[24..32].copy_from_slice(&address.to_le_bytes());
         let base = address & !0xfff;
         let Some(page_index) = os.match_offset(pages, base) else {
             os.user_unmap(pages, address);
+            top[24..32].fill(0);
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, root, alloc.new, &mut bound);
             return status::OBJECT_NOT_FOUND;
         };
         let descriptor = word(top, 48) as i32;
@@ -2884,11 +2893,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         if ctx_status != status::OK {
             os.user_unmap(pages, address);
+            top[24..32].fill(0);
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, root, alloc.new, &mut bound);
             return ctx_status;
         }
         let _ = self.classes.memory.add_mapping(memory::Mapping {
             client: root,
-            memory: new,
+            memory: alloc.new,
             address,
             video: false,
             kernel: false,
@@ -3099,7 +3117,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         let mem_size = u64::from(word(&fb_params, 8)) << 10;
-        top[32..40].copy_from_slice(&mem_size.saturating_sub(1).to_le_bytes());
+        top[24..32].fill(0);
         let mut virt_params = [0u8; 24];
         set_word(&mut virt_params, 16, 0xffff_ffff);
         let mut alloc = Alloc {
@@ -3119,7 +3137,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let st = self
             .server
             .alloc(caller, &mut alloc, true, &mut virt_params, &mut bound);
-        set_word(top, 8, alloc.new);
+        if st == status::OK {
+            set_word(top, 8, alloc.new);
+            top[32..40].copy_from_slice(&mem_size.saturating_sub(1).to_le_bytes());
+        }
         st
     }
 
@@ -3606,15 +3627,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     top[32..40].copy_from_slice(&0xffff_ffff_ffff_ffffu64.to_le_bytes());
                 }
                 rc
-            }
-            escape::RM_ALLOC_MEMORY
-                if word(top, 12) == memory::CLASS_VIDEO && ((word(top, 16) >> 16) & 3) == 1 =>
-            {
-                let st = self.alloc_local_user(os, engine, caller, top);
-                if st == status::OK {
-                    self.record_client_object_gpus(word(top, 0), word(top, 8));
-                }
-                st
             }
             escape::RM_ALLOC_MEMORY
                 if matches!(

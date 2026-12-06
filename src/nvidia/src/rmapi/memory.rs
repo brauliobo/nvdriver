@@ -3324,7 +3324,34 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
+        same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u64, usize)> {
+        self.alloc_dma_va_in_space_with_extra(
+            client,
+            space,
+            dma,
+            memory,
+            size,
+            mapped_size,
+            same_space,
+            |_| true,
+        )
+    }
+
+    /// Like [`Self::alloc_dma_va_in_space`], additionally excluding extra occupied extents pushed
+    /// by `push_extra` (such as live cross-client mappings sharing the same `(gpu, space_pdb)`
+    /// root and pending-cleanup DMA ranges whose hardware unmaps have not yet completed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va_in_space_with_extra(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
         mut same_space: impl FnMut(u32, u32) -> bool,
+        mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
         const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
@@ -3356,6 +3383,12 @@ impl<A: RmAlloc> Table<A> {
                 if !self.scratch.try_push(ext) {
                     return None;
                 }
+            }
+        }
+        {
+            let scratch = &mut self.scratch;
+            if !push_extra(&mut |ext| scratch.try_push(ext)) {
+                return None;
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());

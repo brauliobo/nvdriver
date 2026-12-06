@@ -1304,14 +1304,27 @@ impl LiveEngine {
     }
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
-    /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
+    /// and invalidates the MMU TLB, returning `status::OK` only when PTE clear and TLB flush both
+    /// complete cleanly.
     #[inline(never)]
-    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
-        if !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0 {
-            return;
+    pub fn unmap_rm_default_vram_checked(&mut self, va_base: u64, size: u64) -> NvStatus {
+        if size == 0 {
+            return status::OK;
+        }
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if self.rm_default_pdb == 0 {
+            return status::OK;
         }
         let pde3 = self.rm_default_pdb;
         let page_count = size.div_ceil(0x1000);
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_base.checked_add(span - 1).is_none() {
+            return status::INVALID_ARGUMENT;
+        }
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1325,7 +1338,18 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        let _ = self.flush_tlb(pde3);
+        if self.flush_tlb(pde3) {
+            status::OK
+        } else {
+            status::TIMEOUT
+        }
+    }
+
+    /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
+    /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
+    #[inline(never)]
+    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
+        let _ = self.unmap_rm_default_vram_checked(va_base, size);
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
@@ -4044,6 +4068,29 @@ impl Engine for LiveEngine {
         self.unmap_rm_default_vram(va, size);
     }
 
+    fn unmap_default_vram_checked(&mut self, _gpu: u32, va: u64, size: u64) -> NvStatus {
+        self.unmap_rm_default_vram_checked(va, size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        if pdb_phys != 0 || pte_kind != 0 || read_only || !volatile {
+            return status::NOT_SUPPORTED;
+        }
+        self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+    }
+
     fn method_buffers_alloc(
         &mut self,
         _gpu: u32,
@@ -6133,6 +6180,38 @@ impl Engine for LiveEnginePool {
             e.unmap_default_vram(gpu, va, size);
         }
     }
+
+    fn unmap_default_vram_checked(&mut self, gpu: u32, va: u64, size: u64) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.unmap_default_vram_checked(gpu, va, size),
+            None => status::OK,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        if pdb_phys != 0 || read_only || !volatile {
+            return status::NOT_SUPPORTED;
+        }
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.map_space_sysmem_with_flags(
+                gpu, pdb_phys, va, os_token, start_page, page_count, pte_kind, read_only, volatile,
+            ),
+            None if matches!(pte_kind, 0 | 0x06) => status::OK,
+            None => status::NOT_SUPPORTED,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6179,5 +6258,63 @@ mod tests {
         let mut timeout_sleeps = 0u32;
         assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn live_engine_unmap_default_vram_checked_and_sysmem_flags_contracts() {
+        let mut eng = LiveEngine::new();
+        // Inactive LiveEngine fails closed on nonzero unmap and accepts zero-size unmap.
+        assert_eq!(eng.unmap_default_vram_checked(1, 0x1_0000, 0), status::OK);
+        assert_eq!(
+            eng.unmap_default_vram_checked(1, 0x1_0000, 0x1000),
+            status::INVALID_STATE
+        );
+        // LiveEngine rejects non-zero PTE kind / read_only / non-volatile / nonzero PDB on sysmem.
+        assert_eq!(
+            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x06, false, true),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, true, true),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_space_sysmem_with_flags(1, 0x2000, 0x1_0000, 1, 0, 1, 0x00, false, true),
+            status::NOT_SUPPORTED
+        );
+
+        // LiveEnginePool allows GA10x default-root generic sysmem (0x06) when GPU is GSP-routed
+        // (no LiveEngine entry), while still rejecting unrepresentable attributes and nonzero PDBs.
+        let mut pool = LiveEnginePool::new();
+        assert_eq!(
+            pool.map_space_sysmem_with_flags(0x1060, 0, 0x1_2000_0000, 1, 0, 1, 0x06, false, true),
+            status::OK
+        );
+        assert_eq!(
+            pool.map_space_sysmem_with_flags(0x1060, 0, 0x1_2000_0000, 1, 0, 1, 0x08, false, true),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            pool.map_space_sysmem_with_flags(0x1060, 0, 0x1_2000_0000, 1, 0, 1, 0x06, true, true),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            pool.map_space_sysmem_with_flags(
+                0x1060,
+                0x2000_0000,
+                0x1_2000_0000,
+                1,
+                0,
+                1,
+                0x06,
+                false,
+                true
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0x1000),
+            status::OK
+        );
     }
 }

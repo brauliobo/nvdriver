@@ -592,14 +592,21 @@ pub trait Engine {
     /// Kind-aware variant of [`Self::scrub_video_memory`]: on Turing+/Ampere, compressible
     /// surfaces (`0x08..=0x0e`) scrub through `GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (`0x09`)
     /// so both VRAM and hardware CBC compression metadata are cleared (`memmgrGetPteKindForScrubber_TU102`).
+    ///
+    /// Engines that do not override this hook cannot perform compression-aware scrubbing, so
+    /// compressible kinds (`0x08..=0x0e`) fail closed with `NOT_SUPPORTED` instead of silently
+    /// dropping `pte_kind`.
     fn scrub_video_memory_for_kind(
         &mut self,
         gpu: u32,
         offset: u64,
         bytes: u64,
-        _pte_kind: u8,
+        pte_kind: u8,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        if matches!(pte_kind, 0x08..=0x0e) {
+            return status::NOT_SUPPORTED;
+        }
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
@@ -703,7 +710,8 @@ pub trait Engine {
         read_only: bool,
         volatile: bool,
     ) -> NvStatus {
-        if pte_kind != 0 || read_only || !volatile {
+        let kind_ok = pte_kind == 0 || (pdb_phys == 0 && pte_kind == 0x06);
+        if !kind_ok || read_only || !volatile {
             return status::NOT_SUPPORTED;
         }
         if pdb_phys == 0 {
@@ -772,8 +780,10 @@ pub trait Engine {
     }
 
     /// Updates the GPU's `RM_USER_SHARED_DATA` (`0x00de`) polled telemetry mask.
+    /// Defaults to `NOT_SUPPORTED` so providers without a live RUSD poller do not silently
+    /// acknowledge an unapplied poll update.
     fn request_user_shared_data_poll(&mut self, _gpu: u32, _polled_data_mask: u64) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
     }
 
     /// Returns the shared OS page-allocation token backing GSP-RM's `RM_USER_SHARED_DATA`
@@ -782,9 +792,11 @@ pub trait Engine {
         None
     }
 
-    /// Returns `true` if `gpu` has an active hardware/GSP address space whose PTEs are still live.
-    fn address_space_active(&self, gpu: u32) -> bool {
-        self.present(gpu)
+    /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
+    /// live. Conservative by default (`true`) so failed unmaps keep backing pinned unless an engine
+    /// explicitly confirms page tables are torn down.
+    fn address_space_active(&self, _gpu: u32) -> bool {
+        true
     }
 
     /// Returns `true` when this `Engine` implementation represents a real hardware/pool engine
@@ -913,6 +925,16 @@ impl Engine for NoEngine {
     ) -> Result<usize, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: u8,
+        _: &dyn RunlistOwner,
+    ) -> NvStatus {
+        status::OK
+    }
     fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64) -> NvStatus {
         status::OK
     }
@@ -920,7 +942,10 @@ impl Engine for NoEngine {
         status::OK
     }
     fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
+    }
+    fn address_space_active(&self, _: u32) -> bool {
+        false
     }
 }
 
