@@ -92,6 +92,13 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);
+#ifdef CONFIG_PCI_IOV
+    if (nv_rs_sriov_is_armed() && nv_rs_sriov_is_target_dev(pdev) && !pdev->is_physfn) {
+        dev_warn(&pdev->dev,
+                 "sriov_reveal: PF was pre-scanned before reveal hooks armed (is_physfn=0); "
+                 "re-enumerate PF (remove + rescan) before enabling VFs\n");
+    }
+#endif
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
     if (error) goto fail_lease;
     error = nv_rs_pci_read32(lease, 4, &info.boot1);
@@ -159,6 +166,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 {
     int error;
+    u16 max_vfs;
 
     if (num_vfs < 0)
         return -EINVAL;
@@ -171,10 +179,26 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
         return 0;
     }
 
+    if (!pdev->is_physfn) {
+        dev_err(&pdev->dev,
+                "SR-IOV is not initialized on this PF (is_physfn=0); "
+                "re-enumerate PF after loading nvidia_rs with sriov_bdfs\n");
+        return -ENODEV;
+    }
+
+    max_vfs = nv_rs_sriov_effective_limit(pdev);
+    if (max_vfs > 0 && (u32)num_vfs > (u32)max_vfs) {
+        dev_err(&pdev->dev,
+                "requested %d VFs exceeds effective SR-IOV limit %u (ARI=%d)\n",
+                num_vfs, max_vfs,
+                (pdev->bus && pci_ari_enabled(pdev->bus)) ? 1 : 0);
+        return -ERANGE;
+    }
+
     error = pci_enable_sriov(pdev, num_vfs);
     if (error)
         return error;
-    return num_vfs;
+    return pci_num_vf(pdev);
 }
 #endif
 

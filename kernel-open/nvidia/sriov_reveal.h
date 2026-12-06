@@ -16,7 +16,9 @@ struct pci_dev;
 #define NV_RS_GA10X_MAX_VFS            16U
 #define NV_RS_GA10X_NON_ARI_MAX_VFS    4U
 
+bool nv_rs_sriov_is_armed(void);
 bool nv_rs_sriov_is_target_dev(const struct pci_dev *pdev);
+u16 nv_rs_sriov_effective_limit(const struct pci_dev *pdev);
 void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev);
 int nv_rs_sriov_reveal_init(void);
 void nv_rs_sriov_reveal_exit(void);

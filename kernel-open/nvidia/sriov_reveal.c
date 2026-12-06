@@ -5,9 +5,20 @@
  * On GA106 (e.g. RTX 3060 10de:2504), hardware implements a full PCIe SR-IOV
  * Extended Capability at 0xbcc and ARI at 0xc14, but ReBAR at 0xbb0 sets
  * Next=0xc1c, skipping both capabilities in the standard capability walk.
- * When `sriov_bdfs` is non-empty, we hook pci_find_ext_capability,
- * pci_read_config_word, and pci_write_config_word via ftrace IPMODIFY to
- * reveal 0xbcc and cap exposed VFs to 4 when the upstream bridge lacks ARIFwd.
+ * When `sriov_bdfs` is non-empty, we hook pci_read_config_word,
+ * pci_write_config_word, and pci_find_ext_capability (activated last) via
+ * ftrace IPMODIFY to reveal ARI (0xc14) and SR-IOV (0xbcc) on verified GA10x
+ * hardware and cap exposed VFs to 4 when the upstream bridge lacks ARIFwd.
+ *
+ * Supported bring-up procedure for pre-scanned PFs:
+ *   1. Load nvidia_rs with sriov_bdfs=<bdf> (and optional sriov_vfs=<1..16>,
+ *      sriov_unhide_msix=1). Module init arms the ftrace hooks and, when
+ *      sriov_unhide_msix=1, clears NV_XVE_PRIV_MISC_1 bit 29 before rescan.
+ *   2. Re-enumerate the target PF so the Linux PCI core executes
+ *      pci_configure_ari(), pci_msi_setup_pci_dev(), and sriov_init() with
+ *      the reveal active, populating pdev->is_physfn, sriov->barsz[], and
+ *      pdev->msix_cap. Pre-scanned PFs without pdev->is_physfn are rejected
+ *      with -ENODEV by nv_rs_sriov_configure().
  */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -15,7 +26,7 @@
 #include <linux/string.h>
 #include <linux/kernel.h>
 #include <linux/ftrace.h>
-#if defined(CONFIG_X86_64)
+#if defined(CONFIG_X86_64) && defined(CONFIG_X86_KERNEL_IBT)
 #include <asm/ibt.h>
 #endif
 #include "sriov_reveal.h"
@@ -31,7 +42,7 @@
 static char *sriov_bdfs = "";
 module_param(sriov_bdfs, charp, 0444);
 MODULE_PARM_DESC(sriov_bdfs,
-		 "Comma-separated PCI BDF list (or 'auto') for GA10x SR-IOV ftrace reveal; empty disables hooks");
+		 "Comma-separated PCI BDF list (or 'auto') for verified GA10x SR-IOV/ARI ftrace reveal (re-enumerate PF after load); empty disables hooks");
 
 static unsigned int sriov_vfs = NV_RS_GA10X_NON_ARI_MAX_VFS;
 module_param(sriov_vfs, uint, 0444);
@@ -41,7 +52,7 @@ MODULE_PARM_DESC(sriov_vfs,
 static bool sriov_unhide_msix;
 module_param(sriov_unhide_msix, bool, 0444);
 MODULE_PARM_DESC(sriov_unhide_msix,
-		 "Clear config dword 0x41c bit 29 (NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP) on matched GA10x PF");
+		 "Clear config dword 0x41c bit 29 (NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP) on matched verified GA10x PF before PCI rescan");
 
 static bool sriov_reveal_armed;
 static int nv_rs_sriov_armed_set(const char *val, const struct kernel_param *kp)
@@ -54,6 +65,38 @@ module_param_call(sriov_reveal_armed, nv_rs_sriov_armed_set, param_get_bool, &sr
 MODULE_PARM_DESC(sriov_reveal_armed,
 		 "Read-only status: Y when GA10x SR-IOV ftrace reveal hooks are armed");
 
+static notrace bool nv_rs_sriov_is_ga10x_device_id(u16 device)
+{
+	/* Verified GA102 (0x22xx), GA103/GA104 (0x24xx), GA106/GA107 (0x25xx).
+	 * Excludes Volta, Turing, Hopper (0x23xx), Ada, and Blackwell. */
+	return (device >= 0x2200U && device <= 0x22ffU) ||
+	       (device >= 0x2400U && device <= 0x25ffU);
+}
+
+static notrace bool nv_rs_sriov_has_ga10x_sriov_cap(const struct pci_dev *dev)
+{
+	u32 rebar_hdr = 0;
+	u32 sriov_hdr = 0;
+
+	if (!dev || !dev->bus || pci_dev_is_disconnected(dev))
+		return false;
+	if (!nv_rs_sriov_is_ga10x_device_id(dev->device))
+		return false;
+	if (pci_bus_read_config_dword(dev->bus, dev->devfn,
+				      NV_RS_GA10X_REBAR_CAP_OFF,
+				      &rebar_hdr) != PCIBIOS_SUCCESSFUL ||
+	    rebar_hdr == U32_MAX ||
+	    PCI_EXT_CAP_ID(rebar_hdr) != PCI_EXT_CAP_ID_REBAR)
+		return false;
+	if (pci_bus_read_config_dword(dev->bus, dev->devfn,
+				      NV_RS_GA10X_SRIOV_CAP_OFF,
+				      &sriov_hdr) != PCIBIOS_SUCCESSFUL ||
+	    sriov_hdr == U32_MAX ||
+	    PCI_EXT_CAP_ID(sriov_hdr) != PCI_EXT_CAP_ID_SRIOV)
+		return false;
+	return true;
+}
+
 static notrace bool nv_rs_sriov_matches_dev(const struct pci_dev *dev)
 {
 	const char *bdf;
@@ -65,6 +108,8 @@ static notrace bool nv_rs_sriov_matches_dev(const struct pci_dev *dev)
 	if (dev->vendor != PCI_VENDOR_ID_NVIDIA)
 		return false;
 	if ((dev->class >> 16) != PCI_BASE_CLASS_DISPLAY)
+		return false;
+	if (!nv_rs_sriov_is_ga10x_device_id(dev->device))
 		return false;
 	if (!sriov_bdfs || !sriov_bdfs[0])
 		return false;
@@ -91,51 +136,15 @@ static notrace bool nv_rs_sriov_matches_dev(const struct pci_dev *dev)
 	return false;
 }
 
+bool nv_rs_sriov_is_armed(void)
+{
+	return sriov_reveal_armed;
+}
+
 bool nv_rs_sriov_is_target_dev(const struct pci_dev *pdev)
 {
 	return nv_rs_sriov_matches_dev(pdev);
 }
-
-void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev)
-{
-	u32 before = 0;
-	u32 after = 0;
-	int err;
-
-	if (!sriov_unhide_msix || !nv_rs_sriov_matches_dev(pdev))
-		return;
-
-	err = pci_read_config_dword(pdev, NV_RS_GA10X_PRIV_MISC_1_OFF, &before);
-	if (err != PCIBIOS_SUCCESSFUL || before == U32_MAX) {
-		dev_warn(&pdev->dev,
-			 "sriov_reveal: failed to read 0x%03x (err=%d val=0x%08x)\n",
-			 NV_RS_GA10X_PRIV_MISC_1_OFF, err, before);
-		return;
-	}
-
-	if (!(before & NV_RS_GA10X_HIDE_MSIX_CAP_BIT)) {
-		dev_info(&pdev->dev,
-			 "sriov_reveal: 0x%03x bit 29 (CYA_HIDE_MSIX_CAP) already clear (0x%08x)\n",
-			 NV_RS_GA10X_PRIV_MISC_1_OFF, before);
-		return;
-	}
-
-	err = pci_write_config_dword(pdev, NV_RS_GA10X_PRIV_MISC_1_OFF,
-				     before & ~NV_RS_GA10X_HIDE_MSIX_CAP_BIT);
-	if (err != PCIBIOS_SUCCESSFUL) {
-		dev_warn(&pdev->dev,
-			 "sriov_reveal: failed to write 0x%03x (err=%d)\n",
-			 NV_RS_GA10X_PRIV_MISC_1_OFF, err);
-		return;
-	}
-
-	err = pci_read_config_dword(pdev, NV_RS_GA10X_PRIV_MISC_1_OFF, &after);
-	dev_info(&pdev->dev,
-		 "sriov_reveal: cleared 0x%03x bit 29 (CYA_HIDE_MSIX_CAP): before=0x%08x after=0x%08x (err=%d; PCI rescan needed for Linux msix_cap refresh)\n",
-		 NV_RS_GA10X_PRIV_MISC_1_OFF, before, after, err);
-}
-
-#if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && defined(CONFIG_X86_64)
 
 static notrace unsigned int nv_rs_sriov_clamped_param_vfs(void)
 {
@@ -160,6 +169,81 @@ static notrace u16 nv_rs_sriov_effective_max_vfs(const struct pci_dev *dev)
 	return (u16)vfs;
 }
 
+u16 nv_rs_sriov_effective_limit(const struct pci_dev *pdev)
+{
+	if (!sriov_reveal_armed || !nv_rs_sriov_matches_dev(pdev) ||
+	    !nv_rs_sriov_has_ga10x_sriov_cap(pdev))
+		return 0;
+	return nv_rs_sriov_effective_max_vfs(pdev);
+}
+
+void nv_rs_sriov_maybe_unhide_msix(struct pci_dev *pdev)
+{
+	u32 before = 0;
+	u32 after = 0;
+	int err;
+
+	if (!sriov_unhide_msix || !nv_rs_sriov_matches_dev(pdev))
+		return;
+	if (!nv_rs_sriov_has_ga10x_sriov_cap(pdev)) {
+		dev_warn(&pdev->dev,
+			 "sriov_reveal: refusing to touch 0x%03x on unverified GA10x capability layout\n",
+			 NV_RS_GA10X_PRIV_MISC_1_OFF);
+		return;
+	}
+
+	err = pci_read_config_dword(pdev, NV_RS_GA10X_PRIV_MISC_1_OFF, &before);
+	if (err != PCIBIOS_SUCCESSFUL || before == U32_MAX) {
+		dev_warn(&pdev->dev,
+			 "sriov_reveal: failed to read 0x%03x (err=%d val=0x%08x)\n",
+			 NV_RS_GA10X_PRIV_MISC_1_OFF, err, before);
+		return;
+	}
+
+	if (!(before & NV_RS_GA10X_HIDE_MSIX_CAP_BIT)) {
+		if (!pdev->msix_cap) {
+			dev_warn(&pdev->dev,
+				 "sriov_reveal: 0x%03x bit 29 already clear (0x%08x) but Linux pdev->msix_cap=0; re-enumerate PF so PCI core discovers MSI-X\n",
+				 NV_RS_GA10X_PRIV_MISC_1_OFF, before);
+		} else {
+			dev_info(&pdev->dev,
+				 "sriov_reveal: 0x%03x bit 29 (CYA_HIDE_MSIX_CAP) clear (0x%08x, msix_cap=0x%02x)\n",
+				 NV_RS_GA10X_PRIV_MISC_1_OFF, before, pdev->msix_cap);
+		}
+		return;
+	}
+
+	err = pci_write_config_dword(pdev, NV_RS_GA10X_PRIV_MISC_1_OFF,
+				     before & ~NV_RS_GA10X_HIDE_MSIX_CAP_BIT);
+	if (err != PCIBIOS_SUCCESSFUL) {
+		dev_warn(&pdev->dev,
+			 "sriov_reveal: failed to write 0x%03x (err=%d)\n",
+			 NV_RS_GA10X_PRIV_MISC_1_OFF, err);
+		return;
+	}
+
+	err = pci_read_config_dword(pdev, NV_RS_GA10X_PRIV_MISC_1_OFF, &after);
+	if (err != PCIBIOS_SUCCESSFUL || after == U32_MAX ||
+	    (after & NV_RS_GA10X_HIDE_MSIX_CAP_BIT)) {
+		dev_warn(&pdev->dev,
+			 "sriov_reveal: 0x%03x bit 29 did not clear (before=0x%08x after=0x%08x err=%d)\n",
+			 NV_RS_GA10X_PRIV_MISC_1_OFF, before, after, err);
+		return;
+	}
+
+	if (!pdev->msix_cap) {
+		dev_warn(&pdev->dev,
+			 "sriov_reveal: cleared 0x%03x bit 29 (before=0x%08x after=0x%08x), but pdev->msix_cap=0; re-enumerate PF so Linux caches MSI-X capability\n",
+			 NV_RS_GA10X_PRIV_MISC_1_OFF, before, after);
+	} else {
+		dev_info(&pdev->dev,
+			 "sriov_reveal: cleared 0x%03x bit 29 (before=0x%08x after=0x%08x msix_cap=0x%02x)\n",
+			 NV_RS_GA10X_PRIV_MISC_1_OFF, before, after, pdev->msix_cap);
+	}
+}
+
+#if defined(CONFIG_PCI_IOV) && defined(CONFIG_DYNAMIC_FTRACE_WITH_REGS) && defined(CONFIG_X86_64)
+
 /*
  * Replacement for pci_find_ext_capability().
  * Must NOT call pci_find_ext_capability(), pci_read_config_word(), or
@@ -177,15 +261,17 @@ static notrace u16 nv_rs_pci_find_ext_capability(struct pci_dev *dev, int cap)
 	if (pos != 0)
 		return pos;
 
-	if (cap == PCI_EXT_CAP_ID_SRIOV &&
-	    nv_rs_sriov_matches_dev(dev) &&
-	    !pci_dev_is_disconnected(dev)) {
-		if (pci_bus_read_config_dword(dev->bus, dev->devfn,
-					      NV_RS_GA10X_SRIOV_CAP_OFF,
+	if (nv_rs_sriov_matches_dev(dev) &&
+	    nv_rs_sriov_has_ga10x_sriov_cap(dev)) {
+		if (cap == PCI_EXT_CAP_ID_SRIOV)
+			return NV_RS_GA10X_SRIOV_CAP_OFF;
+		if (cap == PCI_EXT_CAP_ID_ARI &&
+		    pci_bus_read_config_dword(dev->bus, dev->devfn,
+					      NV_RS_GA10X_ARI_CAP_OFF,
 					      &hdr) == PCIBIOS_SUCCESSFUL &&
 		    hdr != U32_MAX &&
-		    PCI_EXT_CAP_ID(hdr) == PCI_EXT_CAP_ID_SRIOV) {
-			return NV_RS_GA10X_SRIOV_CAP_OFF;
+		    PCI_EXT_CAP_ID(hdr) == PCI_EXT_CAP_ID_ARI) {
+			return NV_RS_GA10X_ARI_CAP_OFF;
 		}
 	}
 
@@ -210,9 +296,10 @@ static notrace int nv_rs_pci_read_config_word(const struct pci_dev *dev,
 
 	ret = pci_bus_read_config_word(dev->bus, dev->devfn, where, val);
 	if (ret == PCIBIOS_SUCCESSFUL &&
-	    nv_rs_sriov_matches_dev(dev) &&
 	    (where == NV_RS_GA10X_SRIOV_CAP_OFF + PCI_SRIOV_INITIAL_VF ||
-	     where == NV_RS_GA10X_SRIOV_CAP_OFF + PCI_SRIOV_TOTAL_VF)) {
+	     where == NV_RS_GA10X_SRIOV_CAP_OFF + PCI_SRIOV_TOTAL_VF) &&
+	    nv_rs_sriov_matches_dev(dev) &&
+	    nv_rs_sriov_has_ga10x_sriov_cap(dev)) {
 		u16 max_vfs = nv_rs_sriov_effective_max_vfs(dev);
 
 		if (*val > max_vfs)
@@ -234,8 +321,9 @@ static notrace int nv_rs_pci_write_config_word(const struct pci_dev *dev,
 	if (pci_dev_is_disconnected(dev))
 		return PCIBIOS_DEVICE_NOT_FOUND;
 
-	if (nv_rs_sriov_matches_dev(dev) &&
-	    where == NV_RS_GA10X_SRIOV_CAP_OFF + PCI_SRIOV_NUM_VF) {
+	if (where == NV_RS_GA10X_SRIOV_CAP_OFF + PCI_SRIOV_NUM_VF &&
+	    nv_rs_sriov_matches_dev(dev) &&
+	    nv_rs_sriov_has_ga10x_sriov_cap(dev)) {
 		u16 max_vfs = nv_rs_sriov_effective_max_vfs(dev);
 
 		if (val > max_vfs)
@@ -303,14 +391,6 @@ struct nv_rs_sriov_hook {
 
 static struct nv_rs_sriov_hook nv_rs_sriov_hooks[] = {
 	{
-		.name = "pci_find_ext_capability",
-		.target = pci_find_ext_capability,
-		.ops = {
-			.func = nv_rs_ftrace_find_ext_cap_cb,
-			.flags = NV_RS_FTRACE_FLAGS,
-		},
-	},
-	{
 		.name = "pci_read_config_word",
 		.target = pci_read_config_word,
 		.ops = {
@@ -323,6 +403,14 @@ static struct nv_rs_sriov_hook nv_rs_sriov_hooks[] = {
 		.target = pci_write_config_word,
 		.ops = {
 			.func = nv_rs_ftrace_write_word_cb,
+			.flags = NV_RS_FTRACE_FLAGS,
+		},
+	},
+	{
+		.name = "pci_find_ext_capability",
+		.target = pci_find_ext_capability,
+		.ops = {
+			.func = nv_rs_ftrace_find_ext_cap_cb,
 			.flags = NV_RS_FTRACE_FLAGS,
 		},
 	},
@@ -384,6 +472,16 @@ int nv_rs_sriov_reveal_init(void)
 	}
 
 	sriov_reveal_armed = true;
+	if (sriov_unhide_msix) {
+		struct pci_dev *pdev = NULL;
+
+		/* Clear CYA_HIDE_MSIX_CAP at module init (before PF re-enumeration)
+		 * so the subsequent PCI rescan caches pdev->msix_cap cleanly. */
+		while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
+			if (nv_rs_sriov_matches_dev(pdev))
+				nv_rs_sriov_maybe_unhide_msix(pdev);
+		}
+	}
 	pr_info("nvidia_rs: sriov_reveal armed for bdfs='%s' max_vfs=%u unhide_msix=%d (endbr_off=%u)\n",
 		sriov_bdfs, nv_rs_sriov_clamped_param_vfs(),
 		sriov_unhide_msix ? 1 : 0, ENDBR_INSN_SIZE);
