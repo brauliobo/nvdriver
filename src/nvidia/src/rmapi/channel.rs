@@ -677,8 +677,22 @@ pub trait Engine {
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and propagates TLB flush errors.
-    fn unmap_default_vram_checked(&mut self, _gpu: u32, _va: u64, _size: u64) -> NvStatus {
+    /// When `restore_sparse` is true, restores `SPARSE_PTE` instead of `0` so live sparse virtual
+    /// reservations do not fault on subsequent accesses.
+    fn unmap_default_vram_checked(
+        &mut self,
+        _gpu: u32,
+        _va: u64,
+        _size: u64,
+        _restore_sparse: bool,
+    ) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+
+    /// Returns `true` when DMA page-table installation for `gpu` is deferred to a post-hook
+    /// (GA10x GSP-RM) so core must not commit a live `DmaMapRecord` until the post-hook confirms.
+    fn defers_dma_map_commit(&self, _gpu: u32) -> bool {
+        false
     }
 
     /// Pre-allocates intermediate page tables covering `[va, va + size)` in `pdb_phys`
@@ -966,7 +980,7 @@ impl Engine for NoEngine {
     fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
         status::OK
     }
-    fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+    fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64, _: bool) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn address_space_active(&self, _: u32) -> bool {

@@ -2490,9 +2490,11 @@ pub(crate) fn post_forwarded_free(gpu_id: u32, top: &[u8]) {
 /// After a successful native execution: device / subdevice allocations and frees mirrored into GSP-RM, and the
 /// GSP-RM objects of a GA10x GPU given their kernel-side parts. A GSP-RM failure is returned in the escape's status.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn post(
     node: &mut Node,
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
@@ -2500,6 +2502,7 @@ pub(crate) fn post(
     value: i32,
 ) {
     if value != 0 {
+        node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         clear_pre_unmapped_dma();
         return;
     }
@@ -2647,7 +2650,7 @@ pub(crate) fn post(
         }
         0x57 if top.len() >= 0x40 => {
             if rd(top, 0x38) == 0 {
-                if let Some(st) = post_map_memory_dma(node, top) {
+                if let Some(st) = post_map_memory_dma(node, os, engine, top) {
                     if st != 0 {
                         wr(top, 0x38, st);
                     }
@@ -2661,6 +2664,7 @@ pub(crate) fn post(
         }
         _ => {}
     }
+    node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
     clear_pre_unmapped_dma();
 }
 
@@ -2777,30 +2781,33 @@ fn map_dma_ga10x_no_flush(
     flags: u32,
     kind_override: u32,
     raw_va: u64,
-) -> Result<Option<Ga10xMapSpaceBinding>, (u32, Option<Ga10xMapSpaceBinding>)> {
+    committed_size: Option<u64>,
+) -> Result<Option<(Ga10xMapSpaceBinding, u64, bool)>, (u32, Option<Ga10xMapSpaceBinding>, bool, bool)>
+{
     let (resolved_mem, ctx_off) = node.classes.resolve_memory_with_offset(client, h_mem);
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
-        return Err((ST_INVALID_ARGUMENT, None));
+        return Err((ST_INVALID_ARGUMENT, None, false, true));
     };
     let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
-        return Err((ST_INVALID_ARGUMENT, None));
+        return Err((ST_INVALID_ARGUMENT, None, false, true));
     };
     if mem_offset > mem.size {
-        return Err((ST_INVALID_ARGUMENT, None));
+        return Err((ST_INVALID_ARGUMENT, None, false, true));
     }
     let page_off = mem_offset & 0xfff;
     let aligned_off = mem_offset & !0xfff;
     if (raw_va & 0xfff) != 0 && (raw_va & 0xfff) != page_off {
-        return Err((ST_INVALID_ARGUMENT, None));
+        return Err((ST_INVALID_ARGUMENT, None, false, true));
     }
     let va = raw_va & !0xfff;
     if (flags & 0x0008_0008) == 0x0008_0008 {
-        return Err((ST_INVALID_ARGUMENT, None));
+        return Err((ST_INVALID_ARGUMENT, None, false, true));
     }
-    let (explicit_vas, dma_pte_kind, dma_sparse) =
+    let (explicit_vas, virt_range, dma_pte_kind, dma_sparse) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
             Some(nv_rs_core::rmapi::memory::Backing::Virtual {
                 space,
+                range,
                 pte_kind,
                 sparse,
                 ..
@@ -2810,10 +2817,11 @@ fn map_dma_ga10x_no_flush(
                 } else {
                     None
                 },
+                range,
                 pte_kind,
                 sparse,
             ),
-            _ => (None, 0, false),
+            _ => (None, None, 0, false),
         };
     let (space, dev_default_handle) = match explicit_vas {
         Some(s) => (s, None),
@@ -2827,8 +2835,8 @@ fn map_dma_ga10x_no_flush(
                 let dev_space_id = node.classes.device_default_space_id(client, device);
                 match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
                     Ok((0, _)) => (device, Some(device)),
-                    Ok((st, _)) => return Err((st, None)),
-                    Err(e) => return Err((status(Err(e)), None)),
+                    Ok((st, _)) => return Err((st, None, false, true)),
+                    Err(e) => return Err((status(Err(e)), None, false, true)),
                 }
             } else {
                 (0, None)
@@ -2840,22 +2848,38 @@ fn map_dma_ga10x_no_flush(
     };
     let binding = (root, space_id, dev_default_handle);
     let avail = mem.size - mem_offset;
-    let raw_len = if req_len != 0 {
+    let raw_len = if let Some(range) = virt_range {
+        let Some(va_adj) = va.checked_add(page_off) else {
+            return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+        };
+        if va_adj > range.last {
+            return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+        }
+        let range_avail = range.last.saturating_sub(va_adj).saturating_add(1);
+        if req_len != 0 {
+            req_len.min(avail).min(range_avail)
+        } else {
+            avail.min(range_avail)
+        }
+    } else if req_len != 0 {
         req_len.min(avail)
     } else {
         avail
     };
-    let map_len = page_off
+    let mut map_len = page_off
         .saturating_add(raw_len)
         .div_ceil(0x1000)
         .saturating_mul(0x1000)
         .min(mem.size - aligned_off);
+    if let Some(committed) = committed_size {
+        map_len = map_len.min(committed);
+    }
     let Some(va_end_excl) = va.checked_add(map_len) else {
-        return Err((ST_INVALID_ARGUMENT, Some(binding)));
+        return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
     };
     // Never allow user DMA mappings to overwrite kernel-reserved GR context-buffer PTEs.
     if map_len != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
-        return Err((ST_INVALID_ARGUMENT, Some(binding)));
+        return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
     }
     let pages_n = map_len >> 12;
     if pages_n == 0 {
@@ -2874,7 +2898,7 @@ fn map_dma_ga10x_no_flush(
                 pte_kind,
                 dma_pte_kind,
             ) else {
-                return Err((ST_INVALID_ARGUMENT, Some(binding)));
+                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
@@ -2921,7 +2945,7 @@ fn map_dma_ga10x_no_flush(
                 0,
                 dma_pte_kind,
             ) else {
-                return Err((ST_INVALID_ARGUMENT, Some(binding)));
+                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
             let eff_ro = read_only || shared;
             let start_pg = aligned_off >> 12;
@@ -2967,7 +2991,7 @@ fn map_dma_ga10x_no_flush(
                 0,
                 dma_pte_kind,
             ) else {
-                return Err((ST_INVALID_ARGUMENT, Some(binding)));
+                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
@@ -3005,14 +3029,19 @@ fn map_dma_ga10x_no_flush(
         _ => return Ok(None),
     };
     if let Err(st) = res {
-        if attempted_pages != 0 {
-            let _ = g
+        let touched = attempted_pages != 0;
+        let rollback_confirmed = if touched {
+            let unmap_ok = g
                 .mem
-                .unmap4k_range_opt(root, va, attempted_pages, dma_sparse);
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
-        }
-        return Err((st, Some(binding)));
+                .unmap4k_range_opt(root, va, attempted_pages, dma_sparse)
+                .is_ok();
+            let flush_ok = g.mem.fb_flush().is_ok();
+            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+            unmap_ok && flush_ok && tlb_ok
+        } else {
+            true
+        };
+        return Err((st, Some(binding), touched, rollback_confirmed));
     }
     trace(
         b"map_dma -> GA10x PT (mem, va_page, pages, space)\0",
@@ -3021,11 +3050,16 @@ fn map_dma_ga10x_no_flush(
         pages_n as u32,
         space,
     );
-    Ok(Some(binding))
+    Ok(Some((binding, pages_n, dma_sparse)))
 }
 
 #[inline(never)]
-fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
+fn post_map_memory_dma(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    top: &[u8],
+) -> Option<u32> {
     let client = rd(top, 0);
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
@@ -3036,10 +3070,16 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
     let kind_override = rd(top, 0x28);
     let raw_va = rd64(top, 0x30);
     let (resolved_mem, _) = node.classes.resolve_memory_with_offset(client, h_mem);
-    let mem = node.classes.memory.find(client, resolved_mem)?;
-    let g = ga10x::get(mem.gpu)?;
-    let sync_binding = |node: &mut Node, binding: Ga10xMapSpaceBinding| {
-        let (root, space_id, dev_default_handle) = binding;
+    let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
+        node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
+        return None;
+    };
+    let Some(g) = ga10x::get(mem.gpu) else {
+        let _ = node.commit_pending_post_dma_map(os, engine, 0, 0);
+        return None;
+    };
+    let sync_dev_dir = |node: &mut Node, binding: Ga10xMapSpaceBinding| {
+        let (root, _, dev_default_handle) = binding;
         if let Some(dev_h) = dev_default_handle {
             let _ = node.classes.set_device_default_directory(
                 client,
@@ -3051,9 +3091,8 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
                 }),
             );
         }
-        node.classes
-            .bind_dma_map_space(client, h_dma, h_mem, raw_va & !0xfff, root, space_id);
     };
+    let committed_size = node.pending_post_dma_map_size();
     match map_dma_ga10x_no_flush(
         node,
         g,
@@ -3066,19 +3105,47 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
         flags,
         kind_override,
         raw_va,
+        committed_size,
     ) {
-        Ok(Some(binding)) => {
-            let root = binding.0;
-            sync_binding(node, binding);
+        Ok(Some((binding, pages_n, dma_sparse))) => {
+            let (root, space_id, _) = binding;
+            sync_dev_dir(node, binding);
             if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+                let va = raw_va & !0xfff;
+                let retired_ok = g
+                    .mem
+                    .unmap4k_range_opt(root, va, pages_n, dma_sparse)
+                    .is_ok()
+                    && g.mem.fb_flush().is_ok()
+                    && g.mem.tlb_invalidate(root).is_ok();
+                node.abort_pending_post_dma_map(os, engine, root, space_id, true, retired_ok);
                 return Some(ST_TIMEOUT);
             }
-            Some(0)
+            if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
+                Some(st.0)
+            } else {
+                node.classes
+                    .bind_dma_map_space(client, h_dma, h_mem, raw_va & !0xfff, root, space_id);
+                Some(0)
+            }
         }
-        Ok(None) => Some(0),
-        Err((st, binding)) => {
+        Ok(None) => Some(
+            node.commit_pending_post_dma_map(os, engine, 0, 0)
+                .map_or(0, |st| st.0),
+        ),
+        Err((st, binding, touched_ptes, rollback_confirmed)) => {
             if let Some(b) = binding {
-                sync_binding(node, b);
+                sync_dev_dir(node, b);
+                node.abort_pending_post_dma_map(
+                    os,
+                    engine,
+                    b.0,
+                    b.1,
+                    touched_ptes,
+                    rollback_confirmed,
+                );
+            } else {
+                node.abort_pending_post_dma_map(os, engine, 0, 0, touched_ptes, rollback_confirmed);
             }
             Some(st)
         }
@@ -3464,8 +3531,9 @@ fn exec_mm_op(
                 op.dma_flags,
                 op.kind_override,
                 va,
+                None,
             ) {
-                Ok(Some((root, _, _))) => {
+                Ok(Some(((root, _, _), _, _))) => {
                     if dirty_root.is_some_and(|r| r != root) {
                         flush_dirty_vas(g, dirty_root);
                     }
@@ -3473,7 +3541,7 @@ fn exec_mm_op(
                     Ok(true)
                 }
                 Ok(None) => Ok(true),
-                Err((st, _)) => Err(st),
+                Err((st, _, _, _)) => Err(st),
             }
         }
         // 2: UNMAP
@@ -4466,9 +4534,22 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
+    let dev_space_id = node.classes.device_default_space_id(client, parent);
     objs::channel_alloc(
-        g, client, parent, object, class, p, userd_pa, err_pa, err_token, err_off, err_size,
-        err_vram, err_mem,
+        g,
+        client,
+        parent,
+        object,
+        class,
+        p,
+        userd_pa,
+        err_pa,
+        err_token,
+        err_off,
+        err_size,
+        err_vram,
+        err_mem,
+        dev_space_id,
     )
 }
 
@@ -6093,6 +6174,7 @@ pub(crate) fn ga10x_unmap_default_root(
     gpu: u32,
     _va: u64,
     size: u64,
+    _restore_sparse: bool,
 ) -> Option<nv_rs_abi::NvStatus> {
     if size == 0 {
         return Some(nv_rs_core::rmapi::status::OK);

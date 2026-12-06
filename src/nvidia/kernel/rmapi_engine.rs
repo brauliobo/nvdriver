@@ -1344,7 +1344,8 @@ impl LiveEngine {
         if written_pages == 0 {
             return;
         }
-        if self.unmap_rm_default_vram_checked(va_base, written_pages * 0x1000) != status::OK {
+        if self.unmap_rm_default_vram_checked(va_base, written_pages * 0x1000, false) != status::OK
+        {
             self.last_map_unconfirmed = true;
         }
     }
@@ -1461,10 +1462,16 @@ impl LiveEngine {
     }
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
-    /// and invalidates the MMU TLB, returning `status::OK` only when every page-table walk/clear,
-    /// bus flush, and TLB invalidation completes without error.
+    /// (or restores `SPARSE_PTE` when `restore_sparse` is true) and invalidates the MMU TLB,
+    /// returning `status::OK` only when every page-table walk/write, bus flush, and TLB
+    /// invalidation completes without error.
     #[inline(never)]
-    pub fn unmap_rm_default_vram_checked(&mut self, va_base: u64, size: u64) -> NvStatus {
+    pub fn unmap_rm_default_vram_checked(
+        &mut self,
+        va_base: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
         if size == 0 {
             return status::OK;
         }
@@ -1475,6 +1482,11 @@ impl LiveEngine {
             return status::OK;
         }
         let pde3 = self.rm_default_pdb;
+        let fill_pte = if restore_sparse {
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        } else {
+            0
+        };
         let page_count = size.div_ceil(0x1000);
         let Some(span) = page_count.checked_mul(0x1000) else {
             return status::INVALID_ARGUMENT;
@@ -1497,7 +1509,9 @@ impl LiveEngine {
             };
             if let Some(pte4k) = pte4k {
                 for i in 0..chunk {
-                    if let Err(st) = self.pramin_write64_checked(pte4k + (pte_start + i) * 8, 0) {
+                    if let Err(st) =
+                        self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte)
+                    {
                         let _ = self.flush_bus_checked();
                         let _ = self.flush_tlb_checked(pde3);
                         return st;
@@ -1519,7 +1533,7 @@ impl LiveEngine {
     /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
     #[inline(never)]
     pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
-        let _ = self.unmap_rm_default_vram_checked(va_base, size);
+        let _ = self.unmap_rm_default_vram_checked(va_base, size, false);
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
@@ -4294,8 +4308,14 @@ impl Engine for LiveEngine {
         self.unmap_rm_default_vram(va, size);
     }
 
-    fn unmap_default_vram_checked(&mut self, _gpu: u32, va: u64, size: u64) -> NvStatus {
-        self.unmap_rm_default_vram_checked(va, size)
+    fn unmap_default_vram_checked(
+        &mut self,
+        _gpu: u32,
+        va: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.unmap_rm_default_vram_checked(va, size, restore_sparse)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6448,24 +6468,46 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn unmap_default_vram_checked(&mut self, gpu: u32, va: u64, size: u64) -> NvStatus {
+    fn unmap_default_vram_checked(
+        &mut self,
+        gpu: u32,
+        va: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
         if size == 0 {
             return status::OK;
         }
         if let Some(e) = self.by_gpu_mut(gpu) {
-            return e.unmap_default_vram_checked(gpu, va, size);
+            return e.unmap_default_vram_checked(gpu, va, size, restore_sparse);
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
             if crate::gsp_route::take_pre_unmapped_dma(gpu, 0, 0, va, size) {
                 return status::OK;
             }
-            if let Some(st) = crate::gsp_route::ga10x_unmap_default_root(gpu, va, size) {
+            if let Some(st) =
+                crate::gsp_route::ga10x_unmap_default_root(gpu, va, size, restore_sparse)
+            {
                 return st;
             }
         }
         // Fail closed when no live engine slot retired these PTEs.
         status::NOT_SUPPORTED
+    }
+
+    fn defers_dma_map_commit(&self, gpu: u32) -> bool {
+        if self.by_gpu(gpu).is_some() {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_route::ga10x_gpu(gpu)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            false
+        }
     }
 
     fn unmap_space(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
@@ -6678,9 +6720,9 @@ mod tests {
     fn live_engine_unmap_default_vram_checked_and_sysmem_flags_contracts() {
         let mut eng = LiveEngine::new();
         // Inactive LiveEngine fails closed on nonzero unmap and accepts zero-size unmap.
-        assert_eq!(eng.unmap_default_vram_checked(1, 0x1_0000, 0), status::OK);
+        assert_eq!(eng.unmap_default_vram_checked(1, 0x1_0000, 0, false), status::OK);
         assert_eq!(
-            eng.unmap_default_vram_checked(1, 0x1_0000, 0x1000),
+            eng.unmap_default_vram_checked(1, 0x1_0000, 0x1000, false),
             status::INVALID_STATE
         );
         // LiveEngine accepts valid read_only / volatile combinations on default space (reaching
@@ -6804,11 +6846,11 @@ mod tests {
             status::NOT_SUPPORTED
         );
         assert_eq!(
-            pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0),
+            pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0, false),
             status::OK
         );
         assert_eq!(
-            pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0x1000),
+            pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0x1000, false),
             status::NOT_SUPPORTED
         );
     }

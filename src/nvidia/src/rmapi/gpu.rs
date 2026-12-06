@@ -6082,7 +6082,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 continue;
             }
             let same_space = dma_record_matches_space(slot, gpu, space_pdb, space_id)
-                || (slot.client == client && slot.dma == dma);
+                || (slot.client != 0 && slot.client == client && slot.dma == dma);
             if !same_space {
                 continue;
             }
@@ -6162,7 +6162,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 let same_space =
                     dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id)
-                        || (existing.client == rec.client && existing.dma == rec.dma);
+                        || (existing.client != 0
+                            && existing.client == rec.client
+                            && existing.dma == rec.dma);
                 if !same_space {
                     continue;
                 }
@@ -6214,9 +6216,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         && existing.va < end
                         && existing.va.saturating_add(existing.size) > rec.va
                     {
-                        let prev = *existing;
-                        *existing = rec;
-                        return Ok(Some(prev));
+                        let existing_end = existing.va.saturating_add(existing.size);
+                        let merged_va = existing.va.min(rec.va);
+                        let merged_size = existing_end.max(end).saturating_sub(merged_va);
+                        let same_backing = existing.phys_backing.is_none()
+                            || existing.phys_backing == rec.phys_backing;
+                        if same_backing {
+                            let prev = *existing;
+                            *existing = DmaMapRecord {
+                                va: merged_va,
+                                size: merged_size,
+                                ..rec
+                            };
+                            return Ok(Some(prev));
+                        } else {
+                            // Distinct backings: demote `existing` in-place keeping its full span
+                            // and backing pin, and append `rec` in a separate pending slot so
+                            // neither untouched extents nor either backing pin can be leaked.
+                            existing.pending_cleanup = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -7897,7 +7916,51 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.engine
                 .unmap_space_checked(gpu_id, space_pdb, space_id, va, len, restore_sparse)
         } else {
-            self.engine.unmap_default_vram_checked(gpu_id, va, len)
+            self.engine
+                .unmap_default_vram_checked(gpu_id, va, len, restore_sparse)
+        }
+    }
+
+    #[inline(never)]
+    fn drain_pending_unmap_cleanup_at(&mut self, idx: usize) {
+        let Some(rec) = self.classes.dma_maps[idx] else {
+            return;
+        };
+        if !rec.pending_cleanup {
+            return;
+        }
+        let restore_sparse = rec.dma_sparse
+            && rec.client != 0
+            && rec.dma != 0
+            && matches!(
+                self.classes
+                    .memory
+                    .find(rec.client, rec.dma)
+                    .map(|m| m.backing),
+                Some(Backing::Virtual { sparse: true, .. })
+            );
+        let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
+            true
+        } else {
+            let st = self.unmap_range_for_space(
+                rec.gpu,
+                rec.space_pdb,
+                rec.space_id,
+                rec.va,
+                rec.size,
+                restore_sparse,
+            );
+            st == status::OK
+                || (self.engine.has_engine()
+                    && !self
+                        .engine
+                        .space_active(rec.gpu, rec.space_pdb, rec.space_id))
+        };
+        if can_release {
+            self.classes.dma_maps[idx] = None;
+            if let Some(b) = rec.phys_backing {
+                self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
+            }
         }
     }
 
@@ -7905,34 +7968,44 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     pub fn drain_pending_unmap_cleanups(&mut self) {
         let dtotal = self.classes.dma_maps.len();
         for idx in 0..dtotal {
+            self.drain_pending_unmap_cleanup_at(idx);
+        }
+    }
+
+    /// Retries any `pending_cleanup` DMA records overlapping `[va, va + size)` in the same space
+    /// before rejecting a fixed-VA map reuse; retains the record and backing pin if cleanup still
+    /// cannot be confirmed.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain_overlapping_pending_unmap_cleanups(
+        &mut self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) {
+        let Some(end) = va.checked_add(size) else {
+            return;
+        };
+        let dtotal = self.classes.dma_maps.len();
+        for idx in 0..dtotal {
             let Some(rec) = self.classes.dma_maps[idx] else {
                 continue;
             };
-            if !rec.pending_cleanup {
+            if !rec.pending_cleanup || rec.size == 0 {
                 continue;
             }
-            let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
-                true
-            } else {
-                let st = self.unmap_range_for_space(
-                    rec.gpu,
-                    rec.space_pdb,
-                    rec.space_id,
-                    rec.va,
-                    rec.size,
-                    false,
-                );
-                st == status::OK
-                    || (self.engine.has_engine()
-                        && !self
-                            .engine
-                            .space_active(rec.gpu, rec.space_pdb, rec.space_id))
-            };
-            if can_release {
-                self.classes.dma_maps[idx] = None;
-                if let Some(b) = rec.phys_backing {
-                    self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
-                }
+            let same_space = dma_record_matches_space(&rec, gpu, space_pdb, space_id)
+                || (rec.client != 0 && rec.client == client && rec.dma == dma);
+            if !same_space {
+                continue;
+            }
+            let rec_end = rec.va.saturating_add(rec.size);
+            if rec.va < end && rec_end > va {
+                self.drain_pending_unmap_cleanup_at(idx);
             }
         }
     }
@@ -8836,6 +8909,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .classes
             .channels
             .userd_released(object.client, object.handle);
+        // If this object is a sparse virtual DMA allocation being destroyed, clear its sparse
+        // restoration intent on any existing pending_cleanup records BEFORE draining so retries
+        // issue ordinary unmaps and handle recycling cannot falsely match a later allocation.
+        for slot in self.classes.dma_maps.iter_mut() {
+            if let Some(rec) = slot.as_mut() {
+                if rec.pending_cleanup && rec.client == object.client && rec.dma == object.handle {
+                    rec.client = 0;
+                    rec.dma = 0;
+                    rec.dma_sparse = false;
+                }
+            }
+        }
         self.drain_pending_unmap_cleanups();
         if let Some((gpu_id, prev_mask)) =
             self.remove_user_shared_data_poll(object.client, object.handle)
@@ -8895,11 +8980,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 } else {
                     self.classes.dma_maps[idx] = Some(DmaMapRecord {
-                        client: 0,
-                        dma: 0,
+                        client: if restore_sparse { rec.client } else { 0 },
+                        dma: if restore_sparse { rec.dma } else { 0 },
                         memory: 0,
                         resolved_mem: 0,
                         pending_cleanup: true,
+                        dma_sparse: restore_sparse,
                         ..rec
                     });
                 }

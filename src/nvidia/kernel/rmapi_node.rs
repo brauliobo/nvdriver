@@ -3818,6 +3818,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             crate::gsp_route::post(
                 &mut *node,
                 &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 escape,
                 top,
                 params,
@@ -4126,6 +4127,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             crate::gsp_route::post(
                 &mut *node,
                 &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 escape,
                 top,
                 block(params, params_length),

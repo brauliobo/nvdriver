@@ -123,6 +123,19 @@ impl<T> KernelVec<T> {
         true
     }
 
+    /// Ensures capacity for at least `additional` more elements beyond `self.len`.
+    /// Returns `false` if allocation fails or overflows.
+    #[inline(never)]
+    #[allow(dead_code)]
+    pub fn reserve(&mut self, additional: usize) -> bool {
+        while self.cap.saturating_sub(self.len) < additional {
+            if !self.reserve_one() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Appends `value` to the end of the slab, growing if needed, and returns its index.
     #[inline(never)]
     pub fn push(&mut self, value: T) -> Option<usize> {
