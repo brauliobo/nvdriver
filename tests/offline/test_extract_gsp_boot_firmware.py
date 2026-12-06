@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Offline unit tests for tools/extract_gsp_boot_firmware.py."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import zlib
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import extract_gsp_boot_firmware as extractor  # noqa: E402
+
+
+def _raw_deflate(payload: bytes) -> bytes:
+    comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    return comp.compress(payload) + comp.flush()
+
+
+def _make_bindata_pvt_elf64(chip_key: str) -> tuple[bytes, dict[int, bytes]]:
+    """Build an ET_REL ELF64 object using `g_bindata_pvt[]` + `.rela.data`."""
+    _chip_id, chip_upper = extractor.CHIPS[chip_key]
+    boot_chip = "TU102" if chip_key == "tu116" else chip_upper
+
+    payloads: list[tuple[int, str, bytes, bytes, int]] = []
+    for kind, archive, label in extractor.SECTION_SPECS:
+        target = boot_chip if archive == "GspRmBoot" else chip_upper
+        sym = f"kgspBinArchive{archive}_{target}_BINDATA_LABEL_{label}_data"
+        # SIG_DBG & patch scalars are stored uncompressed (`flags = 0x08` / `0`), while
+        # images and headers carry `BINDATA_FLAG_COMPRESSED = 0x01`.
+        uncompressed = label in ("SIG_DBG", "PATCH_LOC", "PATCH_META", "PATCH_SIG", "NUM_SIGS")
+        plain = bytes([(kind + i) & 0xff for i in range(64 if "SIG" in label else 16)])
+        if uncompressed:
+            stored = plain
+            flags = 0x08 if label == "SIG_DBG" else 0
+        else:
+            stored = _raw_deflate(plain)
+            flags = 0x01 | 0x08
+        payloads.append((kind, sym, plain, stored, flags))
+
+    bl_desc = struct.pack("<6I", 0xfd, 0, 0, 0x200, 0x200, 0x100)
+    bl_img = bytes(range(128))
+    # Keep compressed kind 31 on a direct-symbol relocation and put uncompressed
+    # kind 30 (with non-8-byte size padded in .rodata) last so STT_SECTION + addend
+    # relocation loss causes a metadata/length mismatch instead of silent fallback.
+    payloads.append(
+        (
+            31,
+            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_IMAGE_data",
+            bl_img,
+            _raw_deflate(bl_img),
+            0x01 | 0x08,
+        )
+    )
+    bl_desc_unaligned = bl_desc + b"\xaa\xbb\xcc"
+    payloads.append(
+        (
+            30,
+            "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_data",
+            bl_desc_unaligned,
+            bl_desc_unaligned,
+            0,
+        )
+    )
+
+    rodata = bytearray()
+    pvt = bytearray(24)  # index 0 dummy entry
+    sym_specs: list[tuple[str, int, int, int]] = []
+    relas: list[tuple[int, int, int]] = []
+
+    strtab = bytearray(b"\x00")
+    symtab = bytearray(24)  # STN_UNDEF
+    rodata_shndx = 1
+    pvt_shndx = 2
+
+    # First reserve all payload symbols in .rodata and record relocs into g_bindata_pvt[].
+    for idx, (_kind, sym, plain, stored, flags) in enumerate(payloads, start=1):
+        data_off = len(rodata)
+        # Pad array to 8-byte alignment to verify compressedSize truncation works.
+        padded = stored + b"\x00" * ((-len(stored)) & 7)
+        rodata.extend(padded)
+        sym_idx = len(symtab) // 24
+        name_off = len(strtab)
+        strtab.extend(sym.encode("ascii") + b"\x00")
+        symtab.extend(struct.pack("<IBBHQQ", name_off, 0, 0, rodata_shndx, data_off, len(padded)))
+        sym_specs.append((sym, data_off, len(padded), sym_idx))
+
+        pvt_entry_off = len(pvt)
+        pvt.extend(struct.pack("<IIQII", len(plain), len(stored), 0, flags, 0))
+        # R_X86_64_64 = 1, pData sits at +8 inside BINDATA_STORAGE_PVT.
+        relas.append((pvt_entry_off + 8, (sym_idx << 32) | 1, 0))
+
+    # Also test STT_SECTION + addend relocation style on the last payload!
+    sec_sym_idx = len(symtab) // 24
+    sec_name_off = len(strtab)
+    strtab.extend(b".rodata\x00")
+    symtab.extend(struct.pack("<IBBHQQ", sec_name_off, 3, 0, rodata_shndx, 0, 0))
+    last_off = sym_specs[-1][1]
+    last_r_off, _r_info, _r_add = relas[-1]
+    relas[-1] = (last_r_off, (sec_sym_idx << 32) | 1, last_off)
+
+    pvt_name_off = len(strtab)
+    strtab.extend(b"g_bindata_pvt\x00")
+    symtab.extend(struct.pack("<IBBHQQ", pvt_name_off, 0x11, 0, pvt_shndx, 0, len(pvt)))
+
+    rela_bytes = b"".join(struct.pack("<QQq", ro, ri, ra) for ro, ri, ra in relas)
+
+    shstrtab = bytearray(b"\x00")
+
+    def add_sh(s: str) -> int:
+        pos = len(shstrtab)
+        shstrtab.extend(s.encode("ascii") + b"\x00")
+        return pos
+
+    sh_rodata = add_sh(".rodata")
+    sh_pvt = add_sh(".data.rel.ro")
+    sh_rela = add_sh(".rela.data.rel.ro")
+    sh_symtab = add_sh(".symtab")
+    sh_strtab = add_sh(".strtab")
+    sh_shstrtab = add_sh(".shstrtab")
+
+    body = bytearray(64)
+    rodata_off = len(body)
+    body.extend(rodata)
+    pvt_off = len(body)
+    body.extend(pvt)
+    rela_off = len(body)
+    body.extend(rela_bytes)
+    symtab_off = len(body)
+    body.extend(symtab)
+    strtab_off = len(body)
+    body.extend(strtab)
+    shstrtab_off = len(body)
+    body.extend(shstrtab)
+    shoff = len(body)
+
+    def shdr(name: int, stype: int, off: int, size: int, link: int = 0, info: int = 0, entsz: int = 0) -> bytes:
+        return struct.pack("<IIQQQQIIQQ", name, stype, 0, 0, off, size, link, info, 1, entsz)
+
+    shdrs = [
+        shdr(0, 0, 0, 0),
+        shdr(sh_rodata, 1, rodata_off, len(rodata)),
+        shdr(sh_pvt, 1, pvt_off, len(pvt)),
+        shdr(sh_rela, 4, rela_off, len(rela_bytes), link=4, info=pvt_shndx, entsz=24),
+        shdr(sh_symtab, 2, symtab_off, len(symtab), link=5, entsz=24),
+        shdr(sh_strtab, 3, strtab_off, len(strtab)),
+        shdr(sh_shstrtab, 3, shstrtab_off, len(shstrtab)),
+    ]
+    for s in shdrs:
+        body.extend(s)
+
+    body[:64] = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1,
+        62,
+        1,
+        0,
+        0,
+        shoff,
+        0,
+        64,
+        0,
+        0,
+        64,
+        len(shdrs),
+        6,
+    )
+    expected = {kind: plain for kind, _sym, plain, _stored, _flags in payloads}
+    return bytes(body), expected
+
+
+class ExtractGspBootFirmwareTests(unittest.TestCase):
+    def test_rm_object_resolves_g_bindata_pvt_for_uncompressed_sig_dbg_and_compressed_images(self) -> None:
+        blob, expected = _make_bindata_pvt_elf64("ga102")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            obj = root / "nv-kernel.o_binary"
+            out = root / "ga102_boot.fw"
+            obj.write_bytes(blob)
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga102", "-o", str(out)]):
+                with redirect_stdout(buf):
+                    rc = extractor.main()
+            self.assertEqual(rc, 0)
+            pack = out.read_bytes()
+            magic, ver, chip_id, count, _flags = struct.unpack_from("<8sIIII", pack, 0)
+            self.assertEqual(magic, b"NVRSGB01")
+            self.assertEqual(ver, 1)
+            self.assertEqual(chip_id, 4)
+            self.assertEqual(count, len(expected))
+            self.assertEqual(pack[0x18:0x38], hashlib.sha256(blob).digest())
+            seen_kinds: set[int] = set()
+            for i in range(count):
+                kind, off, size, _rsv = struct.unpack_from("<IIII", pack, 0x38 + i * 16)
+                self.assertNotIn(kind, seen_kinds)
+                seen_kinds.add(kind)
+                self.assertEqual(pack[off : off + size], expected[kind])
+            self.assertEqual(seen_kinds, set(expected.keys()))
+            parsed_syms = extractor._parse_elf_symbols(blob)
+            self.assertIn(
+                "ksec2BinArchiveBlUcode_TU102_BINDATA_LABEL_UCODE_DESC_storage_pvt",
+                parsed_syms,
+            )
+
+    def test_truncated_elf64_section_table_exits_cleanly(self) -> None:
+        blob, _ = _make_bindata_pvt_elf64("ga102")
+        # Truncate partway through the section header table after a valid 64-byte ELF header.
+        truncated = blob[:-16]
+        with self.assertRaises(SystemExit) as ctx:
+            extractor._parse_elf_symbols(truncated)
+        self.assertIn("section header table", str(ctx.exception))
+
+    def test_explicit_rm_object_overrides_nv_rs_620_src_and_env_only_fallback_works(self) -> None:
+        blob, expected = _make_bindata_pvt_elf64("ga102")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            obj = root / "nv-kernel.o_binary"
+            out = root / "ga102_boot.fw"
+            obj.write_bytes(blob)
+            bogus_620 = str(root / "nonexistent-620-src")
+
+            # Explicit --rm-object must win even when NV_RS_620_SRC is set to a bad path.
+            buf = io.StringIO()
+            with mock.patch.dict(
+                "os.environ",
+                {"NV_RS_620_SRC": bogus_620, "NV_RS_ORIGINAL_BINARY": str(root / "unused")},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(obj), "--chip", "ga102", "-o", str(out)],
+                ):
+                    with redirect_stdout(buf):
+                        rc = extractor.main()
+            self.assertEqual(rc, 0)
+            pack = out.read_bytes()
+            self.assertEqual(pack[0x18:0x38], hashlib.sha256(blob).digest())
+
+            # Without explicit CLI flags, NV_RS_ORIGINAL_BINARY env-only mode still works.
+            out_env = root / "ga102_env_boot.fw"
+            buf2 = io.StringIO()
+            with mock.patch.dict(
+                "os.environ",
+                {"NV_RS_ORIGINAL_BINARY": str(obj)},
+                clear=False,
+            ):
+                with mock.patch.dict("os.environ", {}, clear=False) as env:
+                    env.pop("NV_RS_620_SRC", None)
+                    with mock.patch.object(
+                        sys,
+                        "argv",
+                        ["extract_gsp_boot_firmware.py", "--chip", "ga102", "-o", str(out_env)],
+                    ):
+                        with redirect_stdout(buf2):
+                            rc2 = extractor.main()
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out_env.read_bytes(), pack)
+            seen_kinds_env: set[int] = set()
+            for i in range(len(expected)):
+                kind, off, size, _rsv = struct.unpack_from("<IIII", pack, 0x38 + i * 16)
+                self.assertNotIn(kind, seen_kinds_env)
+                seen_kinds_env.add(kind)
+                self.assertEqual(pack[off : off + size], expected[kind])
+            self.assertEqual(seen_kinds_env, set(expected.keys()))
+
+
+if __name__ == "__main__":
+    unittest.main()
