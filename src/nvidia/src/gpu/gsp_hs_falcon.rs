@@ -604,10 +604,23 @@ fn reset_falcon_hw_common_ga102(
     let eng_reg = regs.reg_base + flcn_off::ENGINE;
     let eng = io.read32(eng_reg)?;
     io.write32(eng_reg, eng | 1)?;
+    let mut last_eng = eng;
     for _ in 0..10u32 {
-        let _ = io.read32(eng_reg)?;
+        match io.read32(eng_reg) {
+            Ok(v) => last_eng = v,
+            Err(err) => {
+                let _ = io.write32(eng_reg, last_eng & !1);
+                return Err(err);
+            }
+        }
     }
-    let eng2 = io.read32(eng_reg)?;
+    let eng2 = match io.read32(eng_reg) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = io.write32(eng_reg, last_eng & !1);
+            return Err(err);
+        }
+    };
     io.write32(eng_reg, eng2 & !1)?;
     for _ in 0..10u32 {
         let _ = io.read32(eng_reg)?;
@@ -882,8 +895,13 @@ pub fn execute_hs_falcon_ga102(
     io.write32(regs.reg_base + flcn_off::BOOTVEC, params.imem_va)?;
     io.write32(regs.reg_base + flcn_off::MAILBOX0, params.mailbox0_in)?;
     io.write32(regs.reg_base + flcn_off::MAILBOX1, params.mailbox1_in)?;
-    start_falcon_cpu_tu102(io, regs)?;
-    wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us)?;
+    let halt = start_falcon_cpu_tu102(io, regs)
+        .and_then(|()| wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us));
+    if let Err(err) = halt {
+        // Quiesce the core before the caller can release or reuse the image buffer.
+        let _ = reset_falcon_ga102(io, regs, params.max_poll_iters, &mut delay_us);
+        return Err(err);
+    }
 
     let mailbox0 = io.read32(regs.reg_base + flcn_off::MAILBOX0)?;
     let mailbox1 = io.read32(regs.reg_base + flcn_off::MAILBOX1)?;
@@ -1022,8 +1040,13 @@ pub fn handle_exec_hs_binary_ga102(
         flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
     )?;
     io.write32(gsp.reg_base + flcn_off::BOOTVEC, params.ucode_imem_va)?;
-    start_falcon_cpu_tu102(io, gsp)?;
-    wait_falcon_halt(io, gsp, 200_000, &mut delay_us)?;
+    let halt = start_falcon_cpu_tu102(io, gsp)
+        .and_then(|()| wait_falcon_halt(io, gsp, 200_000, &mut delay_us));
+    if let Err(err) = halt {
+        // Quiesce the core before the caller can release or reuse the image buffer.
+        let _ = reset_falcon_ga102(io, gsp, 200_000, &mut delay_us);
+        return Err(err);
+    }
 
     execute_core_resume_ga102(io, libos_args_dma, boot_app_version, delay_us)
 }
@@ -1041,6 +1064,9 @@ pub fn handle_exec_generic_bootloader_ga102(
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let gsp = FalconRegs::GA102_GSP;
+    if params.ctx_dma >= 8 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
     let target = match (params.addr_space, params.cpu_cache_attrib) {
         (2, _) => 0u32, // ADDR_FBMEM -> LOCAL_FB
         (1, 0) => 1u32, // ADDR_SYSMEM, CACHED -> COHERENT_SYSMEM
@@ -1053,6 +1079,9 @@ pub fn handle_exec_generic_bootloader_ga102(
         .map(|v| v & !0xff)
         .ok_or(NvStatus::INVALID_ARGUMENT)?;
     if bl_img.len() < bl_size as usize {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if bl_desc.bl_dmem_desc_load_off != 0 || bl_desc.bl_code_offset != 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
@@ -1083,7 +1112,9 @@ pub fn handle_exec_generic_bootloader_ga102(
         let hwcfg = io.read32(gsp.reg_base + flcn_off::HWCFG)?;
         let imem_size_blk = hwcfg & 0x1ff;
         let bl_blks = bl_size >> 8;
-        let imem_dst_blk = imem_size_blk.saturating_sub(bl_blks);
+        let imem_dst_blk = imem_size_blk
+            .checked_sub(bl_blks)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
         let virt_addr = bl_desc.bl_start_tag << 8;
         let imem_dst = imem_dst_blk << 8;
         io.write32(
@@ -1118,8 +1149,12 @@ pub fn handle_exec_generic_bootloader_ga102(
         // partially started core cannot issue DMA against the restored mapping.
         let safe_to_restore =
             !cpu_started || reset_falcon_ga102(io, gsp, 200_000, &mut delay_us).is_ok();
-        if safe_to_restore {
-            let _ = io.write32(transcfg_reg, saved_transcfg);
+        if safe_to_restore && let Err(restore_err) = io.write32(transcfg_reg, saved_transcfg) {
+            return Err(if restore_err == err {
+                NvStatus(0x40)
+            } else {
+                restore_err
+            });
         }
         return Err(err);
     }
@@ -1294,7 +1329,18 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
         let e = ucode_table + tbl_hdr_sz + i * entry_sz;
         let app_id = vbios[e];
         if app_id == 0x85 || app_id == 0x05 {
-            fwsec_desc_rel = Some(rd_u32_le(vbios, e + 2) as usize);
+            let rel = rd_u32_le(vbios, e + 2) as usize;
+            let Some(d) = expansion_rom_off.checked_add(rel) else {
+                continue;
+            };
+            if d.checked_add(44).is_none_or(|end| end > vbios.len()) {
+                continue;
+            }
+            let hdr = rd_u32_le(vbios, d);
+            if (hdr & 1) == 0 || ((hdr >> 8) & 0xff) != 3 || (hdr >> 16) < 44 {
+                continue;
+            }
+            fwsec_desc_rel = Some(rel);
             if app_id == 0x85 {
                 break;
             }
@@ -1374,10 +1420,11 @@ pub fn patch_fwsec_image(
 ) -> Result<(), NvStatus> {
     let imem_sz = desc.imem_load_size as usize;
     let dmem_sz = desc.dmem_load_size as usize;
-    if fwsec_img.len() < imem_sz + dmem_sz {
+    let img_end = imem_sz.checked_add(dmem_sz).ok_or(NvStatus(0x25))?;
+    if fwsec_img.len() < img_end {
         return Err(NvStatus(0x25));
     }
-    let dmem = &mut fwsec_img[imem_sz..imem_sz + dmem_sz];
+    let dmem = &mut fwsec_img[imem_sz..img_end];
 
     if fuse_ver >= 16 {
         return Err(NvStatus(0x5b));
@@ -1390,23 +1437,35 @@ pub fn patch_fwsec_image(
     if sig_idx >= usize::from(desc.sig_count) {
         return Err(NvStatus(0x5b));
     }
-    let src_sig_off = desc.sigs_offset + sig_idx * desc.sig_entry_size;
+    let sig_delta = sig_idx
+        .checked_mul(desc.sig_entry_size)
+        .ok_or(NvStatus(0x25))?;
+    let src_sig_off = desc
+        .sigs_offset
+        .checked_add(sig_delta)
+        .ok_or(NvStatus(0x25))?;
     let pkc_off = desc.pkc_data_offset as usize;
-    if pkc_off + desc.sig_entry_size > dmem.len() || src_sig_off + desc.sig_entry_size > vbios.len()
-    {
+    let pkc_end = pkc_off
+        .checked_add(desc.sig_entry_size)
+        .ok_or(NvStatus(0x25))?;
+    let src_end = src_sig_off
+        .checked_add(desc.sig_entry_size)
+        .ok_or(NvStatus(0x25))?;
+    if pkc_end > dmem.len() || src_end > vbios.len() {
         return Err(NvStatus(0x25));
     }
-    copy_bytes_novec(
-        &mut dmem[pkc_off..pkc_off + desc.sig_entry_size],
-        &vbios[src_sig_off..src_sig_off + desc.sig_entry_size],
-    );
+    copy_bytes_novec(&mut dmem[pkc_off..pkc_end], &vbios[src_sig_off..src_end]);
 
     let if_off = desc.interface_offset as usize;
-    if if_off + 4 > dmem.len() {
+    if if_off.checked_add(4).is_none_or(|end| end > dmem.len()) {
         return Err(NvStatus(0x37));
     }
     let count = usize::from(dmem[if_off + 3]);
-    if count < 2 || if_off + 4 + count * 8 > dmem.len() {
+    let if_end = if_off
+        .checked_add(4)
+        .and_then(|v| v.checked_add(count.checked_mul(8)?))
+        .ok_or(NvStatus(0x25))?;
+    if count < 2 || if_end > dmem.len() {
         return Err(NvStatus(0x25));
     }
     let mut dmap_off: Option<usize> = None;
@@ -1417,7 +1476,7 @@ pub fn patch_fwsec_image(
         }
     }
     let dmap = dmap_off.ok_or(NvStatus(0x37))?;
-    if dmap + 0x40 > dmem.len() {
+    if dmap.checked_add(0x40).is_none_or(|end| end > dmem.len()) {
         return Err(NvStatus(0x37));
     }
 
@@ -1426,11 +1485,20 @@ pub fn patch_fwsec_image(
     } else {
         (0x19u32, 0x18usize)
     };
-    wr_u32_le(dmem, dmap + 0x2c, init_cmd);
+    let init_cmd_off = dmap + 0x2c;
+    let init_cmd_end = init_cmd_off + 4;
     let cmd_off = rd_u32_le(dmem, dmap + 0x08) as usize;
-    if cmd_off + payload_bytes > dmem.len() {
+    let cmd_end = cmd_off.checked_add(payload_bytes).ok_or(NvStatus(0x37))?;
+    let overlaps = |a_start: usize, a_end: usize, b_start: usize, b_end: usize| {
+        a_start < b_end && b_start < a_end
+    };
+    if cmd_end > dmem.len()
+        || overlaps(cmd_off, cmd_end, init_cmd_off, init_cmd_end)
+        || overlaps(cmd_off, cmd_end, pkc_off, pkc_end)
+    {
         return Err(NvStatus(0x37));
     }
+    wr_u32_le(dmem, init_cmd_off, init_cmd);
     wr_u32_le(dmem, cmd_off, 1); // read_vbios.version = 1
     wr_u32_le(dmem, cmd_off + 0x04, 0x18); // read_vbios.size = 24
     wr_u32_le(dmem, cmd_off + 0x08, 0); // gfw_image_offset = 0
@@ -1968,5 +2036,294 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(io.writes.is_empty());
+    }
+
+    #[test]
+    fn reset_readback_error_deasserts_reset_bit() {
+        struct FailReadbackIo {
+            inner: MockFalconIo,
+            eng_reads: u32,
+        }
+        impl RegisterIo for FailReadbackIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::ENGINE {
+                    self.eng_reads += 1;
+                    if self.eng_reads == 4 {
+                        return Err(NvStatus(0x55));
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut inner = MockFalconIo::new();
+        inner.regs.insert(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG2,
+            flcn_off::HWCFG2_RESET_READY,
+        );
+        let mut io = FailReadbackIo {
+            inner,
+            eng_reads: 0,
+        };
+        assert_eq!(
+            reset_falcon_ga102(&mut io, FalconRegs::GA102_GSP, 16, |_| {}),
+            Err(NvStatus(0x55))
+        );
+        let eng_reg = FalconRegs::GA102_GSP.reg_base + flcn_off::ENGINE;
+        assert_eq!(io.inner.writes.last(), Some(&(eng_reg, 0)));
+    }
+
+    #[test]
+    fn hs_falcon_halt_timeout_quiesces_and_bl_validation_guards_hold() {
+        struct NeverHaltIo {
+            inner: MockFalconIo,
+            fail_restore_reg: Option<u32>,
+            started: bool,
+        }
+        impl RegisterIo for NeverHaltIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL
+                    || offset == FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL
+                {
+                    return Ok(0);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if (offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL
+                    || offset == FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL)
+                    && value == flcn_off::CPUCTL_STARTCPU
+                {
+                    self.started = true;
+                }
+                if self.started && self.fail_restore_reg == Some(offset) {
+                    return Err(NvStatus(0x55));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // 1. execute_hs_falcon_ga102 resets on halt timeout.
+        let hdr = BooterHeader {
+            os_code_offset: 0,
+            os_code_size: 0x100,
+            os_data_offset: 0x100,
+            os_data_size: 0x100,
+            num_apps: 0,
+            app_code_offset: 0,
+            app_code_size: 0,
+            app_data_offset: 0,
+            app_data_size: 0,
+        };
+        let meta = BooterPatchMeta {
+            fuse_ver: 0,
+            engine_id: 1,
+            ucode_id: 1,
+        };
+        let mut params = HsFalconExecParams::from_booter(0x1_0000_0000, &hdr, &meta, 0x110, 0, 0);
+        params.max_poll_iters = 4;
+        let mut io = NeverHaltIo {
+            inner: MockFalconIo::new(),
+            fail_restore_reg: None,
+            started: false,
+        };
+        assert_eq!(
+            execute_hs_falcon_ga102(&mut io, FalconRegs::GA102_SEC2, &params, |_| {}),
+            Err(NvStatus(0x65))
+        );
+        let start_idx = io
+            .inner
+            .writes
+            .iter()
+            .position(|&(r, v)| {
+                r == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL
+                    && v == flcn_off::CPUCTL_STARTCPU
+            })
+            .unwrap();
+        assert!(io.inner.writes[start_idx + 1..].iter().any(|&(r, v)| {
+            r == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE && (v & 1) != 0
+        }));
+
+        // 2. handle_exec_generic_bootloader_ga102 validates ctx_dma, offsets, IMEM fit, and restore error.
+        let mut bl_buf = [0u8; 112];
+        wr_u32_le(&mut bl_buf, 32, 4);
+        wr_u32_le(&mut bl_buf, 84, 84);
+        wr_u32_le(&mut bl_buf, 88, 2);
+        wr_u32_le(&mut bl_buf, 92, 1);
+        let mut bl_params = GspLoadExecGenericBootloaderParams::parse(&bl_buf).unwrap();
+        let bl_desc = GenericBlDesc {
+            bl_start_tag: 0xfd,
+            bl_dmem_desc_load_off: 0,
+            bl_code_offset: 0,
+            bl_code_size: 0x200,
+            bl_data_offset: 0x200,
+            bl_data_size: 0x100,
+        };
+        let bl_img = [0u8; 768];
+        let mut clean_io = MockFalconIo::new();
+        bl_params.ctx_dma = 9;
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut clean_io,
+                &bl_params,
+                &bl_desc,
+                &bl_img,
+                0,
+                1,
+                |_| {}
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(clean_io.writes.is_empty());
+
+        bl_params.ctx_dma = 4;
+        let mut nonzero_desc = bl_desc;
+        nonzero_desc.bl_code_offset = 0x10;
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut clean_io,
+                &bl_params,
+                &nonzero_desc,
+                &bl_img,
+                0,
+                1,
+                |_| {}
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(clean_io.writes.is_empty());
+
+        // IMEM too small (HWCFG reports 1 block, bootloader needs 2).
+        clean_io.regs.insert(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+            0x8000_0000,
+        );
+        clean_io
+            .regs
+            .insert(FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG, 1);
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut clean_io,
+                &bl_params,
+                &bl_desc,
+                &bl_img,
+                0,
+                1,
+                |_| {}
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Failed transcfg restore after halt timeout + quiesce reset must not mask restore failure.
+        let transcfg_reg = FalconRegs::GA102_GSP.fbif_base + bl_params.ctx_dma * 4;
+        let mut restore_inner = MockFalconIo::new();
+        restore_inner.regs.insert(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+            0x8000_0000,
+        );
+        restore_inner
+            .regs
+            .insert(FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG, 0x100);
+        restore_inner.regs.insert(transcfg_reg, 0x1234_0002);
+        let mut restore_io = NeverHaltIo {
+            inner: restore_inner,
+            fail_restore_reg: Some(transcfg_reg),
+            started: false,
+        };
+        assert_eq!(
+            handle_exec_generic_bootloader_ga102(
+                &mut restore_io,
+                &bl_params,
+                &bl_desc,
+                &bl_img,
+                0,
+                1,
+                |_| {}
+            ),
+            Err(NvStatus(0x55))
+        );
+    }
+
+    #[test]
+    fn fwsec_parse_skips_v2_and_patch_rejects_overflow_and_overlap() {
+        let mut vbios = vec![0u8; 0x3000];
+        vbios[0] = 0x55;
+        vbios[1] = 0xaa;
+        vbios[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+        vbios[0x40..0x44].copy_from_slice(b"PCIR");
+        vbios[0x4a..0x4c].copy_from_slice(&0x18u16.to_le_bytes());
+        vbios[0x50..0x52].copy_from_slice(&2u16.to_le_bytes());
+        vbios[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\0");
+        vbios[0x108] = 12;
+        vbios[0x109] = 6;
+        vbios[0x10a] = 1;
+        vbios[0x10c] = 0x70;
+        vbios[0x10e..0x110].copy_from_slice(&4u16.to_le_bytes());
+        vbios[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
+        wr_u32_le(&mut vbios, 0x200, 0x500);
+
+        vbios[0x400] = 0x55;
+        vbios[0x401] = 0xaa;
+        vbios[0x418..0x41a].copy_from_slice(&0x40u16.to_le_bytes());
+        vbios[0x440..0x444].copy_from_slice(b"PCIR");
+        vbios[0x44a..0x44c].copy_from_slice(&0x18u16.to_le_bytes());
+        vbios[0x450..0x452].copy_from_slice(&2u16.to_le_bytes());
+        vbios[0x454] = 0x03;
+
+        vbios[0x800] = 0x55;
+        vbios[0x801] = 0xaa;
+        vbios[0x818..0x81a].copy_from_slice(&0x40u16.to_le_bytes());
+        vbios[0x840..0x844].copy_from_slice(b"PCIR");
+        vbios[0x84a..0x84c].copy_from_slice(&0x18u16.to_le_bytes());
+        vbios[0x850..0x852].copy_from_slice(&20u16.to_le_bytes());
+        vbios[0x854] = 0xe0;
+        vbios[0x855] = 0x80;
+        // Two 0x85 entries: first is V2 (at 0x980), second is V3 (at 0xa00).
+        vbios[0x900] = 1;
+        vbios[0x901] = 6;
+        vbios[0x902] = 6;
+        vbios[0x903] = 2;
+        vbios[0x906] = 0x85;
+        wr_u32_le(&mut vbios, 0x908, 0x580);
+        vbios[0x90c] = 0x85;
+        wr_u32_le(&mut vbios, 0x90e, 0x600);
+        wr_u32_le(&mut vbios, 0x980, 1 | (2 << 8) | (44 << 16));
+
+        wr_u32_le(&mut vbios, 0xa00, 1 | (3 << 8) | ((44 + 384) << 16));
+        wr_u32_le(&mut vbios, 0xa04, 0x600);
+        wr_u32_le(&mut vbios, 0xa08, 0x40);
+        wr_u32_le(&mut vbios, 0xa0c, 0x200);
+        wr_u32_le(&mut vbios, 0xa14, 0x200);
+        wr_u32_le(&mut vbios, 0xa20, 0x400);
+        vbios[0xa24..0xa26].copy_from_slice(&1u16.to_le_bytes());
+        vbios[0xa26] = 2;
+        vbios[0xa27] = 1;
+        vbios[0xa28..0xa2a].copy_from_slice(&0x0002u16.to_le_bytes());
+
+        let img_off = 0xa00 + 44 + 384;
+        let dmem_off = img_off + 0x200;
+        vbios[dmem_off + 0x203] = 2;
+        wr_u32_le(&mut vbios, dmem_off + 0x204, 4);
+        wr_u32_le(&mut vbios, dmem_off + 0x208, 0x240);
+        // Set cmd_off = 0x26c so payload overlaps init_cmd at dmap + 0x2c = 0x26c.
+        wr_u32_le(&mut vbios, dmem_off + 0x248, 0x26c);
+
+        let desc = parse_fwsec_from_vbios(&vbios).unwrap();
+        assert_eq!(desc.desc_offset, 0xa00);
+
+        let mut img = vbios[desc.image_offset..desc.image_offset + desc.image_size].to_vec();
+        assert_eq!(
+            patch_fwsec_frts_image(&mut img, &vbios, &desc, 1, 0x2_ffe0_0000, 0x10_0000),
+            Err(NvStatus(0x37))
+        );
+
+        let mut bad_desc = desc;
+        bad_desc.sigs_offset = usize::MAX;
+        assert_eq!(
+            patch_fwsec_frts_image(&mut img, &vbios, &bad_desc, 1, 0x2_ffe0_0000, 0x10_0000),
+            Err(NvStatus(0x25))
+        );
     }
 }
