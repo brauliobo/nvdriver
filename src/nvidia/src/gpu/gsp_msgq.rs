@@ -23,7 +23,7 @@ use crate::gpu::gsp_rpc::{
     RpcHeader, MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MAGIC_SEEN, MCTP_MSG_HEADER_VENDOR_ID_NV,
     MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI,
     NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_HEAD_0, NV_PGSP_MSGQ_TAIL_0,
-    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES, RPC_MAX_LENGTH,
 };
 use crate::gpu::gsp_sequencer::opcode;
 use crate::gpu::nvkv::{GmcApiHeader, GMCAPI_HEADER_BYTES};
@@ -521,6 +521,10 @@ impl SysmemGspQueue {
 
     /// Initializes `cmdq`'s 32-byte `msgqTxHeader` v2.0 in `shared_mem` and writes
     /// `NV_PGSP_QUEUE_HEAD(0) = 0`, matching `msgqTxCreate` (`msgq.c:80`).
+    ///
+    /// Performs the device head reset MMIO write before committing zeroed host state or clearing
+    /// quarantine flags so a failed reset leaves `tx_broken`, `rx_broken`, cursors, and stale-reply
+    /// tracking unchanged.
     pub fn init_cmdq_620(
         &mut self,
         shared_mem: &mut [u8],
@@ -529,6 +533,7 @@ impl SysmemGspQueue {
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES_620 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        io.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
         zero_bytes_novec(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
         // `msgqTxHeader` v2.0 (`msgq_priv.h:82`):
         //   +0x00: u16 versionMajor = 2
@@ -556,7 +561,6 @@ impl SysmemGspQueue {
         self.tx_broken = false;
         self.rx_broken = false;
         self.reset_stale_replies();
-        io.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
         Ok(())
     }
 
@@ -828,6 +832,8 @@ impl SysmemGspQueue {
 
         let new_head = self.tx_write_ptr.wrapping_add(n_elements);
         if let Err(err) = io.write32(NV_PGSP_QUEUE_HEAD_0, new_head) {
+            // Quarantine TX and conservatively report `published = true` because the head write
+            // may have reached the device before returning an error.
             self.tx_broken = true;
             return Err((err, true));
         }
@@ -970,6 +976,12 @@ impl SysmemGspQueue {
     }
 
     /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`) with exact-range DMA syncs.
+    ///
+    /// On error returns `(status, published)` where `published == true` means fragment 0 was or
+    /// may have been published to the queue (conservatively including an uncertain fragment-0
+    /// head-write failure). `published == false` means fragment 0 was not published, but does not
+    /// guarantee TX remains usable: a pad-only head-write failure returns `false` while still
+    /// quarantining TX (`tx_broken = true`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn send_rpc_fragmented_620_ranged(
@@ -1046,8 +1058,13 @@ impl SysmemGspQueue {
     }
 
     /// Sends an arbitrarily sized R620 `NVDM_TYPE_RM_RPC` (`0x25`), fragmenting with
-    /// `CONTINUATION_RECORD` (`0x47`) whenever payload exceeds `max_rpc_bytes`, and reports
-    /// `(status, published)` on error so callers know if fragment 0 already reached the queue.
+    /// `CONTINUATION_RECORD` (`0x47`) whenever payload exceeds `max_rpc_bytes`.
+    ///
+    /// On error returns `(status, published)` where `published == true` means fragment 0 was or
+    /// may have been published to the queue (conservatively including an uncertain fragment-0
+    /// head-write failure). `published == false` means fragment 0 was not published, but does not
+    /// guarantee TX remains usable: a pad-only head-write failure returns `false` while still
+    /// quarantining TX (`tx_broken = true`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn send_rpc_fragmented_620_tracked(
@@ -1581,6 +1598,28 @@ impl SysmemGspQueue {
             self.rx_broken = true;
             return Err(NvStatus(0x2f));
         };
+        // Validate the fixed R580 RPC header and declared length consistency from the first page
+        // before checking scratch capacity so malformed multi-page headers fail closed immediately
+        // instead of returning a retryable `NV_ERR_BUFFER_TOO_SMALL`.
+        let Ok(rpc_hdr) = RpcHeader::decode(
+            &shared_mem[first_off + MSG_ELEM_HEADER_BYTES
+                ..first_off + MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES],
+        ) else {
+            self.rx_broken = true;
+            return Err(NvStatus(0x2f));
+        };
+        let rpc_len = rpc_hdr.length as usize;
+        let Some(total) = MSG_ELEM_HEADER_BYTES.checked_add(rpc_len) else {
+            self.rx_broken = true;
+            return Err(NvStatus(0x2f));
+        };
+        if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len)
+            || total > frame_bytes
+            || total.div_ceil(MSG_PAGE_BYTES) as u32 != elem_count
+        {
+            self.rx_broken = true;
+            return Err(NvStatus(0x2f));
+        }
         if frame_bytes > scratch.len() {
             return Err(NV_ERR_BUFFER_TOO_SMALL);
         }
@@ -3756,17 +3795,26 @@ mod tests {
             (b"GPU-00112233-4455-6677-8899-aabbccddeeffX", 41),
             (ascii, 257),
         ];
+        let sentinel = GspStaticInfo {
+            gpu_uuid: [0x5a; 16],
+            gpu_name: [0x6b; 64],
+            gpu_short_name: [0x7c; 64],
+            chip_sub_rev: 0x3d,
+            internal_client: 0xdead_beef,
+            internal_subdevice: 0xcafe_babe,
+        };
+        assert_ne!(sentinel, parsed_bin);
         for &(bytes, len) in bad_cases {
             let mut bad = make_base();
             wr_u32_le(&mut bad, gid_off + 8, len);
             let copy_n = bytes.len().min(256);
             bad[gid_off + 12..gid_off + 12 + copy_n].copy_from_slice(&bytes[..copy_n]);
-            let mut out = parsed_bin;
+            let mut out = sentinel;
             assert!(
                 !GspStaticInfo::parse_into(&bad, &mut out),
                 "malformed GID len={len} must fail"
             );
-            assert_eq!(out, parsed_bin);
+            assert_eq!(out, sentinel);
         }
     }
 
@@ -4308,5 +4356,221 @@ mod tests {
         assert!(q580.rx_broken);
         assert_eq!(q580.try_link_statq(&shared580), Err(NvStatus(0x2f)));
         assert!(q580.rx_broken);
+    }
+
+    #[test]
+    fn init_cmdq_620_reset_failure_preserves_quarantine_and_state() {
+        struct FailResetIo {
+            cmd_head: u32,
+            cmd_tail: u32,
+            fail_head_write: bool,
+            head_write_attempts: usize,
+        }
+        impl RegisterIo for FailResetIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGSP_QUEUE_HEAD_0 => Ok(self.cmd_head),
+                    NV_PGSP_CMDQ_TAIL_0 => Ok(self.cmd_tail),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_PGSP_QUEUE_HEAD_0 {
+                    self.head_write_attempts += 1;
+                    if self.fail_head_write {
+                        return Err(NvStatus(0x40));
+                    }
+                    self.cmd_head = value;
+                }
+                Ok(())
+            }
+        }
+
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = vec![0u8; GSP_QUEUE_ELEM_SIZE_MAX_620];
+        let mut io = FailResetIo {
+            cmd_head: 0,
+            cmd_tail: 0,
+            fail_head_write: false,
+            head_write_attempts: 0,
+        };
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+
+        // Publish one frame into slot 0 (device head=1, tail=0), then fail the next TX head write
+        // so TX is quarantined with unread slot 0 still live on the device.
+        q.send_nvdm_620(
+            &mut shared,
+            &mut scratch,
+            &mut io,
+            NVDM_TYPE_RM_RPC,
+            &[0xaa; 16],
+            || {},
+        )
+        .unwrap();
+        assert_eq!(q.tx_write_ptr, 1);
+        assert_eq!(io.cmd_head, 1);
+        assert_eq!(io.cmd_tail, 0);
+
+        let slot0_off = q.cmdq_off + MSGQ_ENTRY_OFF;
+        let slot0_snapshot = shared[slot0_off..slot0_off + 64].to_vec();
+
+        io.fail_head_write = true;
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[0xbb; 16],
+                || {},
+            ),
+            Err(NvStatus(0x40))
+        );
+        assert!(q.tx_broken);
+
+        // Set non-zero auxiliary state and a stale reply record to verify none of them are wiped.
+        q.rx_broken = true;
+        q.tx_read_ptr = 0;
+        q.rx_write_ptr = 5;
+        q.rx_read_ptr = 3;
+        q.tx_seq = 9;
+        q.rx_seq = 11;
+        q.gmc_seq = 13;
+        q.statq_linked = true;
+        q.record_stale_request(0x4c, 7, 8, true);
+        let state_before = q;
+
+        // Failed init_cmdq_620 must keep the queue quarantined and all cursors/stale state intact.
+        assert_eq!(q.init_cmdq_620(&mut shared, &mut io), Err(NvStatus(0x40)));
+        assert_eq!(q, state_before);
+        assert!(q.tx_broken);
+        assert!(q.rx_broken);
+        assert_eq!(q.tx_write_ptr, 1);
+        assert_eq!(q.tx_read_ptr, 0);
+        assert_eq!(shared[slot0_off..slot0_off + 64], slot0_snapshot);
+
+        // Even if MMIO recovers, sending must still fail closed without overwriting unread slot 0.
+        io.fail_head_write = false;
+        let attempts_before = io.head_write_attempts;
+        assert_eq!(
+            q.send_nvdm_620(
+                &mut shared,
+                &mut scratch,
+                &mut io,
+                NVDM_TYPE_RM_RPC,
+                &[0xcc; 16],
+                || {},
+            ),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(io.head_write_attempts, attempts_before);
+        assert_eq!(shared[slot0_off..slot0_off + 64], slot0_snapshot);
+
+        // Once the device head reset write succeeds, state is zeroed and quarantine is cleared.
+        q.init_cmdq_620(&mut shared, &mut io).unwrap();
+        assert_eq!(io.cmd_head, 0);
+        assert!(!q.tx_broken);
+        assert!(!q.rx_broken);
+        assert_eq!(q.tx_write_ptr, 0);
+        assert_eq!(q.tx_read_ptr, 0);
+        assert_eq!(q.rx_write_ptr, 0);
+        assert_eq!(q.rx_read_ptr, 0);
+        assert_eq!(q.tx_seq, 0);
+        assert_eq!(q.rx_seq, 0);
+        assert_eq!(q.gmc_seq, 0);
+        assert!(!q.statq_linked);
+        assert!(!q.consume_stale_reply(&RpcHeader::request(func::CONTINUATION_RECORD, 0, 8, 0), 0));
+    }
+
+    #[test]
+    fn recv_one_580_malformed_multi_page_header_fails_closed_before_scratch_check() {
+        let setup_queue = || {
+            let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
+            let mut q = SysmemGspQueue::new();
+            q.init_cmdq(&mut shared).unwrap();
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET, 0);
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 2); // 2 pending pages
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
+            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+            assert_eq!(q.try_link_statq(&shared), Ok(true));
+            (shared, q)
+        };
+
+        let payload = vec![0x5cu8; MSG_PAGE_BYTES + 128];
+        let rpc = RpcHeader::request(0x4c, payload.len() as u32, 7, 0);
+        let mut packed = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let (total_len, elem_count) = pack_message(&mut packed, 7, &rpc, &payload).unwrap();
+        assert_eq!(elem_count, 2);
+
+        // 1. 2-page pending frame with bad RPC signature + 1-page scratch fails closed immediately
+        //    with NvStatus(0x2f) and rx_broken=true instead of NV_ERR_BUFFER_TOO_SMALL.
+        let (mut shared_bad_sig, mut q_bad_sig) = setup_queue();
+        let stat0 = q_bad_sig.statq_off + q_bad_sig.statq_entry_off;
+        shared_bad_sig[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
+        // Corrupt RpcHeader.signature (+0x30 + 0x04 = +0x34).
+        wr_u32_le(
+            &mut shared_bad_sig,
+            stat0 + MSG_ELEM_HEADER_BYTES + 4,
+            0xdead_beef,
+        );
+        let mut one_page = vec![0u8; MSG_PAGE_BYTES];
+        assert_eq!(
+            q_bad_sig.recv_one_580(&mut shared_bad_sig, &mut one_page, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert!(q_bad_sig.rx_broken);
+        assert_eq!(q_bad_sig.rx_read_ptr, 0);
+        // Quarantined RX must also block subsequent sends.
+        let mut tx_scratch = vec![0u8; MSG_PAGE_BYTES];
+        assert_eq!(
+            q_bad_sig.send_one_580_tracked(
+                &mut shared_bad_sig,
+                &mut tx_scratch,
+                0x4c,
+                &[1; 8],
+                0,
+                || Ok(()),
+                || {},
+            ),
+            Err((NvStatus(0x40), false))
+        );
+
+        // 2. 2-page pending frame whose declared RpcHeader.length only spans 1 page (inconsistent
+        //    with elem_count=2) + 1-page scratch also fails closed immediately.
+        let (mut shared_bad_len, mut q_bad_len) = setup_queue();
+        shared_bad_len[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
+        wr_u32_le(
+            &mut shared_bad_len,
+            stat0 + MSG_ELEM_HEADER_BYTES + 8,
+            RPC_HEADER_BYTES as u32,
+        );
+        assert_eq!(
+            q_bad_len.recv_one_580(&mut shared_bad_len, &mut one_page, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert!(q_bad_len.rx_broken);
+        assert_eq!(q_bad_len.rx_read_ptr, 0);
+
+        // 3. Valid 2-page header with corrupted second-page payload remains retryable on 1-page
+        //    scratch and fails full-frame checksum verification once copied into 2-page scratch.
+        let (mut shared_bad_csum, mut q_bad_csum) = setup_queue();
+        shared_bad_csum[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
+        shared_bad_csum[stat0 + MSG_PAGE_BYTES + 16] ^= 0xff;
+        assert_eq!(
+            q_bad_csum.recv_one_580(&mut shared_bad_csum, &mut one_page, || {}, |_| {}),
+            Err(NV_ERR_BUFFER_TOO_SMALL)
+        );
+        assert!(!q_bad_csum.rx_broken);
+        let mut two_pages = vec![0u8; 2 * MSG_PAGE_BYTES];
+        assert_eq!(
+            q_bad_csum.recv_one_580(&mut shared_bad_csum, &mut two_pages, || {}, |_| {}),
+            Err(NvStatus(0x2f))
+        );
+        assert!(q_bad_csum.rx_broken);
     }
 }
