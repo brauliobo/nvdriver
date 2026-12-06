@@ -1683,6 +1683,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(map_len_aligned) = map_len.div_ceil(0x1000).checked_mul(0x1000) else {
             return status::INVALID_ARGUMENT;
         };
+        if map_len_aligned != 0
+            && !matches!(
+                backing,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            )
+        {
+            return status::INVALID_ARGUMENT;
+        }
         let map_len_for_va = map_len_aligned.max(0x1000);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
@@ -1794,13 +1802,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         if map_len_aligned != 0 {
-            if !matches!(
-                backing,
-                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
-            ) {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
             self.retry_overlapping_pending_dma_cleanups(
                 os,
                 engine,

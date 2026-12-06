@@ -16350,8 +16350,11 @@ mod pr10_tests {
             "independent SplitVAS root must not be blocked by dev2's QuarantinedVirtual extent"
         );
 
-        // 3. PRRT_kwDOV-kH5s7AXRYB: Nonempty DMA_MAP with unsupported backing (Backing::Virtual)
-        //    must return INVALID_ARGUMENT before reserving DMA VA or pinning an export slot.
+        // 3. PRRT_kwDOV-kH5s7AXRYB & PRRT_kwDOV-kH5s7AXq0D: Nonempty DMA_MAP with unsupported
+        //    backing (Backing::Virtual) must return INVALID_ARGUMENT BEFORE attempting either
+        //    fixed or dynamic VA reservation (and without pinning an export slot). Using a
+        //    fixed VA that collides with an existing VA-table entry (where reservation would fail
+        //    with NO_MEMORY) distinguishes early rejection from reserve-then-rollback.
         let before_va_count = node.classes.memory.dma_mappings.iter().flatten().count();
         let before_pin_count = node.classes.memory.export_pin_count();
         let mut bad_map = [0u8; 0x40];
@@ -16360,6 +16363,24 @@ mod pr10_tests {
         bad_map[8..12].copy_from_slice(&0x70d2u32.to_le_bytes());
         bad_map[12..16].copy_from_slice(&0x50d1u32.to_le_bytes()); // Backing::Virtual
         bad_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        bad_map[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+        bad_map[0x30..0x38].copy_from_slice(&mapped_va.to_le_bytes()); // already occupied VA!
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut bad_map,
+                &mut []
+            ),
+            status::INVALID_ARGUMENT.0,
+            "unsupported Backing::Virtual at an occupied fixed VA must return INVALID_ARGUMENT before VA reservation (not NO_MEMORY)"
+        );
+        // Also verify dynamic path rejects before reserving or leaking an export pin.
+        bad_map[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+        bad_map[0x30..0x38].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(
             run_escape(
                 &mut node,
@@ -16375,12 +16396,116 @@ mod pr10_tests {
         assert_eq!(
             node.classes.memory.dma_mappings.iter().flatten().count(),
             before_va_count,
-            "rejected Virtual-backing DMA_MAP must roll back VA-table slot"
+            "rejected Virtual-backing DMA_MAP must leave VA table untouched"
         );
         assert_eq!(
             node.classes.memory.export_pin_count(),
             before_pin_count,
             "rejected Virtual-backing DMA_MAP must not leak an export pin"
+        );
+
+        // 5. PRRT_kwDOV-kH5s7AXqz9: An unbound explicit 0x90f1 VA space (`space_pdb == 0`)
+        //    must NOT inherit native-default (`space_pdb == 0`) DMA reservations during fixed
+        //    0x50a0 allocation, while native-default overlap rejection stays intact.
+        let (st, dev_nat_check) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut nat_70_p = [0u8; 24];
+        nat_70_p[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_nat_check,
+                0x70f1,
+                0x70,
+                &mut nat_70_p
+            ),
+            0
+        );
+        let nat_va = 0x2_4000_0000u64;
+        let mut nat_map = [0u8; 0x40];
+        nat_map[0..4].copy_from_slice(&cl.to_le_bytes());
+        nat_map[4..8].copy_from_slice(&dev_nat_check.to_le_bytes());
+        nat_map[8..12].copy_from_slice(&0x70f1u32.to_le_bytes());
+        nat_map[12..16].copy_from_slice(&0x3ed1u32.to_le_bytes());
+        nat_map[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        nat_map[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+        nat_map[0x30..0x38].copy_from_slice(&nat_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut nat_map,
+                &mut []
+            ),
+            0
+        );
+        // Native default fixed 0x50a0 at nat_va must still be blocked by the native DMA map.
+        let mut nat_res = [0u8; memory::PARAMS];
+        nat_res[0..4].copy_from_slice(&1u32.to_le_bytes());
+        nat_res[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        nat_res[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        nat_res[80..88].copy_from_slice(&nat_va.to_le_bytes());
+        assert_ne!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_nat_check,
+                0x50f1,
+                memory::CLASS_VIRTUAL,
+                &mut nat_res
+            ),
+            0,
+            "native default 0x50a0 reservation must still reject overlap with native DMA map"
+        );
+        // Unbound explicit 0x90f1 VA space (pdb == 0) must succeed at nat_va.
+        let mut unbound_vas_p = [0u8; 56];
+        unbound_vas_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        unbound_vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_nat_check,
+                0x90f9,
+                0x90f1,
+                &mut unbound_vas_p
+            ),
+            0
+        );
+        let mut unbound_res = [0u8; memory::PARAMS];
+        unbound_res[0..4].copy_from_slice(&1u32.to_le_bytes());
+        unbound_res[8..12]
+            .copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        unbound_res[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        unbound_res[80..88].copy_from_slice(&nat_va.to_le_bytes());
+        unbound_res[108..112].copy_from_slice(&0x90f9u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_nat_check,
+                0x50f2,
+                memory::CLASS_VIRTUAL,
+                &mut unbound_res
+            ),
+            0,
+            "unbound explicit 0x90f1 VA space must not inherit native-default DMA reservations"
         );
 
         // 4. PRRT_kwDOV-kH5s7AXRYG: RM_ALLOC_CONTEXT_DMA2 promoting a 0x70 handle bound to an

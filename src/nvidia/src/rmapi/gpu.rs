@@ -5171,7 +5171,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if rec.size == 0 {
                         continue;
                     }
-                    let same_space = dma_record_matches_space(rec, gpu, space_pdb, t_sid)
+                    let same_space = (hw_space.is_some()
+                        && dma_record_matches_space(rec, gpu, space_pdb, t_sid))
                         || (rec.client == client && rec.dma == dma);
                     if same_space
                         && !push(memory::Extent {
@@ -7526,6 +7527,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 )
             },
             |push| {
+                // Unbound explicit VA spaces (`target_explicit_new && target_space_pdb == 0`) do
+                // not share the native default root (`space_pdb == 0`); skip native `dma_maps`
+                // records so occupancy agrees with `hw_root_matches`.
+                if target_hw_space.is_none() {
+                    return true;
+                }
                 for rec in dma_maps.iter().flatten() {
                     if dma_record_matches_space(
                         rec,
