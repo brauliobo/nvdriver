@@ -65,7 +65,7 @@ case "$MODE" in
         # When nvidia_rs registered major 195 directly (stock nvidia.ko unloaded),
         # /dev/nvidiactl (195:255) and /dev/nvidia0 (195:0) already route to nvidia_rs;
         # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
-        if grep -qE '^\s*195\s+nvidiactl$' /proc/devices 2>/dev/null; then
+        if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null; then
             if [ -L /dev/nvidiactl ] || [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
                 if mountpoint -q /dev/nvidiactl 2>/dev/null; then
                     umount /dev/nvidiactl
@@ -76,8 +76,8 @@ case "$MODE" in
         else
             bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
         fi
-        if grep -qE '^\s*195\s+nvidiactl$' /proc/devices 2>/dev/null &&
-           grep -qE '^\s*195\s+nvidia$' /proc/devices 2>/dev/null; then
+        if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null &&
+           grep -qE '^\s*195\s+(nvidia-gpu|nvidia)$' /proc/devices 2>/dev/null; then
             for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
                 [ -c "$src" ] || continue
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
