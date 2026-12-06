@@ -2258,6 +2258,76 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+/// Exposes the usable VRAM range below WPR2 (and effective total VRAM after `vram_limit_mb`
+/// clamping) to `ControlNode` after GSP-RM boot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_gsp_video_region(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    vram_total_bytes: u64,
+) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() || last <= base {
+            return;
+        }
+        let node = &mut *node_ptr;
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            if vram_total_bytes != 0 {
+                facts.vram_total_bytes = vram_total_bytes;
+            }
+        }
+    }
+}
+
+/// Populates a GPU's board-specific FB topology in `ControlNode` after GSP-RM boot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_gpu_gsp_fb_topology_by_id(
+    gpu_id: u32,
+    topo: nv_rs_core::rmapi::gpu::FbTopology,
+) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        let node = &mut *node_ptr;
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.fb_topology = Some(topo);
+        }
+    }
+}
+
+/// Populates a GPU's UUID and marketing name in `ControlNode` after GSP-RM static config arrives.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_gpu_gsp_static_info_by_id(gpu_id: u32, uuid: [u8; 16], name: [u8; 64]) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (&mut *node_ptr).set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
+    }
+}
+
+/// Populates a GPU's short name and chip subrevision in `ControlNode` after GSP-RM static config arrives.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_gpu_gsp_extended_info_by_id(
+    gpu_id: u32,
+    short_name: [u8; 64],
+    subrevision: u8,
+) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (&mut *node_ptr).set_gpu_gsp_extended_info_by_id(gpu_id, short_name, subrevision);
+    }
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
@@ -4503,7 +4573,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
+            Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
+                    if let Some(uuid) = crate::gsp_bringup::static_info_uuid(gpu_id) {
+                        let name =
+                            crate::gsp_bringup::static_info_name(gpu_id).unwrap_or([0u8; 64]);
+                        (&mut *node).set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
+                    }
+                    if let Some(short_name) = crate::gsp_bringup::static_info_short_name(gpu_id) {
+                        let subrev =
+                            crate::gsp_bringup::static_info_subrevision(gpu_id).unwrap_or(0);
+                        (&mut *node).set_gpu_gsp_extended_info_by_id(gpu_id, short_name, subrev);
+                    }
+                }
+                0
+            }
             Err(error) => error,
         }
     }
@@ -4691,6 +4776,16 @@ fn auto_default_version_for_abi() -> &'static [u8] {
 pub extern "C" fn nv_rs_rmapi_set_strict_version_check(strict: bool) {
     let _ver_guard = VersionLockGuard::acquire();
     nv_rs_core::rmapi::client::set_strict_version_check(strict);
+}
+
+/// Copies the configured/active driver version string into `out` and returns its byte
+/// length without trailing NUL.
+pub(crate) fn configured_driver_version(out: &mut [u8; 64]) -> usize {
+    let _ver_guard = VersionLockGuard::acquire();
+    let n = nv_rs_core::rmapi::client::copy_driver_version(out);
+    let len = n.min(63);
+    out[len] = 0;
+    len
 }
 
 /// Copies the active global/auto driver version string (NUL-terminated) into `out` and
