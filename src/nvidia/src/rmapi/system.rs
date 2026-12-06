@@ -48,6 +48,8 @@ pub struct GpuTable {
     /// themselves never move: copying them is lowered to memcpy calls, which the kernel
     /// build of this crate cannot link.
     order: [u8; MAX_GPUS],
+    /// Short GPU name populated from GSP-RM static config (stored outside `Gpu` to keep `GpuFacts` compact).
+    short_names: [[u8; 64]; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -60,6 +62,7 @@ impl GpuTable {
         Self {
             gpus: [None; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
+            short_names: [[0; 64]; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -76,6 +79,11 @@ impl GpuTable {
         let position = self.len();
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
+        let mut i = 0usize;
+        while i < 64 {
+            self.short_names[slot][i] = core::hint::black_box(0);
+            i += 1;
+        }
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -91,6 +99,11 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
         self.gpus[slot] = None;
+        let mut i = 0usize;
+        while i < 64 {
+            self.short_names[slot][i] = core::hint::black_box(0);
+            i += 1;
+        }
         let position = self
             .order
             .iter()
@@ -297,6 +310,36 @@ impl GpuTable {
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .map(|gpu| gpu.card.fb_address)
             .filter(|&addr| addr != 0)
+    }
+
+    pub fn set_gpu_short_name(&mut self, gpu_id: u32, short_name: &[u8; 64]) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            let mut i = 0usize;
+            while i < 64 {
+                self.short_names[slot][i] = core::hint::black_box(short_name[i]);
+                i += 1;
+            }
+        }
+    }
+
+    pub fn gpu_short_name(&self, gpu_id: u32) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            let mut i = 0usize;
+            while i < 64 {
+                out[i] = core::hint::black_box(self.short_names[slot][i]);
+                i += 1;
+            }
+        }
+        out
     }
 }
 
