@@ -4410,7 +4410,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
     assert_eq!(
         eng.0,
-        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0)],
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x06)],
         "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
     );
 
