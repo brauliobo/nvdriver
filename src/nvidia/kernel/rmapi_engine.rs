@@ -913,15 +913,19 @@ impl LiveEngine {
         Ok(val)
     }
 
-    fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), NvStatus> {
-        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+    fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
+        let saved = self
+            .pci_read32_checked(PRAMIN_WIN_REG)
+            .map_err(|st| (st, false))?;
         if saved == u32::MAX {
-            return Err(status::INVALID_STATE);
+            return Err((status::INVALID_STATE, false));
         }
         let win_lo = (phys >> 16) as u32;
         let win_hi = ((phys + 4) >> 16) as u32;
+        let mut may_have_stored = false;
         let res = (|| {
             self.pci_write32_checked(PRAMIN_WIN_REG, win_lo)?;
+            may_have_stored = true;
             self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), val as u32)?;
             if win_hi != win_lo {
                 self.pci_write32_checked(PRAMIN_WIN_REG, win_hi)?;
@@ -929,8 +933,10 @@ impl LiveEngine {
             self.pci_write32_checked(PRAMIN_BASE + ((phys + 4) & 0xffff), (val >> 32) as u32)
         })();
         let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
-        res?;
-        restore
+        if let Err(st) = res {
+            return Err((st, may_have_stored));
+        }
+        restore.map_err(|st| (st, true))
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
@@ -1327,9 +1333,16 @@ impl LiveEngine {
                     self.vram_cursor = saved_cursor;
                     return Err(st);
                 }
-                // Once the parent PDE write is attempted, retain the child page unless
+                // Once the parent PDE write may have stored, retain the child page unless
                 // retirement is confirmed (do not roll back `vram_cursor`).
-                self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)?;
+                if let Err((st, may_have_stored)) =
+                    self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)
+                {
+                    if !may_have_stored {
+                        self.vram_cursor = saved_cursor;
+                    }
+                    return Err(st);
+                }
                 Ok(page)
             }
         };
@@ -1411,9 +1424,13 @@ impl LiveEngine {
                     return Err(status::NO_MEMORY);
                 }
                 let pte = default_space_sysmem_pte(phys, read_only, volatile);
-                if let Err(st) = self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte) {
-                    // Include the current page in rollback in case the low 32-bit write landed.
-                    self.rollback_default_map_prefix(va_base, written + 1, restore_sparse);
+                if let Err((st, may_have_stored)) =
+                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
+                {
+                    // Only include the current page in rollback if either 32-bit half may have
+                    // been stored; a failure before any store preserves an existing exact remap.
+                    let rollback_pages = written + u64::from(may_have_stored);
+                    self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
                     return Err(st);
                 }
                 written += 1;
@@ -1527,7 +1544,7 @@ impl LiveEngine {
             };
             if let Some(pte4k) = pte4k {
                 for i in 0..chunk {
-                    if let Err(st) =
+                    if let Err((st, _)) =
                         self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte)
                     {
                         let _ = self.flush_bus_checked();
@@ -1599,8 +1616,11 @@ impl LiveEngine {
             for i in 0..chunk {
                 let phys = vram_phys + (idx + i) * 0x1000;
                 let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
-                if let Err(st) = self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte) {
-                    self.rollback_default_map_prefix(va_base, written + 1, restore_sparse);
+                if let Err((st, may_have_stored)) =
+                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
+                {
+                    let rollback_pages = written + u64::from(may_have_stored);
+                    self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
                     return Err(st);
                 }
                 written += 1;

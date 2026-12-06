@@ -52,6 +52,9 @@ pub struct GpuTable {
     order: [u8; MAX_GPUS],
     /// Short GPU name populated from GSP-RM static config (stored outside `Gpu` to keep `GpuFacts` compact).
     short_names: [[u8; 64]; MAX_GPUS],
+    /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
+    /// the surviving handles' union mask without needing heap/slab allocation.
+    rusd_poll_dirty: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -65,6 +68,7 @@ impl GpuTable {
             gpus: [None; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
             short_names: [[0; 64]; MAX_GPUS],
+            rusd_poll_dirty: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -86,6 +90,7 @@ impl GpuTable {
             self.short_names[slot][i] = core::hint::black_box(0);
             i += 1;
         }
+        self.rusd_poll_dirty[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -106,6 +111,7 @@ impl GpuTable {
             self.short_names[slot][i] = core::hint::black_box(0);
             i += 1;
         }
+        self.rusd_poll_dirty[slot] = false;
         let position = self
             .order
             .iter()
@@ -355,6 +361,23 @@ impl GpuTable {
             }
         }
         out
+    }
+
+    pub fn rusd_poll_dirty(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.rusd_poll_dirty[slot])
+    }
+
+    pub fn set_rusd_poll_dirty(&mut self, gpu_id: u32, dirty: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.rusd_poll_dirty[slot] = dirty;
+        }
     }
 }
 

@@ -68,6 +68,9 @@ pub(crate) fn clear_pre_unmapped_dma() {
 }
 
 fn record_pre_unmapped_dma(gpu: u32, root: u64, space_id: u64, va: u64, size: u64) {
+    if root == 0 {
+        return;
+    }
     unsafe {
         let len = PRE_UNMAPPED_DMA_LEN;
         if len < PRE_UNMAPPED_DMA_CAP {
@@ -84,15 +87,18 @@ pub(crate) fn take_pre_unmapped_dma(
     va: u64,
     size: u64,
 ) -> bool {
+    if root == 0 {
+        return false;
+    }
     unsafe {
         let len = PRE_UNMAPPED_DMA_LEN;
         for i in 0..len {
             let (rgpu, rroot, rsid, rva, rsize) = PRE_UNMAPPED_DMA[i];
             if rgpu == gpu
+                && rroot == root
+                && rsid == space_id
                 && rva == va
                 && rsize == size
-                && (root == 0 || rroot == 0 || rroot == root)
-                && (space_id == 0 || rsid == 0 || rsid == space_id)
             {
                 PRE_UNMAPPED_DMA[i] = PRE_UNMAPPED_DMA[len - 1];
                 PRE_UNMAPPED_DMA_LEN = len - 1;
@@ -3345,10 +3351,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
             record_pre_unmapped_dma(gpu, root, space_id, va_aligned, effective_sz);
             None
         }
-        Ok(None) => {
-            record_pre_unmapped_dma(gpu, 0, space_id, va_aligned, effective_sz);
-            None
-        }
+        Ok(None) => None,
         Err((root_opt, _)) => {
             if let Some(root) = root_opt {
                 let _ = g.mem.fb_flush();
@@ -3974,22 +3977,31 @@ fn pre_free_virtual_sparse(
     } else {
         explicit_space
     };
-    let (root, space_id) = objs::vas_root_and_space_id(g, client, space)?;
+    let (root, vas_space_id) = objs::vas_root_and_space_id(g, client, space)?;
     let node_space_id = node
         .classes
         .resolve_space_id(client, explicit_space, raw_parent, handle);
-    if node.classes.has_other_sparse_virtual_ref(
-        client,
-        handle,
-        mem.gpu,
-        explicit_space,
-        root,
-        node_space_id,
-        range,
-        mem.duped,
-    ) {
+    if node
+        .classes
+        .has_other_sparse_virtual_ref(
+            client,
+            handle,
+            mem.gpu,
+            explicit_space,
+            root,
+            node_space_id,
+            range,
+            mem.duped,
+        )
+        .is_some()
+    {
         return None;
     }
+    let receipt_space_id = if vas_space_id != 0 {
+        vas_space_id
+    } else {
+        node_space_id
+    };
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
     let flush_ok = g.mem.fb_flush().is_ok();
@@ -3998,7 +4010,7 @@ fn pre_free_virtual_sparse(
         Some(ST_NO_MEMORY)
     } else {
         if flush_ok && tlb_ok {
-            record_pre_unmapped_dma(mem.gpu, root, space_id, range.base, len);
+            record_pre_unmapped_dma(mem.gpu, root, receipt_space_id, range.base, len);
         }
         None
     }
@@ -6185,21 +6197,32 @@ pub(crate) fn ga10x_unmap_root(
     }
     let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
-        let total_pages = size.div_ceil(0x1000);
-        const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-        let mut done = 0u64;
-        while done < total_pages {
-            let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-            let cur_va = va + (done << 12);
-            if g.mem
-                .unmap4k_range_opt(root, cur_va, chunk, restore_sparse)
-                .is_err()
-            {
+        if !restore_sparse {
+            // Final teardown/invalidation (including sparse reservation retirement when
+            // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
+            // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
+            if g.mem.unsparsify_range(root, va, size).is_err() {
                 let _ = g.mem.fb_flush();
                 let _ = g.mem.tlb_invalidate(root);
                 return Some(nv_rs_core::rmapi::status::NO_MEMORY);
             }
-            done += chunk;
+        } else {
+            let total_pages = size.div_ceil(0x1000);
+            const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
+            let mut done = 0u64;
+            while done < total_pages {
+                let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
+                let cur_va = va + (done << 12);
+                if g.mem
+                    .unmap4k_range_opt(root, cur_va, chunk, true)
+                    .is_err()
+                {
+                    let _ = g.mem.fb_flush();
+                    let _ = g.mem.tlb_invalidate(root);
+                    return Some(nv_rs_core::rmapi::status::NO_MEMORY);
+                }
+                done += chunk;
+            }
         }
         if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);

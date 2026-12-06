@@ -15678,4 +15678,379 @@ mod pr10_tests {
             va + sparse_len
         );
     }
+
+    #[test]
+    fn r9_pending_and_demoted_sparse_cleanup_retargets_to_surviving_dup() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1090u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(90, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        // 1. Allocate sparse 0x50a0 (0x50a1) and duplicate it to 0x50a2.
+        let va = 0x2_f000_0000u64;
+        let sparse_len = 0x20_0000u64;
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50a1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            0
+        );
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0x50a2u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&0x50a1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut []
+            ),
+            0
+        );
+
+        // 2. Map backing 0x3e61 at `va` and backing 0x3e62 at `va + 0x1_0000` through 0x50a1.
+        for (h_mem, off) in [(0x3e61u32, 0u64), (0x3e62u32, 0x1_0000u64)] {
+            let mut sp = [0u8; memory::PARAMS];
+            sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+            sp[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+            sp[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h_mem,
+                    memory::CLASS_SYSTEM,
+                    &mut sp
+                ),
+                0
+            );
+            let mut map_top = [0u8; 0x40];
+            map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            map_top[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
+            map_top[12..16].copy_from_slice(&h_mem.to_le_bytes());
+            map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            map_top[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+            map_top[0x30..0x38].copy_from_slice(&(va + off).to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    0x57,
+                    &mut map_top,
+                    &mut []
+                ),
+                0
+            );
+        }
+
+        // 3. Free backing 0x3e61 while unmap times out -> creates `pending_cleanup` on 0x50a1.
+        eng.fail_unmap = true;
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x3e61u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+
+        // 4. Free 0x50a1 while unmap is still failing and 0x50a2 survives:
+        //    - existing pending_cleanup for `va` must be retargeted to (cl, 0x50a2) with dma_sparse=true
+        //    - live mapping 0x3e62 at `va + 0x1_0000` demotes to pending_cleanup retargeted to (cl, 0x50a2)
+        free_top[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+
+        // Recover unmap and drain pending cleanups while 0x50a2 is still alive:
+        // BOTH ranges must be unmapped with `restore_sparse = true`!
+        eng.fail_unmap = false;
+        eng.unmap_sparse_log.clear();
+        free_top[8..12].copy_from_slice(&0x3e62u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.unmap_sparse_log
+                .contains(&(gpu_id, 0, va, 0x1_0000, true)),
+            "retargeted pending_cleanup must restore SPARSE_PTE while duplicate 0x50a2 survives; log={:?}",
+            eng.unmap_sparse_log
+        );
+        assert!(
+            eng.unmap_sparse_log
+                .contains(&(gpu_id, 0, va + 0x1_0000, 0x1_0000, true)),
+            "retargeted demoted cleanup must restore SPARSE_PTE while duplicate 0x50a2 survives; log={:?}",
+            eng.unmap_sparse_log
+        );
+
+        // 5. Finally free 0x50a2 (LAST sparse ref): must clear whole reservation with `restore_sparse = false`.
+        eng.unmap_sparse_log.clear();
+        free_top[8..12].copy_from_slice(&0x50a2u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.unmap_sparse_log
+                .contains(&(gpu_id, 0, va, sparse_len, false)),
+            "freeing the last surviving duplicate 0x50a2 must clear SPARSE_PTE with restore_sparse=false"
+        );
+    }
+
+    #[test]
+    fn r9_sibling_device_handle0_sparse_and_cross_client_orphan_quarantine_and_fb_info() {
+        use crate::rmapi::gpu::fb_info_v2_with_heap;
+
+        // 1. PRRT_kwDOV-kH5s7AWxnd: unbacked placeholder FB_GET_INFO_V2 indices return
+        //    INVALID_ARGUMENT, index 0x7 returns 0 (base behavior), and 0x8 returns ram_kib.
+        let bars = PciBars {
+            bar0: 0xde00_0000,
+            bar0_size: 0x100_0000,
+            bar1: 0x40_0000_0000,
+            bar1_size: 0x1000_0000,
+            bar2: 0x50_0000_0000,
+            bar2_size: 0x200_0000,
+        };
+        for bad_idx in [
+            0x0u32, 0x1, 0x2, 0x3, 0xc, 0xe, 0xf, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c,
+            0x2f, 0x31, 0x35, 0x37, 0x38, 0x39,
+        ] {
+            let mut fb_params = [0u8; 12];
+            fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+            fb_params[4..8].copy_from_slice(&bad_idx.to_le_bytes());
+            assert_eq!(
+                fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb_params),
+                status::INVALID_ARGUMENT,
+                "unbacked FB_GET_INFO index {bad_idx:#x} must return INVALID_ARGUMENT"
+            );
+        }
+        let mut fb_78 = [0u8; 20];
+        fb_78[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fb_78[4..8].copy_from_slice(&0x7u32.to_le_bytes());
+        fb_78[12..16].copy_from_slice(&0x8u32.to_le_bytes());
+        assert_eq!(
+            fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb_78),
+            status::OK
+        );
+        assert_eq!(u32::from_le_bytes(fb_78[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(fb_78[16..20].try_into().unwrap()),
+            (0x2_0000_0000u64 >> 10) as u32
+        );
+
+        // 2. PRRT_kwDOV-kH5s7AWxng: handle-0 sparse reservations on sibling Devices with distinct
+        //    default_space_ids are NOT aliases; freeing one must retire its sparse range.
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1091u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who1 = caller(91, false, 1);
+        let who2 = caller(92, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl1 = root(&mut node, &who1);
+        let mut dev_p1 = device_block(cl1);
+        dev_p1[48] = 0;
+        let (st, dev1) = alloc(&mut node, &who1, cl1, CLASS_DEVICE, &dev_p1);
+        assert_eq!(st, 0);
+        let (st, dev2) = alloc(&mut node, &who1, cl1, CLASS_DEVICE, &dev_p1);
+        assert_eq!(st, 0);
+        assert_ne!(
+            node.classes.device_default_space_id(cl1, dev1),
+            node.classes.device_default_space_id(cl1, dev2)
+        );
+
+        let va = 0x2_a000_0000u64;
+        let sparse_len = 0x20_0000u64;
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&va.to_le_bytes());
+        let mut virt_p2 = virt_p;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev1,
+                0x50c1,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                cl1,
+                dev2,
+                0x50c2,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p2
+            ),
+            0
+        );
+        eng.unmap_sparse_log.clear();
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev1.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x50c1u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.unmap_sparse_log
+                .contains(&(gpu_id, 0, va, sparse_len, false)),
+            "freeing handle-0 sparse reservation on dev1 must not be suppressed by sibling dev2"
+        );
+
+        // 3. PRRT_kwDOV-kH5s7AWxni: orphan created on native shared default root (space_pdb == 0)
+        //    must block fixed 0x50a0 reuse by a DIFFERENT client sharing that native root.
+        eng.fail_unmap = true;
+        node.classes.fail_dma_map_record = true;
+        free_top[4..8].copy_from_slice(&dev2.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x50c2u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        node.classes.fail_dma_map_record = false;
+        eng.fail_unmap = false;
+
+        let cl2 = root(&mut node, &who2);
+        let mut dev_p2 = device_block(cl2);
+        dev_p2[48] = 0;
+        let dev_c2 = 0x8002u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                cl2,
+                dev_c2,
+                CLASS_DEVICE,
+                &mut dev_p2,
+            ),
+            0
+        );
+        let mut cl2_virt = [0u8; memory::PARAMS];
+        cl2_virt[0..4].copy_from_slice(&1u32.to_le_bytes());
+        cl2_virt[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        cl2_virt[64..72].copy_from_slice(&sparse_len.to_le_bytes());
+        cl2_virt[80..88].copy_from_slice(&va.to_le_bytes());
+        assert_ne!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                dev_c2,
+                0x50c3,
+                memory::CLASS_VIRTUAL,
+                &mut cl2_virt
+            ),
+            0,
+            "second client on shared native default root must see quarantined orphan VA range"
+        );
+    }
 }

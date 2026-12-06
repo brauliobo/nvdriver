@@ -1207,7 +1207,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if matches!(
             object.backing,
-            Backing::Virtual { .. } | Backing::UserPages { .. }
+            Backing::Virtual { .. }
+                | Backing::QuarantinedVirtual { .. }
+                | Backing::UserPages { .. }
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -1934,6 +1936,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if rec.size == 0 {
             return Some(status::OK);
         }
+        // The reservation was made with the pre-binding `space_pdb`; once the root is applied
+        // `record_dma_map` cannot replace it in place, so release it first.
+        self.classes.cancel_dma_map(rec.client, rec.dma, rec.va);
         match self.classes.record_dma_map(rec) {
             Ok(Some(old)) => {
                 if let Some(old_backing) = old.phys_backing {
@@ -4617,7 +4622,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Backing::System { .. } => memory::CLASS_SYSTEM,
             Backing::Video { .. } => memory::CLASS_VIDEO,
             Backing::UserPages { .. } => memory::CLASS_OS_DESCRIPTOR,
-            Backing::Virtual { .. } => memory::CLASS_VIRTUAL,
+            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } => memory::CLASS_VIRTUAL,
             Backing::Register { .. } => 0x3f,
         };
         let mut h_sem = orig_sem;

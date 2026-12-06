@@ -1486,8 +1486,12 @@ impl Ga10xMem {
     /// splitting a partial 512 MiB / 2 MiB / 64 KiB entry so the caller preserves the reservation.
     #[inline(never)]
     pub fn unsparsify_range(&mut self, root: u64, va: u64, len: u64) -> Result<(), i32> {
+        let page_off = va & 0xfff;
         let mut cur_va = va & !0xfff;
-        let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
+        let mut rem = page_off
+            .saturating_add(len)
+            .div_ceil(0x1000)
+            .saturating_mul(0x1000);
         while rem > 0 {
             let pd1_rem = 0x2000_0000 - (cur_va & 0x1fff_ffff);
             let Some(pd1) = self.find_pd1(root, cur_va) else {

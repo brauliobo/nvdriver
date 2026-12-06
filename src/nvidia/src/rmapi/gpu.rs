@@ -3575,23 +3575,7 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
-        0x0
-        | 0x1
-        | 0x2
-        | 0x3
-        | 0xc
-        | 0xf
-        | 0x10
-        | 0x15
-        | 0x17
-        | 0x18
-        | 0x1c
-        | 0x1e
-        | 0x21
-        | 0x24..=0x29
-        | 0x2c..=0x38
-        | 0x39
-        | 0x3a => 0,
+        0x7 | 0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
         0x4 | 0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
@@ -3602,7 +3586,7 @@ fn fb_info_index_val(
             None => return Err(status::NOT_SUPPORTED),
         },
         0x1d | 0x1f => bar1_avail_kib,
-        0x7 | 0x8 | 0x20 => ram_kib,
+        0x8 | 0x20 => ram_kib,
         0x9 => heap_kib,
         0xa => heap_kib.min(bar1_kib),
         0xb => match topology {
@@ -3613,7 +3597,6 @@ fn fb_info_index_val(
             Some(t) => t.ram_type,
             None => return Err(status::NOT_SUPPORTED),
         },
-        0xe => 1, // BANK_COUNT
         0x11 => heap_base_kib,
         0x12 => largest_free_kib,
         0x13 => largest_base_kib,
@@ -3634,7 +3617,6 @@ fn fb_info_index_val(
             Some(t) => t.lts_count,
             None => return Err(status::NOT_SUPPORTED),
         },
-        0x2a => 1, // ALLOW_PAGE_RETIREMENT
         0x2b => match topology {
             Some(t) => t.ltc_mask,
             None => return Err(status::NOT_SUPPORTED),
@@ -4779,7 +4761,6 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     dma_maps: Slab<DmaMapRecord, 0, A>,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
-    rusd_poll_pending_gpus: Slab<u32, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     next_waiter_order: u64,
@@ -4815,7 +4796,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             p2p_links: Slab::new(),
             dma_maps: Slab::new(),
             user_shared_data_polls: Slab::new(),
-            rusd_poll_pending_gpus: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
             next_waiter_order: 0,
@@ -5024,9 +5004,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             memory,
             size,
             mapped_size,
+            Some((gpu, space_pdb, target_space_id.unwrap_or(0))),
             |c, s| {
                 if c == 0 {
-                    return s == 0 || target_space_id.is_some_and(|tid| u64::from(s) == tid);
+                    return false;
                 }
                 match target_space_id {
                     Some(id) => {
@@ -6038,10 +6019,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for obj in self.memory.objects.iter().flatten() {
                 if obj.gpu == gpu {
-                    if let Backing::Virtual {
-                        range: Some(ext), ..
-                    } = obj.backing
-                    {
+                    let ext_opt = match obj.backing {
+                        Backing::Virtual {
+                            range: Some(ext), ..
+                        } => Some(ext),
+                        Backing::QuarantinedVirtual {
+                            space_pdb: q_pdb,
+                            range: ext,
+                            ..
+                        } if q_pdb == space_pdb => Some(ext),
+                        _ => None,
+                    };
+                    if let Some(ext) = ext_opt {
                         if cand <= ext.last && cand_end >= ext.base {
                             let bumped = (ext.last.saturating_add(1).saturating_add(align - 1))
                                 & !(align - 1);
@@ -6309,8 +6298,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         false
     }
-    /// Returns `true` if another live (non-orphan) memory handle besides `(client, handle)` shares
-    /// the same `FLAG_SPARSE` `Backing::Virtual` reservation `(gpu, space_pdb, space_id, ext)`.
+    /// Returns `Some((other_client, other_handle))` if another live (non-orphan) memory handle
+    /// besides `(client, handle)` shares the same `FLAG_SPARSE` `Backing::Virtual` reservation
+    /// `(gpu, space_pdb, space_id, ext)`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn has_other_sparse_virtual_ref(
@@ -6323,16 +6313,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space_id: u64,
         ext: memory::Extent,
         is_duped: bool,
-    ) -> bool {
+    ) -> Option<(u32, u32)> {
         self.memory.has_other_sparse_virtual(
             client,
             handle,
             gpu,
             ext,
             |other_c, other_h, other_s, other_d| {
-                if other_c == client && other_s == space {
-                    return true;
-                }
                 let other_sid = self.resolve_space_id(other_c, other_s, 0, other_h);
                 if space_id != 0 && other_sid == space_id {
                     return true;
@@ -6346,12 +6333,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         }
                     }
                 }
+                if other_c == client
+                    && other_s == space
+                    && (other_s != 0 || space_id == 0 || other_sid == 0)
+                {
+                    return true;
+                }
                 if (other_d || is_duped) && other_s == space {
                     if other_s != 0 {
                         if self.space_id_of(other_c, other_s) == 0 {
                             return true;
                         }
                     } else if space_pdb == 0
+                        && (space_id == 0 || other_sid == 0)
                         && self
                             .resolve_space_page_dir_with_gpu(other_c, other_s, 0, other_h)
                             .is_none()
@@ -7322,13 +7316,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gsp_reserved,
             kernel_ctx_reserved,
             turing_plus,
-            |obj_client, obj_gpu, owner| {
-                if obj_gpu != device.gpu_id {
+            Some((
+                device.gpu_id,
+                target_space_pdb,
+                target_space_id.unwrap_or(0),
+            )),
+            |obj_client, obj_handle, obj_gpu, owner| {
+                if obj_gpu != device.gpu_id || obj_client == 0 {
                     return false;
-                }
-                if obj_client == 0 {
-                    return owner == 0
-                        || target_space_id.is_some_and(|tid| u64::from(owner) == tid);
                 }
                 let obj_space_id = if owner != 0 {
                     spaces
@@ -7336,19 +7331,44 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .flatten()
                         .find(|e| e.client == obj_client && e.handle == owner)
                         .map(|e| e.space_id)
-                } else if obj_client == object.client {
-                    (device.default_space_id != 0).then_some(device.default_space_id)
                 } else {
-                    entries
-                        .iter()
-                        .flatten()
-                        .find(|e| {
-                            e.client == obj_client
-                                && e.kind == Kind::Device
-                                && e.gpu_id == obj_gpu
-                                && e.default_space_id != 0
-                        })
-                        .map(|e| e.default_space_id)
+                    let ancestor_sid = if obj_handle != 0 {
+                        let mut cur_h = obj_handle;
+                        let mut found = None;
+                        for _ in 0..8 {
+                            let Some(e) = entries
+                                .iter()
+                                .flatten()
+                                .find(|e| e.client == obj_client && e.handle == cur_h)
+                            else {
+                                break;
+                            };
+                            if e.kind == Kind::Device {
+                                found = (e.default_space_id != 0).then_some(e.default_space_id);
+                                break;
+                            }
+                            cur_h = e.parent;
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                    ancestor_sid.or_else(|| {
+                        if obj_client == object.client {
+                            (device.default_space_id != 0).then_some(device.default_space_id)
+                        } else {
+                            entries
+                                .iter()
+                                .flatten()
+                                .find(|e| {
+                                    e.client == obj_client
+                                        && e.kind == Kind::Device
+                                        && e.gpu_id == obj_gpu
+                                        && e.default_space_id != 0
+                                })
+                                .map(|e| e.default_space_id)
+                        }
+                    })
                 };
                 target_space_id.is_some() && obj_space_id == target_space_id
             },
@@ -7520,7 +7540,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Some(Backing::System { .. } | Backing::UserPages { .. }) => {
                     memory::ADDR_SPACE_SYSMEM
                 }
-                Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
+                Some(Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. }) => {
+                    return status::INVALID_ARGUMENT;
+                }
                 None => return status::INVALID_STATE,
             },
             Kind::Channel => {
@@ -8144,30 +8166,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn has_rusd_poll_pending(&self, gpu_id: u32) -> bool {
-        self.classes
-            .rusd_poll_pending_gpus
-            .iter()
-            .flatten()
-            .any(|&g| g == gpu_id)
+        self.gpus.rusd_poll_dirty(gpu_id)
     }
 
     #[inline(never)]
     fn set_rusd_poll_pending(&mut self, gpu_id: u32) {
-        if self.has_rusd_poll_pending(gpu_id) {
-            return;
-        }
-        if let Some(slot) = self.classes.rusd_poll_pending_gpus.ensure_slot() {
-            *slot = Some(gpu_id);
-        }
+        self.gpus.set_rusd_poll_dirty(gpu_id, true);
     }
 
     #[inline(never)]
     fn clear_rusd_poll_pending(&mut self, gpu_id: u32) {
-        for slot in self.classes.rusd_poll_pending_gpus.iter_mut() {
-            if slot.is_some_and(|g| g == gpu_id) {
-                *slot = None;
-            }
-        }
+        self.gpus.set_rusd_poll_dirty(gpu_id, false);
     }
 
     #[inline(never)]
@@ -9068,7 +9077,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.parent,
                     object.handle,
                 );
-                let has_other_ref = self.classes.has_other_sparse_virtual_ref(
+                let other_ref = self.classes.has_other_sparse_virtual_ref(
                     object.client,
                     object.handle,
                     mem.gpu,
@@ -9078,25 +9087,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     ext,
                     mem.duped,
                 );
-                Some((mem.gpu, ext, len, space_pdb_opt, space_id, has_other_ref))
+                Some((mem.gpu, ext, len, space_pdb_opt, space_id, other_ref))
             });
-        let sparse_has_other_ref =
-            sparse_cleanup_target.is_some_and(|(_, _, _, _, _, other)| other);
-        // If this object is a sparse virtual DMA allocation being destroyed, detach its handle from
-        // any existing pending_cleanup records BEFORE draining so handle recycling cannot falsely
-        // match a later allocation; when this is the LAST live reference, also clear `dma_sparse`
-        // on any overlapping pending_cleanup records in the same space so a deferred sibling unmap
-        // can never reinstall `SPARSE_PTE` after the reservation is freed.
+        let other_sparse_ref = sparse_cleanup_target.and_then(|(_, _, _, _, _, other)| other);
+        let sparse_has_other_ref = other_sparse_ref.is_some();
+        // If this object is a sparse virtual DMA allocation being destroyed, retarget any existing
+        // pending_cleanup records to a surviving duplicate handle (preserving sparse restoration)
+        // or detach them before draining so handle recycling cannot falsely match a later
+        // allocation; when this is the LAST live reference, also clear `dma_sparse` on any
+        // overlapping pending_cleanup records in the same space so a deferred sibling unmap can
+        // never reinstall `SPARSE_PTE` after the reservation is freed.
         for slot in self.classes.dma_maps.iter_mut() {
             if let Some(rec) = slot.as_mut() {
                 if rec.pending_cleanup && rec.client == object.client && rec.dma == object.handle {
-                    rec.client = 0;
-                    rec.dma = 0;
-                    if !sparse_has_other_ref {
+                    if let Some((surv_client, surv_handle)) = other_sparse_ref {
+                        rec.client = surv_client;
+                        rec.dma = surv_handle;
+                        rec.dma_sparse = true;
+                    } else {
+                        rec.client = 0;
+                        rec.dma = 0;
                         rec.dma_sparse = false;
                     }
                 }
-                if let Some((gpu, ext, len, Some(space_pdb), space_id, false)) =
+                if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) =
                     sparse_cleanup_target
                 {
                     let ext_end = ext.base.saturating_add(len);
@@ -9173,14 +9187,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
                     }
                 } else {
-                    let keep_dma_id = restore_sparse && rec.dma != object.handle;
+                    let (next_client, next_dma) = if restore_sparse {
+                        if rec.dma != object.handle {
+                            (rec.client, rec.dma)
+                        } else if let Some((surv_client, surv_handle)) = other_sparse_ref {
+                            (surv_client, surv_handle)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
                     self.classes.dma_maps[idx] = Some(DmaMapRecord {
-                        client: if keep_dma_id { rec.client } else { 0 },
-                        dma: if keep_dma_id { rec.dma } else { 0 },
+                        client: next_client,
+                        dma: next_dma,
                         memory: 0,
                         resolved_mem: 0,
                         pending_cleanup: true,
-                        dma_sparse: restore_sparse,
+                        dma_sparse: restore_sparse && next_client != 0 && next_dma != 0,
                         ..rec
                     });
                 }
@@ -9190,11 +9214,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // engine, clear any restored `SPARSE_PTE` entries back to invalid `0` and confirm
         // retirement BEFORE releasing the software VA range. Pre-reserve a `dma_maps` slot so an
         // unconfirmed unmap can record a retryable `pending_cleanup` entry; if recording still
-        // fails, retain a `client: 0, handle: 0` orphan virtual reservation so the VA range stays
-        // quarantined from reuse.
-        let mut keep_sparse_orphan: Option<u32> = None;
+        // fails, retain a `client: 0, handle: 0` quarantined virtual reservation keyed by
+        // `(gpu, space_pdb, space_id)` so no client sharing that root can reuse the VA range.
+        let mut keep_sparse_orphan: Option<(u64, u64)> = None;
         if self.engine.has_engine() {
-            if let Some((gpu, ext, len, Some(space_pdb), space_id, false)) = sparse_cleanup_target {
+            if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) = sparse_cleanup_target {
                 let _ = self.classes.dma_maps.reserve_extra(1);
                 let st = self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
                 let retired =
@@ -9221,17 +9245,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         })
                         .is_err()
                 {
-                    keep_sparse_orphan = Some(u32::try_from(space_id).unwrap_or(0));
+                    keep_sparse_orphan = Some((space_pdb, space_id));
                 }
             }
         }
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
-            if let Some(orphan_space) = keep_sparse_orphan {
+            if let Some((orphan_pdb, orphan_sid)) = keep_sparse_orphan {
                 if let Backing::Virtual {
-                    range: Some(ext),
-                    pte_kind,
-                    page_size,
-                    ..
+                    range: Some(ext), ..
                 } = memory.backing
                 {
                     let _ = self.classes.memory.insert(memory::Object {
@@ -9239,12 +9260,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         handle: 0,
                         gpu: memory.gpu,
                         size: memory.size,
-                        backing: Backing::Virtual {
-                            space: orphan_space,
-                            range: Some(ext),
-                            pte_kind,
-                            page_size,
-                            sparse: false,
+                        backing: Backing::QuarantinedVirtual {
+                            space_pdb: orphan_pdb,
+                            space_id: orphan_sid,
+                            range: ext,
                         },
                         p2p: 0,
                         duped: false,
@@ -9295,6 +9314,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 memory.backing,
                 Backing::Video { scatter_id: 0, .. }
                     | Backing::Virtual { .. }
+                    | Backing::QuarantinedVirtual { .. }
                     | Backing::Register { .. }
             );
             if needs_release
