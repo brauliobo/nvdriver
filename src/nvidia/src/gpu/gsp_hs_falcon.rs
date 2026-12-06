@@ -1161,22 +1161,17 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
     boot_app_version: u32,
     mut delay_us: impl FnMut(u32),
     fbif_cleanup: Option<FbifRestore>,
-    gsp_halted_at_entry: bool,
     program_boot_args: impl FnOnce(&mut I) -> Result<(), NvStatus>,
 ) -> Result<(), HsFalconExecError> {
     let gsp = FalconRegs::GA102_GSP;
     let sec2 = FalconRegs::GA102_SEC2;
     if let Err(err) = ensure_sec2_halted(io) {
-        let transcfg_restored = match fbif_cleanup {
-            Some(fbif) if gsp_halted_at_entry => restore_fbif_regs(io, fbif).is_ok(),
-            Some(_) => false,
-            None => true,
-        };
+        // SEC2 is not confirmed halted; do not alter GSP FBIF while SEC2 may still drive a handoff.
         return Err(HsFalconExecError::Unquiesced {
             exec_err: err,
             cleanup_err: err,
             engine_quiesced: false,
-            transcfg_restored,
+            transcfg_restored: fbif_cleanup.is_none(),
         });
     }
     if let Err(err) = reset_into_riscv_ga102(io, gsp, 200_000, &mut delay_us) {
@@ -1231,9 +1226,12 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
                 })
             }
         };
-        // Restore any caller-modified GSP FBIF registers ONLY when GSP is confirmed stopped.
+        // Restore any caller-modified GSP FBIF registers ONLY when both SEC2 and GSP are confirmed
+        // stopped, so a still-running SEC2 reloader cannot launch GSP against restored mappings.
         let fbif_res = match fbif_cleanup {
-            Some(fbif) if gsp_quiesce.is_ok() => restore_fbif_regs(io, fbif),
+            Some(fbif) if sec2_quiesce.is_ok() && gsp_quiesce.is_ok() => {
+                restore_fbif_regs(io, fbif)
+            }
             Some(_) => Err(NvStatus(0x55)),
             None => Ok(()),
         };
@@ -1292,14 +1290,7 @@ pub fn execute_core_resume_ga102_with<I: RegisterIo>(
     delay_us: impl FnMut(u32),
     program_boot_args: impl FnOnce(&mut I) -> Result<(), NvStatus>,
 ) -> Result<(), HsFalconExecError> {
-    execute_core_resume_ga102_inner(
-        io,
-        boot_app_version,
-        delay_us,
-        None,
-        false,
-        program_boot_args,
-    )
+    execute_core_resume_ga102_inner(io, boot_app_version, delay_us, None, program_boot_args)
 }
 
 /// Resumes GSP RISC-V core via SEC2 reloader after `EXEC_HS_BINARY` / `EXEC_GENERIC_BOOTLOADER`
@@ -1483,7 +1474,6 @@ pub fn handle_exec_hs_binary_ga102(
             transcfg_reg,
             saved_transcfg: Some(transcfg),
         }),
-        true,
         |io| {
             io.write32(gsp.reg_base + flcn_off::MAILBOX0, libos_args_dma as u32)?;
             io.write32(
@@ -1685,7 +1675,6 @@ pub fn handle_exec_generic_bootloader_ga102(
             transcfg_reg,
             saved_transcfg: None,
         }),
-        true,
         |io| {
             io.write32(gsp.reg_base + flcn_off::MAILBOX0, libos_args_dma as u32)?;
             io.write32(
@@ -3630,6 +3619,77 @@ mod tests {
         assert_ne!(
             hs_unquiesced_resume_io.inner.regs[&(gsp.fbif_base + flcn_off::FBIF_TRANSCFG0)],
             0x3330
+        );
+
+        //    (c) when core resume times out and SEC2 reset fails while GSP still reads inactive,
+        //        FBIF must NOT be restored and `transcfg_restored: false` must be reported.
+        struct Sec2ResetFailOnResumeIo {
+            inner: MockFalconIo,
+            sec2_started: bool,
+        }
+        impl RegisterIo for Sec2ResetFailOnResumeIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.sec2_started && offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL
+                {
+                    return Ok(0); // SEC2 still running
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL
+                    && value == flcn_off::CPUCTL_STARTCPU
+                {
+                    self.sec2_started = true;
+                }
+                if self.sec2_started && offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
+                {
+                    return Err(NvStatus(0x55));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut hs_sec2_unquiesced_io = Sec2ResetFailOnResumeIo {
+            inner: MockFalconIo::new(),
+            sec2_started: false,
+        };
+        hs_sec2_unquiesced_io.inner.regs.insert(
+            FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL,
+            flcn_off::CPUCTL_HALTED,
+        );
+        hs_sec2_unquiesced_io.inner.regs.insert(
+            gsp.reg_base + flcn_off::MAILBOX0,
+            LIBOS_INTERRUPT_PROCESSOR_SUSPENDED,
+        );
+        hs_sec2_unquiesced_io
+            .inner
+            .regs
+            .insert(gsp.fbif_base + flcn_off::FBIF_CTL, 0x2220);
+        hs_sec2_unquiesced_io
+            .inner
+            .regs
+            .insert(gsp.fbif_base + flcn_off::FBIF_TRANSCFG0, 0x3330);
+        assert_eq!(
+            handle_exec_hs_binary_ga102(
+                &mut hs_sec2_unquiesced_io,
+                &hs,
+                0x2_0000_0000,
+                0x42,
+                |_| {}
+            ),
+            Err(HsFalconExecError::Unquiesced {
+                exec_err: NvStatus(0x65),
+                cleanup_err: NvStatus(0x55),
+                engine_quiesced: false,
+                transcfg_restored: false,
+            })
+        );
+        assert_ne!(
+            hs_sec2_unquiesced_io.inner.regs[&(gsp.fbif_base + flcn_off::FBIF_TRANSCFG0)],
+            0x3330
+        );
+        assert_ne!(
+            hs_sec2_unquiesced_io.inner.regs[&(gsp.fbif_base + flcn_off::FBIF_CTL)],
+            0x2220
         );
     }
 }
