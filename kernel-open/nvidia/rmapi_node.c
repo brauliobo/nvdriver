@@ -2,6 +2,7 @@
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cache.h>
 #include <linux/capability.h>
@@ -1993,6 +1994,10 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, size_t length);
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
+                                      u64 expected, u64 desired, u64 *prev_out);
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
+                                      u32 expected, u32 desired, u32 *prev_out);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
@@ -3740,6 +3745,100 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
                  * GPU writes in the read range. */
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
                 memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Atomic 64-bit compare-and-swap into an 8-byte aligned offset of a system-memory
+ * allocation (e.g. 0x00da semaphore surface conditional waiter auto-update). */
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
+                                      u64 expected, u64 desired, u64 *prev_out)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 total;
+    u32 rc = 0;
+
+    if (!prev_out || (offset & 7) != 0)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        total = alloc->count << PAGE_SHIFT;
+        if (offset > total || 8 > total - offset) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            if (!alloc->kernel) {
+                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+                if (!alloc->kernel)
+                    rc = NV_RS_STATUS_NO_MEMORY;
+            }
+            if (!rc) {
+                struct nv_rs_dma_sync_ctx sync_ctx = {
+                    .offset = offset,
+                    .length = 8,
+                    .gpu_id = gpu_id,
+                    .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                u64 prev;
+
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                prev = cmpxchg64((u64 *)((u8 *)alloc->kernel + offset), expected, desired);
+                *prev_out = prev;
+                if (prev == expected)
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Atomic 32-bit compare-and-swap into a 4-byte aligned offset of a system-memory
+ * allocation (e.g. 32-bit split 0x00da semaphore surface payload update). */
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
+                                      u32 expected, u32 desired, u32 *prev_out)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 total;
+    u32 rc = 0;
+
+    if (!prev_out || (offset & 3) != 0)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        total = alloc->count << PAGE_SHIFT;
+        if (offset > total || 4 > total - offset) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            if (!alloc->kernel) {
+                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+                if (!alloc->kernel)
+                    rc = NV_RS_STATUS_NO_MEMORY;
+            }
+            if (!rc) {
+                struct nv_rs_dma_sync_ctx sync_ctx = {
+                    .offset = offset,
+                    .length = 4,
+                    .gpu_id = gpu_id,
+                    .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                u32 prev;
+
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                prev = cmpxchg((u32 *)((u8 *)alloc->kernel + offset), expected, desired);
+                *prev_out = prev;
+                if (prev == expected)
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
             }
         }
     }

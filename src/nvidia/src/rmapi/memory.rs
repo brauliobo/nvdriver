@@ -2202,6 +2202,61 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Atomically compares the 8-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u64,
+        desired: u64,
+    ) -> Result<u64, NvStatus> {
+        let prev = if let Some(v) = self.kernel_read_u64(pages, offset) {
+            v
+        } else {
+            let mut buf = [0u8; 8];
+            let st = self.kernel_read(gpu, pages, offset, &mut buf);
+            if st != status::OK {
+                return Err(st);
+            }
+            u64::from_le_bytes(buf)
+        };
+        if prev == expected {
+            let wst = self.kernel_write(gpu, pages, offset, &desired.to_le_bytes());
+            if wst != status::OK {
+                return Err(wst);
+            }
+        }
+        Ok(prev)
+    }
+    /// Atomically compares the 4-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<u32, NvStatus> {
+        let mut buf = [0u8; 4];
+        let st = self.kernel_read(gpu, pages, offset, &mut buf);
+        let prev = if st == status::OK {
+            u32::from_le_bytes(buf)
+        } else if let Some(v) = self.kernel_read_u64(pages, offset) {
+            v as u32
+        } else {
+            return Err(st);
+        };
+        if prev == expected {
+            let wst = self.kernel_write(gpu, pages, offset, &desired.to_le_bytes());
+            if wst != status::OK {
+                return Err(wst);
+            }
+        }
+        Ok(prev)
+    }
     /// Reads a kernel-space `NVOS10_EVENT_KERNEL_CALLBACK_EX` (`{ func, arg }`) pair
     /// for class `0x7e` (`NV01_EVENT_KERNEL_CALLBACK_EX`) when invoked by a kernel caller.
     fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {

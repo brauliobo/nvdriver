@@ -9992,6 +9992,8 @@ mod pr10_tests {
         fail_match_offset: bool,
         fail_add_context: bool,
         pub(super) fail_kernel_write: bool,
+        pub(super) race_before_cmpxchg_u64: Option<(OsToken, u64, u64)>,
+        pub(super) race_before_cmpxchg_u32: Option<(OsToken, u64, u32)>,
         pub(super) ctl_fds: Vec<(i32, u64)>,
     }
 
@@ -10153,6 +10155,69 @@ mod pr10_tests {
             }
             bytes.copy_from_slice(&buf[off..off + bytes.len()]);
             status::OK
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if let Some((rtok, roff, rval)) = self.race_before_cmpxchg_u64 {
+                if rtok == pages && roff == offset {
+                    self.race_before_cmpxchg_u64 = None;
+                    self.write_u64(rtok, roff, rval);
+                }
+            }
+            let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            if off.saturating_add(8) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            if prev == expected {
+                if self.fail_kernel_write {
+                    return Err(status::INVALID_STATE);
+                }
+                buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, nv_rs_abi::NvStatus> {
+            if let Some((rtok, roff, rval)) = self.race_before_cmpxchg_u32 {
+                if rtok == pages && roff == offset {
+                    self.race_before_cmpxchg_u32 = None;
+                    if let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == rtok) {
+                        let o = roff as usize;
+                        buf[o..o + 4].copy_from_slice(&rval.to_le_bytes());
+                    }
+                }
+            }
+            let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            if off.saturating_add(4) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            if prev == expected {
+                if self.fail_kernel_write {
+                    return Err(status::INVALID_STATE);
+                }
+                buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
         }
         fn signal_event(&mut self, notif_handle: u64) {
             self.signaled_events.push(notif_handle);
@@ -18157,5 +18222,724 @@ mod pr11_sem_surf_tests {
             0
         );
         assert!(os.posted_event_files.is_empty());
+    }
+
+    #[test]
+    fn sem_surf_pr729_review_regressions_layout_atomic_threshold_fd_and_refs() {
+        use super::super::control_table::ControlMethod;
+        use super::super::gpu::{FiredSemWaiter, SEMSURF_MONITORED_FENCE_OFF};
+        use super::super::server::{ObjectRef, Objects};
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1105u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who_a = caller(140, false, 1);
+        let who_b = caller(141, false, 1);
+        let mut os = TestOs::default();
+        os.ctl_fds.push((7, 0xfd00_0007));
+        let mut eng = TestEngine::active();
+
+        let cl_a = root(&mut node, &who_a);
+        let (st, dev_a) = alloc(&mut node, &who_a, cl_a, CLASS_DEVICE, &device_block(cl_a));
+        assert_eq!(st, 0);
+        let (st, sub_a) = alloc(&mut node, &who_a, dev_a, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        for h in [0x3e01u32, 0x3e02, 0x3e03, 0x3e04] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who_a,
+                    cl_a,
+                    dev_a,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let tok_alias64 = os.pages[0].0;
+        let tok_thresh = os.pages[1].0;
+        let tok_split_sem = os.pages[2].0;
+        let tok_split_max = os.pages[3].0;
+
+        // 1) PRRT_kwDOV-kH5s7AZKJn: Aliased 64-bit semaphore surface (`h_sem == h_max`, `is_64bit == true`)
+        // MUST use one 64-bit slot layout at +0x00 across both Bound::control and Node::control paths.
+        let mut alias64_p = [0u8; 16];
+        alias64_p[0..4].copy_from_slice(&0x3e01u32.to_le_bytes());
+        alias64_p[4..8].copy_from_slice(&0x3e01u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                sub_a,
+                0xda01,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut alias64_p,
+            ),
+            0
+        );
+        let sem_entry = node.classes.sem_surf(cl_a, 0xda01).copied().unwrap();
+        assert!(sem_entry.same_as_sem && sem_entry.is_64bit);
+        let hi_val = 0x0000_0001_0000_0005u64;
+        // Register waiter for 0x1_0000_0005 through Node::control (semsurf_waiters),
+        // then write 0x1_0000_0005 via Bound::control (sem_surf_slot_write_raw) and verify satisfaction!
+        let ser_ev = alloc_os_event_for(&mut node, &mut os, &mut eng, who_a, cl_a, 50);
+        let mut reg_hi = [0u8; 32];
+        reg_hi[8..16].copy_from_slice(&hi_val.to_le_bytes());
+        reg_hi[24..32].copy_from_slice(&ser_ev.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda01,
+                0x00da_0003,
+                0,
+                &mut reg_hi,
+            ),
+            0
+        );
+        {
+            let mut set_hi = [0u8; 16];
+            set_hi[8..16].copy_from_slice(&hi_val.to_le_bytes());
+            let mut bound = super::super::gpu::Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut os,
+                engine: &mut eng,
+                nested: &mut [],
+            };
+            let obj = ObjectRef {
+                client: cl_a,
+                handle: 0xda01,
+                parent: sub_a,
+                class: CLASS_SEMAPHORE_SURFACE,
+                internal_class: 0,
+            };
+            let method = ControlMethod {
+                class: CLASS_SEMAPHORE_SURFACE,
+                id: 0x00da_0004,
+                flags: 0,
+                access_right: 0,
+                param_size: 16,
+                handler: 0,
+            };
+            assert_eq!(bound.control(&obj, &method, &mut set_hi), status::OK);
+        }
+        assert_eq!(os.read_u64(tok_alias64, 0), hi_val);
+        let rec_alias = node
+            .classes
+            .find_semsurf(node.classes.find(cl_a, 0xda01).unwrap().instance)
+            .unwrap();
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_alias, 0, &mut os),
+            Some(hi_val)
+        );
+        node.semsurf_event_callback(&mut os, gpu_id, 0);
+        assert_eq!(os.posted_event_files, vec![who_a.owner]);
+        assert!(!node.classes.has_semsurf_waiters());
+
+        // 2) PRRT_kwDOV-kH5s7AZKJh: poll_semsurf_waiters must skip re-emitting an already-notified waiter
+        // after a transient auto-write failure in service_user_semsurf_waiters, while completing the write.
+        os.posted_event_files.clear();
+        let w_val = hi_val + 10;
+        let w_new = hi_val + 20;
+        let mut reg_retry = [0u8; 32];
+        reg_retry[8..16].copy_from_slice(&w_val.to_le_bytes());
+        reg_retry[16..24].copy_from_slice(&w_new.to_le_bytes());
+        reg_retry[24..32].copy_from_slice(&ser_ev.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda01,
+                0x00da_0003,
+                0,
+                &mut reg_retry,
+            ),
+            0
+        );
+        os.write_u64(tok_alias64, 0, w_val);
+        os.fail_kernel_write = true;
+        node.classes
+            .service_user_semsurf_waiters(Some(rec_alias.id), Some(0), None, &mut os);
+        assert_eq!(os.posted_event_files, vec![who_a.owner]);
+        assert_eq!(os.read_u64(tok_alias64, 0), w_val);
+        assert!(node.classes.has_semsurf_waiters());
+        os.fail_kernel_write = false;
+        let mut fired = [FiredSemWaiter::default(); 4];
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert_eq!(os.read_u64(tok_alias64, 0), w_new);
+        assert!(!node.classes.has_semsurf_waiters());
+        assert_eq!(
+            os.read_u64(tok_alias64, SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX
+        );
+
+        // 3) PRRT_kwDOV-kH5s7AZKJs: Concurrent GPU release raising slot above waiter `new_value`
+        // between read and store must NOT be overwritten backwards in EITHER control path or user/split paths.
+        // (a) 64-bit control path (`Bound::service_sem_waiters`)
+        let cur_slot = w_new;
+        let wait_t = cur_slot + 10;
+        let new_t = cur_slot + 20;
+        let race_t = cur_slot + 35;
+        {
+            let mut reg_ctrl = [0u8; 32];
+            reg_ctrl[8..16].copy_from_slice(&wait_t.to_le_bytes());
+            reg_ctrl[16..24].copy_from_slice(&new_t.to_le_bytes());
+            let mut bound = super::super::gpu::Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut os,
+                engine: &mut eng,
+                nested: &mut [],
+            };
+            let obj = ObjectRef {
+                client: cl_a,
+                handle: 0xda01,
+                parent: sub_a,
+                class: CLASS_SEMAPHORE_SURFACE,
+                internal_class: 0,
+            };
+            assert_eq!(
+                bound.control(
+                    &obj,
+                    &ControlMethod {
+                        class: CLASS_SEMAPHORE_SURFACE,
+                        id: 0x00da_0003,
+                        flags: 0,
+                        access_right: 0,
+                        param_size: 32,
+                        handler: 0,
+                    },
+                    &mut reg_ctrl,
+                ),
+                status::OK
+            );
+        }
+        os.write_u64(tok_alias64, 0, wait_t);
+        os.race_before_cmpxchg_u64 = Some((tok_alias64, 0, race_t));
+        node.semsurf_event_callback(&mut os, gpu_id, 0);
+        assert_eq!(os.read_u64(tok_alias64, 0), race_t);
+        // (b) Split 32-bit surface (`service_user_semsurf_waiters`)
+        let mut split_p = [0u8; 16];
+        split_p[0..4].copy_from_slice(&0x3e03u32.to_le_bytes());
+        split_p[4..8].copy_from_slice(&0x3e04u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                sub_a,
+                0xda05,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut split_p,
+            ),
+            0
+        );
+        let mut reg_split = [0u8; 32];
+        reg_split[8..16].copy_from_slice(&10u64.to_le_bytes());
+        reg_split[16..24].copy_from_slice(&20u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda05,
+                0x00da_0003,
+                0,
+                &mut reg_split,
+            ),
+            0
+        );
+        os.write_u64(tok_split_sem, 0, 10);
+        os.write_u64(tok_split_max, SEMSURF_MAX_SUBMITTED_OFF, 30);
+        os.race_before_cmpxchg_u32 = Some((tok_split_sem, 0, 30));
+        node.semsurf_event_callback(&mut os, gpu_id, 0);
+        assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 30);
+        assert_eq!(os.read_u64(tok_split_max, SEMSURF_MAX_SUBMITTED_OFF), 30);
+
+        // 4) PRRT_kwDOV-kH5s7AZKJx: Independent surfaces sharing backing X preserve minimum
+        // monitored-fence threshold across construction and completion.
+        let mut thr_p = [0u8; 16];
+        thr_p[0..4].copy_from_slice(&0x3e02u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                sub_a,
+                0xda10,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut thr_p,
+            ),
+            0
+        );
+        assert_eq!(
+            os.read_u64(tok_thresh, SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX
+        );
+        let mut reg_a = [0u8; 32];
+        reg_a[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda10,
+                0x00da_0003,
+                0,
+                &mut reg_a,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_thresh, SEMSURF_MONITORED_FENCE_OFF), 10);
+        // Constructing surface B on the same backing must NOT overwrite slot 0 threshold to u64::MAX.
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                sub_a,
+                0xda11,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut thr_p,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_thresh, SEMSURF_MONITORED_FENCE_OFF), 10);
+        // Waiter on B at 5 lowers threshold to 5; completing B's waiter must restore threshold to 10 (A's waiter).
+        let mut reg_b = [0u8; 32];
+        reg_b[8..16].copy_from_slice(&5u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda11,
+                0x00da_0003,
+                0,
+                &mut reg_b,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_thresh, SEMSURF_MONITORED_FENCE_OFF), 5);
+        let mut set_5 = [0u8; 16];
+        set_5[8..16].copy_from_slice(&5u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda11,
+                0x00da_0004,
+                0,
+                &mut set_5,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_thresh, SEMSURF_MONITORED_FENCE_OFF), 10);
+        let mut set_10 = [0u8; 16];
+        set_10[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                0xda10,
+                0x00da_0004,
+                0,
+                &mut set_10,
+            ),
+            0
+        );
+        assert_eq!(
+            os.read_u64(tok_thresh, SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX
+        );
+
+        // 5) PRRT_kwDOV-kH5s7AZKJ0: Same-client descriptor (`fd`) match takes priority over serial match.
+        let who_c = caller(142, false, 1);
+        let cl_c = root(&mut node, &who_c);
+        let (dev_c, sub_c) = (0x1003u32, 0x2003u32);
+        let mut dev_c_p = device_block(cl_c);
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                cl_c,
+                dev_c,
+                CLASS_DEVICE,
+                &mut dev_c_p,
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                dev_c,
+                sub_c,
+                CLASS_SUBDEVICE,
+                &mut [0u8; 4],
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                dev_c,
+                0x3ec1,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+        let mut dac_p = [0u8; 16];
+        dac_p[0..4].copy_from_slice(&0x3ec1u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                sub_c,
+                0xdac1,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut dac_p,
+            ),
+            0
+        );
+        // Create 3 OS event records for `cl_c` with distinct file tokens:
+        // record 0: (serial=s1, fd=40, file=0x501)
+        // record 1: (serial=s2, fd=41, file=0x502)
+        // record 2: (serial=s3, fd=s2 as u32, file=0x503)
+        let f1 = Caller {
+            owner: 0x501,
+            ..who_c
+        };
+        let f2 = Caller {
+            owner: 0x502,
+            ..who_c
+        };
+        let f3 = Caller {
+            owner: 0x503,
+            ..who_c
+        };
+        let s1 = alloc_os_event_for(&mut node, &mut os, &mut eng, f1, cl_c, 40);
+        let s2 = alloc_os_event_for(&mut node, &mut os, &mut eng, f2, cl_c, 41);
+        let _s3 = alloc_os_event_for(&mut node, &mut os, &mut eng, f3, cl_c, s2 as u32);
+        // `notificationHandle = s2` matches `fd == s2` (file 0x503) BEFORE `serial == s2` (file 0x502).
+        os.posted_event_files.clear();
+        let mut reg_fd = [0u8; 32];
+        reg_fd[8..16].copy_from_slice(&3u64.to_le_bytes());
+        reg_fd[24..32].copy_from_slice(&s2.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                0xdac1,
+                0x00da_0003,
+                0,
+                &mut reg_fd,
+            ),
+            0
+        );
+        // `notificationHandle = s1` has no matching `fd`, so it falls back to `serial == s1` (file 0x501).
+        let mut reg_ser = [0u8; 32];
+        reg_ser[8..16].copy_from_slice(&4u64.to_le_bytes());
+        reg_ser[24..32].copy_from_slice(&s1.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                0xdac1,
+                0x00da_0003,
+                0,
+                &mut reg_ser,
+            ),
+            0
+        );
+        let mut set_3 = [0u8; 16];
+        set_3[8..16].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                0xdac1,
+                0x00da_0004,
+                0,
+                &mut set_3,
+            ),
+            0
+        );
+        assert_eq!(os.posted_event_files, vec![0x503]);
+        let mut set_4 = [0u8; 16];
+        set_4[8..16].copy_from_slice(&4u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_c,
+                cl_c,
+                0xdac1,
+                0x00da_0004,
+                0,
+                &mut set_4,
+            ),
+            0
+        );
+        assert_eq!(os.posted_event_files, vec![0x503, 0x501]);
+
+        // 6) PRRT_kwDOV-kH5s7AZKJy & PRRT_kwDOV-kH5s7AZKJ6:
+        // Failed dup_object / import_slot must preserve source SemSurfEntry refcount;
+        // export holds a semsurfs reference across source free -> import -> waiter -> release.
+        let src_id = node.classes.find(cl_a, 0xda10).unwrap().instance;
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 1);
+        node.classes.fail_sem_surf_copy = true;
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl_a.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&sub_a.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0xda99u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl_a.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&0xda10u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut [],
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        node.classes.fail_sem_surf_copy = false;
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 1);
+
+        // Export 0xda10 to FD 7 (refcount 1 -> 2), overwrite same export slot with 0xda10
+        // (acquires new ref before releasing old ref -> stays 2), then fail import -> stays 2.
+        let mut exp_p = [0u8; 24];
+        exp_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        exp_p[4..8].copy_from_slice(&dev_a.to_le_bytes());
+        exp_p[12..16].copy_from_slice(&0xda10u32.to_le_bytes());
+        exp_p[16..20].copy_from_slice(&7i32.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                cl_a,
+                0x0000_3d05,
+                0,
+                &mut exp_p,
+            ),
+            0
+        );
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 2);
+        // Re-exporting the same surface into the same export slot via 0x3d0b acquires the new
+        // reference before releasing the replaced export and preserves refcount == 2.
+        let mut exp_multi = [0u8; 2128];
+        exp_multi[0..4].copy_from_slice(&7i32.to_le_bytes());
+        exp_multi[4..8].copy_from_slice(&dev_a.to_le_bytes());
+        exp_multi[8..10].copy_from_slice(&1u16.to_le_bytes());
+        exp_multi[0x4c..0x50].copy_from_slice(&0xda10u32.to_le_bytes());
+        exp_multi[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes());
+        exp_multi[0x84e..0x850].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                cl_a,
+                0x0000_3d0b,
+                0,
+                &mut exp_multi,
+            ),
+            0
+        );
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 2);
+
+        let cl_b = root(&mut node, &who_b);
+        let (dev_b, sub_b) = (0x1002u32, 0x2002u32);
+        let mut dev_b_p = device_block(cl_b);
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                cl_b,
+                dev_b,
+                CLASS_DEVICE,
+                &mut dev_b_p,
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                dev_b,
+                sub_b,
+                CLASS_SUBDEVICE,
+                &mut [0u8; 4],
+            ),
+            0
+        );
+        let mut imp_p = [0u8; 20];
+        imp_p[0..4].copy_from_slice(&7i32.to_le_bytes());
+        imp_p[4..8].copy_from_slice(&1u32.to_le_bytes());
+        imp_p[12..16].copy_from_slice(&sub_b.to_le_bytes());
+        imp_p[16..20].copy_from_slice(&0xdab1u32.to_le_bytes());
+        node.classes.fail_sem_surf_copy = true;
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                cl_b,
+                0x0000_3d06,
+                0,
+                &mut imp_p,
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        node.classes.fail_sem_surf_copy = false;
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 2);
+
+        // Free source handle 0xda10 (and close Client A) BEFORE importing into Client B!
+        // Export FD 7 keeps `src_id` alive (refcount == 1) so later import + waiter succeed!
+        assert_eq!(node.close_full(&mut os, &mut eng, who_a.owner), 1);
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 1);
+        assert!(!os.freed_pages.contains(&tok_thresh));
+
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                cl_b,
+                0x0000_3d06,
+                0,
+                &mut imp_p,
+            ),
+            0
+        );
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 2);
+        let ser_b = alloc_os_event_for(&mut node, &mut os, &mut eng, who_b, cl_b, 60);
+        os.posted_event_files.clear();
+        let mut reg_imp = [0u8; 32];
+        reg_imp[8..16].copy_from_slice(&20u64.to_le_bytes());
+        reg_imp[16..24].copy_from_slice(&25u64.to_le_bytes());
+        reg_imp[24..32].copy_from_slice(&ser_b.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                0xdab1,
+                0x00da_0003,
+                0,
+                &mut reg_imp,
+            ),
+            0
+        );
+        let mut set_20 = [0u8; 16];
+        set_20[8..16].copy_from_slice(&20u64.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                cl_b,
+                0xdab1,
+                0x00da_0004,
+                0,
+                &mut set_20,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_thresh, 0), 25);
+        assert_eq!(os.posted_event_files, vec![who_b.owner]);
+
+        // Closing Client B drops refcount 2 -> 1 (export FD 7 still holds record + backing).
+        assert_eq!(node.close_full(&mut os, &mut eng, who_b.owner), 1);
+        assert_eq!(node.classes.find_semsurf(src_id).unwrap().refcount, 1);
+        assert!(!os.freed_pages.contains(&tok_thresh));
+
+        // Closing export FD 7 drops final reference (1 -> 0) and frees the backing memory.
+        assert_eq!(node.close_full(&mut os, &mut eng, 0xfd00_0007), 0);
+        assert!(node.classes.find_semsurf(src_id).is_none());
+        assert!(os.freed_pages.contains(&tok_thresh));
     }
 }

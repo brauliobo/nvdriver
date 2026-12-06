@@ -138,6 +138,22 @@ unsafe extern "C" {
         bytes: *mut u8,
         length: usize,
     ) -> u32;
+    fn nv_rs_rmapi_os_kernel_cmpxchg_u64(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        expected: u64,
+        desired: u64,
+        prev_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_cmpxchg_u32(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        expected: u32,
+        desired: u32,
+        prev_out: *mut u32,
+    ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
@@ -497,6 +513,40 @@ impl OsMemory for KernelOs {
         NvStatus(unsafe {
             nv_rs_rmapi_os_kernel_read(gpu, pages, offset, bytes.as_mut_ptr(), bytes.len())
         })
+    }
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u64,
+        desired: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut prev = 0u64;
+        // SAFETY: `prev` is a live local; caller holds the node mutex.
+        match unsafe {
+            nv_rs_rmapi_os_kernel_cmpxchg_u64(gpu, pages, offset, expected, desired, &mut prev)
+        } {
+            0 => Ok(prev),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<u32, NvStatus> {
+        let mut prev = 0u32;
+        // SAFETY: `prev` is a live local; caller holds the node mutex.
+        match unsafe {
+            nv_rs_rmapi_os_kernel_cmpxchg_u32(gpu, pages, offset, expected, desired, &mut prev)
+        } {
+            0 => Ok(prev),
+            error => Err(NvStatus(error)),
+        }
     }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
         if addr == 0 {
