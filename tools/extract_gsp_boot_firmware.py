@@ -288,19 +288,29 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
         raise SystemExit("input object lacks .symtab/.strtab (must be unstripped open nv-kernel.o_binary)")
 
     _, _, _, sym_off, sym_sz, sym_link, _, sym_entsz = secs[sym_idx]
-    str_off = secs[sym_link][3] if sym_link in secs else str_entry[3]
+    str_sec = secs[sym_link] if sym_link in secs else str_entry
+    str_off, str_sz = str_sec[3], str_sec[4]
     stride = sym_entsz or 24
+    if stride < 24 or sym_off > len(blob) or sym_sz > len(blob) - sym_off:
+        raise SystemExit("truncated or invalid ELF64 .symtab section")
+    if str_off > len(blob) or str_sz > len(blob) - str_off:
+        raise SystemExit("truncated or invalid ELF64 .strtab section")
+    str_end = str_off + str_sz
 
     sym_table: list[tuple[str, int, int, int]] = []
     loc_to_name: dict[tuple[int, int], str] = {}
     pvt_table: tuple[int, int, int] | None = None
     out: dict[str, bytes] = {}
 
-    for off in range(sym_off, sym_off + sym_sz, stride):
+    for off in range(sym_off, sym_off + sym_sz - (sym_sz % stride), stride):
         st_name, _info, _other, st_shndx, st_val, st_size = struct.unpack_from("<IBBHQQ", blob, off)
         name = ""
         if st_name != 0:
-            end = blob.index(b"\0", str_off + st_name)
+            if st_name >= str_sz:
+                raise SystemExit("ELF64 symbol name offset out of .strtab bounds")
+            end = blob.find(b"\0", str_off + st_name, str_end)
+            if end < 0:
+                raise SystemExit("unterminated ELF64 symbol name in .strtab")
             name = blob[str_off + st_name : end].decode("ascii", "replace")
         sym_table.append((name, st_shndx, st_val, st_size))
         if not name or st_shndx not in secs:
@@ -310,9 +320,27 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
         if (name.startswith("kgspBinArchive") or name.startswith("ksec2BinArchive")) and (
             name.endswith("_data") or name.endswith("_storage_pvt")
         ):
-            _, _, _, sec_off, sec_sz, _, _, _ = secs[st_shndx]
-            if st_val <= sec_sz and st_val + st_size <= sec_sz:
-                out[name] = blob[sec_off + st_val : sec_off + st_val + st_size]
+            _, sh_type, _, sec_off, sec_sz, _, _, _ = secs[st_shndx]
+            if sh_type == 8:  # SHT_NOBITS
+                raise SystemExit(f"bindata symbol {name} has no file payload (SHT_NOBITS)")
+            if st_val > sec_sz or st_size > sec_sz - st_val:
+                raise SystemExit(
+                    f"bindata symbol {name} exceeds section bounds ({st_val} + {st_size} > {sec_sz})"
+                )
+            file_start = sec_off + st_val
+            file_end = file_start + st_size
+            if file_start > len(blob) or file_end > len(blob):
+                raise SystemExit(
+                    f"truncated ELF64 payload for bindata symbol {name}: "
+                    f"need {file_end} bytes, file has {len(blob)}"
+                )
+            payload = blob[file_start:file_end]
+            if len(payload) != st_size:
+                raise SystemExit(
+                    f"incomplete ELF64 payload for bindata symbol {name}: "
+                    f"got {len(payload)}, expected {st_size}"
+                )
+            out[name] = payload
             if name.endswith("_data"):
                 loc_to_name[(st_shndx, st_val)] = name
 
@@ -321,14 +349,20 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
     # where `pData` at offset +8 carries a relocation to the corresponding `*_data` symbol.
     if pvt_table is not None:
         pvt_shndx, pvt_val, pvt_size = pvt_table
-        _, _, _, pvt_sec_off, pvt_sec_sz, _, _, _ = secs[pvt_shndx]
-        pvt_end = min(pvt_val + pvt_size, pvt_sec_sz)
+        _, pvt_sh_type, _, pvt_sec_off, pvt_sec_sz, _, _, _ = secs[pvt_shndx]
+        if pvt_sh_type == 8 or pvt_sec_off > len(blob) or pvt_sec_sz > len(blob) - pvt_sec_off:
+            raise SystemExit("truncated or invalid ELF64 g_bindata_pvt section")
+        if pvt_val > pvt_sec_sz or pvt_size > pvt_sec_sz - pvt_val:
+            raise SystemExit("g_bindata_pvt symbol exceeds section bounds")
+        pvt_end = pvt_val + pvt_size
         for sec_info in secs.values():
             _, sh_type, _, r_off, r_sz, _, r_info_sec, r_entsize = sec_info
             if sh_type != 4 or r_info_sec != pvt_shndx:  # SHT_RELA
                 continue
             r_stride = r_entsize or 24
-            for off in range(r_off, r_off + r_sz, r_stride):
+            if r_stride < 24 or r_off > len(blob) or r_sz > len(blob) - r_off:
+                raise SystemExit("truncated or invalid ELF64 SHT_RELA section")
+            for off in range(r_off, r_off + r_sz - (r_sz % r_stride), r_stride):
                 r_offset, r_info, r_addend = struct.unpack_from("<QQq", blob, off)
                 if r_offset < pvt_val + 8 or r_offset + 16 > pvt_end:
                     continue
@@ -347,6 +381,10 @@ def _parse_elf_symbols(blob: bytes) -> dict[str, bytes]:
                     stor_name = target_name[:-5] + "_storage_pvt"
                     if stor_name not in out:
                         entry_off = pvt_sec_off + (r_offset - 8)
+                        if entry_off + 24 > len(blob):
+                            raise SystemExit(
+                                f"truncated ELF64 g_bindata_pvt record for {stor_name}"
+                            )
                         out[stor_name] = blob[entry_off : entry_off + 24]
     return out
 
@@ -369,6 +407,11 @@ def _decode_object_symbol(
                 f"{len(syms[storage_sym])} < {storage_min}"
             )
         actual_sz, comp_sz, _ptr, flags, _rel = struct.unpack_from(storage_fmt, syms[storage_sym])
+        if comp_sz > len(raw):
+            raise SystemExit(
+                f"truncated bindata payload for {sym}: got {len(raw)} bytes, "
+                f"storage record requires {comp_sz}"
+            )
         expected_len = actual_sz
         compressed = bool(flags & 0x01)
         raw = raw[:comp_sz]

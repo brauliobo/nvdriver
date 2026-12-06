@@ -320,6 +320,44 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                 extractor.build_pack_from_object(blob, incomplete, "ga102")
             self.assertIn("Sec2GenericBl", str(ctx.exception))
 
+    def test_rm_object_rejects_out_of_file_sec2_descriptor_without_replacing_existing_pack(self) -> None:
+        blob, _expected = _make_bindata_pvt_elf64("ga102")
+        # Corrupt the .rodata section header so sh_offset + st_val + st_size extends past EOF,
+        # while st_val + st_size remains within declared sh_size.
+        corrupt = bytearray(blob)
+        (e_shoff,) = struct.unpack_from("<Q", corrupt, 40)
+        e_shentsize, _e_shnum, _e_shstrndx = struct.unpack_from("<HHH", corrupt, 58)
+        rodata_sh_off = e_shoff + 1 * e_shentsize
+        # sh_offset is at +24 inside Elf64_Shdr (<IIQQQQIIQQ)
+        struct.pack_into("<Q", corrupt, rodata_sh_off + 24, len(corrupt) - 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_obj = root / "good.o"
+            bad_obj = root / "bad.o"
+            out = root / "ga102_boot.fw"
+            good_obj.write_bytes(blob)
+            bad_obj.write_bytes(bytes(corrupt))
+
+            with redirect_stdout(io.StringIO()):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(good_obj), "--chip", "ga102", "-o", str(out)],
+                ):
+                    self.assertEqual(extractor.main(), 0)
+            original_pack = out.read_bytes()
+
+            with self.assertRaises(SystemExit) as ctx:
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["extract_gsp_boot_firmware.py", "--rm-object", str(bad_obj), "--chip", "ga102", "-o", str(out)],
+                ):
+                    extractor.main()
+            self.assertIn("truncated ELF64 payload", str(ctx.exception))
+            self.assertEqual(out.read_bytes(), original_pack)
+
 
 if __name__ == "__main__":
     unittest.main()
