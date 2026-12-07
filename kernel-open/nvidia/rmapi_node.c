@@ -781,6 +781,7 @@ struct nv_rs_rmapi_dma_map {
      * advances after a new `encoded[p]` entry is populated. */
     unsigned long *sorted_mapped_pfns;
     u64 sorted_mapped_count;
+    u64 sorted_mapped_charge;
     u64 mapped_pages_count;
     u64 mapped_pfn_gen;
     u64 sorted_mapped_gen;
@@ -864,6 +865,7 @@ struct nv_rs_rmapi_alloc {
     unsigned long max_pfn;
     unsigned long *sorted_pfns;
     u64 sorted_pfn_count;
+    u64 sorted_pfns_charge;
     bool pfn_bounds_valid;
     struct page *pages[];
 };
@@ -2211,6 +2213,7 @@ static void nv_rs_rmapi_dma_map_free_locked(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 charge = dm->charge;
     u64 reserved = dm->reserved;
+    u64 sorted_charge = dm->sorted_mapped_charge;
     u64 alloc_token = dm->alloc_token;
     bool user_pinned = dm->user_pinned;
 
@@ -2218,8 +2221,9 @@ static void nv_rs_rmapi_dma_map_free_locked(struct nv_rs_rmapi_dma_map *dm)
     kvfree(dm->sorted_mapped_pfns);
     dm->sorted_mapped_pfns = NULL;
     dm->sorted_mapped_count = 0;
+    dm->sorted_mapped_charge = 0;
     kvfree(dm);
-    nv_rs_alloc_reg_uncharge_extra(charge - reserved, user_pinned);
+    nv_rs_alloc_reg_uncharge_extra((charge - reserved) + sorted_charge, user_pinned);
     nv_rs_alloc_reg_return_map_charge(alloc_token, reserved, user_pinned);
 }
 
@@ -2295,25 +2299,27 @@ static void nv_rs_rmapi_dma_map_unmap_hw(struct nv_rs_rmapi_dma_map *dm,
  * neither in `DmaMapLedger` nor on `nv_rs_rmapi_pending_unmap_list`. Called unlocked. */
 static void nv_rs_rmapi_dma_map_free_unmapped(struct nv_rs_rmapi_dma_map *dm)
 {
-    u64 charge, reserved, alloc_token;
+    u64 charge, reserved, sorted_charge, alloc_token;
     bool user_pinned;
 
     if (!dm->coherent && dm->sg_mapped)
         sg_free_table(&dm->sgt);
     charge = dm->charge;
     reserved = dm->reserved;
+    sorted_charge = dm->sorted_mapped_charge;
     user_pinned = dm->user_pinned;
     alloc_token = dm->alloc_token;
     put_device(dm->dev);
     kvfree(dm->sorted_mapped_pfns);
     dm->sorted_mapped_pfns = NULL;
     dm->sorted_mapped_count = 0;
+    dm->sorted_mapped_charge = 0;
     kvfree(dm);
     /* The refund comes after the storage is gone: releasing the lock first (nv_rs_rmapi_uncharge_extra takes it) lets
      * a lookup on another GPU spend that headroom while the array that occupies it is still allocated. What the record
      * had reserved for this map goes back to the record instead of the budget, so a record that outlives the map does
      * not have to find that headroom again for its next attempt. */
-    nv_rs_rmapi_uncharge_extra(charge - reserved, user_pinned);
+    nv_rs_rmapi_uncharge_extra((charge - reserved) + sorted_charge, user_pinned);
     nv_rs_rmapi_return_map_charge(alloc_token, reserved, user_pinned);
 }
 
@@ -2580,6 +2586,7 @@ static void nv_rs_rmapi_shared_release(int extent);
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge)
 {
     u64 index;
+    u64 sorted_charge = alloc->sorted_pfns_charge;
     bool user_pinned = alloc->user_pinned;
 
     if (alloc->external_dma) {
@@ -2591,9 +2598,12 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         kvfree(alloc->sorted_pfns);
         alloc->sorted_pfns = NULL;
         alloc->sorted_pfn_count = 0;
+        alloc->sorted_pfns_charge = 0;
         kvfree(alloc);
         /* No pages of its own: the charge the imported mapping represents is the last thing to go. */
         nv_rs_rmapi_release_charge(charge, user_pinned);
+        if (sorted_charge)
+            nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
         if (rel) {
             if (nv_rs_ext_release_wq)
                 queue_work(nv_rs_ext_release_wq, &rel->work);
@@ -2634,10 +2644,13 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
     kvfree(alloc->sorted_pfns);
     alloc->sorted_pfns = NULL;
     alloc->sorted_pfn_count = 0;
+    alloc->sorted_pfns_charge = 0;
     kvfree(alloc);
     /* The charge goes last: while the pages above were being pooled or freed it was still counted, so a teardown
      * beside an admission cannot leave a page in neither the budget nor the pool. */
     nv_rs_rmapi_release_charge(charge, user_pinned);
+    if (sorted_charge)
+        nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
 }
 
 static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
@@ -4284,12 +4297,23 @@ static void nv_rs_rmapi_alloc_ensure_pfn_bounds(struct nv_rs_rmapi_alloc *alloc)
     alloc->pfn_bounds_valid = true;
 }
 
+/* Pages of memory budget occupied by a retained PFN index array of `count` entries
+ * (`count * sizeof(unsigned long)` rounded up to whole pages). */
+static u64 nv_rs_rmapi_pfn_array_pages(u64 count)
+{
+    const u64 pfns_per_page = PAGE_SIZE / sizeof(unsigned long);
+
+    if (!count)
+        return 0;
+    return count / pfns_per_page + (count % pfns_per_page ? 1 : 0);
+}
+
 /* Lazily caches sorted unique PFNs of `alloc->pages[0..alloc->count]` under
- * `nv_rs_rmapi_alloc_lock`. Returns 0 on success or -ENOMEM on allocation failure. */
+ * `nv_rs_rmapi_alloc_lock`. Returns 0 on success or -ENOMEM on budget/allocation failure. */
 static int nv_rs_rmapi_alloc_ensure_sorted_pfns(struct nv_rs_rmapi_alloc *alloc)
 {
     unsigned long *pfns;
-    u64 i, unique;
+    u64 i, unique, charge;
 
     if (!alloc || alloc->external_dma || !alloc->count)
         return 0;
@@ -4297,9 +4321,16 @@ static int nv_rs_rmapi_alloc_ensure_sorted_pfns(struct nv_rs_rmapi_alloc *alloc)
         return 0;
     if (alloc->count > SIZE_MAX / sizeof(*pfns))
         return -ENOMEM;
-    pfns = kvmalloc_array((size_t)alloc->count, sizeof(*pfns), GFP_KERNEL);
-    if (!pfns)
+    charge = nv_rs_rmapi_pfn_array_pages(alloc->count);
+    if (!nv_rs_alloc_reg_charge_extra(charge, alloc->user_pinned, nv_rs_sysmem_pool_len(),
+                                      nv_rs_rmapi_total_max_pages(),
+                                      nv_rs_rmapi_memory_max_pages()))
         return -ENOMEM;
+    pfns = kvmalloc_array((size_t)alloc->count, sizeof(*pfns), GFP_KERNEL);
+    if (!pfns) {
+        nv_rs_alloc_reg_uncharge_extra(charge, alloc->user_pinned);
+        return -ENOMEM;
+    }
     for (i = 0; i < alloc->count; i++)
         pfns[i] = page_to_pfn(alloc->pages[i]);
     if (alloc->count > 1)
@@ -4311,6 +4342,7 @@ static int nv_rs_rmapi_alloc_ensure_sorted_pfns(struct nv_rs_rmapi_alloc *alloc)
     }
     alloc->sorted_pfns = pfns;
     alloc->sorted_pfn_count = unique;
+    alloc->sorted_pfns_charge = charge;
     alloc->min_pfn = pfns[0];
     alloc->max_pfn = pfns[unique - 1];
     alloc->pfn_bounds_valid = true;
@@ -4337,22 +4369,41 @@ static void nv_rs_rmapi_dma_map_note_page_mapped(struct nv_rs_rmapi_dma_map *dm,
 }
 
 /* Lazily builds/refreshes `dm->sorted_mapped_pfns` for a per-page fallback DMA map under
- * `nv_rs_rmapi_alloc_lock`. Returns 0 on success or -ENOMEM on allocation failure. */
+ * `nv_rs_rmapi_alloc_lock`. Returns 0 on success or -ENOMEM on budget/allocation failure. */
 static int nv_rs_rmapi_dma_map_ensure_sorted_pfns(struct nv_rs_rmapi_dma_map *dm,
                                                   struct nv_rs_rmapi_alloc *alloc)
 {
     unsigned long *pfns;
-    u64 limit, i, n = 0, unique;
+    u64 limit, i, n = 0, unique, charge;
 
     if (!dm || !alloc || alloc->external_dma || dm->mapped_pages_count == 0)
         return 0;
     if (dm->sorted_mapped_pfns && dm->sorted_mapped_gen == dm->mapped_pfn_gen)
         return 0;
+    /* Any existing cached index is stale (`sorted_mapped_gen != mapped_pfn_gen`); release its
+     * storage and refund its budget charge before charging the replacement index. */
+    if (dm->sorted_mapped_pfns || dm->sorted_mapped_charge) {
+        u64 old_charge = dm->sorted_mapped_charge;
+
+        kvfree(dm->sorted_mapped_pfns);
+        dm->sorted_mapped_pfns = NULL;
+        dm->sorted_mapped_count = 0;
+        dm->sorted_mapped_charge = 0;
+        if (old_charge)
+            nv_rs_alloc_reg_uncharge_extra(old_charge, dm->user_pinned);
+    }
     if (dm->mapped_pages_count > SIZE_MAX / sizeof(*pfns))
         return -ENOMEM;
-    pfns = kvmalloc_array((size_t)dm->mapped_pages_count, sizeof(*pfns), GFP_KERNEL);
-    if (!pfns)
+    charge = nv_rs_rmapi_pfn_array_pages(dm->mapped_pages_count);
+    if (!nv_rs_alloc_reg_charge_extra(charge, dm->user_pinned, nv_rs_sysmem_pool_len(),
+                                      nv_rs_rmapi_total_max_pages(),
+                                      nv_rs_rmapi_memory_max_pages()))
         return -ENOMEM;
+    pfns = kvmalloc_array((size_t)dm->mapped_pages_count, sizeof(*pfns), GFP_KERNEL);
+    if (!pfns) {
+        nv_rs_alloc_reg_uncharge_extra(charge, dm->user_pinned);
+        return -ENOMEM;
+    }
     limit = dm->count < alloc->count ? dm->count : alloc->count;
     for (i = 0; i < limit && n < dm->mapped_pages_count; i++) {
         if (dm->encoded[i])
@@ -4368,9 +4419,9 @@ static int nv_rs_rmapi_dma_map_ensure_sorted_pfns(struct nv_rs_rmapi_dma_map *dm
     } else {
         unique = n;
     }
-    kvfree(dm->sorted_mapped_pfns);
     dm->sorted_mapped_pfns = pfns;
     dm->sorted_mapped_count = unique;
+    dm->sorted_mapped_charge = charge;
     dm->sorted_mapped_gen = dm->mapped_pfn_gen;
     return 0;
 }
@@ -4782,10 +4833,12 @@ static int nv_rs_rmapi_range_overlaps_dma_map_noalloc(struct nv_rs_rmapi_alloc *
             u64 direct_end = end_pg < peer_limit ? end_pg : peer_limit;
 
             for (i = start_pg; i < direct_end; i++) {
+                if (++work > max_work)
+                    return 1;
+                if ((work & 0xfff) == 0)
+                    cond_resched();
                 if (peer_dm->encoded[i])
                     return 1;
-                if (((i - start_pg) & 0xfff) == 0xfff)
-                    cond_resched();
             }
         }
         per_page = true;
@@ -4802,7 +4855,13 @@ static int nv_rs_rmapi_range_overlaps_dma_map_noalloc(struct nv_rs_rmapi_alloc *
     }
 
     for (i = start_pg; i < end_pg; i++) {
-        unsigned long pfn = page_to_pfn(a->pages[i]);
+        unsigned long pfn;
+
+        if (++work > max_work)
+            return 1;
+        if ((work & 0xfff) == 0)
+            cond_resched();
+        pfn = page_to_pfn(a->pages[i]);
 
         if (per_page) {
             if (pfn < peer_dm->mapped_min_pfn || pfn > peer_dm->mapped_max_pfn)
@@ -5910,9 +5969,14 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         dm->mapped_pages_count = prev_mapped_pages_count;
         dm->mapped_pfn_gen++;
         if (dm->mapped_pages_count == 0) {
+            u64 sorted_charge = dm->sorted_mapped_charge;
+
             kvfree(dm->sorted_mapped_pfns);
             dm->sorted_mapped_pfns = NULL;
             dm->sorted_mapped_count = 0;
+            dm->sorted_mapped_charge = 0;
+            if (sorted_charge)
+                nv_rs_alloc_reg_uncharge_extra(sorted_charge, dm->user_pinned);
         }
         if (!prev_needs_sync && dm->needs_sync) {
             nv_rs_dma_reg_clear_needs_sync(alloc, gpu_id, dm->dev);

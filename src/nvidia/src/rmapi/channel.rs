@@ -619,6 +619,16 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// Registers a non-stall completion notification subscription for `(gpu, notify_index)`
+    /// when the first `NV_SEMAPHORE_SURFACE` channel binding references that index (`0 -> 1`).
+    fn register_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) -> NvStatus {
+        status::OK
+    }
+
+    /// Unregisters the non-stall completion notification subscription for `(gpu, notify_index)`
+    /// when the last `NV_SEMAPHORE_SURFACE` channel binding for that index is removed (`1 -> 0`).
+    fn unregister_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) {}
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
@@ -6217,6 +6227,7 @@ mod unit_tests {
                 size: 0x1000,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
                 backing: Backing::System {
                     pages: 0x77,
                     contiguous: false,
@@ -6235,6 +6246,7 @@ mod unit_tests {
                 size: 0x1000,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
                 backing: Backing::Video {
                     offset: 0x88_0000,
                     bytes: 0x1000,

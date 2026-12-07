@@ -1254,6 +1254,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     },
                     p2p: 0,
                     duped: false,
+                    object_id: 0,
                 }
             }
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
@@ -2883,6 +2884,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     backing,
                                     p2p: 0,
                                     duped: false,
+                                    object_id: 0,
                                 };
                                 memory::release(&tmp, os);
                             }
@@ -4897,6 +4899,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
+            entry_id: 0,
         };
         if self.classes.insert_entry(sem_entry).is_err() {
             let _ = self.classes.memory.remove(sem_obj.client, sem_obj.handle);
@@ -4951,6 +4954,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                entry_id: 0,
             };
             if self.classes.insert_entry(max_entry).is_err() {
                 let _ = self.classes.memory.remove(max_obj.client, max_obj.handle);
@@ -5405,6 +5409,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 },
                 p2p: 0,
                 duped: true,
+                object_id: 0,
             })
             .is_err()
         {
@@ -5432,6 +5437,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                entry_id: 0,
             })
             .is_err()
         {
@@ -5501,6 +5507,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .is_err()
         {
@@ -5528,6 +5535,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                entry_id: 0,
             })
             .is_err()
         {
@@ -5611,6 +5619,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 backing,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             };
             memory::release(&tmp, os);
         }
@@ -5819,6 +5828,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 backing: mem_ref.backing,
                 p2p: mem_ref.p2p,
                 duped: true,
+                object_id: 0,
             };
             if self.classes.memory.insert(mem).is_err() {
                 let mut no_os = NoOs;
@@ -6527,6 +6537,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         let server = &self.server;
+        self.classes.clear_semsurf_notifies_for_gpu(
+            gpu_id,
+            |c| should_skip_client(c, server.client_owner(c)),
+            engine,
+        );
         self.classes
             .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
         self.classes.channels.recover_retired_channels_with_memory(
@@ -7380,6 +7395,7 @@ mod version_negotiation_tests {
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                entry_id: 0,
             })
             .unwrap();
 
@@ -7772,6 +7788,7 @@ mod version_negotiation_tests {
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                entry_id: 0,
             })
             .unwrap();
         assert_eq!(

@@ -6,6 +6,17 @@
 use super::status;
 use nv_rs_abi::NvStatus;
 
+/// Maximum consecutive `Ok(false)` deferrals allowed for a blocked `MAP` operation at the
+/// head of a `MemMapperQueue` before failing terminally with `INVALID_STATE`. Prevents
+/// unbounded per-millisecond `fb_flush` + `tlb_invalidate` cleanup retries under
+/// `nv_rs_rmapi_lock` when an overlapping unconfirmed cleanup cannot retire.
+pub const MAX_BLOCKED_MAP_RETRIES: u16 = 16;
+
+/// Sentinel object identity recorded on a [`MemMapperNode`] when the referenced handle did not
+/// exist at enqueue time, guaranteeing replay fails with `OBJECT_NOT_FOUND` even if a new
+/// object is later allocated under the same handle value.
+pub const MM_OBJ_ID_MISSING: u64 = u64::MAX;
+
 /// One queued operation node in the `NV_MEMORY_MAPPER` FIFO pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemMapperNode {
@@ -19,6 +30,15 @@ pub struct MemMapperNode {
     pub virt_off: u64,
     pub phys_off: u64,
     pub size: u64,
+    /// Monotonic `memory::Object::object_id` of `h_virt` captured at submission time
+    /// (`0` = unchecked, `MM_OBJ_ID_MISSING` = absent at submission).
+    pub virt_obj_id: u64,
+    /// Monotonic `memory::Object::object_id` of the resolved physical backing for `h_phys`
+    /// captured at submission time (`0` = unchecked, `MM_OBJ_ID_MISSING` = absent at submission).
+    pub phys_obj_id: u64,
+    /// Monotonic `gpu::Entry::entry_id` when `h_phys` resolved through a `Kind::ContextDma`
+    /// alias at submission time (`0` when `h_phys` named a memory object directly).
+    pub ctxdma_obj_id: u64,
 }
 
 impl MemMapperNode {
@@ -33,6 +53,9 @@ impl MemMapperNode {
         virt_off: 0,
         phys_off: 0,
         size: 0,
+        virt_obj_id: 0,
+        phys_obj_id: 0,
+        ctxdma_obj_id: 0,
     };
 }
 
@@ -47,6 +70,8 @@ pub struct MemMapperQueue {
     /// Pending FIFO queue head/tail (`0` = empty, else `pool_index + 1`).
     pub q_head: u16,
     pub q_tail: u16,
+    /// Number of consecutive `Ok(false)` deferrals observed for the current head `MAP` op.
+    pub head_retries: u16,
 }
 
 impl MemMapperQueue {
@@ -56,6 +81,7 @@ impl MemMapperQueue {
         failed_status: 0,
         q_head: 0,
         q_tail: 0,
+        head_retries: 0,
     };
 
     pub const fn with_max_size(max_queue_size: u32) -> Self {
@@ -120,6 +146,7 @@ impl MemMapperQueue {
             self.q_tail = 0;
         }
         self.q_len = self.q_len.saturating_sub(1);
+        self.head_retries = 0;
         pool[pi] = MemMapperNode::EMPTY;
         *pending_count = pending_count.saturating_sub(1);
         Some(n)
@@ -128,6 +155,7 @@ impl MemMapperQueue {
     /// Drops all queued operations on this mapper.
     pub fn clear(&mut self, pool: &mut [MemMapperNode], pending_count: &mut u32) {
         while self.pop(pool, pending_count).is_some() {}
+        self.head_retries = 0;
     }
 
     /// Applies one `exec_mm_op` outcome to this queue. Returns `true` to continue pumping.
@@ -143,7 +171,16 @@ impl MemMapperQueue {
                 let _ = self.pop(pool, pending_count);
                 true
             }
-            Ok(false) => false,
+            Ok(false) => {
+                if self.peek(pool).is_some_and(|op| op.op_type == 1) {
+                    self.head_retries = self.head_retries.saturating_add(1);
+                    if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
+                        self.failed_status = status::INVALID_STATE.0;
+                        self.clear(pool, pending_count);
+                    }
+                }
+                false
+            }
             Err(st) => {
                 // Latch the failure and abort remaining queued ops (including any following
                 // SEMAPHORE_SIGNAL) so waiters are never released past a failed op.
@@ -152,6 +189,43 @@ impl MemMapperQueue {
                 false
             }
         }
+    }
+}
+
+/// Verifies that the memory/ContextDma handles referenced by a queued or retrying `MAP` (`1`)
+/// or `UNMAP` (`2`) operation still resolve to the exact monotonic object identities captured
+/// at submission time. Prevents freeing and reusing a handle from binding a replacement object.
+#[inline]
+pub fn verify_mm_op_identities(
+    op: &MemMapperNode,
+    cur_virt_id: Option<u64>,
+    cur_phys_id: Option<u64>,
+    cur_ctxdma_id: Option<u64>,
+) -> Result<(), u32> {
+    match op.op_type {
+        1 => {
+            if op.virt_obj_id != 0 && cur_virt_id != Some(op.virt_obj_id) {
+                return Err(status::OBJECT_NOT_FOUND.0);
+            }
+            if op.ctxdma_obj_id != 0 {
+                if cur_ctxdma_id != Some(op.ctxdma_obj_id) {
+                    return Err(status::OBJECT_NOT_FOUND.0);
+                }
+            } else if op.phys_obj_id != 0 && cur_ctxdma_id.is_some() {
+                return Err(status::OBJECT_NOT_FOUND.0);
+            }
+            if op.phys_obj_id != 0 && cur_phys_id != Some(op.phys_obj_id) {
+                return Err(status::OBJECT_NOT_FOUND.0);
+            }
+            Ok(())
+        }
+        2 => {
+            if op.virt_obj_id != 0 && cur_virt_id != Some(op.virt_obj_id) {
+                return Err(status::OBJECT_NOT_FOUND.0);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -425,5 +499,164 @@ mod tests {
         assert_eq!(q.q_len, 0);
         assert_eq!(pending, 0);
         assert_eq!(q.failed_status, 0);
+    }
+
+    #[test]
+    fn mem_mapper_blocked_map_retries_are_bounded_and_reset_on_pop() {
+        let mut pool = [MemMapperNode::EMPTY; 8];
+        let mut pending = 0u32;
+        let mut q = MemMapperQueue::with_max_size(8);
+
+        let map1 = MemMapperNode {
+            op_type: 1,
+            h_virt: 0x100,
+            h_phys: 0x200,
+            size: 0x1000,
+            ..MemMapperNode::EMPTY
+        };
+        let map2 = MemMapperNode {
+            op_type: 1,
+            h_virt: 0x100,
+            h_phys: 0x201,
+            virt_off: 0x1000,
+            size: 0x1000,
+            ..MemMapperNode::EMPTY
+        };
+        let trailing_sig = MemMapperNode {
+            op_type: 4,
+            h_virt: 0,
+            virt_off: 55,
+            ..MemMapperNode::EMPTY
+        };
+        assert!(q.push(&mut pool, &mut pending, map1));
+        assert!(q.push(&mut pool, &mut pending, map2));
+        assert!(q.push(&mut pool, &mut pending, trailing_sig));
+
+        // Up to MAX_BLOCKED_MAP_RETRIES - 1 consecutive blocked deferrals keep `map1` queued.
+        for attempt in 1..MAX_BLOCKED_MAP_RETRIES {
+            assert!(!q.apply_op_outcome(
+                &mut pool,
+                &mut pending,
+                classify_mm_map_result(Err((status::BUSY_RETRY, true)))
+            ));
+            assert_eq!(q.head_retries, attempt);
+            assert_eq!(q.failed_status, 0);
+            assert_eq!(q.q_len, 3);
+            assert_eq!(pending, 3);
+        }
+
+        // Completing `map1` pops it and resets `head_retries` to 0 so `map2` gets a full budget.
+        assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_map_result(Ok(()))));
+        assert_eq!(q.head_retries, 0);
+        assert_eq!(q.q_len, 2);
+        assert_eq!(pending, 2);
+        assert_eq!(q.peek(&pool).map(|n| n.h_phys), Some(0x201));
+
+        // Exhausting MAX_BLOCKED_MAP_RETRIES on `map2` terminates cleanly with INVALID_STATE,
+        // latches `failed_status`, resets `head_retries`, and drops trailing ops.
+        for attempt in 1..MAX_BLOCKED_MAP_RETRIES {
+            assert!(!q.apply_op_outcome(
+                &mut pool,
+                &mut pending,
+                classify_mm_map_result(Err((status::BUSY_RETRY, true)))
+            ));
+            assert_eq!(q.head_retries, attempt);
+            assert_eq!(q.failed_status, 0);
+            assert_eq!(q.q_len, 2);
+        }
+        assert!(!q.apply_op_outcome(
+            &mut pool,
+            &mut pending,
+            classify_mm_map_result(Err((status::BUSY_RETRY, true)))
+        ));
+        assert_eq!(q.failed_status, status::INVALID_STATE.0);
+        assert_eq!(q.q_len, 0);
+        assert_eq!(pending, 0);
+        assert_eq!(q.head_retries, 0);
+        assert_eq!(q.peek(&pool), None);
+
+        // SEMAPHORE_WAIT (op_type == 3) is NOT bounded by MAX_BLOCKED_MAP_RETRIES.
+        q.failed_status = 0;
+        let wait_op = MemMapperNode {
+            op_type: 3,
+            h_virt: 0,
+            virt_off: 100,
+            ..MemMapperNode::EMPTY
+        };
+        assert!(q.push(&mut pool, &mut pending, wait_op));
+        for _ in 0..(MAX_BLOCKED_MAP_RETRIES * 3) {
+            assert!(!q.apply_op_outcome(&mut pool, &mut pending, Ok(false)));
+        }
+        assert_eq!(q.failed_status, 0);
+        assert_eq!(q.q_len, 1);
+        assert_eq!(q.head_retries, 0);
+    }
+
+    #[test]
+    fn mem_mapper_verify_op_identities_rejects_freed_or_reused_handles() {
+        let map_op = MemMapperNode {
+            op_type: 1,
+            h_virt: 0x10,
+            h_phys: 0x20,
+            virt_obj_id: 10,
+            phys_obj_id: 20,
+            ctxdma_obj_id: 0,
+            ..MemMapperNode::EMPTY
+        };
+        assert_eq!(
+            verify_mm_op_identities(&map_op, Some(10), Some(20), None),
+            Ok(())
+        );
+        // Freed or reused h_phys rejects with OBJECT_NOT_FOUND.
+        assert_eq!(
+            verify_mm_op_identities(&map_op, Some(10), None, None),
+            Err(status::OBJECT_NOT_FOUND.0)
+        );
+        assert_eq!(
+            verify_mm_op_identities(&map_op, Some(10), Some(21), None),
+            Err(status::OBJECT_NOT_FOUND.0)
+        );
+        // Replacing a direct memory handle with a ContextDma pointing at the same backing rejects.
+        assert_eq!(
+            verify_mm_op_identities(&map_op, Some(10), Some(20), Some(99)),
+            Err(status::OBJECT_NOT_FOUND.0)
+        );
+        // ContextDma alias requires both ctxdma_obj_id and phys_obj_id to match.
+        let ctx_map_op = MemMapperNode {
+            ctxdma_obj_id: 50,
+            ..map_op
+        };
+        assert_eq!(
+            verify_mm_op_identities(&ctx_map_op, Some(10), Some(20), Some(50)),
+            Ok(())
+        );
+        assert_eq!(
+            verify_mm_op_identities(&ctx_map_op, Some(10), Some(20), Some(51)),
+            Err(status::OBJECT_NOT_FOUND.0)
+        );
+        // Handle missing at submission time never matches a newly created object.
+        let missing_op = MemMapperNode {
+            phys_obj_id: MM_OBJ_ID_MISSING,
+            ..map_op
+        };
+        assert_eq!(
+            verify_mm_op_identities(&missing_op, Some(10), Some(20), None),
+            Err(status::OBJECT_NOT_FOUND.0)
+        );
+        // UNMAP checks virt_obj_id.
+        let unmap_op = MemMapperNode {
+            op_type: 2,
+            h_virt: 0x10,
+            virt_obj_id: 10,
+            ..MemMapperNode::EMPTY
+        };
+        assert_eq!(
+            verify_mm_op_identities(&unmap_op, Some(10), None, None),
+            Ok(())
+        );
+        assert_eq!(
+            verify_mm_op_identities(&unmap_op, Some(11), None, None),
+            Err(status::OBJECT_NOT_FOUND.0)
+        );
     }
 }

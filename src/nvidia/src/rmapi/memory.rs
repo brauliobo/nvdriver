@@ -2514,6 +2514,10 @@ pub struct Object {
     pub p2p: u32,
     /// True when created via `NV_ESC_RM_DUP_OBJECT`; freeing does not release backing storage.
     pub duped: bool,
+    /// Monotonic identity assigned on [`Table::insert`] so queued async operations (such as
+    /// `NV_MEMORY_MAPPER` `MAP`/`UNMAP`) cannot silently bind a replacement object after handle
+    /// free and reuse.
+    pub object_id: u64,
 }
 
 /// How a video memory object counts in `NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA`.
@@ -2605,6 +2609,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// Next monotonic non-zero identity assigned by [`Table::insert`].
+    next_object_id: u64,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2670,6 +2676,7 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            next_object_id: 1,
         }
     }
 
@@ -3827,11 +3834,18 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
-    pub fn insert(&mut self, object: Object) -> Result<(), NvStatus> {
+    pub fn insert(&mut self, mut object: Object) -> Result<(), NvStatus> {
+        let next_id = self
+            .next_object_id
+            .checked_add(1)
+            .filter(|&id| id < u64::MAX)
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        object.object_id = self.next_object_id;
         let slot = self
             .objects
             .insert(object)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.next_object_id = next_id;
         self.obj_index.insert(object.client, object.handle, slot);
         if !self.dma_refs_disabled {
             while self.dma_refs.len() <= slot {
@@ -4519,6 +4533,7 @@ mod tests {
             backing: shared,
             p2p: 0,
             duped: false,
+            object_id: 0,
         };
         let mut table: Table = Table::new();
         table.insert(object(10)).unwrap();
@@ -4573,6 +4588,7 @@ mod tests {
                 backing: backing_a,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         // Duped/IPC alias pointing at the same physical range on the same GPU.
@@ -4585,6 +4601,7 @@ mod tests {
                 backing: backing_a,
                 p2p: 0,
                 duped: true,
+                object_id: 0,
             })
             .unwrap();
         // Distinct range on the same GPU, plus a range on another GPU.
@@ -4597,6 +4614,7 @@ mod tests {
                 backing: backing_b,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         table
@@ -4608,6 +4626,7 @@ mod tests {
                 backing: backing_a,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
 
@@ -4630,6 +4649,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         table
@@ -4647,6 +4667,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: true,
+                object_id: 0,
             })
             .unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0x0580_0000));
@@ -4694,6 +4715,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         table
@@ -4705,6 +4727,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: true,
+                object_id: 0,
             })
             .unwrap();
         assert_eq!(
@@ -4728,6 +4751,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         assert_eq!(
@@ -4751,6 +4775,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         assert_eq!(
@@ -4905,6 +4930,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         table
@@ -4916,6 +4942,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: true,
+                object_id: 0,
             })
             .unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0x1000_0000));
@@ -4938,6 +4965,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0x1400_0000));
@@ -4981,6 +5009,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
 
@@ -5028,6 +5057,7 @@ mod tests {
             },
             p2p: 0,
             duped: false,
+            object_id: 0,
         };
         table.insert(scatter_obj).unwrap();
 
@@ -5145,6 +5175,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
 
@@ -5176,6 +5207,7 @@ mod tests {
             },
             p2p: 0,
             duped: false,
+            object_id: 0,
         };
         assert_eq!(
             table.video_phys_at(&rev_obj, 0),
@@ -5250,6 +5282,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
 
@@ -5272,6 +5305,7 @@ mod tests {
             backing,
             p2p: 0,
             duped: false,
+            object_id: 0,
         };
         table.insert(obj).unwrap();
         // Add a duped handle and two export pins referencing the exact same scatter_id.
@@ -5346,6 +5380,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         let mut blk = make_video_block(0x00a0_0000, 3, 0, 0);
@@ -5367,6 +5402,7 @@ mod tests {
                 backing,
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         assert!(table.pin_export(5, backing));
@@ -5442,6 +5478,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         table
@@ -5459,6 +5496,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: true,
+                object_id: 0,
             })
             .unwrap();
 
@@ -5497,6 +5535,7 @@ mod tests {
             backing,
             p2p: 0,
             duped,
+            object_id: 0,
         };
         let mut table: Table = Table::new();
         let shared = video(0x2000_0000, 0x0100_0000);
@@ -5698,6 +5737,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .unwrap();
         // A 20 MiB explicit NONCONTIGUOUS(1) request must prefer the contiguous 56 MiB span
@@ -5719,6 +5759,7 @@ mod tests {
             gpu,
             size: bytes,
             duped: false,
+            object_id: 0,
             p2p: 0,
             backing: Backing::Video {
                 offset,
@@ -5837,6 +5878,7 @@ mod tests {
             gpu: 0,
             size,
             duped: false,
+            object_id: 0,
             p2p: 0,
             backing: Backing::Virtual {
                 space,

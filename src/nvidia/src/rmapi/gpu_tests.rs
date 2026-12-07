@@ -4951,6 +4951,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
+            entry_id: 0,
         })
         .unwrap();
     node.classes
@@ -4973,6 +4974,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
+            entry_id: 0,
         })
         .unwrap();
     let mut ctrl_gv = [0u8; 32];
@@ -5010,6 +5012,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
+            entry_id: 0,
         })
         .unwrap();
     let mut ctrl_root = [0u8; 32];
@@ -6915,7 +6918,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     let mut ss_p = [0u8; 16];
     ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-    ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    // Native 64-bit GPU (Ampere+): hMaxSubmittedMem must be 0.
+    ss_p[4..8].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         alloc_obj(
             &mut node,
@@ -7012,7 +7016,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let h_sem_ref = u32::from_le_bytes(ref_p[0..4].try_into().unwrap());
     let h_max_ref = u32::from_le_bytes(ref_p[4..8].try_into().unwrap());
     assert_ne!(h_sem_ref, 0);
-    assert_eq!(h_sem_ref, h_max_ref);
+    assert_eq!(h_max_ref, 0);
 
     // Verify 0x2080_1352 on GA102 returns stride=0x20, threshold=0x10, maxSubmitted=0x18, caps=3.
     let mut layout_top = [0u8; 32];
@@ -8882,6 +8886,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
+            entry_id: 0,
         })
         .unwrap();
     // Exact lookup for GPU 0 must NOT return GPU 1's subdevice.
@@ -8915,6 +8920,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
+            entry_id: 0,
         })
         .unwrap();
     assert_eq!(
@@ -10549,6 +10555,9 @@ mod pr10_tests {
         unmap_sparse_log: Vec<(u32, u64, u64, u64, bool)>,
         map_sparse_log: Vec<bool>,
         pub(super) op_log: Option<std::rc::Rc<std::cell::RefCell<Vec<TestOp>>>>,
+        pub(super) semsurf_notify_regs: Vec<(u32, u32)>,
+        pub(super) semsurf_notify_unregs: Vec<(u32, u32)>,
+        pub(super) fail_semsurf_notify_on: Option<u32>,
     }
 
     impl TestEngine {
@@ -10841,6 +10850,16 @@ mod pr10_tests {
         fn defers_dma_map_commit(&self, _: u32) -> bool {
             self.defer_dma_commit
         }
+        fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> nv_rs_abi::NvStatus {
+            if self.fail_semsurf_notify_on == Some(notify_index) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            self.semsurf_notify_regs.push((gpu, notify_index));
+            status::OK
+        }
+        fn unregister_semsurf_notify(&mut self, gpu: u32, notify_index: u32) {
+            self.semsurf_notify_unregs.push((gpu, notify_index));
+        }
         fn unmap_space(
             &mut self,
             gpu: u32,
@@ -10934,6 +10953,14 @@ mod pr10_tests {
         });
         facts.vram_total_bytes = 0x3_0000_0000;
         g.facts = Some(facts);
+        g
+    }
+
+    /// Pre-Ampere (Volta GV100) GPU whose `semsurf_caps() == 0` (split 32-bit mode permitted).
+    pub(super) fn gv100_split(minor: u32, gpu_id: u32) -> Gpu {
+        let mut g = v100(minor);
+        g.card.gpu_id = gpu_id;
+        g.card.pci_info.bus = minor as u8;
         g
     }
 
@@ -17167,6 +17194,7 @@ mod pr10_tests {
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .is_ok());
         // Fixed DMA_MAP overlapping the quarantined extent must be rejected.
@@ -17492,7 +17520,7 @@ mod pr10_tests {
 
 mod pr11_sem_surf_tests {
     extern crate alloc;
-    use super::pr10_tests::{alloc_with, ga106, run_escape, TestEngine, TestOs};
+    use super::pr10_tests::{alloc_with, ga106, gv100_split, run_escape, TestEngine, TestOs};
     use super::*;
     use crate::rmapi::memory;
     use alloc::vec;
@@ -17621,7 +17649,7 @@ mod pr11_sem_surf_tests {
         let gpu_id = 0x1101u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
-        let who = caller(101, false, 1);
+        let who = caller(101, false, 3);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
 
@@ -17714,7 +17742,39 @@ mod pr11_sem_surf_tests {
             status::INVALID_ARGUMENT.0
         );
 
-        // Missing hMaxSubmittedMem -> OBJECT_NOT_FOUND.
+        // On native 64-bit GPUs (Ampere+), ANY nonzero hMaxSubmittedMem — including h_max == h_sem
+        // or a distinct handle — must be rejected with INVALID_PARAMETER BEFORE pinning either backing.
+        da_p[0..4].copy_from_slice(&0x3e01u32.to_le_bytes());
+        for bad_max in [0xdead_beefu32, 0x4001, 0x3e02, 0x3e01] {
+            da_p[4..8].copy_from_slice(&bad_max.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    sub,
+                    0xda01,
+                    CLASS_SEMAPHORE_SURFACE,
+                    &mut da_p,
+                ),
+                status::INVALID_PARAMETER.0
+            );
+            assert!(node.classes.sem_surf(cl, 0xda01).is_none());
+            assert!(node.classes.find_semsurf(1).is_none());
+        }
+
+        // Pre-Ampere split-mode GPU (semsurf_caps == 0) still validates hMaxSubmittedMem errors
+        // (OBJECT_NOT_FOUND, INVALID_ARGUMENT on VRAM, BUFFER_TOO_SMALL).
+        node.gpus.add(gv100_split(1, 0x0001_1011)).unwrap();
+        node.gpu_open(1).unwrap();
+        let mut dev_split_p = device_block(cl);
+        dev_split_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_split) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_split_p);
+        assert_eq!(st, 0);
+        let (st, sub_split) = alloc(&mut node, &who, dev_split, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
         da_p[0..4].copy_from_slice(&0x3e01u32.to_le_bytes());
         da_p[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
         assert_eq!(
@@ -17724,15 +17784,13 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda01,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut da_p,
             ),
             status::OBJECT_NOT_FOUND.0
         );
-
-        // hMaxSubmittedMem VRAM -> INVALID_ARGUMENT.
         da_p[4..8].copy_from_slice(&0x4001u32.to_le_bytes());
         assert_eq!(
             alloc_with(
@@ -17741,15 +17799,13 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda01,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut da_p,
             ),
             status::INVALID_ARGUMENT.0
         );
-
-        // hMaxSubmittedMem smaller than hSemaphoreMem -> BUFFER_TOO_SMALL.
         da_p[4..8].copy_from_slice(&0x3e02u32.to_le_bytes());
         assert_eq!(
             alloc_with(
@@ -17758,7 +17814,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda01,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut da_p,
@@ -17931,7 +17987,7 @@ mod pr11_sem_surf_tests {
             status::INVALID_PARAMETER.0
         );
 
-        // Bind notify indices [12, 13], dedup [12, 14], partially unbind [13], then unbind all (num=0).
+        // Bind notify indices [12, 13] -> registers (gpu_id, 12) and (gpu_id, 13) once.
         bind[4..8].copy_from_slice(&2u32.to_le_bytes());
         bind[8..12].copy_from_slice(&12u32.to_le_bytes());
         bind[12..16].copy_from_slice(&13u32.to_le_bytes());
@@ -17949,6 +18005,11 @@ mod pr11_sem_surf_tests {
             ),
             0
         );
+        assert_eq!(eng.semsurf_notify_regs, vec![(gpu_id, 12), (gpu_id, 13)]);
+        assert!(eng.semsurf_notify_unregs.is_empty());
+
+        // Second bind on the same channel returns INSERT_DUPLICATE_NAME without modifying the
+        // stored binding or registering additional notify subscriptions (stock 580.178.04 parity).
         bind[12..16].copy_from_slice(&14u32.to_le_bytes());
         assert_eq!(
             ctrl_with_flags(
@@ -17962,8 +18023,12 @@ mod pr11_sem_surf_tests {
                 0,
                 &mut bind
             ),
-            0
+            status::INSERT_DUPLICATE_NAME.0
         );
+        assert_eq!(eng.semsurf_notify_regs, vec![(gpu_id, 12), (gpu_id, 13)]);
+
+        // First valid UNBIND_CHANNEL removes the FULL recorded binding [12, 13] regardless of
+        // the request's indices (passing only [13]), unregistering BOTH 12 and 13!
         bind[4..8].copy_from_slice(&1u32.to_le_bytes());
         bind[8..12].copy_from_slice(&13u32.to_le_bytes());
         assert_eq!(
@@ -17980,6 +18045,9 @@ mod pr11_sem_surf_tests {
             ),
             0
         );
+        assert_eq!(eng.semsurf_notify_unregs, vec![(gpu_id, 12), (gpu_id, 13)]);
+
+        // Second unbind on an already-unbound channel returns INVALID_OBJECT (stock parity).
         bind[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
             ctrl_with_flags(
@@ -17993,22 +18061,7 @@ mod pr11_sem_surf_tests {
                 0,
                 &mut bind
             ),
-            0
-        );
-        // Unbinding an already-unbound channel returns OBJECT_NOT_FOUND.
-        assert_eq!(
-            ctrl_with_flags(
-                &mut node,
-                &mut os,
-                &mut eng,
-                who_a,
-                cl_a,
-                0xda01,
-                0x00da_0006,
-                0,
-                &mut bind
-            ),
-            status::OBJECT_NOT_FOUND.0
+            status::INVALID_OBJECT.0
         );
 
         // RM_DUP_OBJECT mirrors SemaphoreSurfaceEntry and pins backing.
@@ -18122,7 +18175,7 @@ mod pr11_sem_surf_tests {
     fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1103u32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(120, false, 1);
         let mut os = TestOs::default();
@@ -18650,8 +18703,8 @@ mod pr11_sem_surf_tests {
         let gpu_id = 0x1105u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
-        let who_a = caller(140, false, 1);
-        let who_b = caller(141, false, 1);
+        let who_a = caller(140, false, 3);
+        let who_b = caller(141, false, 3);
         let mut os = TestOs::default();
         os.ctl_fds.push((7, 0xfd00_0007));
         let mut eng = TestEngine::active();
@@ -18683,8 +18736,9 @@ mod pr11_sem_surf_tests {
         let tok_split_sem = os.pages[2].0;
         let tok_split_max = os.pages[3].0;
 
-        // 1) PRRT_kwDOV-kH5s7AZKJn: Aliased 64-bit semaphore surface (`h_sem == h_max`, `is_64bit == true`)
-        // MUST use one 64-bit slot layout at +0x00 across both Bound::control and Node::control paths.
+        // 1) Native 64-bit GPU (Ampere+): nonzero `h_max` (including `h_sem == h_max`) is
+        //    rejected with INVALID_PARAMETER before pinning, while `h_max == 0` creates a
+        //    64-bit slot layout at +0x00 across both Bound::control and Node::control paths.
         let mut alias64_p = [0u8; 16];
         alias64_p[0..4].copy_from_slice(&0x3e01u32.to_le_bytes());
         alias64_p[4..8].copy_from_slice(&0x3e01u32.to_le_bytes());
@@ -18700,10 +18754,25 @@ mod pr11_sem_surf_tests {
                 CLASS_SEMAPHORE_SURFACE,
                 &mut alias64_p,
             ),
+            status::INVALID_PARAMETER.0
+        );
+        alias64_p[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_a,
+                cl_a,
+                sub_a,
+                0xda01,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut alias64_p,
+            ),
             0
         );
         let sem_entry = node.classes.sem_surf(cl_a, 0xda01).copied().unwrap();
-        assert!(sem_entry.same_as_sem && sem_entry.is_64bit);
+        assert!(!sem_entry.same_as_sem && sem_entry.is_64bit);
         let hi_val = 0x0000_0001_0000_0005u64;
         // Register waiter for 0x1_0000_0005 through Node::control (semsurf_waiters),
         // then write 0x1_0000_0005 via SET_VALUE and verify 64-bit slot layout + satisfaction!
@@ -18830,7 +18899,15 @@ mod pr11_sem_surf_tests {
         os.race_before_cmpxchg_u64 = Some((tok_alias64, 0, race_t));
         node.semsurf_event_callback(&mut os, gpu_id, 0);
         assert_eq!(os.read_u64(tok_alias64, 0), race_t);
-        // (b) Split 32-bit surface (`service_user_semsurf_waiters`)
+        // (b) Split 32-bit surface (`service_user_semsurf_waiters`) on a pre-Ampere split-mode GPU.
+        node.gpus.add(gv100_split(1, 0x0001_1051)).unwrap();
+        node.gpu_open(1).unwrap();
+        let mut dev_split_p = device_block(cl_a);
+        dev_split_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_split) = alloc(&mut node, &who_a, cl_a, CLASS_DEVICE, &dev_split_p);
+        assert_eq!(st, 0);
+        let (st, sub_split) = alloc(&mut node, &who_a, dev_split, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
         let mut split_p = [0u8; 16];
         split_p[0..4].copy_from_slice(&0x3e03u32.to_le_bytes());
         split_p[4..8].copy_from_slice(&0x3e04u32.to_le_bytes());
@@ -18841,7 +18918,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who_a,
                 cl_a,
-                sub_a,
+                sub_split,
                 0xda05,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut split_p,
@@ -18868,7 +18945,7 @@ mod pr11_sem_surf_tests {
         os.write_u64(tok_split_sem, 0, 10);
         os.write_u64(tok_split_max, SEMSURF_MAX_SUBMITTED_OFF, 30);
         os.race_before_cmpxchg_u32 = Some((tok_split_sem, 0, 30));
-        node.semsurf_event_callback(&mut os, gpu_id, 0);
+        node.semsurf_event_callback(&mut os, 0x0001_1051, 0);
         assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 30);
         assert_eq!(os.read_u64(tok_split_max, SEMSURF_MAX_SUBMITTED_OFF), 30);
 
@@ -19357,7 +19434,7 @@ mod pr11_sem_surf_tests {
         let gpu_id = 0x1106u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
-        let who = caller(150, false, 1);
+        let who = caller(150, false, 3);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
 
@@ -19452,7 +19529,7 @@ mod pr11_sem_surf_tests {
         assert_eq!(os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
 
         // 3) Shared-backing layout compatibility + O(waiters + slots) multi-slot threshold init.
-        // Incompatible split 32-bit surface on the same 64-bit backing (0x3e10 + 0x3e12) is rejected.
+        // Nonzero hMaxSubmittedMem on native 64-bit Ampere GPU is rejected with INVALID_PARAMETER.
         let mut p_incompat = [0u8; 16];
         p_incompat[0..4].copy_from_slice(&0x3e10u32.to_le_bytes());
         p_incompat[4..8].copy_from_slice(&0x3e12u32.to_le_bytes());
@@ -19468,7 +19545,7 @@ mod pr11_sem_surf_tests {
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_incompat,
             ),
-            status::INVALID_ARGUMENT.0
+            status::INVALID_PARAMETER.0
         );
         // Register waiters across multiple slots on 0xda20:
         // slot 0: waiters at 30 and 20 -> min 20
@@ -19492,11 +19569,10 @@ mod pr11_sem_surf_tests {
                 0
             );
         }
-        // Compatible 64-bit alias (h_sem == h_max == 0x3e10 on is_64bit GPU) is admitted and
+        // Compatible 64-bit alias (h_sem == 0x3e10, h_max == 0 on is_64bit GPU) is admitted and
         // preserves exact per-slot minimum thresholds while setting unused slots to u64::MAX.
         let mut p64_alias = [0u8; 16];
         p64_alias[0..4].copy_from_slice(&0x3e10u32.to_le_bytes());
-        p64_alias[4..8].copy_from_slice(&0x3e10u32.to_le_bytes());
         assert_eq!(
             alloc_with(
                 &mut node,
@@ -19521,6 +19597,15 @@ mod pr11_sem_surf_tests {
             15
         );
 
+        // Split 32-bit surface compatibility checks on pre-Ampere split-mode GPU (semsurf_caps == 0):
+        node.gpus.add(gv100_split(1, 0x0001_1052)).unwrap();
+        node.gpu_open(1).unwrap();
+        let mut dev_split_p = device_block(cl);
+        dev_split_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_split) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_split_p);
+        assert_eq!(st, 0);
+        let (st, sub_split) = alloc(&mut node, &who, dev_split, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
         // Split 32-bit surface on (0x3e11, 0x3e12):
         let mut p_split1 = [0u8; 16];
         p_split1[0..4].copy_from_slice(&0x3e11u32.to_le_bytes());
@@ -19532,7 +19617,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda30,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_split1,
@@ -19550,7 +19635,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda31,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_split_bad_max,
@@ -19567,7 +19652,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda32,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_split_as_64,
@@ -19582,7 +19667,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda33,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_split1,
@@ -19708,7 +19793,7 @@ mod pr11_sem_surf_tests {
         let gpu_id = 0x1106u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
-        let who = caller(160, false, 1);
+        let who = caller(160, false, 3);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
 
@@ -19741,7 +19826,16 @@ mod pr11_sem_surf_tests {
         let tok_m2 = os.pages[4].0;
         let tok_z = os.pages[5].0;
 
-        // Create 64-bit semaphore surface on 0x3e20 (tok_64) and split surface (0x3e21, 0x3e22).
+        // Create 64-bit semaphore surface on 0x3e20 (tok_64) on Ampere and split surface
+        // (0x3e21, 0x3e22) on a pre-Ampere split-mode GPU.
+        node.gpus.add(gv100_split(1, 0x0001_1062)).unwrap();
+        node.gpu_open(1).unwrap();
+        let mut dev_split_p = device_block(cl);
+        dev_split_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_split) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_split_p);
+        assert_eq!(st, 0);
+        let (st, sub_split) = alloc(&mut node, &who, dev_split, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
         let mut p64 = [0u8; 16];
         p64[0..4].copy_from_slice(&0x3e20u32.to_le_bytes());
         assert_eq!(
@@ -19768,7 +19862,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda41,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_xm1,
@@ -20316,7 +20410,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda42,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_ym1,
@@ -20333,7 +20427,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda43,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_m1_as_64,
@@ -20351,7 +20445,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda44,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_m1z,
@@ -20369,7 +20463,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda45,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_y64,
@@ -20384,7 +20478,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda46,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_xm1,
@@ -20402,7 +20496,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda47,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_ym2,
@@ -20422,7 +20516,7 @@ mod pr11_sem_surf_tests {
         let gpu_id = 0x1106u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
-        let who = caller(170, false, 1);
+        let who = caller(170, false, 3);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
 
@@ -20455,7 +20549,15 @@ mod pr11_sem_surf_tests {
         let tok_64 = os.pages[4].0;
 
         // Allocate two split surfaces (0xda50 for raise_semsurf_value, 0xda51 for
-        // set_semsurf_value_monotonic) and one 64-bit surface (0xda52).
+        // set_semsurf_value_monotonic) on a pre-Ampere split-mode GPU and one 64-bit surface (0xda52).
+        node.gpus.add(gv100_split(1, 0x0001_1061)).unwrap();
+        node.gpu_open(1).unwrap();
+        let mut dev_split_p = device_block(cl);
+        dev_split_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_split) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_split_p);
+        assert_eq!(st, 0);
+        let (st, sub_split) = alloc(&mut node, &who, dev_split, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
         let mut p_raise = [0u8; 16];
         p_raise[0..4].copy_from_slice(&0x3e40u32.to_le_bytes());
         p_raise[4..8].copy_from_slice(&0x3e41u32.to_le_bytes());
@@ -20466,7 +20568,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda50,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_raise,
@@ -20483,7 +20585,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xda51,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_set,
@@ -20943,7 +21045,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1107u32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(171, false, 1);
         let mut os = TestOs::default();
@@ -21379,7 +21481,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1108u32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(172, false, 1);
         let mut os = TestOs::default();
@@ -22296,7 +22398,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x110au32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(174, false, 1);
         let mut os = TestOs::default();
@@ -22676,7 +22778,7 @@ mod pr11_sem_surf_tests {
         let gpu_id = 0x110bu32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
-        let who = caller(175, false, 1);
+        let who = caller(175, false, 3);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
 
@@ -22725,6 +22827,14 @@ mod pr11_sem_surf_tests {
             ),
             0
         );
+        node.gpus.add(gv100_split(1, 0x0001_10b1)).unwrap();
+        node.gpu_open(1).unwrap();
+        let mut dev_split_p = device_block(cl);
+        dev_split_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_split) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_split_p);
+        assert_eq!(st, 0);
+        let (st, sub_split) = alloc(&mut node, &who, dev_split, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
         let mut p_split = [0u8; 16];
         p_split[0..4].copy_from_slice(&0x3ea1u32.to_le_bytes());
         p_split[4..8].copy_from_slice(&0x3ea2u32.to_le_bytes());
@@ -22735,7 +22845,7 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                sub,
+                sub_split,
                 0xdaa1,
                 CLASS_SEMAPHORE_SURFACE,
                 &mut p_split
@@ -22836,7 +22946,8 @@ mod pr11_sem_surf_tests {
             ),
             0
         );
-        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
+        // Pre-Ampere split surface has `monitored_fence == false`, so threshold stays u64::MAX.
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
 
         // Register a second waiter on slot 1 (will be retired via `service_user_semsurf_waiters`).
         let mut reg_s1 = [0u8; 32];
@@ -23125,7 +23236,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x110bu32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(176, false, 1);
         let mut os = TestOs::default();
@@ -23684,7 +23795,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x110cu32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(177, false, 1);
         let mut os = TestOs::default();
@@ -24200,7 +24311,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x110du32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(178, false, 1);
         let mut os = TestOs::default();
@@ -24553,7 +24664,7 @@ mod pr11_sem_surf_tests {
 
         let mut node = Box::new(Node::new());
         let gpu_id = 0x110eu32;
-        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpus.add(gv100_split(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(179, false, 1);
         let mut os = TestOs::default();
@@ -25433,6 +25544,7 @@ mod pr11_sem_surf_tests {
         ctrl_top[0..4].copy_from_slice(&cl.to_le_bytes());
         ctrl_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
         ctrl_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+        ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         ctrl_top[24..28].copy_from_slice(&32u32.to_le_bytes());
         let mut reg_p = [0u8; 32];
         reg_p[8..16].copy_from_slice(&25u64.to_le_bytes());
@@ -25539,6 +25651,7 @@ mod pr11_sem_surf_tests {
         unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
         unreg_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
         unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+        unreg_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
         for wv in [25u64, 50u64] {
             let mut unreg_p = [0u8; 24];
@@ -26086,6 +26199,7 @@ mod pr11_sem_surf_tests {
             ctrl_top[0..4].copy_from_slice(&cl.to_le_bytes());
             ctrl_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
             ctrl_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+            ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
             ctrl_top[24..28].copy_from_slice(&32u32.to_le_bytes());
             let mut reg_p = [0u8; 32];
             reg_p[8..16].copy_from_slice(&wv.to_le_bytes());
@@ -26115,6 +26229,7 @@ mod pr11_sem_surf_tests {
             unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
             unreg_top[4..8].copy_from_slice(&h_ss_a.to_le_bytes());
             unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+            unreg_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
             unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
             let mut unreg_p = [0u8; 24];
             unreg_p[8..16].copy_from_slice(&20u64.to_le_bytes());
@@ -26177,6 +26292,7 @@ mod pr11_sem_surf_tests {
             unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
             unreg_top[4..8].copy_from_slice(&h_ss_b.to_le_bytes());
             unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+            unreg_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
             unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
             let mut unreg_p = [0u8; 24];
             unreg_p[8..16].copy_from_slice(&60u64.to_le_bytes());
@@ -26522,7 +26638,6 @@ mod pr11_sem_surf_tests {
 
         let mut ss_p = [0u8; 16];
         ss_p[0..4].copy_from_slice(&h_sem.to_le_bytes());
-        ss_p[4..8].copy_from_slice(&h_sem.to_le_bytes());
         let (h_ss_a, h_ss_b, h_ss_c) = (0x4ef6u32, 0x4ef7u32, 0x4ef8u32);
         for h_ss in [h_ss_a, h_ss_b, h_ss_c] {
             let mut p = ss_p;
@@ -27327,7 +27442,6 @@ mod pr11_sem_surf_tests {
 
         let mut ss_p = [0u8; 16];
         ss_p[0..4].copy_from_slice(&h_sem.to_le_bytes());
-        ss_p[4..8].copy_from_slice(&h_sem.to_le_bytes());
         let (h_ss_a, h_ss_b) = (0x4efdu32, 0x4efeu32);
         for h_ss in [h_ss_a, h_ss_b] {
             let mut p = ss_p;
@@ -27405,7 +27519,8 @@ mod pr11_sem_surf_tests {
         }
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 10);
 
-        // If a slot write still fails transiently under backings-OOM fallback, keep rescan armed.
+        // If a slot write still fails transiently under backings-OOM fallback, keep rescan armed
+        // and leave the cursor at the failed slot without rewriting completed slots.
         node.classes.fail_semsurf_rescan_backings = true;
         {
             let mut bos = TransientWriteOs {
@@ -27415,13 +27530,31 @@ mod pr11_sem_surf_tests {
             node.classes.flush_pending_semsurf_thresholds(&mut bos);
             assert!(node.classes.pending_semsurf_threshold_rescan_armed());
         }
-        // Once OS writes succeed, backings-OOM fallback must still update threshold to 20 and clear rescan.
+        // Once OS writes succeed, backings-OOM fallback advances in bounded
+        // `MAX_UNBUFFERED_RESCAN_SLOTS` (64-slot) passes across the 128-slot surface, updating
+        // every expected `(token, offset)` slot exactly once without duplicates or skips.
+        let expected_slots = (0x1000 / SEMSURF_STRIDE) as usize;
+        let expected_writes: Vec<(super::super::memory::OsToken, u64)> = (0..expected_slots as u64)
+            .map(|slot| (tok_sem, slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF))
+            .collect();
         let log_before = os.write_log.len();
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+        assert!(
+            node.classes.pending_semsurf_threshold_rescan_armed(),
+            "first 64-slot unbuffered pass must pause mid-surface and keep rescan armed"
+        );
+        assert_eq!(
+            os.write_log.len() - log_before,
+            super::super::gpu::MAX_UNBUFFERED_RESCAN_SLOTS
+        );
         node.classes.flush_pending_semsurf_thresholds(&mut os);
         assert!(!node.classes.pending_semsurf_threshold_rescan_armed());
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 20);
-        let expected_slots = (0x1000 / SEMSURF_STRIDE) as usize;
-        assert_eq!(os.write_log.len() - log_before, expected_slots);
+        assert_eq!(
+            &os.write_log[log_before..],
+            expected_writes.as_slice(),
+            "backings-OOM fallback must write every expected (token, offset) slot exactly once"
+        );
         node.classes.fail_semsurf_rescan_backings = false;
 
         // Case 2: waiter-pair scratch allocation OOMs while surviving alias B waits on slot 0 at 30.
@@ -27457,8 +27590,433 @@ mod pr11_sem_surf_tests {
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 20);
 
         node.classes.fail_semsurf_rescan_waiters = true;
+        let log_before_waiters = os.write_log.len();
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+        assert!(
+            node.classes.pending_semsurf_threshold_rescan_armed(),
+            "first waiter-OOM unbuffered pass must pause after 64 slots"
+        );
+        assert_eq!(
+            os.write_log.len() - log_before_waiters,
+            super::super::gpu::MAX_UNBUFFERED_RESCAN_SLOTS
+        );
         node.classes.flush_pending_semsurf_thresholds(&mut os);
         assert!(!node.classes.pending_semsurf_threshold_rescan_armed());
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 30);
+        assert_eq!(
+            &os.write_log[log_before_waiters..],
+            expected_writes.as_slice(),
+            "waiter-OOM fallback must write every expected (token, offset) slot exactly once"
+        );
+        node.classes.fail_semsurf_rescan_waiters = false;
+
+        // Case 3: a new OOM rescan requested mid-way resets the cursor to 0 so earlier slots are
+        // also re-checked on the resumed passes.
+        node.classes.fail_semsurf_rescan_backings = true;
+        let rec_b_id = node.classes.find(cl, h_ss_b).unwrap().instance;
+        node.classes.record_pending_semsurf_threshold(rec_b_id, 0);
+        assert!(node.classes.pending_semsurf_threshold_rescan_armed());
+        let log_mid = os.write_log.len();
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+        assert!(node.classes.pending_semsurf_threshold_rescan_armed());
+        assert_eq!(
+            os.write_log.len() - log_mid,
+            super::super::gpu::MAX_UNBUFFERED_RESCAN_SLOTS
+        );
+        // Request a new OOM rescan mid-way: cursor resets to 0, so the next two passes scan all 128 slots.
+        node.classes.record_pending_semsurf_threshold(rec_b_id, 0);
+        let log_reset = os.write_log.len();
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+        assert!(node.classes.pending_semsurf_threshold_rescan_armed());
+        node.classes.flush_pending_semsurf_thresholds(&mut os);
+        assert!(!node.classes.pending_semsurf_threshold_rescan_armed());
+        assert_eq!(
+            &os.write_log[log_reset..],
+            expected_writes.as_slice(),
+            "mid-rescan re-arm must reset cursor to slot 0 and rescan every slot"
+        );
+    }
+
+    #[test]
+    fn round17_semsurf_native_64bit_rejects_max_mem_without_pinning_and_notify_subs_and_mm_handle_reuse(
+    ) {
+        use super::super::mem_mapper::MemMapperNode;
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1117u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(321, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        // 1) Native 64-bit Ampere rejects any nonzero hMaxSubmittedMem (both distinct and equal
+        //    to hSemaphoreMem) with INVALID_PARAMETER BEFORE pinning either backing.
+        for h in [0x3f01u32, 0x3f02u32] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let mut p_distinct = [0u8; 16];
+        p_distinct[0..4].copy_from_slice(&0x3f01u32.to_le_bytes());
+        p_distinct[4..8].copy_from_slice(&0x3f02u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0x4f01,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_distinct,
+            ),
+            status::INVALID_PARAMETER.0
+        );
+        let mut p_same = [0u8; 16];
+        p_same[0..4].copy_from_slice(&0x3f01u32.to_le_bytes());
+        p_same[4..8].copy_from_slice(&0x3f01u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0x4f01,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_same,
+            ),
+            status::INVALID_PARAMETER.0
+        );
+        // Freeing 0x3f02 immediately releases its OS pages — proving it was never pinned by the
+        // rejected construction.
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x3f02u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(
+            os.freed_pages.len(),
+            1,
+            "rejected native 64-bit construction must not pin either backing"
+        );
+
+        // Native 64-bit construction succeeds with hMaxSubmittedMem == 0.
+        let mut p_ok = [0u8; 16];
+        p_ok[0..4].copy_from_slice(&0x3f01u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0x4f01,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_ok,
+            ),
+            0
+        );
+
+        // 2) Counted (gpu, notify_index) completion subscriptions across BIND_CHANNEL, duplicate
+        //    bind rejection, rollback on engine failure, full UNBIND_CHANNEL, and object teardown.
+        let (ch1, ch2) = (0x6f11u32, 0x6f12u32);
+        assert_eq!(
+            node.classes.insert_gsp_placeholder(cl, ch1, dev, 0xc76f),
+            status::OK
+        );
+        assert_eq!(
+            node.classes.insert_gsp_placeholder(cl, ch2, dev, 0xc76f),
+            status::OK
+        );
+        // Engine failure mid-list rolls back earlier index 12 and stores no binding.
+        eng.fail_semsurf_notify_on = Some(13);
+        let mut bind = [0u8; 40];
+        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
+        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&12u32.to_le_bytes());
+        bind[12..16].copy_from_slice(&13u32.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x4f01,
+                0x00da_0002,
+                0,
+                &mut bind,
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(eng.semsurf_notify_regs, vec![(gpu_id, 12)]);
+        assert_eq!(eng.semsurf_notify_unregs, vec![(gpu_id, 12)]);
+        eng.fail_semsurf_notify_on = None;
+        eng.semsurf_notify_regs.clear();
+        eng.semsurf_notify_unregs.clear();
+
+        // Bind ch1 to [12, 13] -> registers 12 and 13 once (0 -> 1).
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x4f01,
+                0x00da_0002,
+                0,
+                &mut bind,
+            ),
+            0
+        );
+        assert_eq!(eng.semsurf_notify_regs, vec![(gpu_id, 12), (gpu_id, 13)]);
+        // Duplicate bind on ch1 returns INSERT_DUPLICATE_NAME without changing binding.
+        bind[8..12].copy_from_slice(&15u32.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x4f01,
+                0x00da_0002,
+                0,
+                &mut bind,
+            ),
+            status::INSERT_DUPLICATE_NAME.0
+        );
+        assert_eq!(eng.semsurf_notify_regs, vec![(gpu_id, 12), (gpu_id, 13)]);
+
+        // Bind ch2 to [12, 14] -> shared index 12 is NOT double-registered (1 -> 2), 14 IS (0 -> 1).
+        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
+        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&12u32.to_le_bytes());
+        bind[12..16].copy_from_slice(&14u32.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x4f01,
+                0x00da_0002,
+                0,
+                &mut bind,
+            ),
+            0
+        );
+        assert_eq!(
+            eng.semsurf_notify_regs,
+            vec![(gpu_id, 12), (gpu_id, 13), (gpu_id, 14)]
+        );
+
+        // Unbind ch1 passing only index [12]: removes FULL binding [12, 13] -> 13 drops 1 -> 0
+        // (unregistered), 12 drops 2 -> 1 (still active via ch2).
+        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
+        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x4f01,
+                0x00da_0006,
+                0,
+                &mut bind,
+            ),
+            0
+        );
+        assert_eq!(eng.semsurf_notify_unregs, vec![(gpu_id, 13)]);
+        // Repeating unbind on ch1 returns INVALID_OBJECT.
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x4f01,
+                0x00da_0006,
+                0,
+                &mut bind,
+            ),
+            status::INVALID_OBJECT.0
+        );
+
+        // Freeing the semaphore surface releases ch2's remaining binding -> 12 and 14 drop 1 -> 0.
+        free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x4f01u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(
+            eng.semsurf_notify_unregs,
+            vec![(gpu_id, 13), (gpu_id, 12), (gpu_id, 14)]
+        );
+
+        // 3) Queued/retrying MemMapper MAP identity pinning: freeing and reusing `h_phys` with a
+        //    replacement memory object causes `verify_mem_mapper_op` to fail with OBJECT_NOT_FOUND.
+        let (h_vas, h_virt, h_phys, h_ctx) = (0x90f1u32, 0x50a1u32, 0x3f10u32, 0x2001u32);
+        let mut vas_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_vas,
+                crate::rmapi::vaspace::CLASS_VASPACE,
+                &mut vas_p,
+            ),
+            0
+        );
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        virt_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        virt_p[108..112].copy_from_slice(&h_vas.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_virt,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p,
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_phys,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+        let mut ctx_p = [0u8; 32];
+        ctx_p[8..12].copy_from_slice(&h_phys.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, cl, h_ctx, 0x2, &mut ctx_p),
+            0
+        );
+        let mut map_op = MemMapperNode {
+            op_type: 1,
+            h_virt,
+            h_phys,
+            size: 0x1000,
+            ..MemMapperNode::EMPTY
+        };
+        let mut ctx_map_op = MemMapperNode {
+            op_type: 1,
+            h_virt,
+            h_phys: h_ctx,
+            size: 0x1000,
+            ..MemMapperNode::EMPTY
+        };
+        node.classes.stamp_mem_mapper_op(cl, &mut map_op);
+        node.classes.stamp_mem_mapper_op(cl, &mut ctx_map_op);
+        assert_eq!(node.classes.verify_mem_mapper_op(cl, &map_op), Ok(()));
+        assert_eq!(node.classes.verify_mem_mapper_op(cl, &ctx_map_op), Ok(()));
+
+        // Free `h_phys` and allocate a replacement object under the exact same handle `h_phys`.
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&h_phys.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_phys,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+        assert_eq!(
+            node.classes.verify_mem_mapper_op(cl, &map_op),
+            Err(status::OBJECT_NOT_FOUND),
+            "reused h_phys handle must fail replay identity check with OBJECT_NOT_FOUND"
+        );
+        assert_eq!(
+            node.classes.verify_mem_mapper_op(cl, &ctx_map_op),
+            Err(status::OBJECT_NOT_FOUND),
+            "ContextDma pointing at reused h_phys handle must fail replay identity check"
+        );
     }
 }

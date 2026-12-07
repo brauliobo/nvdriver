@@ -1284,6 +1284,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                entry_id: 0,
             });
     }
 }
@@ -3498,6 +3499,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
                 },
                 p2p: 0,
                 duped: false,
+                object_id: 0,
             })
             .is_err()
         {

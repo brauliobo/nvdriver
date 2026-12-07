@@ -3447,6 +3447,9 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_off: rd64(params, off + 0x10),
             phys_off: rd64(params, off + 0x20),
             size: rd64(params, off + 0x28),
+            virt_obj_id: 0,
+            phys_obj_id: 0,
+            ctxdma_obj_id: 0,
         },
         2 => MemMapperNode {
             used: true,
@@ -3459,6 +3462,9 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_off: rd64(params, off + 0x10),
             phys_off: 0,
             size: rd64(params, off + 0x18),
+            virt_obj_id: 0,
+            phys_obj_id: 0,
+            ctxdma_obj_id: 0,
         },
         3 | 4 => MemMapperNode {
             used: true,
@@ -3471,6 +3477,9 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_off: rd64(params, off + 0x10),
             phys_off: 0,
             size: 0,
+            virt_obj_id: 0,
+            phys_obj_id: 0,
+            ctxdma_obj_id: 0,
         },
         _ => MemMapperNode::EMPTY,
     }
@@ -3548,6 +3557,9 @@ fn exec_mm_op(
     match op.op_type {
         // 1: MAP
         1 => {
+            node.classes
+                .verify_mem_mapper_op(mm.client, &op)
+                .map_err(|st| st.0)?;
             let (explicit_space, ext, dma_sparse) = match node
                 .classes
                 .memory
@@ -3733,6 +3745,9 @@ fn exec_mm_op(
         }
         // 2: UNMAP
         2 => {
+            node.classes
+                .verify_mem_mapper_op(mm.client, &op)
+                .map_err(|st| st.0)?;
             let ext = match node
                 .classes
                 .memory
@@ -4008,11 +4023,15 @@ fn handle_mem_mapper_ctrl(
     let mut ret_st: u32 = 0;
     for i in 0..(ops_count as usize) {
         let off = 8 + i * 56;
-        let op = decode_mm_op(params, off);
+        let mut op = decode_mm_op(params, off);
         if op.op_type == 0 {
             ret_st = ST_INVALID_ARGUMENT;
             break;
         }
+        // Snapshot the monotonic object identities of `h_virt` / `h_phys` (and any ContextDma
+        // alias) at submission time so ops queued behind a semaphore OR retrying `BUSY_RETRY`
+        // can never silently bind a replacement object after handle free and reuse.
+        node.classes.stamp_mem_mapper_op(mm.client, &mut op);
         if queueing {
             if !mm_push(idx, op) {
                 ret_st = ST_NO_MEMORY;
