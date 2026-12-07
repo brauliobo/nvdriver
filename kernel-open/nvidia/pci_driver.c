@@ -135,6 +135,15 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+/* Capture PCI config space only while Bus Master is disabled so that
+ * pci_restore_state() during AER slot_reset or PM resume can never
+ * re-enable PCI_COMMAND_MASTER before recovery checks complete. */
+static void nv_rs_pci_save_state_no_master(struct pci_dev *pdev)
+{
+    pci_clear_master(pdev);
+    pci_save_state(pdev);
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -163,6 +172,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);
+    nv_rs_pci_save_state_no_master(pdev);
 #ifdef CONFIG_PCI_IOV
     if (nv_rs_sriov_is_armed() && nv_rs_sriov_is_target_dev(pdev) && !pdev->is_physfn) {
         dev_warn(&pdev->dev,
@@ -365,7 +375,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return -EIO;
     if (decision == 0) {
         if (action == NV_RS_PM_ACTION_STANDBY)
-            pci_save_state(pdev);
+            nv_rs_pci_save_state_no_master(pdev);
         return 0;
     }
 
@@ -384,12 +394,14 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
                     "nvidia_rs: runtime engine teardown failed during PM suspend (%d); "
                     "clearing Bus Master, keeping PCI in D0, resuming modeset, and marking GPU reset-required\n",
                     stop_err);
-            /* Contain PCI DMA after the runtime worker has retired, then undo
-             * the completed modeset suspend notification before clearing
-             * PM_FLAG_SUSPENDED and latching PM_FLAG_RESET_REQUIRED. PCI stays
-             * in D0 and any page-table quarantine remains latched until a
-             * verified hardware reset clears it. */
-            pci_clear_master(pdev);
+            /* Contain PCI DMA after the runtime worker has retired, refresh
+             * saved PCI state with Bus Master cleared so a later AER slot_reset
+             * cannot restore PCI_COMMAND_MASTER, then undo the completed
+             * modeset suspend notification before clearing PM_FLAG_SUSPENDED
+             * and latching PM_FLAG_RESET_REQUIRED. PCI stays in D0 and any
+             * page-table quarantine remains latched until a verified hardware
+             * reset clears it. */
+            nv_rs_pci_save_state_no_master(pdev);
             nv_rs_modeset_notify_resume(gpu_id);
             nv_rs_gpu_pm_abort_reset_required(gpu);
             return -EIO;
@@ -398,7 +410,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
     }
 
-    pci_save_state(pdev);
+    nv_rs_pci_save_state_no_master(pdev);
     pci_disable_device(pdev);
     pci_set_power_state(pdev, PCI_D3hot);
     return 0;
@@ -431,6 +443,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
         nv_rs_gpu_pm_abort_reset_required(gpu);
         return -EIO;
     }
+    nv_rs_pci_save_state_no_master(pdev);
     pci_set_master(pdev);
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
@@ -566,7 +579,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
             }
             return -EIO;
         }
-        pci_save_state(pdev);
+        nv_rs_pci_save_state_no_master(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
     }
@@ -598,6 +611,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
             nv_rs_gpu_pm_abort_reset_required(gpu);
             return -EIO;
         }
+        nv_rs_pci_save_state_no_master(pdev);
         pci_set_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             dev_err(dev,
@@ -617,18 +631,24 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pci_put(lease);
             }
             if (error) {
-                if (worker_started ||
-                    (gpu_id != U32_MAX && !nv_rs_engine_quiescence_confirmed(gpu_id))) {
+                if (worker_started || gpu_id == U32_MAX ||
+                    !nv_rs_engine_quiescence_confirmed(gpu_id)) {
                     dev_err(dev,
                             "runtime engine bring-up failed on RTD3 runtime resume (%d); marking GPU reset-required\n",
                             error);
                     nv_rs_gpu_pm_abort_reset_required(gpu);
-                } else {
-                    dev_err(dev,
-                            "runtime engine worker start failed on RTD3 runtime resume before bring-up (%d); leaving GPU retryable\n",
-                            error);
+                    return -EIO;
                 }
-                return -EIO;
+                /* PCI is back in D0, BAR0 is alive, and no runtime worker touched
+                 * hardware. Return 0 so Linux runtime PM does not latch
+                 * dev->power.runtime_error = -EIO (which would fail subsequent
+                 * pm_runtime_resume_and_get() calls with -EINVAL until AER/rebind);
+                 * keep PM_FLAG_RESET_REQUIRED clear so the caller or next open
+                 * retries nv_rs_gpu_owner_runtime_start() cleanly. */
+                dev_warn(dev,
+                         "runtime engine worker start failed on RTD3 runtime resume before bring-up (%d); PCI resumed to D0, leaving GPU retryable on next open\n",
+                         error);
+                return 0;
             }
         }
     }
@@ -702,10 +722,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 #endif
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
-    /* Restore saved PCI config space (no-op if no state was saved) before
-     * clearing Bus Master so a device recovering from a failed suspend/reset
-     * regains its BARs while DMA stays strictly contained until quiescence or
-     * verified reset + BAR1 restore confirms DMA is safe. */
+    /* All driver pci_save_state() snapshots are captured via
+     * nv_rs_pci_save_state_no_master() with PCI_COMMAND_MASTER == 0, so
+     * pci_restore_state() restores BARs/config space without enabling Bus
+     * Master. Keep pci_clear_master() as defense-in-depth so DMA stays
+     * strictly contained until quiescence or verified reset + BAR1 restore
+     * confirms DMA is safe. */
     pci_restore_state(pdev);
     pci_clear_master(pdev);
     if (owner) {
@@ -781,6 +803,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         }
         nv_rs_pci_put(lease);
     }
+    /* Refresh saved PCI config space while Bus Master is still disabled so
+     * any future AER slot_reset or PM resume snapshot keeps MASTER == 0. */
+    nv_rs_pci_save_state_no_master(pdev);
     pci_set_master(pdev);
 #ifdef CONFIG_PM
     if (clear_rpm_error) {
