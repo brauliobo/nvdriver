@@ -877,7 +877,7 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_charge(charge: u64, user_pinned
 /// (`AllocLedger::charge_map`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_charge_map(
-    alloc_ptr: *mut c_void,
+    token: u64,
     pages: u64,
     user_pinned: bool,
     pool_pages: u64,
@@ -885,14 +885,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_charge_map(
     mem_max: u64,
     out_taken: *mut u64,
 ) -> bool {
-    if alloc_ptr.is_null() {
+    if token == 0 {
         return false;
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
     let Some(taken) = ledger.charge_map(
         slots.as_mut_slice(),
-        alloc_ptr as usize,
+        token,
         pages,
         user_pinned,
         pool_pages,

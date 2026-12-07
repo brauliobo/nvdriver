@@ -709,7 +709,7 @@ void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned);
 void nv_rs_alloc_reg_release_charge(u64 charge, bool user_pinned);
 /* A record's own map charge first, a fresh admission for the rest: false when the rest does not fit, leaving the
  * record's reservation untouched. */
-bool nv_rs_alloc_reg_charge_map(void *alloc_ptr, u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
+bool nv_rs_alloc_reg_charge_map(u64 token, u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
                                 u64 mem_max, u64 *out_taken);
 /* A map charge that never reached a map: what the record named by `token` had reserved for it goes back to that
  * reservation, or to the budget when the record is gone. A token and not the record's address: the map outlives the
@@ -6054,7 +6054,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
          * read. */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_map_pages(alloc->count);
-        if (!nv_rs_alloc_reg_charge_map(alloc, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
+        if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -6404,7 +6404,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
          * reservation covers its first map (nv_rs_alloc_reg_charge_map). */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_array_pages(alloc->count);
-        if (!nv_rs_alloc_reg_charge_map(alloc, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
+        if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);

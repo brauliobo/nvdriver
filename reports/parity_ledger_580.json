@@ -81,7 +81,7 @@
       "INTENTIONALLY_EXCLUDED": 0
     },
     "rm_controls_userspace": {
-      "PORTED": 309,
+      "PORTED": 308,
       "PARTIAL": 0,
       "MISSING": 0,
       "INTENTIONALLY_EXCLUDED": 0
@@ -148,7 +148,7 @@
     }
   },
   "totals": {
-    "PORTED": 3107,
+    "PORTED": 3106,
     "PARTIAL": 0,
     "MISSING": 0,
     "INTENTIONALLY_EXCLUDED": 0
@@ -36017,17 +36017,18 @@
       "id": "0x00000901:NV0000_CTRL_CMD_SET_SUB_PROCESS_ID",
       "domain": "rm_controls_userspace",
       "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda (0x00000901)",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda,nvml (0x00000901)",
       "rust_location": "src/nvidia/src/rmapi/",
       "verification": "cargo test rmapi::",
       "callers": [
-        "cuda"
+        "cuda",
+        "nvml"
       ],
-      "note": "Dispatched in src/nvidia/src/rmapi/ (callers: cuda)",
+      "note": "Dispatched in src/nvidia/src/rmapi/ (callers: cuda,nvml)",
       "op_id": "0x00000901",
       "name": "NV0000_CTRL_CMD_SET_SUB_PROCESS_ID",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda (0x00000901)",
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda,nvml (0x00000901)",
       "port_status": "ported",
       "rust_impl": "src/nvidia/src/rmapi/",
       "oracle_test": "cargo test rmapi::"
@@ -37051,25 +37052,6 @@
       "name": "NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE",
       "subsystem": "rm_controls_userspace",
       "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda (0x00801108)",
-      "port_status": "ported",
-      "rust_impl": "src/nvidia/src/rmapi/",
-      "oracle_test": "cargo test rmapi::"
-    },
-    {
-      "id": "0x00801301:NV0080_CTRL_CMD_FB_GET_CAPS",
-      "domain": "rm_controls_userspace",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda (0x00801301)",
-      "rust_location": "src/nvidia/src/rmapi/",
-      "verification": "cargo test rmapi::",
-      "callers": [
-        "cuda"
-      ],
-      "note": "Dispatched in src/nvidia/src/rmapi/ (callers: cuda)",
-      "op_id": "0x00801301",
-      "name": "NV0080_CTRL_CMD_FB_GET_CAPS",
-      "subsystem": "rm_controls_userspace",
-      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary + cuda (0x00801301)",
       "port_status": "ported",
       "rust_impl": "src/nvidia/src/rmapi/",
       "oracle_test": "cargo test rmapi::"

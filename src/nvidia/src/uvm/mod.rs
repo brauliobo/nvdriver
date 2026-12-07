@@ -32,6 +32,7 @@ pub mod mmu_v3;
 pub mod objects;
 pub mod perf_heuristics;
 pub mod pushbuffer;
+pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
 pub mod va_space;

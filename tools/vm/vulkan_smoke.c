@@ -50,6 +50,7 @@ typedef uint64_t VkPipelineCache;
 enum {
     VK_SUCCESS = 0,
     VK_INCOMPLETE = 5,
+    VK_ERROR_OUT_OF_HOST_MEMORY = -1,
     VK_STRUCTURE_TYPE_APPLICATION_INFO = 0,
     VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
     VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2,
@@ -71,6 +72,7 @@ enum {
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
     VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT = 1000212000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT = 1000353000,
 };
 
@@ -144,6 +146,17 @@ typedef struct {
     int64_t renderMajor;
     int64_t renderMinor;
 } VkPhysicalDeviceDrmPropertiesEXT;
+
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    uint32_t pciDomain, pciBus, pciDevice, pciFunction;
+} VkPhysicalDevicePCIBusInfoPropertiesEXT;
+
+typedef struct VkExtensionProperties {
+    char extensionName[256];
+    uint32_t specVersion;
+} VkExtensionProperties;
 
 typedef struct {
     uint32_t sType;
@@ -409,6 +422,8 @@ struct drm_target_info {
     int64_t dev_major;
     int64_t dev_minor;
     uint32_t gpu_id;
+    bool has_sysfs_parent;
+    struct stat sysfs_parent;
 };
 
 static int open_nvidia_drm_node(const char *explicit_path, char *out_path, size_t out_sz) {
@@ -461,6 +476,10 @@ static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out
         close(fd);
         return -1;
     }
+    char node_parent[64];
+    snprintf(node_parent, sizeof(node_parent), "/sys/dev/char/%u:%u/device",
+             major(st.st_rdev), minor(st.st_rdev));
+    out->has_sysfs_parent = stat(node_parent, &out->sysfs_parent) == 0;
 
     struct drm_nvidia_get_dev_info_params info = {0};
     if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_DEV_INFO, &info) != 0) {
@@ -565,6 +584,63 @@ static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32
     return UINT32_MAX;
 }
 
+typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *,
+                                                            uint32_t *, VkExtensionProperties *);
+
+/* A count can change before the fill. Never select from a partial list. */
+enum { ENUMERATION_ATTEMPTS = 4 };
+
+static VkResult enumerate_devices(PFN_vkEnumeratePhysicalDevices enumerate, VkInstance inst,
+                                  uint32_t *count, VkPhysicalDevice **devices) {
+    for (unsigned attempt = 0; attempt < ENUMERATION_ATTEMPTS; attempt++) {
+        VkResult r = enumerate(inst, count, NULL);
+        if (r != VK_SUCCESS || *count == 0) return r;
+        VkPhysicalDevice *list = calloc(*count, sizeof(*list));
+        if (!list) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        r = enumerate(inst, count, list);
+        if (r == VK_SUCCESS) {
+            *devices = list;
+            return VK_SUCCESS;
+        }
+        free(list);
+        if (r != VK_INCOMPLETE) return r;
+    }
+    return VK_INCOMPLETE;
+}
+
+static VkResult identity_extensions(PFN_vkEnumerateDeviceExtensionProperties enumerate,
+                                    VkPhysicalDevice pd, bool *has_drm, bool *has_pci) {
+    for (unsigned attempt = 0; attempt < ENUMERATION_ATTEMPTS; attempt++) {
+        uint32_t count = 0;
+        VkResult r = enumerate(pd, NULL, &count, NULL);
+        if (r != VK_SUCCESS || count == 0) return r;
+        VkExtensionProperties *list = calloc(count, sizeof(*list));
+        if (!list) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        r = enumerate(pd, NULL, &count, list);
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; i++) {
+                if (!strcmp(list[i].extensionName, "VK_EXT_physical_device_drm")) *has_drm = true;
+                /* Revision 2 defines the four uint32_t PCI address fields. */
+                if (!strcmp(list[i].extensionName, "VK_EXT_pci_bus_info") && list[i].specVersion >= 2)
+                    *has_pci = true;
+            }
+        }
+        free(list);
+        if (r != VK_INCOMPLETE) return r;
+    }
+    return VK_INCOMPLETE;
+}
+
+static bool same_pci_device(const struct drm_target_info *drm, const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci) {
+    char pci_device[80];
+    struct stat pci_stat;
+    snprintf(pci_device, sizeof(pci_device), "/sys/bus/pci/devices/%04x:%02x:%02x.%x",
+             pci->pciDomain, pci->pciBus, pci->pciDevice, pci->pciFunction);
+    return drm->has_sysfs_parent && stat(pci_device, &pci_stat) == 0 &&
+           drm->sysfs_parent.st_dev == pci_stat.st_dev && drm->sysfs_parent.st_ino == pci_stat.st_ino;
+}
+
 #define VK_LOAD(name) fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); return 1; }
 #define VK_CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return 1; } } while (0)
 
@@ -584,7 +660,8 @@ int main(int argc, char **argv) {
     VkResult (*fn_vkEnumerateInstanceVersion)(uint32_t *);
     VkResult (*fn_vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
     void (*fn_vkDestroyInstance)(VkInstance, const void *);
-    VkResult (*fn_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+    PFN_vkEnumeratePhysicalDevices fn_vkEnumeratePhysicalDevices;
+    PFN_vkEnumerateDeviceExtensionProperties fn_vkEnumerateDeviceExtensionProperties;
     void (*fn_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
     void (*fn_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
     void (*fn_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
@@ -634,8 +711,9 @@ int main(int argc, char **argv) {
     VK_LOAD(vkCreateInstance);
     VK_LOAD(vkDestroyInstance);
     VK_LOAD(vkEnumeratePhysicalDevices);
+    VK_LOAD(vkEnumerateDeviceExtensionProperties);
     VK_LOAD(vkGetPhysicalDeviceProperties);
-    fn_vkGetPhysicalDeviceProperties2 = dlsym(lib, "vkGetPhysicalDeviceProperties2");
+    VK_LOAD(vkGetPhysicalDeviceProperties2);
     VK_LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
     VK_LOAD(vkGetPhysicalDeviceMemoryProperties);
     VK_LOAD(vkCreateDevice);
@@ -702,69 +780,67 @@ int main(int argc, char **argv) {
     VK_CHECK(fn_vkCreateInstance(&ici, NULL, &inst));
 
     uint32_t dev_count = 0;
-    VK_CHECK(fn_vkEnumeratePhysicalDevices(inst, &dev_count, NULL));
+    VkPhysicalDevice *pds = NULL;
+    VK_CHECK(enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds));
     if (dev_count == 0) {
+        free(pds);
         fprintf(stderr, "No Vulkan physical devices found\n");
         return 1;
     }
-    VkPhysicalDevice pds[8];
-    if (dev_count > 8) dev_count = 8;
-    VkResult er = fn_vkEnumeratePhysicalDevices(inst, &dev_count, pds);
-    if (er != VK_SUCCESS && er != VK_INCOMPLETE) {
-        fprintf(stderr, "vkEnumeratePhysicalDevices failed: %d\n", er);
-        return 1;
-    }
 
-    VkPhysicalDevice pd = NULL;
+    VkPhysicalDevice pd = NULL, pci_match = NULL;
+    uint32_t pci_matches = 0;
     VkPhysicalDeviceProperties props;
-    memset(&props, 0, sizeof(props));
     for (uint32_t i = 0; i < dev_count; i++) {
-        if (fn_vkGetPhysicalDeviceProperties2) {
-            VkPhysicalDeviceDrmPropertiesEXT drm_p = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
-            };
-            VkPhysicalDeviceProperties2 p2 = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                .pNext = &drm_p,
-            };
-            fn_vkGetPhysicalDeviceProperties2(pds[i], &p2);
-            if (p2.properties.vendorID == 0x10de) {
-                int drm_match =
-                    (drm_p.hasRender && drm_p.renderMajor == drm_target.dev_major &&
-                     drm_p.renderMinor == drm_target.dev_minor) ||
-                    (drm_p.hasPrimary && drm_p.primaryMajor == drm_target.dev_major &&
-                     drm_p.primaryMinor == drm_target.dev_minor);
-                if (drm_match) {
-                    pd = pds[i];
-                    props = p2.properties;
-                    break;
-                }
-                if (!pd && !drm_p.hasRender && !drm_p.hasPrimary) {
-                    pd = pds[i];
-                    props = p2.properties;
-                }
-            }
-        } else {
-            fn_vkGetPhysicalDeviceProperties(pds[i], &props);
-            if (props.vendorID == 0x10de) {
-                pd = pds[i];
-                break;
-            }
+        fn_vkGetPhysicalDeviceProperties(pds[i], &props);
+        if (props.vendorID != 0x10de || props.apiVersion < VK_API_VERSION_1_4) continue;
+
+        bool has_drm = false, has_pci = false;
+        VkResult r = identity_extensions(fn_vkEnumerateDeviceExtensionProperties, pds[i],
+                                         &has_drm, &has_pci);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "vkEnumerateDeviceExtensionProperties failed: %d\n", r);
+            free(pds);
+            return 1;
+        }
+        if (!has_drm && !has_pci) continue;
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceDrmPropertiesEXT drm = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+            .pNext = has_pci ? &pci : NULL,
+        };
+        VkPhysicalDeviceProperties2 p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = has_drm ? (void *)&drm : (void *)&pci,
+        };
+        fn_vkGetPhysicalDeviceProperties2(pds[i], &p2);
+        if ((drm.hasRender && drm.renderMajor == drm_target.dev_major &&
+             drm.renderMinor == drm_target.dev_minor) ||
+            (drm.hasPrimary && drm.primaryMajor == drm_target.dev_major &&
+             drm.primaryMinor == drm_target.dev_minor)) {
+            pd = pds[i];
+            break;
+        }
+        if (has_pci && same_pci_device(&drm_target, &pci)) {
+            pci_matches++;
+            if (!drm.hasRender && !drm.hasPrimary) pci_match = pds[i];
         }
     }
+    free(pds);
+    bool matched_by_pci = !pd && pci_match && pci_matches == 1;
+    if (matched_by_pci) pd = pci_match;
     if (!pd) {
-        fprintf(stderr, "No Vulkan physical device matched DRM node %lld:%lld\n",
+        fprintf(stderr, "No unique NVIDIA Vulkan 1.4+ physical device matched DRM node %lld:%lld\n",
                 (long long)drm_target.dev_major, (long long)drm_target.dev_minor);
         return 1;
     }
-    printf("VK_DEVICE name=\"%s\" vendor=0x%04x device=0x%04x api=%u.%u.%u\n",
+    fn_vkGetPhysicalDeviceProperties(pd, &props);
+    printf("VK_DEVICE name=\"%s\" vendor=0x%04x device=0x%04x api=%u.%u.%u match=%s\n",
            props.deviceName, props.vendorID, props.deviceID,
-           (props.apiVersion >> 22) & 0x7f, (props.apiVersion >> 12) & 0x3ff, props.apiVersion & 0xfff);
-    if (props.vendorID != 0x10de || props.apiVersion < VK_API_VERSION_1_4) {
-        fprintf(stderr, "Expected NVIDIA Vulkan 1.4+ device, got vendor=0x%04x api=0x%x\n",
-                props.vendorID, props.apiVersion);
-        return 1;
-    }
+           (props.apiVersion >> 22) & 0x7f, (props.apiVersion >> 12) & 0x3ff, props.apiVersion & 0xfff,
+           matched_by_pci ? "pci" : "drm");
 
     uint32_t qf_count = 0;
     fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);

@@ -56,8 +56,10 @@ ld -r --gc-sections --whole-archive "$OUT/libvm_rust_backing.kernel.a" --no-whol
 # --strip-debug: with -C lto=fat the object carries core's DWARF, which pahole cannot encode
 # when the kernel builds module BTF (same failure #42 fixed for the production module).
 objcopy --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table "$OUT/rust_backing.o_binary"
+# Kbuild resolves the physical module directory, which can be outside the checkout.
+cp "$ROOT/kernel-open/compat_probes.mk" "$OUT/"
 cat > "$OUT/Makefile" <<'MAKEFILE'
-include $(src)/../../kernel-open/compat_probes.mk
+include $(src)/compat_probes.mk
 obj-m += nv_rs_edu_test.o
 nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o dma_adapter.o irq_adapter.o clock_adapter.o nano_timer_adapter.o event_work_adapter.o rom_buffer.o rom_cpu_test.o scheduling_adapter.o thread_adapter.o thread_state_adapter.o rom_fw_adapter.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_adapter.o registry_adapter.o software_manager_adapter.o dmabuf_p2p.o rmapi_node.o rust_backing.o page_table_oracle.o
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner

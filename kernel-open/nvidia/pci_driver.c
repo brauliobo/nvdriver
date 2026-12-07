@@ -18,6 +18,7 @@
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
+#include "acpi_power_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
@@ -176,8 +177,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
     if (error) goto fail_lease;
+    if (nv_rs_acpi_power_register(pdev) < 0)
+        dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
     error = nv_rs_gpu_owner_register_open(owner);
     if (error) {
+        nv_rs_acpi_power_unregister(pdev);
         nv_rs_gpu_owner_remove(owner);
         return error;
     }
@@ -282,6 +286,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_open_trace("remove-enter");
+    nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
@@ -659,8 +664,10 @@ int nv_rs_pci_driver_register(void)
 #endif
         return error;
     }
+    nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
+        nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
@@ -670,6 +677,7 @@ int nv_rs_pci_driver_register(void)
     error = nv_rs_platform_driver_register();
     if (error) {
         pci_unregister_driver(&nv_rs_driver);
+        nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
@@ -681,6 +689,7 @@ void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
 #endif

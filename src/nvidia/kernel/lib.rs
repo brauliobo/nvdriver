@@ -431,3 +431,43 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
         -19
     }
 }
+
+/// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GPU.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_power_source(
+    gpu_id: u32,
+    on_battery: u32,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::set_power_source(gpu_id, on_battery, out_aux_state, out_has_aux)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, on_battery, out_aux_state, out_has_aux);
+        -19
+    }
+}
+
+/// Applies ACPI D-notifier aux power state (`0x2080_2092`) on an active GA10x+ GPU.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
+    gpu_id: u32,
+    aux_state: u32,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::set_aux_power_state(gpu_id, aux_state, out_aux_state, out_has_aux)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
+        -19
+    }
+}
