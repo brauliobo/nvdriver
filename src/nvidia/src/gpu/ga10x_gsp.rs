@@ -1854,6 +1854,50 @@ fn hex_digit(c: u8) -> Option<u8> {
     }
 }
 
+/// Decodes an R580 `NV2080_CTRL_GPU_GET_GID_INFO_PARAMS` payload (`length` + `data[256]`) into
+/// its canonical 16-byte binary GPU UUID.
+///
+/// Accepts a 16-byte binary GID (`length == 16`) or a canonical ASCII GID
+/// `"GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"` (`length` in `40..=256`, with any trailing bytes
+/// past byte 40 required to be NUL padding). Returns `None` on malformed length or syntax.
+pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
+    if length > 256 || data.len() < length {
+        return None;
+    }
+    let slice = &data[..length];
+    if length == 16 {
+        let mut u = [0u8; 16];
+        copy(&mut u, slice);
+        return Some(u);
+    }
+    if length >= 40 && slice[0] == b'G' && slice[1] == b'P' && slice[2] == b'U' && slice[3] == b'-'
+    {
+        if slice[12] != b'-' || slice[17] != b'-' || slice[22] != b'-' || slice[27] != b'-' {
+            return None;
+        }
+        for &c in &slice[40..] {
+            if c != 0 {
+                return None;
+            }
+        }
+        let mut u = [0u8; 16];
+        let mut n = 0usize;
+        let mut idx = 4usize;
+        while idx < 40 {
+            if idx == 12 || idx == 17 || idx == 22 || idx == 27 {
+                idx += 1;
+                continue;
+            }
+            let v = hex_digit(slice[idx])?;
+            u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
+            n += 1;
+            idx += 1;
+        }
+        return Some(u);
+    }
+    None
+}
+
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
@@ -1875,33 +1919,8 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     // gidInfo (NV2080_CTRL_GPU_GET_GID_INFO_PARAMS): index, flags, length, data[256]; binary (16 bytes) or ASCII
     // "GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
     let glen = rd32(b, GID + 8)? as usize;
-    let data = span(b, GID + 12, glen.min(256))?;
-    if glen == 16 {
-        let mut u = [0u8; 16];
-        copy(&mut u, data);
-        s.uuid = Some(u);
-    } else if glen >= 40
-        && data.len() >= 40
-        && data[0] == b'G'
-        && data[1] == b'P'
-        && data[2] == b'U'
-        && data[3] == b'-'
-    {
-        let mut u = [0u8; 16];
-        let mut n = 0usize;
-        for &c in data[4..].iter() {
-            if n == 32 {
-                break;
-            }
-            if let Some(v) = hex_digit(c) {
-                u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
-                n += 1;
-            }
-        }
-        if n == 32 {
-            s.uuid = Some(u);
-        }
-    }
+    let data = span(b, GID + 12, 256)?;
+    s.uuid = decode_gid_uuid(glen, data);
     let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
     let mut best = 0u64;
     for i in 0..regions {
