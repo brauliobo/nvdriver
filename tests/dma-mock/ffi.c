@@ -3,6 +3,9 @@
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
 #include "dma_mock.h"
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p->dsn;}
+struct device *nv_rs_pci_device_get(struct nv_rs_pci *p){return get_device(nv_rs_pci_device(p));}
+void nv_rs_pci_device_put(struct device *device){put_device(device);}
+unsigned fixture_pci_device_refs(struct nv_rs_pci *p){return nv_rs_pci_device(p)->refs;}
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
 static unsigned fixture_close_failures;
@@ -58,7 +61,7 @@ void *fixture_pci_rebind(struct nv_rs_pci *old)
     return p;
 }
 void fixture_pci_set_dsn(struct nv_rs_pci *p, u64 dsn) { p->dsn = dsn; }
-int fixture_pci_close(void *value){struct nv_rs_pci*p=value;if(p->refs!=1||p->dma_users||mock_live_allocations)return -EBUSY;free(p);return 0;}
+int fixture_pci_close(void *value){struct nv_rs_pci*p=value;if(p->refs!=1||p->dev.refs||p->dma_users||mock_live_allocations)return -EBUSY;free(p);return 0;}
 unsigned fixture_live_dma(void){return mock_live_allocations;}
 
 unsigned fixture_full_barriers(void){return mock_full_barriers;}

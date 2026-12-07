@@ -629,14 +629,6 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
     return true;
 }
 
-u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
-{
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    if (!device)
-        return 0;
-    return pci_get_dsn(to_pci_dev(device));
-}
-
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;

@@ -170,19 +170,36 @@ u64 nv_rs_pci_instance_id(struct nv_rs_pci *p)
     return p->instance_id;
 }
 
+static void nv_rs_pci_release_bars(struct nv_rs_pci *p)
+{
+    if (p->bar2) {
+        pci_iounmap(p->pdev, p->bar2);
+        p->bar2 = NULL;
+    }
+    if (p->bar1_wc) {
+        iounmap(p->bar1_wc);
+        p->bar1_wc = NULL;
+    }
+    if (p->bar1) {
+        pci_iounmap(p->pdev, p->bar1);
+        p->bar1 = NULL;
+    }
+    if (p->bar0) {
+        pci_iounmap(p->pdev, p->bar0);
+        pci_release_region(p->pdev, 0);
+        p->bar0 = NULL;
+    }
+}
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     bool retained = p->devinit_dma_retained;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
-    if (!retained)
+    if (!p->removed && !retained)
         pci_clear_master(p->pdev);
-    if (p->bar2) pci_iounmap(p->pdev, p->bar2);
-    if (p->bar1_wc) iounmap(p->bar1_wc);
-    if (p->bar1) pci_iounmap(p->pdev, p->bar1);
-    pci_iounmap(p->pdev, p->bar0);
-    pci_release_region(p->pdev, 0);
-    if (pci_is_enabled(p->pdev))
+    nv_rs_pci_release_bars(p);
+    if ((!p->removed || retained) && pci_is_enabled(p->pdev))
         pci_disable_device(p->pdev);
     if (retained) {
         struct nv_rs_pci **link;
@@ -194,7 +211,7 @@ static void nv_rs_pci_release(struct kref *ref)
             }
         }
         mutex_unlock(&retained_lock);
-        dev_info(&p->pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
+        dev_info(&p->pdev->dev, "Devinit DMA cleanup complete\n");
     }
     pci_dev_put(p->pdev);
     kfree(p);
@@ -213,6 +230,20 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 {
     return p ? &p->pdev->dev : NULL;
 }
+struct device *nv_rs_pci_device_get(struct nv_rs_pci *p)
+{
+    return get_device(nv_rs_pci_device(p));
+}
+void nv_rs_pci_device_put(struct device *device)
+{
+    put_device(device);
+}
+u64 nv_rs_pci_dsn(struct nv_rs_pci *p)
+{
+    u64 dsn = p ? pci_get_dsn(p->pdev) : 0;
+
+    return dsn == ~(u64)0 ? 0 : dsn;
+}
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
@@ -221,14 +252,22 @@ bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
 }
-int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
+int nv_rs_pci_bar0_info(struct nv_rs_pci *p, u64 *mapped, u64 *physical, u64 *bytes)
 {
-    if (!p || !mapped || !physical || !bytes) return -EINVAL;
-    if (nv_rs_pci_is_removed(p)) return -ENODEV;
-    *mapped=(u64)(unsigned long)p->bar0;
-    *physical=pci_resource_start(p->pdev,0);
-    *bytes=p->length;
-    return 0;
+    int error = 0;
+
+    if (!p || !mapped || !physical || !bytes)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) {
+        error = -ENODEV;
+    } else {
+        *mapped = (u64)(unsigned long)p->bar0;
+        *physical = pci_resource_start(p->pdev, 0);
+        *bytes = p->length;
+    }
+    mutex_unlock(&p->access);
+    return error;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
@@ -300,6 +339,10 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 {
     if (!p) return;
     mutex_lock(&p->access);
+    if (p->removed) {
+        mutex_unlock(&p->access);
+        return;
+    }
     WRITE_ONCE(p->removed, true);
     /* Record quiescence while this binding still owns the function. */
     if (p->devinit_dma_retained && !p->devinit_dma_drained &&
@@ -308,6 +351,12 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
         WRITE_ONCE(p->devinit_dma_drained, !error);
         if (error)
             dev_warn(&p->pdev->dev, "Devinit DMA drain failed (%d); see GP104 recovery in docs/INSTALL.md\n", error);
+    }
+    nv_rs_pci_release_bars(p);
+    if (!p->devinit_dma_retained) {
+        pci_clear_master(p->pdev);
+        if (pci_is_enabled(p->pdev))
+            pci_disable_device(p->pdev);
     }
     mutex_unlock(&p->access);
 }
@@ -1562,8 +1611,7 @@ int nv_rs_pci_flush32(struct nv_rs_pci *p, u64 offset, u32 *value)
     return nv_rs_pci_read32(p, offset, value);
 }
 
-/* BAR mappings remain alive under the IRQ owner's lease. Lifecycle contract:
- * mask, synchronize and close IRQs before mark_removed/drop. Control register
+/* Lifecycle contract: mask, synchronize and close IRQs before mark_removed/drop. Control register
  * RMWs still require chip-specific locking by the HAL. */
 static int nv_rs_pci_irq_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {

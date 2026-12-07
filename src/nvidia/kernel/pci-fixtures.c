@@ -131,7 +131,20 @@ int main(void){
  queries=lookup_calls;present=true;CHECK(nv_rs_pci_function_present(lease,0,0,0,0,&present)==-ENODEV&&!present&&lookup_calls==queries);
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
- nv_rs_pci_put(lease);CHECK(p.references==2&&p.region==1);nv_rs_pci_put(lease);clean(&p);CHECK(!p.master);CHECK(warnings==0);
+ CHECK(p.references==2&&!p.region&&!p.mappings&&!p.enables&&!p.master);
+ struct device *identity=nv_rs_pci_device_get(lease);
+ CHECK(identity==&p.dev&&p.dev.refs==1);
+ CHECK(!nv_rs_pci_open(&p,&second_lease));
+ CHECK(nv_rs_pci_device(second_lease)==identity);
+ CHECK(nv_rs_pci_instance_id(second_lease)!=nv_rs_pci_instance_id(lease));
+ p.dsn=UINT64_MAX;CHECK(nv_rs_pci_dsn(second_lease)==0);
+ p.dsn=123;CHECK(nv_rs_pci_dsn(second_lease)==123);
+ CHECK(!nv_rs_pci_bus_master(second_lease,true));
+ nv_rs_pci_put(lease);CHECK(p.references==3&&p.region&&p.mappings==1&&p.enables==1&&p.master);
+ nv_rs_pci_put(lease);CHECK(p.references==2&&p.region&&p.mappings==1&&p.enables==1&&p.master);
+ nv_rs_pci_device_put(identity);CHECK(!p.dev.refs);
+ nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);
+ clean(&p);CHECK(!p.master);CHECK(warnings==0);
  p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
  pci_disable_device(&p);
  nv_rs_pci_mark_removed(lease);nv_rs_pci_put(lease);clean(&p);
@@ -169,7 +182,7 @@ int main(void){
  nv_rs_pci_mark_removed(lease);
  p.dev.locked=true;
  CHECK(nv_rs_pci_open(&p,&second_lease)==-ETIMEDOUT&&!second_lease);
- CHECK(fixture_pci_module_refs==1&&p.region==1&&p.mappings==1);
+ CHECK(fixture_pci_module_refs==1&&!p.region&&!p.mappings);
  p.pending_timeout=false;
  CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN&&!second_lease);
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
@@ -177,7 +190,7 @@ int main(void){
  CHECK(!nv_rs_pci_open(&p,&second_lease));
  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
 
- /* A permanent config error must keep the pin and mappings until disconnect. */
+ /* A permanent config error must keep the DMA pin until disconnect. */
  p=initial();p.pcie=true;p.command_read_error=-EIO;
  CHECK(!nv_rs_pci_open(&p,&lease));
  nv_rs_pci_retain_devinit_dma(lease);nv_rs_pci_mark_removed(lease);p.driver=NULL;

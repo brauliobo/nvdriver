@@ -13,13 +13,16 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
+struct device *nv_rs_pci_device_get(struct nv_rs_pci *pci);
+void nv_rs_pci_device_put(struct device *device);
+u64 nv_rs_pci_dsn(struct nv_rs_pci *pci);
 u64 nv_rs_pci_instance_id(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
-/* Internal mapping metadata only. Caller retains the PCI lease throughout use;
- * mapped is this driver's kernel mapping, never a userspace-visible address. */
+/* Internal mapping metadata only. Mapped is the binding's kernel mapping,
+ * valid until mark_removed and never a userspace-visible address. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
-/* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
+/* Caller quiesces engines/IRQs before marking removal and releasing BARs. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);

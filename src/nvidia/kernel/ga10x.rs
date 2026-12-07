@@ -74,7 +74,7 @@ impl Slot {
 
     fn matches_device(&self, instance_id: u64, dsn: u64) -> bool {
         self.pci_instance.load(Ordering::Relaxed) == instance_id
-            || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
+            || (dsn != 0 && dsn != u64::MAX && self.dsn.load(Ordering::Relaxed) == dsn)
     }
 
     fn matches_recovery(&self, pci: *mut c_void, instance_id: u64, dsn: u64) -> bool {
@@ -2283,6 +2283,15 @@ mod tests {
         fn fixture_pci_set_dsn(pci: *mut c_void, dsn: u64);
         fn fixture_register_reset();
         fn fixture_register_accesses() -> u32;
+    }
+
+    #[test]
+    fn invalid_serial_does_not_match_another_instance() {
+        let slot = EMPTY;
+        slot.pci_instance.store(1, Ordering::Relaxed);
+        slot.dsn.store(u64::MAX, Ordering::Relaxed);
+        assert!(!slot.matches_device(2, u64::MAX));
+        assert!(slot.matches_device(1, u64::MAX));
     }
 
     #[test]

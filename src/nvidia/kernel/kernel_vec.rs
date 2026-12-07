@@ -156,20 +156,41 @@ impl<T> KernelVec<T> {
         if !self.reserve_one() {
             return None;
         }
+        let idx = unsafe { self.write_reserved(&value) };
+        mem::forget(value);
+        Some(idx)
+    }
+
+    #[inline(always)]
+    pub fn push_reserved(&mut self, value: T) -> usize {
+        assert!(self.len < self.cap);
+        let idx = unsafe { self.write_reserved(&value) };
+        mem::forget(value);
+        idx
+    }
+
+    /// The caller must initialize the element in place before returning from `init`.
+    #[inline(always)]
+    pub unsafe fn push_reserved_with(&mut self, init: impl FnOnce(*mut T)) {
+        assert!(self.len < self.cap);
+        init(unsafe { self.ptr.add(self.len) });
+        self.len += 1;
+    }
+
+    /// The caller must reserve a slot and transfer ownership by forgetting the source.
+    #[inline(always)]
+    unsafe fn write_reserved(&mut self, value: &T) -> usize {
         let idx = self.len;
         let elem_size = mem::size_of::<T>();
-        let src = ptr::addr_of!(value).cast::<MaybeUninit<u8>>();
-        // SAFETY: `idx < self.cap` and `self.ptr` is valid for `self.cap` elements.
+        let src = ptr::from_ref(value).cast::<MaybeUninit<u8>>();
         let dst = unsafe { self.ptr.add(idx) }.cast::<MaybeUninit<u8>>();
         for i in 0..elem_size {
-            // SAFETY: copying `elem_size` bytes from live local `value` into disjoint slot.
             unsafe {
                 ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
             }
         }
-        mem::forget(value);
         self.len += 1;
-        Some(idx)
+        idx
     }
 
     /// Resets the logical length to 0 while keeping the allocated backing buffer and capacity.
