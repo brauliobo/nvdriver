@@ -2195,6 +2195,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Checks for and retries any overlapping `pending_cleanup` DMA records on
+    /// `(gpu, space_pdb, space_id, [va, va + size))` (or `(client, dma)`) before a
+    /// `NV_MEMORY_MAPPER` `MAP` writes GPU PTEs. If any overlapping cleanup remains unconfirmed
+    /// after retry, retains its record and backing pin and returns `Err(status::BUSY_RETRY)`.
+    /// Otherwise reserves slab capacity for unconfirmed-rollback recovery and returns `Ok(())`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_mem_mapper_dma_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<(), NvStatus> {
+        if size != 0 {
+            self.retry_overlapping_pending_dma_cleanups(
+                os, engine, client, dma, gpu, space_pdb, space_id, va, size,
+            );
+            if self.classes.has_overlapping_pending_unmap_cleanup(
+                client, dma, gpu, space_pdb, space_id, va, size,
+            ) {
+                return Err(status::BUSY_RETRY);
+            }
+        }
+        if !self.classes.reserve_unconfirmed_dma_map() {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(())
+    }
+
     /// Establishes deferred `pending_cleanup` recovery ownership when an out-of-band DMA map
     /// (e.g. host-side `NV_MEMORY_MAPPER` `MAP`) touched GPU page tables and could not confirm
     /// rollback (`unmap + fb_flush + tlb_invalidate`).

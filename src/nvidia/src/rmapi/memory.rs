@@ -2177,6 +2177,12 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
+    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
+    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
+    /// multiplying retry loops while holding the RMAPI node mutex.
+    fn kernel_write_retries_busy(&self) -> bool {
+        false
+    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,

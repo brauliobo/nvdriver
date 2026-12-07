@@ -5948,6 +5948,12 @@ pub struct FiredSemWaiter {
     pub os_file: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingSemSurfThreshold {
+    pages: memory::OsToken,
+    slot_index: u64,
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
@@ -5963,7 +5969,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
-    pending_semsurf_thresholds: Slab<(u32, u64), 0, A>,
+    pending_semsurf_thresholds: Slab<PendingSemSurfThreshold, 0, A>,
+    /// Non-allocating fallback marker set if `pending_semsurf_thresholds` cannot grow;
+    /// forces a full rescan of all live monitored semaphore surfaces until every slot succeeds.
+    pending_semsurf_threshold_rescan: bool,
     in_flight_split: InFlightSplitGuard,
     split_failures: Slab<SplitSlotFailure, 0, A>,
     next_waiter_order: u64,
@@ -5983,6 +5992,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector simulating `dup_sem_surf` / `insert_sem_surf_copy_for` failure.
     #[cfg(test)]
     pub fail_sem_surf_copy: bool,
+    /// Test-only fault injector simulating `pending_semsurf_thresholds.insert()` OOM.
+    #[cfg(test)]
+    pub fail_pending_semsurf_threshold_insert: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -6010,6 +6022,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
             pending_semsurf_thresholds: Slab::new(),
+            pending_semsurf_threshold_rescan: false,
             in_flight_split: InFlightSplitGuard::new(),
             split_failures: Slab::new(),
             next_waiter_order: 0,
@@ -6023,6 +6036,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             fail_dma_map_record: false,
             #[cfg(test)]
             fail_sem_surf_copy: false,
+            #[cfg(test)]
+            fail_pending_semsurf_threshold_insert: false,
             #[cfg(test)]
             alloc_dma_va_calls: 0,
         }
@@ -6064,6 +6079,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         if let Some(rec) = dropped_rec {
+            let rec_pages = self
+                .memory
+                .find(0, rec.sem_pin)
+                .and_then(|m| match m.backing {
+                    memory::Backing::System { pages, .. } if pages != 0 => Some(pages),
+                    _ => None,
+                });
+            let surviving_monitored =
+                rec_pages.and_then(|p| self.find_monitored_semsurf_for_pages(p));
+            let mut dirty = [0u64; 16];
+            let mut dirty_count = 0usize;
+            let mut dirty_overflow = false;
             for wslot in self.semsurf_waiters.iter_mut() {
                 if let Some(w) = *wslot {
                     if w.semsurf_id == rec.id {
@@ -6071,12 +6098,35 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         if w.atomic_pinned {
                             Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
                         }
+                        if surviving_monitored.is_some() && !dirty[..dirty_count].contains(&w.index)
+                        {
+                            if dirty_count < dirty.len() {
+                                dirty[dirty_count] = w.index;
+                                dirty_count += 1;
+                            } else {
+                                dirty_overflow = true;
+                            }
+                        }
                     }
                 }
             }
-            for tslot in self.pending_semsurf_thresholds.iter_mut() {
-                if tslot.is_some_and(|(sid, _)| sid == rec.id) {
-                    *tslot = None;
+            if let Some(alias) = surviving_monitored {
+                for &idx in &dirty[..dirty_count] {
+                    self.update_semsurf_threshold_or_defer(&alias, idx, os);
+                }
+                if dirty_overflow {
+                    self.pending_semsurf_threshold_rescan = true;
+                }
+            } else if let Some(pages) = rec_pages {
+                for tslot in self.pending_semsurf_thresholds.iter_mut() {
+                    if tslot.is_some_and(|e| e.pages == pages) {
+                        *tslot = None;
+                    }
+                }
+                if self.pending_semsurf_threshold_rescan
+                    && !self.semsurfs.iter().flatten().any(|s| s.monitored_fence)
+                {
+                    self.pending_semsurf_threshold_rescan = false;
                 }
             }
             for pin_handle in [0x8000_0000 | rec.id, 0x9000_0000 | rec.id] {
@@ -6109,11 +6159,48 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    fn find_monitored_semsurf_for_pages(&self, pages: memory::OsToken) -> Option<SemSurfEntry> {
+        if pages == 0 {
+            return None;
+        }
+        for s in self.semsurfs.iter().flatten() {
+            if !s.monitored_fence {
+                continue;
+            }
+            if let Some(mem) = self.memory.find(0, s.sem_pin) {
+                if matches!(mem.backing, memory::Backing::System { pages: p, .. } if p == pages) {
+                    return Some(*s);
+                }
+            }
+        }
+        None
+    }
+
     pub fn add_semsurf_waiter(&mut self, waiter: SemSurfWaiter) -> bool {
         self.add_semsurf_waiter_slot(waiter).is_some()
     }
 
     pub fn add_semsurf_waiter_slot(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
+        if self
+            .find_semsurf(waiter.semsurf_id)
+            .is_some_and(|r| r.monitored_fence)
+        {
+            let live_monitored = self
+                .semsurf_waiters
+                .iter()
+                .flatten()
+                .filter(|w| {
+                    self.find_semsurf(w.semsurf_id)
+                        .is_some_and(|r| r.monitored_fence)
+                })
+                .count();
+            if !self
+                .pending_semsurf_thresholds
+                .reserve_extra(live_monitored.saturating_add(1))
+            {
+                return None;
+            }
+        }
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
         self.semsurf_waiters.insert(waiter)
@@ -6130,11 +6217,30 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn has_pending_semsurf_thresholds(&self) -> bool {
-        self.pending_semsurf_thresholds.iter().any(Option::is_some)
+        self.pending_semsurf_threshold_rescan
+            || self.pending_semsurf_thresholds.iter().any(Option::is_some)
     }
 
     pub fn record_pending_semsurf_threshold(&mut self, semsurf_id: u32, index: u64) {
-        let key = (semsurf_id, index);
+        let Some(rec) = self.find_semsurf(semsurf_id) else {
+            return;
+        };
+        if !rec.monitored_fence {
+            return;
+        }
+        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+            return;
+        };
+        let memory::Backing::System { pages, .. } = sem_mem.backing else {
+            return;
+        };
+        if pages == 0 {
+            return;
+        }
+        let key = PendingSemSurfThreshold {
+            pages,
+            slot_index: index,
+        };
         if self
             .pending_semsurf_thresholds
             .iter()
@@ -6143,7 +6249,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         {
             return;
         }
-        let _ = self.pending_semsurf_thresholds.insert(key);
+        #[cfg(test)]
+        if self.fail_pending_semsurf_threshold_insert {
+            self.pending_semsurf_threshold_rescan = true;
+            return;
+        }
+        if self.pending_semsurf_thresholds.insert(key).is_none() {
+            self.pending_semsurf_threshold_rescan = true;
+        }
     }
 
     /// Retries any deferred `monitoredFenceThreshold` updates whose earlier write returned
@@ -6152,14 +6265,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn flush_pending_semsurf_thresholds(&mut self, os: &mut dyn OsMemory) {
         let total = self.pending_semsurf_thresholds.len();
         for idx in 0..total {
-            let Some((sid, slot_index)) = self.pending_semsurf_thresholds[idx] else {
+            let Some(entry) = self.pending_semsurf_thresholds[idx] else {
                 continue;
             };
-            let Some(rec) = self.find_semsurf(sid) else {
+            let Some(rec) = self.find_monitored_semsurf_for_pages(entry.pages) else {
                 self.pending_semsurf_thresholds[idx] = None;
                 continue;
             };
-            match self.update_semsurf_threshold(&rec, slot_index, os) {
+            match self.update_semsurf_threshold(&rec, entry.slot_index, os) {
                 Ok(()) => {
                     self.pending_semsurf_thresholds[idx] = None;
                 }
@@ -6167,6 +6280,66 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Err(_) => {
                     self.pending_semsurf_thresholds[idx] = None;
                 }
+            }
+        }
+        if self.pending_semsurf_threshold_rescan {
+            let mut all_ok = true;
+            let stotal = self.semsurfs.len();
+            for sidx in 0..stotal {
+                let Some(rec) = self.semsurfs[sidx] else {
+                    continue;
+                };
+                if !rec.monitored_fence {
+                    continue;
+                }
+                let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+                    continue;
+                };
+                let memory::Backing::System { pages, .. } = sem_mem.backing else {
+                    continue;
+                };
+                let mut already_scanned = false;
+                for prev in 0..sidx {
+                    if let Some(p_rec) = self.semsurfs[prev] {
+                        if p_rec.monitored_fence {
+                            if let Some(p_mem) = self.memory.find(0, p_rec.sem_pin) {
+                                if p_mem.size >= sem_mem.size
+                                    && matches!(
+                                        p_mem.backing,
+                                        memory::Backing::System { pages: pp, .. } if pp == pages
+                                    )
+                                {
+                                    already_scanned = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if already_scanned {
+                    continue;
+                }
+                let slots = sem_mem.size / SEMSURF_STRIDE;
+                for slot_index in 0..slots {
+                    match self.update_semsurf_threshold(&rec, slot_index, os) {
+                        Ok(()) => {
+                            for tslot in self.pending_semsurf_thresholds.iter_mut() {
+                                if tslot
+                                    .is_some_and(|e| e.pages == pages && e.slot_index == slot_index)
+                                {
+                                    *tslot = None;
+                                }
+                            }
+                        }
+                        Err(st) if st == status::BUSY_RETRY || st == status::NO_MEMORY => {
+                            all_ok = false;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            if all_ok {
+                self.pending_semsurf_threshold_rescan = false;
             }
         }
     }
@@ -6185,6 +6358,41 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 self.record_pending_semsurf_threshold(rec.id, index);
             }
         }
+    }
+
+    /// Returns `true` when any `pending_cleanup` DMA mapping overlaps `[va, va + size)`
+    /// in `(gpu, space_pdb, space_id)` (or belongs to `(client, dma)`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn has_overlapping_pending_unmap_cleanup(
+        &self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let end_incl = va.saturating_add(size - 1);
+        for rec in self.dma_maps.iter().flatten() {
+            if !rec.pending_cleanup || rec.size == 0 {
+                continue;
+            }
+            let same_space = dma_record_matches_space(rec, gpu, space_pdb, space_id)
+                || (rec.client != 0 && rec.client == client && rec.dma == dma);
+            if !same_space {
+                continue;
+            }
+            let rec_end_incl = rec.va.saturating_add(rec.size - 1);
+            if rec.va <= end_incl && rec_end_incl >= va {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reserves slab capacity (`export_pins` + `dma_maps`) for an out-of-band unconfirmed DMA-map
@@ -7199,8 +7407,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         let min_wait = self.min_wait_val_for_backing(sem_mem.gpu, sem_mem.backing, index);
         let bytes = min_wait.to_le_bytes();
+        let max_attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
         let mut st = status::BUSY_RETRY;
-        for _ in 0..4 {
+        for _ in 0..max_attempts {
             st = os.kernel_write(sem_mem.gpu, sem_pages, off, &bytes);
             if st != status::BUSY_RETRY {
                 break;
@@ -7255,8 +7464,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let cur_thresh = read_res?;
         if wait_val < cur_thresh {
             let bytes = wait_val.to_le_bytes();
+            let max_attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
             let mut st = status::BUSY_RETRY;
-            for _ in 0..4 {
+            for _ in 0..max_attempts {
                 st = os.kernel_write(sem_mem.gpu, sem_pages, off, &bytes);
                 if st != status::BUSY_RETRY {
                     break;
@@ -10606,9 +10816,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         va: u64,
         size: u64,
     ) {
-        let Some(end) = va.checked_add(size) else {
+        if size == 0 {
             return;
-        };
+        }
+        let end_incl = va.saturating_add(size - 1);
         let dtotal = self.classes.dma_maps.len();
         for idx in 0..dtotal {
             let Some(rec) = self.classes.dma_maps[idx] else {
@@ -10622,8 +10833,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if !same_space {
                 continue;
             }
-            let rec_end = rec.va.saturating_add(rec.size);
-            if rec.va < end && rec_end > va {
+            let rec_end_incl = rec.va.saturating_add(rec.size - 1);
+            if rec.va <= end_incl && rec_end_incl >= va {
                 self.drain_pending_unmap_cleanup_at(idx);
             }
         }

@@ -10472,7 +10472,7 @@ mod pr10_tests {
         allow_channel_alloc: bool,
         defer_dma_commit: bool,
         retired_space_ids: Vec<u64>,
-        unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
+        pub(super) unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
         unmap_sparse_log: Vec<(u32, u64, u64, u64, bool)>,
         map_sparse_log: Vec<bool>,
     }
@@ -24972,6 +24972,7 @@ mod pr11_sem_surf_tests {
             busy_writes_left: usize,
             busy_reads_left: usize,
             write_attempts: usize,
+            read_attempts: usize,
         }
         impl OsMemory for BusyThresholdOs<'_> {
             fn alloc_pages(
@@ -25085,11 +25086,53 @@ mod pr11_sem_surf_tests {
                 p: OsToken,
                 o: u64,
             ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.read_attempts += 1;
                 if self.busy_reads_left > 0 {
                     self.busy_reads_left -= 1;
                     return Err(status::BUSY_RETRY);
                 }
                 self.inner.kernel_read_u64_status(g, p, o)
+            }
+            fn check_atomic_backing(
+                &self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                l: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.check_atomic_backing(g, p, o, l)
+            }
+            fn pin_atomic_backing(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                l: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.pin_atomic_backing(g, p, o, l)
+            }
+            fn unpin_atomic_backing(&mut self, g: u32, p: OsToken) {
+                self.inner.unpin_atomic_backing(g, p);
+            }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u64,
+                d: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+            }
+            fn kernel_cmpxchg_u32(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u32,
+                d: u32,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
+                self.inner.kernel_cmpxchg_u32(g, p, o, e, d)
             }
         }
 
@@ -25148,23 +25191,46 @@ mod pr11_sem_surf_tests {
         };
         os.write_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF, u64::MAX);
 
-        // 1) Transient BUSY_RETRY (2 failures then OK) is retried by `lower_semsurf_threshold`.
+        // 1a) Transient BUSY_RETRY on writes (2 failures then OK) is retried by `lower_semsurf_threshold`.
         {
             let mut bos = BusyThresholdOs {
                 inner: &mut os,
                 busy_writes_left: 2,
-                busy_reads_left: 2,
+                busy_reads_left: 0,
                 write_attempts: 0,
+                read_attempts: 0,
             };
             assert_eq!(
                 node.classes.lower_semsurf_threshold(&rec, 0, 50, &mut bos),
                 Ok(())
             );
+            assert_eq!(bos.read_attempts, 1);
             assert_eq!(bos.write_attempts, 3);
         }
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
 
-        // 2) Persistent BUSY_RETRY on REGISTER_WAITER rolls back the waiter and returns BUSY_RETRY.
+        // 1b) Read-only BUSY_RETRY (2 failures then returning 25): retries reads, performs no write,
+        //     and leaves threshold at 25.
+        os.write_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF, 25);
+        {
+            let mut bos = BusyThresholdOs {
+                inner: &mut os,
+                busy_writes_left: 0,
+                busy_reads_left: 2,
+                write_attempts: 0,
+                read_attempts: 0,
+            };
+            assert_eq!(
+                node.classes.lower_semsurf_threshold(&rec, 0, 50, &mut bos),
+                Ok(())
+            );
+            assert_eq!(bos.read_attempts, 3);
+            assert_eq!(bos.write_attempts, 0);
+        }
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 25);
+        os.write_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF, u64::MAX);
+
+        // 2a) Persistent BUSY_RETRY on REGISTER_WAITER rolls back the waiter and returns BUSY_RETRY.
         let mut ctrl_top = [0u8; 32];
         ctrl_top[0..4].copy_from_slice(&cl.to_le_bytes());
         ctrl_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
@@ -25178,6 +25244,7 @@ mod pr11_sem_surf_tests {
                 busy_writes_left: 16,
                 busy_reads_left: 0,
                 write_attempts: 0,
+                read_attempts: 0,
             };
             assert_eq!(
                 run_escape(
@@ -25194,21 +25261,132 @@ mod pr11_sem_surf_tests {
             assert!(!node.classes.has_semsurf_waiters());
         }
 
-        // 3) Persistent BUSY_RETRY on `update_semsurf_threshold_or_defer` records pending refresh
-        //    and `poll_semsurf_waiters` flushes it once BUSY_RETRY clears.
+        // 2b) Pin rollback on a failed auto-update registration: keep an existing waiter at 50,
+        //     inject persistent BUSY_RETRY on a pinned auto-update waiter (wait=25, new=35),
+        //     verify BUSY_RETRY, existing waiter preserved, and atomic pin released; then clear
+        //     fault and verify the same request succeeds.
+        let mut reg_existing = [0u8; 32];
+        reg_existing[8..16].copy_from_slice(&50u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut reg_existing,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
+        assert!(os.atomic_pins.is_empty());
+
+        let mut reg_auto = [0u8; 32];
+        reg_auto[8..16].copy_from_slice(&25u64.to_le_bytes());
+        reg_auto[16..24].copy_from_slice(&35u64.to_le_bytes());
         {
             let mut bos = BusyThresholdOs {
                 inner: &mut os,
                 busy_writes_left: 16,
                 busy_reads_left: 0,
                 write_attempts: 0,
+                read_attempts: 0,
+            };
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut bos,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut ctrl_top,
+                    &mut reg_auto,
+                ),
+                status::BUSY_RETRY.0
+            );
+        }
+        let sem_mem = node.classes.memory.find(0, rec.sem_pin).unwrap();
+        assert!(node.classes.has_semsurf_waiters());
+        assert_eq!(
+            node.classes
+                .min_wait_val_for_backing(sem_mem.gpu, sem_mem.backing, 0),
+            50
+        );
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
+        assert_eq!(os.atomic_pins, vec![tok_sem]);
+        assert_eq!(
+            os.atomic_unpins,
+            vec![tok_sem],
+            "failed auto-update REGISTER_WAITER must roll back its atomic pin"
+        );
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut reg_auto,
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 25);
+        assert_eq!(os.atomic_pins, vec![tok_sem, tok_sem]);
+        assert_eq!(os.atomic_unpins, vec![tok_sem]);
+
+        // Unregister both waiters before testing deferred threshold flush.
+        let mut unreg_top = [0u8; 32];
+        unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        unreg_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
+        unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+        unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+        for wv in [25u64, 50u64] {
+            let mut unreg_p = [0u8; 24];
+            unreg_p[8..16].copy_from_slice(&wv.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut unreg_top,
+                    &mut unreg_p,
+                ),
+                0
+            );
+        }
+        assert_eq!(os.atomic_pins.len(), os.atomic_unpins.len());
+        os.write_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF, 50);
+
+        // 3) Persistent BUSY_RETRY on `update_semsurf_threshold_or_defer` records pending refresh;
+        //    polling while the fault stays active retains the pending entry and threshold 50,
+        //    and polling once BUSY_RETRY clears flushes it to u64::MAX.
+        let mut fired = [FiredSemWaiter::default(); 2];
+        {
+            let mut bos = BusyThresholdOs {
+                inner: &mut os,
+                busy_writes_left: 32,
+                busy_reads_left: 0,
+                write_attempts: 0,
+                read_attempts: 0,
             };
             node.classes
                 .update_semsurf_threshold_or_defer(&rec, 0, &mut bos);
             assert!(node.classes.has_pending_semsurf_thresholds());
+            assert_eq!(
+                node.classes
+                    .poll_semsurf_waiters(None, &mut bos, &mut fired),
+                0
+            );
+            assert!(
+                node.classes.has_pending_semsurf_thresholds(),
+                "pending threshold entry must remain queued while BUSY_RETRY persists"
+            );
         }
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
-        let mut fired = [FiredSemWaiter::default(); 2];
         assert_eq!(
             node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
             0
@@ -25292,7 +25470,7 @@ mod pr11_sem_surf_tests {
             "physical backing must stay pinned until unconfirmed GPU translations are retired"
         );
 
-        // Once unmap succeeds and cleanup drains, the pages are finally released.
+        // Once unmap succeeds and cleanup drains, the full range is unmapped and pages are released.
         eng.fail_unmap = false;
         let mut bound = Bound {
             classes: &mut node.classes,
@@ -25302,9 +25480,471 @@ mod pr11_sem_surf_tests {
             nested: &mut [],
         };
         bound.drain_pending_unmap_cleanups();
+        assert_eq!(
+            eng.unmap_space_ids,
+            vec![(gpu_id, root_pdb, space_id, va, 0x2000)],
+            "deferred cleanup must unmap the exact unconfirmed range before releasing backing"
+        );
         assert!(
             os.freed_pages.contains(&tok_phys),
             "physical backing must be released once deferred unmap cleanup confirms retirement"
         );
+    }
+
+    #[test]
+    fn round14_mem_mapper_overlapping_map_blocked_until_pending_cleanup_retires() {
+        use super::super::mem_mapper::classify_mm_map_result;
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1110u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(315, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let h_phys = 0x3ef2u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_phys,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x4000),
+            ),
+            0
+        );
+        let phys_mem = node.classes.memory.find(cl, h_phys).unwrap();
+        let tok_phys = match phys_mem.backing {
+            super::super::memory::Backing::System { pages, .. } => pages,
+            _ => panic!("expected system backing"),
+        };
+
+        assert!(node.classes.reserve_unconfirmed_dma_map());
+        let h_virt = 0x203u32;
+        let root_pdb = 0x5100_0000u64;
+        let space_id = 88u64;
+        let va = 0x2_1000_0000u64;
+        node.record_unconfirmed_dma_map(
+            cl,
+            h_virt,
+            gpu_id,
+            root_pdb,
+            space_id,
+            va,
+            0x2000,
+            false,
+            phys_mem.gpu,
+            phys_mem.size,
+            phys_mem.backing,
+        );
+
+        // Free backing while cleanup still fails: backing must remain pinned.
+        eng.fail_unmap = true;
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&h_phys.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert!(!os.freed_pages.contains(&tok_phys));
+
+        // Overlapping MAP admission must retry cleanup, remain blocked (BUSY_RETRY -> Ok(false)
+        // so the MemMapper FIFO does not advance past it), and retain the earlier backing pin.
+        let blocked = node.admit_mem_mapper_dma_map(
+            &mut os,
+            &mut eng,
+            cl,
+            h_virt,
+            gpu_id,
+            root_pdb,
+            space_id,
+            va + 0x1000,
+            0x2000,
+        );
+        assert_eq!(blocked, Err(status::BUSY_RETRY));
+        assert_eq!(
+            classify_mm_map_result(blocked.map_err(|st| (st, true))),
+            Ok(false),
+            "blocked overlapping MAP must keep the MemMapper queue stalled rather than advancing"
+        );
+        assert!(!os.freed_pages.contains(&tok_phys));
+        assert!(eng.unmap_space_ids.is_empty());
+
+        // Non-overlapping VA range in the same space is still admitted.
+        assert_eq!(
+            node.admit_mem_mapper_dma_map(
+                &mut os,
+                &mut eng,
+                cl,
+                h_virt,
+                gpu_id,
+                root_pdb,
+                space_id,
+                va + 0x2000,
+                0x1000,
+            ),
+            Ok(())
+        );
+
+        // Once unmap succeeds, retrying admission drains the overlapping pending cleanup,
+        // releases the earlier backing pin, and admits the new MAP.
+        eng.fail_unmap = false;
+        let admitted = node.admit_mem_mapper_dma_map(
+            &mut os,
+            &mut eng,
+            cl,
+            h_virt,
+            gpu_id,
+            root_pdb,
+            space_id,
+            va + 0x1000,
+            0x2000,
+        );
+        assert_eq!(admitted, Ok(()));
+        assert_eq!(
+            classify_mm_map_result(admitted.map_err(|st| (st, true))),
+            Ok(true)
+        );
+        assert_eq!(
+            eng.unmap_space_ids,
+            vec![(gpu_id, root_pdb, space_id, va, 0x2000)]
+        );
+        assert!(os.freed_pages.contains(&tok_phys));
+    }
+
+    #[test]
+    fn round14_semsurf_pending_threshold_survives_alias_free_and_slab_oom() {
+        use super::super::gpu::{FiredSemWaiter, SEMSURF_MONITORED_FENCE_OFF};
+        use super::super::memory::{MappingContext, OsMemory, OsToken};
+
+        struct BusyWriteOs<'a> {
+            inner: &'a mut TestOs,
+            busy_writes_left: usize,
+        }
+        impl OsMemory for BusyWriteOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                d: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, d)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                if self.busy_writes_left > 0 {
+                    self.busy_writes_left -= 1;
+                    return status::BUSY_RETRY;
+                }
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
+                self.inner.kernel_read_u64(p, o)
+            }
+            fn kernel_read_u64_status(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.kernel_read_u64_status(g, p, o)
+            }
+        }
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1111u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(316, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let h_sem = 0x3ef3u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_sem,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+
+        // Allocate two alias monitored semaphore surfaces A and B sharing `h_sem`.
+        let h_ss_a = 0xdaeau32;
+        let h_ss_b = 0xdaebu32;
+        for h_ss in [h_ss_a, h_ss_b] {
+            let mut ss_p = [0u8; 16];
+            ss_p[0..4].copy_from_slice(&h_sem.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    sub,
+                    h_ss,
+                    CLASS_SEMAPHORE_SURFACE,
+                    &mut ss_p,
+                ),
+                0
+            );
+        }
+        let rec_b = node
+            .classes
+            .find_semsurf(node.classes.find(cl, h_ss_b).unwrap().instance)
+            .unwrap();
+        let tok_sem = match node.classes.memory.find(0, rec_b.sem_pin).unwrap().backing {
+            super::super::memory::Backing::System { pages, .. } => pages,
+            _ => panic!("expected system backing"),
+        };
+
+        // Register waiter at 20 on surface A and waiter at 60 on alias surface B.
+        for (h_ss, wv) in [(h_ss_a, 20u64), (h_ss_b, 60u64)] {
+            let mut ctrl_top = [0u8; 32];
+            ctrl_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            ctrl_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
+            ctrl_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+            ctrl_top[24..28].copy_from_slice(&32u32.to_le_bytes());
+            let mut reg_p = [0u8; 32];
+            reg_p[8..16].copy_from_slice(&wv.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut ctrl_top,
+                    &mut reg_p,
+                ),
+                0
+            );
+        }
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 20);
+
+        // (a) Unregister A's waiter and free surface A while threshold writes return BUSY_RETRY:
+        //     deferred threshold refresh must survive freeing A because alias B survives.
+        {
+            let mut bos = BusyWriteOs {
+                inner: &mut os,
+                busy_writes_left: 64,
+            };
+            let mut unreg_top = [0u8; 32];
+            unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            unreg_top[4..8].copy_from_slice(&h_ss_a.to_le_bytes());
+            unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+            unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+            let mut unreg_p = [0u8; 24];
+            unreg_p[8..16].copy_from_slice(&20u64.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut bos,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut unreg_top,
+                    &mut unreg_p,
+                ),
+                0
+            );
+            assert!(node.classes.has_pending_semsurf_thresholds());
+
+            let mut free_top = [0u8; 16];
+            free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+            free_top[8..12].copy_from_slice(&h_ss_a.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut bos,
+                    &mut eng,
+                    who,
+                    escape::RM_FREE,
+                    &mut free_top,
+                    &mut [],
+                ),
+                0
+            );
+            assert!(
+                node.classes.has_pending_semsurf_thresholds(),
+                "freeing surface A must preserve deferred threshold refresh for surviving alias B"
+            );
+        }
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 20);
+
+        // Once BUSY_RETRY clears, polling updates the shared slot to surviving alias B's threshold (60).
+        let mut fired = [FiredSemWaiter::default(); 2];
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert!(!node.classes.has_pending_semsurf_thresholds());
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 60);
+
+        // (b) Simulate `pending_semsurf_thresholds` OOM on unregistering B's waiter:
+        //     unregister still returns OK and sets the non-allocating rescan marker so
+        //     threshold refresh is never lost under memory pressure.
+        node.classes.fail_pending_semsurf_threshold_insert = true;
+        {
+            let mut bos = BusyWriteOs {
+                inner: &mut os,
+                busy_writes_left: 1024,
+            };
+            let mut unreg_top = [0u8; 32];
+            unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            unreg_top[4..8].copy_from_slice(&h_ss_b.to_le_bytes());
+            unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+            unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+            let mut unreg_p = [0u8; 24];
+            unreg_p[8..16].copy_from_slice(&60u64.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut bos,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut unreg_top,
+                    &mut unreg_p,
+                ),
+                0
+            );
+            assert!(
+                node.classes.has_pending_semsurf_thresholds(),
+                "OOM on pending_semsurf_thresholds insert must arm the non-allocating rescan marker"
+            );
+            // Polling while BUSY_RETRY persists must keep the rescan marker armed.
+            assert_eq!(
+                node.classes
+                    .poll_semsurf_waiters(None, &mut bos, &mut fired),
+                0
+            );
+            assert!(node.classes.has_pending_semsurf_thresholds());
+        }
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 60);
+
+        // Once BUSY_RETRY clears, rescan refreshes all monitored slots and clears the marker.
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert!(!node.classes.has_pending_semsurf_thresholds());
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     }
 }

@@ -3522,17 +3522,18 @@ fn exec_mm_op(
     match op.op_type {
         // 1: MAP
         1 => {
-            let (ext, dma_sparse) = match node
+            let (explicit_space, ext, dma_sparse) = match node
                 .classes
                 .memory
                 .find(mm.client, op.h_virt)
                 .map(|m| m.backing)
             {
                 Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+                    space,
                     range: Some(ext),
                     sparse,
                     ..
-                }) => (ext, sparse),
+                }) => (space, ext, sparse),
                 _ => return Err(ST_INVALID_ARGUMENT),
             };
             if op.size == 0 || (op.virt_off & 0xfff) != 0 || (op.size & 0xfff) != 0 {
@@ -3566,9 +3567,52 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            // Pre-reserve slab capacity for an unconfirmed-rollback `pending_cleanup` record and
-            // backing pin before touching any GPU PTEs so recovery ownership cannot fail with OOM.
-            if !node.classes.reserve_unconfirmed_dma_map() {
+            let (root, space_id) = if explicit_space != 0 {
+                objs::vas_root_and_space_id(g, mm.client, explicit_space).unwrap_or((0, 0))
+            } else if let Some(dev) = find(mm.client, mm.h_device) {
+                let device = if dev.class == 0x2080 {
+                    dev.parent
+                } else {
+                    mm.h_device
+                };
+                objs::vas_root_and_space_id(g, mm.client, device)
+                    .unwrap_or((0, node.classes.device_default_space_id(mm.client, device)))
+            } else {
+                (0, 0)
+            };
+            // Block VA reuse while an overlapping unconfirmed DMA-map cleanup remains pending:
+            // retry retirement first, and if still unconfirmed keep the earlier mapping's backing
+            // pin intact and defer this MAP without writing PTEs. Otherwise pre-reserve slab
+            // capacity for an unconfirmed-rollback record before touching any GPU PTEs.
+            if node.classes.has_overlapping_pending_unmap_cleanup(
+                mm.client,
+                op.h_virt,
+                mm.gpu,
+                root,
+                space_id,
+                va,
+                mapped_span,
+            ) {
+                flush_dirty_vas(g, dirty_root);
+                let mut ga_eng = Ga10xCleanupEngine { gpu_id: mm.gpu, g };
+                if let Err(st) = node.admit_mem_mapper_dma_map(
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    &mut ga_eng,
+                    mm.client,
+                    op.h_virt,
+                    mm.gpu,
+                    root,
+                    space_id,
+                    va,
+                    mapped_span,
+                ) {
+                    let outcome = classify_mm_map_result(Err((st, true)));
+                    if matches!(outcome, Ok(false)) {
+                        crate::ga10x_events::arm(g);
+                    }
+                    return outcome;
+                }
+            } else if !node.classes.reserve_unconfirmed_dma_map() {
                 return Err(ST_NO_MEMORY);
             }
             match map_dma_ga10x_no_flush(
@@ -6255,6 +6299,14 @@ pub(crate) fn ga10x_has_vas_root(gpu: u32, root: u64) -> bool {
     ga10x::get(gpu).is_some_and(|g| objs::has_vas_root(g, root))
 }
 
+fn ga10x_space_active_on(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
+    if root == 0 {
+        return objs::has_any_device_default_vas(g);
+    }
+    objs::has_vas_root_for_space(g, root, space_id)
+        || objs::is_vas_space_unretired(g, root, space_id)
+}
+
 /// True when the specific GA10x address space `(gpu, root, space_id)` may still have active
 /// page-table entries or unretired TLB state. Returns `false` once the owning VA space has been
 /// confirmed torn down and flushed/invalidated by `vas_release` (even if `root` was later
@@ -6263,20 +6315,12 @@ pub(crate) fn ga10x_space_active(gpu: u32, root: u64, space_id: u64) -> bool {
     let Some(g) = ga10x::get(gpu) else {
         return crate::gsp_bringup::has_active_session(gpu);
     };
-    if root == 0 {
-        return objs::has_any_device_default_vas(g);
-    }
-    objs::has_vas_root_for_space(g, root, space_id)
-        || objs::is_vas_space_unretired(g, root, space_id)
+    ga10x_space_active_on(g, root, space_id)
 }
 
-/// Retires `[va, va + size)` from a GA10x kernel-managed PD3 `root` bound to `space_id` and
-/// flushes FB + TLB (optionally restoring `SPARSE_PTE` when `restore_sparse` is true).
-/// Returns `None` if `gpu` is not an active GA10x GPU owning `(root, space_id)` (never touching
-/// a recycled root owned by a different client's `space_id`). If `(root, space_id)` was
-/// quarantined after a failed `vas_release` invalidation, retries FB flush + TLB invalidation.
-pub(crate) fn ga10x_unmap_root(
-    gpu: u32,
+#[inline(never)]
+fn ga10x_unmap_root_on(
+    g: &mut Ga10xGpu,
     root: u64,
     space_id: u64,
     va: u64,
@@ -6286,7 +6330,6 @@ pub(crate) fn ga10x_unmap_root(
     if root == 0 || size == 0 {
         return None;
     }
-    let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
         if !restore_sparse {
             // Final teardown/invalidation (including sparse reservation retirement when
@@ -6330,6 +6373,45 @@ pub(crate) fn ga10x_unmap_root(
     None
 }
 
+/// Retires `[va, va + size)` from a GA10x kernel-managed PD3 `root` bound to `space_id` and
+/// flushes FB + TLB (optionally restoring `SPARSE_PTE` when `restore_sparse` is true).
+/// Returns `None` if `gpu` is not an active GA10x GPU owning `(root, space_id)` (never touching
+/// a recycled root owned by a different client's `space_id`). If `(root, space_id)` was
+/// quarantined after a failed `vas_release` invalidation, retries FB flush + TLB invalidation.
+pub(crate) fn ga10x_unmap_root(
+    gpu: u32,
+    root: u64,
+    space_id: u64,
+    va: u64,
+    size: u64,
+    restore_sparse: bool,
+) -> Option<nv_rs_abi::NvStatus> {
+    if root == 0 || size == 0 {
+        return None;
+    }
+    let g = ga10x::get(gpu)?;
+    ga10x_unmap_root_on(g, root, space_id, va, size, restore_sparse)
+}
+
+#[inline(never)]
+fn ga10x_unmap_default_root_on(g: &mut Ga10xGpu, size: u64) -> Option<nv_rs_abi::NvStatus> {
+    if size == 0 {
+        return Some(nv_rs_core::rmapi::status::OK);
+    }
+    if !objs::has_any_device_default_vas(g) {
+        return Some(nv_rs_core::rmapi::status::OK);
+    }
+    if let Some(retired) = objs::retry_unretired_vas(g, 0, 0) {
+        if retired && !objs::has_any_device_default_vas(g) {
+            return Some(nv_rs_core::rmapi::status::OK);
+        }
+        if !retired {
+            return Some(nv_rs_core::rmapi::status::TIMEOUT);
+        }
+    }
+    None
+}
+
 /// Handles `LiveEnginePool::unmap_default_vram_checked` for a GA10x GPU when `space_pdb == 0`.
 /// Every live GA10x default-VAS mapping binds its `(root, space_id)` in `post_map_memory_dma`
 /// and routes through `ga10x_unmap_root`; this confirms `OK` when no device default VA spaces
@@ -6349,18 +6431,240 @@ pub(crate) fn ga10x_unmap_default_root(
         }
         return None;
     };
-    if !objs::has_any_device_default_vas(g) {
-        return Some(nv_rs_core::rmapi::status::OK);
+    ga10x_unmap_default_root_on(g, size)
+}
+
+/// Single-GPU `Engine` adapter for retrying overlapping `pending_cleanup` DMA unmaps inside
+/// `exec_mm_op` while `g: &mut Ga10xGpu` is already exclusively borrowed (avoiding re-entrant
+/// `ga10x::get()` aliasing).
+struct Ga10xCleanupEngine<'a> {
+    gpu_id: u32,
+    g: &'a mut Ga10xGpu,
+}
+
+impl nv_rs_core::rmapi::channel::Engine for Ga10xCleanupEngine<'_> {
+    fn has_engine(&self) -> bool {
+        true
     }
-    if let Some(retired) = objs::retry_unretired_vas(g, 0, 0) {
-        if retired && !objs::has_any_device_default_vas(g) {
-            return Some(nv_rs_core::rmapi::status::OK);
-        }
-        if !retired {
-            return Some(nv_rs_core::rmapi::status::TIMEOUT);
-        }
+    fn present(&self, gpu: u32) -> bool {
+        gpu == self.gpu_id
     }
-    None
+    fn kernel_ids(&mut self, gpu: u32) -> nv_rs_core::rmapi::channel::KernelIds {
+        nv_rs_core::rmapi::channel::NoEngine.kernel_ids(gpu)
+    }
+    fn engine_runlist(&mut self, gpu: u32, engine_id: u32) -> Option<u32> {
+        nv_rs_core::rmapi::channel::NoEngine.engine_runlist(gpu, engine_id)
+    }
+    fn ramfc_policy(&mut self, gpu: u32) -> nv_rs_core::rmapi::channel::RamfcPolicy {
+        nv_rs_core::rmapi::channel::NoEngine.ramfc_policy(gpu)
+    }
+    fn timestamp(&mut self, gpu: u32) -> [u32; 2] {
+        nv_rs_core::rmapi::channel::NoEngine.timestamp(gpu)
+    }
+    fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
+        nv_rs_core::rmapi::channel::NoEngine.dummy_page(gpu)
+    }
+    fn method_buffers_alloc(
+        &mut self,
+        gpu: u32,
+        ch: u32,
+    ) -> Result<[u64; nv_rs_core::rmapi::channel::RUNQUEUES], nv_rs_abi::NvStatus> {
+        nv_rs_core::rmapi::channel::NoEngine.method_buffers_alloc(gpu, ch)
+    }
+    fn method_buffers_free(&mut self, _: u32, _: u32) {}
+    fn instance_alloc(
+        &mut self,
+        gpu: u32,
+        ch: u32,
+    ) -> Result<nv_rs_core::rmapi::channel::Instance, nv_rs_abi::NvStatus> {
+        nv_rs_core::rmapi::channel::NoEngine.instance_alloc(gpu, ch)
+    }
+    fn instance_free(&mut self, _: u32, _: u32, _: nv_rs_core::rmapi::channel::Instance) {}
+    fn instance_begin(
+        &mut self,
+        gpu: u32,
+        inst: nv_rs_core::rmapi::channel::Instance,
+        phase: nv_rs_core::rmapi::channel::Phase,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.instance_begin(gpu, inst, phase)
+    }
+    fn instance_end(
+        &mut self,
+        _: u32,
+        _: nv_rs_core::rmapi::channel::Instance,
+        _: nv_rs_core::rmapi::channel::Phase,
+    ) {
+    }
+    fn instance_flush(&mut self, _: u32, _: nv_rs_core::rmapi::channel::Instance) {}
+    fn instance_write64(
+        &mut self,
+        gpu: u32,
+        inst: nv_rs_core::rmapi::channel::Instance,
+        off: u32,
+        val: u64,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.instance_write64(gpu, inst, off, val)
+    }
+    fn instance_zero(
+        &mut self,
+        gpu: u32,
+        inst: nv_rs_core::rmapi::channel::Instance,
+        off: u32,
+        len: u32,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.instance_zero(gpu, inst, off, len)
+    }
+    fn instance_write(
+        &mut self,
+        gpu: u32,
+        inst: nv_rs_core::rmapi::channel::Instance,
+        words: &[(u32, u32)],
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.instance_write(gpu, inst, words)
+    }
+    fn instance_modify(
+        &mut self,
+        gpu: u32,
+        inst: nv_rs_core::rmapi::channel::Instance,
+        off: u32,
+        clear: u32,
+        set: u32,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.instance_modify(gpu, inst, off, clear, set)
+    }
+    fn userd_clear(&mut self, gpu: u32, addr: u64, len: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.userd_clear(gpu, addr, len)
+    }
+    fn bind(&mut self, gpu: u32, g: u32, c: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.bind(gpu, g, c)
+    }
+    fn enable(&mut self, gpu: u32, c: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.enable(gpu, c)
+    }
+    fn disable(&mut self, gpu: u32, c: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.disable(gpu, c)
+    }
+    fn channel_idle(&mut self, _: u32, _: u32) {}
+    fn unbind(&mut self, gpu: u32, c: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.unbind(gpu, c)
+    }
+    fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+        0
+    }
+    fn bus_flush(&mut self, _: u32) {}
+    fn runlist_flush(&mut self, _: u32) {}
+    fn runlist_begin(&mut self, gpu: u32, rl: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.runlist_begin(gpu, rl)
+    }
+    fn runlist_group(&mut self, gpu: u32, entry: [u32; 4]) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.runlist_group(gpu, entry)
+    }
+    fn runlist_channel(&mut self, gpu: u32, entry: [u32; 4]) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.runlist_channel(gpu, entry)
+    }
+    fn runlist_submit(&mut self, gpu: u32, rl: u32) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.runlist_submit(gpu, rl)
+    }
+    fn timeslice_fields(&mut self, gpu: u32, us: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
+        nv_rs_core::rmapi::channel::NoEngine.timeslice_fields(gpu, us)
+    }
+    fn set_timeslice(
+        &mut self,
+        gpu: u32,
+        g: Option<u32>,
+        c: u32,
+        us: u64,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.set_timeslice(gpu, g, c, us)
+    }
+    fn preempt_group(
+        &mut self,
+        gpu: u32,
+        g: u32,
+        wait: bool,
+        rl: Option<u32>,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.preempt_group(gpu, g, wait, rl)
+    }
+    fn gr_object_alloc(
+        &mut self,
+        gpu: u32,
+        obj: &nv_rs_core::rmapi::channel::GrObject,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::channel::NoEngine.gr_object_alloc(gpu, obj)
+    }
+    fn gr_object_free(&mut self, _: u32, _: &nv_rs_core::rmapi::channel::GrObject) {}
+    fn gr_context_buffers(
+        &mut self,
+        gpu: u32,
+        ch: u32,
+        out: &mut [nv_rs_core::rmapi::channel::ContextBuffer;
+                 nv_rs_core::rmapi::channel::CONTEXT_BUFFERS],
+    ) -> Result<usize, nv_rs_abi::NvStatus> {
+        nv_rs_core::rmapi::channel::NoEngine.gr_context_buffers(gpu, ch, out)
+    }
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: u8,
+        _: &dyn nv_rs_core::rmapi::channel::RunlistOwner,
+    ) -> nv_rs_abi::NvStatus {
+        nv_rs_core::rmapi::status::OK
+    }
+    fn unmap_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        size: u64,
+    ) -> nv_rs_abi::NvStatus {
+        self.unmap_space_checked(gpu, pdb_phys, 0, va, size, false)
+    }
+    fn unmap_space_checked(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> nv_rs_abi::NvStatus {
+        if size == 0 {
+            return nv_rs_core::rmapi::status::OK;
+        }
+        if gpu != self.gpu_id {
+            return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+        }
+        ga10x_unmap_root_on(self.g, pdb_phys, space_id, va, size, restore_sparse)
+            .unwrap_or(nv_rs_core::rmapi::status::NOT_SUPPORTED)
+    }
+    fn unmap_default_vram_checked(
+        &mut self,
+        gpu: u32,
+        _va: u64,
+        size: u64,
+        _restore_sparse: bool,
+    ) -> nv_rs_abi::NvStatus {
+        if size == 0 {
+            return nv_rs_core::rmapi::status::OK;
+        }
+        if gpu != self.gpu_id {
+            return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+        }
+        ga10x_unmap_default_root_on(self.g, size)
+            .unwrap_or(nv_rs_core::rmapi::status::NOT_SUPPORTED)
+    }
+    fn address_space_active(&self, gpu: u32) -> bool {
+        gpu == self.gpu_id
+    }
+    fn space_active(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+        if gpu != self.gpu_id {
+            return true;
+        }
+        ga10x_space_active_on(self.g, pdb_phys, space_id)
+    }
 }
 
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,

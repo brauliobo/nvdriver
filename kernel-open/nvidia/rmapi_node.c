@@ -873,6 +873,7 @@ struct nv_rs_rmapi_alloc {
 static u64 nv_rs_rmapi_total_atomic_pins;
 static u32 nv_rs_rmapi_total_pending_dma_unmaps;
 static LIST_HEAD(nv_rs_rmapi_pending_unmap_list);
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_pending_unmap_wq);
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
@@ -2352,6 +2353,7 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
             nv_rs_rmapi_total_pending_dma_unmaps--;
         destroy = nv_rs_alloc_reg_put_ptr(alloc, &charge);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        wake_up_all(&nv_rs_rmapi_pending_unmap_wq);
         nv_rs_rmapi_dma_map_free_unmapped(dm);
         if (destroy)
             nv_rs_rmapi_alloc_destroy(alloc, charge);
@@ -2452,6 +2454,7 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
             if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
                 nv_rs_rmapi_total_pending_dma_unmaps--;
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            wake_up_all(&nv_rs_rmapi_pending_unmap_wq);
         }
         nv_rs_rmapi_dma_map_free_unmapped(dm);
         mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -2459,13 +2462,26 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
+static bool nv_rs_rmapi_has_pending_unmap_for_dev_locked(struct device *dev)
+{
+    struct nv_rs_rmapi_dma_map *dm;
+
+    list_for_each_entry(dm, &nv_rs_rmapi_pending_unmap_list, pending_unmap_node) {
+        if (dm->dev == dev)
+            return true;
+    }
+    return false;
+}
+
 /* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
  * tears down the device's DMA context on removal. Retains the allocation by
  * token whether or not its RM object has already marked it `freed` so final
  * teardown (`nv_rs_rmapi_alloc_destroy`) cannot free/pool pages while an
- * unlocked SWIOTLB-bounced `dma_unmap_*` copies back into them, and publishes
+ * unlocked SWIOTLB-bounced `dma_unmap_*` copies back into them, publishes
  * each active `dm` on `nv_rs_rmapi_pending_unmap_list` so bare CPU atomic CAS,
- * kernel reads/writes, and DMA admission wait only on pages actually mapped by `dm`. */
+ * kernel reads/writes, and DMA admission wait only on pages actually mapped by `dm`,
+ * and waits until no detached `dm` belonging to `dev` remains in flight on
+ * `nv_rs_rmapi_pending_unmap_list` before returning. */
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
     struct nv_rs_rmapi_dma_map *dm;
@@ -2487,10 +2503,19 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
                 list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
                 nv_rs_rmapi_total_pending_dma_unmaps++;
             }
-        }
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (!dm)
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        } else if (nv_rs_rmapi_has_pending_unmap_for_dev_locked(dev)) {
+            DEFINE_WAIT(wait);
+
+            prepare_to_wait(&nv_rs_rmapi_pending_unmap_wq, &wait, TASK_UNINTERRUPTIBLE);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            schedule();
+            finish_wait(&nv_rs_rmapi_pending_unmap_wq, &wait);
+            continue;
+        } else {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
             break;
+        }
         if (has_map)
             nv_rs_rmapi_dma_map_unmap_hw(dm, 0);
         if (publish || alloc) {
@@ -2507,6 +2532,8 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             if (alloc)
                 destroy = nv_rs_alloc_reg_put_ptr(alloc, &charge);
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (publish)
+                wake_up_all(&nv_rs_rmapi_pending_unmap_wq);
             nv_rs_rmapi_dma_map_free_unmapped(dm);
             if (destroy)
                 nv_rs_rmapi_alloc_destroy(alloc, charge);
@@ -4710,6 +4737,95 @@ static int nv_rs_rmapi_dma_map_has_atomic_pin_locked(struct nv_rs_rmapi_alloc *a
     return ctx.err ? ctx.err : (ctx.found ? 1 : 0);
 }
 
+/* Allocation-free fallback for pending-unmap overlap checks when PFN-index allocation fails
+ * (-ENOMEM). Proves disjointness without allocating (bounded so very large allocations cannot
+ * stall under `nv_rs_rmapi_alloc_lock`), returning 1 (BUSY_RETRY) on overlap or indeterminacy. */
+static int nv_rs_rmapi_range_overlaps_dma_map_noalloc(struct nv_rs_rmapi_alloc *a, u64 start_pg,
+                                                      u64 pg_count,
+                                                      struct nv_rs_rmapi_alloc *peer_alloc,
+                                                      struct nv_rs_rmapi_dma_map *peer_dm)
+{
+    u64 end_pg, peer_limit, i, j;
+    u64 work = 0;
+    const u64 max_work = 65536;
+    bool per_page = false;
+
+    if (!a || !peer_alloc || !peer_dm || a->external_dma || peer_alloc->external_dma ||
+        !pg_count || !peer_alloc->count || start_pg >= a->count)
+        return 0;
+    end_pg = pg_count > a->count - start_pg ? a->count : start_pg + pg_count;
+
+    if (peer_dm->sg_mapped) {
+        if (a == peer_alloc)
+            return 1;
+        peer_limit = peer_alloc->count;
+    } else if (peer_dm->map_bytes) {
+        u64 mapped_pages = peer_dm->map_bytes >> PAGE_SHIFT;
+
+        if (!peer_dm->count || !peer_dm->encoded[0] || !mapped_pages)
+            return 0;
+        if (a == peer_alloc && start_pg < mapped_pages)
+            return 1;
+        peer_limit = mapped_pages < peer_alloc->count ? mapped_pages : peer_alloc->count;
+    } else if (peer_dm->contiguous) {
+        if (!peer_dm->count || !peer_dm->encoded[0])
+            return 0;
+        if (a == peer_alloc)
+            return 1;
+        peer_limit = peer_alloc->count;
+    } else {
+        if (peer_dm->mapped_pages_count == 0)
+            return 0;
+        peer_limit = peer_dm->count < peer_alloc->count ? peer_dm->count : peer_alloc->count;
+        if (a == peer_alloc) {
+            u64 direct_end = end_pg < peer_limit ? end_pg : peer_limit;
+
+            for (i = start_pg; i < direct_end; i++) {
+                if (peer_dm->encoded[i])
+                    return 1;
+                if (((i - start_pg) & 0xfff) == 0xfff)
+                    cond_resched();
+            }
+        }
+        per_page = true;
+    }
+
+    nv_rs_rmapi_alloc_ensure_pfn_bounds(a);
+    if (per_page) {
+        if (a->max_pfn < peer_dm->mapped_min_pfn || peer_dm->mapped_max_pfn < a->min_pfn)
+            return 0;
+    } else {
+        nv_rs_rmapi_alloc_ensure_pfn_bounds(peer_alloc);
+        if (a->max_pfn < peer_alloc->min_pfn || peer_alloc->max_pfn < a->min_pfn)
+            return 0;
+    }
+
+    for (i = start_pg; i < end_pg; i++) {
+        unsigned long pfn = page_to_pfn(a->pages[i]);
+
+        if (per_page) {
+            if (pfn < peer_dm->mapped_min_pfn || pfn > peer_dm->mapped_max_pfn)
+                continue;
+        } else if (pfn < peer_alloc->min_pfn || pfn > peer_alloc->max_pfn) {
+            continue;
+        }
+        for (j = 0; j < peer_limit; j++) {
+            if (per_page && !peer_dm->encoded[j])
+                continue;
+            if (page_to_pfn(peer_alloc->pages[j]) == pfn)
+                return 1;
+            if (++work >= max_work)
+                return 1;
+            if ((work & 0xfff) == 0)
+                cond_resched();
+        }
+    }
+    return 0;
+}
+
+/* Returns 1 if `[start_pg, start_pg + pg_count)` overlaps (or cannot be proved disjoint from)
+ * any in-flight unlocked DMA unmap on `nv_rs_rmapi_pending_unmap_list`, or 0 if disjoint.
+ * Never returns -ENOMEM so callers always treat pending DMA teardown as retryable (`BUSY_RETRY`). */
 static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *alloc,
                                                     u64 start_pg, u64 pg_count)
 {
@@ -4726,8 +4842,11 @@ static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *al
         if (!owner || owner->external_dma)
             continue;
         rc = nv_rs_rmapi_range_overlaps_dma_map(alloc, start_pg, pg_count, owner, dm);
+        if (rc < 0)
+            rc = nv_rs_rmapi_range_overlaps_dma_map_noalloc(alloc, start_pg, pg_count,
+                                                            owner, dm);
         if (rc != 0)
-            return rc;
+            return 1;
     }
     return 0;
 }

@@ -3726,12 +3726,13 @@ impl<A: RmAlloc> Table<A> {
         }
         let time = engine.timestamp(channel.gpu);
         let mut result = status::OK;
+        let max_attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
         for (offset, value, bytes) in
             image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
         {
             let value = value.to_le_bytes();
             let mut st = status::BUSY_RETRY;
-            for _ in 0..4 {
+            for _ in 0..max_attempts {
                 st = os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]);
                 if st != status::BUSY_RETRY {
                     break;
@@ -3853,10 +3854,11 @@ impl<A: RmAlloc> Table<A> {
                 let mapped = !temp_map || os.kernel_map(gpu, notifier.pages, notifier.size).is_ok();
                 if mapped {
                     let mut ok = true;
+                    let max_attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
                     for (offset, value, bytes) in writes {
                         let bytes_arr = value.to_le_bytes();
                         let mut st = status::BUSY_RETRY;
-                        for _ in 0..4 {
+                        for _ in 0..max_attempts {
                             st = os.kernel_write(gpu, notifier.pages, offset, &bytes_arr[..bytes]);
                             if st != status::BUSY_RETRY {
                                 break;

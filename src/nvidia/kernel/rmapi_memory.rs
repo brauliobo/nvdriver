@@ -520,6 +520,9 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
+    fn kernel_write_retries_busy(&self) -> bool {
+        true
+    }
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         const MAX_RETRIES: u32 = 20;
         let mut attempt = 0u32;
