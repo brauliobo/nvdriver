@@ -10790,8 +10790,21 @@ mod pr10_tests {
     };
     use alloc::vec;
 
+    mod mem_mapper_tests {
+        include!("mem_mapper_tests.rs");
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DmaCleanupEvent {
+        Unmap(u32, u64, u64, u64, u64),
+        Free(OsToken),
+    }
+
+    type DmaCleanupLog = std::rc::Rc<std::cell::RefCell<Vec<DmaCleanupEvent>>>;
+
     #[derive(Default)]
     struct TestOs {
+        dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
         freed_pages: Vec<OsToken>,
         retained_shared: Vec<OsToken>,
@@ -10820,6 +10833,9 @@ mod pr10_tests {
         }
         fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
             self.freed_pages.push(pages);
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Free(pages));
+            }
         }
         fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), nv_rs_abi::NvStatus> {
             Ok(())
@@ -10912,6 +10928,7 @@ mod pr10_tests {
 
     #[derive(Default)]
     struct TestEngine {
+        dma_cleanup_log: Option<DmaCleanupLog>,
         vram_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         sysmem_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         unmaps: Vec<(u32, u64, u64, u64)>,
@@ -11259,6 +11276,10 @@ mod pr10_tests {
             }
             let st = self.unmap_space(gpu, pdb_phys, va, size);
             if st == status::OK {
+                if let Some(log) = &self.dma_cleanup_log {
+                    log.borrow_mut()
+                        .push(DmaCleanupEvent::Unmap(gpu, pdb_phys, space_id, va, size));
+                }
                 self.unmap_space_ids
                     .push((gpu, pdb_phys, space_id, va, size));
                 self.unmap_sparse_log

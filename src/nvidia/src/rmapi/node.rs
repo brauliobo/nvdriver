@@ -16,7 +16,7 @@ use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites}
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
-use crate::rmapi::gpu::{Bound, CeState, GpuClasses, Kind};
+use crate::rmapi::gpu::{Bound, CeState, DmaMapRecord, GpuClasses, Kind};
 use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
@@ -27,6 +27,14 @@ use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::{self, GpuTable, EINVAL, ENOMEM};
 use nv_rs_abi::NvStatus;
+
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "release the MAP pin or transfer it to pending cleanup"]
+pub struct MemMapperMapPin {
+    slot: usize,
+    record: DmaMapRecord,
+    backing: Backing,
+}
 
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
@@ -2269,6 +2277,145 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Reserves the cleanup record and pins the backing before a Memory Mapper MAP writes PTEs.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_mem_mapper_dma_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        phys_gpu: u32,
+        phys_size: u64,
+        phys_backing: Backing,
+    ) -> Result<MemMapperMapPin, NvStatus> {
+        let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
+        if size != 0 {
+            if self.classes.has_overlapping_dma_map_in_space(
+                client, dma, gpu, space_pdb, space_id, va, end, true,
+            ) {
+                self.retry_overlapping_pending_dma_cleanups(
+                    os, engine, client, dma, gpu, space_pdb, space_id, va, size,
+                );
+                if self.classes.has_overlapping_dma_map_in_space(
+                    client, dma, gpu, space_pdb, space_id, va, end, true,
+                ) {
+                    return Err(status::BUSY_RETRY);
+                }
+            }
+            if self.classes.has_overlapping_dma_map_in_space(
+                client, dma, gpu, space_pdb, space_id, va, end, false,
+            ) {
+                return Err(status::INVALID_ARGUMENT);
+            }
+        }
+        let record = DmaMapRecord {
+            client,
+            dma,
+            memory: 0,
+            resolved_mem: 0,
+            gpu,
+            space_pdb,
+            space_id,
+            va,
+            size,
+            phys_gpu,
+            phys_size,
+            phys_backing: Some(phys_backing),
+            pending_cleanup: true,
+            hw_mapped: false,
+            mem_mapper_cleanup: true,
+            dma_sparse: false,
+        };
+        let slot = self
+            .classes
+            .reserve_unconfirmed_dma_map(record)
+            .ok_or(status::NO_MEMORY)?;
+        if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
+            self.classes.finish_unconfirmed_dma_map(slot, None);
+            return Err(status::NO_MEMORY);
+        }
+        Ok(MemMapperMapPin {
+            slot,
+            record,
+            backing: phys_backing,
+        })
+    }
+
+    pub fn release_mem_mapper_map_pin(&mut self, pin: MemMapperMapPin) {
+        self.classes.finish_unconfirmed_dma_map(pin.slot, None);
+        self.classes
+            .memory
+            .unpin_export(pin.record.phys_gpu, pin.backing);
+    }
+
+    /// Transfers the pre-acquired pin to the actual root and span touched by the failed MAP.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_unconfirmed_dma_map(
+        &mut self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        dma_sparse: bool,
+        pin: MemMapperMapPin,
+    ) {
+        if size == 0 {
+            self.release_mem_mapper_map_pin(pin);
+            return;
+        }
+        let record = DmaMapRecord {
+            client: if dma_sparse { client } else { 0 },
+            dma: if dma_sparse { dma } else { 0 },
+            gpu,
+            space_pdb,
+            space_id,
+            va,
+            size,
+            hw_mapped: true,
+            dma_sparse,
+            ..pin.record
+        };
+        self.classes
+            .finish_unconfirmed_dma_map(pin.slot, Some(record));
+    }
+
+    /// Retires pending Memory Mapper ranges and pins for a session being torn down.
+    /// Set `hardware_quiesced` only once the old translations are unreachable. Otherwise,
+    /// each pin stays owned by its recovery record until a checked unmap succeeds.
+    #[inline(never)]
+    pub fn recover_mem_mapper_map_pins(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        hardware_quiesced: bool,
+    ) {
+        let mut inactive = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine: if hardware_quiesced {
+                &mut inactive
+            } else {
+                engine
+            },
+            nested: &mut [],
+        };
+        bound.recover_mem_mapper_map_pins(gpu, hardware_quiesced);
+    }
+
     #[inline(never)]
     fn map_dma_backing_to_engine(
         &mut self,
@@ -2605,6 +2752,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         phys_backing: Some(plan.mem.backing),
                         pending_cleanup: true,
                         hw_mapped: engine.has_engine(),
+                        mem_mapper_cleanup: false,
                         dma_sparse: plan.dma_sparse,
                     };
                     match self.classes.record_dma_map(pending_rec) {
@@ -2678,6 +2826,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 phys_backing: Some(plan.mem.backing),
                                 pending_cleanup: true,
                                 hw_mapped: engine.has_engine(),
+                                mem_mapper_cleanup: false,
                                 dma_sparse: plan.dma_sparse,
                             });
                         if let Some((slot, prev)) = plan.dma_va_slot {
@@ -2713,6 +2862,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 phys_backing: Some(plan.mem.backing),
                                 pending_cleanup: true,
                                 hw_mapped: engine.has_engine(),
+                                mem_mapper_cleanup: false,
                                 dma_sparse: plan.dma_sparse,
                             });
                         if let Some((slot, prev)) = plan.dma_va_slot {
@@ -2764,6 +2914,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     phys_backing: Some(backing),
                     pending_cleanup: false,
                     hw_mapped: engine.has_engine(),
+                    mem_mapper_cleanup: false,
                     dma_sparse: plan.dma_sparse,
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
@@ -2850,6 +3001,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     phys_backing: Some(backing),
                                     pending_cleanup: true,
                                     hw_mapped: engine.has_engine(),
+                                    mem_mapper_cleanup: false,
                                     dma_sparse: plan.dma_sparse,
                                 }) {
                                 Ok(Some(old)) => {
@@ -2916,6 +3068,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             phys_backing: Some(backing),
                             pending_cleanup: true,
                             hw_mapped: engine.has_engine(),
+                            mem_mapper_cleanup: false,
                             dma_sparse: plan.dma_sparse,
                         }) {
                         Ok(Some(old)) => {
