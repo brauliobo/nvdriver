@@ -2266,7 +2266,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe extern "C" {
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
         }
-        let _ = nv_rs_pci_bus_master(pci, true);
+        let rc = nv_rs_pci_bus_master(pci, true);
+        if rc != 0 {
+            return Err(rc);
+        }
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);

@@ -149,6 +149,8 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    bool aer_dma_blocked;
+    bool reset_dma_blocked;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     atomic_t pm_resuming;
 #endif
@@ -787,6 +789,28 @@ void nv_rs_pci_dma_release(struct nv_rs_pci *p)
     if (!WARN_ON_ONCE(!p->dma_users)) p->dma_users--;
     mutex_unlock(&p->access);
 }
+void nv_rs_pci_set_aer_dma_blocked(struct nv_rs_pci *p, bool blocked)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    p->aer_dma_blocked = blocked;
+    if (blocked && !READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+    mutex_unlock(&p->access);
+}
+
+void nv_rs_pci_set_reset_dma_blocked(struct nv_rs_pci *p, bool blocked)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    p->reset_dma_blocked = blocked;
+    if (blocked && !READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+    mutex_unlock(&p->access);
+}
+
 int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
 {
     int error = 0;
@@ -795,7 +819,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
     } else if (enable) {
-        pci_set_master(p->pdev);
+        if (p->aer_dma_blocked || p->reset_dma_blocked)
+            error = -EIO;
+        else
+            pci_set_master(p->pdev);
     } else {
         pci_clear_master(p->pdev);
 #ifndef NV_RS_PCI_HOST_FIXTURE

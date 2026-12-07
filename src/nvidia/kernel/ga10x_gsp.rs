@@ -2276,7 +2276,10 @@ impl Ga10xGsp {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
         if !self.bus_master {
-            unsafe { nv_rs_pci_bus_master(self.pci, true) };
+            let rc = unsafe { nv_rs_pci_bus_master(self.pci, true) };
+            if rc != 0 {
+                return Err(rc);
+            }
             self.bus_master = true;
         }
         self.frts_started = true;
@@ -3480,11 +3483,17 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
-    if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
-        unsafe { nv_rs_pci_bus_master(pci, true) };
-        g.bus_master = true;
-    }
-    let r = g.init().and_then(|()| g.boot());
+    let r = (|| -> Result<(), i32> {
+        if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
+            let rc = unsafe { nv_rs_pci_bus_master(pci, true) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            g.bus_master = true;
+        }
+        g.init()?;
+        g.boot()
+    })();
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let fini = g.fini();

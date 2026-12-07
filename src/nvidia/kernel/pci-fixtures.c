@@ -78,6 +78,23 @@ int main(void){
  nv_rs_pci_dma_release(lease);nv_rs_pci_dma_release(lease);
  p.pcie = true;
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+ /* AER and reset-required DMA containment clear Bus Master and refuse re-enable under p->access. */
+ nv_rs_pci_set_aer_dma_blocked(NULL, true);
+ nv_rs_pci_set_reset_dma_blocked(NULL, true);
+ nv_rs_pci_set_aer_dma_blocked(lease, true);
+ CHECK(!p.master);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
+ CHECK(!nv_rs_pci_bus_master(lease, false) && !p.master);
+ nv_rs_pci_set_reset_dma_blocked(lease, true);
+ nv_rs_pci_set_aer_dma_blocked(lease, false);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
+ nv_rs_pci_set_reset_dma_blocked(lease, false);
+ CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+ nv_rs_pci_set_reset_dma_blocked(lease, true);
+ CHECK(!p.master);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
+ nv_rs_pci_set_reset_dma_blocked(lease, false);
+ CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  CHECK(!nv_rs_pci_quiesce_dma(lease) && !p.master);
  p.command_read_error = -EIO;
  CHECK(nv_rs_pci_quiesce_dma(lease) == -EIO);

@@ -3974,7 +3974,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             unsafe extern "C" {
                 fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
             }
-            let _ = nv_rs_pci_bus_master(pci, true);
+            let rc = nv_rs_pci_bus_master(pci, true);
+            if rc != 0 {
+                return Err(rc);
+            }
         }
         // Firmware WPR2/FRTS/VGA workspace layout must always use the physical VRAM
         // size; `vram_limit_mb` / `vram_limit_mb_map` clamps only the client heap

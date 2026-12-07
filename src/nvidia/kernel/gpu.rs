@@ -217,6 +217,21 @@ impl PmState {
         self.flags() & PM_FLAG_RESET_REQUIRED != 0
     }
 
+    /// Checks whether an ordinary first-open / power admission may proceed.
+    /// Returns `Err(-5)` (`-EIO`) while `PM_FLAG_RESET_REQUIRED` is latched
+    /// (even when suspend flags are clear) and `Err(-16)` (`-EBUSY`) while
+    /// RTD3 runtime-suspended.
+    pub fn check_open_admission(&self) -> Result<(), i32> {
+        let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESET_REQUIRED != 0 {
+            return Err(-5);
+        }
+        if cur & PM_FLAG_RUNTIME_SUSPENDED != 0 {
+            return Err(-16);
+        }
+        Ok(())
+    }
+
     pub fn suspend_count(&self) -> u32 {
         self.suspend_count.load(Ordering::Acquire)
     }
@@ -618,11 +633,13 @@ impl GpuLease {
     pub(crate) unsafe fn with_open_power<R>(&self, body: impl FnOnce() -> R) -> Result<R, i32> {
         unsafe {
             self.identity()?;
+            let pm = &*ptr::addr_of!((*self.raw.as_ptr()).pm);
+            if pm.is_reset_required() {
+                return Err(-5);
+            }
             let _power = PowerReference::acquire((*self.raw.as_ptr()).pci)?;
             self.identity()?;
-            if (&*ptr::addr_of!((*self.raw.as_ptr()).pm)).is_runtime_suspended() {
-                return Err(-16);
-            }
+            pm.check_open_admission()?;
             Ok(body())
         }
     }
@@ -1917,5 +1934,35 @@ mod pm_tests {
             pm.begin_suspend(PmAction::Standby, false),
             Ok(SuspendDecision::Perform)
         );
+    }
+
+    #[test]
+    fn open_admission_refuses_when_reset_required_even_with_suspend_flags_clear() {
+        let pm = PmState::new();
+        assert_eq!(pm.check_open_admission(), Ok(()));
+
+        // Runtime-suspended alone reports -EBUSY (-16).
+        assert_eq!(
+            pm.runtime_suspend(1, false),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(pm.check_open_admission(), Err(-16));
+
+        // Suspend teardown abort clears suspend/runtime-suspend flags while
+        // latching PM_FLAG_RESET_REQUIRED; ordinary open admission must refuse
+        // with -EIO (-5) until a verified reset clears the latch.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        pm.abort_suspend_reset_required();
+        assert!(!pm.is_suspended());
+        assert!(!pm.is_runtime_suspended());
+        assert!(pm.is_reset_required());
+        assert_eq!(pm.check_open_admission(), Err(-5));
+
+        pm.clear_reset_required();
+        assert!(!pm.is_reset_required());
+        assert_eq!(pm.check_open_admission(), Ok(()));
     }
 }

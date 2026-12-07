@@ -823,6 +823,8 @@ int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
      * that our power reference was not taken with pm_runtime_get_noresume()
      * while pm_runtime_disable() was held during an overlapping AER cycle. */
     aer_gen = atomic_read_acquire(&owner->aer_recovery_gen);
+    if (owner->gpu && nv_rs_gpu_pm_is_reset_required(owner->gpu))
+        return -EIO;
     /* Refuse to spawn a runtime worker while PCIe AER recovery is in flight so
      * concurrent RM-node opens or PM resumes cannot touch hardware or re-enable
      * Bus Master before slot_reset decides recovery. */
@@ -839,6 +841,10 @@ int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    if (owner->gpu && nv_rs_gpu_pm_is_reset_required(owner->gpu)) {
+        nv_rs_pci_put(pci);
+        return -EIO;
+    }
     if (smp_load_acquire(&owner->aer_recovering) ||
         (!nv_rs_pci_is_pm_resuming(pci) &&
          smp_load_acquire(&owner->aer_admission_blocked))) {
@@ -851,6 +857,12 @@ int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (owner->gpu && nv_rs_gpu_pm_is_reset_required(owner->gpu)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EIO;
+    }
     if (smp_load_acquire(&owner->aer_recovering) ||
         (!nv_rs_pci_is_pm_resuming(pci) &&
          smp_load_acquire(&owner->aer_admission_blocked)) ||
@@ -1428,20 +1440,28 @@ static int open_gpu(struct inode *inode, struct file *file)
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
-     * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
-     * instead of reporting false success or racing into first-open. Once a
-     * stop and any AER recovery complete cleanly, allow first-open again. */
+     * While reset-required is latched, refuse ordinary admission with -EIO
+     * until a verified hardware reset clears it. While bring-up, teardown, or
+     * AER recovery is in flight, return -EBUSY instead of reporting false
+     * success or racing into first-open. Once a stop and any AER recovery
+     * complete cleanly, allow first-open again. */
+    if (owner->gpu && nv_rs_gpu_pm_is_reset_required(owner->gpu))
+        return -EIO;
     if (smp_load_acquire(&owner->runtime_stopping) ||
         smp_load_acquire(&owner->aer_recovering) ||
         smp_load_acquire(&owner->aer_admission_blocked))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
+        if (owner->gpu && nv_rs_gpu_pm_is_reset_required(owner->gpu))
+            return -EIO;
         if (smp_load_acquire(&owner->runtime_stopping) ||
             smp_load_acquire(&owner->aer_recovering) ||
             smp_load_acquire(&owner->aer_admission_blocked))
             return -EBUSY;
         return 0;
     }
+    if (owner->gpu && nv_rs_gpu_pm_is_reset_required(owner->gpu))
+        return -EIO;
     if (READ_ONCE(owner->runtime_task) != NULL ||
         smp_load_acquire(&owner->runtime_stopping) ||
         smp_load_acquire(&owner->aer_recovering) ||
