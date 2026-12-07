@@ -38,6 +38,7 @@ pub mod nvml_ctrl;
 pub mod pid_info;
 pub mod providers;
 pub mod r620_translate;
+pub mod rusd;
 pub mod server;
 pub mod slab;
 pub mod status;

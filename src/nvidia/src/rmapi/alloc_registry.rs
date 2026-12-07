@@ -656,6 +656,26 @@ impl AllocLedger {
         }
     }
 
+    /// Forgets the record of `token` without handing its pages back: pages a device may still write after its
+    /// GPU went (a retired RUSD buffer) are never freed, not by their objects and not by the module-exit drain
+    /// (`pop_any`). Their pages stay counted. Returns the record's C pointer (0: no such record).
+    pub fn abandon(&mut self, slots: &mut [Option<AllocRecord>], token: u64) -> usize {
+        let Some(idx) = Self::slot_of(token) else {
+            return 0;
+        };
+        let Some(slot) = slots.get_mut(idx) else {
+            return 0;
+        };
+        if !slot.as_ref().is_some_and(|rec| rec.token == token) {
+            return 0;
+        }
+        let Some(rec) = slot.take() else {
+            return 0;
+        };
+        self.free_hint = self.free_hint.min(idx);
+        rec.ptr
+    }
+
     /// Drops one reference for `token` without marking it `freed`. If `users` reaches 0
     /// (for example after `mark_freed_and_put` already marked `freed = true`), removes the
     /// slot and returns `destroy = true` with its C pointer and charge.

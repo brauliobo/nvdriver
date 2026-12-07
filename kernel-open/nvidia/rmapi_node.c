@@ -732,6 +732,9 @@ bool nv_rs_alloc_reg_put_ptr(void *alloc_ptr, u64 *out_charge);
 void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx);
 u64 nv_rs_alloc_reg_total_pages(void);
 void *nv_rs_alloc_reg_pop_any(u64 *out_charge);
+/* Forgets a record with its pages still allocated: a device may still write them (a retired RUSD buffer), so
+ * neither its objects nor the node-exit drain may free them. Under nv_rs_rmapi_alloc_lock. */
+void *nv_rs_alloc_reg_abandon(u64 token);
 void nv_rs_alloc_reg_release_storage(void);
 void *nv_rs_dma_reg_find(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 bool nv_rs_dma_reg_insert(void *alloc_ptr, u32 gpu_id, void *dev_ptr, void *dm_ptr);
@@ -1967,9 +1970,10 @@ void nv_rs_rmapi_kvfree(void *ptr)
 
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
-u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out);
+u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out);
 u32 nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_retained(u64 token);
+void nv_rs_rmapi_os_abandon_pages(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
@@ -3293,10 +3297,11 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
+/* The RM User Shared Data buffer of `count` pages (gpuCreateRusdMemory_IMPL), one DMA-coherent range GSP-RM writes
+ * and userspace reads through mmap (dma_mmap_coherent), so neither needs a sync. */
+u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out)
 {
-    const u64 count = 4;
-    const size_t bytes = count << PAGE_SHIFT;
+    size_t bytes;
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map *dm;
     struct device *dev;
@@ -3306,8 +3311,9 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
     bool ok;
     int attempt;
 
-    if (!token_out || !dma_out)
+    if (!token_out || !dma_out || !count || count > 16)
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    bytes = count << PAGE_SHIFT;
     *token_out = 0;
     *dma_out = 0;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
@@ -3422,6 +3428,24 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     ptr = nv_rs_alloc_reg_retain(token);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
+}
+
+void nv_rs_rmapi_os_abandon_pages(u64 token)
+{
+    void *alloc;
+    u64 maps = 0;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_alloc_reg_abandon(token);
+    /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
+     * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
+     * buffers while the GPU may still write through them. */
+    while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
+        maps++;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (alloc)
+        pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
+                token, maps);
 }
 
 void nv_rs_rmapi_os_release_retained(u64 token)
