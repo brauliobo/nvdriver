@@ -8653,6 +8653,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !rec.pending_cleanup || (rec.mem_mapper_cleanup && !rec.hw_mapped) {
             return;
         }
+        if rec.mem_mapper_cleanup
+            && self
+                .engine
+                .space_retired(rec.gpu, rec.space_pdb, rec.space_id)
+        {
+            self.retire_pending_unmap_cleanup_at(idx, rec);
+            return;
+        }
         let restore_sparse = rec.dma_sparse
             && rec.client != 0
             && rec.dma != 0
@@ -8674,10 +8682,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 rec.size,
                 restore_sparse,
             );
-            // GA10x VA retirement also runs during bring-up without the node lock. It
-            // cannot notify RMAPI directly, and absence of a live root is insufficient
-            // to prove DMA quiescence. Memory Mapper pins require a checked unmap or the
-            // explicit session quiescence handoff.
             st == status::OK
                 || (!rec.mem_mapper_cleanup
                     && self.engine.has_engine()

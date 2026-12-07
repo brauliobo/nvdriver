@@ -443,6 +443,31 @@ fn mem_mapper_retired_root_keeps_pin_until_session_quiescence() {
 }
 
 #[test]
+fn mem_mapper_releases_backing_on_exact_space_retirement() {
+    let mut f = MapperFixture::new();
+    let pages = f.backing_pages();
+    let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
+    f.record(pin, SPAN);
+    f.engine.retired_space_ids.push(SPACE);
+    f.engine.confirmed_retired_spaces.extend([
+        (GPU + 1, PDB, SPACE),
+        (GPU, PDB + 0x1000, SPACE),
+        (GPU, PDB, SPACE + 1),
+    ]);
+
+    f.free(f.device, PHYS);
+    f.recover(GPU, false);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 1);
+    assert!(f.os.freed_pages.is_empty());
+
+    f.engine.confirmed_retired_spaces.push((GPU, PDB, SPACE));
+    f.recover(GPU, false);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+    assert_eq!(f.os.freed_pages, [pages]);
+    assert!(f.engine.unmap_space_ids.is_empty());
+}
+
+#[test]
 fn round18_mem_mapper_semsurf_wait_and_signal_reject_freed_or_reused_handle() {
     let mut f = MapperFixture::new();
     let (sub, surface) = (0x2080, 0x4f20);

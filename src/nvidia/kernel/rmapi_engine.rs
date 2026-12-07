@@ -6743,6 +6743,18 @@ impl Engine for LiveEnginePool {
             false
         }
     }
+
+    fn space_retired(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_route::ga10x_space_retired(gpu, pdb_phys, space_id)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, pdb_phys, space_id);
+            false
+        }
+    }
 }
 
 /// Encodes a GV100 MMU v2 4 KiB coherent sysmem PTE (`NV_MMU_VER2_PTE_*`) with `read_only`

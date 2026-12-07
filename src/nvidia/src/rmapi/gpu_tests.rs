@@ -10951,6 +10951,7 @@ mod pr10_tests {
         allow_channel_alloc: bool,
         defer_dma_commit: bool,
         retired_space_ids: Vec<u64>,
+        confirmed_retired_spaces: Vec<(u32, u64, u64)>,
         unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
         unmap_sparse_log: Vec<(u32, u64, u64, u64, bool)>,
         map_sparse_log: Vec<bool>,
@@ -11317,6 +11318,10 @@ mod pr10_tests {
         }
         fn space_active(&self, _: u32, _: u64, space_id: u64) -> bool {
             self.space_active && !(space_id != 0 && self.retired_space_ids.contains(&space_id))
+        }
+        fn space_retired(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+            self.confirmed_retired_spaces
+                .contains(&(gpu, pdb_phys, space_id))
         }
     }
 

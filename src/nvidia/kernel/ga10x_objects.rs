@@ -192,6 +192,8 @@ pub(crate) struct Objects {
     chan: [Chan; MAX_CHAN],
     share: [Share; MAX_SHARE],
     vas: [Vas; MAX_VAS],
+    retired_vas: [(u64, u64); MAX_VAS],
+    next_retired_vas: usize,
     /// Quarantined `(root, space_id)` VA spaces whose `vas_release` TLB invalidation failed:
     /// dynamically backed so every unretired root retains an owned recovery record until a
     /// subsequent flush + TLB invalidate confirms retirement and frees its page tables.
@@ -504,6 +506,13 @@ pub(crate) fn has_vas_root_for_space(g: &Ga10xGpu, root: u64, space_id: u64) -> 
     })
 }
 
+pub(crate) fn has_retired_vas(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
+    space_id != 0
+        && g.objs.retired_vas.contains(&(root, space_id))
+        && !has_vas_root_for_space(g, root, space_id)
+        && !is_vas_space_unretired(g, root, space_id)
+}
+
 /// Returns `true` if `(root, space_id)` is still quarantined awaiting TLB invalidation after
 /// `vas_release`.
 pub(crate) fn is_vas_space_unretired(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
@@ -542,15 +551,17 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let n = g.objs.unretired_vas.len();
     let mut remaining = false;
+    let mut matched = root == 0;
     for i in 0..n {
         let (r, sid) = g.objs.unretired_vas.as_slice()[i];
         if r == 0 {
             continue;
         }
-        let matches = global || ((root == 0 || r == root) && (space_id == 0 || sid == space_id));
-        if matches {
+        let matches = r == root && (space_id == 0 || sid == space_id);
+        matched |= matches;
+        if global || matches {
             g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
-            free_space(g, r);
+            retire_vas(g, r, sid);
         } else {
             remaining = true;
         }
@@ -563,7 +574,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
         // failed invalidation never needs a heap allocation; `release_all` frees the buffer.
         g.objs.unretired_vas.clear();
     }
-    Some(true)
+    matched.then_some(true)
 }
 
 #[inline(never)]
@@ -749,6 +760,16 @@ pub(crate) fn vas_dup(
 }
 
 #[inline(never)]
+fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    free_space(g, root);
+    if space_id != 0 {
+        let slot = g.objs.next_retired_vas;
+        g.objs.retired_vas[slot] = (root, space_id);
+        g.objs.next_retired_vas = (slot + 1) % MAX_VAS;
+    }
+}
+
+#[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
@@ -765,7 +786,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
         if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
-            free_space(g, root);
+            retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
         }

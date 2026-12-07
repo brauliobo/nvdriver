@@ -375,6 +375,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
 };
 const MAX_MEM_MAPPERS: usize = 128;
 const MAX_MM_PENDING: usize = 4096;
+const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
@@ -2764,7 +2765,9 @@ pub(crate) fn post(
                         crate::ga10x_events::arm(g);
                     }
                 }
-                let (fired_any, still_waiting) = poll_semsurf_waiters_and_queue(node, engine, None);
+                let mut remaining = MAX_MM_OPS_PER_DRAIN;
+                let (fired_any, still_waiting) =
+                    poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
                 // Userspace `nv_rs_rmapi_ioctl` drains `kcb_ring` synchronously right after
                 // releasing `nv_rs_rmapi_lock` (<1 us). Kernel modeset callers (`nvidia-modeset.ko`)
                 // may hold `nvkms_lock` across `nv_rs_modeset_op`, so dispatch `fired_any` via a
@@ -3961,7 +3964,13 @@ fn exec_mm_map(
     let outcome = ga10x::get(mm.gpu)
         .ok_or((ST_INVALID_STATE, 0, true))
         .and_then(|g| map_dma_ga10x(node, g, &map, op.h_phys, op.dma_flags, op.kind_override))
-        .map(|_| ())
+        .and_then(|mapped| {
+            if mapped {
+                Ok(())
+            } else {
+                Err((ST_INVALID_ARGUMENT, 0, true))
+            }
+        })
         .map_err(|(st, touched, confirmed)| (nv_rs_abi::NvStatus(st), touched, confirmed));
     node.complete_mem_mapper_dma_map(os, engine, pin, map.dma_sparse, outcome)
 }
@@ -4125,7 +4134,12 @@ fn exec_mm_op(
 
 /// Drains ready queued operations on `MEM_MAPPERS[idx]`. Returns `(signaled_any, still_pending)`.
 #[inline(never)]
-fn pump_mem_mapper(node: &mut Node, engine: &mut dyn Engine, idx: usize) -> (bool, bool) {
+fn pump_mem_mapper(
+    node: &mut Node,
+    engine: &mut dyn Engine,
+    idx: usize,
+    remaining: &mut usize,
+) -> (bool, bool) {
     let mm = mem_mappers()[idx];
     if !mm.used {
         return (false, false);
@@ -4137,12 +4151,22 @@ fn pump_mem_mapper(node: &mut Node, engine: &mut dyn Engine, idx: usize) -> (boo
         return (false, false);
     }
     let mut signaled = false;
-    let pending = drain_mem_mapper(idx, |op| exec_mm_op(node, engine, mm, op, &mut signaled));
+    let pending = drain_mem_mapper(idx, remaining, |op| {
+        exec_mm_op(node, engine, mm, op, &mut signaled)
+    });
     (signaled, publish_mem_mapper_failure(node, idx) || pending)
 }
 
-fn drain_mem_mapper(idx: usize, mut exec: impl FnMut(&MemMapperNode) -> Result<bool, u32>) -> bool {
-    while let Some(&op) = mem_mappers()[idx].queue.peek(mm_pool()) {
+fn drain_mem_mapper(
+    idx: usize,
+    remaining: &mut usize,
+    mut exec: impl FnMut(&MemMapperNode) -> Result<bool, u32>,
+) -> bool {
+    while *remaining != 0 {
+        let Some(&op) = mem_mappers()[idx].queue.peek(mm_pool()) else {
+            break;
+        };
+        *remaining -= 1;
         let result = match exec(&op) {
             Err(ST_BUSY_RETRY) => Ok(false),
             other => other,
@@ -4236,6 +4260,7 @@ fn pump_all_mem_mappers(
     node: &mut Node,
     engine: &mut dyn Engine,
     gpu_filter: Option<u32>,
+    remaining: &mut usize,
 ) -> (bool, bool) {
     let mut signaled_any = false;
     let mut any_pending = false;
@@ -4248,7 +4273,7 @@ fn pump_all_mem_mappers(
             any_pending = true;
             continue;
         }
-        let (sig, pend) = pump_mem_mapper(node, engine, i);
+        let (sig, pend) = pump_mem_mapper(node, engine, i, remaining);
         signaled_any |= sig;
         any_pending |= pend;
     }
@@ -4298,7 +4323,8 @@ fn handle_mem_mapper_ctrl(
         return Some(ST_INVALID_ARGUMENT);
     }
     // Drain any previously queued ops that are now ready before processing this batch.
-    let (mut signaled_any, mut queueing) = pump_mem_mapper(node, engine, idx);
+    let mut remaining = MAX_MM_OPS_PER_DRAIN;
+    let (mut signaled_any, mut queueing) = pump_mem_mapper(node, engine, idx, &mut remaining);
     if mem_mappers()[idx].queue.failed_status != 0 {
         let st = mem_mappers()[idx].queue.failed_status;
         wr(params, 0x3_8008, 0);
@@ -4316,6 +4342,7 @@ fn handle_mem_mapper_ctrl(
         }
         node.classes
             .stamp_mem_mapper_op(mm.client, mm.h_semsurf, &mut op);
+        queueing |= remaining == 0;
         if queueing {
             if let Err(st) = verify_mem_mapper_op(node, mm, &op) {
                 ret_st = st;
@@ -4328,6 +4355,7 @@ fn handle_mem_mapper_ctrl(
             processed += 1;
             continue;
         }
+        remaining -= 1;
         match exec_mm_op(node, engine, mm, &op, &mut signaled_any) {
             Ok(true) => {
                 processed += 1;
@@ -4348,7 +4376,8 @@ fn handle_mem_mapper_ctrl(
     }
     wr(params, 0x3_8008, processed);
     if signaled_any || queueing {
-        let (fired_any, still_waiting) = poll_semsurf_waiters_and_queue(node, engine, None);
+        let (fired_any, still_waiting) =
+            poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
         if fired_any && owner == KERNEL_MODESET_OWNER {
             unsafe extern "C" {
                 fn nv_rs_rmapi_engine_events_now();
@@ -6253,11 +6282,12 @@ fn poll_semsurf_waiters_and_queue(
     node: &mut Node,
     engine: &mut dyn Engine,
     gpu_filter: Option<u32>,
+    remaining: &mut usize,
 ) -> (bool, bool) {
     let mut fired_any = false;
     let mut mm_pending = false;
     for _pass in 0..8 {
-        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter);
+        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
         mm_pending = pend;
         let mut pass_fired = false;
         loop {
@@ -6372,6 +6402,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     } else {
         &mut []
     };
+    let mut remaining = MAX_MM_OPS_PER_DRAIN;
     let still_waiting = if !node.is_null() {
         let node = unsafe { &mut *(node as *mut Node) };
         node.classes
@@ -6379,7 +6410,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             .retry_xid_notifications(&mut crate::rmapi_node::memory_os::KernelOs);
         let (_, waiting) = unsafe {
             crate::rmapi_node::with_live_engines_locked(|engine| {
-                poll_semsurf_waiters_and_queue(node, engine, None)
+                poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
             })
         };
         waiting
@@ -6388,7 +6419,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     };
     let count = crate::ga10x_events::retry(
         |gpu, mask| {
-            unsafe { nv_rs_gpu_events(node, gpu, mask) };
+            unsafe { gpu_events(node, gpu, mask, &mut remaining) };
         },
         out_slice,
     ) as u32;
@@ -6443,13 +6474,18 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
     gpu: u32,
     mask: u32,
 ) -> u32 {
+    let mut remaining = MAX_MM_OPS_PER_DRAIN;
+    unsafe { gpu_events(node, gpu, mask, &mut remaining) }
+}
+
+unsafe fn gpu_events(node: *mut core::ffi::c_void, gpu: u32, mask: u32, remaining: &mut usize) -> u32 {
     unsafe {
         if node.is_null() {
             return 0;
         }
         let node = &mut *(node as *mut Node);
         let (_, still_waiting) = crate::rmapi_node::with_live_engines_locked(|engine| {
-            poll_semsurf_waiters_and_queue(node, engine, Some(gpu))
+            poll_semsurf_waiters_and_queue(node, engine, Some(gpu), remaining)
         });
         if still_waiting {
             unsafe extern "C" {
@@ -6752,6 +6788,10 @@ pub(crate) fn ga10x_space_active(gpu: u32, root: u64, space_id: u64) -> bool {
     }
     objs::has_vas_root_for_space(g, root, space_id)
         || objs::is_vas_space_unretired(g, root, space_id)
+}
+
+pub(crate) fn ga10x_space_retired(gpu: u32, root: u64, space_id: u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| objs::has_retired_vas(g, root, space_id))
 }
 
 /// Retires `[va, va + size)` from a GA10x kernel-managed PD3 `root` bound to `space_id` and
@@ -7779,7 +7819,8 @@ mod tests {
                 }
             ));
 
-            assert!(drain_mem_mapper(idx, |op| {
+            let mut remaining = MAX_MM_OPS_PER_DRAIN;
+            assert!(drain_mem_mapper(idx, &mut remaining, |op| {
                 verify_mem_mapper_op(&node, mm, op)?;
                 Err(ST_BUSY_RETRY)
             }));
@@ -7799,7 +7840,7 @@ mod tests {
                 status::INVALID_OBJECT_HANDLE
             };
             let mut replayed = 0;
-            assert!(!drain_mem_mapper(idx, |op| {
+            assert!(!drain_mem_mapper(idx, &mut remaining, |op| {
                 replayed += 1;
                 assert_eq!(op.op_type, op_type);
                 verify_mem_mapper_op(&node, mm, op)?;
@@ -7829,6 +7870,35 @@ mod tests {
                 assert!(node.server.free_object(client, handle, &mut NoObjects));
             }
         }
+        mem_mappers()[idx].queue = MemMapperQueue::with_max_size(MAX_MM_OPS_PER_DRAIN as u32 + 1);
+        for n in 0..=MAX_MM_OPS_PER_DRAIN {
+            assert!(mm_push(
+                idx,
+                MemMapperNode {
+                    op_type: 4,
+                    virt_off: n as u64,
+                    ..MemMapperNode::EMPTY
+                }
+            ));
+        }
+        let mut remaining = MAX_MM_OPS_PER_DRAIN;
+        let mut executed = 0;
+        assert!(drain_mem_mapper(idx, &mut remaining, |op| {
+            assert_eq!(op.virt_off, executed);
+            executed += 1;
+            Ok(true)
+        }));
+        assert_eq!(executed, MAX_MM_OPS_PER_DRAIN as u64);
+        assert_eq!(remaining, 0);
+        assert_eq!(mem_mappers()[idx].queue.q_len, 1);
+
+        remaining = MAX_MM_OPS_PER_DRAIN;
+        assert!(!drain_mem_mapper(idx, &mut remaining, |op| {
+            assert_eq!(op.virt_off, executed);
+            Ok(true)
+        }));
+        assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
+        assert_eq!(*mm_pending_count(), 0);
         mem_mappers()[idx] = EMPTY_MEM_MAPPER;
     }
 
