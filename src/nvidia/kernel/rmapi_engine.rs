@@ -1651,7 +1651,9 @@ impl LiveEngine {
     fn table_has_quarantined_child(&self, table_phys: u64, table_bytes: u64) -> bool {
         let table_end = table_phys.saturating_add(table_bytes);
         self.unresolved_pt_detaches.as_slice().iter().any(|entry| {
-            entry.parent_entry_phys >= table_phys && entry.parent_entry_phys < table_end
+            !entry.parent_cleared
+                && entry.parent_entry_phys >= table_phys
+                && entry.parent_entry_phys < table_end
         })
     }
 
@@ -1861,7 +1863,8 @@ impl LiveEngine {
                     .iter()
                     .chain(self.unresolved_pt_detaches.as_slice()[cur_idx + 1..].iter())
                     .any(|other| {
-                        other.parent_entry_phys >= entry.child_phys
+                        !other.parent_cleared
+                            && other.parent_entry_phys >= entry.child_phys
                             && other.parent_entry_phys < entry_end
                     });
                 if has_pending_child {
@@ -12814,11 +12817,11 @@ mod tests {
 
         // (a) PDB A has an empty leaf (`pde0_slot_a -> pte4k_a`) plus its ancestor (`pde1_slot_a
         // -> pde0_a`) quarantined, and PDB B has an empty leaf (`pde0_slot_b -> pte4k_b`)
-        // quarantined, with ZERO sparse promotions. During `deactivate()`, PDB A clears
-        // `pde0_slot_a` (`parent_cleared = true`) and its TLB invalidate fails once; PDB B then
-        // confirms an `ALL_VA | ALL_PDB` bus+TLB invalidate. That full invalidate resolves PDB A's
-        // `parent_cleared` leaf, and `deactivate()`'s follow-up pass detaches and reclaims PDB A's
-        // now-empty `pde0_a` ancestor cleanly (`pt_clean == true`).
+        // quarantined, with ZERO sparse promotions. Running PDB A's retry with a one-shot TLB
+        // fault clears both `pde0_slot_a` and `pde1_slot_a` (`parent_cleared = true`) while
+        // leaving both records queued; running PDB B's retry then confirms an `ALL_VA | ALL_PDB`
+        // bus+TLB invalidate whose cross-PDB sweep in `on_full_invalidation_confirmed` immediately
+        // reclaims BOTH PDB A's leaf AND its ancestor BEFORE `deactivate()` is even called.
         let mut eng = LiveEngine::new();
         eng.active = true;
         eng.gpu_id = 30;
@@ -12856,19 +12859,52 @@ mod tests {
         let pde0_a = (mock.with(|m| m.read64(pde1_slot_a)) >> 8) << 12;
         assert!(pde0_slot_a >= pde0_a && pde0_slot_a < pde0_a + 0x2000);
 
-        // Zero both leaves directly so both are empty and ready to detach during `deactivate()`.
+        // Zero both leaves directly so both are empty and ready to detach.
         assert_eq!(eng.pramin_write64_checked(pte4k_a, 0), Ok(()));
         assert_eq!(eng.pramin_write64_checked(pte4k_b, 0), Ok(()));
         eng.record_unresolved_pt_detach(pdb_a, pde0_slot_a, pte4k_a, 0x1000, false, true, false);
         eng.record_unresolved_pt_detach(pdb_a, pde1_slot_a, pde0_a, 0x2000, false, false, false);
         eng.record_unresolved_pt_detach(pdb_b, pde0_slot_b, pte4k_b, 0x1000, false, true, false);
 
-        // Fail ONLY the first TLB invalidate (PDB A's leaf detach), then allow PDB B's full
-        // invalidate and the follow-up ancestor invalidate to succeed.
+        // Fail ONLY PDB A's TLB invalidate so PDB A clears both `pde0_slot_a` and `pde1_slot_a`
+        // (`parent_cleared = true`) but retains both records in `unresolved_pt_detaches`.
         mock.with(|m| {
             m.fail_tlb_flush = false;
             m.fail_tlb_remaining = 1;
         });
+        eng.retry_unresolved_pt_detaches_for_pdb(pdb_a);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.pde3 == pdb_a && e.child_phys == pte4k_a && e.parent_cleared));
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.pde3 == pdb_a && e.child_phys == pde0_a && e.parent_cleared));
+
+        // Clear the TLB fault and run ONLY PDB B's per-PDB retry (BEFORE calling `deactivate()`).
+        // PDB B's confirmed `ALL_VA | ALL_PDB` invalidation MUST sweep and reclaim BOTH PDB A's
+        // cleared leaf AND its cleared ancestor immediately during B's retry.
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pdb_b);
+        assert!(
+            !eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == pdb_a),
+            "PDB B's confirmed ALL_VA|ALL_PDB invalidation must sweep both PDB A's leaf and ancestor before deactivate()"
+        );
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_a));
+        assert!(eng.free_pt_8k.as_slice().contains(&pde0_a));
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_b));
+
         assert!(eng.deactivate());
         assert!(!eng.pt_quiescence_unconfirmed());
         assert!(eng.unresolved_pt_detaches.is_empty());
@@ -12978,5 +13014,116 @@ mod tests {
         );
         assert_eq!(mock.with(|m| m.read64(slot_b3)), 0);
         eng3.clear_and_free();
+    }
+
+    #[test]
+    fn cleared_leaf_record_does_not_defer_reused_parent_table_retry_in_another_pdb() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va = 0x2000_0000u64;
+
+        // (a) Simulate a stale `parent_cleared == true` 4 KiB leaf record from PDB A whose
+        // `parent_entry_phys` aliases a reused 8 KiB PDE0 table now owned by PDB C. PDB C's
+        // detach retry must NOT be deferred by the already-cleared PDB A record.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 33;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb_a = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pdb_c = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let stale_leaf_a = eng.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb_c, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot_c, pte4k_c) = eng
+            .walk_v2_pte4k_with_slot_checked(pdb_c, va)
+            .unwrap()
+            .expect("pdb_c leaf present");
+        let i3 = (va >> 47) & 0x3;
+        let pde2_c = (mock.with(|m| m.read64(pdb_c + i3 * 8)) >> 8) << 12;
+        let i2 = (va >> 38) & 0x1ff;
+        let pde1_c = (mock.with(|m| m.read64(pde2_c + i2 * 8)) >> 8) << 12;
+        let i1 = (va >> 29) & 0x1ff;
+        let pde1_slot_c = pde1_c + i1 * 8;
+        let pde0_c = (mock.with(|m| m.read64(pde1_slot_c)) >> 8) << 12;
+        assert!(pde0_slot_c >= pde0_c && pde0_slot_c < pde0_c + 0x2000);
+
+        // Detach PDB C's leaf so `pde0_c` is all-zero and ready to detach.
+        assert_eq!(eng.pramin_write64_checked(pte4k_c, 0), Ok(()));
+        assert_eq!(eng.pramin_write64_checked(pde0_slot_c, 0), Ok(()));
+
+        // Insert PDB A's stale `parent_cleared == true` leaf record BEFORE PDB C's ancestor
+        // record, with `parent_entry_phys` lying inside `[pde0_c, pde0_c + 0x2000)`.
+        let stale_parent_slot = pde0_c + 0x18;
+        eng.record_unresolved_pt_detach(
+            pdb_a,
+            stale_parent_slot,
+            stale_leaf_a,
+            0x1000,
+            true,
+            true,
+            true,
+        );
+        eng.record_unresolved_pt_detach(pdb_c, pde1_slot_c, pde0_c, 0x2000, false, false, false);
+        assert!(!eng.table_has_quarantined_child(pde0_c, 0x2000));
+
+        eng.retry_unresolved_pt_detaches_for_pdb(pdb_c);
+        assert_eq!(mock.with(|m| m.read64(pde1_slot_c)), 0);
+        assert!(
+            !eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == pdb_c),
+            "stale parent_cleared record from PDB A must not defer PDB C's detach retry"
+        );
+        assert!(eng.free_pt_8k.as_slice().contains(&pde0_c));
+        assert!(eng.free_pt_4k.as_slice().contains(&stale_leaf_a));
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+
+        // (b) Control: an UN-CLEARED (`parent_cleared == false`) child record in the same PDB
+        // MUST still defer its parent table's detach retry so parent-write ordering stays intact.
+        mock.with(|m| m.vram.clear());
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 34;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pdb_d = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pdb_d, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot_d, pte4k_d) = eng2
+            .walk_v2_pte4k_with_slot_checked(pdb_d, va)
+            .unwrap()
+            .expect("pdb_d leaf present");
+        let pde2_d = (mock.with(|m| m.read64(pdb_d + i3 * 8)) >> 8) << 12;
+        let pde1_d = (mock.with(|m| m.read64(pde2_d + i2 * 8)) >> 8) << 12;
+        let pde1_slot_d = pde1_d + i1 * 8;
+        let pde0_d = (mock.with(|m| m.read64(pde1_slot_d)) >> 8) << 12;
+
+        // Leave `pte4k_d` populated with its live PTE and queue ancestor BEFORE child with
+        // `parent_cleared == false`: `pde0_d` must remain deferred and linked.
+        eng2.record_unresolved_pt_detach(pdb_d, pde1_slot_d, pde0_d, 0x2000, false, false, false);
+        eng2.record_unresolved_pt_detach(pdb_d, pde0_slot_d, pte4k_d, 0x1000, false, false, false);
+        assert!(eng2.table_has_quarantined_child(pde0_d, 0x2000));
+
+        eng2.retry_unresolved_pt_detaches_for_pdb(pdb_d);
+        assert_eq!(
+            mock.with(|m| m.read64(pde1_slot_d)),
+            ((pde0_d >> 12) << 8) | 2
+        );
+        assert_eq!(eng2.unresolved_pt_detaches.len(), 2);
+        eng2.clear_and_free();
     }
 }
