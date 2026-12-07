@@ -211,6 +211,10 @@ impl PmState {
         self.flags() & PM_FLAG_RUNTIME_SUSPENDED != 0
     }
 
+    pub fn has_resume_failed(&self) -> bool {
+        self.flags() & PM_FLAG_RESUME_FAILED != 0
+    }
+
     pub fn suspend_count(&self) -> u32 {
         self.suspend_count.load(Ordering::Acquire)
     }
@@ -1760,6 +1764,21 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_is_runtime_suspended(storage: *const Kerne
     }
 }
 
+/// Query whether a prior system S3/S4 resume failed before restoring hardware to D0
+/// (`PM_FLAG_RESUME_FAILED`). Used by `nv_rs_pmops_prepare` with `DPM_FLAG_SMART_PREPARE`
+/// to disable `direct_complete` so the next system suspend/resume cycle retries resume.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_has_resume_failed(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).has_resume_failed()
+    }
+}
+
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 
 #[cfg(test)]
@@ -2156,5 +2175,63 @@ mod pm_tests {
         assert_eq!(pm3.transitions(), 1);
         assert_eq!(pm3.begin_resume(), ResumeDecision::AlreadyRunning);
         assert_eq!(pm3.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+    }
+
+    #[test]
+    fn has_resume_failed_tracks_failed_resume_until_recovery() {
+        let pm = PmState::new();
+        assert!(!pm.has_resume_failed());
+
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert!(!pm.has_resume_failed());
+
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.has_resume_failed());
+
+        // Subsequent system resume recovery clears PM_FLAG_RESUME_FAILED.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.has_resume_failed());
+        pm.finish_resume();
+        assert!(!pm.has_resume_failed());
+
+        // Runtime PM wakeup recovery after a failed system resume also clears it.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.has_resume_failed());
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.has_resume_failed());
+        pm.finish_runtime_resume();
+        assert!(!pm.has_resume_failed());
     }
 }

@@ -1544,6 +1544,47 @@ pub(crate) fn has_dma_quarantined_slot_for(gpu_id: u32) -> bool {
     slot_slice_has_dma_quarantined_gpu(&SLOTS, gpu_id)
 }
 
+fn mark_slots_suspend_teardown_skipped(slots: &[Slot], gpu_id: u32) {
+    let active_val = pack_slot_state(ACTIVE, gpu_id);
+    let quarantined_val = pack_slot_state(QUARANTINED, gpu_id);
+    for s in slots.iter() {
+        let v = s.state_gpu.load(Ordering::Acquire);
+        if unpack_slot_gpu_id(v) != gpu_id {
+            continue;
+        }
+        match unpack_slot_state(v) {
+            ACTIVE => {
+                // Publish `dma_leaked = true` before transitioning `ACTIVE -> QUARANTINED` so
+                // concurrent `has_dma_quarantined_slot_for` readers observe permanent DMA
+                // quarantine atomically with `QUARANTINED`.
+                s.dma_leaked.store(true, Ordering::Release);
+                if s.state_gpu
+                    .compare_exchange(
+                        active_val,
+                        quarantined_val,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    s.pci_token.store(0, Ordering::Relaxed);
+                }
+            }
+            QUARANTINED => {
+                s.dma_leaked.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Permanently DMA-quarantines any active (or HBM-only quarantined) GA10x slot for `gpu_id`
+/// when PM suspend skips engine teardown because the GPU appeared lost, so PM resume cannot
+/// re-enable Bus Master or reuse an unvalidated firmware session.
+pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
+    mark_slots_suspend_teardown_skipped(&SLOTS, gpu_id);
+}
+
 /// Outcome of tearing down a GA10x slot for a GPU (`end_generation` / `end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ga10xEndOutcome {

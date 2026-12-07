@@ -1390,6 +1390,10 @@ impl LiveGspSession {
                 continue;
             }
             if outcome.attempted >= max_attempts {
+                // Resume the next batch at the exact first unvisited slot so
+                // skipped live/empty entries between the last attempt and `idx`
+                // are not re-scanned and double-counted against `scan_limit`.
+                self.access_bits_drain_cursor = idx as u8;
                 outcome.deferred_by_cap = true;
                 break;
             }
@@ -1617,6 +1621,11 @@ impl LiveGspSession {
     }
 
     #[inline]
+    fn wpr2_read_unavailable(wpr2_hi_read: Result<u32, NvStatus>) -> bool {
+        matches!(wpr2_hi_read, Err(_) | Ok(u32::MAX))
+    }
+
+    #[inline]
     fn sec2_teardown_confirmed(
         gsp_reset_ok: bool,
         unload_mb0: Option<u32>,
@@ -1632,6 +1641,81 @@ impl LiveGspSession {
         wpr2_hi_read: Result<u32, NvStatus>,
     ) -> bool {
         gsp_reset_ok && sec2_reset_ok && Self::wpr2_clear_confirmed(wpr2_hi_read)
+    }
+
+    /// Runs the active `kgspTeardown_TU102` Falcon/SEC2 teardown sequence:
+    /// `reset_falcon(GSP)` -> `FWSEC-SB` (`0x19`) -> SEC2 `BooterUnload` (`0xff/0xff`) ->
+    /// verify `WPR2_ADDR_HI[31:4] == 0`.
+    ///
+    /// Genuine unquiesced failures (failed GSP Falcon reset, unquiesced FWSEC-SB, failed or
+    /// nonzero Booter Unload, or a checked valid nonzero WPR2 read) latch `hs_unquiesced = true`
+    /// (`PermanentDmaQuarantined`). When GSP reset and `BooterUnload` (`mailbox0 == 0`) both
+    /// succeeded and the ONLY reason `WPR2_ADDR_HI[31:4] == 0` could not be confirmed is an
+    /// unavailable BAR0 read (`Err(_)` or silent all-ones `Ok(u32::MAX)`), leaves
+    /// `confirmed = false` (retaining DMA and disabling Bus Master) WITHOUT latching
+    /// `hs_unquiesced`, keeping the slot `RetryableNativeRetained` for PM resume retry.
+    #[inline(never)]
+    fn run_active_sec2_teardown<H: RegisterIo>(
+        host: &mut H,
+        params: &HsFalconExecParams,
+        mut run_fwsec_sb: impl FnMut(&mut H) -> Result<(), bool>,
+        mut delay_us: impl FnMut(u32),
+    ) -> ActiveSec2TeardownOutcome {
+        let mut hs_unquiesced = false;
+        let mut wpr2_active = false;
+        let mut confirmed = false;
+        let mut unload_log = None;
+        let mut whi_log = None;
+        let mut wpr2_only_unavailable = false;
+
+        let gsp_reset_ok =
+            reset_falcon_ga102(host, FalconRegs::GA102_GSP, 200_000, &mut delay_us).is_ok();
+        if gsp_reset_ok {
+            if let Err(sb_unquiesced) = run_fwsec_sb(host) {
+                if sb_unquiesced {
+                    hs_unquiesced = true;
+                }
+            }
+            if !hs_unquiesced {
+                let res =
+                    execute_hs_falcon_ga102(host, FalconRegs::GA102_SEC2, params, &mut delay_us);
+                let (mb0, mb1, unload_mb0) = match res {
+                    Ok(o) => (o.mailbox0, o.mailbox1, Some(o.mailbox0)),
+                    Err(e) => {
+                        if matches!(e, HsFalconExecError::Unquiesced { .. }) {
+                            hs_unquiesced = true;
+                        }
+                        (0x8000_0000 | e.status().0, 0, None)
+                    }
+                };
+                let wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+                wpr2_active = Self::wpr2_active_confirmed(wpr2_hi_read);
+                let whi = match wpr2_hi_read {
+                    Ok(v) if v != u32::MAX => v >> 4,
+                    _ => u32::MAX,
+                };
+                unload_log = Some((mb0, mb1));
+                whi_log = Some(whi);
+                confirmed = !hs_unquiesced
+                    && Self::sec2_teardown_confirmed(gsp_reset_ok, unload_mb0, wpr2_hi_read);
+                wpr2_only_unavailable = !hs_unquiesced
+                    && unload_mb0 == Some(0)
+                    && Self::wpr2_read_unavailable(wpr2_hi_read);
+            }
+        }
+        if !confirmed && !wpr2_only_unavailable {
+            // Fail closed: keep DMA backing and session slot permanently quarantined when
+            // GSP Falcon reset, FWSEC-SB, Booter Unload (`mailbox0 == 0`), or checked
+            // WPR2 clear (`WPR2_ADDR_HI[31:4] == 0`, with a valid BAR0 sample) failed.
+            hs_unquiesced = true;
+        }
+        ActiveSec2TeardownOutcome {
+            confirmed: confirmed && !hs_unquiesced,
+            hs_unquiesced,
+            wpr2_active,
+            unload_log,
+            whi_log,
+        }
     }
 
     /// Resets GSP and SEC2 falcons on the inactive fallback / retained-slot teardown path and
@@ -1874,63 +1958,33 @@ impl LiveGspSession {
             if !self.hs_unquiesced {
                 if let Some(params) = self.booter_unload_params {
                     active_sec2_teardown_attempted = true;
-                    let gsp_reset_ok = reset_falcon_ga102(
+                    let pci = self.pci;
+                    let mut dma_opt = self.dma.as_mut();
+                    let outcome = Self::run_active_sec2_teardown(
                         &mut host,
-                        FalconRegs::GA102_GSP,
-                        200_000,
+                        &params,
+                        |h| {
+                            if let Some(dma) = dma_opt.as_deref_mut() {
+                                run_fwsec_sb_ga102(pci, dma, h).map_err(|e| e.unquiesced)
+                            } else {
+                                Ok(())
+                            }
+                        },
                         |us| unsafe {
                             nv_rs_os_busy_us(us);
                         },
-                    )
-                    .is_ok();
-                    if gsp_reset_ok {
-                        if let Some(dma) = self.dma.as_mut() {
-                            if let Err(sb_err) = run_fwsec_sb_ga102(self.pci, dma, &mut host) {
-                                if sb_err.unquiesced {
-                                    self.hs_unquiesced = true;
-                                }
-                            }
-                        }
-                        if !self.hs_unquiesced {
-                            let res = execute_hs_falcon_ga102(
-                                &mut host,
-                                FalconRegs::GA102_SEC2,
-                                &params,
-                                |us| unsafe { nv_rs_os_busy_us(us) },
-                            );
-                            let (mb0, mb1, unload_mb0) = match res {
-                                Ok(o) => (o.mailbox0, o.mailbox1, Some(o.mailbox0)),
-                                Err(e) => {
-                                    if matches!(e, HsFalconExecError::Unquiesced { .. }) {
-                                        self.hs_unquiesced = true;
-                                    }
-                                    (0x8000_0000 | e.status().0, 0, None)
-                                }
-                            };
-                            let wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
-                            self.wpr2_active = Self::wpr2_active_confirmed(wpr2_hi_read);
-                            let whi_log = match wpr2_hi_read {
-                                Ok(v) if v != u32::MAX => v >> 4,
-                                _ => u32::MAX,
-                            };
-                            unsafe {
-                                gsp_log(self.pci, 91, mb0, mb1);
-                                gsp_log(self.pci, 92, whi_log, 0);
-                            }
-                            active_sec2_teardown_ok = !self.hs_unquiesced
-                                && Self::sec2_teardown_confirmed(
-                                    gsp_reset_ok,
-                                    unload_mb0,
-                                    wpr2_hi_read,
-                                );
-                        }
-                    }
-                    if !active_sec2_teardown_ok {
-                        // Fail closed: keep DMA backing and session slot quarantined when
-                        // GSP Falcon reset, Booter Unload (`mailbox0 == 0`), or checked
-                        // WPR2 clear (`WPR2_ADDR_HI[31:4] == 0`) did not succeed.
+                    );
+                    if outcome.hs_unquiesced {
                         self.hs_unquiesced = true;
                     }
+                    self.wpr2_active = outcome.wpr2_active;
+                    if let Some((mb0, mb1)) = outcome.unload_log {
+                        unsafe { gsp_log(pci, 91, mb0, mb1) };
+                    }
+                    if let Some(whi) = outcome.whi_log {
+                        unsafe { gsp_log(pci, 92, whi, 0) };
+                    }
+                    active_sec2_teardown_ok = outcome.confirmed && !self.hs_unquiesced;
                 }
             }
         }
@@ -2123,6 +2177,16 @@ impl LiveGspSession {
     }
 }
 
+/// Result of [`LiveGspSession::run_active_sec2_teardown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveSec2TeardownOutcome {
+    confirmed: bool,
+    hs_unquiesced: bool,
+    wpr2_active: bool,
+    unload_log: Option<(u32, u32)>,
+    whi_log: Option<u32>,
+}
+
 /// Result of [`LiveGspSession::run_fallback_engine_teardown`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FallbackTeardownOutcome {
@@ -2230,6 +2294,21 @@ impl GspSessionPool {
             }
         }
         (permanent, retryable_retained)
+    }
+
+    /// Permanently quarantines every occupied native session slot for `gpu_id` when
+    /// PM suspend skips engine teardown because the GPU appeared lost.
+    fn mark_suspend_teardown_skipped(&mut self, gpu_id: u32) -> bool {
+        let mut marked = false;
+        for s in self.sessions.iter_mut() {
+            if s.gpu_id == gpu_id && s.is_occupied() {
+                s.dma_retained = true;
+                s.hs_unquiesced = true;
+                s.pci_bus_master_disable_pending = true;
+                marked = true;
+            }
+        }
+        marked
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2868,6 +2947,25 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_has_quarantined_session(gpu_id: u32) -> bool {
     pm_quarantine_state(gpu_id) != PmQuarantineState::None
+}
+
+/// Permanently DMA-quarantines any occupied native or GA10x GSP-RM session for `gpu_id`
+/// when PM suspend skips engine teardown because the GPU appeared lost.
+///
+/// Ensures subsequent PM/runtime-PM/AER resume cannot re-enable PCI Bus Master or reuse
+/// an unvalidated firmware session, and causes any retiring runtime worker to skip
+/// Falcon/GSP MMIO while retaining DMA fail-closed.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
+    {
+        let _guard = GspSessionsGuard::acquire();
+        unsafe {
+            (*ptr::addr_of_mut!(GSP_SESSIONS)).mark_suspend_teardown_skipped(gpu_id);
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
 }
 
 #[inline(never)]
@@ -10482,5 +10580,353 @@ mod tests {
         assert!(unquiesced.hs_unquiesced);
         assert!(unquiesced.dma_retained);
         assert_eq!(unquiesced.gpu_id, GPU_A);
+    }
+
+    #[test]
+    fn active_sec2_teardown_unavailable_wpr2_remains_retryable_while_failures_quarantine() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::test_clear_slots();
+        const GPU_A: u32 = 0x002a_0000;
+
+        struct MockActiveSec2Regs {
+            gsp_reset_ok: bool,
+            sec2_mailbox0: u32,
+            wpr2_hi: Result<u32, NvStatus>,
+            sec2_cpuctl: u32,
+        }
+
+        impl RegisterIo for MockActiveSec2Regs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI {
+                    return self.wpr2_hi;
+                }
+                if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::HWCFG2 {
+                    return if self.gsp_reset_ok {
+                        Ok(flcn_off::HWCFG2_RESET_READY)
+                    } else {
+                        Err(NvStatus(0x40))
+                    };
+                }
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::HWCFG2 {
+                    return Ok(flcn_off::HWCFG2_RESET_READY);
+                }
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD {
+                    return Ok(flcn_off::DMATRFCMD_IDLE);
+                }
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL {
+                    if (self.sec2_cpuctl & flcn_off::CPUCTL_STARTCPU) != 0 {
+                        return Ok(self.sec2_cpuctl | flcn_off::CPUCTL_HALTED);
+                    }
+                    return Ok(self.sec2_cpuctl);
+                }
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::MAILBOX0 {
+                    return Ok(self.sec2_mailbox0);
+                }
+                Ok(0)
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL {
+                    self.sec2_cpuctl = value;
+                }
+                Ok(())
+            }
+        }
+
+        let unload_params = HsFalconExecParams {
+            image_dma: 0x1000_0000,
+            imem_off: 0,
+            imem_size: 0,
+            imem_pa: 0,
+            imem_va: 0,
+            dmem_off: 0,
+            dmem_size: 0,
+            dmem_pa: 0,
+            dmem_va: u32::MAX,
+            pkc_data_offset: 0,
+            engine_id_mask: 0x1,
+            ucode_id: 1,
+            mailbox0_in: 0,
+            mailbox1_in: 0,
+            max_poll_iters: 4,
+        };
+
+        // 1. Active teardown with GSP reset OK + Booter Unload mailbox0 == 0 + all-ones
+        //    `Ok(u32::MAX)` WPR2 read: retains DMA and disables Bus Master, leaves
+        //    `hs_unquiesced == false` and `wpr2_active == false`, and classifies as
+        //    `RetryableNativeRetained` so PM resume retries cleanup.
+        let mut regs_ff = MockActiveSec2Regs {
+            gsp_reset_ok: true,
+            sec2_mailbox0: 0,
+            wpr2_hi: Ok(u32::MAX),
+            sec2_cpuctl: 0,
+        };
+        let out_ff = LiveGspSession::run_active_sec2_teardown(
+            &mut regs_ff,
+            &unload_params,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_ff.confirmed);
+        assert!(!out_ff.hs_unquiesced);
+        assert!(!out_ff.wpr2_active);
+        assert_eq!(out_ff.unload_log, Some((0, 0)));
+        assert_eq!(out_ff.whi_log, Some(u32::MAX));
+
+        let mut bm_disabled = false;
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.gpu_id = GPU_A;
+            s.hs_unquiesced = out_ff.hs_unquiesced;
+            s.wpr2_active = out_ff.wpr2_active;
+            let (quiesced, _, _) = s.teardown_quiesce_step(
+                true,
+                true,
+                true,
+                out_ff.confirmed && !s.hs_unquiesced,
+                |_| unreachable!("fallback must not run after active SEC2 teardown"),
+                || {
+                    bm_disabled = true;
+                    0
+                },
+                || (0, 0x10de),
+            );
+            assert!(!quiesced);
+            s.dma_retained = !quiesced;
+            assert!(s.dma_retained);
+            assert!(!s.hs_unquiesced);
+            assert!(!s.wpr2_active);
+        }
+        assert!(bm_disabled);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::RetryableNativeRetained as u32
+        );
+
+        // 2. Active teardown with `Err(_)` WPR2 read behaves identically -> RetryableNativeRetained.
+        let mut regs_err = MockActiveSec2Regs {
+            gsp_reset_ok: true,
+            sec2_mailbox0: 0,
+            wpr2_hi: Err(NvStatus(0x40)),
+            sec2_cpuctl: 0,
+        };
+        let out_err = LiveGspSession::run_active_sec2_teardown(
+            &mut regs_err,
+            &unload_params,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_err.confirmed);
+        assert!(!out_err.hs_unquiesced);
+        assert!(!out_err.wpr2_active);
+
+        // 3. Control: genuine Booter Unload failure (`mailbox0 != 0`) -> PermanentDmaQuarantined.
+        let mut regs_bad_mb = MockActiveSec2Regs {
+            gsp_reset_ok: true,
+            sec2_mailbox0: 0x0000_0040,
+            wpr2_hi: Ok(0),
+            sec2_cpuctl: 0,
+        };
+        let out_bad_mb = LiveGspSession::run_active_sec2_teardown(
+            &mut regs_bad_mb,
+            &unload_params,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_bad_mb.confirmed);
+        assert!(out_bad_mb.hs_unquiesced);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.gpu_id = GPU_A;
+            s.dma_retained = !out_bad_mb.confirmed;
+            s.hs_unquiesced = out_bad_mb.hs_unquiesced;
+            s.wpr2_active = out_bad_mb.wpr2_active;
+        }
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::PermanentDmaQuarantined as u32
+        );
+
+        // 4. Control: checked valid nonzero WPR2 -> PermanentDmaQuarantined.
+        let mut regs_wpr2_nz = MockActiveSec2Regs {
+            gsp_reset_ok: true,
+            sec2_mailbox0: 0,
+            wpr2_hi: Ok(0x0010_0001),
+            sec2_cpuctl: 0,
+        };
+        let out_wpr2_nz = LiveGspSession::run_active_sec2_teardown(
+            &mut regs_wpr2_nz,
+            &unload_params,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_wpr2_nz.confirmed);
+        assert!(out_wpr2_nz.hs_unquiesced);
+        assert!(out_wpr2_nz.wpr2_active);
+
+        // 5. Control: failed GSP Falcon reset -> PermanentDmaQuarantined.
+        let mut regs_reset_fail = MockActiveSec2Regs {
+            gsp_reset_ok: false,
+            sec2_mailbox0: 0,
+            wpr2_hi: Ok(0),
+            sec2_cpuctl: 0,
+        };
+        let out_reset_fail = LiveGspSession::run_active_sec2_teardown(
+            &mut regs_reset_fail,
+            &unload_params,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_reset_fail.confirmed);
+        assert!(out_reset_fail.hs_unquiesced);
+
+        test_clear_sessions();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_batched_drain_resumes_at_first_unvisited_slot_past_live_entries() {
+        const EXPECTED_LEN: usize = 528;
+        const CLIENT: u32 = 0xc1d0_2701;
+
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+        // Full 32-slot table:
+        // - slots 0..4: failing pending_cleanup
+        // - slots 4..8: live entries (must NOT be double-scanned across batches)
+        // - slots 8..31: failing pending_cleanup
+        // - slot 31: reclaimable pending_cleanup
+        for idx in 0..32usize {
+            let is_live = (4..8).contains(&idx);
+            session.access_bits_owners[idx] = AccessBitsOwner {
+                handle: 0xab00_9000 + idx as u32,
+                client: CLIENT,
+                pending_cleanup: !is_live,
+            };
+        }
+
+        let mut lock_holds = 0usize;
+        let mut max_attempts_per_hold = 0usize;
+        let mut attempted_all: std::vec::Vec<u32> = std::vec::Vec::new();
+        let mut alloc_calls = 0usize;
+        let res = run_access_bits_alloc_batches(|scan_limit| {
+            lock_holds += 1;
+            let mut hold_attempts = 0usize;
+            let mut ctx = (&mut hold_attempts, &mut attempted_all, &mut alloc_calls);
+            let step = session.alloc_access_bits_owner_step(
+                CLIENT,
+                0xab00_90ff,
+                EXPECTED_LEN,
+                scan_limit,
+                &mut ctx,
+                |_, (_, _, allocs)| {
+                    **allocs += 1;
+                    Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN))
+                },
+                |_, (attempts, log, _), _, h| {
+                    **attempts += 1;
+                    log.push(h);
+                    if h == 0xab00_9000 + 31 {
+                        Ok(NvStatus::OK)
+                    } else {
+                        Ok(NvStatus(0x40))
+                    }
+                },
+            );
+            max_attempts_per_hold = max_attempts_per_hold.max(hold_attempts);
+            step
+        });
+
+        assert_eq!(res, Ok(()));
+        assert_eq!(lock_holds, 7);
+        assert_eq!(
+            max_attempts_per_hold,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS
+        );
+        assert_eq!(alloc_calls, 1);
+        assert_eq!(attempted_all.len(), 28);
+        assert_eq!(attempted_all.last(), Some(&(0xab00_9000 + 31)));
+        assert!(session.access_bits_owners[31].is_live());
+        assert_eq!(session.access_bits_owners[31].handle, 0xab00_90ff);
+        for idx in 4..8 {
+            assert!(session.access_bits_owners[idx].is_live());
+            assert_eq!(session.access_bits_owners[idx].handle, 0xab00_9000 + idx as u32);
+        }
+    }
+
+    #[test]
+    fn lost_device_suspend_teardown_skipped_permanently_quarantines_active_sessions() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::test_clear_slots();
+        const GPU_A: u32 = 0x002b_0000;
+        const GPU_B: u32 = 0x002c_0000;
+
+        // 1. Clean active native session starts unquarantined (`None`), then transitions to
+        //    `PermanentDmaQuarantined` when lost-device suspend skips teardown.
+        test_set_session(0, GPU_A, true, false);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::None as u32
+        );
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::PermanentDmaQuarantined as u32
+        );
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), -5);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_B),
+            PmQuarantineState::None as u32
+        );
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert!(pool.sessions[0].dma_retained);
+            assert!(pool.sessions[0].hs_unquiesced);
+            assert!(pool.sessions[0].pci_bus_master_disable_pending);
+        }
+
+        // 2. Calling on an unoccupied GPU ID (including 0) must not quarantine empty slots.
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_B);
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(0);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_B),
+            PmQuarantineState::None as u32
+        );
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(0),
+            PmQuarantineState::None as u32
+        );
+        test_clear_sessions();
+
+        // 3. Active GA10x slot also transitions to `PermanentDmaQuarantined`.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::ga10x::test_set_slot_state(0, GPU_A, false);
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::None as u32
+            );
+            nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::PermanentDmaQuarantined as u32
+            );
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_B),
+                PmQuarantineState::None as u32
+            );
+            crate::ga10x::test_clear_slots();
+        }
     }
 }

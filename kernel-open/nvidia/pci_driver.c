@@ -30,11 +30,13 @@ extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
+extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id);
+extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
@@ -194,6 +196,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     pci_set_drvdata(pdev, owner);
+#ifdef CONFIG_PM_SLEEP
+    /* Honor nv_rs_pmops_prepare()'s return value in pci_pm_prepare() so a
+     * failed system resume can disable direct_complete while cleanly
+     * runtime-suspended GPUs still preserve direct_complete. */
+    dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
+#endif
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
     if (error < 0)
@@ -504,6 +512,14 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
                      clean_err);
     } else {
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+        /* Quarantine any active native or GA10x GSP session before retiring the
+         * runtime worker and entering D3hot so PM resume cannot re-enable Bus
+         * Master or reuse an unvalidated firmware session. */
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+        pci_clear_master(pdev);
+        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
+            dev_warn(dev, "runtime worker did not retire during lost-GPU PM suspend\n");
+        }
     }
 
     if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE)
@@ -623,10 +639,38 @@ static int nv_rs_pm_do_resume(struct device *dev)
     }
 
     nv_rs_gpu_pm_resume_finish(gpu);
+    /* Hardware is back in D0 and PmState is active; reconcile Linux runtime PM
+     * to RPM_ACTIVE so a subsequent suspend does not direct_complete-skip a
+     * running GPU if an earlier failed resume had marked it RPM_SUSPENDED. */
+    pm_runtime_disable(dev);
+    (void)pm_runtime_set_active(dev);
+    pm_runtime_enable(dev);
     /* Notify modeset after GPU and runtime engines are restored (nv.c:4590). */
     nv_rs_modeset_notify_resume(gpu_id);
     return 0;
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int nv_rs_pmops_prepare(struct device *dev)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    void *gpu;
+
+    if (!owner)
+        return 1;
+    gpu = nv_rs_gpu_owner_state(owner);
+    /* With DPM_FLAG_SMART_PREPARE set at probe, returning 0 forces
+     * pci_pm_prepare() to disable direct_complete so a GPU whose prior system
+     * resume failed (and was marked RPM_SUSPENDED for runtime retry) still
+     * executes suspend/resume callbacks on the next suspend-to-idle cycle.
+     * Returning 1 lets pci_pm_prepare() fall through to pci_dev_keep_suspended()
+     * so cleanly runtime-suspended GPUs preserve direct_complete. */
+    if (nv_rs_gpu_pm_has_resume_failed(gpu) || nv_rs_gpu_pm_is_suspended(gpu))
+        return 0;
+    return 1;
+}
+#endif
 
 static int nv_rs_pmops_suspend(struct device *dev)
 {
@@ -776,6 +820,9 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops nv_rs_pm_ops = {
+#ifdef CONFIG_PM_SLEEP
+    .prepare         = nv_rs_pmops_prepare,
+#endif
     .suspend         = nv_rs_pmops_suspend,
     .resume          = nv_rs_pmops_resume,
     .freeze          = nv_rs_pmops_freeze,
