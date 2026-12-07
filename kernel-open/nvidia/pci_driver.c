@@ -30,6 +30,7 @@ extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id);
+extern bool nv_rs_gpu_has_quarantined_session(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -394,6 +395,8 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
     }
 
+    if (nv_rs_gpu_has_quarantined_session(gpu_id))
+        pci_clear_master(pdev);
     pci_save_state(pdev);
     pci_disable_device(pdev);
     pci_set_power_state(pdev, PCI_D3hot);
@@ -417,6 +420,13 @@ static int nv_rs_pm_do_resume(struct device *dev)
         return -EIO;
     if (decision == 0)
         return 0;
+
+    if (nv_rs_gpu_has_quarantined_session(gpu_id)) {
+        dev_err(dev,
+                "refusing PM resume for quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id);
+        return -EIO;
+    }
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
@@ -518,14 +528,17 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
+        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev));
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id);
         if (stop_err)
             dev_warn(dev, "runtime worker teardown reported error during runtime suspend (%d)\n",
                      stop_err);
         if (clean_err)
             dev_warn(dev, "diagnostic session cleanup reported error during runtime suspend (%d)\n",
                      clean_err);
+        if (nv_rs_gpu_has_quarantined_session(gpu_id))
+            pci_clear_master(pdev);
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -539,10 +552,18 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     void *gpu;
     u32 flags = 0;
+    u32 gpu_id;
     int decision, error;
 
     if (!owner)
         return 0;
+    gpu_id = nv_rs_pdev_gpu_id(pdev);
+    if (nv_rs_gpu_has_quarantined_session(gpu_id)) {
+        dev_err(dev,
+                "refusing runtime PM resume for quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id);
+        return -EIO;
+    }
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_runtime_resume(gpu, &flags);
     if (decision < 0)
