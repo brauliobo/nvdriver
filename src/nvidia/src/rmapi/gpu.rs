@@ -4969,17 +4969,7 @@ fn os_read_u32_mut(
     pages: memory::OsToken,
     off: u64,
 ) -> Result<u32, NvStatus> {
-    let mut buf = [0u8; 4];
-    let st = os.kernel_read(gpu, pages, off, &mut buf);
-    if st == status::OK {
-        return Ok(u32::from_le_bytes(buf));
-    }
-    if st == status::NOT_SUPPORTED {
-        if let Some(v) = os.kernel_read_u64(pages, off) {
-            return Ok(v as u32);
-        }
-    }
-    Err(st)
+    os.kernel_read_u32_status(gpu, pages, off)
 }
 
 enum SplitReadResult {
@@ -6372,7 +6362,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     /// Mutable-OS variant of [`Self::read_semsurf_value`] that also attempts to complete any
     /// deferred split-counter rollback (`PendingRollback`) once a transient `BUSY_RETRY` clears,
-    /// and falls back to `OsMemory::kernel_read` when `OsMemory::kernel_read_u64` is unimplemented.
+    /// using `OsMemory::kernel_read_u64_status` / `OsMemory::kernel_read_u32_status` for single
+    /// aligned volatile loads with exact status propagation.
     #[inline(never)]
     pub fn read_semsurf_value_mut(
         &mut self,
@@ -6412,17 +6403,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         pages: u64,
         off: u64,
     ) -> Result<u64, NvStatus> {
-        let mut buf = [0u8; 8];
-        let st = os.kernel_read(gpu, pages, off, &mut buf);
-        if st == status::OK {
-            return Ok(u64::from_le_bytes(buf));
-        }
-        if st == status::NOT_SUPPORTED {
-            if let Some(v) = os.kernel_read_u64(pages, off) {
-                return Ok(v);
-            }
-        }
-        Err(st)
+        os.kernel_read_u64_status(gpu, pages, off)
     }
 
     #[inline(never)]
@@ -6664,9 +6645,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         let use_64bit = semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0);
         if use_64bit {
-            return if os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes()) == status::OK
-            {
+            let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes());
+            return if st == status::OK {
                 Ok(())
+            } else if is_transient_semsurf_status(st) {
+                Err(st)
             } else {
                 Err(status::INVALID_STATE)
             };
@@ -6697,17 +6680,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     }
                 })?;
         let updated_max = val > max_sub;
-        if updated_max
-            && os.kernel_write(
+        if updated_max {
+            let st = os.kernel_write(
                 max_gpu,
                 max_pages,
                 off + SEMSURF_MAX_SUBMITTED_OFF,
                 &val.to_le_bytes(),
-            ) != status::OK
-        {
-            return Err(status::INVALID_STATE);
+            );
+            if st != status::OK {
+                return Err(if is_transient_semsurf_status(st) {
+                    st
+                } else {
+                    status::INVALID_STATE
+                });
+            }
         }
-        if os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes()) != status::OK {
+        let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes());
+        if st != status::OK {
             if updated_max {
                 let _ = os.kernel_write(
                     max_gpu,
@@ -6715,8 +6704,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     off + SEMSURF_MAX_SUBMITTED_OFF,
                     &max_sub.to_le_bytes(),
                 );
+                // `maxSubmitted` was already written; never return a retryable status without a
+                // confirmed CAS rollback or tracked `PendingRollback` entry.
+                return Err(status::INVALID_STATE);
             }
-            return Err(status::INVALID_STATE);
+            return Err(if is_transient_semsurf_status(st) {
+                st
+            } else {
+                status::INVALID_STATE
+            });
         }
         Ok(())
     }

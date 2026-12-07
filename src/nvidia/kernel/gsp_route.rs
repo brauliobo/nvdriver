@@ -3764,24 +3764,65 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            match node.classes.write_semsurf_value(
+            match classify_mm_signal_result(node.classes.write_semsurf_value(
                 &rec,
                 sem_idx,
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
-            ) {
-                Ok(()) => {}
-                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+            )) {
+                Ok(true) => {
                     crate::ga10x_events::arm(g);
-                    return Ok(false);
+                    *signaled = true;
+                    Ok(true)
                 }
-                Err(_) => return Err(ST_INVALID_STATE),
+                Ok(false) => {
+                    // Transient pre-write failure (lazy `vmap` `NO_MEMORY` or deferred split
+                    // rollback `BUSY_RETRY`/`NO_MEMORY`): retain the signal queued and retry.
+                    crate::ga10x_events::arm(g);
+                    Ok(false)
+                }
+                Err(st) => Err(st),
             }
-            crate::ga10x_events::arm(g);
-            *signaled = true;
-            Ok(true)
         }
         _ => Err(ST_INVALID_ARGUMENT),
+    }
+}
+
+/// Classifies a `SEMAPHORE_SIGNAL` (`write_semsurf_value`) outcome for `exec_mm_op`:
+/// - `Ok(())` -> `Ok(true)` (signal completed, advance FIFO)
+/// - `Err(BUSY_RETRY | NO_MEMORY)` -> `Ok(false)` (pre-write or tracked `PendingRollback`
+///   transient failure; keep queued and retry)
+/// - any other error -> `Err(ST_INVALID_STATE)` (terminal; latch failure and abort FIFO)
+#[inline]
+fn classify_mm_signal_result(res: Result<(), nv_rs_abi::NvStatus>) -> Result<bool, u32> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(st)
+            if st == nv_rs_core::rmapi::status::BUSY_RETRY
+                || st == nv_rs_core::rmapi::status::NO_MEMORY =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(ST_INVALID_STATE),
+    }
+}
+
+/// Applies one `exec_mm_op` outcome to `MEM_MAPPERS[idx]`. Returns `true` to continue pumping.
+#[inline]
+fn apply_mm_op_outcome(idx: usize, outcome: Result<bool, u32>) -> bool {
+    match outcome {
+        Ok(true) => {
+            let _ = mm_pop(idx);
+            true
+        }
+        Ok(false) => false,
+        Err(st) => {
+            // Latch the failure and abort remaining queued ops (including any following
+            // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
+            mem_mappers()[idx].failed_status = st;
+            while mm_pop(idx).is_some() {}
+            false
+        }
     }
 }
 
@@ -3800,20 +3841,9 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     while mem_mappers()[idx].q_head != 0 {
         let head_i = (mem_mappers()[idx].q_head - 1) as usize;
         let op = mm_pool()[head_i];
-        match exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled) {
-            Ok(true) => {
-                let _ = mm_pop(idx);
-            }
-            Ok(false) => {
-                break;
-            }
-            Err(st) => {
-                // Latch the failure and abort remaining queued ops (including any following
-                // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
-                mem_mappers()[idx].failed_status = st;
-                while mm_pop(idx).is_some() {}
-                break;
-            }
+        let outcome = exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled);
+        if !apply_mm_op_outcome(idx, outcome) {
+            break;
         }
     }
     flush_dirty_vas(g, &mut dirty_root);
@@ -7138,5 +7168,74 @@ mod tests {
             classify_ga10x_interleave_result(Err((ETIMEDOUT, true))),
             (SchedSyncOutcome::PartialUnknown, true)
         );
+    }
+
+    #[test]
+    fn mem_mapper_signal_retries_transient_no_memory_without_latching_error() {
+        use nv_rs_core::rmapi::status;
+
+        assert_eq!(classify_mm_signal_result(Ok(())), Ok(true));
+        assert_eq!(
+            classify_mm_signal_result(Err(status::BUSY_RETRY)),
+            Ok(false)
+        );
+        assert_eq!(classify_mm_signal_result(Err(status::NO_MEMORY)), Ok(false));
+        assert_eq!(
+            classify_mm_signal_result(Err(status::INVALID_STATE)),
+            Err(ST_INVALID_STATE)
+        );
+        assert_eq!(
+            classify_mm_signal_result(Err(status::OBJECT_NOT_FOUND)),
+            Err(ST_INVALID_STATE)
+        );
+
+        let idx = 0usize;
+        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+        mem_mappers()[idx].used = true;
+        mem_mappers()[idx].max_queue_size = 8;
+
+        let sig_op = MemMapperNode {
+            op_type: 4,
+            h_virt: 0,
+            virt_off: 42,
+            ..EMPTY_MM_NODE
+        };
+        let follow_op = MemMapperNode {
+            op_type: 4,
+            h_virt: 1,
+            virt_off: 99,
+            ..EMPTY_MM_NODE
+        };
+        assert!(mm_push(idx, sig_op));
+        assert!(mm_push(idx, follow_op));
+        assert_eq!(mem_mappers()[idx].q_len, 2);
+
+        // Transient NO_MEMORY before write keeps both the signal and following FIFO op queued
+        // without latching `failed_status`.
+        assert!(!apply_mm_op_outcome(
+            idx,
+            classify_mm_signal_result(Err(status::NO_MEMORY))
+        ));
+        assert_eq!(mem_mappers()[idx].failed_status, 0);
+        assert_eq!(mem_mappers()[idx].q_len, 2);
+
+        // Once memory pressure clears, both queued ops drain cleanly in order.
+        assert!(apply_mm_op_outcome(idx, classify_mm_signal_result(Ok(()))));
+        assert_eq!(mem_mappers()[idx].q_len, 1);
+        assert!(apply_mm_op_outcome(idx, classify_mm_signal_result(Ok(()))));
+        assert_eq!(mem_mappers()[idx].q_len, 0);
+        assert_eq!(mem_mappers()[idx].failed_status, 0);
+
+        // A terminal error (e.g. INVALID_STATE) still latches ST_INVALID_STATE and drops later ops.
+        assert!(mm_push(idx, sig_op));
+        assert!(mm_push(idx, follow_op));
+        assert!(!apply_mm_op_outcome(
+            idx,
+            classify_mm_signal_result(Err(status::INVALID_STATE))
+        ));
+        assert_eq!(mem_mappers()[idx].failed_status, ST_INVALID_STATE);
+        assert_eq!(mem_mappers()[idx].q_len, 0);
+
+        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
     }
 }

@@ -2002,6 +2002,8 @@ u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
+u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64 *val_out);
+u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
 void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
@@ -5156,7 +5158,7 @@ out_put:
     return rc;
 }
 
-u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out)
+u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64 *val_out)
 {
     struct nv_rs_rmapi_alloc *alloc;
     u64 total;
@@ -5167,19 +5169,76 @@ u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc) {
+        rc = NV_RS_STATUS_OBJECT_NOT_FOUND;
+    } else if (alloc->external_dma) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 8 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (alloc->pending_dma_unmaps > 0) {
+            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
             rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
-            if (!rc)
+            if (!rc) {
+                struct nv_rs_dma_sync_ctx sync_ctx = {
+                    .offset = offset,
+                    .length = 8,
+                    .gpu_id = gpu_id,
+                    .filter_gpu = gpu_id != 0,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
                 *val_out = READ_ONCE(*(volatile u64 *)((u8 *)alloc->kernel + offset));
+            }
         }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
+}
+
+u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32 *val_out)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 total;
+    u32 rc = 0;
+
+    if (!val_out || (offset & 3))
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc) {
+        rc = NV_RS_STATUS_OBJECT_NOT_FOUND;
+    } else if (alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        total = alloc->count << PAGE_SHIFT;
+        if (offset > total || 4 > total - offset) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (alloc->pending_dma_unmaps > 0) {
+            rc = NV_RS_STATUS_BUSY_RETRY;
+        } else {
+            rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
+            if (!rc) {
+                struct nv_rs_dma_sync_ctx sync_ctx = {
+                    .offset = offset,
+                    .length = 4,
+                    .gpu_id = gpu_id,
+                    .filter_gpu = gpu_id != 0,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                *val_out = READ_ONCE(*(volatile u32 *)((u8 *)alloc->kernel + offset));
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out)
+{
+    return nv_rs_rmapi_os_kernel_read_u64_status(0, token, offset, val_out);
 }
 
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address)

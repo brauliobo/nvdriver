@@ -2289,6 +2289,42 @@ pub trait OsMemory {
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
         None
     }
+    /// Reads an 8-byte little-endian value from an 8-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 64-bit load, preserving exact [`NvStatus`] error reporting (such as
+    /// `NO_MEMORY` on lazy `vmap` failure, `BUSY_RETRY`, `INVALID_ARGUMENT`, `OBJECT_NOT_FOUND`).
+    fn kernel_read_u64_status(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u64, NvStatus> {
+        if (offset & 7) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.kernel_read_u64(pages, offset)
+            .ok_or(status::NOT_SUPPORTED)
+    }
+    /// Reads a 4-byte little-endian value from a 4-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 32-bit load, preserving exact [`NvStatus`] error reporting.
+    fn kernel_read_u32_status(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u32, NvStatus> {
+        if (offset & 3) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.kernel_read_u64(pages, offset & !7)
+            .map(|v| {
+                if (offset & 4) == 0 {
+                    v as u32
+                } else {
+                    (v >> 32) as u32
+                }
+            })
+            .ok_or(status::NOT_SUPPORTED)
+    }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
     fn kernel_map_register(
         &mut self,

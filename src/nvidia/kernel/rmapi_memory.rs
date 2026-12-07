@@ -110,6 +110,18 @@ unsafe extern "C" {
         phys_out: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, val_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_read_u64_status(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        val_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_read_u32_status(
+        gpu_id: u32,
+        token: u64,
+        offset: u64,
+        val_out: *mut u32,
+    ) -> u32;
     fn nv_rs_rmapi_os_kernel_unmap_io(address: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_pascal_userd(
@@ -620,6 +632,32 @@ impl OsMemory for KernelOs {
             Some(val)
         } else {
             None
+        }
+    }
+    fn kernel_read_u64_status(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut val = 0u64;
+        // SAFETY: `val` is a live local; caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_kernel_read_u64_status(gpu, pages, offset, &mut val) } {
+            0 => Ok(val),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_read_u32_status(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u32, NvStatus> {
+        let mut val = 0u32;
+        // SAFETY: `val` is a live local; caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_kernel_read_u32_status(gpu, pages, offset, &mut val) } {
+            0 => Ok(val),
+            error => Err(NvStatus(error)),
         }
     }
     fn kernel_map_register(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
