@@ -916,6 +916,15 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_retain(token: u64) -> *mut c_void {
     ledger.retain_live(slots.as_mut_slice(), token) as *mut c_void
 }
 
+/// Retains an allocation by `token` whether or not its RM object has already marked it `freed`
+/// (`AllocLedger::retain_any`); dropped with `nv_rs_alloc_reg_put_ptr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_retain_any(token: u64) -> *mut c_void {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.retain_any(slots.as_mut_slice(), token) as *mut c_void
+}
+
 /// A use of the allocation at `alloc_ptr`, freed by its RM object or not, for the pinned range (class 0x71) that was
 /// pinned through a user mapping of it (`AllocLedger::retain_ptr`); dropped with `nv_rs_alloc_reg_put_ptr`.
 #[unsafe(no_mangle)]

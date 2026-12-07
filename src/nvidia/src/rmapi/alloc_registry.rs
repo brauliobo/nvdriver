@@ -587,6 +587,23 @@ impl AllocLedger {
         }
     }
 
+    /// Retains a reference on an allocation by `token` whether or not its RM object has already
+    /// marked it `freed`, so unlocked per-device DMA unmap during GPU removal cannot race final
+    /// record teardown while another holder still pins the allocation.
+    /// Returns its C pointer on success, or `0` if absent or refcount saturated.
+    pub fn retain_any(&self, slots: &mut [Option<AllocRecord>], token: u64) -> usize {
+        match Self::slot_of(token).and_then(|i| slots.get_mut(i)) {
+            Some(Some(rec)) if rec.token == token => {
+                let Some(next) = rec.users.checked_add(1) else {
+                    return 0;
+                };
+                rec.users = next;
+                rec.ptr
+            }
+            _ => 0,
+        }
+    }
+
     /// Retains a use of the allocation whose C pointer is `ptr`, freed by its RM object or not, for a range of user
     /// memory pinned (class 0x71) through a user mapping of it: the pinned record keeps the allocation, and with it
     /// the pages' cache attribute and their place outside the page pool, until the record is destroyed
@@ -1540,6 +1557,49 @@ mod tests {
         ledger.release_charge(charge, true);
         assert_eq!(ledger.total_pages(), 0);
         assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn retain_any_keeps_freed_but_retained_record_alive_until_last_put() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+
+        // 1. Live allocation with RM ref (users=1) plus a file-mapping ref (users=2).
+        let tok = ledger.insert(&mut slots, 0x2000, 8, 8, 0, false).unwrap();
+        assert_eq!(ledger.retain_live(&mut slots, tok), 0x2000);
+
+        // 2. RM object frees the token: record is now freed=true, users=1.
+        assert_eq!(
+            ledger.mark_freed_and_put(&mut slots, tok),
+            ReleaseResult {
+                ptr: 0x2000,
+                destroy: false,
+                charge: 0,
+            }
+        );
+        assert_eq!(ledger.find_live(&slots, tok), 0);
+        assert_eq!(ledger.retain_live(&mut slots, tok), 0);
+
+        // 3. GPU-removal DMA unmap retains the freed-but-retained record via `retain_any` (users=2).
+        assert_eq!(ledger.retain_any(&mut slots, tok), 0x2000);
+
+        // 4. File mapping closes concurrently: `put_ptr` drops users 2 -> 1 and must NOT destroy!
+        assert!(ledger.put_ptr(&mut slots, 0x2000).is_none());
+        assert_eq!(ledger.total_pages(), 8);
+
+        // 5. Refcount saturation is rejected safely without wrapping.
+        slots[0].as_mut().unwrap().users = u32::MAX;
+        assert_eq!(ledger.retain_any(&mut slots, tok), 0);
+        slots[0].as_mut().unwrap().users = 1;
+
+        // 6. Unlocked DMA unmap finishes and releases its ref: users 1 -> 0 destroys the record.
+        let charge = ledger
+            .put_ptr(&mut slots, 0x2000)
+            .expect("last reference must destroy the freed record");
+        assert_eq!(charge, 8);
+        assert_eq!(ledger.retain_any(&mut slots, tok), 0);
+        ledger.release_charge(charge, false);
+        assert_eq!(ledger.total_pages(), 0);
     }
 
     /// CodeRabbit on #388: a range pinned (class 0x71) through a user mapping of an allocation holds a use of it, so

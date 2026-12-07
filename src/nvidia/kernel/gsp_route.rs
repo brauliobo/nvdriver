@@ -3698,9 +3698,12 @@ fn exec_mm_op(
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
                 Ok(v) => v,
-                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
-                    // Transient read contention or deferred split rollback during pending DMA
-                    // unmap: retain the wait queued and retry once the unmap/contention clears.
+                Err(st)
+                    if st == nv_rs_core::rmapi::status::BUSY_RETRY
+                        || st == nv_rs_core::rmapi::status::NO_MEMORY =>
+                {
+                    // Transient read contention, lazy `vmap` memory pressure, or deferred split
+                    // rollback during pending DMA unmap: retain the wait queued and retry later.
                     crate::ga10x_events::arm(g);
                     return Ok(false);
                 }
@@ -3725,7 +3728,10 @@ fn exec_mm_op(
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 ) {
                     Ok(re_cur) => cur = re_cur,
-                    Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    Err(st)
+                        if st == nv_rs_core::rmapi::status::BUSY_RETRY
+                            || st == nv_rs_core::rmapi::status::NO_MEMORY =>
+                    {
                         // Keep the lowered threshold and retain the wait queued for retry.
                         crate::ga10x_events::arm(g);
                         return Ok(false);

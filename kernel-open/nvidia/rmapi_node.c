@@ -711,6 +711,7 @@ bool nv_rs_alloc_reg_charge_shared(u64 pages, u64 pool_pages, u64 total_max, u64
 void nv_rs_alloc_reg_uncharge_shared(u64 pages);
 void *nv_rs_alloc_reg_find(u64 token);
 void *nv_rs_alloc_reg_retain(u64 token);
+void *nv_rs_alloc_reg_retain_any(u64 token);
 bool nv_rs_alloc_reg_retain_ptr(void *alloc_ptr);
 /* The cache type of a range pinned for class 0x71 (PinnedRangeCache in src/nvidia/src/rmapi/alloc_registry.rs):
  * NV_MEMORY_* 0, 1 or 2, or NV_RS_PINNED_RANGE_REFUSED. */
@@ -2305,10 +2306,12 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge);
 
 /* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
- * tears down the device's DMA context on removal. Holds a live allocation
- * reference and increments `alloc->pending_dma_unmaps` across the unlocked
- * `dma_unmap_*` so neither bare CPU atomic CAS nor final alloc teardown can
- * race a bounced SWIOTLB copy-back. */
+ * tears down the device's DMA context on removal. Retains the allocation by
+ * token whether or not its RM object has already marked it `freed` so final
+ * teardown (`nv_rs_rmapi_alloc_destroy`) cannot free/pool pages while an
+ * unlocked SWIOTLB-bounced `dma_unmap_*` copies back into them; also raises
+ * `alloc->pending_dma_unmaps` for live records so bare CPU atomic CAS waits
+ * until the unmap completes. */
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
     struct nv_rs_rmapi_dma_map *dm;
@@ -2316,12 +2319,15 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
         return;
     for (;;) {
         struct nv_rs_rmapi_alloc *alloc = NULL;
+        bool tracked_live = false;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         dm = nv_rs_dma_reg_pop_for_dev(dev);
         if (dm) {
-            alloc = nv_rs_alloc_reg_retain(dm->alloc_token);
-            if (alloc)
+            alloc = nv_rs_alloc_reg_retain_any(dm->alloc_token);
+            if (alloc && nv_rs_alloc_reg_find(dm->alloc_token) == alloc) {
                 alloc->pending_dma_unmaps++;
+                tracked_live = true;
+            }
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (!dm)
@@ -2331,7 +2337,7 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             u64 charge = 0;
             bool destroy;
             mutex_lock(&nv_rs_rmapi_alloc_lock);
-            if (alloc->pending_dma_unmaps > 0)
+            if (tracked_live && alloc->pending_dma_unmaps > 0)
                 alloc->pending_dma_unmaps--;
             destroy = nv_rs_alloc_reg_put_ptr(alloc, &charge);
             mutex_unlock(&nv_rs_rmapi_alloc_lock);

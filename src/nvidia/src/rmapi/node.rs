@@ -4938,7 +4938,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let cur = match self.classes.read_semsurf_value_mut(&rec, index, os) {
                     Ok(v) => v,
-                    Err(st) if st == status::BUSY_RETRY => return status::BUSY_RETRY,
+                    Err(st) if st == status::BUSY_RETRY || st == status::NO_MEMORY => return st,
                     Err(_) => return status::INVALID_STATE,
                 };
                 if cur >= wait_val {
@@ -4950,6 +4950,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             return if st == status::NOT_SUPPORTED
                                 || st == status::INSUFFICIENT_RESOURCES
                                 || st == status::BUSY_RETRY
+                                || st == status::NO_MEMORY
                             {
                                 st
                             } else {
