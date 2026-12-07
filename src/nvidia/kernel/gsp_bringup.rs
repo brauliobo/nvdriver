@@ -1422,6 +1422,15 @@ impl LiveGspSession {
 
     #[inline(never)]
     fn teardown_inner(&mut self, notify_rmapi_node: bool) {
+        self.teardown_inner_with_bus_master_policy(notify_rmapi_node, true);
+    }
+
+    #[inline(never)]
+    fn teardown_inner_with_bus_master_policy(
+        &mut self,
+        notify_rmapi_node: bool,
+        allow_bus_master_for_fallback: bool,
+    ) {
         let mut active_sec2_teardown_attempted = false;
         let mut active_sec2_teardown_ok = false;
         if self.active && !self.pci.is_null() && !self.workspace.is_null() && !self.hs_unquiesced {
@@ -1593,7 +1602,10 @@ impl LiveGspSession {
                 let outcome = Self::run_fallback_engine_teardown(
                     &mut host,
                     unload_params.as_ref(),
-                    || unsafe { nv_rs_pci_bus_master(pci, true) == 0 },
+                    || {
+                        allow_bus_master_for_fallback
+                            && unsafe { nv_rs_pci_bus_master(pci, true) == 0 }
+                    },
                     |h| {
                         if let Some(dma) = dma_opt.as_deref_mut() {
                             run_fwsec_sb_ga102(pci, dma, h).map_err(|e| e.unquiesced)
@@ -1841,12 +1853,21 @@ impl GspSessionPool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
 
-    /// Returns `true` when `gpu_id` holds any native session slot quarantined with
-    /// `hs_unquiesced || dma_retained`.
-    fn has_quarantined_native(&self, gpu_id: u32) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| (s.hs_unquiesced || s.dma_retained) && s.gpu_id == gpu_id)
+    /// Returns `(has_hs_unquiesced, has_dma_retained)` across native session slots for `gpu_id`.
+    fn native_quarantine_flags(&self, gpu_id: u32) -> (bool, bool) {
+        let mut hs_unquiesced = false;
+        let mut dma_retained = false;
+        for s in self.sessions.iter() {
+            if s.gpu_id == gpu_id {
+                if s.hs_unquiesced {
+                    hs_unquiesced = true;
+                }
+                if s.dma_retained {
+                    dma_retained = true;
+                }
+            }
+        }
+        (hs_unquiesced, dma_retained)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2413,26 +2434,116 @@ pub fn gpu_has_dma_retained(gpu_id: u32) -> bool {
     }
 }
 
-/// Returns `true` when `gpu_id` has a quarantined GSP-RM session — either a native
-/// `GSP_SESSIONS` slot with `hs_unquiesced || dma_retained` or a `QUARANTINED` GA10x
-/// slot — so PM resume and runtime-resume paths refuse to re-enable PCI bus mastering.
+/// PM resume quarantine classification for a GPU (`nv_rs_gpu_pm_quarantine_state`).
+///
+/// - `0` (`None`): clean, or GA10x HBM-only baseline restoration quarantine
+///   (`dma_leaked == false`, Falcon DMA already quiesced and released) — allow normal PM
+///   resume so GA10x boot can retry HBM baseline restoration on the same verified device.
+/// - `1` (`RetryableNativeRetained`): one or more native sessions have
+///   `dma_retained && !hs_unquiesced` and NO permanent DMA quarantine exists — PM resume
+///   must restore BAR0 MMIO with PCI Bus Master kept disabled, retry retained cleanup via
+///   [`nv_rs_gpu_pm_retry_retained_cleanup`], and enable bus mastering only if cleanup
+///   clears quarantine.
+/// - `2` (`PermanentDmaQuarantined`): native `hs_unquiesced` OR GA10x `QUARANTINED` with
+///   `dma_leaked == true` — hard refusal (`-EIO`) before D0 / `pci_enable_device_mem` /
+///   `pci_set_master`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PmQuarantineState {
+    None = 0,
+    RetryableNativeRetained = 1,
+    PermanentDmaQuarantined = 2,
+}
+
+#[inline]
+const fn classify_pm_quarantine_state(
+    native_hs_unquiesced: bool,
+    native_dma_retained: bool,
+    ga10x_dma_leaked: bool,
+) -> PmQuarantineState {
+    if native_hs_unquiesced || ga10x_dma_leaked {
+        PmQuarantineState::PermanentDmaQuarantined
+    } else if native_dma_retained {
+        PmQuarantineState::RetryableNativeRetained
+    } else {
+        PmQuarantineState::None
+    }
+}
+
+pub(crate) fn pm_quarantine_state(gpu_id: u32) -> PmQuarantineState {
+    let (native_hs_unquiesced, native_dma_retained) = {
+        let _guard = GspSessionsGuard::acquire();
+        unsafe { (*ptr::addr_of!(GSP_SESSIONS)).native_quarantine_flags(gpu_id) }
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    let ga10x_dma_leaked = crate::ga10x::has_dma_quarantined_slot_for(gpu_id);
+    #[cfg(nv_rs_edu_guest)]
+    let ga10x_dma_leaked = false;
+    classify_pm_quarantine_state(native_hs_unquiesced, native_dma_retained, ga10x_dma_leaked)
+}
+
+/// Returns the PM quarantine classification for `gpu_id`:
+/// `0` = none (or HBM-only GA10x quarantine with DMA already quiesced),
+/// `1` = retryable native `dma_retained && !hs_unquiesced`,
+/// `2` = permanent DMA quarantine (`hs_unquiesced` or GA10x `dma_leaked`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
+    pm_quarantine_state(gpu_id) as u32
+}
+
+/// Returns `true` when `gpu_id` has any DMA-affecting quarantined GSP-RM session
+/// (`RetryableNativeRetained` or `PermanentDmaQuarantined`), excluding HBM-only GA10x
+/// quarantine (`dma_leaked == false`).
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_has_quarantined_session(gpu_id: u32) -> bool {
-    let native = {
-        let _guard = GspSessionsGuard::acquire();
-        unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_quarantined_native(gpu_id) }
-    };
-    if native {
-        return true;
+    pm_quarantine_state(gpu_id) != PmQuarantineState::None
+}
+
+#[inline(never)]
+fn retry_retained_native_cleanup_locked(gpu_id: u32) -> Result<(), i32> {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let mut still_quarantined = false;
+    for session in pool.sessions.iter_mut() {
+        if session.gpu_id != gpu_id {
+            continue;
+        }
+        if session.hs_unquiesced {
+            still_quarantined = true;
+            continue;
+        }
+        if session.dma_retained && !session.active && !session.booting {
+            session.teardown_inner_with_bus_master_policy(false, false);
+            if session.dma_retained || session.hs_unquiesced {
+                still_quarantined = true;
+            }
+        }
     }
+    if still_quarantined { Err(-5) } else { Ok(()) }
+}
+
+/// Retries safe teardown for transiently retained native GSP sessions
+/// (`dma_retained && !hs_unquiesced`) during PM / runtime-PM resume while PCI Bus Master
+/// remains disabled (`allow_bus_master_for_fallback = false`).
+///
+/// Lock order: `NodeLockGuard` -> `GspSessionsGuard` (matching `teardown_gsp_rm_checked`).
+/// Returns `0` only if retained native cleanup cleared all retained slots and no permanent
+/// DMA quarantine exists; otherwise returns `-5` (`-EIO`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
-    {
-        crate::ga10x::has_quarantined_slot_for(gpu_id)
+    let _node_guard = NodeLockGuard::acquire();
+    if pm_quarantine_state(gpu_id) == PmQuarantineState::PermanentDmaQuarantined {
+        return -5;
     }
-    #[cfg(nv_rs_edu_guest)]
-    {
-        false
+    let res = retry_retained_native_cleanup_locked(gpu_id);
+    if res.is_ok() && pm_quarantine_state(gpu_id) == PmQuarantineState::None {
+        0
+    } else {
+        -5
     }
 }
 
@@ -2679,40 +2790,75 @@ fn sysmem_rm_control_with_copyback(
     Ok((st, copied_back))
 }
 
+/// Result status of decoding a `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`) reply.
+///
+/// Distinguishes a firmware-reported status (outer nonzero `rpc_st` or embedded
+/// `RmAllocHeader::status`) from a malformed/truncated copyback after an outer-OK RPC,
+/// where the firmware object may already exist — both can carry `NvStatus(0x40)`
+/// (`NV_ERR_INVALID_STATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RmAllocReplyStatus {
+    /// Confirmed status reported by firmware (no compensating `FREE` needed when non-OK).
+    FirmwareStatus(NvStatus),
+    /// Outer RPC returned `NvStatus::OK`, but the reply header was truncated or declared
+    /// more parameter bytes than present while carrying embedded `OK` status.
+    MalformedCopyback(NvStatus),
+}
+
+impl RmAllocReplyStatus {
+    #[inline]
+    const fn status(self) -> NvStatus {
+        match self {
+            Self::FirmwareStatus(st) | Self::MalformedCopyback(st) => st,
+        }
+    }
+}
+
 /// Decodes an R580 `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`) reply payload:
-/// - Preserves any nonzero outer `rpc_st`.
+/// - Preserves any nonzero outer `rpc_st` as [`RmAllocReplyStatus::FirmwareStatus`].
 /// - When `rpc_st == NvStatus::OK`, promotes the embedded `RmAllocHeader::status` at
-///   offset `0x10`, failing closed with `NvStatus(0x40)` (`NV_ERR_INVALID_STATE`) if the
-///   reply is too short to contain the 32-byte header (or truncated parameter body with OK status).
+///   offset `0x10` as [`RmAllocReplyStatus::FirmwareStatus`], or fails closed with
+///   [`RmAllocReplyStatus::MalformedCopyback`]`(NvStatus(0x40))` if the reply is too short
+///   to contain the 32-byte header or declares more parameter bytes than present with
+///   embedded `OK` status.
 /// - Copies output parameters back into `params` when a complete header+body is present.
 #[inline]
-fn decode_rm_alloc_reply(rpc_st: NvStatus, rx: &[u8], params: &mut [u8]) -> (NvStatus, usize) {
-    let mut st = rpc_st;
-    let mut copied = 0usize;
+fn decode_rm_alloc_reply(
+    rpc_st: NvStatus,
+    rx: &[u8],
+    params: &mut [u8],
+) -> (RmAllocReplyStatus, usize) {
     if rx.len() >= RM_ALLOC_HEADER_BYTES {
         match RmAllocHeader::decode(rx) {
             Ok((out_hdr, out_params)) => {
-                if st == NvStatus::OK {
-                    st = NvStatus(out_hdr.status);
-                }
-                copied = out_params.len().min(params.len());
+                let st = if rpc_st != NvStatus::OK {
+                    rpc_st
+                } else {
+                    NvStatus(out_hdr.status)
+                };
+                let copied = out_params.len().min(params.len());
                 copy_bytes_novec(&mut params[..copied], &out_params[..copied]);
+                (RmAllocReplyStatus::FirmwareStatus(st), copied)
             }
             Err(_) => {
-                if st == NvStatus::OK {
+                if rpc_st != NvStatus::OK {
+                    (RmAllocReplyStatus::FirmwareStatus(rpc_st), 0)
+                } else {
                     let embedded = NvStatus(rd_u32_le(rx, 0x10));
-                    st = if embedded != NvStatus::OK {
-                        embedded
+                    let status = if embedded != NvStatus::OK {
+                        RmAllocReplyStatus::FirmwareStatus(embedded)
                     } else {
-                        NvStatus(0x40)
+                        RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40))
                     };
+                    (status, 0)
                 }
             }
         }
-    } else if st == NvStatus::OK {
-        st = NvStatus(0x40);
+    } else if rpc_st != NvStatus::OK {
+        (RmAllocReplyStatus::FirmwareStatus(rpc_st), 0)
+    } else {
+        (RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)
     }
-    (st, copied)
 }
 
 /// Decodes an R580 `FREE` (`rpc_free_v03_00`, 16 bytes) reply payload:
@@ -2758,7 +2904,7 @@ fn sysmem_rm_alloc_with_copyback(
     object: u32,
     class: u32,
     params: &mut [u8],
-) -> Result<(NvStatus, usize), NvStatus> {
+) -> Result<(RmAllocReplyStatus, usize), NvStatus> {
     if session.hs_unquiesced || host.unquiesced {
         session.latch_unquiesced();
         return Err(NvStatus(0x40));
@@ -2984,6 +3130,53 @@ const NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES: usize = 528;
 static mut ACCESS_BITS_DUMP_SCRATCH: [u8; NVC763_ACCESS_BIT_DUMP_BYTES] =
     [0u8; NVC763_ACCESS_BIT_DUMP_BYTES];
 
+/// Settles the outcome of a `GSP_RM_ALLOC` for `access_bits_buf_alloc`, returning
+/// `(result, clear_owner)`:
+/// - Confirmed firmware rejections (`FirmwareStatus(st)` with `st != OK`, including `0x40`)
+///   skip `free_fn` and clear the owner entry (`clear_owner = true`).
+/// - Unconfirmed outcomes (`MalformedCopyback`, incomplete copyback after `OK`, or RPC
+///   timeout `0x65`) run compensating `free_fn` when `!hs_unquiesced`, clear the owner entry
+///   ONLY if `free_fn` confirms `Ok(NvStatus::OK)` (retaining owner tracking otherwise), and
+///   always return the original error status.
+#[cfg(any(all(not(test), not(nv_rs_edu_guest)), test))]
+fn settle_access_bits_buf_alloc(
+    alloc_res: Result<(RmAllocReplyStatus, usize), NvStatus>,
+    expected_params_len: usize,
+    hs_unquiesced: bool,
+    free_fn: impl FnOnce() -> Result<NvStatus, (NvStatus, bool)>,
+) -> (Result<(), NvStatus>, bool) {
+    let attempt_compensating_free = || {
+        if !hs_unquiesced {
+            matches!(free_fn(), Ok(NvStatus::OK))
+        } else {
+            false
+        }
+    };
+    match alloc_res {
+        Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), copied_back)) => {
+            if copied_back < expected_params_len {
+                let clear_owner = attempt_compensating_free();
+                (Err(NvStatus(0x40)), clear_owner)
+            } else {
+                (Ok(()), false)
+            }
+        }
+        Ok((RmAllocReplyStatus::FirmwareStatus(st), _)) => (Err(st), true),
+        Ok((RmAllocReplyStatus::MalformedCopyback(st), _)) => {
+            let clear_owner = attempt_compensating_free();
+            (Err(st), clear_owner)
+        }
+        Err(st) => {
+            let clear_owner = if st == NvStatus(0x65) {
+                attempt_compensating_free()
+            } else {
+                true
+            };
+            (Err(st), clear_owner)
+        }
+    }
+}
+
 /// Allocates a real GSP-RM `0xc763`/`0xc863` `MMU_VIDMEM_ACCESS_BIT_BUFFER` object under
 /// the live GSP session for `gpu_id`. Caller must NOT hold `nv_rs_uvm_lock`.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
@@ -3034,33 +3227,22 @@ pub(crate) fn access_bits_buf_alloc(
     if host.unquiesced {
         session.latch_unquiesced();
     }
-    let (st, copied_back) = match res {
-        Ok(res) => res,
-        Err(st) => {
-            if st == NvStatus(0x65) && !session.hs_unquiesced && !host.unquiesced {
-                let _ = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
-                if host.unquiesced {
-                    session.latch_unquiesced();
-                }
-            }
-            session.access_bits_owners[owner_slot] = (0, 0);
-            return Err(st);
-        }
-    };
-    if st != NvStatus::OK {
-        session.access_bits_owners[owner_slot] = (0, 0);
-        return Err(st);
-    }
-    if copied_back < NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES {
-        if !session.hs_unquiesced && !host.unquiesced {
-            let _ = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
+    let (alloc_outcome, clear_owner) = settle_access_bits_buf_alloc(
+        res,
+        NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES,
+        session.hs_unquiesced || host.unquiesced,
+        || {
+            let free_res = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
             if host.unquiesced {
                 session.latch_unquiesced();
             }
-        }
+            free_res
+        },
+    );
+    if clear_owner {
         session.access_bits_owners[owner_slot] = (0, 0);
-        return Err(NV_ERR_INVALID_STATE);
     }
+    alloc_outcome?;
     if let Some(d) = dirty_out {
         *d = alloc_params[0] != 0;
     }
@@ -3348,6 +3530,10 @@ pub(crate) fn teardown_diagnostic_gsp_rm(gpu_id: u32) {
 /// Runs GA10x suspend cleanup for `gpu_id` and returns `true` whenever a GA10x slot still
 /// remains for `gpu_id` after `end_fn` completes (including a pre-existing `QUARANTINED` slot),
 /// independently of whether `end_fn` found an `ACTIVE` slot.
+///
+/// Calls `forget_fn(gpu_id)` ONLY when a GA10x session actually ended (`Clean`) or remains
+/// quarantined/present (`Quarantined` or `slot_remains`), leaving host-managed RMAPI objects
+/// and address-space records untouched when `end_fn` reports `Absent` and no slot remains.
 #[cfg(not(nv_rs_edu_guest))]
 fn finish_ga10x_suspend_cleanup(
     gpu_id: u32,
@@ -3358,7 +3544,11 @@ fn finish_ga10x_suspend_cleanup(
 ) -> bool {
     let outcome = end_fn(gpu_id);
     let slot_remains = has_slot_fn(gpu_id);
-    if outcome == crate::ga10x::Ga10xEndOutcome::Quarantined || !slot_remains {
+    if matches!(
+        outcome,
+        crate::ga10x::Ga10xEndOutcome::Clean | crate::ga10x::Ga10xEndOutcome::Quarantined
+    ) || slot_remains
+    {
         forget_fn(gpu_id);
     }
     if !slot_remains {
@@ -4253,7 +4443,7 @@ fn forward_r620_channel_alloc_580(
             let st = sysmem_rm_alloc_with_copyback(
                 session, host, ws, client, parent, object, class, v580,
             )
-            .map(|(s, _)| s)
+            .map(|(s, _)| s.status())
             .unwrap_or_else(|e| e);
             if st == NvStatus::OK {
                 let _ = nv_rs_core::rmapi::r620_translate::channel_alloc_580_cid_to_r620(
@@ -4495,7 +4685,7 @@ pub fn forward_escape(
                         sysmem_rm_alloc_with_copyback(
                             session, &mut host, ws, client, parent, object, class, params,
                         )
-                        .map(|(s, _)| s)
+                        .map(|(s, _)| s.status())
                         .unwrap_or_else(|e| e)
                     };
                     #[cfg(not(nv_rs_edu_guest))]
@@ -8421,44 +8611,65 @@ mod tests {
         wr_u32_le(&mut alloc_rx, 0x14, 4);
         wr_u32_le(&mut alloc_rx, RM_ALLOC_HEADER_BYTES, 0x1122_3344);
 
-        // Outer OK + embedded error -> promotes embedded error.
+        // Outer OK + embedded error -> promotes embedded error as FirmwareStatus.
         let mut params = [0u8; 4];
         let (st, copied) = decode_rm_alloc_reply(NvStatus::OK, &alloc_rx, &mut params);
-        assert_eq!(st, NvStatus::INVALID_ARGUMENT);
+        assert_eq!(
+            st,
+            RmAllocReplyStatus::FirmwareStatus(NvStatus::INVALID_ARGUMENT)
+        );
         assert_eq!(copied, 4);
 
-        // Outer error + embedded OK -> preserves outer error.
+        // Outer OK + explicit embedded 0x40 (NV_ERR_INVALID_STATE) -> FirmwareStatus(0x40),
+        // distinct from MalformedCopyback(0x40).
+        wr_u32_le(&mut alloc_rx, 0x10, NvStatus(0x40).0);
+        let (st_fw_40, copied_fw_40) = decode_rm_alloc_reply(NvStatus::OK, &alloc_rx, &mut params);
+        assert_eq!(st_fw_40, RmAllocReplyStatus::FirmwareStatus(NvStatus(0x40)));
+        assert_eq!(copied_fw_40, 4);
+
+        // Outer error (0x65 or 0x40) + embedded OK -> preserves outer error as FirmwareStatus.
         wr_u32_le(&mut alloc_rx, 0x10, NvStatus::OK.0);
         let mut params2 = [0u8; 4];
         let (st2, copied2) = decode_rm_alloc_reply(NvStatus(0x65), &alloc_rx, &mut params2);
-        assert_eq!(st2, NvStatus(0x65));
+        assert_eq!(st2, RmAllocReplyStatus::FirmwareStatus(NvStatus(0x65)));
         assert_eq!(copied2, 4);
+        let (st2_40, _) = decode_rm_alloc_reply(NvStatus(0x40), &alloc_rx, &mut params2);
+        assert_eq!(st2_40, RmAllocReplyStatus::FirmwareStatus(NvStatus(0x40)));
 
-        // Outer OK + complete valid reply with embedded OK -> OK and copyback.
+        // Outer OK + complete valid reply with embedded OK -> FirmwareStatus(OK) and copyback.
         let mut params3 = [0u8; 4];
         let (st3, copied3) = decode_rm_alloc_reply(NvStatus::OK, &alloc_rx, &mut params3);
-        assert_eq!(st3, NvStatus::OK);
+        assert_eq!(st3, RmAllocReplyStatus::FirmwareStatus(NvStatus::OK));
         assert_eq!(copied3, 4);
         assert_eq!(u32::from_le_bytes(params3), 0x1122_3344);
 
-        // Outer OK + truncated header (< RM_ALLOC_HEADER_BYTES) -> fail closed NV_ERR_INVALID_STATE.
+        // Outer OK + truncated header (< RM_ALLOC_HEADER_BYTES) -> MalformedCopyback(0x40).
         let mut params4 = [0u8; 4];
         let (st4, copied4) =
             decode_rm_alloc_reply(NvStatus::OK, &alloc_rx[..RM_ALLOC_HEADER_BYTES - 1], &mut params4);
-        assert_eq!(st4, NvStatus(0x40));
+        assert_eq!(st4, RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)));
         assert_eq!(copied4, 0);
 
         // Outer OK + header-only reply with params_size=4:
-        // - embedded OK fails closed as truncated body;
-        // - embedded nonzero error still surfaces the firmware error.
+        // - embedded OK fails closed as MalformedCopyback(0x40) (firmware may have created object);
+        // - embedded nonzero error still surfaces FirmwareStatus(error).
         let (st5, copied5) =
             decode_rm_alloc_reply(NvStatus::OK, &alloc_rx[..RM_ALLOC_HEADER_BYTES], &mut params4);
-        assert_eq!(st5, NvStatus(0x40));
+        assert_eq!(st5, RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)));
         assert_eq!(copied5, 0);
+        // Also when reply fills expected length (header + 4B) but declares params_size > 4:
+        wr_u32_le(&mut alloc_rx, 0x14, 16);
+        let (st5b, copied5b) = decode_rm_alloc_reply(NvStatus::OK, &alloc_rx, &mut params4);
+        assert_eq!(st5b, RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)));
+        assert_eq!(copied5b, 0);
+        wr_u32_le(&mut alloc_rx, 0x14, 4);
         wr_u32_le(&mut alloc_rx, 0x10, NvStatus::NOT_SUPPORTED.0);
         let (st6, copied6) =
             decode_rm_alloc_reply(NvStatus::OK, &alloc_rx[..RM_ALLOC_HEADER_BYTES], &mut params4);
-        assert_eq!(st6, NvStatus::NOT_SUPPORTED);
+        assert_eq!(
+            st6,
+            RmAllocReplyStatus::FirmwareStatus(NvStatus::NOT_SUPPORTED)
+        );
         assert_eq!(copied6, 0);
 
         // --- FREE (FreePayload, 16 bytes, embedded status at +0x0c) ---
@@ -8499,7 +8710,134 @@ mod tests {
     }
 
     #[test]
-    fn gpu_has_quarantined_session_detects_native_and_ga10x_quarantine() {
+    fn access_bits_buf_alloc_settlement_frees_on_malformed_copyback_and_skips_on_firmware_rejection()
+    {
+        const EXPECTED_LEN: usize = 528;
+
+        // 1. Complete FirmwareStatus(OK) -> Ok(()), no free, keep owner entry.
+        let mut free_calls = 0u32;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(!clear_owner);
+        assert_eq!(free_calls, 0);
+
+        // 2. Explicit FirmwareStatus(0x40) -> Err(0x40), skips free, clears owner entry.
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus(0x40)), 0)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(clear_owner);
+        assert_eq!(free_calls, 0);
+
+        // 3. MalformedCopyback(0x40) with compensating free succeeding -> runs free,
+        //    clears owner entry, still returns Err(0x40).
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(clear_owner);
+        assert_eq!(free_calls, 1);
+
+        // 4. MalformedCopyback(0x40) with compensating free failing (non-OK or transport Err) ->
+        //    runs free, RETAINS owner entry so firmware object tracking is not dropped, returns Err(0x40).
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus(0x65))
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(!clear_owner);
+        assert_eq!(free_calls, 1);
+
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Err((NvStatus(0x65), true))
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(!clear_owner);
+        assert_eq!(free_calls, 1);
+
+        // 5. MalformedCopyback(0x40) while hs_unquiesced -> skips free, RETAINS owner entry.
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
+            EXPECTED_LEN,
+            true,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(!clear_owner);
+        assert_eq!(free_calls, 0);
+
+        // 6. Incomplete copyback after FirmwareStatus(OK) & timeout Err(0x65) also retain owner
+        //    unless compensating free confirms NvStatus::OK.
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN - 4)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Err((NvStatus(0x40), false))
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(!clear_owner);
+        assert_eq!(free_calls, 1);
+
+        free_calls = 0;
+        let (res, clear_owner) = settle_access_bits_buf_alloc(
+            Err(NvStatus(0x65)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert!(clear_owner);
+        assert_eq!(free_calls, 1);
+    }
+
+    #[test]
+    fn pm_quarantine_classification_and_retry_distinguish_hard_retryable_and_hbm_only() {
         let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
         test_clear_sessions();
         #[cfg(not(nv_rs_edu_guest))]
@@ -8507,20 +8845,55 @@ mod tests {
         const GPU_A: u32 = 0x0025_0000;
         const GPU_B: u32 = 0x0026_0000;
 
-        // 1. Empty slots -> false.
+        // 1. Empty slots -> None (0).
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_A), PmQuarantineState::None as u32);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_B), PmQuarantineState::None as u32);
         assert!(!nv_rs_gpu_has_quarantined_session(GPU_A));
-        assert!(!nv_rs_gpu_has_quarantined_session(GPU_B));
 
-        // 2. Clean active native slot -> false.
+        // 2. Clean active native slot -> None (0).
         test_set_session(0, GPU_A, true, false);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_A), PmQuarantineState::None as u32);
         assert!(!nv_rs_gpu_has_quarantined_session(GPU_A));
 
-        // 3. Native `dma_retained` -> true for GPU_A only.
+        // 3. Transient native `dma_retained && !hs_unquiesced` -> RetryableNativeRetained (1).
         test_set_session(0, GPU_A, false, true);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::RetryableNativeRetained as u32
+        );
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_B), PmQuarantineState::None as u32);
         assert!(nv_rs_gpu_has_quarantined_session(GPU_A));
         assert!(!nv_rs_gpu_has_quarantined_session(GPU_B));
 
-        // 4. Native `hs_unquiesced` (even without `dma_retained`) -> true.
+        // 3a. PM resume recovery clears a cleanable retained native slot (`pci == null`, no
+        //     `sysmem_flush_programmed`, `!hs_unquiesced`) -> returns 0 and transitions to None.
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), 0);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_A), PmQuarantineState::None as u32);
+        assert!(!gpu_has_dma_retained(GPU_A));
+
+        // 3b. PM resume recovery fails closed (`-5`) when `sysmem_flush_programmed` still cannot
+        //     be cleared (`pci == null`), keeping RetryableNativeRetained state intact.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.gpu_id = GPU_A;
+            s.dma_retained = true;
+            s.sysmem_flush_programmed = true;
+        }
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::RetryableNativeRetained as u32
+        );
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), -5);
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::RetryableNativeRetained as u32
+        );
+
+        // 4. Native `hs_unquiesced` (even without `dma_retained`) -> PermanentDmaQuarantined (2),
+        //    and retry helper refuses with `-5`.
         {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
@@ -8528,18 +8901,46 @@ mod tests {
             pool.sessions[0].gpu_id = GPU_A;
             pool.sessions[0].hs_unquiesced = true;
         }
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::PermanentDmaQuarantined as u32
+        );
         assert!(nv_rs_gpu_has_quarantined_session(GPU_A));
-        assert!(!nv_rs_gpu_has_quarantined_session(GPU_B));
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), -5);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_B), PmQuarantineState::None as u32);
         test_clear_sessions();
 
-        // 5. GA10x active slot -> false; GA10x QUARANTINED slot -> true.
+        // 5. GA10x states:
+        //    - ACTIVE -> None (0)
+        //    - HBM-only QUARANTINED (`dma_leaked == false`, `pending_hbm_baseline != 0`) -> None (0),
+        //      so PM resume is NOT blocked and GA10x boot can retry HBM baseline restoration.
+        //    - DMA-leaked QUARANTINED (`dma_leaked == true`) -> PermanentDmaQuarantined (2).
+        //    - Permanent beats retryable when both exist for the same GPU.
         #[cfg(not(nv_rs_edu_guest))]
         {
             crate::ga10x::test_set_slot_state(0, GPU_A, false);
+            assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_A), PmQuarantineState::None as u32);
             assert!(!nv_rs_gpu_has_quarantined_session(GPU_A));
+
+            crate::ga10x::test_set_slot_hbm_quarantined(0, GPU_A, 0x1234);
+            assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_A), PmQuarantineState::None as u32);
+            assert!(!nv_rs_gpu_has_quarantined_session(GPU_A));
+
             crate::ga10x::test_set_slot_state(0, GPU_A, true);
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::PermanentDmaQuarantined as u32
+            );
             assert!(nv_rs_gpu_has_quarantined_session(GPU_A));
-            assert!(!nv_rs_gpu_has_quarantined_session(GPU_B));
+            assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_B), PmQuarantineState::None as u32);
+
+            // Permanent GA10x DMA quarantine takes precedence over retryable native retention.
+            test_set_session(0, GPU_A, false, true);
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::PermanentDmaQuarantined as u32
+            );
+            assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), -5);
             crate::ga10x::test_clear_slots();
         }
         test_clear_sessions();
@@ -8547,11 +8948,12 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn ga10x_suspend_cleanup_reports_preexisting_quarantined_slot() {
+    fn ga10x_suspend_cleanup_distinguishes_absent_clean_and_quarantined() {
         const GPU_A: u32 = 0x0027_0000;
 
         // 1. Pre-existing QUARANTINED slot (no ACTIVE slot for `end` to stop):
-        //    `has_slot_for` stays true -> reports quarantined (true -> -EIO), keeps ownership.
+        //    `has_slot_for` stays true -> reports quarantined (true -> -EIO), calls forget_fn,
+        //    keeps ownership.
         let mut forgot = 0u32;
         let mut released = 0u32;
         let quarantined = finish_ga10x_suspend_cleanup(
@@ -8565,8 +8967,8 @@ mod tests {
         assert_eq!(forgot, 1);
         assert_eq!(released, 0);
 
-        // 2. Absent or recovered slot: `has_slot_for` is false -> returns false (clean / 0)
-        //    and releases ownership.
+        // 2. GA10x slot existed and ended cleanly (`Clean`, `has_slot_for == false`):
+        //    calls forget_fn and releases ownership, returns false (clean / 0).
         forgot = 0;
         released = 0;
         let clean = finish_ga10x_suspend_cleanup(
@@ -8578,6 +8980,22 @@ mod tests {
         );
         assert!(!clean);
         assert_eq!(forgot, 1);
+        assert_eq!(released, 1);
+
+        // 3. No GA10x session existed (`Absent`, `has_slot_for == false`):
+        //    MUST NOT call forget_fn so host-managed RMAPI objects & address-space records
+        //    for non-GA10x GPUs are preserved across suspend/resume.
+        forgot = 0;
+        released = 0;
+        let absent = finish_ga10x_suspend_cleanup(
+            GPU_A,
+            |_| crate::ga10x::Ga10xEndOutcome::Absent,
+            |_| false,
+            |_| forgot += 1,
+            |_| released += 1,
+        );
+        assert!(!absent);
+        assert_eq!(forgot, 0);
         assert_eq!(released, 1);
     }
 

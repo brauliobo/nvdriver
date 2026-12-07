@@ -30,13 +30,17 @@ extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id);
-extern bool nv_rs_gpu_has_quarantined_session(u32 gpu_id);
+extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
+extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
 #define NV_RS_PM_RESUME_RESTART_RUNTIME (1u << 1)
+#define NV_RS_PM_QUARANTINE_NONE             0u
+#define NV_RS_PM_QUARANTINE_RETRYABLE_NATIVE 1u
+#define NV_RS_PM_QUARANTINE_PERMANENT        2u
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
 #else
@@ -395,11 +399,55 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
     }
 
-    if (nv_rs_gpu_has_quarantined_session(gpu_id))
+    if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE)
         pci_clear_master(pdev);
     pci_save_state(pdev);
     pci_disable_device(pdev);
     pci_set_power_state(pdev, PCI_D3hot);
+    return 0;
+}
+
+/* Powers on BAR0 MMIO for PM / runtime-PM resume.
+ *
+ * When `quarantine_state == NV_RS_PM_QUARANTINE_RETRYABLE_NATIVE` (transient
+ * native `dma_retained && !hs_unquiesced`), keeps PCI Bus Master explicitly
+ * disabled while retrying safe BAR0 cleanup. Enables Bus Master ONLY after
+ * cleanup succeeds and clears quarantine; otherwise rolls back to D3hot with
+ * Bus Master disabled and returns -EIO. */
+static int nv_rs_pm_power_on_and_recover_retained(struct device *dev,
+                                                  struct pci_dev *pdev,
+                                                  u32 gpu_id,
+                                                  u32 quarantine_state)
+{
+    int error;
+
+    pci_set_power_state(pdev, PCI_D0);
+    pci_restore_state(pdev);
+    error = pci_enable_device_mem(pdev);
+    if (error) {
+        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+        if (quarantine_state == NV_RS_PM_QUARANTINE_RETRYABLE_NATIVE) {
+            pci_clear_master(pdev);
+            pci_set_power_state(pdev, PCI_D3hot);
+        }
+        return -EIO;
+    }
+    if (quarantine_state == NV_RS_PM_QUARANTINE_RETRYABLE_NATIVE) {
+        /* Keep PCI Bus Master disabled while retrying retained native cleanup. */
+        pci_clear_master(pdev);
+        error = nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+        if (error ||
+            nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
+            dev_err(dev,
+                    "PM resume retained-DMA recovery failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
+                    gpu_id, error);
+            pci_clear_master(pdev);
+            pci_disable_device(pdev);
+            pci_set_power_state(pdev, PCI_D3hot);
+            return -EIO;
+        }
+    }
+    pci_set_master(pdev);
     return 0;
 }
 
@@ -410,6 +458,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     void *gpu;
     u32 flags = 0;
     u32 gpu_id = 0;
+    u32 quarantine_state;
     int decision, error;
 
     if (!owner)
@@ -421,22 +470,21 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (decision == 0)
         return 0;
 
-    if (nv_rs_gpu_has_quarantined_session(gpu_id)) {
+    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         dev_err(dev,
-                "refusing PM resume for quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                "refusing PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
                 gpu_id);
         return -EIO;
     }
 
-    pci_set_power_state(pdev, PCI_D0);
-    pci_restore_state(pdev);
-    error = pci_enable_device_mem(pdev);
+    error = nv_rs_pm_power_on_and_recover_retained(dev, pdev, gpu_id,
+                                                   quarantine_state);
     if (error) {
-        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
-        nv_rs_gpu_pm_resume_finish(gpu);
+        if (quarantine_state != NV_RS_PM_QUARANTINE_RETRYABLE_NATIVE)
+            nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
-    pci_set_master(pdev);
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
@@ -537,7 +585,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         if (clean_err)
             dev_warn(dev, "diagnostic session cleanup reported error during runtime suspend (%d)\n",
                      clean_err);
-        if (nv_rs_gpu_has_quarantined_session(gpu_id))
+        if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE)
             pci_clear_master(pdev);
         pci_save_state(pdev);
         pci_disable_device(pdev);
@@ -553,14 +601,16 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     void *gpu;
     u32 flags = 0;
     u32 gpu_id;
+    u32 quarantine_state;
     int decision, error;
 
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
-    if (nv_rs_gpu_has_quarantined_session(gpu_id)) {
+    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         dev_err(dev,
-                "refusing runtime PM resume for quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
                 gpu_id);
         return -EIO;
     }
@@ -569,12 +619,10 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        pci_set_power_state(pdev, PCI_D0);
-        pci_restore_state(pdev);
-        error = pci_enable_device_mem(pdev);
+        error = nv_rs_pm_power_on_and_recover_retained(dev, pdev, gpu_id,
+                                                       quarantine_state);
         if (error)
             return -EIO;
-        pci_set_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
