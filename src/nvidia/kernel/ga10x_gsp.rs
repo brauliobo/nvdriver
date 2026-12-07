@@ -30,6 +30,12 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    #[cfg(not(test))]
+    fn nv_rs_pci_store_u32_release_unless_suspend_revoked(
+        pci: *mut c_void,
+        dst: *mut u32,
+        value: u32,
+    ) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -1609,13 +1615,13 @@ impl Ga10xGsp {
         self.queues = fw::Queues::new(QUEUE_BYTES);
         self.shm
             .alloc_into(&mut self.dma, self.queues.total_bytes())?;
-        if let Ok((cpu, bytes)) = unsafe {
+        let (cpu, bytes) = unsafe {
             self.dma
                 .shared_cpu_ptr(&self.shm.backing, &self.shm.mapping)
-        } {
-            self.shm_cpu = cpu;
-            self.shm_bytes = bytes;
         }
+        .map_err(|e| e.0)?;
+        self.shm_cpu = cpu;
+        self.shm_bytes = bytes;
         self.rmargs.alloc_into(&mut self.dma, GSP_PAGE)?;
         fw::write_libos_arg(
             args,
@@ -1667,6 +1673,39 @@ impl Ga10xGsp {
                 ptr::write_volatile(self.shm_cpu.add(off as usize).cast::<u32>(), val);
             }
             return Ok(());
+        }
+        self.shm.wr32(&self.dma, off, val)
+    }
+
+    /// Commits a 32-bit shared-queue word with release ordering serialized under
+    /// `nv_rs_pci->access` against `nv_rs_pci_revoke_bus_master_for_suspend`. If suspend
+    /// revocation (or device removal) won the race, returns `-EIO` / `-ENODEV` without
+    /// modifying the shared queue word.
+    #[inline]
+    fn shm_wr32_unless_revoked(&self, off: u64, val: u32) -> Result<(), i32> {
+        if !self.shm_cpu.is_null() && (off & 3) == 0 && (off as usize) + 4 <= self.shm_bytes {
+            #[cfg(not(test))]
+            {
+                let dst = unsafe { self.shm_cpu.add(off as usize).cast::<u32>() };
+                let rc = unsafe {
+                    nv_rs_pci_store_u32_release_unless_suspend_revoked(self.pci, dst, val)
+                };
+                return if rc == 0 { Ok(()) } else { Err(rc) };
+            }
+            #[cfg(test)]
+            {
+                if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+                    return Err(EIO);
+                }
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                unsafe {
+                    ptr::write_volatile(self.shm_cpu.add(off as usize).cast::<u32>(), val);
+                }
+                return Ok(());
+            }
+        }
+        if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+            return Err(EIO);
         }
         self.shm.wr32(&self.dma, off, val)
     }
@@ -1759,7 +1798,25 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
-    fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), (i32, bool)> {
+    fn push_with<FIsRevoked, FWritePtr, FDoorbell>(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        rpc_seq: u32,
+        mut is_revoked: FIsRevoked,
+        write_ptr: FWritePtr,
+        ring_doorbell: FDoorbell,
+    ) -> Result<(), (i32, bool)>
+    where
+        FIsRevoked: FnMut() -> bool,
+        FWritePtr: FnOnce(&mut Self, u64, u32) -> Result<(), i32>,
+        FDoorbell: FnOnce() -> Result<(), i32>,
+    {
+        // Reject an already-revoked PCI lease before framing, copying payload, or waiting
+        // for ring space so a suspended/lost GPU never publishes into the shared queue.
+        if is_revoked() {
+            return Err((EIO, false));
+        }
         // This path boots 580 firmware, which only accepts the legacy element header.
         let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
@@ -1768,7 +1825,7 @@ impl Ga10xGsp {
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
             .map_err(|e| (fw_errno(e), false))?;
-        self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
+        let next_cmdq_seq = self.cmdq_seq.wrapping_add(1);
         let q = self.queues;
         let cnt = q.count;
         let mut wptr = self.shm_rd32(q.cmdq_write_ptr());
@@ -1777,8 +1834,11 @@ impl Ga10xGsp {
         }
         let (mut off, mut left) = (0usize, len);
         while left > 0 {
-            let end = now_ns() + 1_000_000_000;
+            let mut deadline: Option<u64> = None;
             let free = loop {
+                if is_revoked() {
+                    return Err((EIO, false));
+                }
                 let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
                 let mut free = rptr + cnt - wptr - 1;
                 if free >= cnt {
@@ -1787,6 +1847,7 @@ impl Ga10xGsp {
                 if free >= 1 {
                     break free;
                 }
+                let end = *deadline.get_or_insert_with(|| now_ns() + 1_000_000_000);
                 if now_ns() > end {
                     return Err((ETIMEDOUT, false));
                 }
@@ -1805,9 +1866,26 @@ impl Ga10xGsp {
             left -= size;
         }
         let wptr_off = q.cmdq_write_ptr();
-        let regs = self.regs;
         Self::push_commit_with(
-            || self.shm_wr32(wptr_off, wptr),
+            || {
+                write_ptr(self, wptr_off, wptr)?;
+                self.cmdq_seq = next_cmdq_seq;
+                Ok(())
+            },
+            ring_doorbell,
+        )
+    }
+
+    #[inline(never)]
+    fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), (i32, bool)> {
+        let pci = self.pci;
+        let regs = self.regs;
+        self.push_with(
+            function,
+            payload,
+            rpc_seq,
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci),
+            |this, wptr_off, wptr| this.shm_wr32_unless_revoked(wptr_off, wptr),
             || regs.wr_unless_revoked(GSP + 0xc00, 0), // NV_PGSP_QUEUE_HEAD(0): the doorbell
         )
     }
@@ -4014,6 +4092,123 @@ mod tests {
         let ok = Ga10xGsp::push_commit_with(|| Ok(()), || Ok(()));
         assert_eq!(gsp.finish_staged_push(0x49, 103, ok), Ok(()));
         assert!(!gsp.take_stale(0x49, 103));
+    }
+
+    #[test]
+    fn push_rejects_revoked_lease_before_copy_and_serializes_wptr_commit_against_revocation() {
+        let _serial = crate::gsp_bringup::TEST_SESSIONS_SERIAL.lock().unwrap();
+        crate::gsp_bringup::test_clear_sessions();
+
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_9100);
+        let q = fw::Queues::new(QUEUE_BYTES);
+        let shm_len = (QUEUE_BYTES as usize) * 2;
+        let mut shm = std::vec![0x5au8; shm_len];
+        let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+
+        // Zero CMDQ read/write pointers (empty ring with free space).
+        let rptr_off = q.cmdq_read_ptr() as usize;
+        let wptr_off = q.cmdq_write_ptr() as usize;
+        shm[rptr_off..rptr_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        shm[wptr_off..wptr_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        let entry0_off = q.cmdq_entry(0) as usize;
+
+        let mut gsp = unsafe {
+            let mut b = std::boxed::Box::<Ga10xGsp>::new_uninit();
+            core::ptr::write_bytes(b.as_mut_ptr(), 0, 1);
+            b.assume_init()
+        };
+        gsp.pci = fake_pci;
+        gsp.queues = q;
+        gsp.shm_cpu = shm.as_mut_ptr();
+        gsp.shm_bytes = shm.len();
+        gsp.elem = elem.as_mut_ptr();
+        gsp.running = true;
+
+        let payload = [0x11u8; 32];
+
+        // 1. Pre-copy rejection when PCI lease is already revoked: no payload bytes copied
+        //    into CMDQ, shared write pointer stays 0, cmdq_seq stays 0, doorbell never rung,
+        //    published == false, and sequence is NOT marked stale.
+        crate::gsp_bringup::test_revoke_pci_for_suspend(fake_pci);
+        let mut commit_called = false;
+        let mut doorbell_called = false;
+        let pre_revoked = gsp.push_with(
+            0x49,
+            &payload,
+            201,
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(fake_pci),
+            |this, off, val| {
+                commit_called = true;
+                this.shm_wr32_unless_revoked(off, val)
+            },
+            || {
+                doorbell_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(pre_revoked, Err((EIO, false)));
+        assert!(!commit_called);
+        assert!(!doorbell_called);
+        assert_eq!(gsp.shm_rd32(q.cmdq_write_ptr()), 0);
+        assert_eq!(gsp.cmdq_seq, 0);
+        assert_eq!(&shm[entry0_off..entry0_off + 32], &[0x5au8; 32]);
+        assert_eq!(
+            gsp.finish_staged_push(0x49, 201, pre_revoked),
+            Err((EIO, false))
+        );
+        assert!(!gsp.take_stale(0x49, 201));
+
+        // 2. Race-lost write-pointer commit: lease is live during copy, then revoked right
+        //    before the serialized write-pointer store. Write pointer stays unchanged (0),
+        //    cmdq_seq stays 0, doorbell is not rung, published == false, NOT marked stale.
+        crate::gsp_bringup::test_clear_pci_suspend_revoked(fake_pci);
+        doorbell_called = false;
+        let race_lost = gsp.push_with(
+            0x49,
+            &payload,
+            202,
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(fake_pci),
+            |this, off, val| {
+                crate::gsp_bringup::test_revoke_pci_for_suspend(fake_pci);
+                this.shm_wr32_unless_revoked(off, val)
+            },
+            || {
+                doorbell_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(race_lost, Err((EIO, false)));
+        assert!(!doorbell_called);
+        assert_eq!(gsp.shm_rd32(q.cmdq_write_ptr()), 0);
+        assert_eq!(gsp.cmdq_seq, 0);
+        assert_eq!(
+            gsp.finish_staged_push(0x49, 202, race_lost),
+            Err((EIO, false))
+        );
+        assert!(!gsp.take_stale(0x49, 202));
+
+        // 3. Post-commit doorbell failure: write-pointer commit succeeds and advances wptr,
+        //    then doorbell fails with EIO -> published == true and finish_staged_push marks
+        //    the sequence stale so staged callers invalidate cached policy.
+        crate::gsp_bringup::test_clear_pci_suspend_revoked(fake_pci);
+        let post_commit = gsp.push_with(
+            0x49,
+            &payload,
+            203,
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(fake_pci),
+            |this, off, val| this.shm_wr32_unless_revoked(off, val),
+            || Err(EIO),
+        );
+        assert_eq!(post_commit, Err((EIO, true)));
+        assert_eq!(gsp.shm_rd32(q.cmdq_write_ptr()), 1);
+        assert_eq!(gsp.cmdq_seq, 1);
+        assert_eq!(
+            gsp.finish_staged_push(0x49, 203, post_commit),
+            Err((EIO, true))
+        );
+        assert!(gsp.take_stale(0x49, 203));
+
+        crate::gsp_bringup::test_clear_sessions();
     }
 
     #[test]

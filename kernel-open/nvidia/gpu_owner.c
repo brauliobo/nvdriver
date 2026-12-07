@@ -58,6 +58,7 @@ struct nv_rs_gpu_owner {
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
+static DEFINE_MUTEX(gsp_sessions_lock);
 
 static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
@@ -742,6 +743,53 @@ int nv_rs_runtime_park(struct nv_rs_pci *pci)
     return ev;
 }
 
+/* Non-sleeping readiness publication for native GSP-RM sessions: verifies the
+ * PCI lease is not suspend-DMA-revoked under p->access and (for the dedicated
+ * runtime kthread) signals runtime_ready without touching rm_api. Caller may
+ * hold gsp_sessions_lock while calling this, then release it before waiting in
+ * nv_rs_runtime_wait_stop(). */
+int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner || READ_ONCE(owner->runtime_task) != current)
+        return nv_rs_pci_call_unless_suspend_revoked(pci, NULL, NULL);
+    if (!owner->runtime_parked)
+        return nv_rs_pci_call_unless_suspend_revoked(
+            pci, nv_rs_runtime_publish_ready_cb, owner);
+    return 0;
+}
+
+/* Sleeps the dedicated runtime kthread until runtime_stop_req is set, without
+ * acquiring or releasing rm_api or gsp_sessions_lock. Direct VFS opens return
+ * immediately. */
+void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner || READ_ONCE(owner->runtime_task) != current)
+        return;
+    for (;;) {
+        wait_event_idle_timeout(owner->runtime_wq,
+                                READ_ONCE(owner->runtime_stop_req) ||
+                                    READ_ONCE(owner->runtime_gr_reset_req) ||
+                                    READ_ONCE(owner->runtime_hshub_req),
+                                msecs_to_jiffies(1000));
+        if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
+            WRITE_ONCE(owner->runtime_gr_reset_req, false);
+            nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
+            continue;
+        }
+        if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
+            WRITE_ONCE(owner->runtime_hshub_req, false);
+            nv_rs_runtime_hshub_complete(pci, -ENOSYS);
+            continue;
+        }
+        if (READ_ONCE(owner->runtime_stop_req))
+            return;
+    }
+}
+
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1114,6 +1162,8 @@ void nv_rs_firmware_release(void *handle)
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
+void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
+void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }
 unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)

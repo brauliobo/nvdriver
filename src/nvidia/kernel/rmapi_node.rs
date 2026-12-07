@@ -3837,14 +3837,49 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            if escape == 0x2a
+                && top.len() >= 0x20
+                && u32::from_le_bytes([top[8], top[9], top[10], top[11]])
+                    == nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_STATE_01B2
+            {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_obj = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER) {
+                    if let Some(entry) = (&*node).classes.find(h_client, h_obj) {
+                        if crate::gsp_bringup::handle_revoked_or_quarantined_01b2(
+                            entry.gpu_id,
+                            entry.kind,
+                            top,
+                            params,
+                        )
+                        .is_some()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params) {
+                    let target_kind = if escape == 0x2a && top.len() >= 8 {
+                        let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                        let h_obj = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                        (&*node).classes.find(h_client, h_obj).map(|e| e.kind)
+                    } else {
+                        None
+                    };
                     if crate::gsp_bringup::has_session_for(target_gpu)
-                        && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params)
-                            .is_some()
+                        && crate::gsp_bringup::forward_escape_with_target_kind(
+                            target_gpu,
+                            escape,
+                            top,
+                            params,
+                            target_kind,
+                        )
+                        .is_some()
                     {
                         if escape == 0x29 {
                             crate::gsp_route::post_forwarded_free(target_gpu, top);
@@ -4043,17 +4078,57 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            // Handle authorized `CMD_GPU_QUERY_STATE_01B2` (`0x2080_01b2`) queries on
+            // revoked or quarantined GPUs (including inactive forwarded subdevices after
+            // park failure whose handles are tracked in `node.classes` but absent from
+            // `node.server`) BEFORE active forwarding and core lookup, lock-free with
+            // respect to `rm_api` and `gsp_sessions_lock`. Validates target class so
+            // owned Device (`0x0080`) handles are rejected rather than reporting loss.
+            if escape == 0x2a
+                && top.len() >= 0x20
+                && u32::from_le_bytes([top[8], top[9], top[10], top[11]])
+                    == nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_STATE_01B2
+                && (&*node).gsp_forward_allowed(&caller, escape, top)
+            {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_obj = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                if let Some(entry) = (&*node).classes.find(h_client, h_obj) {
+                    if crate::gsp_bringup::handle_revoked_or_quarantined_01b2(
+                        entry.gpu_id,
+                        entry.kind,
+                        top,
+                        params_slice,
+                    )
+                    .is_some()
+                    {
+                        return 0;
+                    }
+                }
+            }
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params_slice) {
+                    let target_kind = if escape == 0x2a && top.len() >= 8 {
+                        let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                        let h_obj = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                        (&*node).classes.find(h_client, h_obj).map(|e| e.kind)
+                    } else {
+                        None
+                    };
                     // Only the caller's own clients are forwarded; anything else falls through
                     // to `execute_full`, which applies the client and share checks.
                     if crate::gsp_bringup::has_session_for(target_gpu)
                         && (&*node).gsp_forward_allowed(&caller, escape, top)
-                        && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
-                            .is_some()
+                        && crate::gsp_bringup::forward_escape_with_target_kind(
+                            target_gpu,
+                            escape,
+                            top,
+                            params_slice,
+                            target_kind,
+                        )
+                        .is_some()
                     {
                         if escape == 0x29 {
                             crate::gsp_route::post_forwarded_free(target_gpu, top);
@@ -4755,11 +4830,11 @@ pub extern "C" fn nv_rs_rmapi_set_strict_version_check(strict: bool) {
     nv_rs_core::rmapi::client::set_strict_version_check(strict);
 }
 
-/// Copies the configured/active driver version string into `out` and returns its byte
+/// Copies the module-configured driver version string into `out` and returns its byte
 /// length without trailing NUL.
 pub(crate) fn configured_driver_version(out: &mut [u8; 64]) -> usize {
     let _ver_guard = VersionLockGuard::acquire();
-    let n = nv_rs_core::rmapi::client::copy_driver_version(out);
+    let n = nv_rs_core::rmapi::client::copy_configured_driver_version(out);
     let len = n.min(63);
     out[len] = 0;
     len

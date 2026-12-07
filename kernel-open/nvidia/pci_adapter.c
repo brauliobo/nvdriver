@@ -1607,6 +1607,27 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_store_u32_release_unless_suspend_revoked(struct nv_rs_pci *p,
+                                                       u32 *dst,
+                                                       u32 value)
+{
+    int error = 0;
+    if (!p || !dst)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->suspend_dma_revoked))
+        error = -EIO;
+    else
+#ifdef NV_RS_PCI_HOST_FIXTURE
+        __atomic_store_n(dst, value, __ATOMIC_RELEASE);
+#else
+        smp_store_release(dst, value);
+#endif
+    mutex_unlock(&p->access);
+    return error;
+}
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *p, u64 offset, u64 *value)
 {
     int error = 0;

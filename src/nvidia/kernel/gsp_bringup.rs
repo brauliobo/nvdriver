@@ -106,13 +106,15 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
+    fn nv_rs_runtime_publish_ready(pci: *mut c_void) -> i32;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_runtime_wait_stop(pci: *mut c_void);
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
     fn nv_rs_is_runtime_kthread() -> bool;
     #[cfg(not(test))]
-    fn nv_rs_rm_api_lock();
+    fn nv_rs_gsp_sessions_lock();
     #[cfg(not(test))]
-    fn nv_rs_rm_api_unlock();
+    fn nv_rs_gsp_sessions_unlock();
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
     fn nv_rs_rmapi_node_lock();
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
@@ -285,6 +287,18 @@ impl<const N: usize> LegacyObjectTable<N> {
             }
         }
         false
+    }
+
+    fn class_of(&self, client: u32, object: u32) -> Option<u32> {
+        if client == 0 || object == 0 || object == client {
+            return None;
+        }
+        for e in self.entries.iter() {
+            if e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object {
+                return Some(e.class);
+            }
+        }
+        None
     }
 
     fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) -> bool {
@@ -996,6 +1010,10 @@ struct LiveGspSession {
     /// until worker stop teardown), preventing diagnostic last-file cleanup
     /// (`nv_rs_rmapi_gpu_release`) from tearing down the session while `runtime_started` is set.
     worker_owned: bool,
+    /// Monotonic non-zero session generation assigned on boot slot claim so adopting/booting
+    /// workers bind publication and parking to one exact session record and never mix facts
+    /// from a retired session onto a newer session on the same `gpu_id`.
+    session_gen: u64,
     gpu_id: u32,
     pci: *mut c_void,
     family: ArchFamily,
@@ -1163,6 +1181,7 @@ impl LiveGspSession {
             booting: false,
             boot_cancelled: false,
             worker_owned: false,
+            session_gen: 0,
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Ampere,
@@ -2199,6 +2218,7 @@ impl LiveGspSession {
         self.worker_owned = false;
         if quiesced {
             self.boot_cancelled = false;
+            self.session_gen = 0;
             self.gpu_id = 0;
             self.pci = ptr::null_mut();
         }
@@ -2315,6 +2335,7 @@ pub(crate) fn test_clear_pci_suspend_revoked(pci: *mut c_void) {
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
+    next_session_gen: u64,
     #[cfg(not(nv_rs_edu_guest))]
     ga10x_claims: [Ga10xOwnershipRecord; MAX_GA10X_OWNERSHIP_RECORDS],
     #[cfg(not(nv_rs_edu_guest))]
@@ -2325,11 +2346,18 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
+            next_session_gen: 1,
             #[cfg(not(nv_rs_edu_guest))]
             ga10x_claims: [Ga10xOwnershipRecord::empty(); MAX_GA10X_OWNERSHIP_RECORDS],
             #[cfg(not(nv_rs_edu_guest))]
             next_claim_gen: 1,
         }
+    }
+
+    fn alloc_session_gen(&mut self) -> u64 {
+        let sgen = self.next_session_gen;
+        self.next_session_gen = self.next_session_gen.wrapping_add(1).max(1);
+        sgen
     }
 
     fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
@@ -2338,17 +2366,8 @@ impl GspSessionPool {
             .find(|s| s.active && s.gpu_id == gpu_id)
     }
 
-    fn any_active(&self) -> bool {
-        self.sessions.iter().any(|s| s.active)
-    }
-
-    fn has_active(&self, gpu_id: u32) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
-    }
-
-    /// Exact lookup: unlike [`Self::has_active`], `0` is a real GPU id and not a wildcard.
+    /// Exact lookup: unlike `has_active_session`, `0` is a real GPU id and not a wildcard.
+    #[cfg(test)]
     fn has_session(&self, gpu_id: u32) -> bool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
@@ -2373,17 +2392,6 @@ impl GspSessionPool {
             }
         }
         (permanent, retryable_retained)
-    }
-
-    /// Returns `true` when any occupied native session slot for `gpu_id` is bound to a
-    /// suspend-DMA-revoked PCI lease.
-    fn has_revoked_session(&self, gpu_id: u32) -> bool {
-        self.sessions.iter().any(|s| {
-            s.is_occupied()
-                && s.gpu_id == gpu_id
-                && !s.pci.is_null()
-                && pci_is_suspend_dma_revoked(s.pci)
-        })
     }
 
     /// Permanently quarantines every occupied native session slot for `gpu_id` when
@@ -2483,14 +2491,20 @@ impl GspSessionPool {
             .find(|r| r.is_occupied() && r.gpu_id == gpu_id)
     }
 
-    /// Verifies that `gpu_id` currently holds an active, quiesced native session suitable
-    /// for publishing facts and parking in `AdoptActive` / post-boot park.
+    /// Verifies that `gpu_id` currently holds the exact active, quiesced native session
+    /// identified by `expected_gen` suitable for publishing facts and parking in
+    /// `AdoptActive` / post-boot park.
     ///
     /// Returns:
-    /// - `Ok(())` when the session is active and quiesced (`!booting && !dma_retained && !hs_unquiesced`).
-    /// - `Err(-5)` (`-EIO`) when `hs_unquiesced` is latched on `gpu_id`'s slot.
-    /// - `Err(-16)` (`-EBUSY`) when the session is missing, inactive, booting, or `dma_retained`.
-    fn verify_adoptable_active_session(&self, gpu_id: u32) -> Result<(), i32> {
+    /// - `Ok(())` when the session matches `expected_gen` and is active and quiesced
+    ///   (`!booting && !dma_retained && !hs_unquiesced`).
+    /// - `Err(-5)` (`-EIO`) when `hs_unquiesced` is latched on `gpu_id`'s matching slot.
+    /// - `Err(-16)` (`-EBUSY`) when `expected_gen == 0`, the session is missing, was replaced
+    ///   by a newer session generation, or is inactive, booting, or `dma_retained`.
+    fn verify_adoptable_active_session(&self, gpu_id: u32, expected_gen: u64) -> Result<(), i32> {
+        if expected_gen == 0 {
+            return Err(-16);
+        }
         let Some(s) = self
             .sessions
             .iter()
@@ -2498,6 +2512,9 @@ impl GspSessionPool {
         else {
             return Err(-16);
         };
+        if s.session_gen != expected_gen {
+            return Err(-16);
+        }
         if s.hs_unquiesced {
             return Err(-5);
         }
@@ -2568,7 +2585,9 @@ impl GspSessionPool {
         if self.sessions[i].dma_retained || self.sessions[i].hs_unquiesced {
             return Err(-16);
         }
+        let session_gen = self.alloc_session_gen();
         self.sessions[i].gpu_id = gpu_id;
+        self.sessions[i].session_gen = session_gen;
         self.sessions[i].active = false;
         self.sessions[i].booting = true;
         self.sessions[i].boot_cancelled = false;
@@ -2581,6 +2600,7 @@ impl GspSessionPool {
             s.booting = false;
             if !s.is_occupied() {
                 s.boot_cancelled = false;
+                s.session_gen = 0;
                 s.gpu_id = 0;
                 s.pci = ptr::null_mut();
             }
@@ -2696,10 +2716,7 @@ impl GspSessionPool {
         level: u32,
         is_runtime_worker: bool,
         ga10x_fallback_eligible: bool,
-    ) -> (
-        ExistingSessionAction,
-        Option<(u64, u64, u64, Option<nv_rs_core::rmapi::gpu::FbTopology>)>,
-    ) {
+    ) -> (ExistingSessionAction, Option<u64>) {
         if pci_is_suspend_dma_revoked(pci) {
             return (ExistingSessionAction::Busy, None);
         }
@@ -2724,21 +2741,9 @@ impl GspSessionPool {
             .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
         {
             let action = classify_existing_session(existing, level, is_runtime_worker);
-            let adopted_facts = if action == ExistingSessionAction::AdoptActive {
-                #[cfg(not(nv_rs_edu_guest))]
-                let topo = existing.published_fb_topology;
-                #[cfg(nv_rs_edu_guest)]
-                let topo: Option<nv_rs_core::rmapi::gpu::FbTopology> = None;
-                Some((
-                    existing.published_usable_base,
-                    existing.published_client_end,
-                    existing.published_vram_total_bytes,
-                    topo,
-                ))
-            } else {
-                None
-            };
-            (action, adopted_facts)
+            let adopted_gen = (action == ExistingSessionAction::AdoptActive)
+                .then_some(existing.session_gen);
+            (action, adopted_gen)
         } else {
             (ExistingSessionAction::ProceedToBoot, None)
         }
@@ -2920,14 +2925,81 @@ fn classify_existing_session(
     ExistingSessionAction::ProceedToBoot
 }
 
+const SHADOW_ACTIVE: u64 = 1 << 32;
+const SHADOW_BOOTING: u64 = 1 << 33;
+const SHADOW_DMA_RETAINED: u64 = 1 << 34;
+const SHADOW_HS_UNQUIESCED: u64 = 1 << 35;
+const SHADOW_WPR2_ACTIVE: u64 = 1 << 36;
+
+/// Lock-free atomic shadow of one `LiveGspSession` slot, refreshed under `GspSessionsGuard`
+/// right before releasing `gsp_sessions_lock`. Allows RMAPI ioctl hot-paths (`any_active_session`,
+/// `has_active_session`, `has_session_for`, `gpu_is_revoked_or_quarantined`) to observe session
+/// active/quarantine state without acquiring any mutex.
+struct SessionShadowSlot {
+    /// Packed `(flags << 32) | gpu_id`.
+    state_gpu: core::sync::atomic::AtomicU64,
+    /// Raw `session.pci` token mirrored for host unit tests (`TEST_REVOKED_PCI` compares raw
+    /// pointer addresses without dereferencing). Production kernels query
+    /// `nv_rs_rmapi_gpu_is_suspend_dma_revoked(gpu_id)` safely via refcounted `struct nv_rs_pci`.
+    #[cfg(test)]
+    pci: core::sync::atomic::AtomicUsize,
+}
+
+impl SessionShadowSlot {
+    const fn empty() -> Self {
+        Self {
+            state_gpu: core::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pci: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn store_from(&self, s: &LiveGspSession) {
+        let mut word = u64::from(s.gpu_id);
+        if s.active {
+            word |= SHADOW_ACTIVE;
+        }
+        if s.booting {
+            word |= SHADOW_BOOTING;
+        }
+        if s.dma_retained {
+            word |= SHADOW_DMA_RETAINED;
+        }
+        if s.hs_unquiesced {
+            word |= SHADOW_HS_UNQUIESCED;
+        }
+        if s.wpr2_active {
+            word |= SHADOW_WPR2_ACTIVE;
+        }
+        #[cfg(test)]
+        self.pci
+            .store(s.pci as usize, core::sync::atomic::Ordering::Release);
+        self.state_gpu
+            .store(word, core::sync::atomic::Ordering::Release);
+    }
+}
+
+static SESSION_SHADOW: [SessionShadowSlot; MAX_GSP_SESSIONS] =
+    [const { SessionShadowSlot::empty() }; MAX_GSP_SESSIONS];
+
+fn sync_session_shadow() {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    let mut i = 0usize;
+    while i < MAX_GSP_SESSIONS {
+        SESSION_SHADOW[i].store_from(&pool.sessions[i]);
+        i += 1;
+    }
+}
+
 #[cfg(not(test))]
 fn lock_gsp_sessions() {
-    unsafe { nv_rs_rm_api_lock() };
+    unsafe { nv_rs_gsp_sessions_lock() };
 }
 
 #[cfg(not(test))]
 fn unlock_gsp_sessions() {
-    unsafe { nv_rs_rm_api_unlock() };
+    unsafe { nv_rs_gsp_sessions_unlock() };
 }
 
 #[cfg(test)]
@@ -2967,6 +3039,7 @@ impl GspSessionsGuard {
 impl Drop for GspSessionsGuard {
     #[inline(never)]
     fn drop(&mut self) {
+        sync_session_shadow();
         unlock_gsp_sessions();
     }
 }
@@ -3019,23 +3092,31 @@ impl Drop for NodeLockGuard {
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
+/// Lock-free: reads atomic `SESSION_SHADOW` without acquiring `rm_api` or `gsp_sessions_lock`.
 pub fn has_active_session(gpu_id: u32) -> bool {
-    let _guard = GspSessionsGuard::acquire();
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
+    SESSION_SHADOW.iter().any(|slot| {
+        let word = slot.state_gpu.load(core::sync::atomic::Ordering::Acquire);
+        (word & SHADOW_ACTIVE) != 0 && (gpu_id == 0 || (word as u32) == gpu_id)
+    })
 }
 
 /// Returns `true` if `gpu_id` (exact match, `0` included) has an active live GSP-RM
 /// session. `nv_rs_gpu_first_open` uses it to reuse a session instead of booting GSP a
 /// second time for a GPU that already owns one.
+/// Lock-free: reads atomic `SESSION_SHADOW` without acquiring `rm_api` or `gsp_sessions_lock`.
 pub fn has_session_for(gpu_id: u32) -> bool {
-    let _guard = GspSessionsGuard::acquire();
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
+    SESSION_SHADOW.iter().any(|slot| {
+        let word = slot.state_gpu.load(core::sync::atomic::Ordering::Acquire);
+        (word & SHADOW_ACTIVE) != 0 && (word as u32) == gpu_id
+    })
 }
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
+/// Lock-free: reads atomic `SESSION_SHADOW` without acquiring `rm_api` or `gsp_sessions_lock`.
 pub fn any_active_session() -> bool {
-    let _guard = GspSessionsGuard::acquire();
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
+    SESSION_SHADOW.iter().any(|slot| {
+        (slot.state_gpu.load(core::sync::atomic::Ordering::Acquire) & SHADOW_ACTIVE) != 0
+    })
 }
 
 /// Returns `true` if any GPU session is retaining DMA mappings after an unquiesced teardown.
@@ -3139,21 +3220,41 @@ pub extern "C" fn nv_rs_gpu_has_quarantined_session(gpu_id: u32) -> bool {
 /// Returns `true` when `gpu_id` is currently DMA-quarantined (native or GA10x) or its
 /// native session / PCI lease reports suspend DMA revocation.
 ///
-/// Used by `CMD_GPU_QUERY_STATE_01B2` (`Engine::gpu_is_lost`) so a revoked or quarantined GPU
-/// reports `GPU_IS_LOST` (`0xf`) instead of `RECOVERY_ACTION_NONE` even when `gpu_initialized`
-/// remains set from an earlier publish.
+/// Lock-free with respect to `rm_api` and `gsp_sessions_lock`: reads atomic `SESSION_SHADOW`,
+/// atomic `ga10x::SLOTS`, and `nv_rs_rmapi_gpu_is_suspend_dma_revoked` (leaf spinlock +
+/// `READ_ONCE`), so callers holding `nv_rs_rmapi_lock` (e.g. `CMD_GPU_QUERY_STATE_01B2` via
+/// `Engine::gpu_is_lost`) never acquire `rm_api` or invert any lock order.
 #[cfg(any(not(nv_rs_edu_guest), test))]
 #[inline(never)]
 pub(crate) fn gpu_is_revoked_or_quarantined(gpu_id: u32) -> bool {
-    if pm_quarantine_state(gpu_id) != PmQuarantineState::None {
+    let native_quarantined = SESSION_SHADOW.iter().any(|slot| {
+        let word = slot.state_gpu.load(core::sync::atomic::Ordering::Acquire);
+        (word as u32) == gpu_id
+            && (word & (SHADOW_HS_UNQUIESCED | SHADOW_DMA_RETAINED)) != 0
+    });
+    if native_quarantined {
         return true;
     }
-    let session_revoked = {
-        let _guard = GspSessionsGuard::acquire();
-        unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_revoked_session(gpu_id) }
-    };
-    if session_revoked {
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::ga10x::has_dma_quarantined_slot_for(gpu_id) {
         return true;
+    }
+    #[cfg(test)]
+    {
+        let session_revoked = SESSION_SHADOW.iter().any(|slot| {
+            let word = slot.state_gpu.load(core::sync::atomic::Ordering::Acquire);
+            let occupied = (word
+                & (SHADOW_ACTIVE | SHADOW_BOOTING | SHADOW_DMA_RETAINED | SHADOW_HS_UNQUIESCED))
+                != 0;
+            if !occupied || (word as u32) != gpu_id {
+                return false;
+            }
+            let pci = slot.pci.load(core::sync::atomic::Ordering::Acquire) as *mut c_void;
+            !pci.is_null() && pci_is_suspend_dma_revoked(pci)
+        });
+        if session_revoked {
+            return true;
+        }
     }
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
     {
@@ -3166,6 +3267,42 @@ pub(crate) fn gpu_is_revoked_or_quarantined(gpu_id: u32) -> bool {
     {
         false
     }
+}
+
+/// Handles an authorized `CMD_GPU_QUERY_STATE_01B2` (`0x2080_01b2`) control for a revoked or
+/// quarantined GPU (including inactive forwarded subdevices after park failure) without
+/// taking `rm_api` or `gsp_sessions_lock`.
+///
+/// Validates the target object class BEFORE returning `NV_ERR_GPU_IS_LOST` (`0xf`):
+/// - Non-Subdevice targets (e.g., an owned `0x0080` Device handle) are rejected with
+///   `NV_ERR_NOT_SUPPORTED` (`0x56`) rather than reporting `GPU_IS_LOST`.
+/// - Valid 4-byte Subdevice targets report `NV_ERR_GPU_IS_LOST` (`0xf`).
+/// - Healthy/unrevoked GPUs return `None` so active sessions keep normal forwarding.
+#[cfg(any(not(nv_rs_edu_guest), test))]
+#[inline(never)]
+pub(crate) fn handle_revoked_or_quarantined_01b2(
+    gpu_id: u32,
+    target_kind: nv_rs_core::rmapi::gpu::Kind,
+    top: &mut [u8],
+    params: &[u8],
+) -> Option<NvStatus> {
+    if top.len() < 0x20
+        || rd_u32_le(top, 8) != nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_STATE_01B2
+        || !gpu_is_revoked_or_quarantined(gpu_id)
+    {
+        return None;
+    }
+    let st = if target_kind != nv_rs_core::rmapi::gpu::Kind::Subdevice {
+        NvStatus::NOT_SUPPORTED
+    } else if (rd_u32_le(top, 12) & 1) != 0 {
+        NvStatus(0x59) // NV_ERR_LIB_RM_VERSION_MISMATCH
+    } else if params.len() != 4 {
+        NvStatus::INVALID_ARGUMENT
+    } else {
+        NvStatus(0xf) // NV_ERR_GPU_IS_LOST
+    };
+    wr_u32_le(top, 28, st.0);
+    Some(st)
 }
 
 /// Permanently DMA-quarantines any occupied native or GA10x GSP-RM session for `gpu_id`
@@ -5183,6 +5320,22 @@ pub fn forward_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
+    forward_escape_with_target_kind(gpu_id, escape, top, params, None)
+}
+
+/// Like [`forward_escape`], carrying an optional `ControlNode.classes` target kind so
+/// `CMD_GPU_QUERY_STATE_01B2` (`0x2080_01b2`) on revoked/quarantined sessions (active or
+/// inactive after park failure) validates that the target handle is a Subdevice (`0x2080`)
+/// before returning `NV_ERR_GPU_IS_LOST` (`0xf`) and rejects unsupported Device (`0x0080`)
+/// controls with `NV_ERR_NOT_SUPPORTED` (`0x56`).
+#[inline(never)]
+pub(crate) fn forward_escape_with_target_kind(
+    gpu_id: u32,
+    escape: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    target_kind: Option<nv_rs_core::rmapi::gpu::Kind>,
+) -> Option<NvStatus> {
     if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
         return None;
     }
@@ -5191,20 +5344,66 @@ pub fn forward_escape(
     let status = {
         let _guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        let session = pool.by_gpu_mut(gpu_id)?;
-        if !session.active || session.pci.is_null() || session.workspace.is_null() {
-            return None;
-        }
         if escape == 0x2a
             && top.len() >= 0x20
             && rd_u32_le(top, 8) == nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_STATE_01B2
-            && (session.hs_unquiesced
-                || session.dma_retained
-                || pci_is_suspend_dma_revoked(session.pci))
         {
-            let st = NvStatus(0xf); // NV_ERR_GPU_IS_LOST
-            wr_u32_le(top, 28, st.0);
-            return Some(st);
+            if let Some(session) = pool
+                .sessions
+                .iter()
+                .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
+            {
+                if session.hs_unquiesced
+                    || session.dma_retained
+                    || (!session.pci.is_null() && pci_is_suspend_dma_revoked(session.pci))
+                {
+                    let client = rd_u32_le(top, 0);
+                    let object = rd_u32_le(top, 4);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let tracked_class = if !session.workspace.is_null() {
+                        unsafe { &*session.workspace }
+                            .legacy_objects
+                            .class_of(client, object)
+                    } else {
+                        None
+                    };
+                    #[cfg(nv_rs_edu_guest)]
+                    let tracked_class: Option<u32> = None;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let tracked_subdev = session.has_subdevice(client, object);
+                    #[cfg(nv_rs_edu_guest)]
+                    let tracked_subdev = false;
+                    let is_subdevice = target_kind
+                        == Some(nv_rs_core::rmapi::gpu::Kind::Subdevice)
+                        || tracked_subdev
+                        || tracked_class == Some(nv_rs_core::rmapi::gpu::CLASS_SUBDEVICE);
+                    let is_known_non_subdevice = target_kind
+                        .is_some_and(|k| k != nv_rs_core::rmapi::gpu::Kind::Subdevice)
+                        || tracked_class
+                            .is_some_and(|c| c != nv_rs_core::rmapi::gpu::CLASS_SUBDEVICE);
+                    if is_subdevice {
+                        let st = if (rd_u32_le(top, 12) & 1) != 0 {
+                            NvStatus(0x59) // NV_ERR_LIB_RM_VERSION_MISMATCH
+                        } else if params.len() != 4 {
+                            NvStatus::INVALID_ARGUMENT
+                        } else {
+                            NvStatus(0xf) // NV_ERR_GPU_IS_LOST
+                        };
+                        wr_u32_le(top, 28, st.0);
+                        return Some(st);
+                    }
+                    if is_known_non_subdevice {
+                        let st = NvStatus::NOT_SUPPORTED;
+                        wr_u32_le(top, 28, st.0);
+                        return Some(st);
+                    }
+                    return None;
+                }
+            }
+        }
+        let session = pool.by_gpu_mut(gpu_id)?;
+        if !session.active || session.pci.is_null() || session.workspace.is_null() {
+            return None;
         }
         if session.hs_unquiesced {
             let st = NvStatus(0x40); // NV_ERR_INVALID_STATE
@@ -5628,20 +5827,17 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
 /// and unit tests so rollback tests assert against the exact snapshot + publish sequence
 /// production executes.
 ///
-/// Looks up the active, quiesced native session for `gpu_id`, borrows its static identity
-/// metadata (if present), and invokes `publish_node` to snapshot prior `Node` facts into
-/// `out_snapshot` and publish the new VRAM window, static/extended info, and FB topology
-/// (`None` clears any stale override so RMAPI uses the GA10x fallback).
+/// Looks up the single active, quiesced native session matching `(gpu_id, expected_gen)` and
+/// reads its VRAM window, static identity metadata (if present), and FB topology together from
+/// that same validated record under the lock so an adopting worker can never combine saved
+/// facts from a retired session with a newer replacement session's identity.
 #[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn publish_gsp_session_facts_with<F>(
     pool: &GspSessionPool,
     gpu_id: u32,
-    usable_base: u64,
-    client_end: u64,
-    vram_total_bytes: u64,
-    fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
+    expected_gen: u64,
     out_snapshot: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
     publish_node: F,
 ) -> bool
@@ -5656,11 +5852,16 @@ where
         &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
     ) -> bool,
 {
-    let Some(s) = pool
-        .sessions
-        .iter()
-        .find(|s| s.active && !s.hs_unquiesced && !s.dma_retained && s.gpu_id == gpu_id)
-    else {
+    if expected_gen == 0 {
+        return false;
+    }
+    let Some(s) = pool.sessions.iter().find(|s| {
+        s.active
+            && !s.hs_unquiesced
+            && !s.dma_retained
+            && s.gpu_id == gpu_id
+            && s.session_gen == expected_gen
+    }) else {
         return false;
     };
     let static_info = s.has_static_info.then_some((
@@ -5669,44 +5870,43 @@ where
         &s.static_info.gpu_short_name,
         s.static_info.chip_sub_rev,
     ));
+    #[cfg(not(nv_rs_edu_guest))]
+    let fb_topology = s.published_fb_topology;
+    #[cfg(nv_rs_edu_guest)]
+    let fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology> = None;
     publish_node(
         gpu_id,
-        usable_base,
-        client_end,
-        vram_total_bytes,
+        s.published_usable_base,
+        s.published_client_end,
+        s.published_vram_total_bytes,
         static_info,
         fb_topology,
         out_snapshot,
     )
 }
 
-/// Publishes GSP session VRAM window, static info, and FB topology to `ControlNode` after
-/// capturing the GPU's prior `Node` facts into `out_snapshot` (returning `true` when captured).
+/// Publishes GSP session VRAM window, static info, and FB topology to `ControlNode` from the
+/// validated `(gpu_id, expected_gen)` session record after capturing the GPU's prior `Node`
+/// facts into `out_snapshot` (returning `true` when captured).
 ///
 /// Passing `fb_topology = None` (`TopologyProbeOutcome::Fallback`) clears any stale `Node`
 /// topology override so RMAPI falls back to GA10x defaults.
 ///
 /// Caller MUST hold `NodeLockGuard` (`nv_rs_rmapi_node_lock`) followed by `GspSessionsGuard`
-/// (`nv_rs_rm_api_lock`) so no escape or GPU-nice latch can intervene between
+/// (`nv_rs_gsp_sessions_lock`) so no escape, teardown, or GPU-nice latch can intervene between
 /// `verify_adoptable_active_session` and the `Node` write.
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 #[inline(never)]
 fn publish_gsp_session_facts_locked(
     pool: &GspSessionPool,
     gpu_id: u32,
-    usable_base: u64,
-    client_end: u64,
-    vram_total_bytes: u64,
-    fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
+    expected_gen: u64,
     out_snapshot: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
 ) -> bool {
     publish_gsp_session_facts_with(
         pool,
         gpu_id,
-        usable_base,
-        client_end,
-        vram_total_bytes,
-        fb_topology,
+        expected_gen,
         out_snapshot,
         |id, base, end, total, info, topo, out| unsafe {
             crate::rmapi_node::snapshot_and_publish_gsp_session_facts(
@@ -5716,10 +5916,11 @@ fn publish_gsp_session_facts_locked(
     )
 }
 
-/// Verifies under `NodeLockGuard` then `GspSessionsGuard` that `gpu_id` still holds an active,
-/// quiesced native session across both the check and `publish_locked` write to `Node`, and
-/// verifies again under `_park_guard` immediately before entering `nv_rs_runtime_park`,
-/// skipping publish/park if the session became `hs_unquiesced` (`-EIO`) or inactive/gone (`-EBUSY`).
+/// Verifies under `NodeLockGuard` then `GspSessionsGuard` that `(gpu_id, expected_gen)` still
+/// holds the exact active, quiesced native session across both the check and `publish_locked`
+/// write to `Node`, and verifies again under `_park_guard` immediately before publishing
+/// readiness (`nv_rs_runtime_publish_ready`), skipping publish/park if the session became
+/// `hs_unquiesced` (`-EIO`) or was retired/replaced/inactive (`-EBUSY`).
 ///
 /// Whenever start fails after `publish_locked` has run (either post-publish verification or
 /// `park_locked` failing), `restore_locked` runs under `NodeLockGuard` (canonical
@@ -5729,10 +5930,12 @@ fn publish_gsp_session_facts_locked(
 /// When `claim_worker_ownership` is `true` (dedicated runtime worker), sets `session.worker_owned`
 /// under `GspSessionsGuard` before publishing/parking so diagnostic last-file cleanup
 /// (`nv_rs_rmapi_gpu_release`) cannot tear down the session while the worker is ready, and clears
-/// `worker_owned` on any error path where parking is skipped.
+/// `worker_owned` on any error path where parking is skipped (scoped to `expected_gen`).
 #[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
+#[allow(clippy::too_many_arguments)]
 fn run_verified_publish_and_park_inner<Ctx, FPub, FRestore, FBetween, FPark>(
     gpu_id: u32,
+    expected_gen: u64,
     claim_worker_ownership: bool,
     ctx: &mut Ctx,
     publish_locked: FPub,
@@ -5750,20 +5953,22 @@ where
         let _node_guard = NodeLockGuard::acquire();
         let _check_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        if let Err(err) = pool.verify_adoptable_active_session(gpu_id) {
+        if let Err(err) = pool.verify_adoptable_active_session(gpu_id, expected_gen) {
             if claim_worker_ownership {
-                if let Some(s) = pool
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
-                {
+                if let Some(s) = pool.sessions.iter_mut().find(|s| {
+                    s.is_occupied() && s.gpu_id == gpu_id && s.session_gen == expected_gen
+                }) {
                     s.worker_owned = false;
                 }
             }
             return Err(err);
         }
         if claim_worker_ownership {
-            if let Some(s) = pool.by_gpu_mut(gpu_id) {
+            if let Some(s) = pool
+                .sessions
+                .iter_mut()
+                .find(|s| s.active && s.gpu_id == gpu_id && s.session_gen == expected_gen)
+            {
                 s.worker_owned = true;
             }
         }
@@ -5773,35 +5978,36 @@ where
     let park_outcome = {
         let _park_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        if let Err(err) = pool.verify_adoptable_active_session(gpu_id) {
+        if let Err(err) = pool.verify_adoptable_active_session(gpu_id, expected_gen) {
             if claim_worker_ownership {
-                if let Some(s) = pool
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
-                {
+                if let Some(s) = pool.sessions.iter_mut().find(|s| {
+                    s.is_occupied() && s.gpu_id == gpu_id && s.session_gen == expected_gen
+                }) {
                     s.worker_owned = false;
                 }
             }
             Err((err, false))
         } else {
             if claim_worker_ownership {
-                if let Some(s) = pool.by_gpu_mut(gpu_id) {
+                if let Some(s) = pool
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.active && s.gpu_id == gpu_id && s.session_gen == expected_gen)
+                {
                     s.worker_owned = true;
                 }
             }
             match park_locked() {
                 Ok(()) => Ok(()),
                 Err(err) => {
-                    // `nv_rs_runtime_park` refused to publish readiness because lost-device
-                    // suspend revocation (or device removal) completed under `p->access`.
-                    // Quarantine the slot fail-closed before dropping `GspSessionsGuard` so
-                    // no caller can observe an active session or a successful start.
-                    if let Some(s) = pool
-                        .sessions
-                        .iter_mut()
-                        .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
-                    {
+                    // `nv_rs_runtime_publish_ready` refused to publish readiness because
+                    // lost-device suspend revocation (or device removal) completed under
+                    // `p->access`. Quarantine the slot fail-closed before dropping
+                    // `GspSessionsGuard` so no caller can observe an active session or a
+                    // successful start.
+                    if let Some(s) = pool.sessions.iter_mut().find(|s| {
+                        s.is_occupied() && s.gpu_id == gpu_id && s.session_gen == expected_gen
+                    }) {
                         s.worker_owned = false;
                         s.active = false;
                         s.booting = false;
@@ -5842,6 +6048,7 @@ where
 #[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
 fn run_verified_publish_and_park<Ctx, FPub, FRestore, FPark>(
     gpu_id: u32,
+    expected_gen: u64,
     claim_worker_ownership: bool,
     ctx: &mut Ctx,
     publish_locked: FPub,
@@ -5855,6 +6062,7 @@ where
 {
     run_verified_publish_and_park_inner(
         gpu_id,
+        expected_gen,
         claim_worker_ownership,
         ctx,
         publish_locked,
@@ -5902,15 +6110,11 @@ fn init_gsp_facts_snapshot_empty(
 /// the rollback [`nv_rs_core::rmapi::node::GspGpuFactsSnapshot`] stays off `boot_gsp_rm`'s stack.
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn publish_and_park_gsp_session(
     pci: *mut c_void,
     gpu_id: u32,
+    expected_gen: u64,
     claim_worker_ownership: bool,
-    usable_base: u64,
-    client_end: u64,
-    vram_total_bytes: u64,
-    fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
 ) -> Result<(), i32> {
     let mut snap_storage =
         core::mem::MaybeUninit::<nv_rs_core::rmapi::node::GspGpuFactsSnapshot>::uninit();
@@ -5918,18 +6122,11 @@ fn publish_and_park_gsp_session(
     let mut rollback = (snap, false);
     run_verified_publish_and_park(
         gpu_id,
+        expected_gen,
         claim_worker_ownership,
         &mut rollback,
         |state, pool| {
-            state.1 = publish_gsp_session_facts_locked(
-                pool,
-                gpu_id,
-                usable_base,
-                client_end,
-                vram_total_bytes,
-                fb_topology,
-                state.0,
-            );
+            state.1 = publish_gsp_session_facts_locked(pool, gpu_id, expected_gen, state.0);
         },
         |state| {
             if state.1 {
@@ -5939,14 +6136,17 @@ fn publish_and_park_gsp_session(
             }
         },
         || {
-            let rc = unsafe { nv_rs_runtime_park(pci) };
+            let rc = unsafe { nv_rs_runtime_publish_ready(pci) };
             if rc == 0 {
                 Ok(())
             } else {
                 Err(rc)
             }
         },
-    )
+    )?;
+    // Sleep outside `GspSessionsGuard` and `NodeLockGuard` until runtime stop is requested.
+    unsafe { nv_rs_runtime_wait_stop(pci) };
+    Ok(())
 }
 
 /// Executes the Turing–Blackwell GSP-RM boot pipeline (R620 default with GA102/GA106
@@ -6022,23 +6222,15 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             return Err(-16);
         }
         ExistingSessionAction::AdoptActive => {
-            if let Some((usable_base, client_end, vram_total_bytes, fb_topology)) = precheck.1 {
+            if let Some(session_gen) = precheck.1 {
                 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
                 {
-                    publish_and_park_gsp_session(
-                        pci,
-                        gpu_id,
-                        true,
-                        usable_base,
-                        client_end,
-                        vram_total_bytes,
-                        fb_topology,
-                    )?;
+                    publish_and_park_gsp_session(pci, gpu_id, session_gen, true)?;
                     let _node_guard = NodeLockGuard::acquire();
                     teardown_gsp_rm_checked(gpu_id)?;
                 }
                 #[cfg(any(nv_rs_edu_guest, test))]
-                let _ = (usable_base, client_end, vram_total_bytes, fb_topology);
+                let _ = session_gen;
             }
             return Ok(());
         }
@@ -6397,13 +6589,6 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     let probe_outcome = probe_gsp_fb_topology(session, ws.as_mut());
                     #[cfg(all(not(nv_rs_edu_guest), test))]
                     let probe_outcome = TopologyProbeOutcome::Fallback;
-                    #[cfg(not(nv_rs_edu_guest))]
-                    let fb_topology = match probe_outcome {
-                        TopologyProbeOutcome::Probed(topo) => Some(topo),
-                        TopologyProbeOutcome::Fallback | TopologyProbeOutcome::Cancelled => None,
-                    };
-                    #[cfg(nv_rs_edu_guest)]
-                    let fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology> = None;
                     if let Err(err) = session.finalize_level9_after_topology_probe(
                         usable_base,
                         client_end,
@@ -6417,7 +6602,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     }
                     session.workspace = ws.into_raw();
                     session.worker_owned = is_runtime_worker;
-                    Some((usable_base, client_end, effective_total, fb_topology))
+                    Some(session.session_gen)
                 } else {
                     session.workspace = ws.into_raw();
                     session.finish_diagnostic_boot_below_level9()?;
@@ -6437,20 +6622,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
         }
     };
-    if let Some((usable_base, client_end, vram_total_bytes, fb_topology)) = keep_window {
+    if let Some(session_gen) = keep_window {
         #[cfg(all(not(nv_rs_edu_guest), not(test)))]
         {
-            publish_and_park_gsp_session(
-                pci,
-                gpu_id,
-                is_runtime_worker,
-                usable_base,
-                client_end,
-                vram_total_bytes,
-                fb_topology,
-            )?;
+            publish_and_park_gsp_session(pci, gpu_id, session_gen, is_runtime_worker)?;
             // Only the dedicated runtime kthread tears down the session on stop-request exit;
-            // a direct diagnostic VFS open returns immediately from `nv_rs_runtime_park` and
+            // a direct diagnostic VFS open returns immediately from `nv_rs_runtime_wait_stop` and
             // leaves the session alive (`worker_owned == false`). Always take `NodeLockGuard`
             // before `GspSessionsGuard` (inside `teardown_gsp_rm_checked`), preserving the
             // DMA-retaining teardown path and propagating `-EIO` if teardown leaves the slot
@@ -6461,7 +6638,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
         }
         #[cfg(any(nv_rs_edu_guest, test))]
-        let _ = (usable_base, client_end, vram_total_bytes, fb_topology);
+        let _ = session_gen;
     }
     Ok(())
 }
@@ -6476,6 +6653,7 @@ pub(crate) fn test_clear_sessions() {
     for s in pool.sessions.iter_mut() {
         *s = LiveGspSession::empty();
     }
+    pool.next_session_gen = 1;
     TEST_REVOKED_PCI.lock().unwrap().clear();
     #[cfg(not(nv_rs_edu_guest))]
     {
@@ -6490,11 +6668,20 @@ pub(crate) fn test_clear_sessions() {
 pub(crate) fn test_set_session(slot: usize, gpu_id: u32, active: bool, dma_retained: bool) {
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let sgen = pool.alloc_session_gen();
     let s = &mut pool.sessions[slot];
     *s = LiveGspSession::empty();
     s.gpu_id = gpu_id;
+    s.session_gen = sgen;
     s.active = active;
     s.dma_retained = dma_retained;
+}
+
+#[cfg(test)]
+pub(crate) fn test_session_gen(slot: usize) -> u64 {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions[slot].session_gen
 }
 
 #[cfg(test)]
@@ -8922,6 +9109,7 @@ mod tests {
         //    `NodeLockGuard` + `GspSessionsGuard` across check + publish and only
         //    `GspSessionsGuard` across park; restore does NOT run on success.
         test_set_session(0, GPU_A, true, false);
+        let gen1 = test_session_gen(0);
         let mut published = false;
         let mut restored = false;
         let mut parked = false;
@@ -8929,6 +9117,7 @@ mod tests {
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
+                gen1,
                 true,
                 &mut ctx,
                 |_, _| {
@@ -8966,6 +9155,7 @@ mod tests {
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
+                gen1,
                 true,
                 &mut ctx,
                 |_, _| published = true,
@@ -8987,12 +9177,14 @@ mod tests {
         //    publish ran under both locks, park is skipped, restore runs under NodeLockGuard,
         //    returns Err(-5).
         test_set_session(0, GPU_A, true, false);
+        let gen3 = test_session_gen(0);
         published = false;
         restored = false;
         parked = false;
         assert_eq!(
             run_verified_publish_and_park_inner(
                 GPU_A,
+                gen3,
                 true,
                 &mut ctx,
                 |_, _| {
@@ -9026,12 +9218,14 @@ mod tests {
         // 4. Session becomes inactive (`active = false`) between publish and park ->
         //    park is skipped, restore runs under NodeLockGuard, returns Err(-16).
         test_set_session(0, GPU_A, true, false);
+        let gen4 = test_session_gen(0);
         published = false;
         restored = false;
         parked = false;
         assert_eq!(
             run_verified_publish_and_park_inner(
                 GPU_A,
+                gen4,
                 true,
                 &mut ctx,
                 |_, _| published = true,
@@ -9063,6 +9257,7 @@ mod tests {
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
+                1,
                 true,
                 &mut ctx,
                 |_, _| published = true,
@@ -9079,15 +9274,17 @@ mod tests {
         assert!(!parked);
 
         // 6. Park itself fails with `-EIO` (lost-device suspend revocation raced under `p->access`
-        //    before `nv_rs_runtime_park` could publish `runtime_ready`) -> slot is deactivated and
+        //    before `nv_rs_runtime_publish_ready` could publish `runtime_ready`) -> slot is deactivated and
         //    quarantined fail-closed (`hs_unquiesced`, `dma_retained`, `boot_cancelled`,
         //    `!worker_owned`), restore runs under `NodeLockGuard`, and `Err(-5)` is returned
         //    without signaling success.
         test_set_session(0, GPU_A, true, false);
+        let gen6 = test_session_gen(0);
         restored = false;
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
+                gen6,
                 true,
                 &mut ctx,
                 |_, _| {},
@@ -11074,11 +11271,13 @@ mod tests {
 
         // 1. Worker adopts/parks on session (`claim_worker_ownership == true`) -> sets `worker_owned`.
         test_set_session(0, GPU_A, true, false);
+        let gen1 = test_session_gen(0);
         let mut saw_worker_owned_while_parked = false;
         let mut ctx = ();
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
+                gen1,
                 true,
                 &mut ctx,
                 |_, pool| {
@@ -11118,8 +11317,17 @@ mod tests {
 
         // 2. Diagnostic session (`worker_owned == false`) IS torn down by `teardown_diagnostic_gsp_rm`.
         test_set_session(0, GPU_A, true, false);
+        let gen2 = test_session_gen(0);
         assert_eq!(
-            run_verified_publish_and_park(GPU_A, false, &mut ctx, |_, _| {}, |_| {}, || Ok(())),
+            run_verified_publish_and_park(
+                GPU_A,
+                gen2,
+                false,
+                &mut ctx,
+                |_, _| {},
+                |_| {},
+                || Ok(()),
+            ),
             Ok(())
         );
         {
@@ -11132,9 +11340,11 @@ mod tests {
 
         // 3. When park is skipped on error, `worker_owned` is cleared before returning.
         test_set_session(0, GPU_A, true, false);
+        let gen3 = test_session_gen(0);
         assert_eq!(
             run_verified_publish_and_park_inner(
                 GPU_A,
+                gen3,
                 true,
                 &mut ctx,
                 |_, _| {},
@@ -11585,7 +11795,8 @@ mod tests {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
             assert!(!pool.has_session(GPU_A));
-            assert_eq!(pool.verify_adoptable_active_session(GPU_A), Err(-5));
+            let sgen = pool.sessions[0].session_gen;
+            assert_eq!(pool.verify_adoptable_active_session(GPU_A, sgen), Err(-5));
             assert!(pool.has_occupied_slot(GPU_A));
         }
 
@@ -11638,7 +11849,8 @@ mod tests {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
             assert!(!pool.has_session(GPU_A));
-            assert_eq!(pool.verify_adoptable_active_session(GPU_A), Err(-5));
+            let sgen = pool.sessions[0].session_gen;
+            assert_eq!(pool.verify_adoptable_active_session(GPU_A, sgen), Err(-5));
         }
 
         // 3. Control: uncancelled boot reservation passes both Bus Master enable and pre-fw checks.
@@ -12239,23 +12451,50 @@ mod tests {
             captured: bool,
         }
 
-        let set_session_static = |uuid: [u8; 16], name: [u8; 64], short: [u8; 64], sub_rev: u8| {
-            let _guard = GspSessionsGuard::acquire();
-            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-            let s = &mut pool.sessions[0];
-            s.has_static_info = true;
-            s.static_info.gpu_uuid = uuid;
-            s.static_info.gpu_name = name;
-            s.static_info.gpu_short_name = short;
-            s.static_info.chip_sub_rev = sub_rev;
-        };
+        let set_session_facts =
+            |uuid: [u8; 16],
+             name: [u8; 64],
+             short: [u8; 64],
+             sub_rev: u8,
+             base: u64,
+             end: u64,
+             total: u64,
+             topo: Option<FbTopology>| {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                let s = &mut pool.sessions[0];
+                s.has_static_info = true;
+                s.static_info.gpu_uuid = uuid;
+                s.static_info.gpu_name = name;
+                s.static_info.gpu_short_name = short;
+                s.static_info.chip_sub_rev = sub_rev;
+                s.published_usable_base = base;
+                s.published_client_end = end;
+                s.published_vram_total_bytes = total;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    s.published_fb_topology = topo;
+                }
+                #[cfg(nv_rs_edu_guest)]
+                let _ = topo;
+            };
 
         // 1. First open where park fails (-EIO): snapshot taken by the shared production
         //    publisher (`publish_gsp_session_facts_with` -> `snapshot_and_publish_gsp_session_facts`)
         //    is restored under NodeLockGuard, clearing VRAM window, topology, static info, and
         //    gpu_initialized back to pre-open state while preserving DMA quarantine.
         test_set_session(0, GPU_A, true, false);
-        set_session_static(uuid1, name1, short1, 2);
+        let gen1 = test_session_gen(0);
+        set_session_facts(
+            uuid1,
+            name1,
+            short1,
+            2,
+            0x20_0000,
+            0x2_0000_0000,
+            0x3_0000_0000,
+            Some(topo1),
+        );
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12265,16 +12504,14 @@ mod tests {
             assert_eq!(
                 run_verified_publish_and_park(
                     GPU_A,
+                    gen1,
                     true,
                     &mut ctx,
                     |c, pool| {
                         c.captured = publish_gsp_session_facts_with(
                             pool,
                             GPU_A,
-                            0x20_0000,
-                            0x2_0000_0000,
-                            0x3_0000_0000,
-                            Some(topo1),
+                            gen1,
                             &mut c.snap,
                             |id, base, end, total, info, topo, out| {
                                 c.node.snapshot_and_publish_gsp_session_facts(
@@ -12321,7 +12558,17 @@ mod tests {
 
         // 2. Successful start with `TopologyProbeOutcome::Probed(topo1)`: facts stay published.
         test_set_session(0, GPU_A, true, false);
-        set_session_static(uuid1, name1, short1, 2);
+        let gen2 = test_session_gen(0);
+        set_session_facts(
+            uuid1,
+            name1,
+            short1,
+            2,
+            0x20_0000,
+            0x2_0000_0000,
+            0x3_0000_0000,
+            Some(topo1),
+        );
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12331,16 +12578,14 @@ mod tests {
             assert_eq!(
                 run_verified_publish_and_park(
                     GPU_A,
+                    gen2,
                     true,
                     &mut ctx,
                     |c, pool| {
                         c.captured = publish_gsp_session_facts_with(
                             pool,
                             GPU_A,
-                            0x20_0000,
-                            0x2_0000_0000,
-                            0x3_0000_0000,
-                            Some(topo1),
+                            gen2,
                             &mut c.snap,
                             |id, base, end, total, info, topo, out| {
                                 c.node.snapshot_and_publish_gsp_session_facts(
@@ -12377,7 +12622,17 @@ mod tests {
         // 3. Clean restart publishing `TopologyProbeOutcome::Fallback` (`fb_topology = None`)
         //    clears the stale `Some(topo1)` override so RMAPI uses the GA10x fallback.
         test_set_session(0, GPU_A, true, false);
-        set_session_static(uuid1, name1, short1, 2);
+        let gen3 = test_session_gen(0);
+        set_session_facts(
+            uuid1,
+            name1,
+            short1,
+            2,
+            0x40_0000,
+            0x2_4000_0000,
+            0x3_0000_0000,
+            None,
+        );
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12387,16 +12642,14 @@ mod tests {
             assert_eq!(
                 run_verified_publish_and_park(
                     GPU_A,
+                    gen3,
                     true,
                     &mut ctx,
                     |c, pool| {
                         c.captured = publish_gsp_session_facts_with(
                             pool,
                             GPU_A,
-                            0x40_0000,
-                            0x2_4000_0000,
-                            0x3_0000_0000,
-                            None,
+                            gen3,
                             &mut c.snap,
                             |id, base, end, total, info, topo, out| {
                                 c.node.snapshot_and_publish_gsp_session_facts(
@@ -12428,7 +12681,17 @@ mod tests {
         // 4. Subsequent restart whose park fails restores the exact prior session's snapshot
         //    (keeping `0x40_0000..=0x2_3fff_ffff` and `fb_topology = None`, retracting `topo2`).
         test_set_session(0, GPU_A, true, false);
-        set_session_static([0x22u8; 16], name1, short1, 5);
+        let gen4 = test_session_gen(0);
+        set_session_facts(
+            [0x22u8; 16],
+            name1,
+            short1,
+            5,
+            0x80_0000,
+            0x4_0000_0000,
+            0x6_0000_0000,
+            Some(topo2),
+        );
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12438,16 +12701,14 @@ mod tests {
             assert_eq!(
                 run_verified_publish_and_park(
                     GPU_A,
+                    gen4,
                     true,
                     &mut ctx,
                     |c, pool| {
                         c.captured = publish_gsp_session_facts_with(
                             pool,
                             GPU_A,
-                            0x80_0000,
-                            0x4_0000_0000,
-                            0x6_0000_0000,
-                            Some(topo2),
+                            gen4,
                             &mut c.snap,
                             |id, base, end, total, info, topo, out| {
                                 c.node.snapshot_and_publish_gsp_session_facts(
@@ -12928,5 +13189,546 @@ mod tests {
         assert_eq!((steps, delays), (2, 1));
 
         test_clear_sessions();
+    }
+
+    #[test]
+    fn lockfree_session_and_loss_queries_do_not_acquire_sessions_lock() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::test_clear_slots();
+        const GPU_A: u32 = 0x0033_0000;
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_b000);
+
+        test_set_session(0, GPU_A, true, false);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            unsafe {
+                (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0].pci = fake_pci;
+            }
+        }
+
+        // Hold `GspSessionsGuard` while invoking every ioctl-path query: if any of them
+        // attempted to acquire `GspSessionsGuard` (`TEST_GSP_SESSIONS_LOCK`), this would
+        // self-deadlock immediately.
+        {
+            let _held = GspSessionsGuard::acquire();
+            assert!(any_active_session());
+            assert!(has_active_session(GPU_A));
+            assert!(has_active_session(0));
+            assert!(has_session_for(GPU_A));
+            assert!(!gpu_is_revoked_or_quarantined(GPU_A));
+
+            test_revoke_pci_for_suspend(fake_pci);
+            assert!(gpu_is_revoked_or_quarantined(GPU_A));
+            test_clear_pci_suspend_revoked(fake_pci);
+            assert!(!gpu_is_revoked_or_quarantined(GPU_A));
+        }
+
+        // Deactivate and quarantine -> drop of `GspSessionsGuard` publishes shadow atomics.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let s = unsafe { &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0] };
+            s.active = false;
+            s.hs_unquiesced = true;
+            s.dma_retained = true;
+        }
+        {
+            let _held = GspSessionsGuard::acquire();
+            assert!(!any_active_session());
+            assert!(!has_session_for(GPU_A));
+            assert!(gpu_is_revoked_or_quarantined(GPU_A));
+        }
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn forwarded_subdevice_01b2_reports_gpu_is_lost_when_inactive_and_rejects_device_handle() {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::rmapi::gpu::{GpuFacts, Kind, CMD_GPU_QUERY_STATE_01B2};
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
+        use nv_rs_core::rmapi::system::Gpu;
+        use nv_rs_core::rmapi::escape;
+
+        struct VecSlots<T>(std::vec::Vec<Option<T>>);
+        impl<T> SlotStorage<T> for VecSlots<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] { &self.0 }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] { &mut self.0 }
+            fn push_none(&mut self) -> Option<usize> {
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+        struct VecBuf<T>(std::vec::Vec<T>);
+        impl<T> VecStorage<T> for VecBuf<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[T] { &self.0 }
+            fn as_mut_slice(&mut self) -> &mut [T] { &mut self.0 }
+            fn clear(&mut self) { self.0.clear(); }
+            fn try_push(&mut self, value: T) -> bool { self.0.push(value); true }
+        }
+        struct TestHostAlloc;
+        impl RmAlloc for TestHostAlloc {
+            type Slots<T> = VecSlots<T>;
+            type Vec<T> = VecBuf<T>;
+        }
+
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::test_clear_slots();
+        const GPU_A: u32 = 0x0034_0000;
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_c000);
+
+        let mut node = std::boxed::Box::new(ControlNode::<4, 16, TestHostAlloc>::new());
+        let facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x10de_1537, 0xa1);
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus: 0x34,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2504,
+                    },
+                    gpu_id: GPU_A,
+                    interrupt_line: 0,
+                    reg_address: 0xde00_0000,
+                    reg_size: 0x100_0000,
+                    fb_address: 0x40_0000_0000,
+                    fb_size: 0x3_0000_0000,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner_caller = Caller {
+            owner: 10,
+            pid: 100,
+            admin: true,
+            gpu_access: !0u32,
+            pinned: false,
+        };
+        let other_caller = Caller {
+            owner: 20,
+            pid: 200,
+            admin: false,
+            gpu_access: !0u32,
+            pinned: false,
+        };
+        let mut os = NoOs;
+        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+        let mut writes = UserWrites::default();
+
+        // Allocate root client in `node.server`, then insert forwarded Device (`0x0080`)
+        // and Subdevice (`0x2080`) handles ONLY into `node.classes` (mirroring
+        // `on_gsp_legacy_object_alloc`: absent from `node.server`).
+        let mut alloc_root = [0u8; 0x30];
+        let call = Call {
+            caller: owner_caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        match node.prepare(&call, &mut alloc_root) {
+            Step::Finish(rc) => assert_eq!(rc, 0),
+            Step::Copy { .. } => assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut engine,
+                    &call,
+                    &mut alloc_root,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            ),
+        }
+        let h_client = rd_u32_le(&alloc_root, 8);
+        assert_ne!(h_client, 0);
+
+        let h_dev = 0xbeef_0080u32;
+        let h_sub = 0xbeef_2080u32;
+        let make_entry = |handle: u32, parent: u32, kind: Kind| nv_rs_core::rmapi::gpu::Entry {
+            client: h_client,
+            handle,
+            parent,
+            kind,
+            gpu_id: GPU_A,
+            instance: 0,
+            cache_instance: None,
+            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        };
+        assert!(node.classes.insert_entry(make_entry(h_dev, h_client, Kind::Device)).is_ok());
+        assert!(node.classes.insert_entry(make_entry(h_sub, h_dev, Kind::Subdevice)).is_ok());
+
+        let make_01b2_top = |client: u32, object: u32| -> [u8; 0x20] {
+            let mut top = [0u8; 0x20];
+            wr_u32_le(&mut top, 0, client);
+            wr_u32_le(&mut top, 4, object);
+            wr_u32_le(&mut top, 8, CMD_GPU_QUERY_STATE_01B2);
+            wr_u32_le(&mut top, 16, 0x1000);
+            wr_u32_le(&mut top, 24, 4);
+            top
+        };
+
+        // 1. Healthy active session: `handle_revoked_or_quarantined_01b2` returns `None`
+        //    so normal forwarding continues undisturbed.
+        test_set_session(0, GPU_A, true, false);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            unsafe {
+                (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0].pci = fake_pci;
+            }
+        }
+        let mut top_healthy = make_01b2_top(h_client, h_sub);
+        let params4 = [0u8; 4];
+        assert_eq!(
+            handle_revoked_or_quarantined_01b2(GPU_A, Kind::Subdevice, &mut top_healthy, &params4),
+            None
+        );
+
+        // 2. Active revoked session: 4-byte `0x2080_01b2` on owned Device handle is rejected
+        //    with `NOT_SUPPORTED` (0x56), NOT `GPU_IS_LOST`; valid Subdevice returns `GPU_IS_LOST`.
+        test_revoke_pci_for_suspend(fake_pci);
+        let mut top_dev = make_01b2_top(h_client, h_dev);
+        assert!(node.gsp_forward_allowed(&owner_caller, 0x2a, &top_dev));
+        let dev_entry = node.classes.find(h_client, h_dev).unwrap();
+        assert_eq!(
+            handle_revoked_or_quarantined_01b2(dev_entry.gpu_id, dev_entry.kind, &mut top_dev, &params4),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(rd_u32_le(&top_dev, 28), NvStatus::NOT_SUPPORTED.0);
+
+        let mut top_dev_fwd = make_01b2_top(h_client, h_dev);
+        let mut p_dev = [0u8; 4];
+        assert_eq!(
+            forward_escape_with_target_kind(GPU_A, 0x2a, &mut top_dev_fwd, &mut p_dev, Some(Kind::Device)),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(rd_u32_le(&top_dev_fwd, 28), NvStatus::NOT_SUPPORTED.0);
+
+        let mut top_sub_rev = make_01b2_top(h_client, h_sub);
+        let mut p_sub = [0u8; 4];
+        assert_eq!(
+            forward_escape_with_target_kind(GPU_A, 0x2a, &mut top_sub_rev, &mut p_sub, Some(Kind::Subdevice)),
+            Some(NvStatus(0xf))
+        );
+        assert_eq!(rd_u32_le(&top_sub_rev, 28), 0xf);
+
+        // 3. Park failure deactivates the session (`active = false`, `hs_unquiesced = true`,
+        //    `dma_retained = true`): forwarded Subdevice (absent from `node.server`!) MUST
+        //    report `GPU_IS_LOST` (0xf) instead of falling through to `OBJECT_NOT_FOUND` (0x57),
+        //    while owned Device handle is still rejected with `NOT_SUPPORTED` (0x56) and an
+        //    unauthorized caller is rejected by `gsp_forward_allowed`.
+        test_clear_pci_suspend_revoked(fake_pci);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let s = unsafe { &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0] };
+            s.active = false;
+            s.hs_unquiesced = true;
+            s.dma_retained = true;
+        }
+        assert!(!any_active_session());
+        assert!(!has_session_for(GPU_A));
+
+        let mut top_sub_inactive = make_01b2_top(h_client, h_sub);
+        assert!(node.gsp_forward_allowed(&owner_caller, 0x2a, &top_sub_inactive));
+        assert!(!node.gsp_forward_allowed(&other_caller, 0x2a, &top_sub_inactive));
+        let sub_entry = node.classes.find(h_client, h_sub).unwrap();
+        assert_eq!(
+            handle_revoked_or_quarantined_01b2(
+                sub_entry.gpu_id,
+                sub_entry.kind,
+                &mut top_sub_inactive,
+                &params4,
+            ),
+            Some(NvStatus(0xf))
+        );
+        assert_eq!(rd_u32_le(&top_sub_inactive, 28), 0xf);
+
+        let mut top_sub_fwd_inactive = make_01b2_top(h_client, h_sub);
+        assert_eq!(
+            forward_escape_with_target_kind(
+                GPU_A,
+                0x2a,
+                &mut top_sub_fwd_inactive,
+                &mut p_sub,
+                Some(Kind::Subdevice),
+            ),
+            Some(NvStatus(0xf))
+        );
+        assert_eq!(rd_u32_le(&top_sub_fwd_inactive, 28), 0xf);
+
+        let mut top_dev_inactive = make_01b2_top(h_client, h_dev);
+        assert_eq!(
+            handle_revoked_or_quarantined_01b2(
+                dev_entry.gpu_id,
+                dev_entry.kind,
+                &mut top_dev_inactive,
+                &params4,
+            ),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(rd_u32_le(&top_dev_inactive, 28), NvStatus::NOT_SUPPORTED.0);
+
+        // Unknown handle falls through (returns `None`).
+        let mut top_unknown = make_01b2_top(h_client, 0xdead_beef);
+        assert_eq!(node.classes.find(h_client, 0xdead_beef), None);
+        assert_eq!(
+            forward_escape_with_target_kind(GPU_A, 0x2a, &mut top_unknown, &mut p_sub, None),
+            None
+        );
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn adopting_worker_rejects_stale_session_generation_and_publishes_single_record() {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::rmapi::gpu::{FbTopology, GpuFacts};
+        use nv_rs_core::rmapi::memory::VideoRegion;
+        use nv_rs_core::rmapi::node::{ControlNode, GspGpuFactsSnapshot};
+        use nv_rs_core::rmapi::system::Gpu;
+
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0035_0000;
+
+        let mut node = std::boxed::Box::new(ControlNode::<4, 16>::new());
+        let facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x10de_1537, 0xa1);
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus: 0x35,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2504,
+                    },
+                    gpu_id: GPU_A,
+                    interrupt_line: 0,
+                    reg_address: 0xde00_0000,
+                    reg_size: 0x100_0000,
+                    fb_address: 0x40_0000_0000,
+                    fb_size: 0x3_0000_0000,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+
+        let topo_a = FbTopology {
+            bus_width: 192,
+            ram_type: 15,
+            fbp_count: 3,
+            fbp_mask: 0x7,
+            ltc_count: 6,
+            ltc_mask: 0x3f,
+            lts_count: 24,
+            l2_size: 3072,
+            bank_swizzle_alignment: Some(0x1000),
+        };
+        let topo_b = FbTopology {
+            bus_width: 384,
+            ram_type: 15,
+            fbp_count: 6,
+            fbp_mask: 0x3f,
+            ltc_count: 12,
+            ltc_mask: 0xfff,
+            lts_count: 48,
+            l2_size: 6144,
+            bank_swizzle_alignment: Some(0x2000),
+        };
+        let uuid_a = [0x11u8; 16];
+        let uuid_b = [0x22u8; 16];
+        let mut name_a = [0u8; 64];
+        name_a[..4].copy_from_slice(b"SESS");
+        let mut name_b = [0u8; 64];
+        name_b[..5].copy_from_slice(b"SESSB");
+        let mut short_a = [0u8; 64];
+        short_a[..5].copy_from_slice(b"GA106");
+        let mut short_b = [0u8; 64];
+        short_b[..5].copy_from_slice(b"GA102");
+
+        // 1. Session A is active; adopting worker classifies it and captures `gen_a`.
+        test_set_session(0, GPU_A, true, false);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            s.has_static_info = true;
+            s.static_info.gpu_uuid = uuid_a;
+            s.static_info.gpu_name = name_a;
+            s.static_info.gpu_short_name = short_a;
+            s.static_info.chip_sub_rev = 1;
+            s.published_usable_base = 0x20_0000;
+            s.published_client_end = 0x2_0000_0000;
+            s.published_vram_total_bytes = 0x3_0000_0000;
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                s.published_fb_topology = Some(topo_a);
+            }
+        }
+        let gen_a = {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            let (action, gen_opt) = pool.classify_gpu_for_boot(ptr::null_mut(), GPU_A, 9, true, false);
+            assert_eq!(action, ExistingSessionAction::AdoptActive);
+            gen_opt.expect("AdoptActive returns session generation")
+        };
+
+        // 2. While the adopting worker dropped the session lock, Session A is torn down and
+        //    Session B boots in its place on the SAME `gpu_id` with distinct facts and `gen_b`.
+        test_set_session(0, GPU_A, true, false);
+        let gen_b = test_session_gen(0);
+        assert_ne!(gen_a, gen_b);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            s.worker_owned = true;
+            s.has_static_info = true;
+            s.static_info.gpu_uuid = uuid_b;
+            s.static_info.gpu_name = name_b;
+            s.static_info.gpu_short_name = short_b;
+            s.static_info.chip_sub_rev = 7;
+            s.published_usable_base = 0x80_0000;
+            s.published_client_end = 0x4_0000_0000;
+            s.published_vram_total_bytes = 0x6_0000_0000;
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                s.published_fb_topology = Some(topo_b);
+            }
+        }
+
+        // 3. Stale worker for `gen_a` MUST be rejected (-EBUSY) without publishing, parking,
+        //    or clearing Session B's `worker_owned`.
+        let mut pub_ran = false;
+        let mut park_ran = false;
+        let mut ctx = ();
+        assert_eq!(
+            run_verified_publish_and_park(
+                GPU_A,
+                gen_a,
+                true,
+                &mut ctx,
+                |_, _| pub_ran = true,
+                |_| unreachable!("restore must not run when publish was skipped"),
+                || {
+                    park_ran = true;
+                    Ok(())
+                },
+            ),
+            Err(-16)
+        );
+        assert!(!pub_ran);
+        assert!(!park_ran);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert!(pool.sessions[0].worker_owned);
+            let mut snap = GspGpuFactsSnapshot::empty();
+            assert!(!publish_gsp_session_facts_with(
+                pool,
+                GPU_A,
+                gen_a,
+                &mut snap,
+                |_, _, _, _, _, _, _| unreachable!("stale generation must not publish"),
+            ));
+        }
+        assert!(!node.gpus.facts(GPU_A).unwrap().gpu_initialized);
+
+        // 4. Publishing with `gen_b` publishes Session B's VRAM window, topology, and identity
+        //    atomically from Session B's single validated record.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            let mut snap = GspGpuFactsSnapshot::empty();
+            assert!(publish_gsp_session_facts_with(
+                pool,
+                GPU_A,
+                gen_b,
+                &mut snap,
+                |id, base, end, total, info, topo, out| {
+                    node.snapshot_and_publish_gsp_session_facts(
+                        id, base, end, total, info, topo, out,
+                    )
+                },
+            ));
+        }
+        let f = node.gpus.facts(GPU_A).unwrap();
+        assert!(f.gpu_initialized);
+        assert_eq!(
+            f.video,
+            Some(VideoRegion {
+                base: 0x80_0000,
+                last: 0x3_ffff_ffff,
+            })
+        );
+        assert_eq!(f.vram_total_bytes, 0x6_0000_0000);
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(f.fb_topology, Some(topo_b));
+        assert_eq!(f.uuid, uuid_b);
+        assert_eq!(f.gpu_name, name_b);
+        assert_eq!(f.props.subrevision, 7);
+        assert_eq!(node.gpus.gpu_short_name(GPU_A), short_b);
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn configured_driver_version_ignores_auto_mode_0xd2_negotiation() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        nv_rs_core::rmapi::client::set_auto_driver_version(true);
+        nv_rs_core::rmapi::client::set_configured_driver_version(b"620.73.04");
+        nv_rs_core::rmapi::client::set_driver_version_override(b"620.85.02");
+
+        let mut cfg_buf = [0u8; 64];
+        let cfg_len = crate::rmapi_node::configured_driver_version(&mut cfg_buf);
+        assert_eq!(&cfg_buf[..cfg_len], b"620.73.04");
+
+        let mut active_buf = [0u8; 64];
+        let active_len = nv_rs_core::rmapi::client::copy_driver_version(&mut active_buf);
+        assert_eq!(&active_buf[..active_len], b"620.85.02");
+
+        nv_rs_core::rmapi::client::set_auto_driver_version(false);
+        nv_rs_core::rmapi::client::set_configured_driver_version(b"");
+        nv_rs_core::rmapi::client::set_driver_version_override(b"");
     }
 }

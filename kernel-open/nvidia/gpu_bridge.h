@@ -24,6 +24,10 @@ int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **d
 void nv_rs_firmware_release(void *handle);
 void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
+/* Dedicated native GSP session-pool mutex, strictly below nv_rs_rmapi_lock
+ * (lock order: rm_api -> nv_rs_rmapi_lock -> gsp_sessions_lock -> p->access). */
+void nv_rs_gsp_sessions_lock(void);
+void nv_rs_gsp_sessions_unlock(void);
 unsigned long nv_rs_gpu_registry_lock(void);
 void nv_rs_gpu_registry_unlock(unsigned long flags);
 size_t nv_rs_gpu_state_size(void);
