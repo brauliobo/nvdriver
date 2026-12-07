@@ -2750,7 +2750,12 @@ impl Ga10xGsp {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
         if !self.bus_master {
-            unsafe { nv_rs_pci_bus_master(self.pci, true) };
+            let rc = unsafe { nv_rs_pci_bus_master(self.pci, true) };
+            if rc != 0 {
+                let (h, dma) = self.hs_and_dma(3);
+                h.buf.free(dma);
+                return Err(rc);
+            }
             self.bus_master = true;
         }
         self.frts_started = true;
@@ -3707,9 +3712,12 @@ impl Ga10xGsp {
             }
             self.running = false;
         }
-        // a Turing boot that stopped before FWSEC-FRTS, or a GB20x boot before its message to the FSP (no FMC file), gave
-        // no falcon an address and set up no WPR2
-        if (self.turing() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started {
+        // A boot that stopped before its first step that can start firmware on a falcon (for
+        // example, Bus Master enable rejected by suspend revocation, or a Turing/GB20x boot
+        // before FWSEC-FRTS / FSP FMC) gave no falcon an address and set up no WPR2.
+        if (!self.launch_reached && !self.running && !self.frts_started)
+            || ((self.turing() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started)
+        {
             return true;
         }
         let mut booter_unload_ok = true;
@@ -4964,11 +4972,17 @@ pub(crate) fn boot(
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
-    if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
-        unsafe { nv_rs_pci_bus_master(pci, true) };
-        g.bus_master = true;
-    }
-    let r = g.init().and_then(|()| g.boot());
+    let r = if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
+        let rc = unsafe { nv_rs_pci_bus_master(pci, true) };
+        if rc != 0 {
+            Err(rc)
+        } else {
+            g.bus_master = true;
+            g.init().and_then(|()| g.boot())
+        }
+    } else {
+        g.init().and_then(|()| g.boot())
+    };
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;

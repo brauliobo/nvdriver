@@ -2302,7 +2302,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             if crate::gsp_bringup::has_active_session(gpu_id) {
-                crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+                let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             let node_ptr = RMAPI_NODE_PTR;
@@ -3066,7 +3066,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            crate::ga10x::end(gpu_id);
+            let _ = crate::ga10x::end(gpu_id);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
@@ -4908,7 +4908,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
             if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
-                crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+                let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
             // nvdriver's device trees of a GA10x GPU went: their GSP-RM mirrors go too
             if freed > 0 {

@@ -2248,4 +2248,39 @@ mod pm_tests {
         pm.finish_runtime_resume();
         assert!(!pm.has_resume_failed());
     }
+
+    #[test]
+    fn pm_failed_resume_preserves_retryable_restart_intent_across_worker_restart_rollback() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        // Simulate resume from a revoked suspend where power-on succeeded, worker restart failed,
+        // revocation was re-asserted, PCI rolled back to D3hot, and fail_resume() ran.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.is_suspended());
+        assert!(pm.has_resume_failed());
+        assert_eq!(pm.transitions(), 0);
+
+        // Subsequent runtime-PM retry still sees restart_runtime=true and commits only on finish.
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_suspended());
+        pm.finish_runtime_resume();
+        assert!(!pm.is_suspended());
+        assert!(!pm.has_resume_failed());
+        assert_eq!(pm.transitions(), 1);
+    }
 }

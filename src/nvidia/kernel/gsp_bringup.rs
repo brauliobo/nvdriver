@@ -22,7 +22,12 @@ use crate::{
     dma::LinuxDma,
     gpu::{GpuLease, LockedGpuRegisters},
 };
-use core::{ffi::c_void, mem, ptr, ptr::NonNull};
+use core::{
+    ffi::c_void,
+    mem, ptr,
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
@@ -68,6 +73,13 @@ const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
 const MAX_GSP_SESSIONS: usize = 8;
+const MAX_QUARANTINED_GPUS: usize = 16;
+
+/// PM/AER DMA quarantine levels shared with `kernel-open/nvidia/pci_driver.c`.
+pub(crate) const PM_QUARANTINE_NONE: u32 = 0;
+#[allow(dead_code)]
+pub(crate) const PM_QUARANTINE_RETRYABLE_NATIVE: u32 = 1;
+pub(crate) const PM_QUARANTINE_PERMANENT: u32 = 2;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
 const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
@@ -104,6 +116,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    #[cfg(not(test))]
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
@@ -1921,9 +1935,23 @@ impl LiveGspSession {
                 .any(|&(c, h)| c == client && h == handle)
     }
 
+    fn clear_dma_descriptors(&mut self) {
+        self.bootloader_dma = None;
+        self.crash_report_dma = None;
+        self.signature_dma = None;
+        self.radix3_dma = None;
+        for chunk in self.radix3_data.iter_mut() {
+            *chunk = None;
+        }
+        self.msgq_dma = None;
+        self.cmdq_dma = None;
+        self.wpr_dma = None;
+    }
+
     #[inline(never)]
-    fn teardown(&mut self) {
-        if self.active && !self.pci.is_null() && !self.workspace.is_null() {
+    fn teardown(&mut self) -> bool {
+        let was_active = self.active;
+        if was_active && !self.pci.is_null() && !self.workspace.is_null() {
             let queue = match (
                 self.dma.as_mut(),
                 self.cmdq_dma.as_ref(),
@@ -1959,7 +1987,9 @@ impl LiveGspSession {
         // engine can no longer write through the addresses it was handed before anything
         // it addressed is torn down. A failed `UNLOADING_GUEST_DRIVER` leaves GSP-RM
         // running, which is exactly when that ordering matters.
-        let engine_stopped = if self.pci.is_null() || !reset_gsp_falcon_applies_to(self.family) {
+        let engine_stopped = if !was_active {
+            true
+        } else if self.pci.is_null() || !reset_gsp_falcon_applies_to(self.family) {
             false
         } else {
             let mut host = GspPciHost {
@@ -1969,6 +1999,7 @@ impl LiveGspSession {
             };
             nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, self.family).is_ok()
         };
+        let mut dma_closed = true;
         if let Some(mut dma) = self.dma.take() {
             if engine_stopped {
                 if let Some(b) = self.bootloader_dma.take() {
@@ -1993,11 +2024,16 @@ impl LiveGspSession {
                 if let Some(b) = self.wpr_dma.take() {
                     b.release(&mut dma);
                 }
-                let _ = dma.close_in_place();
+                dma_closed = dma.close_in_place().is_ok();
+            } else {
+                // If the engine could not be stopped, everything it can address stays
+                // allocated: abandon only the PCI lease reference so unbind/rmmod cannot
+                // hang, and drop only the host-side descriptors.
+                let _ = dma.abandon_pci();
+                dma_closed = false;
             }
-            // If the engine could not be stopped, everything it can address stays
-            // allocated: only the host-side descriptors are dropped.
         }
+        self.clear_dma_descriptors();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2005,7 +2041,36 @@ impl LiveGspSession {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if self.active {
+            if was_active {
+                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
+            }
+            self.clear_subdevices();
+        }
+        self.active = false;
+        self.gpu_id = 0;
+        self.pci = ptr::null_mut();
+        engine_stopped && dma_closed
+    }
+
+    /// Retires an active native GSP session when lost-device PM suspend skips hardware teardown.
+    /// Does not issue BAR0 accesses or GSP RPCs; retains DMA allocations while abandoning the PCI
+    /// lease reference, frees host-only workspace, and marks the session inactive so subsequent
+    /// native opens cannot reuse an unvalidated firmware session.
+    #[inline(never)]
+    fn quarantine_skipped(&mut self) {
+        let was_active = self.active;
+        if let Some(mut dma) = self.dma.take() {
+            let _ = dma.abandon_pci();
+        }
+        self.clear_dma_descriptors();
+        if !self.workspace.is_null() {
+            let raw = self.workspace;
+            self.workspace = ptr::null_mut();
+            let _ = unsafe { nv_rs_clock_store_free(raw.cast()) };
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if was_active {
                 unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
             }
             self.clear_subdevices();
@@ -2014,6 +2079,33 @@ impl LiveGspSession {
         self.gpu_id = 0;
         self.pci = ptr::null_mut();
     }
+}
+
+#[inline(never)]
+fn release_boot_dma(
+    state: &mut GspWorkspace,
+    dma: &mut LinuxDma,
+    wpr_dma: DmaBuffer,
+    cmdq_dma: DmaBuffer,
+    msgq_dma: DmaBuffer,
+) {
+    if let Some(b) = state.bootloader_dma.take() {
+        b.release(dma);
+    }
+    if let Some(b) = state.crash_report_dma.take() {
+        b.release(dma);
+    }
+    if let Some(b) = state.signature_dma.take() {
+        b.release(dma);
+    }
+    if let Some(b) = state.radix3_dma.take() {
+        b.release(dma);
+    }
+    release_radix3_data(&mut state.radix3_data, dma);
+    msgq_dma.release(dma);
+    cmdq_dma.release(dma);
+    wpr_dma.release(dma);
+    let _ = dma.close_in_place();
 }
 
 struct GspSessionPool {
@@ -2068,13 +2160,21 @@ impl GspSessionPool {
             .iter_mut()
             .find(|s| s.active && s.gpu_id == gpu_id)
         {
-            existing.teardown();
+            if !existing.teardown() {
+                NATIVE_DMA_QUARANTINE.record(gpu_id);
+            }
         }
-        let Some(slot) = self.sessions.iter_mut().find(|s| !s.active) else {
-            // No slot will take these buffers. The GPU has already booted, so its GSP is
-            // running with these addresses: stop it first, exactly as the non-install path
-            // does. `DmaBuffer` has no `Drop`, so whatever cannot be released safely is
-            // leaked deliberately rather than freed under a live engine.
+        let quarantined = NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id);
+        let slot_opt = if quarantined {
+            None
+        } else {
+            self.sessions.iter_mut().find(|s| !s.active)
+        };
+        let Some(slot) = slot_opt else {
+            // Either `gpu_id` is already DMA-quarantined or no slot will take these buffers.
+            // The GPU has already booted, so its GSP is running with these addresses: stop it
+            // first, exactly as the non-install path does. `DmaBuffer` has no `Drop`, so
+            // whatever cannot be released safely is leaked deliberately and quarantined.
             let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
                 false
             } else {
@@ -2086,26 +2186,12 @@ impl GspSessionPool {
                 nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, family).is_ok()
             };
             if engine_stopped {
-                let state = workspace.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
+                release_boot_dma(workspace.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma);
+            } else {
+                let _ = dma.abandon_pci();
+                NATIVE_DMA_QUARANTINE.record(gpu_id);
             }
-            return Err(-12);
+            return Err(if quarantined { -16 } else { -12 });
         };
         slot.gpu_id = gpu_id;
         slot.pci = pci;
@@ -2165,7 +2251,72 @@ impl Drop for NodeLockGuard {
     }
 }
 
+/// Lock-free, fail-closed per-GPU unresolved DMA quarantine set.
+///
+/// Each occupied slot stores `u64::from(gpu_id) + 1` (`0` = empty) so `gpu_id == 0` is a
+/// valid tracked GPU. If more than [`MAX_QUARANTINED_GPUS`] distinct GPUs ever enter
+/// unresolved quarantine simultaneously, `overflow` latches `true` so queries fail closed
+/// rather than silently dropping a quarantined GPU.
+struct DmaQuarantineSet {
+    entries: [AtomicU64; MAX_QUARANTINED_GPUS],
+    overflow: AtomicBool,
+}
+
+impl DmaQuarantineSet {
+    const fn new() -> Self {
+        Self {
+            entries: [const { AtomicU64::new(0) }; MAX_QUARANTINED_GPUS],
+            overflow: AtomicBool::new(false),
+        }
+    }
+
+    #[inline(never)]
+    fn record(&self, gpu_id: u32) {
+        let key = u64::from(gpu_id) + 1;
+        for e in self.entries.iter() {
+            let cur = e.load(Ordering::Acquire);
+            if cur == key {
+                return;
+            }
+            if cur == 0
+                && e.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+        if !self.entries.iter().any(|e| e.load(Ordering::Acquire) == key) {
+            self.overflow.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline(never)]
+    fn is_quarantined(&self, gpu_id: u32) -> bool {
+        if self.overflow.load(Ordering::Acquire) {
+            return true;
+        }
+        let key = u64::from(gpu_id) + 1;
+        self.entries.iter().any(|e| e.load(Ordering::Acquire) == key)
+    }
+
+    #[cfg(test)]
+    fn reset_for_test(&self) {
+        self.overflow.store(false, Ordering::Release);
+        for e in self.entries.iter() {
+            e.store(0, Ordering::Release);
+        }
+    }
+}
+
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
+static NATIVE_DMA_QUARANTINE: DmaQuarantineSet = DmaQuarantineSet::new();
+
+/// Returns `true` if `gpu_id` (or the fail-closed overflow latch) has unresolved native/skipped
+/// GSP DMA quarantine.
+#[inline(never)]
+pub(crate) fn native_dma_quarantined(gpu_id: u32) -> bool {
+    NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
+}
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
@@ -2611,12 +2762,18 @@ pub fn any_active_session() -> bool {
 }
 
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
+/// Returns `true` when GSP Falcon reset/stop was confirmed (or no session/quarantine exists),
+/// and `false` (recording permanent unresolved DMA quarantine) if teardown failed to confirm stop.
 #[inline(never)]
-pub fn teardown_gsp_rm(gpu_id: u32) {
+pub fn teardown_gsp_rm(gpu_id: u32) -> bool {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
-        session.teardown();
+        if !session.teardown() {
+            NATIVE_DMA_QUARANTINE.record(gpu_id);
+            return false;
+        }
     }
+    !NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
 }
 
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
@@ -2625,53 +2782,90 @@ pub fn teardown_all_gsp_sessions() {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
         if session.active {
-            session.teardown();
+            let gpu_id = session.gpu_id;
+            if !session.teardown() {
+                NATIVE_DMA_QUARANTINE.record(gpu_id);
+            }
         }
     }
 }
 
-/// Reports the PM/AER DMA-quarantine state for `gpu_id` (`0` = none).
-/// Follow-up GSP session-pool PRs wire retained-DMA/unquiesced tracking here.
+/// Reports the PM/AER DMA-quarantine state for `gpu_id`:
+/// - `PM_QUARANTINE_PERMANENT` (`2`) when either native GSP-RM or GA10x split-RM has unresolved
+///   DMA quarantine (failed teardown, skipped lost-GPU suspend teardown, or tracker overflow).
+/// - `PM_QUARANTINE_NONE` (`0`) only when neither subsystem has unresolved DMA quarantine.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
-    let _ = gpu_id;
-    0
+    if NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id) {
+        return PM_QUARANTINE_PERMANENT;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let ga10x_state = crate::ga10x::quarantine_state(gpu_id);
+        if ga10x_state != PM_QUARANTINE_NONE {
+            return ga10x_state;
+        }
+    }
+    PM_QUARANTINE_NONE
 }
 
-/// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation.
-/// Follow-up GSP session-pool PRs quarantine live sessions here.
+/// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation when hardware teardown is
+/// skipped. Invalidates and permanently quarantines any active/booting native or GA10x GSP
+/// session for `gpu_id` so subsequent native opens cannot reuse an unvalidated session and
+/// PM/AER resume keeps Bus Master disabled.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
-    let _ = gpu_id;
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    if let Some(session) = pool.by_gpu_mut(gpu_id) {
+        session.quarantine_skipped();
+        NATIVE_DMA_QUARANTINE.record(gpu_id);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::ga10x::mark_suspend_teardown_skipped(gpu_id) {
+        NATIVE_DMA_QUARANTINE.record(gpu_id);
+    }
 }
 
 /// Retries safe BAR0 teardown for transiently retained DMA on PM/AER resume.
-/// Follow-up GSP session-pool PRs implement retained-session retry here.
+/// Unresolved quarantine is currently permanent (fail-closed): returns `0` only when no
+/// quarantine is active, and `-5` (`-EIO`) whenever `gpu_id` remains quarantined.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
-    let _ = gpu_id;
-    0
+    if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
+        0
+    } else {
+        -5
+    }
 }
 
 /// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
 /// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
+/// Returns `0` when all sessions stopped cleanly, or `-5` (`-EIO`) when either GA10x or native
+/// GSP teardown failed to confirm stop (leaving `gpu_id` quarantined for PM/AER resume).
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32) -> i32 {
-    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    {
-        let _node_guard = NodeLockGuard::acquire();
-        crate::ga10x::end(gpu_id);
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    let ga10x_err = {
+        let r = crate::ga10x::end(gpu_id);
         crate::gsp_route::forget_gpu(gpu_id, None);
-        teardown_gsp_rm(gpu_id);
-        0
-    }
-    #[cfg(any(nv_rs_edu_guest, test))]
-    {
-        let _ = gpu_id;
+        r.err().unwrap_or(0)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let ga10x_err = 0i32;
+    let native_ok = teardown_gsp_rm(gpu_id);
+    if ga10x_err != 0 {
+        ga10x_err
+    } else if !native_ok {
+        -5
+    } else {
         0
     }
 }
@@ -3909,14 +4103,22 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // A live session already owns this GPU's GSP, so a second open of the node must reuse
     // it. Booting again would hand GSP a second set of payload addresses, and
     // `GspSessionPool::install` would then tear down (reset included) the session it had
-    // just created, publishing a session whose engine is stopped.
+    // just created, publishing a session whose engine is stopped. Never reuse or re-boot a
+    // GPU whose prior session is DMA-quarantined.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+        return Err(-16); // -EBUSY
+    }
     #[cfg(not(test))]
     let already_live = {
         let _node_guard = NodeLockGuard::acquire();
-        level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) })
+        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+            return Err(-16);
+        }
+        level >= 9 && has_session_for(gpu_id)
     };
     #[cfg(test)]
-    let already_live = level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) });
+    let already_live = level >= 9 && has_session_for(gpu_id);
     if already_live {
         return Ok(());
     }
@@ -3987,12 +4189,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Err(e);
     }
 
-    // Set once the register lease is held: from that point the boot may have handed GSP a
-    // payload address, so the buffers can only be released after a confirmed reset.
+    // Set once Bus Master is enabled and firmware launch begins: from that point the boot
+    // may have handed GSP a payload address, so the buffers can only be released after a
+    // confirmed reset.
     let mut bootstrap_begun = false;
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
-        bootstrap_begun = true;
         {
             use nv_rs_core::gpu::ada_tensor_unlock::{
                 probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
@@ -4041,7 +4243,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             unsafe extern "C" {
                 fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
             }
-            let _ = nv_rs_pci_bus_master(pci, true);
+            let rc = nv_rs_pci_bus_master(pci, true);
+            if rc != 0 {
+                return Err(rc);
+            }
         }
         // Firmware WPR2/FRTS/VGA workspace layout must always use the physical VRAM
         // size; `vram_limit_mb` / `vram_limit_mb_map` clamps only the client heap
@@ -4083,6 +4288,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 .map_err(|e| e.0)?;
         }
         dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
+        bootstrap_begun = true;
         // Run SEC2 HS Booter Load on Turing (TU10x/TU11x), GA100, GA10x, and AD10x when
         // booter_load firmware is present so SEC2 establishes WPR2 before GSP boots (#74).
         if let Some(ref booter_fw) = loaded_booter {
@@ -4122,9 +4328,21 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     match outcome_res {
         Ok(outcome) if level >= 9 => {
-            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
             #[cfg(not(test))]
             let _node_guard = NodeLockGuard::acquire();
+            #[cfg(not(test))]
+            let revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
+            #[cfg(test)]
+            let revoked = false;
+            if revoked || nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+                if stop_gsp_engine(lease, family) {
+                    release_boot_dma(ws.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma);
+                } else {
+                    let _ = dma.abandon_pci();
+                    NATIVE_DMA_QUARANTINE.record(gpu_id);
+                }
+                return Err(-5);
+            }
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(
                 gpu_id,
@@ -4194,30 +4412,36 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             // reached the register lease cannot have handed GSP anything, so it releases
             // without a reset instead of leaking when the lock has been lost for good.
             if !bootstrap_begun || stop_gsp_engine(lease, family) {
-                let state = ws.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
+                release_boot_dma(ws.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma);
+            } else {
+                let _ = dma.abandon_pci();
+                NATIVE_DMA_QUARANTINE.record(gpu_id);
             }
             // With no confirmation that the engine stopped, every payload buffer stays
             // allocated: leaking them is preferable to a device writing into pages the
             // kernel has already reused.
             res.map(|_| ())
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_native_quarantine_for_test() {
+    NATIVE_DMA_QUARANTINE.reset_for_test();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    for s in pool.sessions.iter_mut() {
+        s.active = false;
+        s.gpu_id = 0;
+        s.pci = ptr::null_mut();
+        s.workspace = ptr::null_mut();
+        s.dma = None;
+        s.clear_dma_descriptors();
     }
 }
 
@@ -5310,5 +5534,101 @@ mod tests {
             0x8001,
         );
         assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
+    }
+
+    #[test]
+    fn dma_quarantine_set_tracks_gpu_zero_and_fails_closed_on_overflow() {
+        let set = DmaQuarantineSet::new();
+        assert!(!set.is_quarantined(0));
+        assert!(!set.is_quarantined(0x100));
+
+        set.record(0);
+        set.record(0); // duplicate must not consume a second slot
+        assert!(set.is_quarantined(0));
+        assert!(!set.is_quarantined(1));
+
+        for i in 1..MAX_QUARANTINED_GPUS as u32 {
+            set.record(i);
+            assert!(set.is_quarantined(i));
+        }
+        // Full without overflow: untracked GPU is still clean.
+        assert!(!set.is_quarantined(0xdead_beef));
+
+        // Recording a (MAX_QUARANTINED_GPUS + 1)-th distinct GPU latches fail-closed overflow.
+        set.record(0x1234_5678);
+        assert!(set.is_quarantined(0x1234_5678));
+        assert!(set.is_quarantined(0xdead_beef));
+    }
+
+    #[test]
+    fn native_teardown_failure_records_permanent_quarantine_and_reports_error() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::reset_slots_for_test();
+
+        let gpu_a = 0x0001_0203u32;
+        let gpu_b = 0x0001_0204u32;
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[0].active = true;
+            pool.sessions[0].gpu_id = gpu_a;
+            pool.sessions[0].pci = ptr::null_mut(); // forces Falcon reset to fail
+            pool.sessions[0].family = ArchFamily::Turing;
+        }
+        assert!(has_session_for(gpu_a));
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_a), PM_QUARANTINE_NONE);
+
+        // Suspend cleanup must report failure (-EIO) and record permanent quarantine for gpu_a.
+        assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_a), -5);
+        assert!(!has_session_for(gpu_a));
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(gpu_a),
+            PM_QUARANTINE_PERMANENT
+        );
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a), -5);
+
+        // Unaffected GPU stays clean.
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b), PM_QUARANTINE_NONE);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b), 0);
+        assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_b), 0);
+
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn skipped_suspend_teardown_invalidates_native_session_and_quarantines_only_active_gpu() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::reset_slots_for_test();
+
+        let idle_gpu = 0x0002_0001u32;
+        let active_gpu = 0x0002_0002u32;
+
+        // Lost-GPU suspend on an idle GPU with no GSP session must not falsely quarantine it.
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(idle_gpu);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu), PM_QUARANTINE_NONE);
+
+        // Active native session with skipped teardown must be invalidated and quarantined.
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[0].active = true;
+            pool.sessions[0].gpu_id = active_gpu;
+            pool.sessions[0].pci = ptr::null_mut();
+            pool.sessions[0].family = ArchFamily::Ampere;
+        }
+        assert!(has_session_for(active_gpu));
+
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(active_gpu);
+        assert!(!has_session_for(active_gpu));
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(active_gpu),
+            PM_QUARANTINE_PERMANENT
+        );
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu), -5);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu), PM_QUARANTINE_NONE);
+
+        reset_native_quarantine_for_test();
     }
 }
