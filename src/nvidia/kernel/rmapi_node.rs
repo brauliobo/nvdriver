@@ -2527,6 +2527,7 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
+    va_space: u64,
     old_pde3: u64,
     new_pde3: u64,
     vidmem: bool,
@@ -2534,7 +2535,9 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts),
+            Some(eng) => {
+                eng.uvm_set_page_directory(va_space, old_pde3, new_pde3, vidmem, channel_insts)
+            }
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -2543,10 +2546,37 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     _gpu_id: u32,
+    _va_space: u64,
     _old_pde3: u64,
     _new_pde3: u64,
     _vidmem: bool,
     _channel_insts: &[u64],
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
+    gpu_id: u32,
+    va_space: u64,
+) -> nv_rs_abi::NvStatus {
+    unsafe {
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+            return eng.uvm_retire_abandoned_pd_migrations(va_space);
+        }
+        if engines.has_retained_recovery(gpu_id) {
+            nv_rs_core::rmapi::status::INVALID_STATE
+        } else {
+            nv_rs_core::rmapi::status::OK
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
+    _gpu_id: u32,
+    _va_space: u64,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
 }
@@ -4500,7 +4530,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             {
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
-                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
+                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced();
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
             ptr::drop_in_place(node);

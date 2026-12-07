@@ -542,10 +542,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let vas_gpu = iface.vas_hw_info(va_space).map(|(gpu_id, _, _, _)| gpu_id);
         while let Some(ch) = iface.next_channel_in_va_space(va_space) {
             let st = destroy_channel_hw(iface, ch);
             if st != NvStatus::OK.0 {
                 return st;
+            }
+        }
+        if let Some(gpu_id) = vas_gpu {
+            if gpu_id != 0 {
+                let st =
+                    crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(gpu_id, va_space);
+                if st != nv_rs_core::rmapi::status::OK {
+                    return st.0;
+                }
             }
         }
         iface.address_space_destroy(va_space).0
@@ -563,7 +573,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
     dma_addr_out: *mut u64,
 ) -> u32 {
     unsafe {
-        static mut UVM_INST_SCRATCH: [u64; 32] = [0; 32];
+        static mut UVM_INST_SCRATCH: [u64; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS] =
+            [0; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS];
         if dma_addr_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
@@ -581,6 +592,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     let n = iface.collect_vas_channel_insts(va_space, scratch);
                     let st = crate::rmapi_node::uvm_hw_set_page_directory(
                         gpu_id,
+                        va_space,
                         old_pde3,
                         phys_address,
                         vidmem_aperture,
