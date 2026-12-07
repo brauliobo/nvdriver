@@ -191,6 +191,7 @@ static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
     return !p->pending_timeout;
 }
+static void udelay(unsigned long us) { (void)us; }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
     assert(where == PCI_EXP_DEVSTA);

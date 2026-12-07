@@ -79,6 +79,7 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 /* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
+u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;

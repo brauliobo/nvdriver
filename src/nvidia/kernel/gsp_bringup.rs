@@ -83,6 +83,8 @@ pub(crate) const PM_QUARANTINE_NONE: u32 = 0;
 #[allow(dead_code)]
 pub(crate) const PM_QUARANTINE_RETRYABLE_NATIVE: u32 = 1;
 pub(crate) const PM_QUARANTINE_PERMANENT: u32 = 2;
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const PM_QUARANTINE_BOOT_IN_PROGRESS: u32 = 3;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
 const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
@@ -120,8 +122,8 @@ unsafe extern "C" {
     fn nv_rs_gsp_falcon_stop_error(pci: *mut c_void, status: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
-    #[cfg(not(test))]
     fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_suspend_dma_gen(pci: *mut c_void) -> u64;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
@@ -2157,6 +2159,7 @@ impl GspSessionPool {
         family: ArchFamily,
         indices: RingIndices,
         mut dma: NativeDma,
+        mut bus_master: crate::pci::BootBusMaster,
         wpr_dma: DmaBuffer,
         cmdq_dma: DmaBuffer,
         msgq_dma: DmaBuffer,
@@ -2192,7 +2195,8 @@ impl GspSessionPool {
                 };
                 nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, family).is_ok()
             };
-            if engine_stopped {
+            let mastering_disabled = unsafe { bus_master.confirm_disabled(pci) }.is_ok();
+            if engine_stopped && mastering_disabled {
                 if let Err(error) =
                     release_boot_dma(workspace.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma)
                 {
@@ -2948,9 +2952,8 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
 }
 
 /// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation when hardware teardown is
-/// skipped. Invalidates and permanently quarantines any active/booting native or GA10x GSP
-/// session for `gpu_id` so subsequent native opens cannot reuse an unvalidated session and
-/// PM/AER resume keeps Bus Master disabled.
+/// skipped. Quarantines active GSP sessions and freezes in-progress GA10x boots until
+/// the boot owner reports whether it exposed DMA.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
@@ -2962,9 +2965,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
         NATIVE_DMA_QUARANTINE.record(gpu_id);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if crate::ga10x::mark_suspend_teardown_skipped(gpu_id) {
-        NATIVE_DMA_QUARANTINE.record(gpu_id);
-    }
+    crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
 }
 
 /// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
@@ -4209,6 +4210,21 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
     }
 }
 
+fn boot_dma_invalidated(expected: u64, current: u64, revoked: bool) -> bool {
+    revoked || current != expected
+}
+
+fn native_boot_dma_invalidated(pci: *mut c_void, generation: u64) -> bool {
+    unsafe {
+        let revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
+        boot_dma_invalidated(generation, nv_rs_pci_suspend_dma_gen(pci), revoked)
+    }
+}
+
+fn diagnostic_boot_result(result: Result<(), i32>, dma_released: bool) -> Result<(), i32> {
+    result.and(if dma_released { Ok(()) } else { Err(-5) })
+}
+
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
 /// 1. Resolves architecture family & firmware filename (`gsp_tu10x.bin` / `gsp_ga10x.bin`).
 /// 2. Requests firmware via the Linux `request_firmware` C bridge (outside the register lock).
@@ -4268,6 +4284,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     if already_live {
         return Ok(());
     }
+
+    let generation = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
 
     // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
@@ -4339,8 +4357,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // may have handed GSP a payload address, so the buffers can only be released after a
     // confirmed reset.
     let mut bootstrap_begun = false;
+    let mut bus_master = crate::pci::BootBusMaster::default();
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
+        if native_boot_dma_invalidated(pci, generation) {
+            return Err(-5);
+        }
         {
             use nv_rs_core::gpu::ada_tensor_unlock::{
                 probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
@@ -4385,15 +4407,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
             }
         }
-        unsafe {
-            unsafe extern "C" {
-                fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
-            }
-            let rc = nv_rs_pci_bus_master(pci, true);
-            if rc != 0 {
-                return Err(rc);
-            }
-        }
+        unsafe { bus_master.enable(pci) }?;
         // Firmware WPR2/FRTS/VGA workspace layout must always use the physical VRAM
         // size; `vram_limit_mb` / `vram_limit_mb_map` clamps only the client heap
         // ceiling in `ga10x_mem.rs` (#174).
@@ -4472,27 +4486,15 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         Ok(outcome)
     })();
 
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    let invalidated = native_boot_dma_invalidated(pci, generation);
     match outcome_res {
-        Ok(outcome) if level >= 9 => {
-            #[cfg(not(test))]
-            let _node_guard = NodeLockGuard::acquire();
-            #[cfg(not(test))]
-            let revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
-            #[cfg(test)]
-            let revoked = false;
-            if revoked || nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
-                if !revoked && stop_gsp_engine(lease, family) {
-                    if let Err(error) =
-                        release_boot_dma(ws.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma)
-                    {
-                        dma.retire();
-                        return Err(error);
-                    }
-                } else {
-                    dma.retire();
-                }
-                return Err(-5);
-            }
+        Ok(outcome)
+            if level >= 9
+                && !invalidated
+                && nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE =>
+        {
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(
                 gpu_id,
@@ -4500,6 +4502,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 family,
                 outcome.indices,
                 dma,
+                bus_master,
                 wpr_dma,
                 cmdq_dma,
                 msgq_dma,
@@ -4555,30 +4558,20 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             Ok(())
         }
         res => {
-            // A GSP that failed to boot, or booted but will not be kept, may still be
-            // running with the CrashCat/radix3/signature addresses in its registers.
-            // Stop it before handing those pages back to the allocator, or the device
-            // can write into memory the kernel has already reused. A failure that never
-            // reached the register lease cannot have handed GSP anything, so it releases
-            // without a reset instead of leaking when the lock has been lost for good.
-            #[cfg(not(test))]
-            let revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
-            #[cfg(test)]
-            let revoked = false;
-            if !bootstrap_begun || (!revoked && stop_gsp_engine(lease, family)) {
+            let stopped = !bootstrap_begun || (!invalidated && stop_gsp_engine(lease, family));
+            let mastering_disabled = unsafe { bus_master.confirm_disabled(pci) }.is_ok();
+            let res = res.map(|_| ()).and(if level >= 9 { Err(-5) } else { Ok(()) });
+            if stopped && mastering_disabled {
                 if let Err(error) =
                     release_boot_dma(ws.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma)
                 {
                     dma.retire();
-                    return Err(error);
+                    return res.and(Err(error));
                 }
-            } else {
-                dma.retire();
+                return diagnostic_boot_result(res, !invalidated);
             }
-            // With no confirmation that the engine stopped, every payload buffer stays
-            // allocated: leaking them is preferable to a device writing into pages the
-            // kernel has already reused.
-            res.map(|_| ())
+            dma.retire();
+            diagnostic_boot_result(res, false)
         }
     }
 }
@@ -4686,6 +4679,21 @@ mod tests {
                     .unwrap();
             host.set_reg(msgq_head_reg(0).unwrap(), *msgq_head);
         }
+    }
+
+    #[test]
+    fn native_boot_rejects_a_completed_suspend_resume_cycle() {
+        let initial = 12;
+        assert!(!boot_dma_invalidated(initial, initial, false));
+        assert!(boot_dma_invalidated(initial, initial + 1, true));
+        assert!(boot_dma_invalidated(initial, initial + 2, false));
+    }
+
+    #[test]
+    fn diagnostic_boot_reports_quarantine_and_preserves_boot_error() {
+        assert_eq!(diagnostic_boot_result(Ok(()), true), Ok(()));
+        assert_eq!(diagnostic_boot_result(Ok(()), false), Err(-5));
+        assert_eq!(diagnostic_boot_result(Err(-13), false), Err(-13));
     }
 
     #[test]

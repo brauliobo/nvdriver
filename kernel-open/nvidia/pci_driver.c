@@ -49,6 +49,7 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #define NV_RS_PM_QUARANTINE_NONE             0u
 #define NV_RS_PM_QUARANTINE_RETRYABLE_NATIVE 1u
 #define NV_RS_PM_QUARANTINE_PERMANENT        2u
+#define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
 #else
@@ -587,6 +588,9 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     if (out_was_revoked)
         *out_was_revoked = false;
 
+    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS)
+        return -EBUSY;
+
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
     error = pci_enable_device_mem(pdev);
@@ -640,8 +644,8 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
             nv_rs_pm_return_to_d3hot(pdev, true);
             return -EIO;
         }
-        was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
     }
+    was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
     error = nv_rs_pci_bus_master(lease, true);
     if (error) {
         if (was_revoked)
@@ -1032,6 +1036,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 gpu_id);
         return PCI_ERS_RESULT_DISCONNECT;
     }
+
+    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS)
+        return PCI_ERS_RESULT_DISCONNECT;
 
     if (pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);

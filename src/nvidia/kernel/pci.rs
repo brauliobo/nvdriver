@@ -823,6 +823,42 @@ impl LinuxPci {
         self.raw.as_ptr()
     }
 }
+#[derive(Default)]
+pub(crate) struct BootBusMaster(bool);
+
+impl BootBusMaster {
+    pub(crate) fn may_be_enabled(&self) -> bool {
+        self.0
+    }
+
+    fn record_enable(&mut self, rc: i32) -> Result<(), i32> {
+        self.0 |= rc == 0 || rc == -5;
+        status(rc)
+    }
+
+    pub(crate) unsafe fn enable(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        self.record_enable(unsafe { nv_rs_pci_bus_master(pci, true) })
+    }
+
+    pub(crate) unsafe fn confirm_disabled(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        if self.0 {
+            status(unsafe { nv_rs_pci_bus_master(pci, false) })?;
+            self.0 = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn boot_bus_master_tracks_an_enable_with_failed_readback() {
+    let mut bus_master = BootBusMaster::default();
+    assert_eq!(bus_master.record_enable(-13), Err(-13));
+    assert!(!bus_master.may_be_enabled());
+    assert_eq!(bus_master.record_enable(-5), Err(-5));
+    assert!(bus_master.may_be_enabled());
+}
+
 impl Drop for LinuxPci {
     fn drop(&mut self) {
         unsafe { nv_rs_pci_put(self.raw.as_ptr()) }

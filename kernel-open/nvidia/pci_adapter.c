@@ -145,6 +145,7 @@ struct nv_rs_pci {
     struct kref refs;
     bool removed;
     bool suspend_dma_revoked;
+    u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool devinit_dma_retained;
     bool devinit_dma_drained;
@@ -1001,6 +1002,7 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
     if (!p)
         return;
     mutex_lock(&p->access);
+    p->suspend_dma_gen++;
     WRITE_ONCE(p->suspend_dma_revoked, true);
     if (!READ_ONCE(p->removed))
         pci_clear_master(p->pdev);
@@ -1013,6 +1015,7 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
         return false;
     mutex_lock(&p->access);
     was_revoked = p->suspend_dma_revoked;
+    p->suspend_dma_gen++;
     WRITE_ONCE(p->suspend_dma_revoked, false);
     mutex_unlock(&p->access);
     return was_revoked;
@@ -1020,6 +1023,16 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 {
     return p && READ_ONCE(p->suspend_dma_revoked);
+}
+u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
+{
+    u64 generation;
+    if (!p)
+        return 0;
+    mutex_lock(&p->access);
+    generation = p->suspend_dma_gen;
+    mutex_unlock(&p->access);
+    return generation;
 }
 int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
 {
@@ -1029,7 +1042,7 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
     } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
-        error = -EIO;
+        error = -EACCES;
     } else if (enable) {
         u16 cmd;
         pci_set_master(p->pdev);
@@ -1038,11 +1051,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
             error = -EIO;
     } else {
         pci_clear_master(p->pdev);
-#ifndef NV_RS_PCI_HOST_FIXTURE
         {
             u16 cmd = 0;
             if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) != 0 ||
-                (cmd & PCI_COMMAND_MASTER) != 0) {
+                cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER) != 0) {
                 error = -EIO;
             } else if (pci_is_pcie(p->pdev)) {
                 u16 devsta = 0;
@@ -1056,14 +1068,13 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
                     udelay(100);
                 }
                 rc = pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta);
-                if (rc != 0) {
+                if (rc != 0 || devsta == U16_MAX) {
                     error = -EIO;
                 } else if ((devsta & PCI_EXP_DEVSTA_TRPND) != 0) {
                     error = -EBUSY;
                 }
             }
         }
-#endif
     }
     mutex_unlock(&p->access);
     return error;

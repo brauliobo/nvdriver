@@ -37,12 +37,14 @@ int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
+/* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 /* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
  * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci);
 bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci);
+u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
