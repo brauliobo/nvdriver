@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <assert.h>
 #include <string.h>
+typedef uint8_t u8;
 typedef uint32_t u32;typedef uint64_t u64;
 typedef int irqreturn_t;
 #define IRQ_NONE 0

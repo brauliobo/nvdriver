@@ -59,6 +59,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);

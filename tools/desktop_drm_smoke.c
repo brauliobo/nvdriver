@@ -815,6 +815,17 @@ static int check_dpy_conn_roundtrip(int fd, struct smoke_result *r)
 	return (to_conn.connectorId == r->first_connector_id);
 }
 
+static int check_crtc_crc32_errno(int fd, uint32_t crtc_id, int expected_errno)
+{
+	struct drm_nvidia_get_crtc_crc32_params v1 = { .crtc_id = crtc_id };
+	struct drm_nvidia_get_crtc_crc32_v2_params v2 = { .crtc_id = crtc_id };
+
+	return ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == -1 &&
+	       errno == expected_errno &&
+	       ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) == -1 &&
+	       errno == expected_errno;
+}
+
 static int check_crtc_crc32(int fd, struct smoke_result *r)
 {
 	struct drm_nvidia_get_crtc_crc32_params v1;
@@ -823,9 +834,16 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 	if (r->first_crtc_id == 0)
 		return 0;
 
+	if (r->dev_info && r->gpu_id == 0) {
+		/* The virtual CRTC has no hardware CRC notifier. Query ID 0 as
+		 * well so a disconnected DRM device returning ENODEV cannot pass. */
+		return check_crtc_crc32_errno(fd, r->first_crtc_id, ENODEV) &&
+		       check_crtc_crc32_errno(fd, 0, ENOENT);
+	}
+
 	memset(&v1, 0, sizeof(v1));
 	v1.crtc_id = r->first_crtc_id;
-	/* Without hardware CRC register readout, v1 returns EOPNOTSUPP and v2 reports supported=0. */
+	/* In the unsupported-operation path, v2 reports supported=0. */
 	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == 0 || errno != EOPNOTSUPP)
 		return 0;
 

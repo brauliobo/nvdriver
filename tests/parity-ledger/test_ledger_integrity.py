@@ -43,6 +43,41 @@ REQUIRED_DOMAINS = (
 FILE_PATH_RE = re.compile(r"(?:src|kernel-open|tools|tests|docs)/[A-Za-z0-9_./-]+\.(?:rs|c|h|py|sh|md)")
 
 
+class RelocatedNvKmsTableTest(unittest.TestCase):
+    def fixture(self, directory, prefix, count=66, section='.rodata'):
+        import subprocess
+        source = directory / 'fixture.S'
+        source.write_text(f'.section {section},"a"\n.space {prefix}\n'
+                          '.type _nv002458kms,@object\n_nv002458kms:\n' +
+                          ''.join(f'.zero 24\n.quad {8+i*4}\n.zero 40\n' for i in range(count)) +
+                          '.size _nv002458kms,.-_nv002458kms\n')
+        output = directory / 'fixture.o'
+        subprocess.run(['cc','-c',str(source),'-o',str(output)],check=True)
+        return output
+
+    def load_generator(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('ledger',ROOT/'tools/build_parity_ledger.py')
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        return mod
+
+    def test_table_follows_elf_symbol_not_link_layout(self):
+        import tempfile
+        mod=self.load_generator()
+        for prefix in (0,32,4096):
+            with tempfile.TemporaryDirectory() as t:
+                path=self.fixture(pathlib.Path(t),prefix)
+                self.assertEqual(mod.nvkms_param_sizes(path),[8+i*4 for i in range(66)])
+
+    def test_wrong_table_size_and_section_are_rejected(self):
+        import tempfile
+        mod=self.load_generator()
+        for count,section in ((65,'.rodata'),(66,'.other')):
+            with tempfile.TemporaryDirectory() as t:
+                with self.assertRaises(RuntimeError):
+                    mod.nvkms_param_sizes(self.fixture(pathlib.Path(t),32,count,section))
+
+
 class ParityLedgerIntegrityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

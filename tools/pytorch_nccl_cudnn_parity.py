@@ -12,9 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import socket
 import struct
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -26,15 +27,6 @@ ALL_REDUCE_SIZE = 1024
 BROADCAST_SIZE = 256
 ALL_GATHER_CHUNK_SIZE = 128
 REDUCE_SCATTER_CHUNK_SIZE = 64
-
-
-def _pick_master_port() -> str:
-    override = os.environ.get("MASTER_PORT")
-    if override:
-        return override
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return str(sock.getsockname()[1])
 
 
 def _payload_digest(raw: bytes) -> str:
@@ -173,6 +165,7 @@ def _collectives_match_expected(items: list[dict], world_size: int) -> bool:
         and result["all_reduce_digest"] == all_reduce
         and result["broadcast_digest"] == broadcast
         and result["all_gather_digest"] == all_gather
+        and result["reduce_scatter_val"] == rank_sum * (rank + 1)
         and result["reduce_scatter_digest"] == _expected_f32_digest(
             [rank_sum * (rank + 1)] * REDUCE_SCATTER_CHUNK_SIZE
         )
@@ -180,14 +173,13 @@ def _collectives_match_expected(items: list[dict], world_size: int) -> bool:
     )
 
 
-def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, master_port: str) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = master_port
+def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, rendezvous: str) -> None:
     os.environ.setdefault("NCCL_IB_DISABLE", "1")
     os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
     os.environ.setdefault("NCCL_ALGO", "Ring")
     torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    store = dist.FileStore(rendezvous, world_size)
+    dist.init_process_group(backend="nccl", store=store, rank=rank, world_size=world_size)
     try:
         dev = torch.device(f"cuda:{rank}")
 
@@ -265,10 +257,11 @@ def main() -> int:
     single = run_single_gpu_suite(0)
     nccl_results = None
     if n_gpus > 1:
-        master_port = _pick_master_port()
         ctx = mp.get_context("spawn")
         q = ctx.Queue()
-        mp.spawn(_nccl_worker, args=(n_gpus, q, master_port), nprocs=n_gpus, join=True)
+        with TemporaryDirectory(prefix="nv-rs-nccl-") as directory:
+            rendezvous = str(Path(directory) / "process-group")
+            mp.spawn(_nccl_worker, args=(n_gpus, q, rendezvous), nprocs=n_gpus, join=True)
         items = sorted([q.get() for _ in range(n_gpus)], key=lambda d: d["rank"])
         all_synced = (
             _collectives_match_expected(items, n_gpus)

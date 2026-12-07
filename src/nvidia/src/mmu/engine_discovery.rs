@@ -1,4 +1,4 @@
-//! Original GV100 device-info/PBDMA discovery and exact100-byte engine records.
+//! Original device-info/PBDMA discovery and 100-byte engine records.
 //! Reading/decoding topology never allocates a channel or establishes readiness.
 use crate::gpu::{registers::RegisterIo, RuntimeVariant};
 use nv_rs_abi::NvStatus;
@@ -44,10 +44,25 @@ pub(super) fn metadata_rank(descriptor: u32) -> Result<usize, Error> {
 }
 /// Exact GV100 DATA-entry helpers _nv027812rm and _nv028098rm.
 pub fn decode_device_data(raw: u32) -> Result<(u8, u8), Error> {
+    decode_device_data_for(raw, Profile::Gv100)
+}
+
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Gv100,
+    Gp104,
+}
+
+fn decode_device_data_for(raw: u32, profile: Profile) -> Result<(u8, u8), Error> {
     if raw & 0x40000000 != 0 || raw & 4 == 0 {
         Err(Error::MalformedChain)
     } else {
-        Ok((((raw >> 26) & 15) as u8, ((raw >> 3) & 127) as u8))
+        // GP104 OBJFIFO+4f8 selects `_nv028097rm`, which keeps bits 7:3.
+        let fault_mask = match profile {
+            Profile::Gv100 => 0x7f,
+            Profile::Gp104 => 0x1f,
+        };
+        Ok((((raw >> 26) & 15) as u8, ((raw >> 3) & fault_mask) as u8))
     }
 }
 /// Snapshot performs the constructor's actual bounded read order: CFG count,
@@ -85,6 +100,15 @@ impl Topology {
         io: &mut impl RegisterIo,
         variant: RuntimeVariant,
     ) -> Result<(), Error> {
+        self.read_into_for(io, variant, Profile::Gv100)
+    }
+
+    pub(crate) fn read_into_for(
+        &mut self,
+        io: &mut impl RegisterIo,
+        variant: RuntimeVariant,
+        profile: Profile,
+    ) -> Result<(), Error> {
         if variant != RuntimeVariant::PfMonolithic {
             return Err(Error::Runtime);
         }
@@ -96,7 +120,11 @@ impl Topology {
         for (i, mask) in self.runlist_masks[..count as usize].iter_mut().enumerate() {
             *mask = io.read32(0x2390 + i as u32 * 4).map_err(Error::Backend)?;
         }
-        let fault_id_base = ((io.read32(0x2004).map_err(Error::Backend)? >> 16) & 0xff) as u8;
+        let fault_id_base = match profile {
+            Profile::Gv100 => ((io.read32(0x2004).map_err(Error::Backend)? >> 16) & 0xff) as u8,
+            // GP104 OBJFIFO+5e0 selects `_nv027827rm`. The local zero survives.
+            Profile::Gp104 => 0,
+        };
         for (i, word) in self.device_words.iter_mut().enumerate() {
             *word = io.read32(0x22700 + i as u32 * 4).map_err(Error::Backend)?;
         }
@@ -132,8 +160,13 @@ impl Topology {
         Ok(out)
     }
     pub fn engines(&self) -> Engines<'_> {
+        self.engines_for(Profile::Gv100)
+    }
+
+    pub(crate) fn engines_for(&self, profile: Profile) -> Engines<'_> {
         Engines {
             topology: self,
+            profile,
             index: 0,
             chain: Chain::EMPTY,
             ended: false,
@@ -181,6 +214,7 @@ impl Chain {
 }
 pub struct Engines<'a> {
     topology: &'a Topology,
+    profile: Profile,
     index: usize,
     chain: Chain,
     ended: bool,
@@ -229,7 +263,11 @@ impl Chain {
     }
     /// `Ok(None)` is a device the original skips: no engine metadata while
     /// KernelFifo+7c1 is set.
-    fn decode(self, topology: &Topology) -> Result<Option<HardwareEngine>, Error> {
+    fn decode(
+        self,
+        topology: &Topology,
+        profile: Profile,
+    ) -> Result<Option<HardwareEngine>, Error> {
         let enumeration = self.enumeration.ok_or(Error::IncompleteChain)?;
         let device_type = self.device_type.ok_or(Error::IncompleteChain)?;
         let raw = self.data.ok_or(Error::IncompleteChain)?;
@@ -240,7 +278,7 @@ impl Chain {
         let descriptor = class & 0xffffff00 | u32::from(instance);
         let Some(metadata) = data::METADATA.iter().find(|m| m.descriptor == descriptor) else {
             if enumeration & 0x20 != 0 {
-                decode_device_data(raw)?;
+                decode_device_data_for(raw, profile)?;
             }
             return if topology.skip_unknown_devices {
                 Ok(None)
@@ -253,7 +291,7 @@ impl Chain {
         if enumeration & 0x38 != 0x38 || (enumeration & 4 == 0 && (enumeration >> 9) & 31 != 0) {
             return Err(Error::MalformedChain);
         }
-        let (_, mmu_fault_id) = decode_device_data(raw)?;
+        let (_, mmu_fault_id) = decode_device_data_for(raw, profile)?;
         let rm_type = rm_engine_type(descriptor).map_err(|_| Error::RmType)?;
         let runlist = ((enumeration >> 21) & 15) as u8;
         Ok(Some(HardwareEngine {
@@ -292,7 +330,7 @@ impl Iterator for Engines<'_> {
             if raw & 0x80000000 == 0 {
                 let chain = self.chain;
                 self.chain = Chain::EMPTY;
-                match chain.decode(self.topology) {
+                match chain.decode(self.topology, self.profile) {
                     Ok(Some(engine)) => {
                         self.trailing = None;
                         return Some(Ok(engine));

@@ -317,7 +317,7 @@ int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     return irq_quiesce(owner, true);
 }
-static int irq_close(struct nv_rs_irq *owner, bool hardware_live)
+static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)(void *))
 {
     int error;
     bool pinned_module;
@@ -354,6 +354,8 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live)
     }
     pinned_module = owner->pinned_module;
     nv_rs_irq_free_handlers(owner);
+    if (retire)
+        retire(owner);
     pci_free_irq_vectors(owner->pdev);
     nv_rs_pci_put(owner->pci);
     kfree(owner);
@@ -361,13 +363,17 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live)
         module_put(THIS_MODULE);
     return 0;
 }
+int nv_rs_irq_close_notify(struct nv_rs_irq *owner, void (*retire)(void *))
+{
+    return irq_close(owner, true, retire);
+}
 int nv_rs_irq_close(struct nv_rs_irq *owner)
 {
-    return irq_close(owner, true);
+    return irq_close(owner, true, NULL);
 }
 int nv_rs_irq_close_lost(struct nv_rs_irq *owner)
 {
-    return irq_close(owner, false);
+    return irq_close(owner, false, NULL);
 }
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *owner) { return owner ? owner->count : 0; }
 unsigned int nv_rs_irq_mode(const struct nv_rs_irq *owner) { return owner ? owner->mode : 0; }

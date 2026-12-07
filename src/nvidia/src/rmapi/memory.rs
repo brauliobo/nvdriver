@@ -2029,6 +2029,11 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
+    fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(
@@ -2186,6 +2191,12 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
+    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
+    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
+    /// multiplying retry loops while holding the RMAPI node mutex.
+    fn kernel_write_retries_busy(&self) -> bool {
+        false
+    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -2210,6 +2221,68 @@ pub trait OsMemory {
         _bytes: &mut [u8],
     ) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+    /// Checks whether `[offset, offset + len)` of `pages` supports atomic compare-and-exchange
+    /// (`kernel_cmpxchg_u64` / `kernel_cmpxchg_u32`) without bounce-buffer or non-coherent DMA
+    /// synchronization hazards. Providers implementing CAS must override this alongside
+    /// `kernel_cmpxchg_*`; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn check_atomic_backing(
+        &self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Validates atomic CAS support on `[offset, offset + len)` of `pages` and pins the
+    /// allocation against later bounced / non-coherent DMA mappings until a matching
+    /// [`Self::unpin_atomic_backing`] call.
+    ///
+    /// Defaults to `Err(status::NOT_SUPPORTED)` so providers overriding
+    /// [`Self::check_atomic_backing`] do not silently report a successful pin without blocking
+    /// later incompatible DMA mappings. Providers with immutable backing may explicitly implement
+    /// pinning by delegating to `check_atomic_backing`; providers with mutable DMA admission
+    /// state (such as `KernelOs`) must implement matching `pin_atomic_backing` and
+    /// `unpin_atomic_backing` methods.
+    fn pin_atomic_backing(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Releases one atomic-CAS pin acquired via [`Self::pin_atomic_backing`].
+    fn unpin_atomic_backing(&mut self, _gpu: u32, _pages: OsToken) {}
+    /// Atomically compares the 8-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    /// Providers must implement atomic compare-and-exchange explicitly; the default returns
+    /// `NOT_SUPPORTED` instead of emulating CAS with a non-atomic read and write.
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _expected: u64,
+        _desired: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Atomically compares the 4-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    /// Providers must implement atomic compare-and-exchange explicitly; the default returns
+    /// `NOT_SUPPORTED` instead of emulating CAS with a non-atomic read and write.
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _expected: u32,
+        _desired: u32,
+    ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
     /// Reads a kernel-space `NVOS10_EVENT_KERNEL_CALLBACK_EX` (`{ func, arg }`) pair
     /// for class `0x7e` (`NV01_EVENT_KERNEL_CALLBACK_EX`) when invoked by a kernel caller.
@@ -2242,6 +2315,29 @@ pub trait OsMemory {
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
         None
+    }
+    /// Reads an 8-byte little-endian value from an 8-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 64-bit load, preserving exact [`NvStatus`] error reporting (such as
+    /// `NO_MEMORY` on lazy `vmap` failure, `BUSY_RETRY`, `INVALID_ARGUMENT`, `OBJECT_NOT_FOUND`).
+    /// Providers must implement this method explicitly; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn kernel_read_u64_status(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Reads a 4-byte little-endian value from a 4-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 32-bit load, preserving exact [`NvStatus`] error reporting.
+    /// Providers must implement this method explicitly; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn kernel_read_u32_status(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+    ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
     fn kernel_map_register(
@@ -2527,6 +2623,18 @@ impl<A: RmAlloc> Default for Table<A> {
 
 /// Canonical identity check for whether two memory objects share the same underlying
 /// OS pages, pinned user range, or GPU VRAM extent.
+/// Bytes of a compute object's MMIO mapping (`RM_PAGE_SIZE` in `kgrobjSetComputeMmio`).
+pub const COMPUTE_MMIO_BYTES: u64 = 0x1000;
+/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` in the Volta numbering the mapping path translates
+/// (`0xca`, `0x0f` from Turing on, see [`resolve_mapping_pte_kind`]).
+pub const KIND_SMSKED_MESSAGE_VOLTA: u8 = 0xca;
+
+/// True for a video backing of zero bytes: it names no frames, so there is nothing to pin,
+/// scrub or release (a compute object's MMIO page).
+pub const fn backing_is_empty(backing: Backing) -> bool {
+    matches!(backing, Backing::Video { bytes: 0, .. })
+}
+
 pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
     match (a, b) {
         (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {
@@ -4361,6 +4469,29 @@ pub fn resolve_mapping_pte_kind(
     Ok(pte_kind)
 }
 
+/// True when an `NVOS46` mapping of an empty backing (a compute object's MMIO page, see
+/// [`backing_is_empty`]) keeps the backing's own SMSKED_MESSAGE kind. Such a backing names
+/// no frames, so a PTE of any other kind, set through an explicit (`0x80000`) or virtual
+/// (`0x08`) kind override, would map physical VRAM page 0, which the caller does not own.
+pub fn empty_backing_kind_ok(
+    turing_plus: bool,
+    dma_flags: u32,
+    kind_override: u32,
+    backing_kind: u8,
+    virt_kind: u8,
+) -> bool {
+    let requested = resolve_mapping_pte_kind(
+        turing_plus,
+        dma_flags,
+        kind_override,
+        false,
+        backing_kind,
+        virt_kind,
+    );
+    let own = resolve_mapping_pte_kind(turing_plus, 0, 0, false, backing_kind, 0);
+    requested.is_ok() && requested == own
+}
+
 /// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
 /// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
 /// (`virt_mem_allocator_gm107.c:1323-1342`).
@@ -4414,6 +4545,66 @@ mod tests {
 
     fn none(_: usize) -> Option<Extent> {
         None
+    }
+
+    #[test]
+    fn empty_backing_keeps_its_smsked_kind() {
+        for turing_plus in [false, true] {
+            // Default mapping (flags 0, as stock libnvidia-glcore 580.178.04 issues it).
+            assert!(empty_backing_kind_ok(
+                turing_plus,
+                0,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Explicit override to an ordinary kind maps VRAM page 0: refused.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0x06,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Explicit override naming SMSKED_MESSAGE itself stays allowed.
+            assert!(empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0xca,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Virtual kind override to an ordinary kind: refused.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x08,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0x06
+            ));
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x08,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Both overrides at once are invalid anyway.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0008,
+                0xca,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0xca
+            ));
+        }
     }
 
     #[test]

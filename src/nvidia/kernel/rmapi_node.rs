@@ -2091,6 +2091,18 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn read_p4_ce_topology(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology> {
+    use nv_rs_core::{mmu::engine_discovery::Topology, rmapi::providers::kernel_ce::Gp104Topology};
+    let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Topology>())
+        .filter(|storage| storage.aligned_for::<Topology>())?;
+    // All-zero is a valid empty Topology. The allocation is exclusive and outlives the read.
+    let table = unsafe { scratch.pointer.cast::<Topology>().as_mut() };
+    unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -2138,6 +2150,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
+                facts.gp104_topology = read_p4_ce_topology(pci);
+            }
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -2310,6 +2325,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
+                    facts.gp104_topology = None;
                 }
             }
             nv_rs_rmapi_node_unlock();

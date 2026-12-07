@@ -596,6 +596,175 @@ fn original_gpu_object_record() {
 }
 
 #[test]
+fn gp104_engine_queries_match_p4_native_hello() {
+    struct Fixture<'a>(core::str::Lines<'a>);
+    impl crate::gpu::registers::RegisterIo for Fixture<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            let (addr, value) = self.0.next().unwrap().split_once(' ').unwrap();
+            assert_eq!(number(addr), u64::from(offset));
+            Ok(number(value) as u32)
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("topology discovery must be read-only")
+        }
+    }
+    let snapshot = include_str!("../../../../tests/oracles/p4-fifo-registers.txt");
+    let mut fixture = Fixture(snapshot.lines());
+    fixture.0.next();
+    let mut table = crate::mmu::engine_discovery::Topology::EMPTY;
+    // One unreadable lane among the four still leaves at most two lanes per runlist.
+    for unreadable in ["002390 ffffffff", "002390 bad000ff"] {
+        let bad_snapshot = snapshot.replace("002390 00000001", unreadable);
+        let mut bad = Fixture(bad_snapshot.lines());
+        bad.0.next();
+        assert_eq!(
+            kernel_ce::Gp104Topology::read(&mut bad, &mut table),
+            Err(crate::mmu::engine_discovery::Error::NoPbdma)
+        );
+    }
+    let topology = kernel_ce::Gp104Topology::read(&mut fixture, &mut table).unwrap();
+    assert!(fixture.0.next().is_none());
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1bb3;
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    gpu.facts.as_mut().unwrap().gp104_topology = Some(topology);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    // Relocated stock _nv018962rm on the same objects with only 0x104034 varied.
+    for (config, caps) in [
+        (0, [0x3e3, 0x3e1, 0x3e0, 0x3e0]),
+        (0x302, [0x3e1, 0x3e1, 0x3e2, 0x3e2]),
+        (0x800, [0x3e3, 0x3e3, 0x3e0, 0x3e0]),
+    ] {
+        assert_eq!([0, 1, 2, 3].map(|i| topology.caps(i, config)), caps);
+    }
+    // The GV100 PCE registers do not answer on P4. Reading them after the
+    // topology handoff must preserve the discovered GP104 class records.
+    let mut registers = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+    registers[..2].copy_from_slice(&[8, 1]);
+    node.gpu_attach_registers(0, &registers).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(st, 0);
+    let (st, sub) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut request = [0u8; 32];
+    request[..4].copy_from_slice(&client.to_le_bytes());
+    request[4..8].copy_from_slice(&sub.to_le_bytes());
+    request[8..12].copy_from_slice(&CMD_ENGINES.to_le_bytes());
+    request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    request[24..28].copy_from_slice(&340u32.to_le_bytes());
+    let mut params = std::vec![0; 340];
+    params[0] = 84;
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+    assert_eq!((rc, word(&reply, 28)), (0, 0));
+    // Physical stock 580.178.04, p4-minimum-stock-caps.log, seq 52.
+    let mut expected = [0u8; 340];
+    for (i, word) in [10u32, 1, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
+        .into_iter()
+        .enumerate()
+    {
+        expected[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(params, expected);
+
+    // Request 62 in the same stock workload. The outer handler clears 136 bytes.
+    request[8..12].copy_from_slice(&CMD_CE_ALL_CAPS.to_le_bytes());
+    request[24..28].copy_from_slice(&136u32.to_le_bytes());
+    let mut caps = std::vec![0xa5; 136];
+    let mut os = super::channel_tests::TestOs::default();
+    let mut run = |os: &mut super::channel_tests::TestOs, caps: &mut [u8]| {
+        let mut top = request;
+        assert!(matches!(
+            node.prepare(&call, &mut top),
+            Step::Copy { len: 136, .. }
+        ));
+        let rc = node.execute_with(os, &call, &mut top, caps, &mut UserWrites::default());
+        (rc, word(&top, 28))
+    };
+    assert_eq!(run(&mut os, &mut caps), (0, status::NOT_SUPPORTED.0));
+    assert_eq!(caps, [0xa5; 136]);
+    os.ce_reads.push((0xb300, 9));
+    assert_eq!(run(&mut os, &mut caps), (0, status::NOT_SUPPORTED.0));
+    assert_eq!(caps, [0xa5; 136]);
+    for unreadable in [u32::MAX, 0xbad0_0009] {
+        os.ce_reads
+            .extend([(0xb300, unreadable), (0xb300, 9), (0xb300, 9), (0xb300, 9)]);
+        assert_eq!(run(&mut os, &mut caps), (0, status::NOT_SUPPORTED.0));
+        assert_eq!(caps, [0xa5; 136]);
+        assert!(os.ce_reads.is_empty());
+    }
+    os.ce_reads.extend([(0xb300, 9); 4]);
+    assert_eq!(run(&mut os, &mut caps), (0, 0));
+    assert!(os.ce_reads.is_empty());
+    let mut expected = [0; 136];
+    expected[..8].copy_from_slice(&[0xe3, 3, 0xe3, 3, 0xe0, 3, 0xe0, 3]);
+    expected[0x80] = 0xf;
+    assert_eq!(caps, expected);
+
+    // This method is uncached. A second control reads the new configuration.
+    os.ce_reads.extend([(0xb300, 0x302); 4]);
+    assert_eq!(run(&mut os, &mut caps), (0, 0));
+    expected[..8].copy_from_slice(&[0xe1, 3, 0xe1, 3, 0xe2, 3, 0xe2, 3]);
+    assert_eq!(caps, expected);
+    assert!(os.ce_reads.is_empty());
+}
+
+#[test]
+fn gp104_class_and_engine_controls_match_stock_attach() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1bb3;
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    // Match the oracle snapshot taken immediately after stock attach.
+    node.gpus.facts_mut(0xb300).unwrap().swept = false;
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let fixture = include_str!("../../../../tests/oracles/gp104-rm-enumeration.txt");
+    for line in fixture.lines().filter(|line| !line.starts_with('#')) {
+        let mut words = line.split_whitespace().map(|word| number(word) as u32);
+        let cmd = words.next().unwrap();
+        let (handle, size) = match cmd {
+            CMD_CLASS_LIST => (device, 804),
+            CMD_ENGINES => (subdevice, kernel_ce::ENGINES_BYTES),
+            _ => panic!("unknown control {cmd:#x}"),
+        };
+        let mut params = std::vec![0xa5; size];
+        let mut expected = params.clone();
+        for (index, value) in words.enumerate() {
+            expected[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut request = [0; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&handle.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let (err, top) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((err, word(&top, 28)), (0, 0));
+        assert_eq!(params, expected, "RM control {cmd:#x}");
+    }
+}
+
+#[test]
 fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -5878,6 +6047,88 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
 }
 
+#[test]
+fn gr_tpc_mask_takes_physical_gpc_id_when_a_gpc_is_fused() {
+    let check = |fs: GrFloorsweeping, gr: &[(u32, u32)], fermi: &[(u32, u32)]| {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        g.facts.as_mut().unwrap().gr_fs = Some(fs);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut run_ctrl = |cmd: u32, size: usize, offset: usize, cases: &[(u32, u32)]| {
+            for &(id, expected) in cases {
+                let mut params = std::vec![0u8; size];
+                params[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
+                params[offset + 4..offset + 8].fill(0xff);
+                let mut req = [0u8; 32];
+                req[0..4].copy_from_slice(&client.to_le_bytes());
+                req[4..8].copy_from_slice(&subdev.to_le_bytes());
+                req[8..12].copy_from_slice(&cmd.to_le_bytes());
+                req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+                req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+                let call = Call {
+                    caller: who,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+                assert_eq!(rc, 0);
+                assert_eq!(word(&top, 28), 0, "command {cmd:#x}, GPC {id}");
+                assert_eq!(
+                    word(&params, offset + 4),
+                    expected,
+                    "command {cmd:#x}, GPC {id}"
+                );
+            }
+        };
+        run_ctrl(CMD_GR_TPC_MASK, 24, 0x10, gr);
+        run_ctrl(CMD_GPU_GET_FERMI_TPC_INFO, 8, 0, fermi);
+    };
+
+    check(
+        GrFloorsweeping {
+            gpc_mask: 0b1101,
+            tpc_masks: [0x1f, 0x0f, 0x1e, 0, 0, 0, 0, 0],
+        },
+        &[
+            (0, 0x1f),
+            (1, 0),
+            (2, 0x0f),
+            (3, 0x1e),
+            (4, 0),
+            (5, 0),
+            (7, 0),
+            (32, 0),
+            (u32::MAX, 0),
+        ],
+        &[(3, 0x1e), (1, 0)],
+    );
+    check(
+        GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+        },
+        &[
+            (0, 0x7f),
+            (1, 0x7f),
+            (2, 0x7f),
+            (3, 0x7f),
+            (4, 0x3f),
+            (5, 0x3f),
+            (6, 0),
+        ],
+        &[],
+    );
+}
+
 fn gsp_gpu(minor: u32, gpu_id: u32, device_id: u16, boot0: u32) -> Gpu {
     let pci_id = u32::from(device_id) << 16 | 0x10de;
     Gpu {
@@ -6698,6 +6949,36 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
             } else {
                 None
             }
+        }
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
         }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             let off = offset as usize;
@@ -7600,6 +7881,36 @@ fn semsurf_32bit_max_submitted_stride() {
                 self.buf.get(off..off + 8)?.try_into().ok()?,
             ))
         }
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             let off = offset as usize;
             if off + bytes.len() <= self.buf.len() {
@@ -7785,6 +8096,449 @@ fn semsurf_32bit_max_submitted_stride() {
         0xdead_beef
     );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0009));
+}
+
+#[test]
+fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
+    use crate::rmapi::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    struct LegacyOs;
+    impl OsMemory for LegacyOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn check_atomic_backing(&self, _: u32, _: OsToken, _: u64, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_read_u64(&self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0x1122_3344_5566_7788)
+        }
+    }
+
+    let mut legacy = LegacyOs;
+    assert_eq!(legacy.check_atomic_backing(0, 1, 0, 8), Ok(()));
+    assert_eq!(legacy.kernel_read_u64(1, 0), Some(0x1122_3344_5566_7788));
+    for os in [&mut NoOs as &mut dyn OsMemory, &mut legacy] {
+        assert_eq!(
+            os.pin_atomic_backing(0, 1, 0, 8),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            os.kernel_read_u64_status(0, 1, 0),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            os.kernel_read_u32_status(0, 1, 4),
+            Err(status::NOT_SUPPORTED)
+        );
+    }
+    check_semsurf_busy_retry(false);
+}
+
+#[test]
+fn semsurf_threshold_lowering_retries_after_dma_unmap() {
+    check_semsurf_busy_retry(true);
+}
+
+fn check_semsurf_busy_retry(monitored: bool) {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::gpu::FiredSemWaiter;
+    use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    struct BusyOs {
+        next_tok: u64,
+        buf: [u8; 4096],
+        busy_read: bool,
+        busy_write: bool,
+    }
+    impl OsMemory for BusyOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_tok += 1;
+            Ok(self.next_tok)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if self.busy_read {
+                return Err(status::BUSY_RETRY);
+            }
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if self.busy_read {
+                return Err(status::BUSY_RETRY);
+            }
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            if self.busy_write {
+                return status::BUSY_RETRY;
+            }
+            let off = offset as usize;
+            if off + bytes.len() <= self.buf.len() {
+                self.buf[off..off + bytes.len()].copy_from_slice(bytes);
+                status::OK
+            } else {
+                status::INVALID_ARGUMENT
+            }
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    if monitored {
+        gpu.facts = Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1));
+    }
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = BusyOs {
+        next_tok: 0,
+        buf: [0u8; 4096],
+        busy_read: false,
+        busy_write: false,
+    };
+    let mut engine = NoEngine;
+    let mut writes = UserWrites::default();
+    let user = caller(11, true, 1);
+    let client = root(&mut node, &user);
+    let exec = |n: &mut Node,
+                o: &mut BusyOs,
+                e: &mut NoEngine,
+                esc: u32,
+                top: &mut [u8],
+                p: &mut [u8],
+                w: &mut UserWrites| {
+        let call = Call {
+            caller: user,
+            escape: esc,
+            control_node: true,
+        };
+        assert_eq!(n.execute_full(o, e, &call, top, p, &mut [], w), 0);
+    };
+    let mut dev_p = device_block(client);
+    let mut top = [0u8; 48];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    top[24..28].copy_from_slice(&(dev_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut dev_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut sub_p = [0u8; 4];
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    top[24..28].copy_from_slice(&4u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut sub_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut mem_p = [0u8; crate::rmapi::memory::PARAMS];
+    mem_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+    mem_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+    mem_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+    top[12..16].copy_from_slice(&crate::rmapi::memory::CLASS_SYSTEM.to_le_bytes());
+    top[24..28].copy_from_slice(&(mem_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut mem_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    // 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted).
+    let mut ss_p = [0u8; 16];
+    ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
+    ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    top[4..8].copy_from_slice(&0x102u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x104u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_SEMAPHORE_SURFACE.to_le_bytes());
+    top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut ss_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    let rec = node
+        .classes
+        .find_semsurf(node.classes.find(client, 0x104).unwrap().instance)
+        .unwrap();
+
+    assert_eq!(rec.monitored_fence, monitored);
+    os.busy_write = monitored;
+
+    let mut ctop = [0u8; 32];
+    ctop[0..4].copy_from_slice(&client.to_le_bytes());
+    ctop[4..8].copy_from_slice(&0x104u32.to_le_bytes());
+    ctop[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    ctop[16..24].copy_from_slice(&1u64.to_le_bytes());
+    ctop[24..28].copy_from_slice(&32u32.to_le_bytes());
+    let mut rwp = [0u8; 32];
+    rwp[8..16].copy_from_slice(&5u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_CONTROL,
+        &mut ctop,
+        &mut rwp,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
+    assert!(node.classes.has_semsurf_waiters());
+
+    if monitored {
+        let threshold = |os: &mut BusyOs| os.kernel_read_u64_status(rec.gpu, 1, 0x10).unwrap();
+        let mut fired = [FiredSemWaiter::default(); 4];
+        assert_eq!(threshold(&mut os), u64::MAX);
+        assert_eq!(
+            node.classes.lower_semsurf_threshold(&rec, 0, 5, &mut os),
+            status::BUSY_RETRY
+        );
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert_eq!(threshold(&mut os), u64::MAX);
+        assert!(node.classes.has_semsurf_waiters());
+        os.busy_write = false;
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert_eq!(threshold(&mut os), 5);
+        assert!(node.classes.has_semsurf_waiters());
+        return;
+    }
+
+    // Busy read on 32-bit `maxSubmitted` preserves `BUSY_RETRY` in `write_semsurf_value`,
+    // `read_semsurf_value`, and RM control `0x00da_0004` (not flattened to `INVALID_STATE`).
+    os.busy_read = true;
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
+        Err(status::BUSY_RETRY)
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Err(status::BUSY_RETRY)
+    );
+    ctop[8..12].copy_from_slice(&0x00da_0004u32.to_le_bytes());
+    ctop[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let mut svp = [0u8; 16];
+    svp[8..16].copy_from_slice(&5u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_CONTROL,
+        &mut ctop,
+        &mut svp,
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(ctop[28..32].try_into().unwrap()),
+        status::BUSY_RETRY.0
+    );
+    // Polling waiters during `BUSY_RETRY` keeps the waiter pending without dropping it.
+    let mut fired = [FiredSemWaiter::default(); 4];
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        0
+    );
+    assert!(node.classes.has_semsurf_waiters());
+
+    // Busy write also preserves `BUSY_RETRY`.
+    os.busy_read = false;
+    os.busy_write = true;
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
+        Err(status::BUSY_RETRY)
+    );
+
+    // Invalid slot / unsupported provider still reports `INVALID_STATE`.
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 9999, 5, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 5, &mut crate::rmapi::memory::NoOs),
+        Err(status::INVALID_STATE)
+    );
+
+    // Once `BUSY_RETRY` clears, signaling and polling complete the pending waiter cleanly.
+    os.busy_write = false;
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
+        Ok(())
+    );
+    assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
+    let _ = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
+    assert!(!node.classes.has_semsurf_waiters());
 }
 
 #[test]
@@ -9064,6 +9818,41 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
         assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
         assert_eq!(other.control(set, &mut request(300_000)), 0);
     }
+}
+
+/// Only GSP-RM can apply a power limit on a GSP-RM GPU.
+#[test]
+fn gsp_rm_power_limit_set_is_not_accepted_locally() {
+    let request = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    // A100 PCIe 40 GB (GA100) and RTX 4070 Laptop (AD106).
+    for (boot0, pci) in [(0x1700_00a1u32, 0x20f1_10deu32), (0x1960_00a1, 0x2860_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert!(sub.facts().uses_gsp_rm());
+        let before = sub.facts().power_limit_mw;
+        for mw in [200_000u32, 300_000, 0xffff_ffff] {
+            assert_eq!(
+                sub.control(set, &mut request(mw)),
+                status::NOT_SUPPORTED.0,
+                "boot0 {boot0:#x}, {mw} mW"
+            );
+            assert_eq!(
+                sub.facts().power_limit_mw,
+                before,
+                "boot0 {boot0:#x}, {mw} mW"
+            );
+        }
+    }
+    // Pre-GSP GV100 keeps the native set.
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    assert_eq!(gv100.control(set, &mut request(200_000)), 0);
+    assert_eq!(gv100.facts().power_limit_mw, 200_000);
 }
 
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
@@ -10985,6 +11774,149 @@ mod pr10_tests {
         assert!(!node.classes.has_pdb_references(vas_pdb.address));
         assert_eq!(eng.unmaps.len(), 1);
         assert_eq!(eng.async_scrubs.len(), 1);
+    }
+
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` of a compute object (its empty SMSKED_MESSAGE MMIO page)
+    /// through `Node` on a GA106: the default mapping succeeds, while an explicit kind override
+    /// to an ordinary kind and a virtual-kind override are both refused before the engine is
+    /// called, with the fixed VA they asked for released again.
+    #[test]
+    fn compute_mmio_dma_map_refuses_ordinary_kind_overrides_before_the_engine() {
+        const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
+        const FLAG_PTE_KIND_OVERRIDE: u32 = 0x0008_0000;
+        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x0000_0008;
+        const VAS: u32 = 0x9001;
+        const VIRT: u32 = 0x7001;
+
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1061)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(10, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        // SplitVAS 0x90f1 with its directory, and a dynamic 0x70 object on it as hDma.
+        let mut vas_p = [0u8; 56];
+        vas_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, VAS, 0x90f1, &mut vas_p),
+            0
+        );
+        let vas_pdb = PageDir {
+            address: 0x3000_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes.set_split_vas_directory(cl, VAS, Some(vas_pdb)),
+            status::OK
+        );
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&VAS.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, VIRT, 0x70, &mut dyn_p),
+            0
+        );
+        // Its virtual PTE kind is 0, which a virtual-kind override resolves to an ordinary kind.
+        assert!(matches!(
+            node.classes.memory.find(cl, VIRT).unwrap().backing,
+            Backing::Virtual { pte_kind: 0, .. }
+        ));
+
+        // KEPLER_CHANNEL_GROUP_A, AMPERE_CHANNEL_GPFIFO_A and AMPERE_COMPUTE_B, as CUDA allocates
+        // them (GSP-RM placeholders on a GA10x).
+        let zeros = [0u8; 0x200];
+        let (st, group) = alloc(&mut node, &who, dev, 0xa06c, &zeros);
+        assert_eq!(st, 0, "KEPLER_CHANNEL_GROUP_A");
+        let (st, channel) = alloc(&mut node, &who, group, 0xc56f, &zeros);
+        assert_eq!(st, 0, "AMPERE_CHANNEL_GPFIFO_A");
+        let (st, compute) = alloc(&mut node, &who, channel, 0xc7c0, &zeros);
+        assert_eq!(st, 0, "AMPERE_COMPUTE_B");
+
+        let map = |flags: u32, kind_override: u32, va: u64| {
+            let mut top = [0u8; 0x40];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&VIRT.to_le_bytes()); // hDma
+            top[12..16].copy_from_slice(&compute.to_le_bytes()); // hMemory: the compute object
+            top[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+            top[0x28..0x2c].copy_from_slice(&kind_override.to_le_bytes());
+            top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+            top
+        };
+
+        // (a) Default mapping (flags 0): one 4 KiB page of the compute object's own kind.
+        let mut top = map(0, 0, 0);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []),
+            status::OK.0
+        );
+        let default_va = u64::from_le_bytes(top[0x30..0x38].try_into().unwrap());
+        let own_kind = memory::resolve_mapping_pte_kind(
+            true,
+            0,
+            0,
+            false,
+            memory::KIND_SMSKED_MESSAGE_VOLTA,
+            0,
+        )
+        .unwrap();
+        assert_eq!(eng.vram_maps.len(), 1);
+        assert_eq!(eng.vram_maps[0].1, vas_pdb.address);
+        assert_eq!(eng.vram_maps[0].2, default_va);
+        assert_eq!(eng.vram_maps[0].4, own_kind);
+        assert!(node
+            .classes
+            .find_dma_map(cl, VIRT, compute, default_va)
+            .is_some());
+
+        // (b) Explicit override to GENERIC_MEMORY (0x06) and (c) the 0x70 object's own (ordinary)
+        // virtual kind, both at a fixed VA: INVALID_ARGUMENT, no engine call, no record left.
+        let fixed_va = 0x2_0000_0000u64;
+        assert_ne!(fixed_va, default_va);
+        for (flags, kind_override) in [
+            (FLAG_PTE_KIND_OVERRIDE, 0x06),
+            (FLAG_USE_VIRTUAL_PTE_KIND, 0),
+        ] {
+            let mut top = map(FLAG_DMA_OFFSET_FIXED | flags, kind_override, fixed_va);
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []),
+                status::INVALID_ARGUMENT.0,
+                "flags {flags:#x}"
+            );
+            assert_eq!(
+                eng.vram_maps.len(),
+                1,
+                "flags {flags:#x} reached the engine"
+            );
+            assert!(node
+                .classes
+                .find_dma_map(cl, VIRT, compute, fixed_va)
+                .is_none());
+        }
+
+        // The refused calls released their VA: the same fixed VA maps with flags 0.
+        let mut top = map(FLAG_DMA_OFFSET_FIXED, 0, fixed_va);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []),
+            status::OK.0
+        );
+        assert_eq!(
+            u64::from_le_bytes(top[0x30..0x38].try_into().unwrap()),
+            fixed_va
+        );
+        assert_eq!(eng.vram_maps.len(), 2);
+        assert_eq!(eng.vram_maps[1].2, fixed_va);
+        assert_eq!(eng.vram_maps[1].4, own_kind);
+        assert!(node
+            .classes
+            .find_dma_map(cl, VIRT, compute, fixed_va)
+            .is_some());
     }
 
     #[test]

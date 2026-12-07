@@ -75,7 +75,6 @@ class TestNcclParityPayloads(unittest.TestCase):
         process_context.Queue.return_value = queue
         with (
             mock.patch.object(self.tool, "run_single_gpu_suite", return_value={}),
-            mock.patch.object(self.tool, "_pick_master_port", return_value="23456"),
             mock.patch.object(self.tool.mp, "get_context", return_value=process_context, create=True),
             mock.patch.object(self.tool.mp, "spawn", create=True),
             contextlib.redirect_stdout(output),

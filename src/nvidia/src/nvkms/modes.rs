@@ -773,26 +773,36 @@ pub fn extract_edid_monitor_name(edid: &[u8], out_name: &mut [u8]) -> usize {
 mod tests {
     use super::*;
 
-    const VIRTUAL_EDID: [u8; 128] = [
-        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3a, 0xd6, 0x01, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x01, 0x24, 0x01, 0x04, 0xa5, 0x35, 0x1e, 0x78, 0x02, 0xee, 0x95, 0xa3, 0x54, 0x4c,
-        0x99, 0x26, 0x0f, 0x50, 0x54, 0x21, 0x08, 0x00, 0xd1, 0xc0, 0x81, 0xc0, 0x81, 0x80, 0x95,
-        0x00, 0xb3, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38,
-        0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x0f, 0x28, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00,
-        0xfd, 0x00, 0x30, 0x90, 0x1e, 0xa0, 0x20, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-        0x00, 0x00, 0x00, 0xfc, 0x00, 0x4e, 0x56, 0x44, 0x52, 0x49, 0x56, 0x45, 0x52, 0x20, 0x44,
-        0x50, 0x0a, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xee,
-    ];
+    // Exercise the bytes returned by the standalone modeset module.
+    fn virtual_edid() -> [u8; 128] {
+        let mut bytes = include_str!("../../../../kernel-open/nvidia-modeset/virtual_edid.inc")
+            .trim_end()
+            .trim_end_matches(',')
+            .split(',')
+            .map(|byte| u8::from_str_radix(byte.trim().strip_prefix("0x").unwrap(), 16).unwrap());
+        let edid = core::array::from_fn(|_| bytes.next().expect("short virtual EDID"));
+        assert!(bytes.next().is_none(), "long virtual EDID");
+        edid
+    }
+
+    #[test]
+    fn fixed_mode_virtual_edid_advertises_range_limits_only() {
+        let edid = virtual_edid();
+        assert_eq!(edid[24] & 1, 0, "continuous frequencies advertised");
+        let (descriptors, _) = edid[54..126].as_chunks::<18>();
+        let range = descriptors
+            .iter()
+            .find(|d| d[..4] == [0, 0, 0, 0xfd])
+            .expect("display range limits descriptor");
+        assert_eq!(range[10], 0x01, "fixed-mode display timing support");
+    }
 
     #[test]
     fn virtual_edid_parses_1080p_preferred_and_standard_modes() {
-        assert!(edid_base_block_valid(&VIRTUAL_EDID));
+        let edid = virtual_edid();
+        assert!(edid_base_block_valid(&edid));
         let mut mode = NvkmsModeTiming::default();
-        assert_eq!(
-            validate_mode_index_from_edid(&VIRTUAL_EDID, 0, &mut mode),
-            0
-        );
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
         assert_eq!(mode.hdisplay, 1920);
         assert_eq!(mode.vdisplay, 1080);
         assert_eq!(mode.pixel_clock_khz, 148_500);
@@ -801,7 +811,7 @@ mod tests {
         assert_eq!(mode.preferred, 1);
 
         let mut count = 0u32;
-        while validate_mode_index_from_edid(&VIRTUAL_EDID, count, &mut mode) == 0 {
+        while validate_mode_index_from_edid(&edid, count, &mut mode) == 0 {
             assert_eq!(
                 validate_mode_timing(
                     &mode,
@@ -817,7 +827,7 @@ mod tests {
         assert!(count >= 5);
 
         let mut name = [0u8; 32];
-        let nlen = extract_edid_monitor_name(&VIRTUAL_EDID, &mut name);
+        let nlen = extract_edid_monitor_name(&edid, &mut name);
         assert_eq!(&name[..nlen], b"NVDRIVER DP");
     }
 
@@ -829,7 +839,7 @@ mod tests {
         assert_eq!(mode.vdisplay, 1080);
         assert_eq!(validate_mode_index_from_edid(&[], 5, &mut mode), 1);
 
-        let mut bad = VIRTUAL_EDID;
+        let mut bad = virtual_edid();
         bad[127] ^= 0xff;
         assert!(!edid_base_block_valid(&bad));
         assert_eq!(validate_mode_index_from_edid(&bad, 0, &mut mode), 0);
@@ -913,7 +923,7 @@ mod tests {
 
         // 3. CTA-861 Video Data Block VIC-only 4K60 (VIC 97) enumerates even when base block has 1080p60.
         let mut edid = [0u8; 256];
-        edid[..128].copy_from_slice(&VIRTUAL_EDID);
+        edid[..128].copy_from_slice(&virtual_edid());
         edid[126] = 1; // 1 extension block
         let mut sum: u8 = 0;
         for b in &edid[..127] {
