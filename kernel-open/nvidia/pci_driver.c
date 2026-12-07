@@ -25,12 +25,16 @@ extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
                                       bool runtime_was_active, u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
 extern void nv_rs_gpu_pm_abort_reset_required(void *storage);
+extern void nv_rs_gpu_pm_abort_resume_reset_required(void *storage);
 extern void nv_rs_gpu_pm_clear_reset_required(void *storage);
+extern bool nv_rs_gpu_pm_take_modeset_resume_pending(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
+extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
+extern void nv_rs_gpu_pm_runtime_resume_abort(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_engine_quiescence_confirmed(u32 gpu_id);
 extern int nv_rs_engine_confirm_pt_quiescence_after_reset(u32 gpu_id, void *pci,
@@ -370,10 +374,15 @@ static void nv_rs_pci_contain_aer_dma(struct pci_dev *pdev,
 #ifdef CONFIG_PM
 /* Contain PCI DMA under the PCI adapter mutex and latch PM_FLAG_RESET_REQUIRED
  * so neither ordinary admission nor an in-flight bring-up can re-enable Bus
- * Master until a verified hardware GPU reset clears both gates. */
-static void nv_rs_pci_contain_reset_required(struct pci_dev *pdev,
-                                             struct nv_rs_gpu_owner *owner,
-                                             void *gpu)
+ * Master until a verified hardware GPU reset clears both gates. When
+ * keep_modeset_pending is true (system resume failed after suspend already
+ * notified modeset), retain PM_FLAG_MODESET_RESUME_PENDING across
+ * reset-required so verified AER recovery notifies modeset resume before
+ * opening admission. */
+static void nv_rs_pci_contain_reset_required_impl(struct pci_dev *pdev,
+                                                  struct nv_rs_gpu_owner *owner,
+                                                  void *gpu,
+                                                  bool keep_modeset_pending)
 {
     struct nv_rs_pci *lease = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
     if (lease) {
@@ -382,7 +391,24 @@ static void nv_rs_pci_contain_reset_required(struct pci_dev *pdev,
     } else {
         pci_clear_master(pdev);
     }
-    nv_rs_gpu_pm_abort_reset_required(gpu);
+    if (keep_modeset_pending)
+        nv_rs_gpu_pm_abort_resume_reset_required(gpu);
+    else
+        nv_rs_gpu_pm_abort_reset_required(gpu);
+}
+
+static void nv_rs_pci_contain_reset_required(struct pci_dev *pdev,
+                                             struct nv_rs_gpu_owner *owner,
+                                             void *gpu)
+{
+    nv_rs_pci_contain_reset_required_impl(pdev, owner, gpu, false);
+}
+
+static void nv_rs_pci_contain_resume_reset_required(struct pci_dev *pdev,
+                                                    struct nv_rs_gpu_owner *owner,
+                                                    void *gpu)
+{
+    nv_rs_pci_contain_reset_required_impl(pdev, owner, gpu, true);
 }
 
 /* Faithful 580.178.04 S3/S4 & RTD3 power-management lifecycle matching
@@ -479,7 +505,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                 error);
-        nv_rs_pci_contain_reset_required(pdev, owner, gpu);
+        nv_rs_pci_contain_resume_reset_required(pdev, owner, gpu);
         return -EIO;
     }
     nv_rs_pci_save_state_no_master(pdev);
@@ -491,7 +517,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
         if (error) {
             dev_err(dev, "failed to enable Bus Master on PM resume (%d); keeping Bus Master disabled and marking GPU reset-required\n",
                     error);
-            nv_rs_pci_contain_reset_required(pdev, owner, gpu);
+            nv_rs_pci_contain_resume_reset_required(pdev, owner, gpu);
             return -EIO;
         }
     }
@@ -500,7 +526,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                 error);
-        nv_rs_pci_contain_reset_required(pdev, owner, gpu);
+        nv_rs_pci_contain_resume_reset_required(pdev, owner, gpu);
         return -EIO;
     }
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
@@ -518,7 +544,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
             if (worker_started || !nv_rs_engine_quiescence_confirmed(gpu_id)) {
                 dev_err(dev, "runtime engine bring-up failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                         error);
-                nv_rs_pci_contain_reset_required(pdev, owner, gpu);
+                nv_rs_pci_contain_resume_reset_required(pdev, owner, gpu);
             } else {
                 dev_err(dev, "runtime engine worker start failed on PM resume before bring-up (%d); leaving GPU retryable\n",
                         error);
@@ -616,9 +642,11 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
                 }
                 if (!start_err && !nv_rs_gpu_pm_is_reset_required(gpu)) {
                     /* Rollback cleanly restored the active runtime in D0
-                     * without latching reset-required; return -EBUSY so Linux
-                     * runtime PM treats this as a retryable suspend refusal
-                     * rather than latching dev->power.runtime_error = -EIO. */
+                     * without latching reset-required; commit runtime resume
+                     * and return -EBUSY so Linux runtime PM treats this as a
+                     * retryable suspend refusal rather than latching
+                     * dev->power.runtime_error = -EIO. */
+                    nv_rs_gpu_pm_runtime_resume_finish(gpu);
                     dev_warn(dev,
                              "nvidia_rs: RTD3 suspend teardown failed (%d) but runtime rollback succeeded; keeping GPU active in D0\n",
                              stop_err);
@@ -682,6 +710,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
             dev_warn(dev,
                      "nvidia_rs: PCIe AER recovery became active during RTD3 runtime resume; keeping Bus Master disabled\n");
+            nv_rs_gpu_pm_runtime_resume_abort(gpu);
             pci_clear_master(pdev);
             return -EBUSY;
         }
@@ -703,6 +732,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                     !nv_rs_gpu_pm_is_reset_required(gpu)) {
                     dev_warn(dev,
                              "nvidia_rs: PCIe AER recovery blocked Bus Master during RTD3 runtime resume; keeping Bus Master disabled\n");
+                    nv_rs_gpu_pm_runtime_resume_abort(gpu);
                     pci_clear_master(pdev);
                     return -EBUSY;
                 }
@@ -740,15 +770,17 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                     return -EIO;
                 }
                 if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+                    nv_rs_gpu_pm_runtime_resume_abort(gpu);
                     pci_clear_master(pdev);
                     return -EBUSY;
                 }
                 /* PCI is back in D0, BAR0 is alive, and no runtime worker touched
-                 * hardware. Return 0 so Linux runtime PM does not latch
-                 * dev->power.runtime_error = -EIO (which would fail subsequent
-                 * pm_runtime_resume_and_get() calls with -EINVAL until AER/rebind);
-                 * keep PM_FLAG_RESET_REQUIRED clear so the caller or next open
-                 * retries nv_rs_gpu_owner_runtime_start() cleanly. */
+                 * hardware. Commit runtime resume and return 0 so Linux runtime PM
+                 * does not latch dev->power.runtime_error = -EIO (which would fail
+                 * subsequent pm_runtime_resume_and_get() calls with -EINVAL until
+                 * AER/rebind); keep PM_FLAG_RESET_REQUIRED clear so the caller or
+                 * next open retries nv_rs_gpu_owner_runtime_start() cleanly. */
+                nv_rs_gpu_pm_runtime_resume_finish(gpu);
                 dev_warn(dev,
                          "runtime engine worker start failed on RTD3 runtime resume before bring-up (%d); PCI resumed to D0, leaving GPU retryable on next open\n",
                          error);
@@ -756,9 +788,11 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
             }
         }
         if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+            nv_rs_gpu_pm_runtime_resume_abort(gpu);
             pci_clear_master(pdev);
             return -EBUSY;
         }
+        nv_rs_gpu_pm_runtime_resume_finish(gpu);
     }
     return 0;
 }
@@ -1011,6 +1045,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         struct nv_rs_pci *lease;
         int stop_err = 0;
         int rpm_err;
+        u32 gpu_id = U32_MAX;
         bool worker_stopped;
         bool engine_quiescent = false;
         bool stop_failed;
@@ -1030,7 +1065,10 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
          *    aer_admission_blocked set so ordinary runtime starts and
          *    open_gpu() stay closed across the pm_runtime_disable() window.
          * 3) Re-enable Linux runtime PM (nv_rs_pci_rpm_aer_unlock).
-         * 4) Clear aer_admission_blocked (nv_rs_gpu_owner_aer_finish_recovery)
+         * 4) Complete any deferred modeset-resume notification left pending by
+         *    a failed system resume across PM_FLAG_RESET_REQUIRED before opening
+         *    admission.
+         * 5) Clear aer_admission_blocked (nv_rs_gpu_owner_aer_finish_recovery)
          *    so ordinary runtime starts and open_gpu() always enter
          *    nv_rs_pci_power_get() with runtime PM enabled. */
         nv_rs_pci_rpm_aer_lock(pdev);
@@ -1041,7 +1079,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
             nv_rs_gpu_owner_aer_mark_stop_failed(owner);
         lease = nv_rs_gpu_owner_pci_get(owner);
         if (lease) {
-            u32 gpu_id = nv_rs_pci_gpu_id(lease);
+            gpu_id = nv_rs_pci_gpu_id(lease);
             if (gpu_id != U32_MAX)
                 engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id);
         }
@@ -1085,6 +1123,9 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         }
         nv_rs_gpu_owner_aer_release_pm_gate(owner);
         nv_rs_pci_rpm_aer_unlock(pdev);
+        if (gpu && gpu_id != U32_MAX &&
+            nv_rs_gpu_pm_take_modeset_resume_pending(gpu))
+            nv_rs_modeset_notify_resume(gpu_id);
         nv_rs_gpu_owner_aer_finish_recovery(owner);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");

@@ -122,6 +122,17 @@ pub const PM_FLAG_RUNTIME_ENGINES_SAVED: u32 = 1 << 3;
 /// Set when runtime teardown failed during system or RTD3 suspend (e.g., unconfirmed
 /// page-table quiescence), leaving PCI in D0 until a verified hardware reset clears it.
 pub const PM_FLAG_RESET_REQUIRED: u32 = 1 << 4;
+/// Set when system suspend already notified modeset (`nv_rs_modeset_notify_suspend`) and
+/// a subsequent system-resume failure latched `PM_FLAG_RESET_REQUIRED` while keeping
+/// modeset suspended. Retained across `PM_FLAG_RESET_REQUIRED` so verified AER reset
+/// recovery dispatches the matching `nv_rs_modeset_notify_resume` before opening admission.
+pub const PM_FLAG_MODESET_RESUME_PENDING: u32 = 1 << 5;
+/// Set while an RTD3 runtime-resume callback is in flight between `begin_runtime_resume()`
+/// and `finish_runtime_resume()` / `abort_runtime_resume()`. Allows only the runtime kthread
+/// itself to pass `with_open_power` while keeping `PM_FLAG_RUNTIME_SUSPENDED` and
+/// `PM_FLAG_RUNTIME_ENGINES_SAVED` latched until commit so an AER interruption never drops
+/// the saved runtime-worker restart obligation.
+pub const PM_FLAG_RUNTIME_RESUMING: u32 = 1 << 6;
 
 /// Resume output flag bits returned to the Linux PCI PM adapter.
 pub const PM_RESUME_FLAG_FROM_HIBERNATE: u32 = 1 << 0;
@@ -217,16 +228,41 @@ impl PmState {
         self.flags() & PM_FLAG_RESET_REQUIRED != 0
     }
 
+    pub fn is_modeset_resume_pending(&self) -> bool {
+        self.flags() & PM_FLAG_MODESET_RESUME_PENDING != 0
+    }
+
+    /// Atomically consumes `PM_FLAG_MODESET_RESUME_PENDING`, returning `true` when the
+    /// caller must dispatch the deferred `nv_rs_modeset_notify_resume(gpu_id)` after
+    /// verified hardware reset recovery.
+    pub fn take_modeset_resume_pending(&self) -> bool {
+        (self
+            .flags
+            .fetch_and(!PM_FLAG_MODESET_RESUME_PENDING, Ordering::AcqRel)
+            & PM_FLAG_MODESET_RESUME_PENDING)
+            != 0
+    }
+
     /// Checks whether an ordinary first-open / power admission may proceed.
     /// Returns `Err(-5)` (`-EIO`) while `PM_FLAG_RESET_REQUIRED` is latched
     /// (even when suspend flags are clear) and `Err(-16)` (`-EBUSY`) while
     /// RTD3 runtime-suspended.
     pub fn check_open_admission(&self) -> Result<(), i32> {
+        self.check_open_admission_for_kthread(false)
+    }
+
+    /// Same as [`Self::check_open_admission`], additionally permitting only the dedicated
+    /// runtime kthread while `PM_FLAG_RUNTIME_RESUMING` is active during an RTD3 resume
+    /// callback (so `PM_FLAG_RUNTIME_SUSPENDED | PM_FLAG_RUNTIME_ENGINES_SAVED` can remain
+    /// latched until resume commits).
+    pub fn check_open_admission_for_kthread(&self, is_runtime_kthread: bool) -> Result<(), i32> {
         let cur = self.flags.load(Ordering::Acquire);
         if cur & PM_FLAG_RESET_REQUIRED != 0 {
             return Err(-5);
         }
-        if cur & PM_FLAG_RUNTIME_SUSPENDED != 0 {
+        if cur & PM_FLAG_RUNTIME_SUSPENDED != 0
+            && !(is_runtime_kthread && (cur & PM_FLAG_RUNTIME_RESUMING != 0))
+        {
             return Err(-16);
         }
         Ok(())
@@ -288,7 +324,21 @@ impl PmState {
         self.suspend_count.store(0, Ordering::Release);
     }
 
-    /// Clears `PM_FLAG_RESET_REQUIRED` after a verified hardware GPU reset.
+    /// Aborts a system resume after system suspend had already notified modeset:
+    /// clears suspend flags, latches `PM_FLAG_RESET_REQUIRED`, and retains
+    /// `PM_FLAG_MODESET_RESUME_PENDING` while modeset stays suspended so verified AER
+    /// reset recovery completes `nv_rs_modeset_notify_resume` before opening admission.
+    pub fn abort_resume_reset_required(&self) {
+        self.flags.store(
+            PM_FLAG_RESET_REQUIRED | PM_FLAG_MODESET_RESUME_PENDING,
+            Ordering::Release,
+        );
+        self.suspend_count.store(0, Ordering::Release);
+    }
+
+    /// Clears `PM_FLAG_RESET_REQUIRED` after a verified hardware GPU reset, preserving
+    /// `PM_FLAG_MODESET_RESUME_PENDING` (until AER completes modeset resume notification)
+    /// and any retained RTD3 runtime-suspend flags.
     pub fn clear_reset_required(&self) {
         self.flags
             .fetch_and(!PM_FLAG_RESET_REQUIRED, Ordering::AcqRel);
@@ -317,7 +367,15 @@ impl PmState {
     }
 
     pub fn finish_resume(&self) {
-        self.flags.store(0, Ordering::Release);
+        self.flags.fetch_and(
+            !(PM_FLAG_SUSPENDED
+                | PM_FLAG_HIBERNATED
+                | PM_FLAG_RUNTIME_SUSPENDED
+                | PM_FLAG_RUNTIME_ENGINES_SAVED
+                | PM_FLAG_MODESET_RESUME_PENDING
+                | PM_FLAG_RUNTIME_RESUMING),
+            Ordering::AcqRel,
+        );
         self.transitions.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -346,8 +404,11 @@ impl PmState {
         Ok(RuntimeSuspendDecision::Perform)
     }
 
-    /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
-    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+    /// Begins RTD3 dynamic runtime resume (`rm_transition_dynamic_power(enter=false)`):
+    /// sets `PM_FLAG_RUNTIME_RESUMING` while preserving `PM_FLAG_RUNTIME_SUSPENDED` and
+    /// `PM_FLAG_RUNTIME_ENGINES_SAVED` until [`Self::finish_runtime_resume`] commits, so
+    /// an AER interruption before worker restart never loses the restart obligation.
+    pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
         if cur & PM_FLAG_RESET_REQUIRED != 0 {
             return RuntimeResumeDecision::ResetRequired;
@@ -356,9 +417,38 @@ impl PmState {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
-        self.flags.store(0, Ordering::Release);
-        self.transitions.fetch_add(1, Ordering::AcqRel);
+        self.flags
+            .fetch_or(PM_FLAG_RUNTIME_RESUMING, Ordering::AcqRel);
         RuntimeResumeDecision::Perform { restart_runtime }
+    }
+
+    /// Aborts an interrupted RTD3 runtime resume (e.g., `-EBUSY` due to concurrent AER),
+    /// clearing `PM_FLAG_RUNTIME_RESUMING` while keeping `PM_FLAG_RUNTIME_SUSPENDED` and
+    /// `PM_FLAG_RUNTIME_ENGINES_SAVED` intact for post-AER replay.
+    pub fn abort_runtime_resume(&self) {
+        self.flags
+            .fetch_and(!PM_FLAG_RUNTIME_RESUMING, Ordering::AcqRel);
+    }
+
+    /// Commits a completed RTD3 runtime resume (or clean RTD3 suspend rollback), clearing
+    /// `PM_FLAG_RUNTIME_SUSPENDED`, `PM_FLAG_RUNTIME_ENGINES_SAVED`, and
+    /// `PM_FLAG_RUNTIME_RESUMING` and recording the completed transition.
+    pub fn finish_runtime_resume(&self) {
+        self.flags.fetch_and(
+            !(PM_FLAG_RUNTIME_SUSPENDED | PM_FLAG_RUNTIME_ENGINES_SAVED | PM_FLAG_RUNTIME_RESUMING),
+            Ordering::AcqRel,
+        );
+        self.transitions.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Single-step test/helper wrapper performing begin + commit of RTD3 runtime resume.
+    #[cfg(test)]
+    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+        let dec = self.begin_runtime_resume();
+        if matches!(dec, RuntimeResumeDecision::Perform { .. }) {
+            self.finish_runtime_resume();
+        }
+        dec
     }
 }
 /// Linear private per-device CPU graph. Finish releases the instance only AFTER
@@ -639,7 +729,7 @@ impl GpuLease {
             }
             let _power = PowerReference::acquire((*self.raw.as_ptr()).pci)?;
             self.identity()?;
-            pm.check_open_admission()?;
+            pm.check_open_admission_for_kthread(nv_rs_is_runtime_kthread())?;
             Ok(body())
         }
     }
@@ -1523,6 +1613,22 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_abort_reset_required(storage: *mut KernelG
     }
 }
 
+/// Abort a failed system resume after system suspend had already notified modeset:
+/// clears suspend flags, latches `PM_FLAG_RESET_REQUIRED`, and retains
+/// `PM_FLAG_MODESET_RESUME_PENDING` so verified AER recovery dispatches
+/// `nv_rs_modeset_notify_resume` before advertising recovery.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_abort_resume_reset_required(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).abort_resume_reset_required();
+    }
+}
+
 /// Clear `PM_FLAG_RESET_REQUIRED` after a verified hardware GPU reset.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
@@ -1533,6 +1639,22 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_clear_reset_required(storage: *mut KernelG
             return;
         }
         (&*ptr::addr_of!((*storage).pm)).clear_reset_required();
+    }
+}
+
+/// Atomically consume a deferred modeset-resume notification obligation left pending
+/// by a failed system resume across `PM_FLAG_RESET_REQUIRED`.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_take_modeset_resume_pending(
+    storage: *mut KernelGpu,
+) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).take_modeset_resume_pending()
     }
 }
 
@@ -1651,7 +1773,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
-        match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
+        match (&*ptr::addr_of!((*storage).pm)).begin_runtime_resume() {
             RuntimeResumeDecision::Noop => {
                 if !out_flags.is_null() {
                     ptr::write(out_flags, 0);
@@ -1676,6 +1798,36 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
                 1
             }
         }
+    }
+}
+
+/// Commit a completed RTD3 dynamic runtime resume, clearing runtime-suspended and
+/// saved-engine flags once PCI restoration and any required runtime restart have
+/// succeeded.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_finish(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).finish_runtime_resume();
+    }
+}
+
+/// Abort an interrupted RTD3 dynamic runtime resume (e.g., `-EBUSY` due to concurrent
+/// AER recovery), clearing `PM_FLAG_RUNTIME_RESUMING` while preserving
+/// `PM_FLAG_RUNTIME_SUSPENDED` and `PM_FLAG_RUNTIME_ENGINES_SAVED` for replay.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_abort(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).abort_runtime_resume();
     }
 }
 
@@ -1964,5 +2116,85 @@ mod pm_tests {
         pm.clear_reset_required();
         assert!(!pm.is_reset_required());
         assert_eq!(pm.check_open_admission(), Ok(()));
+    }
+
+    #[test]
+    fn rtd3_resume_interrupted_by_aer_preserves_restart_obligation_until_commit() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.runtime_suspend(1, true),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert!(pm.is_runtime_suspended());
+
+        // Begin RTD3 runtime resume: flags stay latched so an AER interruption does not lose
+        // the saved runtime-worker restart obligation.
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_runtime_suspended());
+        // Ordinary open admission still refuses while RTD3 resume is in flight; only the
+        // dedicated runtime kthread is permitted to pass admission during resume.
+        assert_eq!(pm.check_open_admission(), Err(-16));
+        assert_eq!(pm.check_open_admission_for_kthread(true), Ok(()));
+
+        // AER interrupts before commit (-EBUSY): abort clears PM_FLAG_RUNTIME_RESUMING while
+        // keeping PM_FLAG_RUNTIME_SUSPENDED and PM_FLAG_RUNTIME_ENGINES_SAVED set.
+        pm.abort_runtime_resume();
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(pm.check_open_admission_for_kthread(true), Err(-16));
+        assert_eq!(pm.transitions(), 0);
+
+        // Post-AER replay sees the preserved restart obligation and commits once complete.
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        pm.finish_runtime_resume();
+        assert!(!pm.is_runtime_suspended());
+        assert_eq!(pm.check_open_admission(), Ok(()));
+        assert_eq!(pm.transitions(), 1);
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+    }
+
+    #[test]
+    fn system_resume_reset_required_retains_modeset_resume_pending_until_aer_recovery() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        // Checked Bus Master refusal during system resume latches PM_FLAG_RESET_REQUIRED
+        // while keeping modeset suspended and recording the pending resume notification.
+        pm.abort_resume_reset_required();
+        assert!(pm.is_reset_required());
+        assert!(pm.is_modeset_resume_pending());
+        assert!(!pm.is_suspended());
+        assert_eq!(pm.begin_resume(), ResumeDecision::ResetRequired);
+        assert_eq!(pm.check_open_admission(), Err(-5));
+
+        // Verified AER hardware reset clears PM_FLAG_RESET_REQUIRED without dropping the
+        // pending modeset-resume notification obligation.
+        pm.clear_reset_required();
+        assert!(!pm.is_reset_required());
+        assert!(pm.is_modeset_resume_pending());
+
+        // AER resume consumes the obligation once to dispatch nv_rs_modeset_notify_resume
+        // before opening admission.
+        assert!(pm.take_modeset_resume_pending());
+        assert!(!pm.is_modeset_resume_pending());
+        assert!(!pm.take_modeset_resume_pending());
     }
 }
