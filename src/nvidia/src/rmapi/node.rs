@@ -104,6 +104,22 @@ pub enum Step {
     Copy { address: u64, len: usize },
 }
 
+/// Linear proof that an out-of-band `NV_MEMORY_MAPPER` `MAP` passed overlap admission,
+/// reserved a `dma_maps` recovery slot, and acquired a live `export_pins` reference on its
+/// physical backing BEFORE writing any GPU PTEs.
+///
+/// Constructible only by [`ControlNode::admit_mem_mapper_dma_map`]. Callers must either release
+/// the temporary pin via [`ControlNode::release_mem_mapper_map_pin`] when no unconfirmed PTEs
+/// remain, or transfer it into [`ControlNode::record_unconfirmed_dma_map`] when rollback could
+/// not be confirmed.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "must either release_mem_mapper_map_pin or transfer into record_unconfirmed_dma_map"]
+pub struct MemMapperMapPin {
+    phys_gpu: u32,
+    phys_size: u64,
+    phys_backing: memory::Backing,
+}
+
 /// What `NV_ESC_REGISTER_FD` needs to know about a file of one of the nodes
 /// (`nv_file_private_t` +0x58 and +0x68 in the original).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2196,10 +2212,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Checks for and retries any overlapping `pending_cleanup` DMA records on
-    /// `(gpu, space_pdb, space_id, [va, va + size))` (or `(client, dma)`) before a
-    /// `NV_MEMORY_MAPPER` `MAP` writes GPU PTEs. If any overlapping cleanup remains unconfirmed
-    /// after retry, retains its record and backing pin and returns `Err(status::BUSY_RETRY)`.
-    /// Otherwise reserves slab capacity for unconfirmed-rollback recovery and returns `Ok(())`.
+    /// `(gpu, space_pdb, space_id, [va, va + size))` (or `(client, dma)`), rejects overlap with
+    /// any live RMAPI `DmaMapRecord` in the same space, pre-reserves a `dma_maps` recovery slot,
+    /// and acquires a live `export_pins` reference on `(phys_gpu, phys_backing)` BEFORE a
+    /// `NV_MEMORY_MAPPER` `MAP` writes any GPU PTEs.
+    ///
+    /// - If an overlapping pending cleanup remains unconfirmed after retry, retains its record
+    ///   and backing pin and returns `Err(status::BUSY_RETRY)`.
+    /// - If a live RMAPI `DmaMapRecord` overlaps the span, returns `Err(status::INVALID_ARGUMENT)`
+    ///   without touching PTEs or retiring the live mapping.
+    /// - If slab reservation or `pin_export` fails, aborts before writing PTEs with
+    ///   `Err(status::NO_MEMORY)`.
+    /// - On `Ok(pin)`, the caller MUST either release `pin` via [`Self::release_mem_mapper_map_pin`]
+    ///   or transfer it into [`Self::record_unconfirmed_dma_map`].
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn admit_mem_mapper_dma_map(
@@ -2213,31 +2238,59 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         space_id: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), NvStatus> {
+        phys_gpu: u32,
+        phys_size: u64,
+        phys_backing: memory::Backing,
+    ) -> Result<MemMapperMapPin, NvStatus> {
         if size != 0 {
-            self.retry_overlapping_pending_dma_cleanups(
-                os, engine, client, dma, gpu, space_pdb, space_id, va, size,
-            );
             if self.classes.has_overlapping_pending_unmap_cleanup(
                 client, dma, gpu, space_pdb, space_id, va, size,
             ) {
-                return Err(status::BUSY_RETRY);
+                self.retry_overlapping_pending_dma_cleanups(
+                    os, engine, client, dma, gpu, space_pdb, space_id, va, size,
+                );
+                if self.classes.has_overlapping_pending_unmap_cleanup(
+                    client, dma, gpu, space_pdb, space_id, va, size,
+                ) {
+                    return Err(status::BUSY_RETRY);
+                }
+            }
+            if self.classes.has_overlapping_live_dma_map_in_space(
+                client, dma, gpu, space_pdb, space_id, va, size,
+            ) {
+                return Err(status::INVALID_ARGUMENT);
             }
         }
         if !self.classes.reserve_unconfirmed_dma_map() {
             return Err(status::NO_MEMORY);
         }
-        Ok(())
+        if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(MemMapperMapPin {
+            phys_gpu,
+            phys_size,
+            phys_backing,
+        })
+    }
+
+    /// Releases a temporary pre-acquired backing pin returned by
+    /// [`Self::admit_mem_mapper_dma_map`] once the `NV_MEMORY_MAPPER` `MAP` either succeeds or
+    /// fails with no unconfirmed GPU PTEs remaining.
+    #[inline(never)]
+    pub fn release_mem_mapper_map_pin(&mut self, pin: MemMapperMapPin) {
+        self.classes
+            .memory
+            .unpin_export(pin.phys_gpu, pin.phys_backing);
     }
 
     /// Establishes deferred `pending_cleanup` recovery ownership when an out-of-band DMA map
     /// (e.g. host-side `NV_MEMORY_MAPPER` `MAP`) touched GPU page tables and could not confirm
     /// rollback (`unmap + fb_flush + tlb_invalidate`).
     ///
-    /// Pins `phys_backing` in `memory` so freeing `h_phys` or closing the client cannot release
-    /// physical pages while GPU translations may still exist, and inserts a `pending_cleanup`
-    /// `DmaMapRecord` (demoting any overlapping live `DmaMapRecord` in the same space) so
-    /// `drain_pending_unmap_cleanups` owns retrying retirement and releasing the backing pin.
+    /// Consumes the pre-acquired [`MemMapperMapPin`] from [`Self::admit_mem_mapper_dma_map`], so
+    /// the resulting `pending_cleanup` `DmaMapRecord` is guaranteed to hold a live backing pin
+    /// until `drain_pending_unmap_cleanups` confirms retirement and releases it.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_unconfirmed_dma_map(
@@ -2250,14 +2303,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         va: u64,
         size: u64,
         dma_sparse: bool,
-        phys_gpu: u32,
-        phys_size: u64,
-        phys_backing: memory::Backing,
+        pin: MemMapperMapPin,
     ) {
         if size == 0 {
+            self.release_mem_mapper_map_pin(pin);
             return;
         }
-        let pinned = self.classes.memory.pin_export(phys_gpu, phys_backing);
         let pending_rec = crate::rmapi::gpu::DmaMapRecord {
             client: if dma_sparse { client } else { 0 },
             dma: if dma_sparse { dma } else { 0 },
@@ -2268,16 +2319,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             space_id,
             va,
             size,
-            phys_gpu,
-            phys_size,
-            phys_backing: pinned.then_some(phys_backing),
+            phys_gpu: pin.phys_gpu,
+            phys_size: pin.phys_size,
+            phys_backing: Some(pin.phys_backing),
             pending_cleanup: true,
             hw_mapped: true,
             dma_sparse,
         };
+        // Note: `admit_mem_mapper_dma_map` already rejected live overlaps and reserved a
+        // `dma_maps` slot. If `record_dma_map` ever returns `Err` (e.g., fault injection),
+        // we intentionally retain `pin`'s export reference rather than risking UAF.
         if let Ok(Some(old)) = self.classes.record_dma_map(pending_rec) {
-            // `record_dma_map` returns `Ok(Some(old))` only when `old` had the same backing
-            // (or none) and was merged into `pending_rec`, which already holds a pin on it.
             if let Some(old_b) = old.phys_backing {
                 self.classes.memory.unpin_export(old.phys_gpu, old_b);
             }
@@ -5067,7 +5119,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let atomic_pinned = new_val > wait_val;
                 if atomic_pinned {
                     if let Err(st) = self.classes.pin_semsurf_atomic_backing(&rec, index, os) {
-                        return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                        return if st == status::NOT_SUPPORTED
+                            || st == status::BUSY_RETRY
+                            || st == status::NO_MEMORY
+                        {
                             st
                         } else {
                             status::INVALID_STATE

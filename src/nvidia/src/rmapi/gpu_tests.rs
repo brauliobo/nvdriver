@@ -10076,11 +10076,18 @@ mod pr10_tests {
     };
     use alloc::vec;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TestOp {
+        UnmapSpace(u32, u64, u64, u64, u64),
+        FreePages(OsToken),
+    }
+
     #[derive(Default)]
     pub(super) struct TestOs {
         next_token: u64,
         pub(super) pages: Vec<(OsToken, Vec<u8>)>,
         pub(super) freed_pages: Vec<OsToken>,
+        pub(super) op_log: Option<std::rc::Rc<std::cell::RefCell<Vec<TestOp>>>>,
         pub(super) retained_shared: Vec<OsToken>,
         pub(super) released_shared: Vec<OsToken>,
         pub(super) user_maps: Vec<(OsToken, u32)>,
@@ -10143,6 +10150,9 @@ mod pr10_tests {
         }
         fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
             self.freed_pages.push(pages);
+            if let Some(log) = &self.op_log {
+                log.borrow_mut().push(TestOp::FreePages(pages));
+            }
         }
         fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), nv_rs_abi::NvStatus> {
             Ok(())
@@ -10475,6 +10485,7 @@ mod pr10_tests {
         pub(super) unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
         unmap_sparse_log: Vec<(u32, u64, u64, u64, bool)>,
         map_sparse_log: Vec<bool>,
+        pub(super) op_log: Option<std::rc::Rc<std::cell::RefCell<Vec<TestOp>>>>,
     }
 
     impl TestEngine {
@@ -10801,6 +10812,10 @@ mod pr10_tests {
                     .push((gpu, pdb_phys, space_id, va, size));
                 self.unmap_sparse_log
                     .push((gpu, pdb_phys, va, size, restore_sparse));
+                if let Some(log) = &self.op_log {
+                    log.borrow_mut()
+                        .push(TestOp::UnmapSpace(gpu, pdb_phys, space_id, va, size));
+                }
             }
             st
         }
@@ -25397,13 +25412,17 @@ mod pr11_sem_surf_tests {
 
     #[test]
     fn round13_mem_mapper_unconfirmed_dma_map_pins_backing_until_drain() {
+        use super::pr10_tests::TestOp;
         let mut node = Box::new(Node::new());
         let gpu_id = 0x110fu32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
         node.gpu_open(0).unwrap();
         let who = caller(314, true, 1);
+        let op_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut os = TestOs::default();
+        os.op_log = Some(op_log.clone());
         let mut eng = TestEngine::active();
+        eng.op_log = Some(op_log.clone());
 
         let cl = root(&mut node, &who);
         let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
@@ -25429,22 +25448,27 @@ mod pr11_sem_surf_tests {
             _ => panic!("expected system backing"),
         };
 
-        assert!(node.classes.reserve_unconfirmed_dma_map());
         let root_pdb = 0x5000_0000u64;
         let space_id = 77u64;
         let va = 0x2_0000_0000u64;
+        let map_pin = node
+            .admit_mem_mapper_dma_map(
+                &mut os,
+                &mut eng,
+                cl,
+                0x202,
+                gpu_id,
+                root_pdb,
+                space_id,
+                va,
+                0x2000,
+                phys_mem.gpu,
+                phys_mem.size,
+                phys_mem.backing,
+            )
+            .expect("initial MAP admission must acquire pre-write backing pin");
         node.record_unconfirmed_dma_map(
-            cl,
-            0x202,
-            gpu_id,
-            root_pdb,
-            space_id,
-            va,
-            0x2000,
-            false,
-            phys_mem.gpu,
-            phys_mem.size,
-            phys_mem.backing,
+            cl, 0x202, gpu_id, root_pdb, space_id, va, 0x2000, false, map_pin,
         );
 
         // Freeing `h_phys` while unmap still fails must NOT release its OS pages.
@@ -25469,8 +25493,13 @@ mod pr11_sem_surf_tests {
             !os.freed_pages.contains(&tok_phys),
             "physical backing must stay pinned until unconfirmed GPU translations are retired"
         );
+        assert!(
+            op_log.borrow().is_empty(),
+            "neither confirmed unmap nor backing free may happen while unmap still fails"
+        );
 
-        // Once unmap succeeds and cleanup drains, the full range is unmapped and pages are released.
+        // Once unmap succeeds and cleanup drains, the full range is unmapped strictly BEFORE
+        // the physical backing pages are released.
         eng.fail_unmap = false;
         let mut bound = Bound {
             classes: &mut node.classes,
@@ -25488,6 +25517,19 @@ mod pr11_sem_surf_tests {
         assert!(
             os.freed_pages.contains(&tok_phys),
             "physical backing must be released once deferred unmap cleanup confirms retirement"
+        );
+        let events = op_log.borrow();
+        let unmap_pos = events
+            .iter()
+            .position(|op| *op == TestOp::UnmapSpace(gpu_id, root_pdb, space_id, va, 0x2000))
+            .expect("confirmed full-range unmap must be recorded");
+        let free_pos = events
+            .iter()
+            .position(|op| *op == TestOp::FreePages(tok_phys))
+            .expect("backing page free must be recorded");
+        assert!(
+            unmap_pos < free_pos,
+            "full-range unmap must occur strictly before backing free: {events:?}"
         );
     }
 
@@ -25527,11 +25569,26 @@ mod pr11_sem_surf_tests {
             _ => panic!("expected system backing"),
         };
 
-        assert!(node.classes.reserve_unconfirmed_dma_map());
         let h_virt = 0x203u32;
         let root_pdb = 0x5100_0000u64;
         let space_id = 88u64;
         let va = 0x2_1000_0000u64;
+        let initial_pin = node
+            .admit_mem_mapper_dma_map(
+                &mut os,
+                &mut eng,
+                cl,
+                h_virt,
+                gpu_id,
+                root_pdb,
+                space_id,
+                va,
+                0x2000,
+                phys_mem.gpu,
+                phys_mem.size,
+                phys_mem.backing,
+            )
+            .expect("initial MAP admission must succeed");
         node.record_unconfirmed_dma_map(
             cl,
             h_virt,
@@ -25541,9 +25598,7 @@ mod pr11_sem_surf_tests {
             va,
             0x2000,
             false,
-            phys_mem.gpu,
-            phys_mem.size,
-            phys_mem.backing,
+            initial_pin,
         );
 
         // Free backing while cleanup still fails: backing must remain pinned.
@@ -25566,6 +25621,24 @@ mod pr11_sem_surf_tests {
         );
         assert!(!os.freed_pages.contains(&tok_phys));
 
+        // Allocate a second backing for the subsequent overlapping MAP attempt.
+        let h_phys2 = 0x3ef3u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_phys2,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x4000),
+            ),
+            0
+        );
+        let phys_mem2 = node.classes.memory.find(cl, h_phys2).unwrap();
+
         // Overlapping MAP admission must retry cleanup, remain blocked (BUSY_RETRY -> Ok(false)
         // so the MemMapper FIFO does not advance past it), and retain the earlier backing pin.
         let blocked = node.admit_mem_mapper_dma_map(
@@ -25578,19 +25651,24 @@ mod pr11_sem_surf_tests {
             space_id,
             va + 0x1000,
             0x2000,
+            phys_mem2.gpu,
+            phys_mem2.size,
+            phys_mem2.backing,
         );
         assert_eq!(blocked, Err(status::BUSY_RETRY));
         assert_eq!(
-            classify_mm_map_result(blocked.map_err(|st| (st, true))),
+            classify_mm_map_result(blocked.map(|_| ()).map_err(|st| (st, true))),
             Ok(false),
             "blocked overlapping MAP must keep the MemMapper queue stalled rather than advancing"
         );
         assert!(!os.freed_pages.contains(&tok_phys));
         assert!(eng.unmap_space_ids.is_empty());
 
-        // Non-overlapping VA range in the same space is still admitted.
-        assert_eq!(
-            node.admit_mem_mapper_dma_map(
+        // Non-overlapping VA range in the same space is still admitted (and releasing the
+        // temporary pin leaves export pin count unchanged).
+        let pins_before = node.classes.memory.export_pin_count();
+        let disjoint_pin = node
+            .admit_mem_mapper_dma_map(
                 &mut os,
                 &mut eng,
                 cl,
@@ -25600,9 +25678,14 @@ mod pr11_sem_surf_tests {
                 space_id,
                 va + 0x2000,
                 0x1000,
-            ),
-            Ok(())
-        );
+                phys_mem2.gpu,
+                phys_mem2.size,
+                phys_mem2.backing,
+            )
+            .expect("disjoint VA range must be admitted");
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before + 1);
+        node.release_mem_mapper_map_pin(disjoint_pin);
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before);
 
         // Once unmap succeeds, retrying admission drains the overlapping pending cleanup,
         // releases the earlier backing pin, and admits the new MAP.
@@ -25617,12 +25700,13 @@ mod pr11_sem_surf_tests {
             space_id,
             va + 0x1000,
             0x2000,
+            phys_mem2.gpu,
+            phys_mem2.size,
+            phys_mem2.backing,
         );
-        assert_eq!(admitted, Ok(()));
-        assert_eq!(
-            classify_mm_map_result(admitted.map_err(|st| (st, true))),
-            Ok(true)
-        );
+        let admitted_pin = admitted.expect("retried overlapping MAP must succeed once retired");
+        node.release_mem_mapper_map_pin(admitted_pin);
+        assert_eq!(classify_mm_map_result(Ok(())), Ok(true));
         assert_eq!(
             eng.unmap_space_ids,
             vec![(gpu_id, root_pdb, space_id, va, 0x2000)]
@@ -25926,15 +26010,26 @@ mod pr11_sem_surf_tests {
                 0
             );
             assert!(
-                node.classes.has_pending_semsurf_thresholds(),
+                node.classes.pending_semsurf_threshold_rescan_armed(),
                 "OOM on pending_semsurf_thresholds insert must arm the non-allocating rescan marker"
             );
+            assert!(
+                !node.classes.has_pending_semsurf_threshold_entry(tok_sem, 0),
+                "OOM fallback must not queue a pending_semsurf_thresholds entry for slot 0"
+            );
+            assert_eq!(
+                node.classes.pending_semsurf_threshold_count(),
+                0,
+                "no per-slot pending_semsurf_thresholds entry should be queued on insert OOM"
+            );
+            assert!(node.classes.has_pending_semsurf_thresholds());
             // Polling while BUSY_RETRY persists must keep the rescan marker armed.
             assert_eq!(
                 node.classes
                     .poll_semsurf_waiters(None, &mut bos, &mut fired),
                 0
             );
+            assert!(node.classes.pending_semsurf_threshold_rescan_armed());
             assert!(node.classes.has_pending_semsurf_thresholds());
         }
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 60);
@@ -25944,7 +26039,792 @@ mod pr11_sem_surf_tests {
             node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
             0
         );
+        assert!(!node.classes.pending_semsurf_threshold_rescan_armed());
         assert!(!node.classes.has_pending_semsurf_thresholds());
         assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+    }
+
+    #[test]
+    fn round15_mem_mapper_rejects_live_dma_map_overlap_and_matches_shared_space_id() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1111u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(316, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let h_phys1 = 0x3ef4u32;
+        let h_phys2 = 0x3ef5u32;
+        for h in [h_phys1, h_phys2] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x4000),
+                ),
+                0
+            );
+        }
+        let phys1 = node.classes.memory.find(cl, h_phys1).unwrap();
+        let phys2 = node.classes.memory.find(cl, h_phys2).unwrap();
+
+        let root_pdb = 0x5200_0000u64;
+        let space_id = 91u64;
+        let live_va = 0x2_2000_0000u64;
+        assert!(node.classes.memory.pin_export(phys1.gpu, phys1.backing));
+        assert_eq!(
+            node.classes.record_dma_map(DmaMapRecord {
+                client: cl,
+                dma: 0x210,
+                memory: h_phys1,
+                resolved_mem: h_phys1,
+                gpu: gpu_id,
+                space_pdb: root_pdb,
+                space_id,
+                va: live_va,
+                size: 0x4000,
+                phys_gpu: phys1.gpu,
+                phys_size: phys1.size,
+                phys_backing: Some(phys1.backing),
+                pending_cleanup: false,
+                hw_mapped: true,
+                dma_sparse: false,
+            }),
+            Ok(None)
+        );
+        let pins_before = node.classes.memory.export_pin_count();
+
+        // MemMapper MAP overlapping a live RMAPI DMA mapping must be rejected BEFORE pinning
+        // or writing PTEs, leaving the live record intact.
+        let overlap_res = node.admit_mem_mapper_dma_map(
+            &mut os,
+            &mut eng,
+            cl,
+            0x211,
+            gpu_id,
+            root_pdb,
+            space_id,
+            live_va + 0x1000,
+            0x1000,
+            phys2.gpu,
+            phys2.size,
+            phys2.backing,
+        );
+        assert_eq!(overlap_res, Err(status::INVALID_ARGUMENT));
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before);
+        assert!(
+            node.classes
+                .find_dma_map(cl, 0x210, h_phys1, live_va)
+                .is_some(),
+            "rejected MemMapper overlap must not demote or mutate the live RMAPI DMA record"
+        );
+
+        // Disjoint MAP admission acquires a pin pre-write; handing it off to
+        // `record_unconfirmed_dma_map` reuses that exact pin without calling `pin_export` again.
+        let mm_va = live_va + 0x8000;
+        let pin = node
+            .admit_mem_mapper_dma_map(
+                &mut os,
+                &mut eng,
+                cl,
+                0x211,
+                gpu_id,
+                root_pdb,
+                space_id,
+                mm_va,
+                0x2000,
+                phys2.gpu,
+                phys2.size,
+                phys2.backing,
+            )
+            .expect("disjoint MemMapper MAP must be admitted");
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before + 1);
+        node.record_unconfirmed_dma_map(
+            cl, 0x211, gpu_id, root_pdb, space_id, mm_va, 0x2000, false, pin,
+        );
+        assert_eq!(
+            node.classes.memory.export_pin_count(),
+            pins_before + 1,
+            "record_unconfirmed_dma_map must consume the pre-acquired pin without re-pinning"
+        );
+
+        // A shared-device caller with `(space_pdb == 0, space_id == 91)` must still match the
+        // pending cleanup recorded under `(root_pdb, space_id == 91)` and defer with BUSY_RETRY.
+        eng.fail_unmap = true;
+        let shared_blocked = node.admit_mem_mapper_dma_map(
+            &mut os,
+            &mut eng,
+            cl + 1,
+            0x212,
+            gpu_id,
+            0,
+            space_id,
+            mm_va + 0x1000,
+            0x1000,
+            phys2.gpu,
+            phys2.size,
+            phys2.backing,
+        );
+        assert_eq!(shared_blocked, Err(status::BUSY_RETRY));
+        assert_eq!(node.classes.memory.export_pin_count(), pins_before + 1);
+    }
+
+    #[test]
+    fn round15_semsurf_alias_teardown_batches_over_16_slots_and_rescan_flushes_aliases() {
+        use super::super::gpu::{FiredSemWaiter, SEMSURF_MONITORED_FENCE_OFF, SEMSURF_STRIDE};
+        use super::super::memory::{MappingContext, OsMemory, OsToken};
+
+        struct BusyWriteOs<'a> {
+            inner: &'a mut TestOs,
+            busy_writes_left: usize,
+        }
+        impl OsMemory for BusyWriteOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                d: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, d)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                if self.busy_writes_left > 0 {
+                    self.busy_writes_left -= 1;
+                    return status::BUSY_RETRY;
+                }
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn kernel_read(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &mut [u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_read(g, p, o, b)
+            }
+            fn kernel_write_retries_busy(&self) -> bool {
+                true
+            }
+        }
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1112u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(317, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let h_sem = 0x3ef6u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                h_sem,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+        let tok_sem = match node.classes.memory.find(cl, h_sem).unwrap().backing {
+            super::super::memory::Backing::System { pages, .. } => pages,
+            _ => panic!("expected system backing"),
+        };
+
+        let mut ss_p = [0u8; 16];
+        ss_p[0..4].copy_from_slice(&h_sem.to_le_bytes());
+        ss_p[4..8].copy_from_slice(&h_sem.to_le_bytes());
+        let (h_ss_a, h_ss_b, h_ss_c) = (0x4ef6u32, 0x4ef7u32, 0x4ef8u32);
+        for h_ss in [h_ss_a, h_ss_b, h_ss_c] {
+            let mut p = ss_p;
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    sub,
+                    h_ss,
+                    CLASS_SEMAPHORE_SURFACE,
+                    &mut p,
+                ),
+                0
+            );
+        }
+
+        let reg_waiter = |node: &mut Node,
+                          os: &mut TestOs,
+                          eng: &mut TestEngine,
+                          h_ss: u32,
+                          slot: u64,
+                          wait_val: u64| {
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&h_ss.to_le_bytes());
+            top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+            top[24..28].copy_from_slice(&40u32.to_le_bytes());
+            let mut p = [0u8; 40];
+            p[0..8].copy_from_slice(&slot.to_le_bytes());
+            p[8..16].copy_from_slice(&wait_val.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, escape::RM_CONTROL, &mut top, &mut p),
+                0
+            );
+        };
+
+        // Register 20 distinct waiter slots (> 16 batch size) on surface A, plus surviving
+        // alias waiters on B (slots 0 and 18) and C (slot 19).
+        for slot in 0u64..20 {
+            reg_waiter(&mut node, &mut os, &mut eng, h_ss_a, slot, 10 + slot);
+        }
+        reg_waiter(&mut node, &mut os, &mut eng, h_ss_b, 0, 50);
+        reg_waiter(&mut node, &mut os, &mut eng, h_ss_b, 18, 70);
+        reg_waiter(&mut node, &mut os, &mut eng, h_ss_c, 19, 90);
+
+        // Ordinary alias teardown of surface A with 20 dirty slots must batch-refresh all 20
+        // slots directly WITHOUT arming `pending_semsurf_threshold_rescan`.
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+        free_top[8..12].copy_from_slice(&h_ss_a.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert!(
+            !node.classes.pending_semsurf_threshold_rescan_armed(),
+            "ordinary >16-slot alias teardown must not arm full rescan"
+        );
+        assert!(!node.classes.has_pending_semsurf_thresholds());
+        for slot in 0u64..20 {
+            let expected = match slot {
+                0 => 50,
+                18 => 70,
+                19 => 90,
+                _ => u64::MAX,
+            };
+            assert_eq!(
+                os.read_u64(tok_sem, slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+                expected,
+                "slot {slot} threshold mismatch after batched alias teardown"
+            );
+        }
+
+        // Now trigger allocation-failure rescan while B and C both alias `tok_sem` with live
+        // waiters on slots 18 and 19, and verify the linear rescan writes exact thresholds once
+        // per unique backing and clears `pending_semsurf_threshold_rescan`.
+        node.classes.fail_pending_semsurf_threshold_insert = true;
+        {
+            let mut bos = BusyWriteOs {
+                inner: &mut os,
+                busy_writes_left: 64,
+            };
+            let mut unreg_top = [0u8; 32];
+            unreg_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            unreg_top[4..8].copy_from_slice(&h_ss_b.to_le_bytes());
+            unreg_top[8..12].copy_from_slice(&0x00da_0005u32.to_le_bytes());
+            unreg_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+            let mut unreg_p = [0u8; 24];
+            unreg_p[0..8].copy_from_slice(&0u64.to_le_bytes());
+            unreg_p[8..16].copy_from_slice(&50u64.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut bos,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut unreg_top,
+                    &mut unreg_p,
+                ),
+                0
+            );
+            assert!(node.classes.pending_semsurf_threshold_rescan_armed());
+            assert_eq!(node.classes.pending_semsurf_threshold_count(), 0);
+        }
+        let writes_before = os.write_calls;
+        let mut fired = [FiredSemWaiter::default(); 4];
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert!(!node.classes.pending_semsurf_threshold_rescan_armed());
+        assert!(!node.classes.has_pending_semsurf_thresholds());
+        let expected_slots = (0x1000 / SEMSURF_STRIDE) as usize;
+        assert_eq!(
+            os.write_calls - writes_before,
+            expected_slots,
+            "deduplicated rescan must write each slot of the aliased backing exactly once"
+        );
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+        assert_eq!(
+            os.read_u64(tok_sem, 18 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+            70
+        );
+        assert_eq!(
+            os.read_u64(tok_sem, 19 * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+            90
+        );
+    }
+
+    #[test]
+    fn round15_record_dma_map_pending_demotes_all_overlapping_live_records_atomically() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1113u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(318, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let handles = [0x3ef7u32, 0x3ef8u32, 0x3ef9u32, 0x3efau32];
+        for h in handles {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x2000),
+                ),
+                0
+            );
+        }
+        let mems: Vec<_> = handles
+            .iter()
+            .map(|&h| node.classes.memory.find(cl, h).unwrap())
+            .collect();
+
+        let root_pdb = 0x5300_0000u64;
+        let space_id = 92u64;
+        let base_va = 0x2_3000_0000u64;
+        for i in 0..3 {
+            assert_eq!(
+                node.classes.record_dma_map(DmaMapRecord {
+                    client: cl,
+                    dma: 0x220 + i as u32,
+                    memory: handles[i],
+                    resolved_mem: handles[i],
+                    gpu: gpu_id,
+                    space_pdb: root_pdb,
+                    space_id,
+                    va: base_va + (i as u64) * 0x1000,
+                    size: 0x1000,
+                    phys_gpu: mems[i].gpu,
+                    phys_size: mems[i].size,
+                    phys_backing: Some(mems[i].backing),
+                    pending_cleanup: false,
+                    hw_mapped: true,
+                    dma_sparse: false,
+                }),
+                Ok(None)
+            );
+        }
+
+        let pending = DmaMapRecord {
+            client: 0,
+            dma: 0,
+            memory: 0,
+            resolved_mem: 0,
+            gpu: gpu_id,
+            space_pdb: root_pdb,
+            space_id,
+            va: base_va,
+            size: 0x3000,
+            phys_gpu: mems[3].gpu,
+            phys_size: mems[3].size,
+            phys_backing: Some(mems[3].backing),
+            pending_cleanup: true,
+            hw_mapped: true,
+            dma_sparse: false,
+        };
+
+        // OOM must not partially demote ANY overlapping live record.
+        node.classes.fail_dma_map_record = true;
+        assert_eq!(
+            node.classes.record_dma_map(pending),
+            Err(status::INSUFFICIENT_RESOURCES)
+        );
+        for (i, &h) in handles.iter().enumerate().take(3) {
+            assert!(
+                node.classes
+                    .find_dma_map(cl, 0x220 + i as u32, h, base_va + (i as u64) * 0x1000)
+                    .is_some(),
+                "live record {i} must remain untouched on OOM"
+            );
+        }
+
+        // Once allocation succeeds, ALL 3 overlapping live records must be demoted.
+        node.classes.fail_dma_map_record = false;
+        assert_eq!(node.classes.record_dma_map(pending), Ok(None));
+        for (i, &h) in handles.iter().enumerate().take(3) {
+            assert!(
+                node.classes
+                    .find_dma_map(cl, 0x220 + i as u32, h, base_va + (i as u64) * 0x1000)
+                    .is_none(),
+                "overlapping live record {i} must be demoted to pending_cleanup"
+            );
+        }
+        assert!(node.classes.has_overlapping_pending_unmap_cleanup(
+            cl, 0x220, gpu_id, root_pdb, space_id, base_va, 0x3000
+        ));
+    }
+
+    #[test]
+    fn round15_semsurf_register_waiter_propagates_no_memory_from_atomic_pin() {
+        use super::super::memory::{MappingContext, OsMemory, OsToken};
+
+        struct OomPinOs<'a> {
+            inner: &'a mut TestOs,
+            fail_on_call: usize,
+            pin_calls: usize,
+            unpin_calls: usize,
+        }
+        impl OsMemory for OomPinOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                d: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, d)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_read(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &mut [u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_read(g, p, o, b)
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn kernel_read_u64_status(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.kernel_read_u64_status(g, p, o)
+            }
+            fn kernel_read_u32_status(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
+                self.inner.kernel_read_u32_status(g, p, o)
+            }
+            fn pin_atomic_backing(
+                &mut self,
+                _gpu: u32,
+                _pages: OsToken,
+                _offset: u64,
+                _width: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.pin_calls += 1;
+                if self.pin_calls == self.fail_on_call {
+                    return Err(status::NO_MEMORY);
+                }
+                Ok(())
+            }
+            fn unpin_atomic_backing(&mut self, _gpu: u32, _pages: OsToken) {
+                self.unpin_calls += 1;
+            }
+        }
+
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(319, true, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let (h_sem, h_max) = (0x3efbu32, 0x3efcu32);
+        for h in [h_sem, h_max] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let h_ss = 0x4efbu32;
+        let mut ss_p = [0u8; 16];
+        ss_p[0..4].copy_from_slice(&h_sem.to_le_bytes());
+        ss_p[4..8].copy_from_slice(&h_max.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                h_ss,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut ss_p,
+            ),
+            0
+        );
+
+        // Fail the second pin (maxSubmitted backing) with NO_MEMORY: must roll back the first
+        // pin and propagate `status::NO_MEMORY` unchanged (not `INVALID_STATE`).
+        let mut oom_os = OomPinOs {
+            inner: &mut os,
+            fail_on_call: 2,
+            pin_calls: 0,
+            unpin_calls: 0,
+        };
+        let mut reg_top = [0u8; 32];
+        reg_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        reg_top[4..8].copy_from_slice(&h_ss.to_le_bytes());
+        reg_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+        reg_top[24..28].copy_from_slice(&40u32.to_le_bytes());
+        let mut reg_p = [0u8; 40];
+        reg_p[8..16].copy_from_slice(&10u64.to_le_bytes());
+        reg_p[16..24].copy_from_slice(&20u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut oom_os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut reg_top,
+                &mut reg_p,
+            ),
+            status::NO_MEMORY.0,
+            "NO_MEMORY from waiter atomic backing pin must be propagated unchanged"
+        );
+        assert_eq!(oom_os.pin_calls, 2);
+        assert_eq!(
+            oom_os.unpin_calls, 1,
+            "first atomic backing pin must be rolled back when second pin fails with NO_MEMORY"
+        );
+        assert!(!node.classes.has_semsurf_waiters());
     }
 }

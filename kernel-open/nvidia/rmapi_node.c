@@ -4810,14 +4810,14 @@ static int nv_rs_rmapi_range_overlaps_dma_map_noalloc(struct nv_rs_rmapi_alloc *
             continue;
         }
         for (j = 0; j < peer_limit; j++) {
+            if (++work > max_work)
+                return 1;
+            if ((work & 0xfff) == 0)
+                cond_resched();
             if (per_page && !peer_dm->encoded[j])
                 continue;
             if (page_to_pfn(peer_alloc->pages[j]) == pfn)
                 return 1;
-            if (++work >= max_work)
-                return 1;
-            if ((work & 0xfff) == 0)
-                cond_resched();
         }
     }
     return 0;

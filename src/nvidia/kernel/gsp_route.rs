@@ -2755,7 +2755,7 @@ fn map_dma_ga10x_no_flush(
     if (flags & 0x0008_0008) == 0x0008_0008 {
         return Err((ST_INVALID_ARGUMENT, None, 0, true));
     }
-    let (explicit_vas, virt_range, dma_pte_kind, dma_sparse) =
+    let (explicit_space, virt_range, dma_pte_kind, dma_sparse) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
             Some(nv_rs_core::rmapi::memory::Backing::Virtual {
                 space,
@@ -2763,42 +2763,20 @@ fn map_dma_ga10x_no_flush(
                 pte_kind,
                 sparse,
                 ..
-            }) => (
-                if space != 0 && objs::vas_root(g, client, space).is_some() {
-                    Some(space)
-                } else {
-                    None
-                },
-                range,
-                pte_kind,
-                sparse,
-            ),
-            _ => (None, None, 0, false),
+            }) => (space, range, pte_kind, sparse),
+            _ => (0, None, 0, false),
         };
-    let (space, dev_default_handle) = match explicit_vas {
-        Some(s) => (s, None),
-        None => {
-            if let Some(dev) = find(client, raw_dev) {
-                let device = if dev.class == 0x2080 {
-                    dev.parent
-                } else {
-                    raw_dev
-                };
-                let dev_space_id = node.classes.device_default_space_id(client, device);
-                match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
-                    Ok((0, _)) => (device, Some(device)),
-                    Ok((st, _)) => return Err((st, None, 0, true)),
-                    Err(e) => return Err((status(Err(e)), None, 0, true)),
-                }
-            } else {
-                (0, None)
-            }
-        }
+    let binding = match resolve_ga10x_map_space_binding(node, g, client, raw_dev, explicit_space) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None),
+        Err(st) => return Err((st, None, 0, true)),
     };
-    let Some((root, space_id)) = objs::vas_root_and_space_id(g, client, space) else {
-        return Ok(None);
+    let (root, _space_id, _dev_default_handle) = binding;
+    let space = if explicit_space != 0 && _dev_default_handle.is_none() {
+        explicit_space
+    } else {
+        _dev_default_handle.unwrap_or(0)
     };
-    let binding = (root, space_id, dev_default_handle);
     let avail = mem.size - mem_offset;
     let raw_len = if let Some(range) = virt_range {
         let Some(va_adj) = va.checked_add(page_off) else {
@@ -3010,6 +2988,50 @@ fn map_dma_ga10x_no_flush(
         space,
     );
     Ok(Some((binding, pages_n, dma_sparse)))
+}
+
+/// Resolves the exact GA10x page-table space binding `(root, space_id, dev_default_handle)`
+/// shared by both `map_dma_ga10x_no_flush` and `exec_mm_op` `MAP` admission.
+///
+/// An explicit VA space without a kernel root falls back to the device's implicit default VA
+/// space (`ensure_device_vas_kernel_side`), which also reuses any existing shared root for a
+/// nonzero `space_id` (`hClientShare` devices).
+#[inline(never)]
+fn resolve_ga10x_map_space_binding(
+    node: &Node,
+    g: &mut Ga10xGpu,
+    client: u32,
+    raw_dev: u32,
+    explicit_space: u32,
+) -> Result<Option<Ga10xMapSpaceBinding>, u32> {
+    let explicit_vas = if explicit_space != 0 && objs::vas_root(g, client, explicit_space).is_some()
+    {
+        Some(explicit_space)
+    } else {
+        None
+    };
+    let (space, dev_default_handle) = match explicit_vas {
+        Some(s) => (s, None),
+        None => {
+            if let Some(dev) = find(client, raw_dev) {
+                let device = if dev.class == 0x2080 {
+                    dev.parent
+                } else {
+                    raw_dev
+                };
+                let dev_space_id = node.classes.device_default_space_id(client, device);
+                match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
+                    Ok((0, _)) => (device, Some(device)),
+                    Ok((st, _)) => return Err(st),
+                    Err(e) => return Err(status(Err(e))),
+                }
+            } else {
+                (0, None)
+            }
+        }
+    };
+    Ok(objs::vas_root_and_space_id(g, client, space)
+        .map(|(root, space_id)| (root, space_id, dev_default_handle)))
 }
 
 #[inline(never)]
@@ -3540,17 +3562,23 @@ fn exec_mm_op(
                 return Err(ST_INVALID_ARGUMENT);
             }
             // Validate physical backing completely before writing any PTEs so mapper MAP
-            // requests cannot silently truncate past the physical object.
-            let resolved_phys = node.classes.resolve_memory_handle(mm.client, op.h_phys);
+            // requests cannot silently truncate past the physical object. Resolve ContextDma
+            // alias offsets here too so both bounds checks and the 4K-rounded `mapped_span`
+            // match `map_dma_ga10x_no_flush` (which applies the alias offset itself).
+            let (resolved_phys, ctx_off) =
+                node.classes.resolve_memory_with_offset(mm.client, op.h_phys);
+            let Some(eff_phys_off) = op.phys_off.checked_add(ctx_off) else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
             let Some(phys_mem) = node.classes.memory.find(mm.client, resolved_phys) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
-            if op.phys_off > phys_mem.size || op.size > phys_mem.size - op.phys_off {
+            if eff_phys_off > phys_mem.size || op.size > phys_mem.size - eff_phys_off {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            // `map_dma_ga10x_no_flush` rounds `(phys_off & 0xfff) + size` up to whole 4K pages;
+            // `map_dma_ga10x_no_flush` rounds `(eff_phys_off & 0xfff) + size` up to whole 4K pages;
             // bound that full rounded span against the virtual allocation before writing PTEs.
-            let phys_page_off = op.phys_off & 0xfff;
+            let phys_page_off = eff_phys_off & 0xfff;
             let Some(mapped_span) = phys_page_off
                 .checked_add(op.size)
                 .map(|s| s.div_ceil(0x1000))
@@ -3567,23 +3595,41 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let (root, space_id) = if explicit_space != 0 {
-                objs::vas_root_and_space_id(g, mm.client, explicit_space).unwrap_or((0, 0))
-            } else if let Some(dev) = find(mm.client, mm.h_device) {
-                let device = if dev.class == 0x2080 {
-                    dev.parent
-                } else {
-                    mm.h_device
-                };
-                objs::vas_root_and_space_id(g, mm.client, device)
-                    .unwrap_or((0, node.classes.device_default_space_id(mm.client, device)))
-            } else {
-                (0, 0)
+            let resolved_binding = match resolve_ga10x_map_space_binding(
+                node,
+                g,
+                mm.client,
+                mm.h_device,
+                explicit_space,
+            ) {
+                Ok(b) => b,
+                Err(st) => {
+                    let outcome =
+                        classify_mm_map_result(Err((nv_rs_abi::NvStatus(st), true)));
+                    if matches!(outcome, Ok(false)) {
+                        crate::ga10x_events::arm(g);
+                    }
+                    return outcome;
+                }
             };
-            // Block VA reuse while an overlapping unconfirmed DMA-map cleanup remains pending:
-            // retry retirement first, and if still unconfirmed keep the earlier mapping's backing
-            // pin intact and defer this MAP without writing PTEs. Otherwise pre-reserve slab
-            // capacity for an unconfirmed-rollback record before touching any GPU PTEs.
+            let (root, space_id) = if let Some(binding) = resolved_binding {
+                sync_dev_dir(node, mm.client, binding);
+                (binding.0, binding.1)
+            } else {
+                let device = find(mm.client, mm.h_device)
+                    .map(|dev| {
+                        if dev.class == 0x2080 {
+                            dev.parent
+                        } else {
+                            mm.h_device
+                        }
+                    })
+                    .unwrap_or(mm.h_device);
+                (0, node.classes.device_default_space_id(mm.client, device))
+            };
+            // Block VA reuse while an overlapping unconfirmed DMA-map cleanup remains pending
+            // or a live RMAPI DMA mapping owns the span, pre-reserve a recovery slot, and pin
+            // `phys_mem.backing` BEFORE writing any GPU PTEs.
             if node.classes.has_overlapping_pending_unmap_cleanup(
                 mm.client,
                 op.h_virt,
@@ -3594,8 +3640,10 @@ fn exec_mm_op(
                 mapped_span,
             ) {
                 flush_dirty_vas(g, dirty_root);
+            }
+            let map_pin = {
                 let mut ga_eng = Ga10xCleanupEngine { gpu_id: mm.gpu, g };
-                if let Err(st) = node.admit_mem_mapper_dma_map(
+                match node.admit_mem_mapper_dma_map(
                     &mut crate::rmapi_node::memory_os::KernelOs,
                     &mut ga_eng,
                     mm.client,
@@ -3605,16 +3653,20 @@ fn exec_mm_op(
                     space_id,
                     va,
                     mapped_span,
+                    phys_mem.gpu,
+                    phys_mem.size,
+                    phys_mem.backing,
                 ) {
-                    let outcome = classify_mm_map_result(Err((st, true)));
-                    if matches!(outcome, Ok(false)) {
-                        crate::ga10x_events::arm(g);
+                    Ok(pin) => pin,
+                    Err(st) => {
+                        let outcome = classify_mm_map_result(Err((st, true)));
+                        if matches!(outcome, Ok(false)) {
+                            crate::ga10x_events::arm(g);
+                        }
+                        return outcome;
                     }
-                    return outcome;
                 }
-            } else if !node.classes.reserve_unconfirmed_dma_map() {
-                return Err(ST_NO_MEMORY);
-            }
+            };
             match map_dma_ga10x_no_flush(
                 node,
                 g,
@@ -3631,6 +3683,7 @@ fn exec_mm_op(
                 None,
             ) {
                 Ok(Some((binding, _, _))) => {
+                    node.release_mem_mapper_map_pin(map_pin);
                     sync_dev_dir(node, mm.client, binding);
                     let root = binding.0;
                     if dirty_root.is_some_and(|r| r != root) {
@@ -3639,13 +3692,17 @@ fn exec_mm_op(
                     *dirty_root = Some(root);
                     Ok(true)
                 }
-                Ok(None) => Ok(true),
+                Ok(None) => {
+                    node.release_mem_mapper_map_pin(map_pin);
+                    Ok(true)
+                }
                 Err((st, binding, touched_bytes, rollback_confirmed)) => {
                     if let Some(b) = binding {
                         sync_dev_dir(node, mm.client, b);
                     }
                     if touched_bytes != 0 && !rollback_confirmed {
-                        let (root, space_id) = binding.map_or((0, 0), |(r, sid, _)| (r, sid));
+                        let (root, space_id) =
+                            binding.map_or((root, space_id), |(r, sid, _)| (r, sid));
                         node.record_unconfirmed_dma_map(
                             mm.client,
                             op.h_virt,
@@ -3655,11 +3712,11 @@ fn exec_mm_op(
                             va,
                             touched_bytes,
                             dma_sparse,
-                            phys_mem.gpu,
-                            phys_mem.size,
-                            phys_mem.backing,
+                            map_pin,
                         );
                         flush_dirty_vas(g, dirty_root);
+                    } else {
+                        node.release_mem_mapper_map_pin(map_pin);
                     }
                     let outcome =
                         classify_mm_map_result(Err((nv_rs_abi::NvStatus(st), rollback_confirmed)));

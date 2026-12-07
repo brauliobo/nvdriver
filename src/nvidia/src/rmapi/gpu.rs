@@ -4768,18 +4768,19 @@ pub struct DmaMapRecord {
 }
 
 /// Returns `true` if `rec` belongs to the same hardware address space as `(gpu, space_pdb, space_id)`.
-/// On GV100's shared default root (`space_pdb == 0`), all clients on the same GPU share one
-/// physical page directory; for explicit/SplitVAS roots (`space_pdb != 0`), distinct nonzero
-/// `space_id`s cannot refer to the same address space even if the root page was recycled.
+/// Delegates to [`memory::hw_space_matches`] so matching nonzero `space_id`s agree even when one
+/// side has not yet materialized `space_pdb`, GV100's shared default root (`space_pdb == 0`)
+/// continues to share across clients, and distinct nonzero `space_id`s on recycled explicit roots
+/// stay isolated.
 fn dma_record_matches_space(rec: &DmaMapRecord, gpu: u32, space_pdb: u64, space_id: u64) -> bool {
-    if rec.gpu != gpu || rec.space_pdb != space_pdb {
-        return false;
-    }
-    if space_pdb != 0 && space_id != 0 && rec.space_id != 0 {
-        rec.space_id == space_id
-    } else {
-        true
-    }
+    memory::hw_space_matches(
+        rec.gpu,
+        rec.space_pdb,
+        rec.space_id,
+        gpu,
+        space_pdb,
+        space_id,
+    )
 }
 
 /// Resolves `(gpu, is_explicit_new, space_pdb, space_id)` for a virtual object or DMA mapping
@@ -6088,45 +6089,51 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 });
             let surviving_monitored =
                 rec_pages.and_then(|p| self.find_monitored_semsurf_for_pages(p));
-            let mut dirty = [0u64; 16];
-            let mut dirty_count = 0usize;
-            let mut dirty_overflow = false;
-            for wslot in self.semsurf_waiters.iter_mut() {
-                if let Some(w) = *wslot {
-                    if w.semsurf_id == rec.id {
-                        *wslot = None;
-                        if w.atomic_pinned {
-                            Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
-                        }
-                        if surviving_monitored.is_some() && !dirty[..dirty_count].contains(&w.index)
-                        {
-                            if dirty_count < dirty.len() {
-                                dirty[dirty_count] = w.index;
-                                dirty_count += 1;
-                            } else {
-                                dirty_overflow = true;
-                            }
-                        }
+            loop {
+                let mut dirty = [0u64; 16];
+                let mut dirty_count = 0usize;
+                let mut more = false;
+                for wslot in self.semsurf_waiters.iter_mut() {
+                    let Some(w) = *wslot else {
+                        continue;
+                    };
+                    if w.semsurf_id != rec.id {
+                        continue;
                     }
+                    if surviving_monitored.is_some() && !dirty[..dirty_count].contains(&w.index) {
+                        if dirty_count == dirty.len() {
+                            more = true;
+                            break;
+                        }
+                        dirty[dirty_count] = w.index;
+                        dirty_count += 1;
+                    }
+                    *wslot = None;
+                    if w.atomic_pinned {
+                        Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
+                    }
+                }
+                if let Some(alias) = surviving_monitored {
+                    for &idx in &dirty[..dirty_count] {
+                        self.update_semsurf_threshold_or_defer(&alias, idx, os);
+                    }
+                }
+                if !more {
+                    break;
                 }
             }
-            if let Some(alias) = surviving_monitored {
-                for &idx in &dirty[..dirty_count] {
-                    self.update_semsurf_threshold_or_defer(&alias, idx, os);
-                }
-                if dirty_overflow {
-                    self.pending_semsurf_threshold_rescan = true;
-                }
-            } else if let Some(pages) = rec_pages {
-                for tslot in self.pending_semsurf_thresholds.iter_mut() {
-                    if tslot.is_some_and(|e| e.pages == pages) {
-                        *tslot = None;
+            if surviving_monitored.is_none() {
+                if let Some(pages) = rec_pages {
+                    for tslot in self.pending_semsurf_thresholds.iter_mut() {
+                        if tslot.is_some_and(|e| e.pages == pages) {
+                            *tslot = None;
+                        }
                     }
-                }
-                if self.pending_semsurf_threshold_rescan
-                    && !self.semsurfs.iter().flatten().any(|s| s.monitored_fence)
-                {
-                    self.pending_semsurf_threshold_rescan = false;
+                    if self.pending_semsurf_threshold_rescan
+                        && !self.semsurfs.iter().flatten().any(|s| s.monitored_fence)
+                    {
+                        self.pending_semsurf_threshold_rescan = false;
+                    }
                 }
             }
             for pin_handle in [0x8000_0000 | rec.id, 0x9000_0000 | rec.id] {
@@ -6221,6 +6228,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             || self.pending_semsurf_thresholds.iter().any(Option::is_some)
     }
 
+    #[cfg(test)]
+    pub fn pending_semsurf_threshold_rescan_armed(&self) -> bool {
+        self.pending_semsurf_threshold_rescan
+    }
+
+    #[cfg(test)]
+    pub fn has_pending_semsurf_threshold_entry(
+        &self,
+        pages: memory::OsToken,
+        slot_index: u64,
+    ) -> bool {
+        self.pending_semsurf_thresholds
+            .iter()
+            .flatten()
+            .any(|e| e.pages == pages && e.slot_index == slot_index)
+    }
+
+    #[cfg(test)]
+    pub fn pending_semsurf_threshold_count(&self) -> usize {
+        self.pending_semsurf_thresholds.iter().flatten().count()
+    }
+
     pub fn record_pending_semsurf_threshold(&mut self, semsurf_id: u32, index: u64) {
         let Some(rec) = self.find_semsurf(semsurf_id) else {
             return;
@@ -6259,6 +6288,71 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// Refreshes all `0..slots` `monitoredFenceThreshold` entries for one unique monitored
+    /// semaphore backing in a single O(waiters log waiters + slots) pass using
+    /// [`Self::collect_backing_min_waits`]. Returns `true` iff every slot write succeeded
+    /// (without transient `BUSY_RETRY` or `NO_MEMORY`).
+    #[inline(never)]
+    fn rescan_semsurf_backing_thresholds(
+        &mut self,
+        gpu: u32,
+        backing: Backing,
+        pages: memory::OsToken,
+        size: u64,
+        slots: u64,
+        os: &mut dyn OsMemory,
+    ) -> bool {
+        let Some(min_waits) = self.collect_backing_min_waits(gpu, backing, slots) else {
+            return false;
+        };
+        let mins = min_waits.as_slice();
+        let mut cursor = 0usize;
+        let max_attempts = if os.kernel_write_retries_busy() { 1 } else { 4 };
+        let mut backing_all_ok = true;
+        for slot_index in 0..slots {
+            while cursor < mins.len() && mins[cursor].0 < slot_index {
+                cursor += 1;
+            }
+            let min_wait = if cursor < mins.len() && mins[cursor].0 == slot_index {
+                let val = mins[cursor].1;
+                while cursor < mins.len() && mins[cursor].0 == slot_index {
+                    cursor += 1;
+                }
+                val
+            } else {
+                u64::MAX
+            };
+            let Some(off) = slot_index
+                .checked_mul(SEMSURF_STRIDE)
+                .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
+            else {
+                continue;
+            };
+            if off.checked_add(8).is_none_or(|end| end > size) {
+                continue;
+            }
+            let bytes = min_wait.to_le_bytes();
+            let mut st = status::BUSY_RETRY;
+            for _ in 0..max_attempts {
+                st = os.kernel_write(gpu, pages, off, &bytes);
+                if st != status::BUSY_RETRY {
+                    break;
+                }
+            }
+            if st == status::BUSY_RETRY || st == status::NO_MEMORY {
+                backing_all_ok = false;
+            }
+        }
+        if backing_all_ok {
+            for tslot in self.pending_semsurf_thresholds.iter_mut() {
+                if tslot.is_some_and(|e| e.pages == pages) {
+                    *tslot = None;
+                }
+            }
+        }
+        backing_all_ok
+    }
+
     /// Retries any deferred `monitoredFenceThreshold` updates whose earlier write returned
     /// transient `BUSY_RETRY` or `NO_MEMORY`.
     #[inline(never)]
@@ -6284,6 +6378,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         if self.pending_semsurf_threshold_rescan {
             let mut all_ok = true;
+            let mut backings: DynVec<(u64, u64), A> = DynVec::new();
             let stotal = self.semsurfs.len();
             for sidx in 0..stotal {
                 let Some(rec) = self.semsurfs[sidx] else {
@@ -6298,44 +6393,43 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let memory::Backing::System { pages, .. } = sem_mem.backing else {
                     continue;
                 };
-                let mut already_scanned = false;
-                for prev in 0..sidx {
-                    if let Some(p_rec) = self.semsurfs[prev] {
-                        if p_rec.monitored_fence {
-                            if let Some(p_mem) = self.memory.find(0, p_rec.sem_pin) {
-                                if p_mem.size >= sem_mem.size
-                                    && matches!(
-                                        p_mem.backing,
-                                        memory::Backing::System { pages: pp, .. } if pp == pages
-                                    )
-                                {
-                                    already_scanned = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if already_scanned {
+                if pages == 0 {
                     continue;
                 }
-                let slots = sem_mem.size / SEMSURF_STRIDE;
-                for slot_index in 0..slots {
-                    match self.update_semsurf_threshold(&rec, slot_index, os) {
-                        Ok(()) => {
-                            for tslot in self.pending_semsurf_thresholds.iter_mut() {
-                                if tslot
-                                    .is_some_and(|e| e.pages == pages && e.slot_index == slot_index)
-                                {
-                                    *tslot = None;
-                                }
+                if !backings.try_push((pages, sidx as u64)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            sort_index_min_pairs(backings.as_mut_slice());
+            let mut i = 0usize;
+            while i < backings.len() {
+                let pages = backings.as_slice()[i].0;
+                let mut best_mem: Option<memory::Object> = None;
+                while i < backings.len() && backings.as_slice()[i].0 == pages {
+                    let sidx = backings.as_slice()[i].1 as usize;
+                    if let Some(rec) = self.semsurfs[sidx] {
+                        if let Some(sem_mem) = self.memory.find(0, rec.sem_pin) {
+                            if best_mem.is_none_or(|b| sem_mem.size > b.size) {
+                                best_mem = Some(sem_mem);
                             }
                         }
-                        Err(st) if st == status::BUSY_RETRY || st == status::NO_MEMORY => {
-                            all_ok = false;
-                        }
-                        Err(_) => {}
                     }
+                    i += 1;
+                }
+                let Some(sem_mem) = best_mem else {
+                    continue;
+                };
+                let slots = sem_mem.size / SEMSURF_STRIDE;
+                if !self.rescan_semsurf_backing_thresholds(
+                    sem_mem.gpu,
+                    sem_mem.backing,
+                    pages,
+                    sem_mem.size,
+                    slots,
+                    os,
+                ) {
+                    all_ok = false;
                 }
             }
             if all_ok {
@@ -6395,10 +6489,45 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         false
     }
 
-    /// Reserves slab capacity (`export_pins` + `dma_maps`) for an out-of-band unconfirmed DMA-map
-    /// recovery record before writing GPU page tables.
+    /// Returns `true` when any live (non-`pending_cleanup`) RMAPI `DmaMapRecord` overlaps
+    /// `[va, va + size)` in `(gpu, space_pdb, space_id)` (or belongs to `(client, dma)`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn has_overlapping_live_dma_map_in_space(
+        &self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let end_incl = va.saturating_add(size - 1);
+        for rec in self.dma_maps.iter().flatten() {
+            if rec.pending_cleanup || rec.size == 0 {
+                continue;
+            }
+            let same_space = dma_record_matches_space(rec, gpu, space_pdb, space_id)
+                || (rec.client != 0 && rec.client == client && rec.dma == dma);
+            if !same_space {
+                continue;
+            }
+            let rec_end_incl = rec.va.saturating_add(rec.size - 1);
+            if rec.va <= end_incl && rec_end_incl >= va {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reserves a `dma_maps` slab slot for an out-of-band unconfirmed DMA-map recovery record
+    /// before writing GPU page tables.
     pub fn reserve_unconfirmed_dma_map(&mut self) -> bool {
-        self.memory.reserve_export_pins(1) && self.dma_maps.reserve_extra(1)
+        self.dma_maps.reserve_extra(1)
     }
 
     /// Removes the waiter. Of several that match, the one registered first.
@@ -8695,7 +8824,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.cancel_dma_map(rec.client, rec.dma, rec.va);
             return Ok(None);
         }
-        let mut demote_idx = None;
         if !rec.pending_cleanup {
             let end = rec
                 .va
@@ -8751,38 +8879,109 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .va
                 .checked_add(rec.size)
                 .ok_or(status::INVALID_ARGUMENT)?;
+            let mut merge_idx = None;
+            for (idx, slot) in self.dma_maps.iter().enumerate() {
+                let Some(existing) = slot.as_ref() else {
+                    continue;
+                };
+                let same_space =
+                    dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id)
+                        || (rec.client != 0
+                            && existing.client == rec.client
+                            && existing.dma == rec.dma);
+                if !existing.pending_cleanup
+                    && existing.size != 0
+                    && same_space
+                    && existing.va < end
+                    && existing.va.saturating_add(existing.size) > rec.va
+                {
+                    let same_backing = existing.phys_backing.is_none()
+                        || existing.phys_backing == rec.phys_backing;
+                    if same_backing {
+                        merge_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(m_idx) = merge_idx {
+                let existing = self.dma_maps[m_idx].as_mut().unwrap();
+                let existing_end = existing.va.saturating_add(existing.size);
+                let merged_va = existing.va.min(rec.va);
+                let merged_size = existing_end.max(end).saturating_sub(merged_va);
+                let prev = *existing;
+                *existing = DmaMapRecord {
+                    va: merged_va,
+                    size: merged_size,
+                    ..rec
+                };
+                // Demote every other live overlapping record in the same address space so
+                // none remain live after the unconfirmed partial write.
+                for (idx, slot) in self.dma_maps.iter_mut().enumerate() {
+                    if idx == m_idx {
+                        continue;
+                    }
+                    if let Some(other) = slot.as_mut() {
+                        let same_space =
+                            dma_record_matches_space(other, rec.gpu, rec.space_pdb, rec.space_id)
+                                || (rec.client != 0
+                                    && other.client == rec.client
+                                    && other.dma == rec.dma);
+                        if !other.pending_cleanup
+                            && other.size != 0
+                            && same_space
+                            && other.va < end
+                            && other.va.saturating_add(other.size) > rec.va
+                        {
+                            other.pending_cleanup = true;
+                            other.memory = 0;
+                            other.resolved_mem = 0;
+                            if !other.dma_sparse {
+                                other.client = 0;
+                                other.dma = 0;
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(prev));
+            }
+            #[cfg(test)]
+            if self.fail_dma_map_record {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            let Some(new_idx) = self.dma_maps.alloc_slot() else {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            };
+            // Allocation succeeded: now demote every live overlapping record in the same
+            // address space without partial mutation on OOM, keeping each record's own span
+            // and backing pin intact for deferred retirement.
             for (idx, slot) in self.dma_maps.iter_mut().enumerate() {
+                if idx == new_idx {
+                    continue;
+                }
                 if let Some(existing) = slot.as_mut() {
                     let same_space =
-                        dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id);
+                        dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id)
+                            || (rec.client != 0
+                                && existing.client == rec.client
+                                && existing.dma == rec.dma);
                     if !existing.pending_cleanup
                         && existing.size != 0
                         && same_space
                         && existing.va < end
                         && existing.va.saturating_add(existing.size) > rec.va
                     {
-                        let existing_end = existing.va.saturating_add(existing.size);
-                        let merged_va = existing.va.min(rec.va);
-                        let merged_size = existing_end.max(end).saturating_sub(merged_va);
-                        let same_backing = existing.phys_backing.is_none()
-                            || existing.phys_backing == rec.phys_backing;
-                        if same_backing {
-                            let prev = *existing;
-                            *existing = DmaMapRecord {
-                                va: merged_va,
-                                size: merged_size,
-                                ..rec
-                            };
-                            return Ok(Some(prev));
-                        } else {
-                            // Distinct backings: defer demoting `existing` until `ensure_slot()`
-                            // succeeds so `INSUFFICIENT_RESOURCES` never partially mutates state.
-                            demote_idx = Some(idx);
-                            break;
+                        existing.pending_cleanup = true;
+                        existing.memory = 0;
+                        existing.resolved_mem = 0;
+                        if !existing.dma_sparse {
+                            existing.client = 0;
+                            existing.dma = 0;
                         }
                     }
                 }
             }
+            self.dma_maps[new_idx] = Some(rec);
+            return Ok(None);
         }
         #[cfg(test)]
         if self.fail_dma_map_record {
@@ -8792,19 +8991,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         *slot = Some(rec);
-        if let Some(idx) = demote_idx {
-            if let Some(existing) = self.dma_maps[idx].as_mut() {
-                // Keep `existing`'s full span and backing pin in its own pending-cleanup record
-                // alongside `rec` so neither untouched extents nor either backing pin is leaked.
-                existing.pending_cleanup = true;
-                existing.memory = 0;
-                existing.resolved_mem = 0;
-                if !existing.dma_sparse {
-                    existing.client = 0;
-                    existing.dma = 0;
-                }
-            }
-        }
         Ok(None)
     }
     /// Demotes a live `DmaMapRecord` in place to `pending_cleanup` (reusing its existing slab slot
