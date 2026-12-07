@@ -2191,30 +2191,33 @@ static void nv_rs_rmapi_uncharge_extra(u64 pages, bool user_pinned)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
-static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
+static void nv_rs_rmapi_dma_map_destroy_attrs(struct nv_rs_rmapi_dma_map *dm,
+                                              unsigned long unmap_attrs)
 {
     u64 charge, reserved, alloc_token;
     bool user_pinned;
     if (!dm->coherent) {
         if (dm->sg_mapped) {
-            dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0);
+            dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, unmap_attrs);
             sg_free_table(&dm->sgt);
         } else if (dm->map_bytes) {
             if (dm->count && dm->encoded[0]) {
-                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
-                               (size_t)dm->map_bytes, DMA_BIDIRECTIONAL);
+                dma_unmap_page_attrs(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
+                                     (size_t)dm->map_bytes, DMA_BIDIRECTIONAL,
+                                     unmap_attrs);
             }
         } else if (dm->contiguous) {
             if (dm->count > 0 && dm->encoded[0]) {
-                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
-                               dm->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
+                dma_unmap_page_attrs(dm->dev, (dma_addr_t)(dm->encoded[0] - 1),
+                                     dm->count << PAGE_SHIFT, DMA_BIDIRECTIONAL,
+                                     unmap_attrs);
             }
         } else {
             u64 i;
             for (i = 0; i < dm->count; i++) {
                 if (dm->encoded[i]) {
-                    dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                                   PAGE_SIZE, DMA_BIDIRECTIONAL);
+                    dma_unmap_page_attrs(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                                         PAGE_SIZE, DMA_BIDIRECTIONAL, unmap_attrs);
                 }
             }
         }
@@ -2231,6 +2234,11 @@ static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
      * not have to find that headroom again for its next attempt. */
     nv_rs_rmapi_uncharge_extra(charge - reserved, user_pinned);
     nv_rs_rmapi_return_map_charge(alloc_token, reserved, user_pinned);
+}
+
+static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
+{
+    nv_rs_rmapi_dma_map_destroy_attrs(dm, 0);
 }
 
 /* NV_DMA_MAX_SEGMENT_SIZE (620.73.04 nv-linux.h:1059) */
@@ -2264,7 +2272,7 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
     }
     if (page != dm->count) {
         /* page-aligned segments cover every page; a table that does not is never used */
-        dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0);
+        dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
         sg_free_table(&dm->sgt);
         memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
         return false;
@@ -4175,6 +4183,11 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     if (dm) {
         put_device(dev);
     } else {
+        if (alloc->atomic_pin_count > 0 && !dev_is_dma_coherent(dev)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            put_device(dev);
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        }
         /* What the map costs - the encoded addresses and, for a range of more than one page, the scatterlist of the
          * whole-allocation path - is charged first (nv_rs_alloc_reg_charge_map: the record's own reservation for its
          * first map, a fresh admission for the rest). The record's side of the budget is taken now, under the lock:
@@ -4238,14 +4251,14 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             nv_rs_dma_check_needs_sync(dm, &check_ctx);
             if (check_ctx.needs_sync) {
                 mutex_unlock(&nv_rs_rmapi_alloc_lock);
-                nv_rs_rmapi_dma_map_destroy(dm);
+                nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
                 return NV_RS_STATUS_NOT_SUPPORTED;
             }
         }
         if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            /* drops the mapping, the charge and the device reference */
-            nv_rs_rmapi_dma_map_destroy(dm);
+            /* drops the unpublished mapping, the charge and the device reference */
+            nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
@@ -4259,7 +4272,9 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     } else if (page_index >= dm->count) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!dm->encoded[page_index]) {
-        if (alloc->contiguous) {
+        if (alloc->atomic_pin_count > 0 && !dev_is_dma_coherent(dm->dev)) {
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
+        } else if (alloc->contiguous) {
             dma = dma_map_page(dm->dev, alloc->pages[0], 0,
                                alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
             if (dma_mapping_error(dm->dev, dma)) {
@@ -4278,7 +4293,8 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
                     }
                 }
                 if (needs_sync) {
-                    dma_unmap_page(dm->dev, dma, alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
+                    dma_unmap_page_attrs(dm->dev, dma, alloc->count << PAGE_SHIFT,
+                                         DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
                     rc = NV_RS_STATUS_NOT_SUPPORTED;
                 } else {
                     dm->contiguous = true;
@@ -4293,7 +4309,8 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
                 rc = NV_RS_STATUS_NO_MEMORY;
             } else if (alloc->atomic_pin_count > 0 &&
                        nv_rs_dma_addr_needs_sync(dm->dev, dma, alloc->pages[page_index], 0)) {
-                dma_unmap_page(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+                dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
+                                     DMA_ATTR_SKIP_CPU_SYNC);
                 rc = NV_RS_STATUS_NOT_SUPPORTED;
             } else {
                 dm->encoded[page_index] = (u64)dma + 1;
@@ -4374,6 +4391,11 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     if (dm) {
         put_device(dev);
     } else {
+        if (alloc->atomic_pin_count > 0 && !dev_is_dma_coherent(dev)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            put_device(dev);
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        }
         /* This lookup maps page by page and builds no scatterlist, so it pays for the encoded addresses only; a
          * lookup above charges nothing. The record's side of the budget is taken now, under the lock: `alloc` carries
          * no reference of its own, so a concurrent final release could free it before a later read. The record's own
@@ -4420,14 +4442,14 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             nv_rs_dma_check_needs_sync(dm, &check_ctx);
             if (check_ctx.needs_sync) {
                 mutex_unlock(&nv_rs_rmapi_alloc_lock);
-                nv_rs_rmapi_dma_map_destroy(dm);
+                nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
                 return NV_RS_STATUS_NOT_SUPPORTED;
             }
         }
         if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            /* drops the charge and the device reference */
-            nv_rs_rmapi_dma_map_destroy(dm);
+            /* drops the unpublished mapping, the charge and the device reference */
+            nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
@@ -4445,46 +4467,57 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         if (alloc->contiguous && !dm->encoded[start_page]) {
-            dma_addr_t dma = dma_map_page(dm->dev, alloc->pages[0], 0,
-                                          alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
-            if (dma_mapping_error(dm->dev, dma)) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+            if (alloc->atomic_pin_count > 0 && !dev_is_dma_coherent(dm->dev)) {
+                rc = NV_RS_STATUS_NOT_SUPPORTED;
             } else {
-                bool needs_sync = false;
-                u64 idx;
+                dma_addr_t dma = dma_map_page(dm->dev, alloc->pages[0], 0,
+                                              alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
+                if (dma_mapping_error(dm->dev, dma)) {
+                    rc = NV_RS_STATUS_NO_MEMORY;
+                } else {
+                    bool needs_sync = false;
+                    u64 idx;
 
-                if (alloc->atomic_pin_count > 0) {
-                    for (idx = 0; idx < alloc->count; idx++) {
-                        if (nv_rs_dma_addr_needs_sync(dm->dev, dma + (idx << PAGE_SHIFT),
-                                                      alloc->pages[idx], 0)) {
-                            needs_sync = true;
-                            break;
+                    if (alloc->atomic_pin_count > 0) {
+                        for (idx = 0; idx < alloc->count; idx++) {
+                            if (nv_rs_dma_addr_needs_sync(dm->dev, dma + (idx << PAGE_SHIFT),
+                                                          alloc->pages[idx], 0)) {
+                                needs_sync = true;
+                                break;
+                            }
                         }
                     }
-                }
-                if (needs_sync) {
-                    dma_unmap_page(dm->dev, dma, alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
-                    rc = NV_RS_STATUS_NOT_SUPPORTED;
-                } else {
-                    dm->contiguous = true;
-                    for (idx = 0; idx < alloc->count; idx++)
-                        dm->encoded[idx] = (u64)dma + (idx << PAGE_SHIFT) + 1;
-                    mapped = true;
+                    if (needs_sync) {
+                        dma_unmap_page_attrs(dm->dev, dma, alloc->count << PAGE_SHIFT,
+                                             DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+                        rc = NV_RS_STATUS_NOT_SUPPORTED;
+                    } else {
+                        dm->contiguous = true;
+                        for (idx = 0; idx < alloc->count; idx++)
+                            dm->encoded[idx] = (u64)dma + (idx << PAGE_SHIFT) + 1;
+                        mapped = true;
+                    }
                 }
             }
         }
         for (i = 0; rc == 0 && i < count; i++) {
             u64 pg = start_page + i;
             if (!dm->encoded[pg]) {
-                dma_addr_t dma = dma_map_page(dm->dev, alloc->pages[pg], 0, PAGE_SIZE,
-                                              DMA_BIDIRECTIONAL);
+                dma_addr_t dma;
+                if (alloc->atomic_pin_count > 0 && !dev_is_dma_coherent(dm->dev)) {
+                    rc = NV_RS_STATUS_NOT_SUPPORTED;
+                    break;
+                }
+                dma = dma_map_page(dm->dev, alloc->pages[pg], 0, PAGE_SIZE,
+                                   DMA_BIDIRECTIONAL);
                 if (dma_mapping_error(dm->dev, dma)) {
                     rc = NV_RS_STATUS_NO_MEMORY;
                     break;
                 }
                 if (alloc->atomic_pin_count > 0 &&
                     nv_rs_dma_addr_needs_sync(dm->dev, dma, alloc->pages[pg], 0)) {
-                    dma_unmap_page(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+                    dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
+                                         DMA_ATTR_SKIP_CPU_SYNC);
                     rc = NV_RS_STATUS_NOT_SUPPORTED;
                     break;
                 }

@@ -4936,7 +4936,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         os_record = rec_os.serial;
                     }
                 }
-                let Some(cur) = self.classes.read_semsurf_value_mut(&rec, index, os) else {
+                let Ok(cur) = self.classes.read_semsurf_value_mut(&rec, index, os) else {
                     return status::INVALID_STATE;
                 };
                 if cur >= wait_val {
@@ -4969,7 +4969,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
                 }
-                let atomic_pinned = new_val != 0;
+                let atomic_pinned = new_val > wait_val;
                 if atomic_pinned {
                     if let Err(st) = self.classes.pin_semsurf_atomic_backing(&rec, index, os) {
                         return if st == status::NOT_SUPPORTED {
