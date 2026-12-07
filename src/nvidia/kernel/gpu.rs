@@ -141,6 +141,8 @@ pub enum ResumeDecision {
     AlreadyRunning,
     /// Nested suspend depth decremented but still > 0; stay suspended.
     NestedRemaining,
+    /// Device requires a verified hardware reset before resuming.
+    ResetRequired,
     /// Caller must restore PCI state, restart engines if requested, finish resume, and notify modeset.
     Perform {
         from_hibernate: bool,
@@ -157,6 +159,8 @@ pub enum RuntimeSuspendDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeResumeDecision {
     Noop,
+    /// Device requires a verified hardware reset before resuming.
+    ResetRequired,
     Perform { restart_runtime: bool },
 }
 
@@ -278,6 +282,9 @@ impl PmState {
     /// Mirrors 580.178.04 `nvidia_resume` (`nv.c:4575-4594`) and `_nv000816rm`.
     pub fn begin_resume(&self) -> ResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESET_REQUIRED != 0 {
+            return ResumeDecision::ResetRequired;
+        }
         if cur & PM_FLAG_SUSPENDED == 0 {
             return ResumeDecision::AlreadyRunning;
         }
@@ -327,6 +334,9 @@ impl PmState {
     /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
     pub fn runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESET_REQUIRED != 0 {
+            return RuntimeResumeDecision::ResetRequired;
+        }
         if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
             return RuntimeResumeDecision::Noop;
         }
@@ -1535,6 +1545,12 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
                 }
                 0
             }
+            ResumeDecision::ResetRequired => {
+                if !out_flags.is_null() {
+                    ptr::write(out_flags, 0);
+                }
+                -5
+            }
             ResumeDecision::Perform {
                 from_hibernate,
                 restart_runtime,
@@ -1622,6 +1638,12 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
                 }
                 0
             }
+            RuntimeResumeDecision::ResetRequired => {
+                if !out_flags.is_null() {
+                    ptr::write(out_flags, 0);
+                }
+                -5
+            }
             RuntimeResumeDecision::Perform { restart_runtime } => {
                 if !out_flags.is_null() {
                     let flags = if restart_runtime {
@@ -1647,6 +1669,19 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_is_suspended(storage: *const KernelGpu) ->
             return false;
         }
         (&*ptr::addr_of!((*storage).pm)).is_suspended()
+    }
+}
+
+/// Query whether `PM_FLAG_RESET_REQUIRED` is latched on the GPU.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_is_reset_required(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).is_reset_required()
     }
 }
 
@@ -1838,7 +1873,7 @@ mod pm_tests {
     }
 
     #[test]
-    fn pm_reset_required_blocks_suspend_until_verified_reset_clears_it() {
+    fn pm_reset_required_blocks_suspend_and_resume_until_verified_reset_clears_it() {
         let pm = PmState::new();
         assert_eq!(
             pm.begin_suspend(PmAction::Standby, true),
@@ -1848,8 +1883,11 @@ mod pm_tests {
         pm.abort_suspend_reset_required();
         assert!(!pm.is_suspended());
         assert!(pm.is_reset_required());
-        // Ordinary resume must not report restoring a reset-required GPU.
-        assert_eq!(pm.begin_resume(), ResumeDecision::AlreadyRunning);
+        // Subsequent resume and runtime-resume callbacks report ResetRequired rather than
+        // acknowledging an already-running device.
+        assert_eq!(pm.begin_resume(), ResumeDecision::ResetRequired);
+        assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::ResetRequired);
+        assert!(pm.is_reset_required());
         // Subsequent system and runtime suspends refuse until reset is verified.
         assert_eq!(pm.begin_suspend(PmAction::Standby, false), Err(-5));
         assert_eq!(pm.begin_suspend(PmAction::Hibernate, false), Err(-5));
@@ -1857,6 +1895,8 @@ mod pm_tests {
 
         pm.clear_reset_required();
         assert!(!pm.is_reset_required());
+        assert_eq!(pm.begin_resume(), ResumeDecision::AlreadyRunning);
+        assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
         assert_eq!(
             pm.begin_suspend(PmAction::Standby, false),
             Ok(SuspendDecision::Perform)

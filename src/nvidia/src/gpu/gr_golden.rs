@@ -675,6 +675,11 @@ pub struct GoldenOutcome {
     pub step: u32,
     pub fecs_mailbox0: u32,
     pub gr_status: u32,
+    /// True when either `fecs_bind` never succeeded OR `fecs_unload_ctx` + `wait_gr_idle`
+    /// subsequently confirmed the scratch context was cleanly unbound so its VRAM can be
+    /// safely reused. False when `fecs_bind` succeeded and clean unload/idle could not be
+    /// confirmed (caller must keep scratch/golden VRAM reserved until a verified GPU reset).
+    pub scratch_ctx_quiesced: bool,
 }
 
 /// Complete GV100 golden context creation sequence with per-step diagnostics.
@@ -684,39 +689,61 @@ pub fn create_golden_diag<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
-    let finish = |io: &mut I, status: NvStatus, step: u32| GoldenOutcome {
-        status,
-        step,
-        fecs_mailbox0: io.read32(FECS_MAILBOX0),
-        gr_status: io.read32(GR_STATUS),
-    };
+    let finish =
+        |io: &mut I, status: NvStatus, step: u32, scratch_ctx_quiesced: bool| GoldenOutcome {
+            status,
+            step,
+            fecs_mailbox0: io.read32(FECS_MAILBOX0),
+            gr_status: io.read32(GR_STATUS),
+            scratch_ctx_quiesced,
+        };
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
-        return finish(io, st, 1);
+        return finish(io, st, 1, true);
     }
     let st = ctxsw_reset(io);
     if st != NvStatus::OK {
-        return finish(io, st, 2);
+        return finish(io, st, 2, true);
     }
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 3);
+        return finish(io, st, 3, true);
     }
     let st = replay_init_lists(io, regions, global_cbs);
     if st != NvStatus::OK {
-        return finish(io, st, 4);
+        let fecs_mailbox0 = io.read32(FECS_MAILBOX0);
+        let gr_status = io.read32(GR_STATUS);
+        let unloaded = fecs_unload_ctx(io, inst_block_phys) == NvStatus::OK
+            && wait_gr_idle(io) == NvStatus::OK;
+        return GoldenOutcome {
+            status: st,
+            step: 4,
+            fecs_mailbox0,
+            gr_status,
+            scratch_ctx_quiesced: unloaded,
+        };
     }
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 5);
+        let fecs_mailbox0 = io.read32(FECS_MAILBOX0);
+        let gr_status = io.read32(GR_STATUS);
+        let unloaded = fecs_unload_ctx(io, inst_block_phys) == NvStatus::OK
+            && wait_gr_idle(io) == NvStatus::OK;
+        return GoldenOutcome {
+            status: st,
+            step: 5,
+            fecs_mailbox0,
+            gr_status,
+            scratch_ctx_quiesced: unloaded,
+        };
     }
     // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 6);
+        return finish(io, st, 6, false);
     }
     let st = wait_gr_idle(io);
-    finish(io, st, 7)
+    finish(io, st, 7, st == NvStatus::OK)
 }
 
 /// Complete GV100 golden context creation sequence:
@@ -1020,8 +1047,142 @@ mod tests {
     fn fecs_golden_save_reports_failure() {
         let mut gr = FakeGr::new();
         gr.fail_save = true;
-        let st = create_golden(&mut gr, 0x7_fdb9_0000, &GoldenRegions::default());
-        assert_eq!(st, GENERIC);
+        let out = create_golden_diag(
+            &mut gr,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out.status, GENERIC);
+        assert_eq!(out.step, 5);
+        // `FakeGr::fail_save` fails both GOLDEN_SAVE and SAVE, so unload fails too.
+        assert!(!out.scratch_ctx_quiesced);
+        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+    }
+
+    #[test]
+    fn golden_post_bind_failure_attempts_unload_and_tracks_quiescence() {
+        struct SplitSaveGr {
+            writes: Vec<(u32, u32)>,
+            last_fecs_method: u32,
+            fail_golden_save: bool,
+            fail_unload_save: bool,
+            fail_bundle_wait: bool,
+        }
+
+        impl Io for SplitSaveGr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                match offset {
+                    GR_STATUS => {
+                        if self.fail_bundle_wait
+                            && self.writes.iter().any(|&(r, _)| r == FE_BUNDLE_ADDR)
+                        {
+                            0xbad0_0000
+                        } else {
+                            0
+                        }
+                    }
+                    GR_CUR_CTX => 0x807f_db90,
+                    PMC_ENABLE => PMC_ENABLE_GR,
+                    GR_ACTIVITY_PENDING => 0,
+                    FE_CTXSW_USER_STATE => 0,
+                    FE_CTXSW_HALT_REG => 0x1800,
+                    GR_CLK_GATE_CTRL => 0xfe07_bfe7,
+                    FECS_MAILBOX0 => match self.last_fecs_method {
+                        FECS_METHOD_BIND => 0x10,
+                        FECS_METHOD_GOLDEN_SAVE => {
+                            if self.fail_golden_save {
+                                0x02
+                            } else {
+                                0x01
+                            }
+                        }
+                        FECS_METHOD_SAVE => {
+                            if self.fail_unload_save {
+                                0x02
+                            } else {
+                                0x01
+                            }
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+                if offset == FECS_METHOD_PUSH {
+                    self.last_fecs_method = value;
+                }
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+
+        // Case 1: golden save fails after fecs_bind, but unload succeeds -> scratch_ctx_quiesced = true.
+        let mut gr_ok = SplitSaveGr {
+            writes: Vec::new(),
+            last_fecs_method: 0,
+            fail_golden_save: true,
+            fail_unload_save: false,
+            fail_bundle_wait: false,
+        };
+        let out_ok = create_golden_diag(
+            &mut gr_ok,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_ok.status, GENERIC);
+        assert_eq!(out_ok.step, 5);
+        assert!(out_ok.scratch_ctx_quiesced);
+        assert!(gr_ok.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+
+        // Case 2: replay_init_lists fails after fecs_bind and GR_STATUS PRI error also prevents
+        // post-unload wait_gr_idle -> scratch_ctx_quiesced = false.
+        let mut bundle = [0u8; 8];
+        bundle[0..4].copy_from_slice(&0x0001_e100u32.to_le_bytes());
+        bundle[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            ..GoldenRegions::default()
+        };
+        let mut gr_replay_fail = SplitSaveGr {
+            writes: Vec::new(),
+            last_fecs_method: 0,
+            fail_golden_save: false,
+            fail_unload_save: false,
+            fail_bundle_wait: true,
+        };
+        let out_replay = create_golden_diag(
+            &mut gr_replay_fail,
+            0x7_fdb9_0000,
+            &regions,
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_replay.status, TIMEOUT);
+        assert_eq!(out_replay.step, 4);
+        assert!(!out_replay.scratch_ctx_quiesced);
+        assert!(gr_replay_fail
+            .writes
+            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+
+        // Case 3: golden save succeeds, fecs_unload_ctx fails -> scratch_ctx_quiesced = false.
+        let mut gr_unload_fail = SplitSaveGr {
+            writes: Vec::new(),
+            last_fecs_method: 0,
+            fail_golden_save: false,
+            fail_unload_save: true,
+            fail_bundle_wait: false,
+        };
+        let out_unload = create_golden_diag(
+            &mut gr_unload_fail,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_unload.status, GENERIC);
+        assert_eq!(out_unload.step, 6);
+        assert!(!out_unload.scratch_ctx_quiesced);
     }
 
     #[test]

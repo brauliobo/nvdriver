@@ -1928,6 +1928,33 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
+/// Queries whether `gpu_id` currently has confirmed engine quiescence (no active
+/// live engine slot, no latched PT/FECS quiescence quarantine, and no retained
+/// Pascal BAR1 binding awaiting restore).
+///
+/// # Safety
+/// Must be called in sleepable process context without `nv_rs_rmapi_node_lock` held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let confirmed =
+            !(&*ptr::addr_of!(LIVE_ENGINES)).has_unconfirmed_quiescence(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        confirmed
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        true
+    }
+}
+
 /// Confirms page-table quiescence for `gpu_id` after a verified hardware reset
 /// (such as PCIe AER `.slot_reset`), releasing any latched quarantine on that GPU slot
 /// and restoring any retained Pascal BAR1 USERD registers via `pci`.

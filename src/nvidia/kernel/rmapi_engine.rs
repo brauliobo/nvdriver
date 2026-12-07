@@ -409,13 +409,18 @@ pub struct UnresolvedPtDetach {
     /// `parent_entry_phys` no longer references `child_phys`, retry confirms bus flush +
     /// TLB invalidation and recycles `child_phys` instead of dropping the record.
     pub owns_child_alloc: bool,
-    /// True when `unmap_in_pdb_checked(..., restore_sparse = true)` wrote `SPARSE_PTE` into
-    /// this still-linked 4 KiB leaf (`!parent_cleared && !detach_started`) AND confirmed both
-    /// bus flush and TLB invalidation. Kept linked during active runtime to preserve sparse
-    /// faults; during `deactivate()`, if every entry in the leaf is verified to be `0` or
-    /// `SPARSE_PTE` (no live non-sparse mappings), teardown detaches the parent slot, confirms
-    /// bus flush + TLB invalidation, and reclaims the leaf cleanly.
+    /// True when `unmap_in_pdb_checked(..., restore_sparse = true)` observed the matching
+    /// still-linked 4 KiB leaf (`!parent_cleared`), wrote `SPARSE_PTE` into it, AND confirmed
+    /// both bus flush and TLB invalidation (independently of whether a prior failed reclaim set
+    /// `detach_started`). Kept linked during active runtime to preserve sparse faults; during
+    /// `deactivate()`, if every entry in the leaf is freshly verified to be `0` or `SPARSE_PTE`
+    /// (no live non-sparse mappings), teardown detaches the parent slot, confirms bus flush +
+    /// TLB invalidation, and reclaims the leaf cleanly.
     pub sparse_adopted: bool,
+    /// In-place scratch bit used during `unmap_in_pdb_checked(..., restore_sparse = true)` so
+    /// candidate tracking never allocates or drops entries under memory pressure. Promoted to
+    /// `sparse_adopted = true` only after both bus flush and TLB invalidation succeed.
+    pub sparse_adopt_pending: bool,
 }
 
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
@@ -1657,6 +1662,7 @@ impl LiveEngine {
                 existing.detach_started = existing.detach_started || detach_started;
                 existing.owns_child_alloc = existing.owns_child_alloc || owns_child_alloc;
                 existing.sparse_adopted = false;
+                existing.sparse_adopt_pending = false;
                 return;
             }
         }
@@ -1669,6 +1675,7 @@ impl LiveEngine {
             detach_started,
             owns_child_alloc,
             sparse_adopted: false,
+            sparse_adopt_pending: false,
         });
     }
 
@@ -1860,7 +1867,6 @@ impl LiveEngine {
                         let table_reclaimable = if allow_sparse_teardown
                             && entry.sparse_adopted
                             && entry.child_bytes == 0x1000
-                            && !entry.detach_started
                         {
                             self.table_all_zero_or_sparse_checked(
                                 entry.child_phys,
@@ -2644,8 +2650,11 @@ impl LiveEngine {
             0
         };
         let mut empty_tables = AutoKernelVec::<(u64, u64)>::new();
-        let mut sparse_adopted_mask = 0u64;
-        let mut sparse_adopted_overflow = AutoKernelVec::<usize>::new();
+        if restore_sparse {
+            for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                entry.sparse_adopt_pending = false;
+            }
+        }
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -2654,6 +2663,11 @@ impl LiveEngine {
             let slot_and_pte4k = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
                 Ok(p) => p,
                 Err(st) => {
+                    if restore_sparse {
+                        for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                            entry.sparse_adopt_pending = false;
+                        }
+                    }
                     let _ = self.flush_bus_checked();
                     let _ = self.flush_tlb_checked(pde3);
                     return st;
@@ -2664,25 +2678,25 @@ impl LiveEngine {
                     if let Err((st, _)) =
                         self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte)
                     {
+                        if restore_sparse {
+                            for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                                entry.sparse_adopt_pending = false;
+                            }
+                        }
                         let _ = self.flush_bus_checked();
                         let _ = self.flush_tlb_checked(pde3);
                         return st;
                     }
                 }
                 if restore_sparse {
-                    for (u_idx, entry) in self.unresolved_pt_detaches.as_slice().iter().enumerate() {
+                    for entry in self.unresolved_pt_detaches.as_mut_slice() {
                         if entry.pde3 == pde3
                             && entry.parent_entry_phys == pde0_slot
                             && entry.child_phys == pte4k
                             && entry.child_bytes == 0x1000
                             && !entry.parent_cleared
-                            && !entry.detach_started
                         {
-                            if u_idx < 64 {
-                                sparse_adopted_mask |= 1u64 << u_idx;
-                            } else if !sparse_adopted_overflow.0.as_slice().contains(&u_idx) {
-                                let _ = sparse_adopted_overflow.0.push(u_idx);
-                            }
+                            entry.sparse_adopt_pending = true;
                         }
                     }
                 } else if self.owned_pt_4k.as_slice().contains(&pte4k)
@@ -2695,28 +2709,28 @@ impl LiveEngine {
             idx += chunk;
         }
         if let Err(st) = self.flush_bus_checked() {
+            if restore_sparse {
+                for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                    entry.sparse_adopt_pending = false;
+                }
+            }
             return st;
         }
         if let Err(st) = self.flush_tlb_checked(pde3) {
+            if restore_sparse {
+                for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                    entry.sparse_adopt_pending = false;
+                }
+            }
             return st;
         }
         // Only mark sparse-adopted quarantined leaves AFTER both bus flush and TLB invalidation
         // succeeded, so teardown can safely verify zero/SPARSE_PTE-only contents and reclaim them.
         if restore_sparse {
-            if sparse_adopted_mask != 0 {
-                let slice = self.unresolved_pt_detaches.as_mut_slice();
-                for (u_idx, entry) in slice.iter_mut().enumerate().take(64) {
-                    if (sparse_adopted_mask >> u_idx) & 1 != 0 {
-                        entry.sparse_adopted = true;
-                    }
-                }
-            }
-            if !sparse_adopted_overflow.0.is_empty() {
-                let slice = self.unresolved_pt_detaches.as_mut_slice();
-                for &u_idx in sparse_adopted_overflow.0.as_slice() {
-                    if let Some(entry) = slice.get_mut(u_idx) {
-                        entry.sparse_adopted = true;
-                    }
+            for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                if entry.sparse_adopt_pending {
+                    entry.sparse_adopted = true;
+                    entry.sparse_adopt_pending = false;
                 }
             }
         }
@@ -3898,6 +3912,7 @@ impl LiveEngine {
         };
         self.gr_ctx_count = 2;
         let mut golden_ok = false;
+        let mut golden_scratch_quiesced = true;
         let mut golden_scratch_inst = 0u64;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
@@ -3922,6 +3937,7 @@ impl LiveEngine {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
                     }
                     golden_ok = out.status == NvStatus::OK;
+                    golden_scratch_quiesced = out.scratch_ctx_quiesced;
                     if golden_ok {
                         golden_scratch_inst = scratch_inst;
                     }
@@ -3931,12 +3947,8 @@ impl LiveEngine {
         }
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded.
         if !golden_ok {
-            // Release all VRAM and state allocated during this failed activation so the
-            // inactive slot retains neither golden/scratch VRAM nor stale PCI/GPU identity.
             self.active = false;
             self.pci = core::ptr::null_mut();
-            self.gpu_id = 0;
-            self.vram_cursor = vram_cursor;
             self.dummy_page = 0;
             for rl in 0..MAX_RUNLISTS {
                 unsafe {
@@ -3954,7 +3966,23 @@ impl LiveEngine {
             self.attrib_cb_phys = 0;
             self.bar1_identity_base = 0;
             self.rm_default_pdb = 0;
-            self.clear_and_free();
+            if golden_scratch_quiesced {
+                // FECS either never bound the scratch instance block or confirmed clean unload +
+                // GR idle: safely rewind `vram_cursor` and release GPU identity.
+                self.gpu_id = 0;
+                self.vram_cursor = vram_cursor;
+                self.clear_and_free();
+            } else {
+                // FECS bound the scratch context and clean unload/idle could not be confirmed:
+                // keep `vram_cursor` advanced so the scratch/golden VRAM cannot be reallocated,
+                // latch `pt_quiescence_unconfirmed`, and preserve `self.gpu_id` so reactivation
+                // stays blocked until a verified hardware reset clears it.
+                self.pt_quiescence_unconfirmed = true;
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, 0xffff_fffe);
+                }
+                self.clear_runtime_vecs_excluding_pt_quarantine();
+            }
             return Err(-5);
         }
         GOLDEN_SCRATCH_INST.store(golden_scratch_inst, Ordering::Release);
@@ -4872,9 +4900,13 @@ impl LiveEngine {
             self.clear_runtime_vecs_excluding_pt_quarantine();
         }
         self.clear_pfifo_pbdma_intrs();
-        if let Err(error) = self.restore_pascal_userd_bar1() {
-            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
-        }
+        let bar1_clean = match self.restore_pascal_userd_bar1() {
+            Ok(()) => true,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+                false
+            }
+        };
         self.active = false;
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
@@ -4888,7 +4920,7 @@ impl LiveEngine {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
-        pt_clean
+        pt_clean && bar1_clean
     }
 
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
@@ -7296,7 +7328,9 @@ impl LiveEnginePool {
                 if !eng.deactivate() {
                     all_clean = false;
                 }
-            } else if eng.gpu_id == gpu_id && eng.pt_quiescence_unconfirmed() {
+            } else if eng.gpu_id == gpu_id
+                && (eng.pt_quiescence_unconfirmed() || eng.has_pascal_userd_bar1())
+            {
                 all_clean = false;
             }
         }
@@ -7308,6 +7342,15 @@ impl LiveEnginePool {
         self.engines
             .iter()
             .any(|e| e.gpu_id == gpu_id && e.pt_quiescence_unconfirmed())
+    }
+
+    /// Returns `true` if any slot for `gpu_id` is still active, holds unconfirmed
+    /// PT/FECS quiescence quarantine, or retains an unrestored Pascal BAR1 binding.
+    pub fn has_unconfirmed_quiescence(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|e| {
+            e.gpu_id == gpu_id
+                && (e.active || e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
+        })
     }
 
     #[inline(never)]
@@ -8852,6 +8895,9 @@ mod tests {
         fail_pramin_win_read_after_write_fail: bool,
         fail_pramin_win_read_armed: bool,
         fecs_golden_ok: bool,
+        fecs_fail_golden_save: bool,
+        fecs_fail_unload_save: bool,
+        fecs_unload_count: usize,
         fecs_last_method: u32,
         bar1_block: u32,
         bar1_userd_base: u32,
@@ -8879,6 +8925,9 @@ mod tests {
                 fail_pramin_win_read_after_write_fail: false,
                 fail_pramin_win_read_armed: false,
                 fecs_golden_ok: false,
+                fecs_fail_golden_save: false,
+                fecs_fail_unload_save: false,
+                fecs_unload_count: 0,
                 fecs_last_method: 0,
                 bar1_block: 0,
                 bar1_userd_base: 0,
@@ -8953,7 +9002,20 @@ mod tests {
                     gg::FECS_MAILBOX0 => {
                         return Ok(match self.fecs_last_method {
                             gg::FECS_METHOD_BIND => 0x10,
-                            gg::FECS_METHOD_GOLDEN_SAVE | gg::FECS_METHOD_SAVE => 0x01,
+                            gg::FECS_METHOD_GOLDEN_SAVE => {
+                                if self.fecs_fail_golden_save {
+                                    0x02
+                                } else {
+                                    0x01
+                                }
+                            }
+                            gg::FECS_METHOD_SAVE => {
+                                if self.fecs_fail_unload_save {
+                                    0x02
+                                } else {
+                                    0x01
+                                }
+                            }
                             _ => 0,
                         });
                     }
@@ -8967,6 +9029,9 @@ mod tests {
             if self.fecs_golden_ok && offset as u32 == nv_rs_core::gpu::gr_golden::FECS_METHOD_PUSH
             {
                 self.fecs_last_method = val;
+                if val == nv_rs_core::gpu::gr_golden::FECS_METHOD_SAVE {
+                    self.fecs_unload_count += 1;
+                }
                 return Ok(());
             }
             if offset == PRAMIN_WIN_REG {
@@ -11605,7 +11670,12 @@ mod tests {
             m.bar1_userd_base = 0x1000_4000;
             m.fail_bar1_write = true;
         });
-        assert!(pool.deactivate_gpu(7));
+        // BAR1 restore failure must propagate as `false` even with no pending PT detaches,
+        // while keeping `pt_quiescence_unconfirmed` separate from BAR1 retention.
+        assert!(!pool.deactivate_gpu(7));
+        assert!(!pool.pt_quiescence_unconfirmed(7));
+        assert!(pool.has_unconfirmed_quiescence(7));
+        assert!(!pool.deactivate_gpu(7));
         assert!(pool.by_gpu(7).is_none());
 
         // Simulate hardware GPU reset clearing BAR1 registers to 0 (different from saved
@@ -11637,6 +11707,7 @@ mod tests {
             pool.confirm_pt_quiescence_after_reset(7, mock.pci(), true),
             Ok(())
         );
+        assert!(!pool.has_unconfirmed_quiescence(7));
         assert_eq!(mock.with(|m| m.bar1_block), prev_block);
         assert_eq!(mock.with(|m| m.bar1_userd_base), prev_userd);
         assert_eq!(
@@ -11644,6 +11715,7 @@ mod tests {
             Ok(())
         );
         assert!(pool.deactivate_gpu(7));
+        assert!(!pool.has_unconfirmed_quiescence(7));
         pool.clear_and_free();
     }
 
@@ -11704,6 +11776,237 @@ mod tests {
             Ok(())
         );
         assert!(pool.deactivate_gpu(7));
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn sparse_unmap_resolves_restored_parent_link_after_failed_reclaim() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 1;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        // Map one 4 KiB page so an engine-owned 4 KiB leaf is created and linked.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .expect("leaf present");
+
+        // Trigger a non-sparse unmap whose PTE flush succeeds (1 bus flush + 2 TLB-end bus flushes
+        // = 3 bus flushes), then the reclaim detach bus flush fails, the parent PDE is restored,
+        // and the restore bus flush ALSO fails -> quarantined with `detach_started = true`,
+        // `parent_cleared = false`, parent slot still pointing to `pte4k`.
+        let flushes_before = mock.with(|m| m.bus_flushes);
+        mock.with(|m| m.fail_bus_flush_after = Some(flushes_before + 3));
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
+        mock.with(|m| m.fail_bus_flush_after = None);
+
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        let rec = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(rec.parent_entry_phys, pde0_slot);
+        assert_eq!(rec.child_phys, pte4k);
+        assert!(!rec.parent_cleared);
+        assert!(rec.detach_started);
+        assert!(!rec.sparse_adopted);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), ((pte4k >> 12) << 8) | 2);
+
+        // I/O recovers; a confirmed sparse unmap writes SPARSE_PTE into the restored leaf and
+        // adopts the quarantine record despite `detach_started == true`.
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].sparse_adopt_pending);
+
+        // A live PTE in the same leaf must STILL block reclamation during `deactivate()`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(
+                pde3,
+                va + 0x1000,
+                0x50_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::OK
+        );
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), ((pte4k >> 12) << 8) | 2);
+
+        // Once the live PTE is converted to SPARSE_PTE, `deactivate()` reclaims the leaf cleanly.
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va + 0x1000, 0x1000, true),
+            status::OK
+        );
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn sparse_adoption_tracks_index_64_plus_in_place_without_allocation() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 1;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .expect("leaf present");
+
+        // Pre-populate 65 unrelated dummy quarantine records so our real leaf lands at index 65
+        // (beyond the old 64-bit inline bitmask).
+        for i in 0..65u64 {
+            eng.record_unresolved_pt_detach(
+                pde3 + 0x10_0000 + i * 0x1000,
+                0x1000 + i * 8,
+                0x20_0000 + i * 0x1000,
+                0x1000,
+                false,
+                false,
+                false,
+            );
+        }
+        eng.record_unresolved_pt_detach(pde3, pde0_slot, pte4k, 0x1000, false, true, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 66);
+
+        // Failed TLB flush must NOT certify adoption and must clear `sparse_adopt_pending`.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopted);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
+
+        // Confirmed sparse unmap certifies entry at index 65 in-place without heap allocation.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        assert!(eng.unresolved_pt_detaches.as_slice()[65].sparse_adopted);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
+
+        // Teardown retry for `pde3` reclaims the adopted leaf at index 65 cleanly.
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 65);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn activate_golden_post_bind_failure_unloads_or_reserves_vram_until_reset() {
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let runlists = DummyRunlists;
+        let (expected_cursor, _, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) Failure in `fecs_golden_save` after `fecs_bind`, where `fecs_unload_ctx` succeeds:
+        // scratch context is cleanly unloaded, so `vram_cursor` rewinds and slot is reusable.
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.fecs_fail_golden_save = true;
+            m.fecs_fail_unload_save = false;
+            m.fecs_unload_count = 0;
+        });
+        let mut eng = LiveEngine::new();
+        assert_eq!(
+            eng.activate(
+                9,
+                mock.pci(),
+                0x1000,
+                0x2000_0000,
+                0x4_0000_0000,
+                &golden,
+                &runlists,
+            ),
+            Err(-5)
+        );
+        assert_eq!(mock.with(|m| m.fecs_unload_count), 1);
+        assert!(!eng.active);
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.gpu_id, 0);
+        assert_eq!(eng.vram_cursor, expected_cursor);
+
+        // (b) Failure where `fecs_unload_ctx` fails after `fecs_bind`: `vram_cursor` MUST NOT
+        // rewind, `pt_quiescence_unconfirmed` latches, `gpu_id` is preserved, and pool blocks
+        // reactivation until a verified hardware reset clears it.
+        mock.with(|m| {
+            m.fecs_fail_golden_save = false;
+            m.fecs_fail_unload_save = true;
+            m.fecs_unload_count = 0;
+        });
+        let mut pool = LiveEnginePool::new();
+        assert_eq!(
+            pool.activate(9, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Err(-5)
+        );
+        assert_eq!(mock.with(|m| m.fecs_unload_count), 1);
+        assert!(pool.pt_quiescence_unconfirmed(9));
+        assert!(pool.has_unconfirmed_quiescence(9));
+        let quarantined_slot = pool
+            .engines
+            .iter()
+            .find(|e| e.gpu_id == 9)
+            .expect("quarantined slot retains gpu_id");
+        assert!(!quarantined_slot.active);
+        assert!(quarantined_slot.vram_cursor < expected_cursor);
+
+        // Reactivation without reset must fail with `-EBUSY` (`-16`) even if FECS now succeeds.
+        mock.with(|m| m.fecs_fail_unload_save = false);
+        assert_eq!(
+            pool.activate(9, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Err(-16)
+        );
+        assert_eq!(
+            pool.confirm_pt_quiescence_after_reset(9, mock.pci(), false),
+            Err(-16)
+        );
+        assert!(pool.has_unconfirmed_quiescence(9));
+
+        // Verified hardware reset clears quarantine and allows clean reactivation.
+        assert_eq!(
+            pool.confirm_pt_quiescence_after_reset(9, mock.pci(), true),
+            Ok(())
+        );
+        assert!(!pool.pt_quiescence_unconfirmed(9));
+        assert!(!pool.has_unconfirmed_quiescence(9));
+        assert_eq!(
+            pool.activate(9, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Ok(())
+        );
+        assert!(pool.deactivate_gpu(9));
         pool.clear_and_free();
     }
 }

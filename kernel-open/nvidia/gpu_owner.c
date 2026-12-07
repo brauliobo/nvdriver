@@ -47,6 +47,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_recovering;
     bool aer_frozen;
+    bool aer_stop_failed;
     bool aer_reset_canary_armed;
     u32 aer_saved_pramin_win;
     bool runtime_gr_reset_req;
@@ -1006,7 +1007,8 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     return stop_err;
 }
 
-bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+bool nv_rs_gpu_owner_runtime_stop_bounded_status(struct nv_rs_gpu_owner *owner,
+                                                 unsigned int timeout_ms, int *out_error)
 {
     int stop_err = 0;
     bool retired = nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, &stop_err);
@@ -1016,7 +1018,14 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
                 "nvidia_rs: runtime engine teardown failed during bounded stop (%d)\n",
                 stop_err);
     }
+    if (out_error)
+        *out_error = stop_err;
     return retired;
+}
+
+bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+{
+    return nv_rs_gpu_owner_runtime_stop_bounded_status(owner, timeout_ms, NULL);
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
@@ -1035,8 +1044,28 @@ void nv_rs_gpu_owner_aer_begin_error(struct nv_rs_gpu_owner *owner, bool frozen)
         return;
     smp_store_release(&owner->aer_recovering, true);
     WRITE_ONCE(owner->aer_frozen, frozen);
+    WRITE_ONCE(owner->aer_stop_failed, false);
     WRITE_ONCE(owner->aer_reset_canary_armed, false);
     WRITE_ONCE(owner->aer_saved_pramin_win, 0);
+}
+
+void nv_rs_gpu_owner_aer_mark_stop_failed(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    WRITE_ONCE(owner->aer_stop_failed, true);
+}
+
+void nv_rs_gpu_owner_aer_clear_stop_failed(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    WRITE_ONCE(owner->aer_stop_failed, false);
+}
+
+bool nv_rs_gpu_owner_aer_stop_failed(struct nv_rs_gpu_owner *owner)
+{
+    return owner ? READ_ONCE(owner->aer_stop_failed) : false;
 }
 
 void nv_rs_gpu_owner_aer_arm_reset_canary(struct nv_rs_gpu_owner *owner)
@@ -1102,7 +1131,7 @@ bool nv_rs_gpu_owner_aer_consume_hw_reset_verified(struct nv_rs_gpu_owner *owner
     return false;
 }
 
-void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
+void nv_rs_gpu_owner_aer_restore_canary(struct nv_rs_gpu_owner *owner)
 {
     bool armed;
     u32 saved;
@@ -1125,6 +1154,14 @@ void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
             nv_rs_pci_put(lease);
         }
     }
+}
+
+void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    nv_rs_gpu_owner_aer_restore_canary(owner);
+    WRITE_ONCE(owner->aer_stop_failed, false);
     smp_store_release(&owner->aer_recovering, false);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
