@@ -4955,26 +4955,56 @@ fn os_read_u32_mut(
     }
 }
 
+enum SplitReadResult {
+    /// Consistent raw `(maxSubmitted, payload_lo)` observed with no concurrent split write.
+    Consistent(u64, u32),
+    /// A split write on this exact slot was in-flight; caller should return `prior_value`.
+    InFlightPrior(u64),
+    /// Slot is poisoned; caller must fail closed with `INVALID_STATE`.
+    Poisoned,
+}
+
 /// Reads an epoch-consistent `(maxSubmitted, payload_lo)` pair for a split 32-bit semaphore
-/// slot by bracketing the payload read with two `maxSubmitted` reads and retrying until
-/// `max1 == max2`. This ensures a newer wrapped payload is never combined with an older epoch.
+/// slot using seqlock coordination against `in_flight` and bracketing the payload read with
+/// two `maxSubmitted` reads (`max1 == max2`). Re-checking `in_flight.seq` after reading
+/// ensures a reader that checked `in_flight` just before a writer activated it and raised
+/// `maxSubmitted` retries instead of observing a provisionally raised (and rolled-back) epoch.
 #[inline(never)]
 fn read_split_consistent(
+    in_flight: &InFlightSplitGuard,
     os: &mut dyn OsMemory,
     sem_gpu: u32,
     sem_pages: memory::OsToken,
     max_gpu: u32,
     max_pages: memory::OsToken,
     slot_off: u64,
-) -> Option<(u64, u32)> {
+) -> Option<SplitReadResult> {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     for _ in 0..64 {
+        let seq1 = in_flight.seq_load();
+        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
+            return Some(SplitReadResult::Poisoned);
+        }
+        if (seq1 & 1) != 0 {
+            if let Some(prior) = in_flight.matching_at_seq(seq1, sem_pages, max_pages, slot_off) {
+                return Some(SplitReadResult::InFlightPrior(prior));
+            }
+            continue;
+        }
         let max1 = GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off)?;
         let lo = os_read_u32_mut(os, sem_gpu, sem_pages, slot_off)?;
         let max2 = GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off)?;
-        if max1 == max2 {
-            return Some((max1, lo));
+        if max1 != max2 {
+            continue;
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if in_flight.seq_load() != seq1 {
+            continue;
+        }
+        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
+            return Some(SplitReadResult::Poisoned);
+        }
+        return Some(SplitReadResult::Consistent(max1, lo));
     }
     None
 }
@@ -4982,27 +5012,49 @@ fn read_split_consistent(
 /// Immutable-OS variant of [`read_split_consistent`] for [`GpuClasses::read_semsurf_value`].
 #[inline(never)]
 fn read_split_consistent_ref(
+    in_flight: &InFlightSplitGuard,
     os: &dyn OsMemory,
     sem_pages: memory::OsToken,
     max_pages: memory::OsToken,
     slot_off: u64,
-) -> Option<(u64, u32)> {
+) -> Option<SplitReadResult> {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     for _ in 0..64 {
+        let seq1 = in_flight.seq_load();
+        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
+            return Some(SplitReadResult::Poisoned);
+        }
+        if (seq1 & 1) != 0 {
+            if let Some(prior) = in_flight.matching_at_seq(seq1, sem_pages, max_pages, slot_off) {
+                return Some(SplitReadResult::InFlightPrior(prior));
+            }
+            continue;
+        }
         let max1 = os.kernel_read_u64(max_pages, max_off)?;
         let lo = os.kernel_read_u64(sem_pages, slot_off)? as u32;
         let max2 = os.kernel_read_u64(max_pages, max_off)?;
-        if max1 == max2 {
-            return Some((max1, lo));
+        if max1 != max2 {
+            continue;
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if in_flight.seq_load() != seq1 {
+            continue;
+        }
+        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
+            return Some(SplitReadResult::Poisoned);
+        }
+        return Some(SplitReadResult::Consistent(max1, lo));
     }
     None
 }
 
 const POISONED_SPLIT_SLOTS: usize = 8;
+const POISON_SLOT_FREE: u8 = 0;
+const POISON_SLOT_RESERVED: u8 = 1;
+const POISON_SLOT_POISONED: u8 = 2;
 
 struct PoisonedSplitSlot {
-    active: core::sync::atomic::AtomicBool,
+    state: core::sync::atomic::AtomicU8,
     sem_pages: core::sync::atomic::AtomicU64,
     max_pages: core::sync::atomic::AtomicU64,
     slot_off: core::sync::atomic::AtomicU64,
@@ -5010,9 +5062,9 @@ struct PoisonedSplitSlot {
 
 impl PoisonedSplitSlot {
     const fn new() -> Self {
-        use core::sync::atomic::{AtomicBool, AtomicU64};
+        use core::sync::atomic::{AtomicU64, AtomicU8};
         Self {
-            active: AtomicBool::new(false),
+            state: AtomicU8::new(POISON_SLOT_FREE),
             sem_pages: AtomicU64::new(0),
             max_pages: AtomicU64::new(0),
             slot_off: AtomicU64::new(0),
@@ -5021,33 +5073,79 @@ impl PoisonedSplitSlot {
 }
 
 /// Coordinates in-flight split 32-bit counter updates (`maxSubmitted` raise + payload CAS /
-/// rollback) with `read_semsurf_value` / `read_semsurf_value_mut` so readers observe either
-/// the prior consistent value or the fully committed update — never an intermediate torn
-/// `maxSubmitted` that could subsequently be rolled back. Also tracks split slots whose
-/// compensating `maxSubmitted` rollback CAS failed so later reads fail closed with
-/// `INVALID_STATE` instead of exposing an uncommitted provisional epoch.
+/// rollback) with `read_semsurf_value` / `read_semsurf_value_mut` via a monotonic seqlock
+/// (`seq`: even = idle, odd = write in progress) so readers observe either the prior consistent
+/// value or the fully committed update — never an intermediate torn `maxSubmitted` that could
+/// subsequently be rolled back. Also pre-reserves per-slot poison tracking entries before any
+/// provisional `maxSubmitted` write so failed rollbacks infallibly poison only the affected slot
+/// without ever disabling unrelated semaphore surfaces.
 struct InFlightSplitGuard {
-    active: core::sync::atomic::AtomicBool,
+    seq: core::sync::atomic::AtomicU64,
     sem_pages: core::sync::atomic::AtomicU64,
     max_pages: core::sync::atomic::AtomicU64,
     slot_off: core::sync::atomic::AtomicU64,
     prior_value: core::sync::atomic::AtomicU64,
     poisoned: [PoisonedSplitSlot; POISONED_SPLIT_SLOTS],
-    poisoned_overflow: core::sync::atomic::AtomicBool,
 }
 
 impl InFlightSplitGuard {
     const fn new() -> Self {
-        use core::sync::atomic::{AtomicBool, AtomicU64};
+        use core::sync::atomic::AtomicU64;
         Self {
-            active: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
             sem_pages: AtomicU64::new(0),
             max_pages: AtomicU64::new(0),
             slot_off: AtomicU64::new(0),
             prior_value: AtomicU64::new(0),
             poisoned: [const { PoisonedSplitSlot::new() }; POISONED_SPLIT_SLOTS],
-            poisoned_overflow: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn seq_load(&self) -> u64 {
+        self.seq.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    fn try_reserve_poison_slot(
+        &self,
+        sem_pages: memory::OsToken,
+        max_pages: memory::OsToken,
+        slot_off: u64,
+    ) -> Result<usize, NvStatus> {
+        use core::sync::atomic::Ordering;
+        if self.is_poisoned(sem_pages, max_pages, slot_off) {
+            return Err(status::INVALID_STATE);
+        }
+        for (idx, slot) in self.poisoned.iter().enumerate() {
+            if slot
+                .state
+                .compare_exchange(
+                    POISON_SLOT_FREE,
+                    POISON_SLOT_RESERVED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                slot.sem_pages.store(sem_pages, Ordering::Relaxed);
+                slot.max_pages.store(max_pages, Ordering::Relaxed);
+                slot.slot_off.store(slot_off, Ordering::Relaxed);
+                return Ok(idx);
+            }
+        }
+        Err(status::INSUFFICIENT_RESOURCES)
+    }
+
+    fn commit_poison_slot(&self, idx: usize) {
+        self.poisoned[idx]
+            .state
+            .store(POISON_SLOT_POISONED, core::sync::atomic::Ordering::Release);
+    }
+
+    fn release_poison_slot(&self, idx: usize) {
+        self.poisoned[idx]
+            .state
+            .store(POISON_SLOT_FREE, core::sync::atomic::Ordering::Release);
     }
 
     fn begin(
@@ -5056,56 +5154,43 @@ impl InFlightSplitGuard {
         max_pages: memory::OsToken,
         slot_off: u64,
         prior_value: u64,
+        poison_slot: Option<usize>,
     ) -> SplitGuardScope<'_> {
         use core::sync::atomic::Ordering;
         self.sem_pages.store(sem_pages, Ordering::Relaxed);
         self.max_pages.store(max_pages, Ordering::Relaxed);
         self.slot_off.store(slot_off, Ordering::Relaxed);
         self.prior_value.store(prior_value, Ordering::Relaxed);
-        self.active.store(true, Ordering::Release);
-        SplitGuardScope(self)
+        // Advance even -> odd before any provisional `maxSubmitted` write so concurrent
+        // readers that sampled `seq` before this point detect the sequence change.
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        SplitGuardScope {
+            guard: self,
+            poison_slot,
+        }
     }
 
-    fn matching(
+    fn matching_at_seq(
         &self,
+        seq1: u64,
         sem_pages: memory::OsToken,
         max_pages: memory::OsToken,
         slot_off: u64,
     ) -> Option<u64> {
         use core::sync::atomic::Ordering;
-        if !self.active.load(Ordering::Acquire) {
+        let s = self.sem_pages.load(Ordering::Relaxed);
+        let m = self.max_pages.load(Ordering::Relaxed);
+        let o = self.slot_off.load(Ordering::Relaxed);
+        let prior = self.prior_value.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.seq.load(Ordering::Acquire) != seq1 {
             return None;
         }
-        if self.sem_pages.load(Ordering::Relaxed) == sem_pages
-            && self.max_pages.load(Ordering::Relaxed) == max_pages
-            && self.slot_off.load(Ordering::Relaxed) == slot_off
-        {
-            Some(self.prior_value.load(Ordering::Relaxed))
+        if s == sem_pages && m == max_pages && o == slot_off {
+            Some(prior)
         } else {
             None
         }
-    }
-
-    fn mark_poisoned(&self, sem_pages: memory::OsToken, max_pages: memory::OsToken, slot_off: u64) {
-        use core::sync::atomic::Ordering;
-        for slot in &self.poisoned {
-            if slot.active.load(Ordering::Acquire)
-                && slot.max_pages.load(Ordering::Relaxed) == max_pages
-                && slot.slot_off.load(Ordering::Relaxed) == slot_off
-            {
-                return;
-            }
-        }
-        for slot in &self.poisoned {
-            if !slot.active.load(Ordering::Acquire) {
-                slot.sem_pages.store(sem_pages, Ordering::Relaxed);
-                slot.max_pages.store(max_pages, Ordering::Relaxed);
-                slot.slot_off.store(slot_off, Ordering::Relaxed);
-                slot.active.store(true, Ordering::Release);
-                return;
-            }
-        }
-        self.poisoned_overflow.store(true, Ordering::Release);
     }
 
     fn is_poisoned(
@@ -5115,11 +5200,8 @@ impl InFlightSplitGuard {
         slot_off: u64,
     ) -> bool {
         use core::sync::atomic::Ordering;
-        if self.poisoned_overflow.load(Ordering::Acquire) {
-            return true;
-        }
         for slot in &self.poisoned {
-            if slot.active.load(Ordering::Acquire)
+            if slot.state.load(Ordering::Acquire) == POISON_SLOT_POISONED
                 && slot.slot_off.load(Ordering::Relaxed) == slot_off
                 && (slot.max_pages.load(Ordering::Relaxed) == max_pages
                     || slot.sem_pages.load(Ordering::Relaxed) == sem_pages)
@@ -5133,11 +5215,16 @@ impl InFlightSplitGuard {
     fn clear_poisoned_pages(&self, pages: memory::OsToken) {
         use core::sync::atomic::Ordering;
         for slot in &self.poisoned {
-            if slot.active.load(Ordering::Acquire)
+            if slot.state.load(Ordering::Acquire) == POISON_SLOT_POISONED
                 && (slot.max_pages.load(Ordering::Relaxed) == pages
                     || slot.sem_pages.load(Ordering::Relaxed) == pages)
             {
-                slot.active.store(false, Ordering::Release);
+                let _ = slot.state.compare_exchange(
+                    POISON_SLOT_POISONED,
+                    POISON_SLOT_FREE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         }
     }
@@ -5145,13 +5232,11 @@ impl InFlightSplitGuard {
 
 /// Rolls back a provisional `maxSubmitted` raise (`orig_max -> desired`) after a failed split
 /// payload CAS. If rollback fails (leaving provisional `desired` potentially live in memory),
-/// poisons `(sem_pages, max_pages, slot_off)` before the in-flight guard drops so later reads
-/// fail with `INVALID_STATE` instead of exposing an uncommitted value.
-#[allow(clippy::too_many_arguments)]
+/// infallibly commits the pre-reserved poison slot before the in-flight guard drops so later
+/// reads of that slot fail closed with `INVALID_STATE` without affecting unrelated surfaces.
 fn rollback_split_max(
     os: &mut dyn OsMemory,
-    in_flight: &InFlightSplitGuard,
-    sem_pages: memory::OsToken,
+    guard: &mut SplitGuardScope<'_>,
     max_gpu: u32,
     max_pages: memory::OsToken,
     slot_off: u64,
@@ -5166,20 +5251,35 @@ fn rollback_split_max(
         Ok(prev) if prev >= desired || prev <= orig_max => {}
         // Rollback CAS failed (`Err(_)`) — meaning our provisional `desired` may still sit
         // in `maxSubmitted` — or returned an unexpected intermediate value in
-        // `(orig_max, desired)`. Poison the split slot so readers fail closed.
+        // `(orig_max, desired)`. Commit the reserved poison slot so readers fail closed.
         Ok(_) | Err(_) => {
-            in_flight.mark_poisoned(sem_pages, max_pages, slot_off);
+            guard.commit_poison();
         }
     }
 }
 
-struct SplitGuardScope<'a>(&'a InFlightSplitGuard);
+struct SplitGuardScope<'a> {
+    guard: &'a InFlightSplitGuard,
+    poison_slot: Option<usize>,
+}
+
+impl SplitGuardScope<'_> {
+    fn commit_poison(&mut self) {
+        if let Some(idx) = self.poison_slot.take() {
+            self.guard.commit_poison_slot(idx);
+        }
+    }
+}
 
 impl Drop for SplitGuardScope<'_> {
     fn drop(&mut self) {
-        self.0
-            .active
-            .store(false, core::sync::atomic::Ordering::Release);
+        if let Some(idx) = self.poison_slot.take() {
+            self.guard.release_poison_slot(idx);
+        }
+        // Advance odd -> even after commit, clean rollback, or poison publication.
+        self.guard
+            .seq
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -5230,10 +5330,13 @@ fn atomic_raise_split_32(
     }
     let mut checked_atomic = false;
     for _ in 0..64 {
-        let Some((cur_max, sem_lo)) =
-            read_split_consistent(os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off)
-        else {
-            return Err(status::INVALID_STATE);
+        let (cur_max, sem_lo) = match read_split_consistent(
+            in_flight, os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
+        ) {
+            Some(SplitReadResult::Consistent(m, lo)) => (m, lo),
+            Some(SplitReadResult::Poisoned) | Some(SplitReadResult::InFlightPrior(_)) | None => {
+                return Err(status::INVALID_STATE);
+            }
         };
         let live = reconstruct_split_64(cur_max, sem_lo);
         if live >= desired {
@@ -5246,8 +5349,17 @@ fn atomic_raise_split_32(
         }
         let orig_max = cur_max;
         let mut bumped_max = false;
-        let _guard = in_flight.begin(sem_pages, max_pages, slot_off, live);
-        if desired > cur_max {
+        let needs_max_bump = desired > cur_max;
+        // Pre-reserve a poison tracking slot before performing any provisional `maxSubmitted`
+        // write so a failed rollback can infallibly poison only this slot; reject upfront if
+        // all slots are occupied without modifying either word.
+        let poison_slot = if needs_max_bump {
+            Some(in_flight.try_reserve_poison_slot(sem_pages, max_pages, slot_off)?)
+        } else {
+            None
+        };
+        let mut guard = in_flight.begin(sem_pages, max_pages, slot_off, live, poison_slot);
+        if needs_max_bump {
             let observed = os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired)?;
             if observed == cur_max {
                 bumped_max = true;
@@ -5269,8 +5381,7 @@ fn atomic_raise_split_32(
                         GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off)
                     else {
                         rollback_split_max(
-                            os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max,
-                            desired,
+                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                         );
                         return Err(status::INVALID_STATE);
                     };
@@ -5287,8 +5398,7 @@ fn atomic_raise_split_32(
                     if observed_live >= desired {
                         if observed_live > desired {
                             rollback_split_max(
-                                os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max,
-                                desired,
+                                os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                             );
                         }
                         return Ok(false);
@@ -5298,8 +5408,7 @@ fn atomic_raise_split_32(
                 Err(err) => {
                     if bumped_max {
                         rollback_split_max(
-                            os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max,
-                            desired,
+                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                         );
                     }
                     return Err(err);
@@ -5311,7 +5420,7 @@ fn atomic_raise_split_32(
         }
         if bumped_max {
             rollback_split_max(
-                os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max, desired,
+                os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
             );
         }
         return Err(status::INVALID_STATE);
@@ -5379,10 +5488,13 @@ fn atomic_set_monotonic_split_32(
     }
     let mut checked_atomic = false;
     for _ in 0..64 {
-        let Some((cur_max, sem_lo)) =
-            read_split_consistent(os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off)
-        else {
-            return status::INVALID_STATE;
+        let (cur_max, sem_lo) = match read_split_consistent(
+            in_flight, os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
+        ) {
+            Some(SplitReadResult::Consistent(m, lo)) => (m, lo),
+            Some(SplitReadResult::Poisoned) | Some(SplitReadResult::InFlightPrior(_)) | None => {
+                return status::INVALID_STATE;
+            }
         };
         let live = reconstruct_split_64(cur_max, sem_lo);
         if desired < live {
@@ -5410,8 +5522,20 @@ fn atomic_set_monotonic_split_32(
         }
         let orig_max = cur_max;
         let mut bumped_max = false;
-        let _guard = in_flight.begin(sem_pages, max_pages, slot_off, live);
-        if desired > cur_max {
+        let needs_max_bump = desired > cur_max;
+        // Pre-reserve a poison tracking slot before performing any provisional `maxSubmitted`
+        // write so a failed rollback can infallibly poison only this slot; reject upfront if
+        // all slots are occupied without modifying either word.
+        let poison_slot = if needs_max_bump {
+            match in_flight.try_reserve_poison_slot(sem_pages, max_pages, slot_off) {
+                Ok(idx) => Some(idx),
+                Err(st) => return st,
+            }
+        } else {
+            None
+        };
+        let mut guard = in_flight.begin(sem_pages, max_pages, slot_off, live, poison_slot);
+        if needs_max_bump {
             match os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired) {
                 Ok(observed) if observed == cur_max => {
                     bumped_max = true;
@@ -5442,8 +5566,7 @@ fn atomic_set_monotonic_split_32(
                         GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off)
                     else {
                         rollback_split_max(
-                            os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max,
-                            desired,
+                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                         );
                         return status::INVALID_STATE;
                     };
@@ -5459,8 +5582,7 @@ fn atomic_set_monotonic_split_32(
                     };
                     if desired < observed_live {
                         rollback_split_max(
-                            os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max,
-                            desired,
+                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                         );
                         return status::INVALID_ARGUMENT;
                     }
@@ -5472,8 +5594,7 @@ fn atomic_set_monotonic_split_32(
                 Err(st) => {
                     if bumped_max {
                         rollback_split_max(
-                            os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max,
-                            desired,
+                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                         );
                     }
                     return if st == status::NOT_SUPPORTED {
@@ -5489,7 +5610,7 @@ fn atomic_set_monotonic_split_32(
         }
         if bumped_max {
             rollback_split_max(
-                os, in_flight, sem_pages, max_gpu, max_pages, slot_off, orig_max, desired,
+                os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
             );
         }
         return status::INVALID_STATE;
@@ -5709,13 +5830,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             for pin_handle in [0x8000_0000 | rec.id, 0x9000_0000 | rec.id] {
                 if let Some(mem) = self.memory.remove(0, pin_handle) {
                     if !self.memory.has_backing_ref(mem.gpu, mem.backing) {
-                        if let memory::Backing::System { pages, .. } = mem.backing {
-                            self.in_flight_split.clear_poisoned_pages(pages);
-                        }
+                        self.clear_poisoned_backing(mem.backing);
                         memory::release(&mem, os);
                     }
                 }
             }
+        }
+    }
+
+    /// Releases any poisoned split-counter tracking slots referencing `backing` once the last
+    /// reference to that system-memory backing is released.
+    pub fn clear_poisoned_backing(&self, backing: Backing) {
+        if let memory::Backing::System { pages, .. } = backing {
+            self.in_flight_split.clear_poisoned_pages(pages);
         }
     }
 
@@ -6039,15 +6166,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             pages
         };
-        if in_flight.is_poisoned(sem_pages, max_pages, off) {
-            return Err(status::INVALID_STATE);
+        match read_split_consistent_ref(in_flight, os, sem_pages, max_pages, off) {
+            Some(SplitReadResult::Consistent(max_sub, sem32)) => {
+                Ok(reconstruct_split_64(max_sub, sem32))
+            }
+            Some(SplitReadResult::InFlightPrior(prior)) => Ok(prior),
+            Some(SplitReadResult::Poisoned) | None => Err(status::INVALID_STATE),
         }
-        if let Some(prior) = in_flight.matching(sem_pages, max_pages, off) {
-            return Ok(prior);
-        }
-        let (max_sub, sem32) = read_split_consistent_ref(os, sem_pages, max_pages, off)
-            .ok_or(status::INVALID_STATE)?;
-        Ok(reconstruct_split_64(max_sub, sem32))
     }
 
     #[inline(never)]
@@ -6094,16 +6219,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             (max_mem.gpu, pages)
         };
-        if in_flight.is_poisoned(sem_pages, max_pages, off) {
-            return Err(status::INVALID_STATE);
+        match read_split_consistent(
+            in_flight,
+            os,
+            sem_mem.gpu,
+            sem_pages,
+            max_gpu,
+            max_pages,
+            off,
+        ) {
+            Some(SplitReadResult::Consistent(max_sub, sem32)) => {
+                Ok(reconstruct_split_64(max_sub, sem32))
+            }
+            Some(SplitReadResult::InFlightPrior(prior)) => Ok(prior),
+            Some(SplitReadResult::Poisoned) | None => Err(status::INVALID_STATE),
         }
-        if let Some(prior) = in_flight.matching(sem_pages, max_pages, off) {
-            return Ok(prior);
-        }
-        let (max_sub, sem32) =
-            read_split_consistent(os, sem_mem.gpu, sem_pages, max_gpu, max_pages, off)
-                .ok_or(status::INVALID_STATE)?;
-        Ok(reconstruct_split_64(max_sub, sem32))
     }
 
     /// Writes `val` to slot `index` of `rec` using the exact 580.178.04 `_semsurfSetValue`
@@ -9758,6 +9888,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     fn unpin_and_release_backing(&mut self, gpu: u32, size: u64, backing: Backing) {
         self.classes.memory.unpin_export(gpu, backing);
         if !self.classes.memory.has_backing_ref(gpu, backing) {
+            self.classes.clear_poisoned_backing(backing);
             self.async_scrub_video_backing(gpu, backing);
             self.classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {
@@ -11183,6 +11314,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .memory
                     .has_backing_ref(memory.gpu, memory.backing)
             {
+                self.classes.clear_poisoned_backing(memory.backing);
                 self.async_scrub_video_backing(memory.gpu, memory.backing);
                 self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
@@ -11232,6 +11364,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         {
             self.classes.memory.unpin_export(sem_gpu, sem_backing);
             if !self.classes.memory.has_backing_ref(sem_gpu, sem_backing) {
+                self.classes.clear_poisoned_backing(sem_backing);
                 self.classes.memory.release_video_scatter(sem_backing);
                 let tmp = memory::Object {
                     client: sem_client,
@@ -11247,6 +11380,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if let Some(max_backing) = max_backing {
                 self.classes.memory.unpin_export(max_gpu, max_backing);
                 if !self.classes.memory.has_backing_ref(max_gpu, max_backing) {
+                    self.classes.clear_poisoned_backing(max_backing);
                     self.classes.memory.release_video_scatter(max_backing);
                     let tmp = memory::Object {
                         client: sem_client,

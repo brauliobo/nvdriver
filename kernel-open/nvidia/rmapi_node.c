@@ -827,6 +827,11 @@ struct nv_rs_rmapi_alloc {
      * any new streaming DMA mapping that requires explicit sync / bounce buffering
      * is rejected so an accepted auto-update waiter cannot lose atomic CAS support. */
     u64 atomic_pin_count;
+    /* Number of published per-GPU DMA mappings popped from the registry and currently
+     * being unmapped outside `nv_rs_rmapi_alloc_lock` (e.g. during GPU hot-removal).
+     * While non-zero, atomic CAS / check / pin refuse this allocation so bare CPU
+     * `cmpxchg` cannot race a bounced SWIOTLB copy-back in `dma_unmap_*`. */
+    u32 pending_dma_unmaps;
     struct page *pages[];
 };
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
@@ -2296,20 +2301,42 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
     }
 }
 
+static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge);
+
 /* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
- * tears down the device's DMA context on removal. */
+ * tears down the device's DMA context on removal. Holds a live allocation
+ * reference and increments `alloc->pending_dma_unmaps` across the unlocked
+ * `dma_unmap_*` so neither bare CPU atomic CAS nor final alloc teardown can
+ * race a bounced SWIOTLB copy-back. */
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
     struct nv_rs_rmapi_dma_map *dm;
     if (!dev)
         return;
     for (;;) {
+        struct nv_rs_rmapi_alloc *alloc = NULL;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         dm = nv_rs_dma_reg_pop_for_dev(dev);
+        if (dm) {
+            alloc = nv_rs_alloc_reg_retain(dm->alloc_token);
+            if (alloc)
+                alloc->pending_dma_unmaps++;
+        }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (!dm)
             break;
         nv_rs_rmapi_dma_map_destroy(dm);
+        if (alloc) {
+            u64 charge = 0;
+            bool destroy;
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            if (alloc->pending_dma_unmaps > 0)
+                alloc->pending_dma_unmaps--;
+            destroy = nv_rs_alloc_reg_put_ptr(alloc, &charge);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (destroy)
+                nv_rs_rmapi_alloc_destroy(alloc, charge);
+        }
     }
 }
 
@@ -3300,10 +3327,11 @@ void nv_rs_rmapi_os_free_pages(u64 token)
     bool destroy;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
+    if (ptr && !destroy)
+        nv_rs_rmapi_alloc_unmap(ptr);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ptr)
         return;
-    nv_rs_rmapi_alloc_unmap(ptr);
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
@@ -3942,6 +3970,8 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (alloc->pending_dma_unmaps > 0) {
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
@@ -3979,6 +4009,8 @@ u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length)
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (alloc->pending_dma_unmaps > 0) {
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
@@ -4039,6 +4071,8 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 8 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (alloc->pending_dma_unmaps > 0) {
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
@@ -4086,6 +4120,8 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 4 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (alloc->pending_dma_unmaps > 0) {
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,

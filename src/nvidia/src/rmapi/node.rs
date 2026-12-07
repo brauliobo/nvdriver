@@ -4945,8 +4945,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .classes
                             .raise_semsurf_value(&rec, index, cur, new_val, os)
                         {
-                            return if st == status::NOT_SUPPORTED {
-                                status::NOT_SUPPORTED
+                            return if st == status::NOT_SUPPORTED
+                                || st == status::INSUFFICIENT_RESOURCES
+                            {
+                                st
                             } else {
                                 status::INVALID_STATE
                             };
@@ -5184,6 +5186,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
             if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                self.classes.clear_poisoned_backing(mem.backing);
                 self.classes.memory.release_video_scatter(mem.backing);
                 memory::release(&mem, os);
             }
@@ -5444,6 +5447,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(())
                     });
             }
+            classes.clear_poisoned_backing(backing);
             classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {
                 client: 0,
