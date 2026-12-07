@@ -2428,6 +2428,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if prep_st != status::OK {
             return Ok(prep_st);
         }
+        let result = self.map_prepared_video_scatter(os, engine, plan, kind, read_only, volatile);
+        engine.finish_space_map(plan.gpu, plan.space_pdb, result == Ok(status::OK));
+        result
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_prepared_video_scatter(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<NvStatus, NvStatus> {
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
@@ -2471,9 +2487,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return Ok(st);
                     }
                     if mapped_bytes == 0 && !failed_unconfirmed && failed_touched {
-                        return Err(
-                            self.retire_failed_touched_exact_remap(os, engine, plan, old, st)
-                        );
+                        let err = self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
+                        return Err(err);
                     }
                     // Failed exact remap that already touched PTEs: retire the FULL old/new span
                     // so untouched trailing extents (e.g. extent 2 of 3) are never orphaned and

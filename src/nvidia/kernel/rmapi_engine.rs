@@ -5,7 +5,7 @@
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
-use crate::kernel_vec::KernelVec;
+use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
@@ -277,6 +277,7 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
+const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -313,6 +314,131 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
+/// Headroom reserved above `vram_floor` for explicit-PDB page-table allocations so they
+/// cannot starve channel instance blocks, runlists, or GR context buffers.
+const PT_RESERVE_BYTES: u64 = 0x100_0000;
+
+/// Sentinel index indicating a link or PTE has no newly created parent/leaf entry in the
+/// active `created_links` journal.
+const NO_CREATED_LINK: u32 = u32::MAX;
+
+/// One newly published parent->child page-table link created during a preflight walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreatedPtLink {
+    pub parent_entry_phys: u64,
+    pub child_phys: u64,
+    pub child_bytes: u64,
+    /// Index of the newly created parent table in the same `created_links` journal,
+    /// or `NO_CREATED_LINK` when the parent table pre-existed this transaction.
+    pub parent_link_idx: u32,
+    pub parent_cleared: bool,
+    pub retain: bool,
+    /// True when this link cannot be detached immediately ONLY because a child link was
+    /// quarantined (not because of genuine populated/sparse content). Ancestors with
+    /// `deferred_by_child && !retain` are queued into `unresolved_pt_detaches` so retry
+    /// re-scans and reclaims them once their pending children resolve.
+    pub deferred_by_child: bool,
+    pub is_leaf: bool,
+    pub detach_started: bool,
+    /// True when `unmap_in_pdb_checked(..., restore_sparse = true)` wrote `SPARSE_PTE` into
+    /// this prepared 4 KiB leaf and confirmed both bus flush and `ALL_VA | ALL_PDB` TLB
+    /// invalidation before `abort_prepared_map_links()` ran. Transferred to any matching
+    /// `UnresolvedPtDetach` created on abort so teardown can freshly verify only `0`/`SPARSE_PTE`.
+    pub sparse_adopted: bool,
+    /// In-place scratch bit set when `unmap_in_pdb_checked(..., restore_sparse = true)` writes
+    /// `SPARSE_PTE` into this prepared 4 KiB leaf; promoted to `sparse_adopted = true` only
+    /// once `on_full_invalidation_confirmed()` runs.
+    pub sparse_adopt_pending: bool,
+}
+
+/// One journaled leaf PTE entry recorded before overwriting it during a map transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JournaledPte {
+    pte_addr: u64,
+    va: u64,
+    prev: u64,
+    /// Index of the newly created 4 KiB leaf link in `created_links` owning `pte_addr`,
+    /// or `NO_CREATED_LINK` when the leaf table pre-existed this transaction.
+    created_leaf_idx: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FailedPteRestore {
+    pdb: u64,
+    va: u64,
+    pte_addr: u64,
+}
+
+/// Tracks the most recently visited `(table_phys, created_link_idx)` at PDE2, PDE1, and PDE0
+/// during a monotonic VA walk so newly created child links record their `parent_link_idx` in O(1).
+#[derive(Clone, Copy)]
+struct CreatedAncestorTracker {
+    levels: [Option<(u64, u32)>; 3],
+}
+
+impl CreatedAncestorTracker {
+    const fn new() -> Self {
+        Self { levels: [None; 3] }
+    }
+
+    fn record_or_lookup(&mut self, level: usize, table_phys: u64, created_idx: Option<u32>) -> u32 {
+        if let Some(idx) = created_idx {
+            self.levels[level] = Some((table_phys, idx));
+            for slot in &mut self.levels[level + 1..] {
+                *slot = None;
+            }
+            idx
+        } else if let Some((prev_phys, prev_idx)) = self.levels[level] {
+            if prev_phys == table_phys {
+                prev_idx
+            } else {
+                self.levels[level] = Some((table_phys, NO_CREATED_LINK));
+                for slot in &mut self.levels[level + 1..] {
+                    *slot = None;
+                }
+                NO_CREATED_LINK
+            }
+        } else {
+            self.levels[level] = Some((table_phys, NO_CREATED_LINK));
+            NO_CREATED_LINK
+        }
+    }
+}
+
+/// One page-table detach whose parent clear or subsequent TLB invalidation could not be
+/// confirmed. Kept quarantined (never returned to `free_pt_4k`/`free_pt_8k`) until a later
+/// retry confirms parent clear + bus flush + TLB invalidation, or engine teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnresolvedPtDetach {
+    pub pde3: u64,
+    pub parent_entry_phys: u64,
+    pub child_phys: u64,
+    pub child_bytes: u64,
+    pub parent_cleared: bool,
+    /// True if a detach write to `parent_entry_phys` may have already been issued for this
+    /// record. When false (and `!owns_child_alloc`), retry only detaches if the parent still
+    /// points to `child_phys` and the child table is verified all-zero; if the slot no longer
+    /// points to `child_phys`, retry retires the record without double-freeing `child_phys`.
+    pub detach_started: bool,
+    /// True when this quarantine record still holds exclusive allocation ownership of
+    /// `child_phys` (e.g., a newly allocated page whose initial publication write failed
+    /// before storing and whose rollback detach could not select the PRAMIN window). When
+    /// `parent_entry_phys` no longer references `child_phys`, retry confirms bus flush +
+    /// TLB invalidation and recycles `child_phys` instead of dropping the record.
+    pub owns_child_alloc: bool,
+    /// True when `unmap_in_pdb_checked(..., restore_sparse = true)` observed the matching
+    /// still-linked 4 KiB leaf (`!parent_cleared`), wrote `SPARSE_PTE` into it, AND confirmed
+    /// both bus flush and TLB invalidation (independently of whether a prior failed reclaim set
+    /// `detach_started`). Kept linked during active runtime to preserve sparse faults; during
+    /// `deactivate()`, if every entry in the leaf is freshly verified to be `0` or `SPARSE_PTE`
+    /// (no live non-sparse mappings), teardown detaches the parent slot, confirms bus flush +
+    /// TLB invalidation, and reclaims the leaf cleanly.
+    pub sparse_adopted: bool,
+    /// In-place scratch bit used during `unmap_in_pdb_checked(..., restore_sparse = true)` so
+    /// candidate tracking never allocates or drops entries under memory pressure. Promoted to
+    /// `sparse_adopted = true` only after both bus flush and TLB invalidation succeed.
+    pub sparse_adopt_pending: bool,
+}
 
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
 #[derive(Clone, Copy)]
@@ -528,9 +654,43 @@ pub struct LiveEngine {
     pub fan_policy: FanPolicyState,
     pub last_pmu_rpc: [u8; 16],
     pub last_throttle: ThermalThrottleLevel,
+    /// Reclaimed 4 KiB page-table pages from `unmap_in_pdb_checked` or failed preflights
+    /// ready for reuse by `walk_or_alloc_v2_pte4k_checked`.
+    pub free_pt_4k: KernelVec<u64>,
+    /// Reclaimed 8 KiB (`PDE0`) page-table pages from failed preflights ready for reuse by
+    /// `walk_or_alloc_v2_pte4k_checked`.
+    pub free_pt_8k: KernelVec<u64>,
+    /// All 4 KiB page-table pages allocated by this engine's `alloc_vram_pt_tracked(0x1000, ...)`
+    /// so `unmap_in_pdb_checked` only reclaims engine-owned leaf tables (never externally owned
+    /// UVM tables).
+    pub owned_pt_4k: KernelVec<u64>,
+    /// Quarantined page-table detaches whose parent clear or TLB invalidation could not be
+    /// confirmed; retried on subsequent map/unmap/prepare operations and teardown.
+    pub unresolved_pt_detaches: KernelVec<UnresolvedPtDetach>,
+    /// Page directory and newly linked page tables owned by an in-flight scatter-map
+    /// preparation (`prepare_space_map` .. `finish_space_map`), unwound on abort so failed
+    /// scatter maps never leak linked tables.
+    pub prepared_map_pdb: u64,
+    pub prepared_map_links: KernelVec<CreatedPtLink>,
+    /// True when `unmap_in_pdb_checked` mutated PTEs and failed to confirm the subsequent
+    /// bus flush or MMU TLB invalidation. Cleared once a later `unmap_in_pdb_checked` or
+    /// `deactivate()` confirms a checked bus flush + full (`ALL_VA | ALL_PDB`) TLB invalidation.
+    pub pending_unmap_invalidation: bool,
+    pub pending_unmap_invalidation_pdb: u64,
+    failed_pte_restores: KernelVec<FailedPteRestore>,
+    /// True when `deactivate()` could not drain `unresolved_pt_detaches` (or left an active
+    /// prepared-map journal un-aborted or an unconfirmed explicit-PDB unmap invalidation).
+    /// Retained across deactivation so the runtime owner can inspect teardown status and so
+    /// subsequent `activate()` / `activate_legacy()` refuses to reset and reuse the VRAM
+    /// allocation window after unconfirmed teardown.
+    pub pt_quiescence_unconfirmed: bool,
 }
 
 impl LiveEngine {
+    pub const fn uses_mmu_v2(&self) -> bool {
+        !self.arch_mode.is_maxwell()
+    }
+
     pub const fn new() -> Self {
         Self {
             active: false,
@@ -598,6 +758,16 @@ impl LiveEngine {
             fan_policy: FanPolicyState::passive_board(),
             last_pmu_rpc: [0; 16],
             last_throttle: ThermalThrottleLevel::Nominal,
+            free_pt_4k: KernelVec::new(),
+            free_pt_8k: KernelVec::new(),
+            owned_pt_4k: KernelVec::new(),
+            unresolved_pt_detaches: KernelVec::new(),
+            prepared_map_pdb: 0,
+            prepared_map_links: KernelVec::new(),
+            pending_unmap_invalidation: false,
+            pending_unmap_invalidation_pdb: 0,
+            failed_pte_restores: KernelVec::new(),
+            pt_quiescence_unconfirmed: false,
         }
     }
 
@@ -624,13 +794,34 @@ impl LiveEngine {
             .map(|t| t.runlist)
     }
 
-    pub fn clear_and_free(&mut self) {
-        self.tsg_gr_ctxs.clear_and_free();
+    pub const fn pt_quiescence_unconfirmed(&self) -> bool {
+        self.pt_quiescence_unconfirmed
+    }
+
+    fn clear_runtime_vecs_preserving_unconfirmed(&mut self, clear_gr_state: bool) {
+        if clear_gr_state {
+            self.tsg_gr_ctxs.clear_and_free();
+        }
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.free_pt_4k.clear_and_free();
+        self.free_pt_8k.clear_and_free();
+        self.owned_pt_4k.clear_and_free();
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
+    }
+
+    pub fn clear_and_free(&mut self) {
+        self.clear_runtime_vecs_preserving_unconfirmed(true);
+        self.unresolved_pt_detaches.clear_and_free();
+        self.prepared_map_links.clear_and_free();
+        self.prepared_map_pdb = 0;
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
+        self.failed_pte_restores.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -853,6 +1044,10 @@ impl LiveEngine {
     }
 
     fn rd32(&self, offset: u64) -> u32 {
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_read32(self.pci, offset) {
+            return res.unwrap_or(u32::MAX);
+        }
         let mut val = 0u32;
         if !self.pci.is_null() {
             unsafe {
@@ -863,6 +1058,10 @@ impl LiveEngine {
     }
 
     fn wr32(&self, offset: u64, val: u32) {
+        #[cfg(test)]
+        if tests::mock_pci_write32(self.pci, offset, val).is_some() {
+            return;
+        }
         if !self.pci.is_null() {
             unsafe {
                 let _ = nv_rs_pci_write32(self.pci, offset, val);
@@ -874,6 +1073,10 @@ impl LiveEngine {
         if self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_read32(self.pci, offset) {
+            return res;
+        }
         let mut val = 0u32;
         if unsafe { nv_rs_pci_read32(self.pci, offset, &mut val) } != 0 {
             return Err(status::INVALID_STATE);
@@ -884,6 +1087,10 @@ impl LiveEngine {
     fn pci_write32_checked(&self, offset: u64, val: u32) -> Result<(), NvStatus> {
         if self.pci.is_null() {
             return Err(status::INVALID_STATE);
+        }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_write32(self.pci, offset, val) {
+            return res;
         }
         if unsafe { nv_rs_pci_write32(self.pci, offset, val) } != 0 {
             return Err(status::INVALID_STATE);
@@ -911,6 +1118,15 @@ impl LiveEngine {
         let val = res?;
         restore?;
         Ok(val)
+    }
+
+    /// Returns true if either 32-bit half of an MMU v2 PDE/PTE read via `pramin_read64_checked`
+    /// is all-ones (`0xFFFF_FFFF`), indicating a full or half-failed PCIe/MMIO read sentinel.
+    /// Legitimate MMU v2 PDEs, PTEs, and `SPARSE_PTE` always leave reserved bits zero in both
+    /// 32-bit halves (low bits `[7,5,4]` / PDE bits `[7:3,0]`; high bits `[55:54]`).
+    #[inline]
+    fn mmu_entry_half_all_ones(val: u64) -> bool {
+        (val as u32) == u32::MAX || ((val >> 32) as u32) == u32::MAX
     }
 
     fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
@@ -1295,92 +1511,1049 @@ impl LiveEngine {
         Some(())
     }
 
-    /// Lazily allocates the GV100 MMU v2 `PDE3` root page directory for the RM-managed
-    /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
+    /// Lazily allocates the root page directory for the RM-managed default VA space:
+    /// - Maxwell (`GM107`–`GM206`): 16 KiB MMU v1 2-level PDE table (`mmu_v1`).
+    /// - Pascal+ (`GP100`+ / `GV100`): 4 KiB MMU v2 `PDE3` root table.
     #[inline(never)]
     pub fn ensure_rm_default_pdb(&mut self) -> Option<u64> {
         if !self.active || self.pci.is_null() {
             return None;
         }
         if self.rm_default_pdb == 0 {
+            let root_bytes = if self.arch_mode.is_maxwell() {
+                0x4000
+            } else {
+                0x1000
+            };
             let saved_cursor = self.vram_cursor;
-            let pde3 = self.alloc_vram(0x1000, 0x1000)?;
-            if self.pramin_zero_checked(pde3, 0x1000).is_err() || self.flush_bus_checked().is_err()
+            let root = self.alloc_vram(root_bytes, 0x1000)?;
+            if self.pramin_zero_checked(root, root_bytes).is_err()
+                || self.flush_bus_checked().is_err()
             {
                 self.vram_cursor = saved_cursor;
                 return None;
             }
-            self.rm_default_pdb = pde3;
+            self.rm_default_pdb = root;
         }
         Some(self.rm_default_pdb)
     }
 
-    /// Walks (allocating intermediate tables in VRAM as needed) the 5-level GV100 MMU v2
-    /// page table from `pde3` to the 4 KiB PTE table covering `va`, propagating PCI/PRAMIN errors.
-    #[inline(never)]
-    fn walk_or_alloc_v2_pte4k_checked(&mut self, pde3: u64, va: u64) -> Result<u64, NvStatus> {
-        let mut read_or_alloc = |entry_addr: u64, bytes: u64| -> Result<u64, NvStatus> {
-            let existing = self.pramin_read64_checked(entry_addr)?;
-            if existing == u64::MAX {
-                return Err(status::INVALID_STATE);
-            }
-            if (existing & 0x3) == 2 {
-                Ok((existing >> 8) << 12)
-            } else {
-                let saved_cursor = self.vram_cursor;
-                let page = self.alloc_vram(bytes, 0x1000).ok_or(status::NO_MEMORY)?;
-                if let Err(st) = self.pramin_zero_checked(page, bytes) {
-                    self.vram_cursor = saved_cursor;
-                    return Err(st);
+    fn is_default_pdb(&self, pde3: u64) -> bool {
+        self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb
+    }
+
+    fn pt_floor(&self, is_default_root: bool) -> u64 {
+        if is_default_root {
+            self.vram_floor
+        } else {
+            self.vram_floor.saturating_add(PT_RESERVE_BYTES)
+        }
+    }
+
+    fn alloc_vram_pt_tracked(&mut self, bytes: u64, is_default_root: bool) -> Option<(u64, bool)> {
+        match bytes {
+            0x1000 => {
+                if let Some(reused) = self.free_pt_4k.pop() {
+                    return Some((reused, true));
                 }
-                // Once the parent PDE write may have stored, retain the child page unless
-                // retirement is confirmed (do not roll back `vram_cursor`).
-                if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)
+                if !self
+                    .owned_pt_4k
+                    .reserve_total(self.owned_pt_4k.len().saturating_add(1))
                 {
-                    if !may_have_stored {
-                        self.vram_cursor = saved_cursor;
-                    }
-                    return Err(st);
+                    return None;
                 }
-                Ok(page)
             }
-        };
-        let i3 = (va >> 47) & 0x3;
-        let pde2 = read_or_alloc(pde3 + i3 * 8, 0x1000)?;
-        let i2 = (va >> 38) & 0x1ff;
-        let pde1 = read_or_alloc(pde2 + i2 * 8, 0x1000)?;
-        let i1 = (va >> 29) & 0x1ff;
-        let pde0 = read_or_alloc(pde1 + i1 * 8, 0x2000)?;
-        let i0 = (va >> 21) & 0xff;
-        read_or_alloc(pde0 + i0 * 16 + 8, 0x1000)
+            0x2000 => {
+                if let Some(reused) = self.free_pt_8k.pop() {
+                    return Some((reused, true));
+                }
+            }
+            _ => {}
+        }
+        // Keep up to 16 MiB headroom above `vram_floor` for explicit-PDB page tables so they
+        // cannot starve channel instance blocks, runlists, or GR context buffers, while letting
+        // the RM default root allocate down to `vram_floor` (exact parity with the base allocator
+        // on clamped Pascal GPUs such as GP100 with `vram_limit_mb=128`, where the arena is 12 MiB).
+        let next = self.vram_cursor.checked_sub(bytes)? & !0xfff;
+        if next < self.pt_floor(is_default_root) {
+            return None;
+        }
+        self.vram_cursor = next;
+        if bytes == 0x1000 {
+            let _ = self.owned_pt_4k.push(next);
+        }
+        Some((next, false))
+    }
+
+    #[cfg(test)]
+    fn alloc_vram_pt(&mut self, bytes: u64) -> Option<u64> {
+        self.alloc_vram_pt_tracked(bytes, false)
+            .map(|(page, _)| page)
+    }
+
+    #[cfg(test)]
+    fn alloc_vram_pt_for_root(&mut self, bytes: u64, is_default_root: bool) -> Option<u64> {
+        self.alloc_vram_pt_tracked(bytes, is_default_root)
+            .map(|(page, _)| page)
     }
 
     #[inline(never)]
-    fn rollback_default_map_prefix(
+    fn reclaim_invalidated_pt(&mut self, child_phys: u64, child_bytes: u64) -> bool {
+        let pool = match child_bytes {
+            0x1000 => &mut self.free_pt_4k,
+            0x2000 => &mut self.free_pt_8k,
+            _ => return false,
+        };
+        if !pool.as_slice().contains(&child_phys) && pool.push(child_phys).is_none() {
+            return false;
+        }
+        let range = child_phys..child_phys + child_bytes;
+        self.failed_pte_restores
+            .retain_unordered(|restore| !range.contains(&restore.pte_addr));
+        true
+    }
+
+    /// Retires any matching quarantine record once ownership of releasing `child_phys`
+    /// has been confirmed (after parent detachment + bus flush + TLB invalidation) and
+    /// BEFORE `child_phys` is returned to `free_pt_4k` / `free_pt_8k`.
+    #[inline(never)]
+    fn retire_unresolved_pt_detach(&mut self, pde3: u64, parent_entry_phys: u64, child_phys: u64) {
+        self.unresolved_pt_detaches.retain(|entry| {
+            !(entry.pde3 == pde3
+                && entry.parent_entry_phys == parent_entry_phys
+                && entry.child_phys == child_phys)
+        });
+    }
+
+    fn table_has_quarantined_child(&self, table_phys: u64, table_bytes: u64) -> bool {
+        let table_end = table_phys.saturating_add(table_bytes);
+        self.unresolved_pt_detaches.as_slice().iter().any(|entry| {
+            !entry.parent_cleared
+                && entry.parent_entry_phys >= table_phys
+                && entry.parent_entry_phys < table_end
+        })
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_unresolved_pt_detach_with_sparse(
         &mut self,
-        va_base: u64,
-        written_pages: u64,
-        restore_sparse: bool,
+        pde3: u64,
+        parent_entry_phys: u64,
+        child_phys: u64,
+        child_bytes: u64,
+        parent_cleared: bool,
+        detach_started: bool,
+        owns_child_alloc: bool,
+        sparse_adopted: bool,
+        sparse_adopt_pending: bool,
     ) {
-        if written_pages == 0 {
+        let can_carry_sparse = child_bytes == 0x1000 && !parent_cleared;
+        let next_adopted = can_carry_sparse && sparse_adopted;
+        let next_pending = can_carry_sparse && !next_adopted && sparse_adopt_pending;
+        for existing in self.unresolved_pt_detaches.iter_mut() {
+            if existing.pde3 == pde3
+                && existing.parent_entry_phys == parent_entry_phys
+                && existing.child_phys == child_phys
+            {
+                existing.parent_cleared = existing.parent_cleared && parent_cleared;
+                existing.detach_started = existing.detach_started || detach_started;
+                existing.owns_child_alloc = existing.owns_child_alloc || owns_child_alloc;
+                if existing.child_bytes == 0x1000 && !existing.parent_cleared {
+                    existing.sparse_adopted = existing.sparse_adopted || next_adopted;
+                    existing.sparse_adopt_pending =
+                        !existing.sparse_adopted && (existing.sparse_adopt_pending || next_pending);
+                } else {
+                    existing.sparse_adopted = false;
+                    existing.sparse_adopt_pending = false;
+                }
+                return;
+            }
+        }
+        let _ = self.unresolved_pt_detaches.push(UnresolvedPtDetach {
+            pde3,
+            parent_entry_phys,
+            child_phys,
+            child_bytes,
+            parent_cleared,
+            detach_started,
+            owns_child_alloc,
+            sparse_adopted: next_adopted,
+            sparse_adopt_pending: next_pending,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_unresolved_pt_detach(
+        &mut self,
+        pde3: u64,
+        parent_entry_phys: u64,
+        child_phys: u64,
+        child_bytes: u64,
+        parent_cleared: bool,
+        detach_started: bool,
+        owns_child_alloc: bool,
+    ) {
+        self.record_unresolved_pt_detach_with_sparse(
+            pde3,
+            parent_entry_phys,
+            child_phys,
+            child_bytes,
+            parent_cleared,
+            detach_started,
+            owns_child_alloc,
+            false,
+            false,
+        );
+    }
+
+    /// Unwinds newly created parent->child page-table links (skipping any marked `retain`)
+    /// in reverse creation order (child-most first), flushes the bus and invalidates the MMU
+    /// TLB for `pde3`, and returns detached pages to `free_pt_4k` / `free_pt_8k` only when
+    /// every non-retained parent clear and invalidation succeeds. Unconfirmed detaches (and
+    /// any ancestors deferred behind a failed child clear) are quarantined in
+    /// `unresolved_pt_detaches` (for which capacity was pre-reserved) with
+    /// `owns_child_alloc = true`.
+    #[inline(never)]
+    fn retire_created_pt_links(&mut self, pde3: u64, created_links: &mut KernelVec<CreatedPtLink>) {
+        if !created_links.as_slice().iter().any(|link| !link.retain) {
             return;
         }
-        self.last_map_touched_ptes = true;
-        if self.unmap_rm_default_vram_checked(va_base, written_pages * 0x1000, restore_sparse)
-            != status::OK
+        let mut all_cleared = true;
+        let link_count = created_links.len();
+        for idx in (0..link_count).rev() {
+            let link = created_links.as_slice()[idx];
+            if link.retain {
+                continue;
+            }
+            if link.deferred_by_child {
+                if link.parent_link_idx != NO_CREATED_LINK {
+                    if let Some(parent) = created_links
+                        .as_mut_slice()
+                        .get_mut(link.parent_link_idx as usize)
+                    {
+                        parent.deferred_by_child = true;
+                    }
+                }
+                all_cleared = false;
+                continue;
+            }
+            match self.pramin_write64_checked(link.parent_entry_phys, 0) {
+                Ok(()) => {
+                    let slot = &mut created_links.as_mut_slice()[idx];
+                    slot.parent_cleared = true;
+                    slot.detach_started = true;
+                }
+                Err((_, may_have_stored)) => {
+                    let slice = created_links.as_mut_slice();
+                    slice[idx].detach_started = may_have_stored;
+                    if link.parent_link_idx != NO_CREATED_LINK {
+                        if let Some(parent) = slice.get_mut(link.parent_link_idx as usize) {
+                            parent.deferred_by_child = true;
+                        }
+                    }
+                    all_cleared = false;
+                }
+            }
+        }
+        let invalidated = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        let retired = all_cleared && invalidated;
+        if retired {
+            let mut need_4k = 0usize;
+            let mut need_8k = 0usize;
+            for link in created_links.as_slice() {
+                if link.retain {
+                    continue;
+                }
+                match link.child_bytes {
+                    0x1000 => need_4k = need_4k.saturating_add(1),
+                    0x2000 => need_8k = need_8k.saturating_add(1),
+                    _ => {}
+                }
+            }
+            let cap_4k = self
+                .free_pt_4k
+                .reserve_total(self.free_pt_4k.len().saturating_add(need_4k));
+            let cap_8k = self
+                .free_pt_8k
+                .reserve_total(self.free_pt_8k.len().saturating_add(need_8k));
+            if cap_4k && cap_8k {
+                while let Some(link) = created_links.pop() {
+                    if link.retain {
+                        continue;
+                    }
+                    self.retire_unresolved_pt_detach(pde3, link.parent_entry_phys, link.child_phys);
+                    if !self.reclaim_invalidated_pt(link.child_phys, link.child_bytes) {
+                        self.record_unresolved_pt_detach(
+                            pde3,
+                            link.parent_entry_phys,
+                            link.child_phys,
+                            link.child_bytes,
+                            link.parent_cleared,
+                            link.detach_started,
+                            true,
+                        );
+                    }
+                }
+                self.on_full_invalidation_confirmed();
+                return;
+            }
+        }
+        // Quarantine in child-most-first order for later retry or teardown, preserving exclusive
+        // child allocation ownership for links created by this failed transaction.
+        while let Some(link) = created_links.pop() {
+            if link.retain {
+                continue;
+            }
+            self.record_unresolved_pt_detach(
+                pde3,
+                link.parent_entry_phys,
+                link.child_phys,
+                link.child_bytes,
+                link.parent_cleared,
+                link.detach_started,
+                true,
+            );
+        }
+        if invalidated {
+            self.on_full_invalidation_confirmed();
+        }
+    }
+
+    /// Retries quarantined page-table detaches for `target_pde3`, reclaiming empty pages into
+    /// `free_pt_4k` / `free_pt_8k` only once parent detachment + bus flush + TLB invalidation
+    /// are confirmed. Still-linked tables that verify non-zero remain tracked in
+    /// `unresolved_pt_detaches` (and keep `pt_quiescence_unconfirmed` latched across teardown)
+    /// until their live/failed-rollback entries are unmapped.
+    #[inline(never)]
+    fn retry_unresolved_pt_detaches_for_pdb(&mut self, target_pde3: u64) {
+        let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(target_pde3, false);
+    }
+
+    #[inline(never)]
+    fn retry_unresolved_pt_detaches_for_pdb_impl(
+        &mut self,
+        target_pde3: u64,
+        allow_sparse_teardown: bool,
+    ) -> (bool, usize) {
+        if self.unresolved_pt_detaches.is_empty()
+            || !self.active
+            || self.pci.is_null()
+            || target_pde3 == 0
         {
+            return (false, 0);
+        }
+        let mut remaining = AutoKernelVec::<UnresolvedPtDetach>::new();
+        let mut ready = AutoKernelVec::<UnresolvedPtDetach>::new();
+        let mut any_full_invalidation = false;
+        let mut total_promoted = 0usize;
+        // Up to 5 passes (one per MMU v2 hierarchy level) so ancestors deferred behind an
+        // out-of-order pending child resolve once their children finish in an earlier pass.
+        for _pass in 0..5 {
+            if !self
+                .unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == target_pde3)
+            {
+                return (any_full_invalidation, total_promoted);
+            }
+            let total = self.unresolved_pt_detaches.len();
+            remaining.0.clear_len();
+            ready.0.clear_len();
+            if !remaining.0.reserve_total(total) || !ready.0.reserve_total(total) {
+                return (any_full_invalidation, total_promoted);
+            }
+            let mut io_failed = false;
+            let mut need_4k = 0usize;
+            let mut need_8k = 0usize;
+            for cur_idx in 0..total {
+                let mut entry = self.unresolved_pt_detaches.as_slice()[cur_idx];
+                if entry.pde3 != target_pde3 || io_failed {
+                    let _ = remaining.0.push(entry);
+                    continue;
+                }
+                let entry_end = entry.child_phys.saturating_add(entry.child_bytes);
+                let has_pending_child = remaining
+                    .0
+                    .as_slice()
+                    .iter()
+                    .chain(self.unresolved_pt_detaches.as_slice()[cur_idx + 1..].iter())
+                    .any(|other| {
+                        !other.parent_cleared
+                            && other.parent_entry_phys >= entry.child_phys
+                            && other.parent_entry_phys < entry_end
+                    });
+                if has_pending_child {
+                    let _ = remaining.0.push(entry);
+                    continue;
+                }
+                if !entry.parent_cleared {
+                    let existing = match self.pramin_read64_checked(entry.parent_entry_phys) {
+                        Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                        _ => {
+                            io_failed = true;
+                            let _ = remaining.0.push(entry);
+                            continue;
+                        }
+                    };
+                    let expected = ((entry.child_phys >> 12) << 8) | 2;
+                    if existing == expected {
+                        if !allow_sparse_teardown
+                            && self.table_has_failed_pte_restore(
+                                target_pde3, entry.child_phys, entry.child_bytes,
+                            )
+                        {
+                            let _ = remaining.0.push(entry);
+                            continue;
+                        }
+                        let table_reclaimable = if allow_sparse_teardown
+                            && entry.sparse_adopted
+                            && entry.child_bytes == 0x1000
+                        {
+                            self.table_all_zero_or_sparse_checked(
+                                entry.child_phys,
+                                entry.child_bytes,
+                            )
+                        } else {
+                            self.table_all_zero_checked(entry.child_phys, entry.child_bytes)
+                        };
+                        match table_reclaimable {
+                            Ok(true) => {
+                                match self.pramin_write64_checked(entry.parent_entry_phys, 0) {
+                                    Ok(()) => {
+                                        entry.parent_cleared = true;
+                                        entry.detach_started = true;
+                                    }
+                                    Err((_, may_have_stored)) => {
+                                        if may_have_stored {
+                                            entry.detach_started = true;
+                                        }
+                                        io_failed = true;
+                                        let _ = remaining.0.push(entry);
+                                        continue;
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                // Table still holds nonzero entries (e.g. failed-rollback PTEs
+                                // or an adopted live mapping): keep the record tracked until
+                                // unmapped so teardown never reports clean while a linked page
+                                // table still points into this VRAM window.
+                                let _ = remaining.0.push(entry);
+                                continue;
+                            }
+                            Err(_) => {
+                                io_failed = true;
+                                let _ = remaining.0.push(entry);
+                                continue;
+                            }
+                        }
+                    } else if !entry.detach_started && !entry.owns_child_alloc {
+                        // Abort failed to read the parent slot before any detach write was
+                        // attempted (and this record does not carry exclusive allocation
+                        // ownership), and the slot no longer points to `child_phys` (already
+                        // reclaimed by prefix rollback/unmap or replaced). Retire the record
+                        // without double-freeing.
+                        continue;
+                    } else {
+                        entry.parent_cleared = true;
+                    }
+                }
+                match entry.child_bytes {
+                    0x1000 => need_4k = need_4k.saturating_add(1),
+                    0x2000 => need_8k = need_8k.saturating_add(1),
+                    _ => {}
+                }
+                let _ = ready.0.push(entry);
+            }
+            let can_reclaim = !ready.0.is_empty()
+                && self
+                    .free_pt_4k
+                    .reserve_total(self.free_pt_4k.len().saturating_add(need_4k))
+                && self
+                    .free_pt_8k
+                    .reserve_total(self.free_pt_8k.len().saturating_add(need_8k))
+                && self.flush_bus_checked().is_ok()
+                && self.flush_tlb_checked(target_pde3).is_ok();
+            if can_reclaim {
+                for &entry in ready.0.as_slice() {
+                    if !self.reclaim_invalidated_pt(entry.child_phys, entry.child_bytes) {
+                        let _ = remaining.0.push(entry);
+                    }
+                }
+            }
+            self.unresolved_pt_detaches.clear_len();
+            if !can_reclaim {
+                for &entry in ready.0.as_slice() {
+                    let _ = self.unresolved_pt_detaches.push(entry);
+                }
+            }
+            for &entry in remaining.0.as_slice() {
+                let _ = self.unresolved_pt_detaches.push(entry);
+            }
+            let mut promoted = 0usize;
+            if can_reclaim {
+                any_full_invalidation = true;
+                promoted = self.on_full_invalidation_confirmed();
+                total_promoted = total_promoted.saturating_add(promoted);
+            }
+            if io_failed
+                || (self.unresolved_pt_detaches.len() >= total
+                    && !(allow_sparse_teardown && promoted > 0))
+            {
+                break;
+            }
+        }
+        (any_full_invalidation, total_promoted)
+    }
+
+    /// Walks (allocating intermediate tables in VRAM as needed) the 5-level GV100 MMU v2
+    /// page table from `pde3` to the 4 KiB PTE table covering `va`, recording every newly
+    /// published parent->child link in `created_links` (with O(1) `parent_link_idx` chaining)
+    /// and propagating PCI/PRAMIN errors.
+    #[inline(never)]
+    fn walk_or_alloc_v2_pte4k_with_ancestors(
+        &mut self,
+        pde3: u64,
+        va: u64,
+        created_links: &mut KernelVec<CreatedPtLink>,
+        ancestors: &mut CreatedAncestorTracker,
+    ) -> Result<u64, NvStatus> {
+        let is_default_root = self.is_default_pdb(pde3);
+        let mut read_or_alloc = |entry_addr: u64,
+                                 bytes: u64,
+                                 parent_link_idx: u32,
+                                 is_leaf: bool|
+         -> Result<(u64, Option<u32>), NvStatus> {
+            let existing = self.pramin_read64_checked(entry_addr)?;
+            if Self::mmu_entry_half_all_ones(existing) {
+                return Err(status::INVALID_STATE);
+            }
+            // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
+            match existing & 0x7 {
+                0x2 => Ok((((existing >> 8) << 12), None)),
+                0x0 => {
+                    if created_links.len() >= NO_CREATED_LINK as usize {
+                        return Err(status::NO_MEMORY);
+                    }
+                    // Reserve BOTH link-journal capacity and quarantine recovery capacity BEFORE
+                    // allocating or publishing the child table so rollback/quarantine cannot OOM
+                    // and lose a page after the parent PDE is written.
+                    let quarantine_needed = self
+                        .unresolved_pt_detaches
+                        .len()
+                        .checked_add(self.prepared_map_links.len())
+                        .and_then(|n| n.checked_add(created_links.len()))
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(status::NO_MEMORY)?;
+                    if !created_links.reserve_one()
+                        || !self.unresolved_pt_detaches.reserve_total(quarantine_needed)
+                    {
+                        return Err(status::NO_MEMORY);
+                    }
+                    let saved_cursor = self.vram_cursor;
+                    let (page, reused) = self
+                        .alloc_vram_pt_tracked(bytes, is_default_root)
+                        .ok_or(status::NO_MEMORY)?;
+                    let rollback_alloc = |this: &mut Self| {
+                        if reused {
+                            match bytes {
+                                0x1000 => {
+                                    let _ = this.free_pt_4k.push(page);
+                                }
+                                0x2000 => {
+                                    let _ = this.free_pt_8k.push(page);
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            if bytes == 0x1000 {
+                                let _ = this.owned_pt_4k.pop();
+                            }
+                            this.vram_cursor = saved_cursor;
+                        }
+                    };
+                    if let Err(st) = self.pramin_zero_checked(page, bytes) {
+                        rollback_alloc(self);
+                        return Err(st);
+                    }
+                    // Once the parent PDE write may have stored, record the link so caller
+                    // unwind attempts retirement + invalidation (or quarantines the page)
+                    // instead of rolling back `vram_cursor` or reusing `page` prematurely.
+                    if let Err((st, may_have_stored)) =
+                        self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)
+                    {
+                        if may_have_stored {
+                            let _ = created_links.push(CreatedPtLink {
+                                parent_entry_phys: entry_addr,
+                                child_phys: page,
+                                child_bytes: bytes,
+                                parent_link_idx,
+                                parent_cleared: false,
+                                retain: false,
+                                deferred_by_child: false,
+                                is_leaf,
+                                detach_started: false,
+                                sparse_adopted: false,
+                                sparse_adopt_pending: false,
+                            });
+                        } else {
+                            rollback_alloc(self);
+                        }
+                        return Err(st);
+                    }
+                    let link_idx = created_links.len() as u32;
+                    let _ = created_links.push(CreatedPtLink {
+                        parent_entry_phys: entry_addr,
+                        child_phys: page,
+                        child_bytes: bytes,
+                        parent_link_idx,
+                        parent_cleared: false,
+                        retain: false,
+                        deferred_by_child: false,
+                        is_leaf,
+                        detach_started: false,
+                        sparse_adopted: false,
+                        sparse_adopt_pending: false,
+                    });
+                    Ok((page, Some(link_idx)))
+                }
+                // Refuse to overwrite system-aperture PDEs or large-page PTEs that PRAMIN cannot walk.
+                _ => Err(status::NOT_SUPPORTED),
+            }
+        };
+        let i3 = (va >> 47) & 0x3;
+        let (pde2, pde2_created) = read_or_alloc(pde3 + i3 * 8, 0x1000, NO_CREATED_LINK, false)?;
+        let pde2_idx = ancestors.record_or_lookup(0, pde2, pde2_created);
+        let i2 = (va >> 38) & 0x1ff;
+        let (pde1, pde1_created) = read_or_alloc(pde2 + i2 * 8, 0x1000, pde2_idx, false)?;
+        let pde1_idx = ancestors.record_or_lookup(1, pde1, pde1_created);
+        let i1 = (va >> 29) & 0x1ff;
+        let (pde0, pde0_created) = read_or_alloc(pde1 + i1 * 8, 0x2000, pde1_idx, false)?;
+        let pde0_idx = ancestors.record_or_lookup(2, pde0, pde0_created);
+        let i0 = (va >> 21) & 0xff;
+        let (pte4k, _) = read_or_alloc(pde0 + i0 * 16 + 8, 0x1000, pde0_idx, true)?;
+        Ok(pte4k)
+    }
+
+    #[inline(never)]
+    fn walk_or_alloc_v2_pte4k_checked(
+        &mut self,
+        pde3: u64,
+        va: u64,
+        created_links: &mut KernelVec<CreatedPtLink>,
+    ) -> Result<u64, NvStatus> {
+        let mut ancestors = CreatedAncestorTracker::new();
+        self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
+    }
+
+    /// Preflights all intermediate MMU v2 page tables covering `[va_base, va_base + page_count*4K)`,
+    /// unwinding and reclaiming (or quarantining) only newly created links on any walk failure.
+    #[inline(never)]
+    fn prepare_v2_tables_tracked(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        page_count: u64,
+        created_links: &mut KernelVec<CreatedPtLink>,
+    ) -> Result<(), NvStatus> {
+        self.retry_unresolved_pt_detaches_for_pdb(pde3);
+        let mut ancestors = CreatedAncestorTracker::new();
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            if let Err(st) =
+                self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
+            {
+                self.retire_created_pt_links(pde3, created_links);
+                return Err(st);
+            }
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            idx += chunk;
+        }
+        Ok(())
+    }
+
+    /// Advances a monotonic cursor over `created_links` to match the 4 KiB leaf link for the
+    /// current Pass-2 2 MiB chunk in O(1) amortized time, returning its index or `NO_CREATED_LINK`.
+    fn advance_created_leaf_cursor(
+        created_links: &[CreatedPtLink],
+        cursor: &mut usize,
+        parent_entry_phys: u64,
+        leaf_phys: u64,
+    ) -> u32 {
+        while *cursor < created_links.len() && !created_links[*cursor].is_leaf {
+            *cursor += 1;
+        }
+        if *cursor < created_links.len()
+            && created_links[*cursor].parent_entry_phys == parent_entry_phys
+            && created_links[*cursor].child_phys == leaf_phys
+        {
+            let matched = *cursor as u32;
+            *cursor += 1;
+            matched
+        } else {
+            NO_CREATED_LINK
+        }
+    }
+
+    /// Marks every created link whose child table will hold a non-zero restored PTE
+    /// (notably `SPARSE_PTE` when `restore_sparse` is true) as `retain = true` in O(1) per
+    /// journaled PTE, and propagates `retain = true` upward via `parent_link_idx` in O(1) per
+    /// created link so total rollback marking is `O(pages + links)` while untouched sibling
+    /// branches can still be retired cleanly.
+    #[inline(never)]
+    fn mark_retained_created_links(
+        old_ptes: &KernelVec<JournaledPte>,
+        created_links: &mut KernelVec<CreatedPtLink>,
+        restore_sparse: bool,
+    ) {
+        if created_links.is_empty() || old_ptes.is_empty() {
+            return;
+        }
+        let links = created_links.as_mut_slice();
+        for entry in old_ptes.as_slice() {
+            let restore_nonzero = entry.prev != 0 || restore_sparse;
+            if !restore_nonzero || entry.created_leaf_idx == NO_CREATED_LINK {
+                continue;
+            }
+            if let Some(link) = links.get_mut(entry.created_leaf_idx as usize) {
+                link.retain = true;
+            }
+        }
+        // `created_links` is in ancestor-first creation order (`parent_link_idx < child_idx`):
+        // one reverse pass propagates `retain` from any retained child to its newly created
+        // parent and transitively up to all higher newly created ancestors in O(links).
+        for child_idx in (0..links.len()).rev() {
+            if !links[child_idx].retain {
+                continue;
+            }
+            let parent_idx = links[child_idx].parent_link_idx;
+            if parent_idx != NO_CREATED_LINK {
+                if let Some(ancestor) = links.get_mut(parent_idx as usize) {
+                    ancestor.retain = true;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn rollback_map_failure(
+        &mut self,
+        pde3: u64,
+        old_ptes: &mut KernelVec<JournaledPte>,
+        created_links: &mut KernelVec<CreatedPtLink>,
+        restore_sparse: bool,
+    ) {
+        Self::mark_retained_created_links(old_ptes, created_links, restore_sparse);
+        let restore_failed = self.rollback_old_ptes(pde3, old_ptes, restore_sparse);
+        // Keep every branch that rollback populated (e.g. restored `SPARSE_PTE` and its
+        // ancestors), and retire only untouched newly created links once rollback invalidation
+        // is confirmed. On an unconfirmed rollback, queue the non-retained links and any
+        // retained links with failed PTE restores so teardown can verify them before detaching.
+        if !self.last_map_unconfirmed {
+            self.retire_created_pt_links(pde3, created_links);
+        } else {
+            while let Some(link) = created_links.pop() {
+                if link.retain && !restore_failed {
+                    continue;
+                }
+                self.record_unresolved_pt_detach_with_sparse(
+                    pde3,
+                    link.parent_entry_phys,
+                    link.child_phys,
+                    link.child_bytes,
+                    false,
+                    false,
+                    false,
+                    restore_sparse && link.retain && link.is_leaf,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn table_has_failed_pte_restore(&self, pdb: u64, child: u64, bytes: u64) -> bool {
+        self.failed_pte_restores
+            .as_slice()
+            .iter()
+            .any(|restore| restore.pdb == pdb && (child..child + bytes).contains(&restore.pte_addr))
+    }
+
+    #[inline(never)]
+    fn rollback_old_ptes(
+        &mut self,
+        pde3: u64,
+        old_ptes: &mut KernelVec<JournaledPte>,
+        restore_sparse: bool,
+    ) -> bool {
+        if old_ptes.is_empty() {
+            return false;
+        }
+        self.last_map_touched_ptes = true;
+        let mut restore_ok = true;
+        let mut last_sparse_leaf = 0u64;
+        while let Some(entry) = old_ptes.pop() {
+            let restore_val = if restore_sparse && entry.prev == 0 {
+                nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+            } else {
+                entry.prev
+            };
+            if self.pramin_write64_checked(entry.pte_addr, restore_val).is_err() {
+                restore_ok = false;
+                let _ = self.failed_pte_restores.push(FailedPteRestore {
+                    pdb: pde3,
+                    va: entry.va,
+                    pte_addr: entry.pte_addr,
+                });
+            }
+            if restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
+                let leaf_phys = entry.pte_addr & !0xfff;
+                if leaf_phys != last_sparse_leaf {
+                    self.mark_sparse_adopt_pending_by_leaf(pde3, leaf_phys);
+                    last_sparse_leaf = leaf_phys;
+                }
+            }
+        }
+        let inv_ok = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        if !inv_ok {
+            // Keep failed rollback invalidation as persistent teardown debt even when no
+            // new intermediate tables were allocated, so `deactivate()` retries it and fails
+            // closed if it cannot confirm invalidation.
+            self.pending_unmap_invalidation = true;
+            self.pending_unmap_invalidation_pdb = pde3;
+        } else {
+            // Bus flush + ALL_VA | ALL_PDB TLB invalidation succeeded: clear prior invalidation
+            // debt without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
+            // keep its pending backing record and unmap the range separately).
+            let _ = self.on_full_invalidation_confirmed();
+        }
+        if !restore_ok || !inv_ok {
             self.last_map_unconfirmed = true;
         }
+        !restore_ok
+    }
+
+    /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in `pde3`
+    /// with explicit MMU v2 PTE attributes (`pte_kind`, `read_only`, `volatile`)
+    /// and invalidates the MMU TLB. Pre-allocates intermediate tables and journals
+    /// prior PTEs before touching any leaf PTE; restores prior PTEs (or `SPARSE_PTE`
+    /// when `restore_sparse` is true and the prior entry was 0) on failure, setting
+    /// `last_map_touched_ptes` if any PTE may have been stored and `last_map_unconfirmed`
+    /// if rollback invalidation cannot be confirmed.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_sysmem_in_pdb_full(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        if page_count == 0 {
+            return status::OK;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps or crosses
+        // the 49-bit MMU v2 VA limit before any table or PTE is touched.
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        if start_page.checked_add(page_count).is_none() {
+            return status::INVALID_ARGUMENT;
+        }
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
+        // Resolve and retain all OS DMA page addresses during preflight so Pass 2 never
+        // repeats `nv_rs_rmapi_os_page_dma` after writing a partial PTE prefix.
+        let mut dma_addrs = AutoKernelVec::<u64>::new();
+        if !dma_addrs.0.reserve_total(pages_usize) {
+            return status::NO_MEMORY;
+        }
+        for k in 0..page_count {
+            let mut phys = 0u64;
+            if unsafe { nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + k, &mut phys) }
+                != 0
+            {
+                return status::INVALID_ADDRESS;
+            }
+            if (phys & 0xfff) != 0 || phys >= nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT {
+                return status::INVALID_ARGUMENT;
+            }
+            if dma_addrs.0.push(phys).is_none() {
+                return status::NO_MEMORY;
+            }
+        }
+        // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
+        // page-table tree so journal OOM never leaves newly published intermediate tables behind.
+        let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+            return status::NO_MEMORY;
+        };
+        if !old_ptes.0.reserve_total(pages_usize)
+            || !self.failed_pte_restores.reserve_total(restore_capacity)
+        {
+            return status::NO_MEMORY;
+        }
+        // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs so an
+        // allocation failure across a 2 MiB boundary unwinds newly linked tables and preserves
+        // existing translations.
+        let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+        if let Err(st) =
+            self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0)
+        {
+            return st;
+        }
+        // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
+        let mut created_leaf_cursor = 0usize;
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            let (pde0_slot, pte4k) = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return status::INVALID_STATE;
+                }
+                Err(st) => {
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return st;
+                }
+            };
+            let created_leaf_idx = Self::advance_created_leaf_cursor(
+                created_links.0.as_slice(),
+                &mut created_leaf_cursor,
+                pde0_slot,
+                pte4k,
+            );
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            for i in 0..chunk {
+                let phys = dma_addrs.0.as_slice()[(idx + i) as usize];
+                let pte_addr = pte4k + (pte_start + i) * 8;
+                let prev = match self.pramin_read64_checked(pte_addr) {
+                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                    Ok(_) => {
+                        self.rollback_map_failure(
+                            pde3,
+                            &mut old_ptes.0,
+                            &mut created_links.0,
+                            restore_sparse,
+                        );
+                        return status::INVALID_STATE;
+                    }
+                    Err(st) => {
+                        self.rollback_map_failure(
+                            pde3,
+                            &mut old_ptes.0,
+                            &mut created_links.0,
+                            restore_sparse,
+                        );
+                        return st;
+                    }
+                };
+                let pte = nv_rs_core::mmu::v2_map::encode_v2_pte(
+                    phys,
+                    nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
+                    pte_kind,
+                    read_only,
+                    volatile,
+                );
+                if let Err((st, may_have_stored)) = self.pramin_write64_checked(pte_addr, pte) {
+                    // Only include the current page in rollback if either 32-bit half may have
+                    // been stored; a failure before any store preserves an existing exact remap.
+                    if may_have_stored {
+                        let _ = old_ptes.0.push(JournaledPte {
+                            va: va + i * 0x1000,
+                            pte_addr,
+                            prev,
+                            created_leaf_idx,
+                        });
+                    }
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return st;
+                }
+                let _ = old_ptes.0.push(JournaledPte {
+                    va: va + i * 0x1000,
+                    pte_addr,
+                    prev,
+                    created_leaf_idx,
+                });
+            }
+            idx += chunk;
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
+            return st;
+        }
+        if let Err(st) = self.flush_tlb_checked(pde3) {
+            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
+            return st;
+        }
+        let _ = self.on_full_invalidation_confirmed();
+        status::OK
+    }
+
+    /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in `pde3`
+    /// and invalidates the MMU TLB.
+    #[inline(never)]
+    pub fn map_sysmem_in_pdb(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        self.map_sysmem_in_pdb_full(
+            pde3, va_base, os_token, start_page, page_count, 0, false, true, false,
+        )
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
     /// default VA space with explicit MMU v2 `read_only` and `volatile` PTE attributes and
-    /// invalidates the MMU TLB. Rolls back any partially written PTE prefix on failure
-    /// (restoring `SPARSE_PTE` when `restore_sparse` is true) and sets `last_map_unconfirmed`
-    /// if rollback invalidation cannot be confirmed.
+    /// invalidates the MMU TLB.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn map_rm_default_sysmem_with_flags(
         &mut self,
         va_base: u64,
@@ -1393,59 +2566,29 @@ impl LiveEngine {
     ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        if !self.active || self.pci.is_null() {
+            return Err(status::INVALID_STATE);
+        }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        if page_count == 0 {
-            return Ok(());
+        let st = self.map_sysmem_in_pdb_full(
+            pde3,
+            va_base,
+            os_token,
+            start_page,
+            page_count,
+            0,
+            read_only,
+            volatile,
+            restore_sparse,
+        );
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err(st)
         }
-        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
-        // address space before any PTE is written, instead of an overflow trap.
-        let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
-        va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        let mut idx = 0u64;
-        let mut written = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let pte4k = match self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
-                Ok(p) => p,
-                Err(st) => {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(st);
-                }
-            };
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
-                let mut phys = 0u64;
-                if unsafe {
-                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + idx + i, &mut phys)
-                } != 0
-                {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(status::NO_MEMORY);
-                }
-                let pte = default_space_sysmem_pte(phys, read_only, volatile);
-                if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
-                {
-                    // Only include the current page in rollback if either 32-bit half may have
-                    // been stored; a failure before any store preserves an existing exact remap.
-                    let rollback_pages = written + u64::from(may_have_stored);
-                    self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
-                    return Err(st);
-                }
-                written += 1;
-            }
-            idx += chunk;
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        Ok(())
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
@@ -1457,24 +2600,44 @@ impl LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
-    ) -> Option<()> {
-        self.map_rm_default_sysmem_with_flags(
-            va_base, os_token, start_page, page_count, false, true, false,
-        )
-        .ok()
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        let Some(pde3) = self.ensure_rm_default_pdb() else {
+            return status::NO_MEMORY;
+        };
+        self.map_sysmem_in_pdb(pde3, va_base, os_token, start_page, page_count)
     }
 
     /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
     /// covering `va`, returning `Ok(None)` if any intermediate table is absent and propagating
     /// PCI/PRAMIN read errors.
+    #[cfg(test)]
     #[inline(never)]
-    fn walk_v2_pte4k_checked(&mut self, pde3: u64, va: u64) -> Result<Option<u64>, NvStatus> {
+    fn walk_v2_pte4k_checked(&self, pde3: u64, va: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(self
+            .walk_v2_pte4k_with_slot_checked(pde3, va)?
+            .map(|(_, pte4k)| pte4k))
+    }
+
+    #[inline(never)]
+    fn walk_v2_pte4k_with_slot_checked(
+        &self,
+        pde3: u64,
+        va: u64,
+    ) -> Result<Option<(u64, u64)>, NvStatus> {
         let read_next = |entry_addr: u64| -> Result<Option<u64>, NvStatus> {
             let existing = self.pramin_read64_checked(entry_addr)?;
-            if existing == u64::MAX {
+            if Self::mmu_entry_half_all_ones(existing) {
                 return Err(status::INVALID_STATE);
             }
-            if (existing & 0x3) == 2 {
+            if (existing & 0x7) == 0x2 {
                 Ok(Some((existing >> 8) << 12))
             } else {
                 Ok(None)
@@ -1493,7 +2656,689 @@ impl LiveEngine {
             return Ok(None);
         };
         let i0 = (va >> 21) & 0xff;
-        read_next(pde0 + i0 * 16 + 8)
+        let pde0_slot = pde0 + i0 * 16 + 8;
+        let Some(pte4k) = read_next(pde0_slot)? else {
+            return Ok(None);
+        };
+        Ok(Some((pde0_slot, pte4k)))
+    }
+
+    #[inline(never)]
+    fn table_all_zero_checked(&self, table_phys: u64, bytes: u64) -> Result<bool, NvStatus> {
+        let qwords = bytes / 8;
+        for idx in 0..qwords {
+            let val = self.pramin_read64_checked(table_phys + idx * 8)?;
+            if Self::mmu_entry_half_all_ones(val) {
+                return Err(status::INVALID_STATE);
+            }
+            if val != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn table_all_zero_or_sparse_checked(
+        &self,
+        table_phys: u64,
+        bytes: u64,
+    ) -> Result<bool, NvStatus> {
+        let qwords = bytes / 8;
+        for idx in 0..qwords {
+            let val = self.pramin_read64_checked(table_phys + idx * 8)?;
+            if Self::mmu_entry_half_all_ones(val) {
+                return Err(status::INVALID_STATE);
+            }
+            if val != 0 && val != nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn pte4k_all_zero_checked(&self, pte4k: u64) -> Result<bool, NvStatus> {
+        self.table_all_zero_checked(pte4k, 0x1000)
+    }
+
+    /// Records that both a checked bus flush and a checked full (`ALL_VA | ALL_PDB`)
+    /// MMU TLB invalidation completed:
+    /// 1. Clears any pending unmap invalidation debt.
+    /// 2. Promotes quarantined 4 KiB leaves with pending sparse writes to `sparse_adopted`.
+    /// 3. Reclaims any remaining `parent_cleared == true` quarantine records (including from
+    ///    earlier PDBs whose own invalidate timed out) once no un-cleared child remains under
+    ///    that table, keeping records whose parent clear is unconfirmed (`!parent_cleared`) or
+    ///    whose free-pool return fails under memory pressure.
+    /// Returns the number of quarantined leaves promoted from `sparse_adopt_pending`.
+    #[inline(never)]
+    fn on_full_invalidation_confirmed(&mut self) -> usize {
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
+        let mut promoted = 0usize;
+        for entry in self.unresolved_pt_detaches.as_mut_slice() {
+            if entry.sparse_adopt_pending {
+                entry.sparse_adopted = true;
+                entry.sparse_adopt_pending = false;
+                promoted = promoted.saturating_add(1);
+            }
+        }
+        for link in self.prepared_map_links.as_mut_slice() {
+            if link.sparse_adopt_pending {
+                link.sparse_adopted = true;
+                link.sparse_adopt_pending = false;
+                promoted = promoted.saturating_add(1);
+            }
+        }
+        let len = self.unresolved_pt_detaches.len();
+        let mut reclaimed = 0usize;
+        for idx in 0..len {
+            let entry = self.unresolved_pt_detaches.as_slice()[idx];
+            if !entry.parent_cleared || entry.child_bytes == 0 {
+                continue;
+            }
+            let entry_end = entry.child_phys.saturating_add(entry.child_bytes);
+            let has_uncleared_child =
+                self.unresolved_pt_detaches
+                    .as_slice()
+                    .iter()
+                    .any(|other| {
+                        !other.parent_cleared
+                            && other.child_bytes != 0
+                            && other.parent_entry_phys >= entry.child_phys
+                            && other.parent_entry_phys < entry_end
+                    });
+            if !has_uncleared_child
+                && self.reclaim_invalidated_pt(entry.child_phys, entry.child_bytes)
+            {
+                self.unresolved_pt_detaches.as_mut_slice()[idx].child_bytes = 0;
+                reclaimed = reclaimed.saturating_add(1);
+            }
+        }
+        if reclaimed > 0 {
+            self.unresolved_pt_detaches
+                .retain(|entry| entry.child_bytes != 0);
+        }
+        promoted
+    }
+
+    #[inline(never)]
+    fn mark_sparse_adopt_pending(&mut self, pde3: u64, pde0_slot: u64, pte4k: u64) {
+        for entry in self.unresolved_pt_detaches.as_mut_slice() {
+            if entry.pde3 == pde3
+                && entry.parent_entry_phys == pde0_slot
+                && entry.child_phys == pte4k
+                && entry.child_bytes == 0x1000
+                && !entry.parent_cleared
+                && !entry.sparse_adopted
+            {
+                entry.sparse_adopt_pending = true;
+            }
+        }
+        if self.prepared_map_pdb == pde3 {
+            for link in self.prepared_map_links.as_mut_slice() {
+                if link.is_leaf
+                    && link.parent_entry_phys == pde0_slot
+                    && link.child_phys == pte4k
+                    && link.child_bytes == 0x1000
+                    && !link.parent_cleared
+                    && !link.sparse_adopted
+                {
+                    link.sparse_adopt_pending = true;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn mark_sparse_adopt_pending_by_leaf(&mut self, pde3: u64, leaf_phys: u64) {
+        for entry in self.unresolved_pt_detaches.as_mut_slice() {
+            if entry.pde3 == pde3
+                && entry.child_phys == leaf_phys
+                && entry.child_bytes == 0x1000
+                && !entry.parent_cleared
+                && !entry.sparse_adopted
+            {
+                entry.sparse_adopt_pending = true;
+            }
+        }
+        if self.prepared_map_pdb == pde3 {
+            for link in self.prepared_map_links.as_mut_slice() {
+                if link.is_leaf
+                    && link.child_phys == leaf_phys
+                    && link.child_bytes == 0x1000
+                    && !link.parent_cleared
+                    && !link.sparse_adopted
+                {
+                    link.sparse_adopt_pending = true;
+                }
+            }
+        }
+    }
+
+    /// Clears 4 KiB PTEs covering `[va_base, va_base + ceil_4k(size))` in `pde3`
+    /// (or restores `SPARSE_PTE` when `restore_sparse` is true) and invalidates the MMU TLB,
+    /// reclaiming any empty engine-owned 4 KiB leaf page tables when `!restore_sparse`.
+    #[inline(never)]
+    pub fn unmap_in_pdb_checked(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if size == 0 {
+            return status::OK;
+        }
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let page_count = size.div_ceil(0x1000);
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        if !restore_sparse {
+            self.retry_unresolved_pt_detaches_for_pdb(pde3);
+        }
+        let fill_pte = if restore_sparse {
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        } else {
+            0
+        };
+        let mut empty_tables = AutoKernelVec::<(u64, u64)>::new();
+        let mut mutated_pte = false;
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            let slot_and_pte4k = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
+                Ok(p) => p,
+                Err(st) => {
+                    let flush_ok =
+                        self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+                    if flush_ok {
+                        self.on_full_invalidation_confirmed();
+                    } else if mutated_pte {
+                        self.pending_unmap_invalidation = true;
+                        self.pending_unmap_invalidation_pdb = pde3;
+                    }
+                    return st;
+                }
+            };
+            if let Some((pde0_slot, pte4k)) = slot_and_pte4k {
+                let mut leaf_touched_sparse = false;
+                for i in 0..chunk {
+                    match self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte) {
+                        Ok(()) => {
+                            mutated_pte = true;
+                            if restore_sparse {
+                                leaf_touched_sparse = true;
+                            }
+                        }
+                        Err((st, may_have_stored)) => {
+                            if may_have_stored {
+                                mutated_pte = true;
+                                if restore_sparse {
+                                    leaf_touched_sparse = true;
+                                }
+                            }
+                            if leaf_touched_sparse {
+                                self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
+                            }
+                            let flush_ok = self.flush_bus_checked().is_ok()
+                                && self.flush_tlb_checked(pde3).is_ok();
+                            if flush_ok {
+                                self.on_full_invalidation_confirmed();
+                            } else if mutated_pte {
+                                self.pending_unmap_invalidation = true;
+                                self.pending_unmap_invalidation_pdb = pde3;
+                            }
+                            return st;
+                        }
+                    }
+                }
+                if leaf_touched_sparse {
+                    self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
+                } else if !restore_sparse
+                    && self.owned_pt_4k.as_slice().contains(&pte4k)
+                    && (chunk == 512 || self.pte4k_all_zero_checked(pte4k).unwrap_or(false))
+                    && !empty_tables.0.as_slice().iter().any(|&(_, t)| t == pte4k)
+                {
+                    let _ = empty_tables.0.push((pde0_slot, pte4k));
+                }
+            }
+            idx += chunk;
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            if mutated_pte {
+                self.pending_unmap_invalidation = true;
+                self.pending_unmap_invalidation_pdb = pde3;
+            }
+            return st;
+        }
+        if let Err(st) = self.flush_tlb_checked(pde3) {
+            if mutated_pte {
+                self.pending_unmap_invalidation = true;
+                self.pending_unmap_invalidation_pdb = pde3;
+            }
+            return st;
+        }
+        // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
+        self.on_full_invalidation_confirmed();
+        self.failed_pte_restores
+            .retain_unordered(|restore| restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va));
+        let mut reclaim_failed = false;
+        let empty_count = empty_tables.0.as_slice().len();
+        if empty_count > 0 {
+            let needed_free = self.free_pt_4k.len().checked_add(empty_count);
+            let needed_quarantine = self
+                .unresolved_pt_detaches
+                .len()
+                .checked_add(self.prepared_map_links.len())
+                .and_then(|n| n.checked_add(empty_count));
+            // Pre-reserve BOTH free-pool capacity and quarantine recovery capacity before
+            // detaching any empty leaf table; if either reservation fails, leave the empty
+            // table linked so normal unmap still succeeds without risking a lost detach record.
+            let can_attempt_reclaim = match (needed_free, needed_quarantine) {
+                (Some(nf), Some(nq)) => {
+                    self.free_pt_4k.reserve_total(nf)
+                        && self.unresolved_pt_detaches.reserve_total(nq)
+                }
+                _ => false,
+            };
+            if can_attempt_reclaim {
+                let mut detached = 0usize;
+                let mut detach_ok = true;
+                for &(pde0_slot, _) in empty_tables.0.as_slice() {
+                    match self.pramin_write64_checked(pde0_slot, 0) {
+                        Ok(()) => detached += 1,
+                        Err((_, may_have_stored)) => {
+                            if may_have_stored {
+                                detached += 1;
+                            }
+                            detach_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if detach_ok
+                    && self.flush_bus_checked().is_ok()
+                    && self.flush_tlb_checked(pde3).is_ok()
+                {
+                    for &(pde0_slot, pte4k) in empty_tables.0.as_slice() {
+                        // Retire any prior quarantine record for this leaf before making it
+                        // available in `free_pt_4k` so a later retry cannot double-pool it.
+                        self.retire_unresolved_pt_detach(pde3, pde0_slot, pte4k);
+                        let _ = self.reclaim_invalidated_pt(pte4k, 0x1000);
+                    }
+                    self.on_full_invalidation_confirmed();
+                } else {
+                    reclaim_failed = true;
+                    for &(pde0_slot, pte4k) in &empty_tables.0.as_slice()[..detached] {
+                        if self
+                            .pramin_write64_checked(pde0_slot, ((pte4k >> 12) << 8) | 2)
+                            .is_err()
+                        {
+                            self.record_unresolved_pt_detach(
+                                pde3, pde0_slot, pte4k, 0x1000, false, true, false,
+                            );
+                        }
+                    }
+                    if self.flush_bus_checked().is_err() {
+                        for &(pde0_slot, pte4k) in &empty_tables.0.as_slice()[..detached] {
+                            self.record_unresolved_pt_detach(
+                                pde3, pde0_slot, pte4k, 0x1000, false, true, false,
+                            );
+                        }
+                    }
+                }
+            } else {
+                reclaim_failed = true;
+            }
+        }
+        if !reclaim_failed {
+            self.retry_unresolved_pt_detaches_for_pdb(pde3);
+        }
+        status::OK
+    }
+
+    /// Clears 4 KiB PTEs covering `[va_base, va_base + ceil_4k(size))` in `pde3`
+    /// and invalidates the MMU TLB, reclaiming any empty engine-owned 4 KiB leaf page tables.
+    #[inline(never)]
+    pub fn unmap_in_pdb(&mut self, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+        self.unmap_in_pdb_checked(pde3, va_base, size, false)
+    }
+
+    /// Aborts any in-flight scatter-map preparation transaction, detaching and reclaiming
+    /// (or quarantining) only newly prepared intermediate tables that remain all-zero and
+    /// have no quarantined child records, while leaving pre-existing tables and populated/sparse
+    /// branches intact. Links whose parent slot cannot be read or whose child table cannot be
+    /// scanned — and ancestors retained ONLY because a child was quarantined (not because of
+    /// genuine populated/sparse content) — are recorded as unresolved retry entries
+    /// (`detach_started = false`, `owns_child_alloc = false`) into pre-reserved quarantine
+    /// capacity so retry re-verifies emptiness before detaching.
+    #[inline(never)]
+    fn abort_prepared_map_links(&mut self) {
+        let pde3 = self.prepared_map_pdb;
+        let mut links = AutoKernelVec(core::mem::replace(
+            &mut self.prepared_map_links,
+            KernelVec::new(),
+        ));
+        self.prepared_map_pdb = 0;
+        if pde3 == 0 || links.0.is_empty() || !self.active || self.pci.is_null() {
+            return;
+        }
+        // Defensively ensure quarantine capacity covers all links in this journal
+        // (already pre-reserved before each link was published).
+        let _ = self
+            .unresolved_pt_detaches
+            .reserve_total(self.unresolved_pt_detaches.len().saturating_add(links.0.len()));
+        let mut any_detach = false;
+        let mut all_cleared = true;
+        let link_count = links.0.len();
+        for idx in (0..link_count).rev() {
+            let link = links.0.as_slice()[idx];
+            let retain_with_parent = |slice: &mut [CreatedPtLink]| {
+                slice[idx].retain = true;
+                if link.parent_link_idx != NO_CREATED_LINK {
+                    if let Some(parent) = slice.get_mut(link.parent_link_idx as usize) {
+                        parent.retain = true;
+                    }
+                }
+            };
+            let defer_parent = |slice: &mut [CreatedPtLink]| {
+                if link.parent_link_idx != NO_CREATED_LINK {
+                    if let Some(parent) = slice.get_mut(link.parent_link_idx as usize) {
+                        parent.deferred_by_child = true;
+                    }
+                }
+            };
+            if link.retain {
+                retain_with_parent(links.0.as_mut_slice());
+                continue;
+            }
+            if link.deferred_by_child
+                || (link.is_leaf
+                    && self.table_has_failed_pte_restore(pde3, link.child_phys, link.child_bytes))
+                || self.table_has_quarantined_child(link.child_phys, link.child_bytes)
+            {
+                // Queue failed restores and their ancestors for a fresh teardown scan.
+                self.record_unresolved_pt_detach_with_sparse(
+                    pde3,
+                    link.parent_entry_phys,
+                    link.child_phys,
+                    link.child_bytes,
+                    false,
+                    false,
+                    false,
+                    link.sparse_adopted,
+                    link.sparse_adopt_pending,
+                );
+                let slice = links.0.as_mut_slice();
+                slice[idx].deferred_by_child = true;
+                defer_parent(slice);
+                continue;
+            }
+            let expected = ((link.child_phys >> 12) << 8) | 2;
+            let existing = match self.pramin_read64_checked(link.parent_entry_phys) {
+                Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                _ => {
+                    // Parent slot unreadable or has an all-ones half: record an unresolved retry
+                    // entry (`detach_started = false`, `owns_child_alloc = false`), preserving any
+                    // sparse confirmation carried by the preparation journal, and defer ancestors
+                    // until retry confirms whether the child is still linked and empty/sparse.
+                    self.record_unresolved_pt_detach_with_sparse(
+                        pde3,
+                        link.parent_entry_phys,
+                        link.child_phys,
+                        link.child_bytes,
+                        false,
+                        false,
+                        false,
+                        link.sparse_adopted,
+                        link.sparse_adopt_pending,
+                    );
+                    let slice = links.0.as_mut_slice();
+                    slice[idx].deferred_by_child = true;
+                    defer_parent(slice);
+                    continue;
+                }
+            };
+            if existing != expected {
+                // Already detached/reclaimed by prefix rollback or replaced: do not double-free,
+                // and do not force ancestors to stay retained if they are now empty.
+                links.0.as_mut_slice()[idx].retain = true;
+                continue;
+            }
+            match self.table_all_zero_checked(link.child_phys, link.child_bytes) {
+                Ok(true) => {
+                    any_detach = true;
+                    match self.pramin_write64_checked(link.parent_entry_phys, 0) {
+                        Ok(()) => {
+                            let slot = &mut links.0.as_mut_slice()[idx];
+                            slot.parent_cleared = true;
+                            slot.detach_started = true;
+                        }
+                        Err((_, may_have_stored)) => {
+                            self.record_unresolved_pt_detach_with_sparse(
+                                pde3,
+                                link.parent_entry_phys,
+                                link.child_phys,
+                                link.child_bytes,
+                                false,
+                                may_have_stored,
+                                false,
+                                link.sparse_adopted,
+                                link.sparse_adopt_pending,
+                            );
+                            let slice = links.0.as_mut_slice();
+                            slice[idx].detach_started = may_have_stored;
+                            slice[idx].deferred_by_child = true;
+                            defer_parent(slice);
+                            all_cleared = false;
+                        }
+                    }
+                }
+                Ok(false) => {
+                    // Populated with live PTEs, `SPARSE_PTE`, or a retained child table.
+                    retain_with_parent(links.0.as_mut_slice());
+                }
+                Err(_) => {
+                    // Child-table scan failed or read an all-ones half: record an unresolved retry
+                    // entry (`detach_started = false`, `owns_child_alloc = false`), preserving any
+                    // sparse confirmation carried by the preparation journal, and defer ancestors
+                    // so retry re-verifies emptiness/sparse-only state before detaching.
+                    self.record_unresolved_pt_detach_with_sparse(
+                        pde3,
+                        link.parent_entry_phys,
+                        link.child_phys,
+                        link.child_bytes,
+                        false,
+                        false,
+                        false,
+                        link.sparse_adopted,
+                        link.sparse_adopt_pending,
+                    );
+                    let slice = links.0.as_mut_slice();
+                    slice[idx].deferred_by_child = true;
+                    defer_parent(slice);
+                }
+            }
+        }
+        if !any_detach {
+            return;
+        }
+        let retired =
+            all_cleared && self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        if retired {
+            let mut need_4k = 0usize;
+            let mut need_8k = 0usize;
+            for link in links.0.as_slice() {
+                if link.retain || link.deferred_by_child {
+                    continue;
+                }
+                match link.child_bytes {
+                    0x1000 => need_4k = need_4k.saturating_add(1),
+                    0x2000 => need_8k = need_8k.saturating_add(1),
+                    _ => {}
+                }
+            }
+            let cap_4k = self
+                .free_pt_4k
+                .reserve_total(self.free_pt_4k.len().saturating_add(need_4k));
+            let cap_8k = self
+                .free_pt_8k
+                .reserve_total(self.free_pt_8k.len().saturating_add(need_8k));
+            if cap_4k && cap_8k {
+                while let Some(link) = links.0.pop() {
+                    if link.retain || link.deferred_by_child {
+                        continue;
+                    }
+                    self.retire_unresolved_pt_detach(pde3, link.parent_entry_phys, link.child_phys);
+                    if !self.reclaim_invalidated_pt(link.child_phys, link.child_bytes) {
+                        self.record_unresolved_pt_detach_with_sparse(
+                            pde3,
+                            link.parent_entry_phys,
+                            link.child_phys,
+                            link.child_bytes,
+                            link.parent_cleared,
+                            link.detach_started,
+                            false,
+                            link.sparse_adopted,
+                            link.sparse_adopt_pending,
+                        );
+                    }
+                }
+                let _ = self.on_full_invalidation_confirmed();
+                return;
+            }
+        }
+        // Quarantine in child-most-first order into pre-reserved `unresolved_pt_detaches`.
+        while let Some(link) = links.0.pop() {
+            if link.retain || link.deferred_by_child {
+                continue;
+            }
+            self.record_unresolved_pt_detach_with_sparse(
+                pde3,
+                link.parent_entry_phys,
+                link.child_phys,
+                link.child_bytes,
+                link.parent_cleared,
+                link.detach_started,
+                false,
+                link.sparse_adopted,
+                link.sparse_adopt_pending,
+            );
+        }
+        if retired {
+            let _ = self.on_full_invalidation_confirmed();
+        }
+    }
+
+    /// Starts a transactional scatter-map preparation for `[va_base, va_base + ceil_4k(size))`
+    /// in `pde3`, retaining the created-link journal until [`Self::finish_prepared_v2_tables`]
+    /// commits or aborts the scatter map.
+    #[inline(never)]
+    pub fn begin_prepared_v2_tables(&mut self, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        if !self.prepared_map_links.is_empty() {
+            self.abort_prepared_map_links();
+        }
+        let page_count = size.div_ceil(0x1000);
+        if page_count == 0 {
+            return status::OK;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+        match self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0) {
+            Ok(()) => {
+                if !created_links.0.is_empty() {
+                    self.prepared_map_pdb = pde3;
+                    self.prepared_map_links =
+                        core::mem::replace(&mut created_links.0, KernelVec::new());
+                }
+                status::OK
+            }
+            Err(st) => st,
+        }
+    }
+
+    /// Commits or aborts the active scatter-map preparation transaction for `pde3`.
+    #[inline(never)]
+    pub fn finish_prepared_v2_tables(&mut self, pde3: u64, commit: bool) {
+        if self.prepared_map_links.is_empty() || self.prepared_map_pdb != pde3 {
+            return;
+        }
+        if commit {
+            self.prepared_map_links.clear_and_free();
+            self.prepared_map_pdb = 0;
+        } else {
+            self.abort_prepared_map_links();
+        }
+    }
+
+    /// Pre-allocates intermediate MMU v2 page tables for `[va_base, va_base + ceil_4k(size))`
+    /// without modifying any leaf PTEs. On failure, unwinds only newly created links and reclaims
+    /// (or quarantines) their pages while preserving pre-existing links.
+    #[inline(never)]
+    #[allow(dead_code)]
+    pub fn prepare_v2_tables(&mut self, pde3: u64, va_base: u64, size: u64) -> NvStatus {
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        let page_count = size.div_ceil(0x1000);
+        if page_count == 0 {
+            return status::OK;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+        match self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0) {
+            Ok(()) => status::OK,
+            Err(st) => st,
+        }
     }
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
@@ -1510,58 +3355,16 @@ impl LiveEngine {
         if size == 0 {
             return status::OK;
         }
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
         if self.rm_default_pdb == 0 {
             return status::OK;
         }
-        let pde3 = self.rm_default_pdb;
-        let fill_pte = if restore_sparse {
-            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
-        } else {
-            0
-        };
-        let page_count = size.div_ceil(0x1000);
-        let Some(span) = page_count.checked_mul(0x1000) else {
-            return status::INVALID_ARGUMENT;
-        };
-        if va_base.checked_add(span - 1).is_none() {
-            return status::INVALID_ARGUMENT;
-        }
-        let mut idx = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            let pte4k = match self.walk_v2_pte4k_checked(pde3, va) {
-                Ok(p) => p,
-                Err(st) => {
-                    let _ = self.flush_bus_checked();
-                    let _ = self.flush_tlb_checked(pde3);
-                    return st;
-                }
-            };
-            if let Some(pte4k) = pte4k {
-                for i in 0..chunk {
-                    if let Err((st, _)) =
-                        self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte)
-                    {
-                        let _ = self.flush_bus_checked();
-                        let _ = self.flush_tlb_checked(pde3);
-                        return st;
-                    }
-                }
-            }
-            idx += chunk;
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            return st;
-        }
-        match self.flush_tlb_checked(pde3) {
-            Ok(()) => status::OK,
-            Err(st) => st,
-        }
+        self.unmap_in_pdb_checked(self.rm_default_pdb, va_base, size, restore_sparse)
     }
 
     /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
@@ -1571,13 +3374,195 @@ impl LiveEngine {
         let _ = self.unmap_rm_default_vram_checked(va_base, size, false);
     }
 
-    /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
-    /// RM-managed default VA space with explicit MMU v2 `pte_kind`, `read_only`, and `volatile`
-    /// attributes and invalidates the MMU TLB. Rolls back any partially written PTEs on error
-    /// (restoring `SPARSE_PTE` when `restore_sparse` is true) and sets `last_map_unconfirmed`
-    /// if rollback cannot be confirmed.
+    /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
+    /// with explicit MMU v2 PTE attributes (`pte_kind`, `read_only`, `volatile`)
+    /// and invalidates the MMU TLB. Pre-allocates intermediate page tables before writing
+    /// any leaf PTEs and rolls back modified PTEs (restoring `SPARSE_PTE` when `restore_sparse`
+    /// is true and the prior entry was 0) on error.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    pub fn map_vram_in_pdb_full(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() || pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        let page_count = size.div_ceil(0x1000);
+        if page_count == 0 {
+            return status::OK;
+        }
+        if (va_base & 0xfff) != 0 || (vram_phys & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps or crosses
+        // the 49-bit MMU v2 VA limit before any table or PTE is touched.
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        if vram_phys
+            .checked_add(span)
+            .is_none_or(|end| end > nv_rs_core::mmu::v2_map::VIDMEM_PHYS_LIMIT)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
+        // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
+        // page-table tree so journal OOM never leaves newly published intermediate tables behind.
+        let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+            return status::NO_MEMORY;
+        };
+        if !old_ptes.0.reserve_total(pages_usize)
+            || !self.failed_pte_restores.reserve_total(restore_capacity)
+        {
+            return status::NO_MEMORY;
+        }
+        // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs.
+        let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+        if let Err(st) =
+            self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0)
+        {
+            return st;
+        }
+        // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
+        let mut created_leaf_cursor = 0usize;
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            let (pde0_slot, pte4k) = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return status::INVALID_STATE;
+                }
+                Err(st) => {
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return st;
+                }
+            };
+            let created_leaf_idx = Self::advance_created_leaf_cursor(
+                created_links.0.as_slice(),
+                &mut created_leaf_cursor,
+                pde0_slot,
+                pte4k,
+            );
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            for i in 0..chunk {
+                let phys = vram_phys + (idx + i) * 0x1000;
+                let pte_addr = pte4k + (pte_start + i) * 8;
+                let prev = match self.pramin_read64_checked(pte_addr) {
+                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                    Ok(_) => {
+                        self.rollback_map_failure(
+                            pde3,
+                            &mut old_ptes.0,
+                            &mut created_links.0,
+                            restore_sparse,
+                        );
+                        return status::INVALID_STATE;
+                    }
+                    Err(st) => {
+                        self.rollback_map_failure(
+                            pde3,
+                            &mut old_ptes.0,
+                            &mut created_links.0,
+                            restore_sparse,
+                        );
+                        return st;
+                    }
+                };
+                let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
+                if let Err((st, may_have_stored)) = self.pramin_write64_checked(pte_addr, pte) {
+                    if may_have_stored {
+                        let _ = old_ptes.0.push(JournaledPte {
+                            va: va + i * 0x1000,
+                            pte_addr,
+                            prev,
+                            created_leaf_idx,
+                        });
+                    }
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return st;
+                }
+                let _ = old_ptes.0.push(JournaledPte {
+                    va: va + i * 0x1000,
+                    pte_addr,
+                    prev,
+                    created_leaf_idx,
+                });
+            }
+            idx += chunk;
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
+            return st;
+        }
+        if let Err(st) = self.flush_tlb_checked(pde3) {
+            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
+            return st;
+        }
+        let _ = self.on_full_invalidation_confirmed();
+        status::OK
+    }
+
+    /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
+    /// and invalidates the MMU TLB.
+    #[inline(never)]
+    pub fn map_vram_in_pdb(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        self.map_vram_in_pdb_full(
+            pde3, va_base, vram_phys, size, pte_kind, false, false, false,
+        )
+    }
+
+    /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
+    /// RM-managed default VA space with explicit MMU v2 `pte_kind`, `read_only`, and `volatile`
+    /// attributes and invalidates the MMU TLB.
+    #[inline(never)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn map_rm_default_vram_with_flags(
         &mut self,
         va_base: u64,
@@ -1590,57 +3575,32 @@ impl LiveEngine {
     ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        if !self.active || self.pci.is_null() {
+            return Err(status::INVALID_STATE);
+        }
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        let page_count = size.div_ceil(0x1000);
-        if page_count == 0 {
-            return Ok(());
+        let st = self.map_vram_in_pdb_full(
+            pde3,
+            va_base,
+            vram_phys,
+            size,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        );
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err(st)
         }
-        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
-        // address space before any PTE is written, instead of an overflow trap.
-        let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
-        va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        vram_phys.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        let mut idx = 0u64;
-        let mut written = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let pte4k = match self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
-                Ok(p) => p,
-                Err(st) => {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(st);
-                }
-            };
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
-                let phys = vram_phys + (idx + i) * 0x1000;
-                let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
-                if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
-                {
-                    let rollback_pages = written + u64::from(may_have_stored);
-                    self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
-                    return Err(st);
-                }
-                written += 1;
-            }
-            idx += chunk;
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        Ok(())
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
-    /// RM-managed default VA space and invalidates the MMU TLB. Rolls back any partially written
-    /// PTEs if intermediate page-table allocation fails midway.
+    /// RM-managed default VA space and invalidates the MMU TLB.
     #[inline(never)]
     pub fn map_rm_default_vram(
         &mut self,
@@ -1648,11 +3608,19 @@ impl LiveEngine {
         vram_phys: u64,
         size: u64,
         pte_kind: u8,
-    ) -> Option<()> {
-        self.map_rm_default_vram_with_flags(
-            va_base, vram_phys, size, pte_kind, false, false, false,
-        )
-        .ok()
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        let Some(pde3) = self.ensure_rm_default_pdb() else {
+            return status::NO_MEMORY;
+        };
+        self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind)
     }
 
     /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
@@ -2031,7 +3999,7 @@ impl LiveEngine {
         self.pci_write32_checked(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
             let v = self.pci_read32_checked(BUS_FLUSH_REG)?;
-            if v == u32::MAX {
+            if v == u32::MAX || v >> 20 == 0xbad {
                 return Err(status::INVALID_STATE);
             }
             if v & 1 == 0 {
@@ -2101,7 +4069,12 @@ impl LiveEngine {
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
-    ) {
+    ) -> Result<(), i32> {
+        if self.pt_quiescence_unconfirmed {
+            self.active = false;
+            self.pci = core::ptr::null_mut();
+            return Err(-16);
+        }
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
@@ -2119,6 +4092,15 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.free_pt_4k.clear_and_free();
+        self.free_pt_8k.clear_and_free();
+        self.owned_pt_4k.clear_and_free();
+        self.unresolved_pt_detaches.clear_and_free();
+        self.prepared_map_links.clear_and_free();
+        self.prepared_map_pdb = 0;
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        self.rm_default_pdb = 0;
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -2191,6 +4173,9 @@ impl LiveEngine {
             self.enable_replayable_fault_buffer();
             self.init_scrub_ce(runlists);
             self.extend_bar1_identity_map(vram_usable);
+            Ok(())
+        } else {
+            Err(-5)
         }
     }
 
@@ -2904,12 +4889,16 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    pub fn deactivate(&mut self) {
+    pub fn deactivate(&mut self) -> bool {
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
+        let mut runlist_clean = true;
+        let mut runlist_preempt_issued = false;
+        let mut recovery_ran = false;
+        let mut gr_idle_clean = true;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
@@ -2937,30 +4926,67 @@ impl LiveEngine {
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                if sched != u32::MAX {
-                    self.wr32(SCHED_DISABLE_REG, sched | self.used_runlists);
-                    for rl in 0..MAX_RUNLISTS {
-                        if (self.used_runlists >> rl) & 1 != 0 {
-                            let idx = usize::from(self.runlist_flip[rl]);
-                            let buf = self.runlist_bufs[rl][idx];
-                            self.flush_bus();
-                            self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-                            self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
-                            self.runlist_flip[rl] ^= 1;
+                match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                    Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => {
+                        let mut submit_ok = self
+                            .pci_write32_checked(SCHED_DISABLE_REG, sched | self.used_runlists)
+                            .is_ok();
+                        for rl in 0..MAX_RUNLISTS {
+                            if (self.used_runlists >> rl) & 1 != 0 {
+                                let idx = usize::from(self.runlist_flip[rl]);
+                                let buf = self.runlist_bufs[rl][idx];
+                                if self.flush_bus_checked().is_err()
+                                    || self
+                                        .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
+                                        .is_err()
+                                    || self
+                                        .pci_write32_checked(
+                                            RUNLIST_SUBMIT_REG,
+                                            (rl as u32) << 20,
+                                        )
+                                        .is_err()
+                                {
+                                    submit_ok = false;
+                                }
+                                self.runlist_flip[rl] ^= 1;
+                            }
+                        }
+                        if submit_ok
+                            && self
+                                .pci_write32_checked(RUNLIST_PREEMPT_REG, self.used_runlists)
+                                .is_ok()
+                        {
+                            runlist_preempt_issued = true;
+                            let mut rl_drained = false;
+                            for _ in 0..50_000 {
+                                match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                                    Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                                        if v & self.used_runlists == 0 {
+                                            rl_drained = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                                unsafe { nv_rs_os_busy_us(1) };
+                            }
+                            if !rl_drained {
+                                runlist_clean = false;
+                            }
+                        } else {
+                            runlist_clean = false;
+                        }
+                        if let Ok(sched) = self.pci_read32_checked(SCHED_DISABLE_REG) {
+                            if sched != u32::MAX && (sched >> 20) != 0xbad {
+                                let _ = self.pci_write32_checked(
+                                    SCHED_DISABLE_REG,
+                                    sched & !self.used_runlists,
+                                );
+                            }
                         }
                     }
-                    self.wr32(RUNLIST_PREEMPT_REG, self.used_runlists);
-                    for _ in 0..50_000 {
-                        let v = self.rd32(RUNLIST_PREEMPT_REG);
-                        if v == u32::MAX || v & self.used_runlists == 0 {
-                            break;
-                        }
-                        unsafe { nv_rs_os_busy_us(1) };
-                    }
-                    let sched = self.rd32(SCHED_DISABLE_REG);
-                    if sched != u32::MAX {
-                        self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
+                    _ => {
+                        runlist_clean = false;
                     }
                 }
             }
@@ -2973,6 +4999,7 @@ impl LiveEngine {
             // PGRAPH can drain and `gr_unload` never times out.
             let pmc0 = self.rd32(0x100);
             if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+                recovery_ran = true;
                 for _ in 0..10_000 {
                     let v = self.rd32(0x10_0c80);
                     if v == u32::MAX || (v & 0x00ff_0000) != 0 {
@@ -2999,6 +5026,7 @@ impl LiveEngine {
             if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
                 || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
             {
+                recovery_ran = true;
                 const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
                     | (1 << 7)
                     | (1 << 9)
@@ -3017,6 +5045,24 @@ impl LiveEngine {
                 unsafe { nv_rs_os_busy_us(20) };
             }
             self.clear_pfifo_pbdma_intrs();
+            // If a recovery step (fault cancel or CE reset) ran after an initial runlist
+            // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
+            // independently confirms that all used runlist bits have retired. Never treat
+            // `wait_gr_idle()` as CE runlist retirement confirmation.
+            if !runlist_clean && runlist_preempt_issued && recovery_ran {
+                for _ in 0..1_000 {
+                    match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                        Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                            if v & self.used_runlists == 0 {
+                                runlist_clean = true;
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                    unsafe { nv_rs_os_busy_us(1) };
+                }
+            }
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
             if rl_evt != 0 {
@@ -3028,7 +5074,7 @@ impl LiveEngine {
             }
             let _ = self.rd32(0x2100);
             self.flush_bus();
-            let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+            gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
         }
         self.disarm_pgraph_irq();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
@@ -3064,25 +5110,119 @@ impl LiveEngine {
                 );
             }
         }
-        self.used_runlists = 0;
-        self.clear_and_free();
-        self.clear_pfifo_pbdma_intrs();
-        if let Err(error) = self.restore_pascal_userd_bar1() {
-            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+        if self.active && !self.pci.is_null() && !self.prepared_map_links.is_empty() {
+            self.abort_prepared_map_links();
         }
+        let has_sparse_adopt_pending = self
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.sparse_adopt_pending);
+        if self.active
+            && !self.pci.is_null()
+            && (self.pending_unmap_invalidation || has_sparse_adopt_pending)
+        {
+            let pdb = if self.pending_unmap_invalidation_pdb != 0 {
+                self.pending_unmap_invalidation_pdb
+            } else if let Some(entry) = self
+                .unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .find(|e| e.sparse_adopt_pending && e.pde3 != 0)
+            {
+                entry.pde3
+            } else if self.rm_default_pdb != 0 {
+                self.rm_default_pdb
+            } else {
+                self.vram_floor
+            };
+            if pdb != 0 && self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                let _ = self.on_full_invalidation_confirmed();
+            }
+        }
+        if self.active && !self.pci.is_null() && !self.unresolved_pt_detaches.is_empty() {
+            let mut pdbs = AutoKernelVec::<u64>::new();
+            for &entry in self.unresolved_pt_detaches.as_slice() {
+                if !pdbs.0.as_slice().contains(&entry.pde3) {
+                    let _ = pdbs.0.push(entry.pde3);
+                }
+            }
+            // Bounded cross-PDB follow-up passes: a confirmed `ALL_VA | ALL_PDB` invalidation
+            // on a later PDB resolves earlier PDBs' `parent_cleared` detaches and promotes
+            // `sparse_adopt_pending` leaves, which can unblock empty ancestor tables in those
+            // earlier PDBs even when `promoted == 0`. Cap at 6 passes (initial + up to 5 MMU
+            // v2 hierarchy levels) so termination is strictly bounded.
+            for _outer_pass in 0..6 {
+                let before_len = self.unresolved_pt_detaches.len();
+                let mut any_full_invalidation = false;
+                let mut promoted = 0usize;
+                for &pdb in pdbs.0.as_slice() {
+                    let (full_inv, p) = self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, true);
+                    any_full_invalidation |= full_inv;
+                    promoted = promoted.saturating_add(p);
+                }
+                let made_progress = self.unresolved_pt_detaches.len() < before_len
+                    || any_full_invalidation
+                    || promoted > 0;
+                if self.unresolved_pt_detaches.is_empty() || !made_progress {
+                    break;
+                }
+            }
+        }
+        let pt_clean = self.unresolved_pt_detaches.is_empty()
+            && self.prepared_map_links.is_empty()
+            && !self.pending_unmap_invalidation
+            && self.failed_pte_restores.is_empty()
+            && !self.pt_quiescence_unconfirmed;
+        let hw_clean = runlist_clean && gr_idle_clean;
+        if !pt_clean || !hw_clean {
+            self.pt_quiescence_unconfirmed = true;
+            if !self.pci.is_null() {
+                let pending =
+                    self.unresolved_pt_detaches
+                        .len()
+                        .saturating_add(self.prepared_map_links.len())
+                        .saturating_add(usize::from(self.pending_unmap_invalidation))
+                        .saturating_add(self.failed_pte_restores.len())
+                        .saturating_add(usize::from(!runlist_clean))
+                        .saturating_add(usize::from(!gr_idle_clean)) as u32;
+                unsafe {
+                    nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
+                }
+            }
+        }
+        if runlist_clean {
+            self.used_runlists = 0;
+        }
+        if pt_clean && hw_clean {
+            self.clear_and_free();
+        } else {
+            self.clear_runtime_vecs_preserving_unconfirmed(gr_idle_clean);
+        }
+        self.clear_pfifo_pbdma_intrs();
+        let bar1_clean = match self.restore_pascal_userd_bar1() {
+            Ok(()) => true,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+                false
+            }
+        };
         self.active = false;
-        self.gr_ctx_vram = 0;
-        self.bundle_cb_phys = 0;
-        self.pagepool_phys = 0;
-        self.attrib_cb_phys = 0;
+        if gr_idle_clean {
+            self.gr_ctx_vram = 0;
+            self.bundle_cb_phys = 0;
+            self.pagepool_phys = 0;
+            self.attrib_cb_phys = 0;
+        }
         self.bar1_identity_base = 0;
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if self.pascal_userd_bar1.is_none() {
+        if self.pascal_userd_bar1.is_none() && !self.pt_quiescence_unconfirmed {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
+        pt_clean && hw_clean && bar1_clean
     }
 
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
@@ -3136,6 +5276,23 @@ impl LiveEngine {
                 return Ok(());
             }
             EngineArchMode::Pascal(_) => {
+                // Wait for PRI FIFO space before issuing the Pascal MMU invalidate,
+                // matching `gp106_sec2_tlb.rs`, `invalidate_pascal_bar1`, and Volta.
+                let mut ready = false;
+                for _ in 0..10_000 {
+                    let v =
+                        self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
+                    if v == u32::MAX || v >> 20 == 0xbad {
+                        return Err(status::INVALID_STATE);
+                    }
+                    if v & 0x00ff_0000 != 0 {
+                        ready = true;
+                        break;
+                    }
+                }
+                if !ready {
+                    return Err(status::TIMEOUT);
+                }
                 let ops =
                     mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
                         pdb_phys,
@@ -3158,7 +5315,7 @@ impl LiveEngine {
         let mut ready = false;
         for _ in 0..10_000 {
             let v = self.pci_read32_checked(0x10_0c80)?;
-            if v == u32::MAX {
+            if v == u32::MAX || v >> 20 == 0xbad {
                 return Err(status::INVALID_STATE);
             }
             if v & 0x00ff_0000 != 0 {
@@ -3177,7 +5334,7 @@ impl LiveEngine {
         let mut acked = false;
         for _ in 0..10_000 {
             let v = self.pci_read32_checked(0x10_0c80)?;
-            if v == u32::MAX {
+            if v == u32::MAX || v >> 20 == 0xbad {
                 return Err(status::INVALID_STATE);
             }
             if v & 0x8000 != 0 {
@@ -3210,7 +5367,7 @@ impl LiveEngine {
             }
             MmioOp::Read32 { reg } => {
                 let v = self.pci_read32_checked(u64::from(reg))?;
-                if v == u32::MAX {
+                if v == u32::MAX || v >> 20 == 0xbad {
                     return Err(status::INVALID_STATE);
                 }
                 Ok(v)
@@ -3218,7 +5375,7 @@ impl LiveEngine {
             MmioOp::Poll32 { reg, mask, expect } => {
                 for _ in 0..10_000 {
                     let v = self.pci_read32_checked(u64::from(reg))?;
-                    if v == u32::MAX {
+                    if v == u32::MAX || v >> 20 == 0xbad {
                         return Err(status::INVALID_STATE);
                     }
                     if (v & mask) == expect {
@@ -3682,6 +5839,11 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        if self.pt_quiescence_unconfirmed {
+            self.active = false;
+            self.pci = core::ptr::null_mut();
+            return Err(-16);
+        }
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = if profile.id.is_maxwell() {
@@ -3711,6 +5873,15 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.free_pt_4k.clear_and_free();
+        self.free_pt_8k.clear_and_free();
+        self.owned_pt_4k.clear_and_free();
+        self.unresolved_pt_detaches.clear_and_free();
+        self.prepared_map_links.clear_and_free();
+        self.prepared_map_pdb = 0;
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        self.rm_default_pdb = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
@@ -3738,6 +5909,10 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
+        self.gr_ctx_vram = 0;
+        self.bundle_cb_phys = 0;
+        self.pagepool_phys = 0;
+        self.attrib_cb_phys = 0;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
@@ -4173,7 +6348,8 @@ impl LiveEngine {
 
 impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     fn read32(&mut self, offset: u32) -> u32 {
-        self.rd32(u64::from(offset))
+        self.pci_read32_checked(u64::from(offset))
+            .unwrap_or(u32::MAX)
     }
     fn write32(&mut self, offset: u32, value: u32) {
         self.wr32(u64::from(offset), value);
@@ -4322,14 +6498,7 @@ impl Engine for LiveEngine {
         start_page: u64,
         page_count: u64,
     ) -> NvStatus {
-        if self
-            .map_rm_default_sysmem(va, os_token, start_page, page_count)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_rm_default_sysmem(va, os_token, start_page, page_count)
     }
 
     fn map_default_vram(
@@ -4340,14 +6509,7 @@ impl Engine for LiveEngine {
         size: u64,
         pte_kind: u8,
     ) -> NvStatus {
-        if self
-            .map_rm_default_vram(va, vram_phys, size, pte_kind)
-            .is_some()
-        {
-            status::OK
-        } else {
-            status::NO_MEMORY
-        }
+        self.map_rm_default_vram(va, vram_phys, size, pte_kind)
     }
 
     fn unmap_default_vram(&mut self, _gpu: u32, va: u64, size: u64) {
@@ -4364,6 +6526,47 @@ impl Engine for LiveEngine {
         self.unmap_rm_default_vram_checked(va, size, restore_sparse)
     }
 
+    fn prepare_space_map(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
+        }
+        let target_pdb = if pdb_phys != 0 {
+            pdb_phys
+        } else {
+            if !self.active || self.pci.is_null() {
+                return status::INVALID_STATE;
+            }
+            let Some(pdb) = self.ensure_rm_default_pdb() else {
+                return status::NO_MEMORY;
+            };
+            pdb
+        };
+        self.begin_prepared_v2_tables(target_pdb, va, size)
+    }
+
+    fn finish_space_map(&mut self, _gpu: u32, pdb_phys: u64, commit: bool) {
+        let target_pdb = if pdb_phys != 0 {
+            pdb_phys
+        } else {
+            self.rm_default_pdb
+        };
+        if target_pdb != 0 {
+            self.finish_prepared_v2_tables(target_pdb, commit);
+        }
+    }
+
+    fn map_space_sysmem(
+        &mut self,
+        _gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        self.map_sysmem_in_pdb(pdb_phys, va, os_token, start_page, page_count)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn map_space_sysmem_with_flags(
         &mut self,
@@ -4378,21 +6581,45 @@ impl Engine for LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> NvStatus {
-        if pdb_phys != 0 || pte_kind != 0 {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
-        match self.map_rm_default_sysmem_with_flags(
+        let target_pdb = if pdb_phys != 0 {
+            pdb_phys
+        } else {
+            if !self.active || self.pci.is_null() {
+                return status::INVALID_STATE;
+            }
+            let Some(pdb) = self.ensure_rm_default_pdb() else {
+                return status::NO_MEMORY;
+            };
+            pdb
+        };
+        self.map_sysmem_in_pdb_full(
+            target_pdb,
             va,
             os_token,
             start_page,
             page_count,
+            pte_kind,
             read_only,
             volatile,
             restore_sparse,
-        ) {
-            Ok(()) => status::OK,
-            Err(st) => st,
-        }
+        )
+    }
+
+    fn map_space_vram(
+        &mut self,
+        _gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        self.map_vram_in_pdb(pdb_phys, va, vram_phys, size, pte_kind)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4408,10 +6635,24 @@ impl Engine for LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> NvStatus {
-        if pdb_phys != 0 {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.uses_mmu_v2() {
             return status::NOT_SUPPORTED;
         }
-        match self.map_rm_default_vram_with_flags(
+        let target_pdb = if pdb_phys != 0 {
+            pdb_phys
+        } else {
+            if !self.active || self.pci.is_null() {
+                return status::INVALID_STATE;
+            }
+            let Some(pdb) = self.ensure_rm_default_pdb() else {
+                return status::NO_MEMORY;
+            };
+            pdb
+        };
+        self.map_vram_in_pdb_full(
+            target_pdb,
             va,
             vram_phys,
             size,
@@ -4419,10 +6660,23 @@ impl Engine for LiveEngine {
             read_only,
             volatile,
             restore_sparse,
-        ) {
-            Ok(()) => status::OK,
-            Err(st) => st,
-        }
+        )
+    }
+
+    fn unmap_space(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        self.unmap_in_pdb(pdb_phys, va, size)
+    }
+
+    fn unmap_space_checked(
+        &mut self,
+        _gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.unmap_in_pdb_checked(pdb_phys, va, size, restore_sparse)
     }
 
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {
@@ -5017,7 +7271,8 @@ impl Engine for LiveEngine {
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
-            if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
+            let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+            if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
                 self.flush_bus();
@@ -5025,9 +7280,11 @@ impl Engine for LiveEngine {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
                     self.pramin_write64(pte4k + pte_idx * 8, 0);
+                    self.retire_created_pt_links(pde3, &mut created_links.0);
                     ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                 }
             } else {
+                self.retire_created_pt_links(pde3, &mut created_links.0);
                 ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
             }
         } else {
@@ -5207,26 +7464,29 @@ impl LiveEnginePool {
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
-    ) {
-        if self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1()) {
-            return;
+    ) -> Result<(), i32> {
+        if self.has_retained_recovery(gpu_id) {
+            return Err(-16);
         }
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| self.engines.iter().position(|e| !e.active && !e.has_pascal_userd_bar1()));
-        if let Some(idx) = slot {
-            self.engines[idx].activate(
-                gpu_id,
-                pci,
-                main_ctx_size,
-                bar1_base,
-                vram_usable,
-                golden,
-                runlists,
-            );
-        }
+            .or_else(|| {
+                self.engines.iter().position(|e| {
+                    !e.active && !e.has_pascal_userd_bar1() && !e.pt_quiescence_unconfirmed()
+                })
+            })
+            .ok_or(-28)?;
+        self.engines[slot].activate(
+            gpu_id,
+            pci,
+            main_ctx_size,
+            bar1_base,
+            vram_usable,
+            golden,
+            runlists,
+        )
     }
 
     #[inline(never)]
@@ -5242,6 +7502,9 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
+        if self.pt_quiescence_unconfirmed(gpu_id) {
+            return Err(-16);
+        }
         // A failed retirement retains the binding and GPU identity, but no
         // PCI pointer. Retry only on a fresh lease and after a read-only
         // check that the old BAR1 registers have already been restored.
@@ -5255,7 +7518,9 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1()).ok_or(-28)?;
+        let engine = self.engines.iter_mut()
+            .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.pt_quiescence_unconfirmed())
+            .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 
@@ -5335,7 +7600,8 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn deactivate_gpu(&mut self, gpu_id: u32) {
+    pub fn deactivate_gpu(&mut self, gpu_id: u32) -> bool {
+        let mut all_clean = true;
         for eng in self.engines.iter_mut() {
             if eng.active && eng.gpu_id != gpu_id {
                 for link in eng.nvlink_links.iter_mut() {
@@ -5349,9 +7615,25 @@ impl LiveEnginePool {
         }
         for eng in self.engines.iter_mut() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
-                eng.deactivate();
+                if !eng.deactivate() {
+                    all_clean = false;
+                }
             }
         }
+        all_clean && !self.has_retained_recovery(gpu_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn pt_quiescence_unconfirmed(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && e.pt_quiescence_unconfirmed())
+    }
+
+    fn has_retained_recovery(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|e| {
+            e.gpu_id == gpu_id && !e.active && (e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
+        })
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
@@ -6578,6 +8860,29 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn prepare_space_map(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.prepare_space_map(gpu, pdb_phys, va, size),
+            None => {
+                #[cfg(not(nv_rs_edu_guest))]
+                let gsp_pdb_ok =
+                    pdb_phys == 0 || crate::gsp_route::ga10x_has_vas_root(gpu, pdb_phys);
+                #[cfg(nv_rs_edu_guest)]
+                let gsp_pdb_ok = pdb_phys == 0;
+                if !gsp_pdb_ok {
+                    return status::NOT_SUPPORTED;
+                }
+                status::OK
+            }
+        }
+    }
+
+    fn finish_space_map(&mut self, gpu: u32, pdb_phys: u64, commit: bool) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.finish_space_map(gpu, pdb_phys, commit);
+        }
+    }
+
     fn unmap_space(&mut self, gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
         self.unmap_space_checked(gpu, pdb_phys, 0, va, size, false)
     }
@@ -6595,7 +8900,7 @@ impl Engine for LiveEnginePool {
             return status::OK;
         }
         if let Some(e) = self.by_gpu_mut(gpu) {
-            return e.unmap_space(gpu, pdb_phys, va, size);
+            return e.unmap_space_checked(gpu, pdb_phys, space_id, va, size, restore_sparse);
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -6614,6 +8919,21 @@ impl Engine for LiveEnginePool {
             }
         }
         status::NOT_SUPPORTED
+    }
+
+    fn map_space_sysmem(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count),
+            None => status::NOT_SUPPORTED,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6654,6 +8974,21 @@ impl Engine for LiveEnginePool {
                 }
                 status::OK
             }
+        }
+    }
+
+    fn map_space_vram(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind),
+            None => status::NOT_SUPPORTED,
         }
     }
 
@@ -6747,7 +9082,8 @@ impl Engine for LiveEnginePool {
 
 /// Encodes a GV100 MMU v2 4 KiB coherent sysmem PTE (`NV_MMU_VER2_PTE_*`) with `read_only`
 /// (bit 6) and `volatile` (bit 3) attributes.
-pub(crate) const fn default_space_sysmem_pte(phys: u64, read_only: bool, volatile: bool) -> u64 {
+#[cfg(test)]
+fn default_space_sysmem_pte(phys: u64, read_only: bool, volatile: bool) -> u64 {
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 2, 0, read_only, volatile)
 }
 
@@ -6765,7 +9101,324 @@ pub(crate) const fn default_space_vram_pte(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
+    use core::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_live_pci_irq() -> bool {
+        false
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_alloc_fault_ring(
+        _gpu_id: u32,
+        _phys: *mut u64,
+        _cpu: *mut *mut c_void,
+        _dev: *mut *mut c_void,
+        _entries: *mut u32,
+    ) -> i32 {
+        -19
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_bytes(_pci: *mut c_void, _bytes: *mut u64) -> i32 {
+        -19
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_os_busy_us(_microseconds: u32) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_os_schedule_tick() {}
+
+    struct MockPramin {
+        win: u32,
+        vram: BTreeMap<u64, u32>,
+        mmu_ctrl_val: u32,
+        mmu_ctrl_post_trigger_val: Option<u32>,
+        tlb_flushes: usize,
+        fail_tlb_flush: bool,
+        fail_tlb_remaining: usize,
+        fail_tlb_after: Option<usize>,
+        bus_flush_readback: u32,
+        bus_flushes: usize,
+        fail_bus_flush_after: Option<usize>,
+        fail_write_phys: Option<u64>,
+        skip_fail_write_hits: usize,
+        fail_read_phys: Option<u64>,
+        fail_read_remaining: usize,
+        ones_read_phys: Option<u64>,
+        ones_read_skip: usize,
+        ones_read_remaining: usize,
+        fail_pramin_win_read_after_write_fail: bool,
+        fail_pramin_win_read_armed: bool,
+        fail_window_restore_after_zeroing: Option<u64>,
+        fail_window_restore_armed: bool,
+        fecs_golden_ok: bool,
+        fecs_last_method: u32,
+        runlist_preempt_val: u32,
+        fail_runlist_preempt_write: bool,
+        clear_runlist_preempt_on_ce_reset: bool,
+        hub_fault_status: u32,
+        gr_busy_forever: bool,
+        fail_gr_cur_ctx_read: bool,
+    }
+
+    impl MockPramin {
+        fn new() -> Self {
+            Self {
+                win: 0,
+                vram: BTreeMap::new(),
+                mmu_ctrl_val: 0x0001_8000,
+                mmu_ctrl_post_trigger_val: None,
+                tlb_flushes: 0,
+                fail_tlb_flush: false,
+                fail_tlb_remaining: 0,
+                fail_tlb_after: None,
+                bus_flush_readback: 0,
+                bus_flushes: 0,
+                fail_bus_flush_after: None,
+                fail_write_phys: None,
+                skip_fail_write_hits: 0,
+                fail_read_phys: None,
+                fail_read_remaining: 0,
+                ones_read_phys: None,
+                ones_read_skip: 0,
+                ones_read_remaining: 0,
+                fail_pramin_win_read_after_write_fail: false,
+                fail_pramin_win_read_armed: false,
+                fail_window_restore_after_zeroing: None,
+                fail_window_restore_armed: false,
+                fecs_golden_ok: false,
+                fecs_last_method: 0,
+                runlist_preempt_val: 0,
+                fail_runlist_preempt_write: false,
+                clear_runlist_preempt_on_ce_reset: false,
+                hub_fault_status: 0,
+                gr_busy_forever: false,
+                fail_gr_cur_ctx_read: false,
+            }
+        }
+
+        fn read64(&self, phys: u64) -> u64 {
+            let lo = *self.vram.get(&phys).unwrap_or(&0);
+            let hi = *self.vram.get(&(phys + 4)).unwrap_or(&0);
+            u64::from(lo) | (u64::from(hi) << 32)
+        }
+
+        fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
+            if offset == PRAMIN_WIN_REG {
+                if self.fail_pramin_win_read_armed {
+                    return Err(status::INVALID_STATE);
+                }
+                return Ok(self.win);
+            }
+            if offset == BUS_FLUSH_REG {
+                return Ok(self.bus_flush_readback);
+            }
+            if offset == RUNLIST_PREEMPT_REG {
+                return Ok(self.runlist_preempt_val);
+            }
+            if offset == 0x10_0e60 {
+                return Ok(self.hub_fault_status);
+            }
+            if self.fail_gr_cur_ctx_read
+                && offset as u32 == nv_rs_core::gpu::gr_golden::GR_CUR_CTX
+            {
+                return Err(status::INVALID_STATE);
+            }
+            if self.gr_busy_forever {
+                use nv_rs_core::gpu::gr_golden as gg;
+                match offset as u32 {
+                    gg::GR_STATUS => return Ok(1),
+                    gg::GR_CUR_CTX => return Ok(0x8000_0001),
+                    gg::PMC_ENABLE => return Ok(gg::PMC_ENABLE_GR),
+                    gg::GR_ACTIVITY_PENDING => return Ok(1),
+                    _ => {}
+                }
+            }
+            if offset == 0x10_0c80 {
+                if self.fail_tlb_flush {
+                    return Err(status::INVALID_STATE);
+                }
+                return Ok(self.mmu_ctrl_val);
+            }
+            if offset == MMU_INVALIDATE_REG {
+                if self.fail_tlb_flush {
+                    return Err(status::INVALID_STATE);
+                }
+                return Ok(0);
+            }
+            if (PRAMIN_BASE..PRAMIN_BASE + 0x10_0000).contains(&offset) {
+                let phys = (u64::from(self.win) << 16) + (offset - PRAMIN_BASE);
+                if let Some(target) = self.fail_read_phys {
+                    if (phys == target || phys == target + 4) && self.fail_read_remaining > 0 {
+                        self.fail_read_remaining -= 1;
+                        return Err(status::INVALID_STATE);
+                    }
+                }
+                if let Some(target) = self.ones_read_phys {
+                    if phys == target || phys == target + 4 {
+                        if self.ones_read_skip > 0 {
+                            self.ones_read_skip -= 1;
+                        } else if self.ones_read_remaining > 0 {
+                            self.ones_read_remaining -= 1;
+                            return Ok(u32::MAX);
+                        }
+                    }
+                }
+                return Ok(*self.vram.get(&phys).unwrap_or(&0));
+            }
+            if self.fecs_golden_ok {
+                use nv_rs_core::gpu::gr_golden as gg;
+                match offset as u32 {
+                    gg::PMC_ENABLE => return Ok(gg::PMC_ENABLE_GR),
+                    gg::FE_CTXSW_HALT_REG => return Ok(0x1800),
+                    gg::GR_CLK_GATE_CTRL => return Ok(0xfe07_bfe7),
+                    gg::FECS_MAILBOX0 => {
+                        return Ok(match self.fecs_last_method {
+                            gg::FECS_METHOD_BIND => 0x10,
+                            gg::FECS_METHOD_GOLDEN_SAVE | gg::FECS_METHOD_SAVE => 0x01,
+                            _ => 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Ok(0)
+        }
+
+        fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
+            use nv_rs_core::gpu::gr_golden as gg;
+            if offset as u32 == gg::FECS_METHOD_PUSH {
+                self.fecs_last_method = val;
+                return Ok(());
+            }
+            if offset == PRAMIN_WIN_REG {
+                if core::mem::take(&mut self.fail_window_restore_armed) {
+                    return Err(status::INVALID_STATE);
+                }
+                self.win = val;
+                return Ok(());
+            }
+            if offset == 0x200 && self.clear_runlist_preempt_on_ce_reset {
+                self.runlist_preempt_val = 0;
+                return Ok(());
+            }
+            if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
+                return Err(status::INVALID_STATE);
+            }
+            if offset == BUS_FLUSH_REG {
+                if self
+                    .fail_bus_flush_after
+                    .is_some_and(|n| self.bus_flushes >= n)
+                {
+                    return Err(status::INVALID_STATE);
+                }
+                self.bus_flushes += 1;
+                return Ok(());
+            }
+            if offset == MMU_INVALIDATE_REG {
+                if self.fail_tlb_remaining > 0 {
+                    self.fail_tlb_remaining -= 1;
+                    return Err(status::INVALID_STATE);
+                }
+                let fail = self.fail_tlb_flush
+                    || self.fail_tlb_after.is_some_and(|n| self.tlb_flushes >= n);
+                if fail {
+                    return Err(status::INVALID_STATE);
+                }
+                if let Some(next_ctrl) = self.mmu_ctrl_post_trigger_val.take() {
+                    self.mmu_ctrl_val = next_ctrl;
+                }
+                self.tlb_flushes += 1;
+                return Ok(());
+            }
+            if (PRAMIN_BASE..PRAMIN_BASE + 0x10_0000).contains(&offset) {
+                let phys = (u64::from(self.win) << 16) + (offset - PRAMIN_BASE);
+                if let Some(target) = self.fail_write_phys {
+                    if phys == target || phys == target + 4 {
+                        if self.skip_fail_write_hits > 0 {
+                            self.skip_fail_write_hits -= 1;
+                        } else {
+                            if self.fail_pramin_win_read_after_write_fail {
+                                self.fail_pramin_win_read_armed = true;
+                            }
+                            return Err(status::INVALID_STATE);
+                        }
+                    }
+                }
+                if val == 0 {
+                    self.vram.remove(&phys);
+                } else {
+                    self.vram.insert(phys, val);
+                }
+                if let Some(pte) = self.fail_window_restore_after_zeroing {
+                    if phys == pte + 4 && self.read64(pte) == 0 {
+                        self.fail_window_restore_after_zeroing = None;
+                        self.fail_window_restore_armed = true;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(())
+        }
+    }
+
+    std::thread_local! {
+        static ACTIVE_MOCK_PCI: Cell<*mut c_void> = const { Cell::new(core::ptr::null_mut()) };
+        static MOCK_PRAMIN: RefCell<Option<MockPramin>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn mock_pci_read32(pci: *mut c_void, offset: u64) -> Option<Result<u32, NvStatus>> {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return None;
+        }
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_read32(offset)))
+    }
+
+    pub(super) fn mock_pci_write32(
+        pci: *mut c_void,
+        offset: u64,
+        val: u32,
+    ) -> Option<Result<(), NvStatus>> {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return None;
+        }
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
+    }
+
+    struct MockPraminGuard(*mut c_void);
+
+    impl MockPraminGuard {
+        fn install() -> Self {
+            let token = 0x1000 as *mut c_void;
+            MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(MockPramin::new()));
+            ACTIVE_MOCK_PCI.with(|c| c.set(token));
+            Self(token)
+        }
+
+        fn pci(&self) -> *mut c_void {
+            self.0
+        }
+
+        fn with<R>(&self, f: impl FnOnce(&mut MockPramin) -> R) -> R {
+            MOCK_PRAMIN.with(|m| f(m.borrow_mut().as_mut().expect("mock pramin installed")))
+        }
+    }
+
+    impl Drop for MockPraminGuard {
+        fn drop(&mut self) {
+            ACTIVE_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
+            MOCK_PRAMIN.with(|m| *m.borrow_mut() = None);
+        }
+    }
 
     #[test]
     fn preempt_wait_honors_manual_timeout_budget_and_default() {
@@ -6812,41 +9465,41 @@ mod tests {
     fn live_engine_unmap_default_vram_checked_and_sysmem_flags_contracts() {
         let mut eng = LiveEngine::new();
         // Inactive LiveEngine fails closed on nonzero unmap and accepts zero-size unmap.
-        assert_eq!(eng.unmap_default_vram_checked(1, 0x1_0000, 0, false), status::OK);
+        assert_eq!(
+            eng.unmap_default_vram_checked(1, 0x1_0000, 0, false),
+            status::OK
+        );
         assert_eq!(
             eng.unmap_default_vram_checked(1, 0x1_0000, 0x1000, false),
             status::INVALID_STATE
         );
-        // LiveEngine accepts valid read_only / volatile combinations on default space (reaching
-        // `ensure_rm_default_pdb` -> NO_MEMORY when inactive), while still rejecting nonzero
-        // sysmem pte_kind or nonzero explicit PDBs with NOT_SUPPORTED.
+        // MMU v2 LiveEngine supports explicit PDBs, sysmem pte_kind, read_only, volatile, and
+        // restore_sparse — failing with INVALID_STATE when inactive (not NOT_SUPPORTED).
         assert_eq!(
             eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x06, false, true, false),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, true, true, false),
-            status::NO_MEMORY
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_sysmem_with_flags(1, 0, 0x1_0000, 1, 0, 1, 0x00, false, false, true),
-            status::NO_MEMORY
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_sysmem_with_flags(1, 0x2000, 0x1_0000, 1, 0, 1, 0x00, false, true, false),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
-            eng.map_space_vram_with_flags(
-                1, 0, 0x1_0000, 0x2_0000, 0x1000, 0xfe, true, true, true
-            ),
-            status::NO_MEMORY
+            eng.map_space_vram_with_flags(1, 0, 0x1_0000, 0x2_0000, 0x1000, 0xfe, true, true, true),
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_vram_with_flags(
                 1, 0x2000, 0x1_0000, 0x2_0000, 0x1000, 0xfe, false, false, false
             ),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
 
         // `last_map_unconfirmed` and `last_map_touched_ptes` lifecycle on LiveEngine.
@@ -6869,9 +9522,18 @@ mod tests {
         // `volatile` bit 3, `APERTURE` bits 2:1, `VALID` bit 0, `KIND` bits 63:56).
         let phys = 0x0012_3450_0000u64;
         let addr_bits = (phys >> 12) << 8;
-        assert_eq!(default_space_sysmem_pte(phys, false, false), addr_bits | 0x05);
-        assert_eq!(default_space_sysmem_pte(phys, false, true), addr_bits | 0x0d);
-        assert_eq!(default_space_sysmem_pte(phys, true, false), addr_bits | 0x45);
+        assert_eq!(
+            default_space_sysmem_pte(phys, false, false),
+            addr_bits | 0x05
+        );
+        assert_eq!(
+            default_space_sysmem_pte(phys, false, true),
+            addr_bits | 0x0d
+        );
+        assert_eq!(
+            default_space_sysmem_pte(phys, true, false),
+            addr_bits | 0x45
+        );
         assert_eq!(default_space_sysmem_pte(phys, true, true), addr_bits | 0x4d);
         let kind_bits = 0xfeu64 << 56;
         assert_eq!(
@@ -6999,11 +9661,3876 @@ mod tests {
             pool.unmap_default_vram_checked(0x1060, 0x1_2000_0000, 0x1000, false),
             status::NOT_SUPPORTED
         );
+        // LiveEnginePool prepare_space_map allows GA10x default-root and fails closed on
+        // unknown explicit PDBs.
+        assert_eq!(
+            pool.prepare_space_map(0x1060, 0, 0x1_2000_0000, 0x1000),
+            status::OK
+        );
+        assert_eq!(
+            pool.prepare_space_map(0x1060, 0x2000_0000, 0x1_2000_0000, 0x1000),
+            status::NOT_SUPPORTED
+        );
         // An explicit non-zero PDB with no live engine or active GSP VAS cannot confirm
         // retirement and must fail closed with NOT_SUPPORTED.
         assert_eq!(
             pool.unmap_space_checked(0x1060, 0x2000_0000, 1, 0x1_2000_0000, 0x1000, false),
             status::NOT_SUPPORTED
         );
+    }
+
+    #[test]
+    fn alloc_vram_pt_preserves_headroom_and_reuses_reclaimed_4k_tables() {
+        let mut eng = LiveEngine::new();
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1100_2000;
+
+        // First two 4 KiB PT allocations succeed down to vram_floor + 16 MiB.
+        let p1 = eng.alloc_vram_pt(0x1000).unwrap();
+        let p2 = eng.alloc_vram_pt(0x1000).unwrap();
+        assert_eq!((p1, p2), (0x1100_1000, 0x1100_0000));
+        // Next PT allocation stops at the 16 MiB reserve, leaving general alloc_vram headroom.
+        assert_eq!(eng.alloc_vram_pt(0x1000), None);
+        assert!(eng.alloc_vram(0x10_0000, 0x1000).is_some());
+
+        // Reclaimed 4 KiB tables pushed into free_pt_4k are reused even at the reserve boundary.
+        assert!(eng.free_pt_4k.push(p1).is_some());
+        assert_eq!(eng.alloc_vram_pt(0x1000), Some(p1));
+        assert_eq!(eng.alloc_vram_pt(0x1000), None);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn clamped_pascal_default_root_allocates_down_to_vram_floor() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(128 * 1024 * 1024);
+        assert_eq!(floor, 112 * 1024 * 1024);
+        assert_eq!(cursor, 124 * 1024 * 1024);
+
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        assert_eq!(eng.pt_floor(true), floor);
+        assert_eq!(eng.pt_floor(false), floor + PT_RESERVE_BYTES);
+        // Explicit-PDB page tables still honor the 16 MiB headroom reserve.
+        assert_eq!(eng.alloc_vram_pt_for_root(0x1000, false), None);
+
+        // Default-root PDB and its full 4-level child chain allocate down to `vram_floor`.
+        let pde3 = eng.ensure_rm_default_pdb().expect("default pdb");
+        assert!(pde3 >= floor && pde3 < cursor);
+        assert_eq!(
+            eng.map_rm_default_vram(0x1_0000_0000, 0x20_0000, 0x1000, 0),
+            status::OK
+        );
+
+        // Direct default-root PT allocation continues all the way down to `vram_floor`.
+        eng.vram_cursor = floor + 0x5000;
+        let pde2 = eng.alloc_vram_pt_for_root(0x1000, true).unwrap();
+        let pde1 = eng.alloc_vram_pt_for_root(0x1000, true).unwrap();
+        let pde0 = eng.alloc_vram_pt_for_root(0x2000, true).unwrap();
+        let pte4k = eng.alloc_vram_pt_for_root(0x1000, true).unwrap();
+        assert_eq!(
+            (pde2, pde1, pde0, pte4k),
+            (floor + 0x4000, floor + 0x3000, floor + 0x1000, floor)
+        );
+        assert_eq!(eng.alloc_vram_pt_for_root(0x1000, true), None);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn preflight_failure_detaches_only_new_links_and_reclaims_or_quarantines() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        // Allocate explicit PDB `pde3` and pre-populate the last 2 MiB slot of PDE0[0]
+        // (`va = 0x1fe0_0000`, i3=0, i2=0, i1=0, i0=255).
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(eng.prepare_v2_tables(pde3, 0x1fe0_0000, 0x1000), status::OK);
+
+        let e3_0 = mock.with(|m| m.read64(pde3));
+        assert_eq!(e3_0 & 0x7, 0x2);
+        let pde2 = (e3_0 >> 8) << 12;
+        let e2_0 = mock.with(|m| m.read64(pde2));
+        assert_eq!(e2_0 & 0x7, 0x2);
+        let pde1 = (e2_0 >> 8) << 12;
+        let e1_0 = mock.with(|m| m.read64(pde1));
+        assert_eq!(e1_0 & 0x7, 0x2);
+        let pde0_0 = (e1_0 >> 8) << 12;
+        let e0_255 = mock.with(|m| m.read64(pde0_0 + 255 * 16 + 8));
+        assert_eq!(e0_255 & 0x7, 0x2);
+
+        // Leave exactly 12 KiB above the 16 MiB explicit-PDB reserve: enough for Chunk 1
+        // (`va = 0x2000_0000`, i1=1, i0=0) to allocate a new 8 KiB PDE0 + 4 KiB PTE4K,
+        // forcing Chunk 2 (`va = 0x2020_0000`, i1=1, i0=1) to fail with NO_MEMORY.
+        let pt_floor = eng.pt_floor(false);
+        eng.vram_cursor = pt_floor + 0x3000;
+        let flushes_before = mock.with(|m| m.tlb_flushes);
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(
+                pde3,
+                0x1fe0_0000,
+                0x40_0000,
+                0x60_0000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::NO_MEMORY
+        );
+        assert!(!eng.last_map_touched_ptes);
+        assert!(!eng.last_map_unconfirmed);
+
+        // Pre-existing links remain untouched.
+        assert_eq!(mock.with(|m| m.read64(pde3)), e3_0);
+        assert_eq!(mock.with(|m| m.read64(pde2)), e2_0);
+        assert_eq!(mock.with(|m| m.read64(pde1)), e1_0);
+        assert_eq!(mock.with(|m| m.read64(pde0_0 + 255 * 16 + 8)), e0_255);
+
+        // Newly created links for i1=1 (`pde0_1`) and its child `pte4k_1` are detached,
+        // TLB invalidation ran, and both pages were returned to the free pools.
+        assert_eq!(mock.with(|m| m.read64(pde1 + 8)), 0);
+        assert!(mock.with(|m| m.tlb_flushes) > flushes_before);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pt_floor + 0x1000]);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pt_floor]);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+
+        // Repeat with TLB flush failing during rollback: pages must NOT be returned to free
+        // pools prematurely and must be quarantined until a later retry confirms invalidation.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_eq!(
+            eng.prepare_v2_tables(pde3, 0x1fe0_0000, 0x60_0000),
+            status::NO_MEMORY
+        );
+        assert_eq!(mock.with(|m| m.read64(pde1 + 8)), 0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+
+        // Once TLB invalidation recovers, the next call on `pde3` drains quarantine and
+        // returns both tables to the free pools.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(eng.prepare_v2_tables(pde3, 0x1fe0_0000, 0x1000), status::OK);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pt_floor]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pt_floor + 0x1000]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn unmap_failed_reclaim_detach_quarantines_and_recovers_on_retry() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x0)
+            .unwrap()
+            .unwrap();
+
+        // Allow the first TLB flush (leaf PTE retirement) and first pde0_slot write (detach),
+        // then fail the second TLB flush (reclaim invalidation) and the restore write to pde0_slot.
+        let base_flushes = mock.with(|m| m.tlb_flushes);
+        mock.with(|m| {
+            m.fail_tlb_after = Some(base_flushes + 1);
+            m.fail_write_phys = Some(pde0_slot);
+            m.skip_fail_write_hits = 2; // 2 dwords for the initial 64-bit clear write
+        });
+
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, pte4k);
+
+        // Clear fault injection and issue a subsequent unmap: quarantine retries and reclaims `pte4k`.
+        mock.with(|m| {
+            m.fail_tlb_after = None;
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn uses_mmu_v2_and_unconfirmed_map_tracking_match_arch() {
+        let mut eng = LiveEngine::new();
+        assert!(eng.uses_mmu_v2());
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        assert!(eng.uses_mmu_v2());
+        eng.arch_mode = EngineArchMode::GspRm(ArchFamily::Ampere);
+        assert!(eng.uses_mmu_v2());
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        assert!(!eng.uses_mmu_v2());
+
+        assert_eq!(
+            eng.prepare_space_map(0, 0x2000, 0x1000, 0x1000),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_space_vram(0, 0x2000, 0x1000, 0x4000, 0x1000, 0),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_space_sysmem(0, 0x2000, 0x1000, 1, 0, 1),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.unmap_space(0, 0x2000, 0x1000, 0x1000),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.unmap_space_checked(0, 0x2000, 1, 0x1000, 0x1000, true),
+            status::NOT_SUPPORTED
+        );
+
+        eng.last_map_unconfirmed = true;
+        eng.last_map_touched_ptes = true;
+        assert!(eng.last_map_unconfirmed());
+        assert!(eng.take_last_map_unconfirmed(0));
+        assert!(!eng.last_map_unconfirmed());
+        assert!(eng.take_last_map_touched_ptes(0));
+        assert!(!eng.take_last_map_touched_ptes(0));
+        eng.last_map_unconfirmed = true;
+        eng.last_map_touched_ptes = true;
+        eng.clear_last_map_unconfirmed(0);
+        assert!(!eng.last_map_unconfirmed());
+        assert!(!eng.take_last_map_touched_ptes(0));
+    }
+
+    #[test]
+    fn maxwell_default_page_dir_allocates_v1_root_while_v2_ops_reject() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        // Active Maxwell engine with VRAM returns a 16 KiB zeroed MMU v1 default root.
+        let root = eng.default_page_dir(0).expect("maxwell default root");
+        assert_eq!(root, 0x11ff_c000);
+        assert_eq!(root & 0xfff, 0);
+        assert_eq!(eng.vram_cursor, root);
+        // Repeated lookup returns the cached root without reallocating.
+        assert_eq!(eng.default_page_dir(0), Some(root));
+        assert_eq!(eng.vram_cursor, root);
+
+        // MMU v2 operations still reject Maxwell without modifying the default root.
+        assert_eq!(
+            eng.prepare_space_map(0, 0, 0x1_0000, 0x1000),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_default_vram(0, 0x1_0000, 0x40_0000, 0x1000, 0),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_default_sysmem(0, 0x1_0000, 1, 0, 1),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0, 0, 0x1_0000, 0x40_0000, 0x1000, 0, false, false, false
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.map_space_sysmem_with_flags(0, 0, 0x1_0000, 1, 0, 1, 0, false, true, false),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            eng.unmap_default_vram_checked(0, 0x1_0000, 0x1000, false),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(eng.vram_cursor, root);
+
+        // Insufficient VRAM for the 16 KiB Maxwell root fails cleanly with None.
+        let mut oom_eng = LiveEngine::new();
+        oom_eng.active = true;
+        oom_eng.pci = mock.pci();
+        oom_eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        oom_eng.vram_floor = 0x1000_0000;
+        oom_eng.vram_cursor = 0x1000_3000;
+        assert_eq!(oom_eng.default_page_dir(0), None);
+        assert_eq!(oom_eng.vram_cursor, 0x1000_3000);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn quarantine_capacity_prereserved_before_link_publish_and_unmap_reclaim() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let cursor_before_preflight = eng.vram_cursor;
+
+        // Part A: if quarantine capacity reservation fails during preflight, no child link is
+        // published and no VRAM is consumed. (Allow 1 alloc for `created_links.reserve_one`,
+        // then fail `unresolved_pt_detaches.reserve_total`.)
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(1);
+            assert_eq!(eng.prepare_v2_tables(pde3, 0x0, 0x1000), status::NO_MEMORY);
+        }
+        assert_eq!(mock.with(|m| m.read64(pde3)), 0);
+        assert_eq!(eng.vram_cursor, cursor_before_preflight);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+
+        // Part B: map 1 page cleanly, then fail quarantine reserve during unmap reclaim.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x0)
+            .unwrap()
+            .unwrap();
+        let expected_pde0 = ((pte4k >> 12) << 8) | 2;
+        // Pre-reserve `free_pt_4k` and drop prior quarantine capacity so only
+        // `unresolved_pt_detaches` needs to grow, then allow 1 allocation for
+        // `empty_tables.push` and fail `unresolved_pt_detaches.reserve_total`.
+        assert!(eng.free_pt_4k.reserve_total(1));
+        eng.unresolved_pt_detaches.clear_and_free();
+        assert_eq!(eng.unresolved_pt_detaches.cap(), 0);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(1);
+            assert_eq!(
+                eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+                status::OK
+            );
+        }
+        // Leaf PTE is cleared, but empty leaf table stays linked because quarantine reserve failed.
+        assert_eq!(mock.with(|m| m.read64(pte4k)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), expected_pde0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.unresolved_pt_detaches.is_empty());
+
+        // Part C: once preflight has reserved quarantine capacity before publishing links,
+        // failing free-pool growth during `retire_created_pt_links` still preserves every
+        // detached page in `unresolved_pt_detaches` under complete `kvzalloc` OOM.
+        eng.free_pt_4k.clear_and_free();
+        eng.free_pt_8k.clear_and_free();
+        let mut created = AutoKernelVec::<CreatedPtLink>::new();
+        let pte4k_new = eng
+            .walk_or_alloc_v2_pte4k_checked(pde3, 0x2000_0000, &mut created.0)
+            .unwrap();
+        assert_eq!(created.0.len(), 2); // new pde0 + new pte4k
+        eng.pending_unmap_invalidation = true;
+        eng.pending_unmap_invalidation_pdb = pde3;
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.retire_created_pt_links(pde3, &mut created.0);
+        }
+        assert!(created.0.is_empty());
+        assert!(!eng.pending_unmap_invalidation);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.child_phys == pte4k_new));
+        // Recovery drains quarantine once memory pressure clears.
+        assert_eq!(eng.prepare_v2_tables(pde3, 0x0, 0x1000), status::OK);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_new));
+        assert_eq!(eng.free_pt_8k.len(), 1);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn unmap_confirmed_reclaim_retires_quarantine_record_and_prevents_double_free() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x0)
+            .unwrap()
+            .unwrap();
+        let expected_pde0 = ((pte4k >> 12) << 8) | 2;
+
+        // Unmap #1: leaf PTE clear + TLB flush #1 succeed, detach succeeds, reclaim TLB flush #2
+        // fails, restore of `pde0_slot` succeeds, and the post-restore bus flush fails ->
+        // leaf remains linked AND is recorded in `unresolved_pt_detaches` with `parent_cleared=false`.
+        let base_tlb = mock.with(|m| m.tlb_flushes);
+        let base_bus = mock.with(|m| m.bus_flushes);
+        mock.with(|m| {
+            m.fail_tlb_after = Some(base_tlb + 1);
+            // Bus flush 1: after leaf PTE clear. Bus flushes 2 & 3: inside GV100
+            // `flush_tlb_checked` #1. Bus flush 4: after detach write.
+            // Bus flush 5: after restore write (fails!).
+            m.fail_bus_flush_after = Some(base_bus + 4);
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), expected_pde0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, pte4k);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+
+        // Unmap #2 with reclaim still failing (TLB flush #2 fails): quarantine record is RETAINED
+        // and `pte4k` is NOT pushed to `free_pt_4k`.
+        let base_tlb2 = mock.with(|m| m.tlb_flushes);
+        mock.with(|m| {
+            m.fail_bus_flush_after = None;
+            m.fail_tlb_after = Some(base_tlb2 + 1);
+            // Skip quarantine retry via transient read failure on `pde0_slot` (1 dword read fails).
+            m.fail_read_phys = Some(pde0_slot);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), expected_pde0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+
+        // Unmap #3: quarantine retry skips the record (transient read failure on `pde0_slot`),
+        // then the unmap walk itself detaches `pte4k`, confirms invalidation, retires the
+        // matching quarantine record, and pushes `pte4k` to `free_pt_4k` ONCE.
+        mock.with(|m| {
+            m.fail_tlb_after = None;
+            m.fail_bus_flush_after = None;
+            m.fail_read_phys = Some(pde0_slot);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k]);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+
+        // Reassign `pte4k` to a second address space `pde3_other`, then trigger another pass on
+        // `pde3`: `pte4k` must NEVER be double-pooled while live in `pde3_other`.
+        let pde3_other = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3_other, 0x0, 0x80_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert!(eng.free_pt_4k.is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn scatter_prepare_abort_reclaims_unused_tables_and_preserves_existing_and_sparse() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Pre-existing mapping at VA 0x0 (slot 0 of PDE0[0]).
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (slot0, pte4k_0) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x0)
+            .unwrap()
+            .unwrap();
+        let slot0_val = mock.with(|m| m.read64(slot0));
+        let pte0_val = mock.with(|m| m.read64(pte4k_0));
+
+        // Case A: scatter `prepare_space_map` allocates tables for [0x20_0000, 0x60_0000),
+        // then extent 0 fails allocating `old_ptes` before touching any leaf PTE ->
+        // `finish_space_map(..., false)` reclaims both newly linked tables while preserving slot 0.
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x20_0000, 0x40_0000),
+            status::OK
+        );
+        assert_eq!(eng.prepared_map_links.len(), 2);
+        let (slot1, pte4k_1) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x20_0000)
+            .unwrap()
+            .unwrap();
+        let (slot2, pte4k_2) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x40_0000)
+            .unwrap()
+            .unwrap();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                eng.map_space_vram_with_flags(
+                    0, pde3, 0x20_0000, 0x80_0000, 0x1000, 0, false, false, false
+                ),
+                status::NO_MEMORY
+            );
+        }
+        assert!(!eng.last_map_touched_ptes);
+        eng.finish_space_map(0, pde3, false);
+        assert!(eng.prepared_map_links.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot1)), 0);
+        assert_eq!(mock.with(|m| m.read64(slot2)), 0);
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_1));
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_2));
+        // Pre-existing mapping untouched.
+        assert_eq!(mock.with(|m| m.read64(slot0)), slot0_val);
+        assert_eq!(mock.with(|m| m.read64(pte4k_0)), pte0_val);
+
+        // Case B: mid-scatter failure with `restore_sparse = true` across a new PDE0[1]
+        // ([0x2000_0000, 0x2040_0000)): extent 0 is mapped and then unmapped with
+        // `restore_sparse = true` (leaving `SPARSE_PTE` in `pte4k_a`), while extent 1's
+        // untouched `pte4k_b` is reclaimed on `finish_space_map(..., false)`.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x2000_0000, 0x40_0000),
+            status::OK
+        );
+        assert_eq!(eng.prepared_map_links.len(), 3); // new pde0_1 + pte4k_a + pte4k_b
+        let (slot_a, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2000_0000)
+            .unwrap()
+            .unwrap();
+        let (slot_b, pte4k_b) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2020_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0,
+                pde3,
+                0x2000_0000,
+                0x90_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                true
+            ),
+            status::OK
+        );
+        assert_eq!(
+            eng.unmap_space_checked(0, pde3, 0, 0x2000_0000, 0x1000, true),
+            status::OK
+        );
+        eng.finish_space_map(0, pde3, false);
+        assert!(eng.prepared_map_links.is_empty());
+        // `pte4k_a` and its `SPARSE_PTE` stay linked; untouched `pte4k_b` is detached & reclaimed.
+        assert_ne!(mock.with(|m| m.read64(slot_a)), 0);
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k_a)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(mock.with(|m| m.read64(slot_b)), 0);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_b]);
+        assert!(eng.free_pt_8k.is_empty());
+
+        // Case C: mid-scatter failure with `restore_sparse = false` across a new PDE0[2]
+        // ([0x4000_0000, 0x4040_0000)): prefix unmap reclaims `pte4k_c`, then abort reclaims
+        // `pte4k_d` AND the now-empty `pde0_2` without double-freeing `pte4k_c`.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x4000_0000, 0x40_0000),
+            status::OK
+        );
+        assert_eq!(eng.prepared_map_links.len(), 3);
+        let pde0_2 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (_, pte4k_c) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .unwrap();
+        let (_, pte4k_d) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4020_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0,
+                pde3,
+                0x4000_0000,
+                0xa0_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::OK
+        );
+        assert_eq!(
+            eng.unmap_space_checked(0, pde3, 0, 0x4000_0000, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_c]);
+        eng.finish_space_map(0, pde3, false);
+        assert!(eng.prepared_map_links.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_c, pte4k_d]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_2]);
+        assert!(eng
+            .walk_v2_pte4k_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .is_none());
+        assert!(eng
+            .walk_v2_pte4k_checked(pde3, 0x4020_0000)
+            .unwrap()
+            .is_none());
+
+        // Case D: commit clears the preparation journal while keeping prepared tables linked.
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x6000_0000, 0x1000),
+            status::OK
+        );
+        assert!(!eng.prepared_map_links.is_empty());
+        eng.finish_space_map(0, pde3, true);
+        assert!(eng.prepared_map_links.is_empty());
+        assert!(eng
+            .walk_v2_pte4k_checked(pde3, 0x6000_0000)
+            .unwrap()
+            .is_some());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn rollback_map_failure_restore_sparse_retains_populated_branch_and_retires_untouched() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Subcase A: 2-page remap across 2 MiB boundary (`0x1ff_f000` -> `0x200_0000`) with
+        // `restore_sparse = true`, where slot 0 has a pre-existing valid PTE and preflight
+        // allocates a brand-new leaf for slot 1. Page 1 read fails after page 0 is written ->
+        // page 0's prior PTE is restored AND the untouched slot-1 leaf is retired.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x1ff_f000, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (_, pte4k_0) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x1ff_f000)
+            .unwrap()
+            .unwrap();
+        let orig_pte_0 = mock.with(|m| m.read64(pte4k_0 + 511 * 8));
+        // Predict the exact physical address `alloc_vram_pt_tracked` will hand to slot 1's leaf.
+        let predicted_pte4k_1 = eng.vram_cursor - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_1);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x1ff_f000, 0x80_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        assert!(!eng.last_map_unconfirmed);
+        assert_eq!(mock.with(|m| m.read64(pte4k_0 + 511 * 8)), orig_pte_0);
+        assert!(eng
+            .walk_v2_pte4k_checked(pde3, 0x200_0000)
+            .unwrap()
+            .is_none());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[predicted_pte4k_1]);
+
+        // Subcase B: brand-new PDE0[1] + two newly created leaf tables across 2 MiB boundary
+        // (`0x201f_f000` -> `0x2020_0000`) with `restore_sparse = true`. Page 0 is written into
+        // `pte4k_a` (restored to `SPARSE_PTE`), page 1 read fails on untouched `pte4k_b` ->
+        // `pde0_1` and `pte4k_a` stay linked, while untouched `pte4k_b` is retired to `free_pt_4k`.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        // Allocation order in Pass 1: pde0_1 (0x2000), pte4k_a (0x1000), pte4k_b (0x1000).
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_a = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_b = predicted_pte4k_a - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_b);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        assert!(!eng.last_map_unconfirmed);
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, 0x201f_f000).unwrap(),
+            Some(predicted_pte4k_a)
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_a + 511 * 8)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(), None);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[predicted_pte4k_b]);
+        assert!(eng.free_pt_8k.is_empty());
+
+        // Subcase C: when rollback TLB invalidation fails (`last_map_unconfirmed == true`),
+        // preserve the retirement skip for ALL newly created links.
+        eng.free_pt_4k.clear_len();
+        let predicted_pte4k_c = eng.vram_cursor - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_c);
+            m.fail_read_remaining = 1;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0xa0_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(),
+            Some(predicted_pte4k_c)
+        );
+        assert!(eng.free_pt_4k.is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn mark_retained_created_links_o1_leaf_index_retains_ancestors_and_retires_sibling_across_2m() {
+        // Direct unit check on `mark_retained_created_links`: O(1) `created_leaf_idx` lookup
+        // plus O(links) `parent_link_idx` propagation retains only the restored leaf and its
+        // ancestor chain while leaving untouched sibling leaves and sibling subtrees unretained.
+        let mut links = AutoKernelVec::<CreatedPtLink>::new();
+        // idx 0: pde2 (root parent pre-existed)
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x1000,
+                child_phys: 0x2000,
+                child_bytes: 0x1000,
+                parent_link_idx: NO_CREATED_LINK,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: false,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+        // idx 1: pde1 -> parent idx 0 (pde2)
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x2000,
+                child_phys: 0x3000,
+                child_bytes: 0x1000,
+                parent_link_idx: 0,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: false,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+        // idx 2: pde0_a -> parent idx 1 (pde1)
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x3000,
+                child_phys: 0x4000,
+                child_bytes: 0x2000,
+                parent_link_idx: 1,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: false,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+        // idx 3: pte4k_a0 -> parent idx 2 (pde0_a) [restored non-zero PTE]
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x4008,
+                child_phys: 0x6000,
+                child_bytes: 0x1000,
+                parent_link_idx: 2,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: true,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+        // idx 4: pte4k_a1 -> parent idx 2 (pde0_a) [untouched sibling across 2 MiB boundary]
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x4018,
+                child_phys: 0x7000,
+                child_bytes: 0x1000,
+                parent_link_idx: 2,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: true,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+        // idx 5: pde0_b -> parent idx 1 (pde1) [untouched sibling subtree]
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x3008,
+                child_phys: 0x8000,
+                child_bytes: 0x2000,
+                parent_link_idx: 1,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: false,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+        // idx 6: pte4k_b0 -> parent idx 5 (pde0_b) [untouched sibling subtree leaf]
+        assert!(links
+            .0
+            .push(CreatedPtLink {
+                parent_entry_phys: 0x8008,
+                child_phys: 0xa000,
+                child_bytes: 0x1000,
+                parent_link_idx: 5,
+                parent_cleared: false,
+                retain: false,
+                deferred_by_child: false,
+                is_leaf: true,
+                detach_started: false,
+                sparse_adopted: false,
+                sparse_adopt_pending: false,
+            })
+            .is_some());
+
+        let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
+        // Pre-existing leaf PTE (`NO_CREATED_LINK`) must not retain any created link.
+        assert!(old_ptes
+            .0
+            .push(JournaledPte {
+                va: 0,
+                pte_addr: 0x0500,
+                prev: 0x1234,
+                created_leaf_idx: NO_CREATED_LINK,
+            })
+            .is_some());
+        // Restored zero PTE with `restore_sparse = false` must not retain `pte4k_a1`.
+        assert!(old_ptes
+            .0
+            .push(JournaledPte {
+                va: 0,
+                pte_addr: 0x7000,
+                prev: 0,
+                created_leaf_idx: 4,
+            })
+            .is_some());
+        // Restored non-zero PTE in `pte4k_a0` retains `pte4k_a0`, `pde0_a`, `pde1`, `pde2`.
+        assert!(old_ptes
+            .0
+            .push(JournaledPte {
+                va: 0,
+                pte_addr: 0x6000,
+                prev: nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
+                created_leaf_idx: 3,
+            })
+            .is_some());
+
+        LiveEngine::mark_retained_created_links(&old_ptes.0, &mut links.0, false);
+        let retained: [bool; 7] = [
+            links.0.as_slice()[0].retain,
+            links.0.as_slice()[1].retain,
+            links.0.as_slice()[2].retain,
+            links.0.as_slice()[3].retain,
+            links.0.as_slice()[4].retain,
+            links.0.as_slice()[5].retain,
+            links.0.as_slice()[6].retain,
+        ];
+        assert_eq!(retained, [true, true, true, true, false, false, false]);
+
+        // End-to-end check across a 2 MiB boundary mixing a pre-existing chunk (slot 0),
+        // a newly created subtree (pde0_1 -> pte4k_a restored to SPARSE_PTE, pte4k_b untouched),
+        // and a second untouched newly created leaf across the next 2 MiB boundary.
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Pre-populate VA `0x1ff_f000` (last page of PDE0[0] slot 0).
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x1ff_f000, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        // Map 3 chunks starting at `0x1ff_f000`:
+        // - Chunk 0 (`0x1ff_f000`, 1 page): pre-existing leaf
+        // - Chunk 1 (`0x200_0000`, 512 pages): new leaf `pte4k_1` (all 512 pages written -> SPARSE_PTE)
+        // - Chunk 2 (`0x0220_0000`, 1 page): new leaf `pte4k_2` (fails read -> untouched sibling retired)
+        let predicted_pte4k_1 = eng.vram_cursor - 0x1000;
+        let predicted_pte4k_2 = predicted_pte4k_1 - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_2);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(
+                pde3,
+                0x1ff_f000,
+                0x80_0000,
+                (1 + 512 + 1) * 0x1000,
+                0,
+                false,
+                false,
+                true,
+            ),
+            status::INVALID_STATE
+        );
+        assert!(!eng.last_map_unconfirmed);
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, 0x200_0000).unwrap(),
+            Some(predicted_pte4k_1)
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_1)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x0220_0000).unwrap(), None);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[predicted_pte4k_2]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn abort_prepared_map_links_unreadable_quarantines_and_retry_verifies_empty_before_detach() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Anchor PDE2/PDE1/PDE0[0] so subsequent prepares isolate new PDE0[1..3] subtrees.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Case A: parent-slot read fails during `abort_prepared_map_links` under `kvzalloc` OOM
+        // -> pre-reserved quarantine captures BOTH the unreadable leaf (`detach_started = false`)
+        // AND its deferred ancestor `pde0_1` (retained only because `pte4k_a` could not be
+        // checked), untouched sibling `pte4k_b` is reclaimed, and a later retry verifies emptiness
+        // before detaching and reclaiming BOTH `pte4k_a` and `pde0_1`.
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x2000_0000, 0x40_0000),
+            status::OK
+        );
+        assert_eq!(eng.prepared_map_links.len(), 3); // pde0_1, pte4k_a, pte4k_b
+        let pde0_1 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_a, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2000_0000)
+            .unwrap()
+            .unwrap();
+        let (slot_b, pte4k_b) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2020_0000)
+            .unwrap()
+            .unwrap();
+        assert!(eng.free_pt_4k.reserve_total(1));
+        mock.with(|m| {
+            m.fail_read_phys = Some(slot_a);
+            m.fail_read_remaining = 1;
+        });
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.finish_space_map(0, pde3, false);
+        }
+        assert!(eng.prepared_map_links.is_empty());
+        // Sibling `pte4k_b` was detached & reclaimed; unreadable `pte4k_a` and its deferred
+        // ancestor `pde0_1` are both quarantined with `detach_started = false` and stay linked.
+        assert_eq!(mock.with(|m| m.read64(slot_b)), 0);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_b]);
+        assert!(eng.free_pt_8k.is_empty());
+        assert_ne!(mock.with(|m| m.read64(slot_a)), 0);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        let q = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(q.parent_entry_phys, slot_a);
+        assert_eq!(q.child_phys, pte4k_a);
+        assert!(!q.parent_cleared);
+        assert!(!q.detach_started);
+        assert!(!q.owns_child_alloc);
+        let q_parent = eng.unresolved_pt_detaches.as_slice()[1];
+        assert_eq!(q_parent.child_phys, pde0_1);
+        assert!(!q_parent.parent_cleared);
+        assert!(!q_parent.detach_started);
+        assert!(!q_parent.owns_child_alloc);
+
+        // Retry after read fault clears: verifies `pte4k_a` is all-zero, detaches `slot_a`,
+        // then verifies `pde0_1` is all-zero, detaches `pde0_1`, flushes TLB, and reclaims BOTH.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_a)), 0);
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_a));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_1]);
+
+        // Case B: parent-slot read returns all-ones (`u64::MAX`) during abort for a leaf that
+        // was ALREADY detached and reclaimed by prefix unmap -> retry sees `existing != expected`
+        // with `!detach_started && !owns_child_alloc` and retires the leaf record WITHOUT
+        // double-freeing `pte4k_c`, while reclaiming the now-empty deferred ancestor `pde0_2`.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x4000_0000, 0x20_0000),
+            status::OK
+        );
+        let pde0_2 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_c, pte4k_c) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0,
+                pde3,
+                0x4000_0000,
+                0x80_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::OK
+        );
+        assert_eq!(
+            eng.unmap_space_checked(0, pde3, 0, 0x4000_0000, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(slot_c)), 0);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_c]);
+        // Simulate `pte4k_c` already being popped and reassigned elsewhere before abort runs.
+        assert_eq!(eng.free_pt_4k.pop(), Some(pte4k_c));
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_c);
+            m.ones_read_remaining = 2; // both 32-bit halves -> u64::MAX
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].detach_started);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].owns_child_alloc);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[1].child_phys, pde0_2);
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        // Must NOT double-free `pte4k_c` back into `free_pt_4k`, while reclaiming empty `pde0_2`.
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_2]);
+
+        // Case C: child-table scan fails during `abort_prepared_map_links`, then a later map
+        // populates `pte4k_d` before retry succeeds -> retry re-verifies `pte4k_d` and its
+        // deferred ancestor `pde0_3`, sees both are non-empty, retires both quarantine entries,
+        // and leaves the populated subtree linked & live!
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x6000_0000, 0x20_0000),
+            status::OK
+        );
+        let pde0_3 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_d, pte4k_d) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x6000_0000)
+            .unwrap()
+            .unwrap();
+        let expected_slot_d = ((pte4k_d >> 12) << 8) | 2;
+        mock.with(|m| {
+            m.fail_read_phys = Some(pte4k_d + 8);
+            m.fail_read_remaining = 1;
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert!(eng.prepared_map_links.is_empty());
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_d)), expected_slot_d);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        let qd = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(qd.parent_entry_phys, slot_d);
+        assert_eq!(qd.child_phys, pte4k_d);
+        assert!(!qd.parent_cleared);
+        assert!(!qd.detach_started);
+        assert!(!qd.owns_child_alloc);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[1].child_phys, pde0_3);
+
+        // Skip the retry inside `map_vram_in_pdb_full` via a 1-shot read fault on `slot_d` so
+        // the map populates `pte4k_d` while the quarantine records are still pending.
+        mock.with(|m| {
+            m.fail_read_phys = Some(slot_d);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(
+                pde3,
+                0x6000_0000,
+                0x90_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false,
+            ),
+            status::OK
+        );
+        let live_pte_d = mock.with(|m| m.read64(pte4k_d));
+        assert_ne!(live_pte_d, 0);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+
+        // Clear fault injection and run retry: populated `pte4k_d` and its ancestor `pde0_3`
+        // must stay tracked (never dropped while still linked with nonzero entries), keep
+        // `slot_d` and `live_pte_d` intact, and never pool either table until unmapped.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert_eq!(mock.with(|m| m.read64(slot_d)), expected_slot_d);
+        assert_eq!(mock.with(|m| m.read64(pte4k_d)), live_pte_d);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        // Once the live mapping is unmapped, both `pte4k_d` and `pde0_3` reclaim cleanly.
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x6000_0000, 0x1000, false),
+            status::OK
+        );
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_d)), 0);
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_d]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_3]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn unconfirmed_child_publication_recycles_after_confirmed_tlb_invalidation() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Anchor PDE2/PDE1/PDE0[0] via slot 0 (`va = 0x0`).
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (slot0, _) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x0)
+            .unwrap()
+            .unwrap();
+        // Slot 1 inside the same PDE0[0] covers `va = 0x20_0000`.
+        let slot1 = slot0 + 16;
+        let predicted_pte4k_1 = eng.vram_cursor - 0x1000;
+
+        // First parent write fails after `may_have_stored = true` WITHOUT storing into VRAM
+        // (`slot1` remains 0), and rollback's `pramin_write64_checked(slot1, 0)` fails to read
+        // `PRAMIN_WIN_REG` (`may_have_stored = false`), quarantining with `detach_started = false`
+        // and `owns_child_alloc = true`.
+        mock.with(|m| {
+            m.fail_write_phys = Some(slot1);
+            m.fail_pramin_win_read_after_write_fail = true;
+        });
+        assert_eq!(
+            eng.prepare_v2_tables(pde3, 0x20_0000, 0x1000),
+            status::INVALID_STATE
+        );
+        assert_eq!(mock.with(|m| m.read64(slot1)), 0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        let q = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(q.parent_entry_phys, slot1);
+        assert_eq!(q.child_phys, predicted_pte4k_1);
+        assert!(!q.parent_cleared);
+        assert!(!q.detach_started);
+        assert!(q.owns_child_alloc);
+
+        // Retry #1: PRAMIN reads succeed (reading `slot1 == 0`), but TLB invalidation fails ->
+        // `predicted_pte4k_1` MUST NOT be recycled yet and the record must stay queued.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_pramin_win_read_after_write_fail = false;
+            m.fail_pramin_win_read_armed = false;
+            m.fail_tlb_flush = true;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].owns_child_alloc);
+
+        // Retry #2: TLB invalidation succeeds -> `predicted_pte4k_1` is returned to `free_pt_4k`
+        // and the quarantine record is retired.
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[predicted_pte4k_1]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn half_failed_parent_slot_and_all_ones_child_scan_preserve_quarantine_records() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        let pde0_1 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_a, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2000_0000)
+            .unwrap()
+            .unwrap();
+        let expected_slot_a = ((pte4k_a >> 12) << 8) | 2;
+
+        // Abort with lower-half all-ones (`0x0000_0000_FFFF_FFFF`) on `slot_a`: must treat as
+        // unreadable and quarantine both `pte4k_a` and deferred ancestor `pde0_1`.
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_a);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 1;
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert_eq!(mock.with(|m| m.read64(slot_a)), expected_slot_a);
+
+        // Retry with lower-half all-ones on `slot_a`: must preserve both records (never drop).
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_a);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 1;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng.free_pt_4k.is_empty());
+
+        // Retry with upper-half all-ones (`0xFFFF_FFFF_xxxx_xxxx`) on `slot_a`: must preserve both.
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_a);
+            m.ones_read_skip = 1;
+            m.ones_read_remaining = 1;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng.free_pt_4k.is_empty());
+
+        // Child-table scan returning `u64::MAX` or a half-all-ones word must return `Err`
+        // (unconfirmed), NOT `Ok(false)`, so retry preserves quarantine records.
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 16);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 2;
+        });
+        assert_eq!(
+            eng.table_all_zero_checked(pte4k_a, 0x1000),
+            Err(status::INVALID_STATE)
+        );
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 16);
+            m.ones_read_skip = 1;
+            m.ones_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.table_all_zero_checked(pte4k_a, 0x1000),
+            Err(status::INVALID_STATE)
+        );
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 16);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 2;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+
+        // Once reads recover, retry reclaims both `pte4k_a` and `pde0_1`.
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_a]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_1]);
+
+        // Genuine nonzero entries (live PTE and `SPARSE_PTE`) still return `Ok(false)`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x4000_0000, 0x80_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (_, pte4k_live) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eng.table_all_zero_checked(pte4k_live, 0x1000), Ok(false));
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x4000_0000, 0x1000, true),
+            status::OK
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k_live)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(eng.table_all_zero_checked(pte4k_live, 0x1000), Ok(false));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn deferred_ancestor_reclaimed_after_child_resolves_and_preserved_if_populated() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Part A: `pde0_1` deferred behind unreadable `pte4k_a` resolves in a single retry call
+        // even if `pde0_1` appears BEFORE `pte4k_a` in `unresolved_pt_detaches` (multi-pass).
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        let pde0_1 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (_, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2000_0000)
+            .unwrap()
+            .unwrap();
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 8);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 2; // all-ones child-table read
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        // Reverse order so parent (`pde0_1`) precedes child (`pte4k_a`).
+        eng.unresolved_pt_detaches.as_mut_slice().swap(0, 1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, pde0_1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[1].child_phys, pte4k_a);
+
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_a]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_1]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x2000_0000).unwrap(), None);
+
+        // Part B: sibling leaf holds `SPARSE_PTE`, while second leaf is unreadable during abort ->
+        // `pde0_2` is genuinely retained (NOT queued for retry), and after retry reclaims the
+        // empty unreadable leaf, `pde0_2` and the sparse leaf remain linked and live.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x4000_0000, 0x40_0000),
+            status::OK
+        );
+        let pde0_2 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_b, pte4k_b) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .unwrap();
+        let (slot_c, pte4k_c) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4020_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0,
+                pde3,
+                0x4000_0000,
+                0x80_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                true
+            ),
+            status::OK
+        );
+        assert_eq!(
+            eng.unmap_space_checked(0, pde3, 0, 0x4000_0000, 0x1000, true),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_read_phys = Some(slot_c);
+            m.fail_read_remaining = 1;
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, pte4k_c);
+
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_c)), 0);
+        assert_ne!(mock.with(|m| m.read64(slot_b)), 0);
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k_b)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_c]);
+        assert!(!eng.free_pt_8k.as_slice().contains(&pde0_2));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn unconfirmed_rollback_queues_created_links_for_recovery_after_unmap_and_retry() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Subcase A: direct explicit-PDB map creates `[pde0_1, pte4k_a, pte4k_b]` across a 2 MiB
+        // boundary (`0x201f_f000` -> `0x2020_0000`), writes page 0 into `pte4k_a`, fails reading
+        // `pte4k_b`, and fails the rollback write to `pte4k_a` -> `last_map_unconfirmed == true`,
+        // live PTE stays in `pte4k_a`, and all 3 created links are handed to `unresolved_pt_detaches`.
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_a = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_b = predicted_pte4k_a - 0x1000;
+        let pte_a_addr = predicted_pte4k_a + 511 * 8;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_b);
+            m.fail_read_remaining = 1;
+            m.fail_write_phys = Some(pte_a_addr);
+            // 2 dwords for Pass-1 `pramin_zero_checked` + 2 dwords for Pass-2 PTE write ->
+            // fail the rollback write back to `pte_a_addr`.
+            m.skip_fail_write_hits = 4;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, false),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert_ne!(mock.with(|m| m.read64(pte_a_addr)), 0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+        for &entry in eng.unresolved_pt_detaches.as_slice() {
+            assert!(!entry.parent_cleared);
+            assert!(!entry.detach_started);
+            assert!(!entry.owns_child_alloc);
+        }
+
+        // Subsequent checked unmap clears the leftover PTE in `pte4k_a`, reclaims `pte4k_b` and
+        // `pte4k_a`, AND reclaims the now-empty `pde0_1` via post-unmap retry.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x201f_f000, 0x2000, false),
+            status::OK
+        );
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_a));
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_b));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_1]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x201f_f000).unwrap(), None);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(), None);
+
+        // Subcase B: rollback clears PTEs cleanly but fails TLB invalidation
+        // (`last_map_unconfirmed == true`) -> all 3 created tables are queued and reclaimed once
+        // TLB invalidation recovers and retry runs.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        let predicted_pde0_2 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_c = predicted_pde0_2 - 0x1000;
+        let predicted_pte4k_d = predicted_pte4k_c - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_d);
+            m.fail_read_remaining = 1;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x401f_f000, 0xa0_0000, 0x2000, 0, false, false, false),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_tlb_flush = false;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_c));
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_d));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_2]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x401f_f000).unwrap(), None);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x4020_0000).unwrap(), None);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn sparse_unmap_skips_prewalk_retry_and_writes_sparse_pte_into_quarantined_leaf() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Anchor PDE2/PDE1/PDE0[0] so `0x201f_f000..0x2020_1000` allocates a fresh PDE0[1]
+        // plus two leaf tables (`pte4k_1`, `pte4k_2`) across the 2 MiB boundary.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_1 = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_2 = predicted_pte4k_1 - 0x1000;
+        // Two-page sparse map (`restore_sparse = true`) writes page 0 into `pte4k_1`, fails
+        // reading `pte4k_2`, and fails rollback TLB invalidation -> `pte4k_1` and `pde0_1` are
+        // retained (page 0 restored to `SPARSE_PTE`), while untouched empty `pte4k_2` is queued
+        // in `unresolved_pt_detaches` while still linked in `pde0_1`.
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_2);
+            m.fail_read_remaining = 1;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(
+            eng.unresolved_pt_detaches.as_slice()[0].child_phys,
+            predicted_pte4k_2
+        );
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_1 + 511 * 8)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(mock.with(|m| m.read64(predicted_pte4k_2)), 0);
+
+        // Once I/O recovers, a sparse unmap (`restore_sparse = true`) over the two-page range
+        // MUST skip the pre-walk retry so `pte4k_2` is not detached before the walk writes
+        // `SPARSE_PTE` into it, and post-walk retry must keep `pte4k_2` linked and intact.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_tlb_flush = false;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x201f_f000, 0x2000, true),
+            status::OK
+        );
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(),
+            Some(predicted_pte4k_2)
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_1 + 511 * 8)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_2)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        // Subsequent non-sparse unmap of an unrelated range must also keep `pte4k_2` linked.
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x0, 0x1000, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(),
+            Some(predicted_pte4k_2)
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_2)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn post_unmap_retry_retains_populated_failed_rollback_leaf_and_ancestor_until_unmapped() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Anchor PDE2/PDE1/PDE0[0] and map an unrelated page in the same PDB.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x8000_0000, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Failed direct map across a 2 MiB boundary leaves a live PTE in `pte4k_a` and queues
+        // `[pte4k_b, pte4k_a, pde0_1]` in `unresolved_pt_detaches`.
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_a = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_b = predicted_pte4k_a - 0x1000;
+        let pte_a_addr = predicted_pte4k_a + 511 * 8;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_b);
+            m.fail_read_remaining = 1;
+            m.fail_write_phys = Some(pte_a_addr);
+            m.skip_fail_write_hits = 4;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, false),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert_ne!(mock.with(|m| m.read64(pte_a_addr)), 0);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+
+        // Clear faults and run an UNRELATED unmap in the same PDB: empty `pte4k_b` is reclaimed,
+        // while populated `pte4k_a` and its ancestor `pde0_1` MUST stay in
+        // `unresolved_pt_detaches` (never dropped by post-unmap retry).
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x8000_0000, 0x1000, false),
+            status::OK
+        );
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_b));
+        assert!(!eng.free_pt_4k.as_slice().contains(&predicted_pte4k_a));
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pte4k_a)
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pde0_1)
+        );
+
+        // An unrelated map in the same PDB must also retain `[pte4k_a, pde0_1]`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x8000_0000, 0x60_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+
+        // Once the failed range itself is unmapped, BOTH `pte4k_a` AND its now-empty ancestor
+        // `pde0_1` are detached and reclaimed cleanly!
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x201f_f000, 0x1000, false),
+            status::OK
+        );
+        assert!(eng.failed_pte_restores.is_empty());
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_a));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_1]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x201f_f000).unwrap(), None);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn deactivate_with_undrainable_quarantine_latches_quiescence_and_blocks_window_reuse() {
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let runlists = DummyRunlists;
+
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.prepare_space_map(7, pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        // Fail TLB invalidation during abort and keep it failing across `deactivate()` so
+        // quarantine cannot drain at shutdown.
+        mock.with(|m| m.fail_tlb_flush = true);
+        eng.finish_space_map(7, pde3, false);
+        assert!(!eng.unresolved_pt_detaches.is_empty());
+
+        let clean = eng.deactivate();
+        assert!(!clean);
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert!(!eng.active);
+        assert!(eng.pci.is_null());
+        assert_eq!(eng.gpu_id, 7);
+        assert!(!eng.unresolved_pt_detaches.is_empty());
+        let cursor_at_deactivate = eng.vram_cursor;
+        let floor_at_deactivate = eng.vram_floor;
+
+        // Even after I/O recovers, `activate()` and `activate_legacy()` must NOT silently reset
+        // the VRAM allocation window or discard quarantine until quiescence is confirmed.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(
+            eng.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Err(-16)
+        );
+        assert!(!eng.active);
+        assert!(eng.pci.is_null());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.vram_cursor, cursor_at_deactivate);
+        assert_eq!(eng.vram_floor, floor_at_deactivate);
+        assert!(!eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(
+            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false),
+            Err(-16)
+        );
+        assert!(!eng.active);
+        assert_eq!(eng.vram_cursor, cursor_at_deactivate);
+        assert_eq!(eng.vram_floor, floor_at_deactivate);
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x2000_0000, 0x80_0000, 0x1000, 0, false, false, false),
+            status::INVALID_STATE
+        );
+
+        eng.clear_and_free();
+
+        let mut pool = LiveEnginePool::new();
+        assert_eq!(
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            Ok(())
+        );
+        let pool_eng = pool.by_gpu_mut(7).unwrap();
+        let pool_pde3 = pool_eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            pool_eng.map_vram_in_pdb_full(pool_pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            pool_eng.prepare_space_map(7, pool_pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        pool_eng.finish_space_map(7, pool_pde3, false);
+        assert!(!pool.deactivate_gpu(7));
+        assert!(pool.pt_quiescence_unconfirmed(7));
+        assert!(pool.by_gpu(7).is_none());
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            Err(-16)
+        );
+        // A different GPU still activates in another pool slot.
+        assert_eq!(
+            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            Ok(())
+        );
+        assert!(pool.deactivate_gpu(8));
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn deactivate_quarantines_unconfirmed_sparse_restore_and_reclaims_empty_tables() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 11;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Direct explicit-PDB map across a 2 MiB boundary (`0x201f_f000..0x2020_1000`) creates
+        // `[pde0_1, pte4k_a, pte4k_b]`, writes page 0 into `pte4k_a`, fails reading `pte4k_b`
+        // (leaving `pte4k_b` empty), and fails rolling back `pte_a_addr` (leaving `pte4k_a`
+        // populated with a live nonzero PTE).
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_a = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_b = predicted_pte4k_a - 0x1000;
+        let pte_a_addr = predicted_pte4k_a + 511 * 8;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_b);
+            m.fail_read_remaining = 1;
+            m.fail_write_phys = Some(pte_a_addr);
+            m.skip_fail_write_hits = 4;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+        let live_pte_a = mock.with(|m| m.read64(pte_a_addr));
+        assert_ne!(live_pte_a, 0);
+
+        // Clear all fault injection before teardown so PRAMIN reads and TLB flushes succeed.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+            m.fail_tlb_flush = false;
+        });
+        let (slot_a, _) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x201f_f000)
+            .unwrap()
+            .unwrap();
+        let (slot_b, _) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2020_0000)
+            .unwrap()
+            .unwrap();
+        let expected_slot_a = ((predicted_pte4k_a >> 12) << 8) | 2;
+        let flushes_before = mock.with(|m| m.tlb_flushes);
+
+        // Teardown MUST detach and reclaim the empty leaf (`pte4k_b`), but MUST retain the
+        // populated failed-rollback leaf (`pte4k_a`) and its ancestor (`pde0_1`), return `false`,
+        // and keep `pt_quiescence_unconfirmed == true`.
+        let clean = eng.deactivate();
+        assert!(!clean);
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.gpu_id, 11);
+        assert!(mock.with(|m| m.tlb_flushes) > flushes_before);
+        assert_eq!(mock.with(|m| m.read64(slot_b)), 0);
+        assert_eq!(mock.with(|m| m.read64(slot_a)), expected_slot_a);
+        assert_eq!(mock.with(|m| m.read64(pte_a_addr)), live_pte_a);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pte4k_a)
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pde0_1)
+        );
+        assert!(
+            !eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pte4k_b)
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn pool_gv100_activate_refuses_quarantined_gpu() {
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let runlists = DummyRunlists;
+
+        let mut pool = LiveEnginePool::new();
+        assert_eq!(
+            pool.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Ok(())
+        );
+        let eng = pool.by_gpu_mut(7).unwrap();
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.prepare_space_map(7, pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        eng.finish_space_map(7, pde3, false);
+        assert!(!pool.deactivate_gpu(7));
+        assert!(pool.pt_quiescence_unconfirmed(7));
+        assert!(pool.by_gpu(7).is_none());
+
+        // Even after TLB flush recovers, GV100 `LiveEnginePool::activate` must return `Err(-16)`
+        // rather than silently succeeding while quarantine is latched.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(
+            pool.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Err(-16)
+        );
+        assert!(pool.by_gpu(7).is_none());
+        assert!(pool.pt_quiescence_unconfirmed(7));
+
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn sparse_unmap_adopted_leaf_reclaims_on_deactivate_and_allows_reactivation() {
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let runlists = DummyRunlists;
+
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 12;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_1 = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_2 = predicted_pte4k_1 - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_2);
+            m.fail_read_remaining = 1;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_tlb_flush = false;
+        });
+        let (slot_2, _) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2020_0000)
+            .unwrap()
+            .unwrap();
+        // Confirmed sparse unmap marks `pte4k_2` as `sparse_adopted` while keeping it linked
+        // during active runtime so `SPARSE_PTE` remains active.
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x201f_f000, 0x2000, true),
+            status::OK
+        );
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(),
+            Some(predicted_pte4k_2)
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(predicted_pte4k_2)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+
+        // Teardown verifies every entry in `pte4k_2` is `0` or `SPARSE_PTE`, detaches `slot_2`,
+        // confirms flush + TLB invalidation, and returns `true` so reactivation succeeds.
+        let flushes_before = mock.with(|m| m.tlb_flushes);
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.gpu_id, 0);
+        assert!(mock.with(|m| m.tlb_flushes) > flushes_before);
+        assert_eq!(mock.with(|m| m.read64(slot_2)), 0);
+
+        assert_eq!(
+            eng.activate(12, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            Ok(())
+        );
+        assert!(eng.active);
+        assert!(eng.deactivate());
+
+        // Safety check: if a `sparse_adopted` leaf ALSO retains a live non-sparse PTE,
+        // `deactivate()` MUST NOT detach it and must still latch `pt_quiescence_unconfirmed`.
+        mock.with(|m| m.vram.clear());
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 13;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = 0x1000_0000;
+        eng2.vram_cursor = 0x1200_0000;
+        let pde3_2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let pde0_b = eng2.vram_cursor - 0x2000;
+        let pte4k_b1 = pde0_b - 0x1000;
+        let pte4k_b2 = pte4k_b1 - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(pte4k_b2);
+            m.fail_read_remaining = 1;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_tlb_flush = false;
+        });
+        assert_eq!(
+            eng2.unmap_in_pdb_checked(pde3_2, 0x2020_0000, 0x1000, true),
+            status::OK
+        );
+        assert!(eng2.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+        // Map a live non-sparse PTE into slot 1 of the same `sparse_adopted` leaf.
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, 0x2020_1000, 0xa0_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert!(!eng2.deactivate());
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.unresolved_pt_detaches.len(), 1);
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn sparse_unmap_resolves_restored_parent_link_after_failed_reclaim() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 1;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        // Map one 4 KiB page so an engine-owned 4 KiB leaf is created and linked.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .expect("leaf present");
+
+        // Trigger a non-sparse unmap whose PTE flush succeeds (1 bus flush + 2 TLB-end bus flushes
+        // = 3 bus flushes), then the reclaim detach bus flush fails, the parent PDE is restored,
+        // and the restore bus flush ALSO fails -> quarantined with `detach_started = true`,
+        // `parent_cleared = false`, parent slot still pointing to `pte4k`.
+        let flushes_before = mock.with(|m| m.bus_flushes);
+        mock.with(|m| m.fail_bus_flush_after = Some(flushes_before + 3));
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
+        mock.with(|m| m.fail_bus_flush_after = None);
+
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        let rec = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(rec.parent_entry_phys, pde0_slot);
+        assert_eq!(rec.child_phys, pte4k);
+        assert!(!rec.parent_cleared);
+        assert!(rec.detach_started);
+        assert!(!rec.sparse_adopted);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), ((pte4k >> 12) << 8) | 2);
+
+        // I/O recovers; a confirmed sparse unmap writes SPARSE_PTE into the restored leaf and
+        // adopts the quarantine record despite `detach_started == true`.
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].sparse_adopt_pending);
+
+        // A live PTE in the same leaf must STILL block reclamation during `deactivate()`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(
+                pde3,
+                va + 0x1000,
+                0x50_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::OK
+        );
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), ((pte4k >> 12) << 8) | 2);
+
+        // Once the live PTE is converted to SPARSE_PTE, `deactivate()` reclaims the leaf cleanly.
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va + 0x1000, 0x1000, true),
+            status::OK
+        );
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn sparse_adoption_tracks_index_64_plus_in_place_without_allocation() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 1;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .expect("leaf present");
+
+        // Pre-populate 65 unrelated dummy quarantine records so our real leaf lands at index 65
+        // (beyond the old 64-bit inline bitmask).
+        for i in 0..65u64 {
+            eng.record_unresolved_pt_detach(
+                pde3 + 0x10_0000 + i * 0x1000,
+                0x1000 + i * 8,
+                0x20_0000 + i * 0x1000,
+                0x1000,
+                false,
+                false,
+                false,
+            );
+        }
+        eng.record_unresolved_pt_detach(pde3, pde0_slot, pte4k, 0x1000, false, true, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 66);
+
+        // Failed TLB flush must NOT certify adoption yet, but preserves `sparse_adopt_pending`
+        // so a later confirmed full bus flush + TLB invalidation can promote it.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopted);
+        assert!(eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
+        assert!(eng.pending_unmap_invalidation);
+
+        // Confirmed sparse unmap certifies entry at index 65 in-place without heap allocation.
+        mock.with(|m| m.fail_tlb_flush = false);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        }
+        assert!(eng.unresolved_pt_detaches.as_slice()[65].sparse_adopted);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
+
+        // Teardown retry for `pde3` reclaims the adopted leaf at index 65 cleanly.
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 65);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn pending_unmap_invalidation_enforced_during_deactivate() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) `unmap_in_pdb_checked` mutates PTEs and fails TLB invalidation with no quarantine
+        // records; if `deactivate()` also cannot confirm bus flush + TLB invalidation, teardown
+        // fails and latches `pt_quiescence_unconfirmed` across teardown.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 11;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
+
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.gpu_id, 11);
+
+        eng.clear_and_free();
+
+        // (b) If bus flush + TLB invalidation recovers before `deactivate()`, `deactivate()`
+        // executes the checked invalidation and reports clean teardown.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 12;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pde3_2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, va, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, false),
+            status::OK
+        );
+        assert!(eng2.pending_unmap_invalidation);
+        let flushes_before = mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.tlb_flushes
+        });
+        assert!(eng2.deactivate());
+        assert!(!eng2.pt_quiescence_unconfirmed());
+        assert!(!eng2.pending_unmap_invalidation);
+        assert!(mock.with(|m| m.tlb_flushes) > flushes_before);
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn failing_walk_unmap_recovery_flush_clears_earlier_invalidation_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 21;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va1 = 0x2000_0000u64;
+        let va2 = 0x2020_0000u64;
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va1, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va2, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // First unmap mutates PTEs and fails TLB invalidation -> records debt.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va1, 0x1000, false), status::OK);
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
+
+        // Second unmap fails its page-table walk (`pde3` read error) AFTER TLB invalidation
+        // recovers; its recovery bus flush + ALL_VA|ALL_PDB TLB invalidation both succeed, so
+        // earlier invalidation debt must be cleared while still returning the walk error.
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_read_phys = Some(pde3);
+            m.fail_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va2, 0x1000, false),
+            status::INVALID_STATE
+        );
+        assert!(!eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, 0);
+
+        // Even if TLB flush later fails at teardown, no spurious debt remains to block `deactivate`.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_tlb_flush = true;
+        });
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn failed_sparse_unmap_flush_reclaims_at_deactivate_unless_live_pte_remains() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) Sparse unmap writes `SPARSE_PTE` into a quarantined 4 KiB leaf, then TLB
+        // invalidation fails. Once MMIO recovers, `deactivate()` runs the pending invalidation
+        // FIRST, promotes `sparse_adopt_pending` -> `sparse_adopted`, verifies every entry is
+        // zero or `SPARSE_PTE`, and reclaims the leaf cleanly (`pt_clean == true`).
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 22;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .expect("leaf present");
+        eng.record_unresolved_pt_detach(pde3, pde0_slot, pte4k, 0x1000, false, true, false);
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert!(eng.pending_unmap_invalidation);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].sparse_adopt_pending);
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert!(!eng.pending_unmap_invalidation);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
+        assert_eq!(eng.gpu_id, 0);
+        eng.clear_and_free();
+
+        // (b) Same failed sparse-unmap flush, except a live PTE remains in slot 1 of the same
+        // leaf: `deactivate()` MUST still block reclamation and latch `pt_quiescence_unconfirmed`.
+        mock.with(|m| m.vram.clear());
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 23;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pde3_2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, va, 0x40_0000, 0x2000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot2, pte4k2) = eng2
+            .walk_v2_pte4k_with_slot_checked(pde3_2, va)
+            .unwrap()
+            .expect("leaf present");
+        eng2.record_unresolved_pt_detach(pde3_2, pde0_slot2, pte4k2, 0x1000, false, true, false);
+
+        // Sparse-unmap only page 0 (leaving page 1 live), with TLB flush failing.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, true),
+            status::OK
+        );
+        assert!(eng2.unresolved_pt_detaches.as_slice()[0].sparse_adopt_pending);
+
+        // Even after MMIO recovers and `deactivate()` flushes the TLB, slot 1 is still a live
+        // PTE, so the leaf MUST NOT be detached or reclaimed.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert!(!eng2.deactivate());
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.unresolved_pt_detaches.len(), 1);
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot2)),
+            ((pte4k2 >> 12) << 8) | 2
+        );
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn bus_flush_rejects_pri_errors() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        for word in [0xbadf_0000, u32::MAX] {
+            mock.with(|m| m.bus_flush_readback = word);
+            assert_eq!(eng.flush_bus_checked(), Err(status::INVALID_STATE));
+        }
+        mock.with(|m| m.bus_flush_readback = 0);
+        assert_eq!(eng.flush_bus_checked(), Ok(()));
+    }
+
+    #[test]
+    fn pascal_flush_tlb_checked_requires_mmu_ctrl_bit15_set() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 24;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Error-class PRI read (`0xbad` in bits 31:20) must be rejected before issuing a trigger,
+        // even though bits 23:16 are non-zero.
+        let flushes_before_bad = mock.with(|m| {
+            m.mmu_ctrl_val = 0xbadf_1000;
+            m.tlb_flushes
+        });
+        assert_eq!(eng.flush_tlb_checked(pde3), Err(status::INVALID_STATE));
+        assert_eq!(mock.with(|m| m.tlb_flushes), flushes_before_bad);
+
+        // Bit 15 set with FIFO-space bits 23:16 clear (`0x0000_8000`) must time out in the
+        // pre-trigger poll without submitting an invalidate trigger.
+        let flushes_before_no_space = mock.with(|m| {
+            m.mmu_ctrl_val = 0x0000_8000;
+            m.tlb_flushes
+        });
+        assert_eq!(eng.flush_tlb_checked(pde3), Err(status::TIMEOUT));
+        assert_eq!(mock.with(|m| m.tlb_flushes), flushes_before_no_space);
+
+        // Bit 15 == 0 (`PRI_FIFO_EMPTY_FALSE`, space available in bits 23:16) means invalidate is
+        // still queued -> `flush_tlb_checked` must time out and keep `pending_unmap_invalidation`.
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_0000);
+        assert_eq!(eng.flush_tlb_checked(pde3), Err(status::TIMEOUT));
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va, 0x1000, false),
+            status::TIMEOUT
+        );
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
+
+        // Teardown while bit 15 stays 0 must fail closed and retain `pending_unmap_invalidation`.
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert!(eng.pending_unmap_invalidation);
+        eng.clear_and_free();
+
+        // Once bit 15 reads 1 (`0x0001_8000`, `PRI_FIFO_EMPTY_TRUE`), `flush_tlb_checked` and
+        // teardown succeed and clear `pending_unmap_invalidation`.
+        mock.with(|m| {
+            m.vram.clear();
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 25;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pde3_2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_0000);
+        assert_eq!(
+            eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, false),
+            status::TIMEOUT
+        );
+        assert!(eng2.pending_unmap_invalidation);
+
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
+        assert_eq!(eng2.flush_tlb_checked(pde3_2), Ok(()));
+        assert!(eng2.deactivate());
+        assert!(!eng2.pt_quiescence_unconfirmed());
+        assert!(!eng2.pending_unmap_invalidation);
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn detach_retry_invalidate_clears_teardown_debt_and_reclaims_promoted_sparse_leaf() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va_empty = 0x2000_0000u64;
+        let va_sparse = 0x2020_0000u64;
+
+        // (a) Initial teardown pending invalidation fails, then MMIO recovers during detach retry:
+        // reclaiming the empty leaf confirms a full bus+TLB invalidate, which clears
+        // `pending_unmap_invalidation` AND promotes a second `sparse_adopt_pending` leaf so it is
+        // freshly scanned, detached, invalidated, and reclaimed cleanly (`pt_clean == true`).
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 26;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va_empty, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va_sparse, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (slot_empty, pte_empty) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va_empty)
+            .unwrap()
+            .expect("empty leaf present");
+        let (slot_sparse, pte_sparse) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va_sparse)
+            .unwrap()
+            .expect("sparse leaf present");
+        eng.record_unresolved_pt_detach(pde3, slot_empty, pte_empty, 0x1000, false, true, false);
+        eng.record_unresolved_pt_detach(pde3, slot_sparse, pte_sparse, 0x1000, false, true, false);
+
+        // Clear leaf 1 to zero and write SPARSE_PTE into leaf 2 while TLB invalidation fails.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng.unmap_in_pdb_checked(pde3, va_empty, 0x1000, false),
+            status::OK
+        );
+        assert_ne!(
+            eng.unmap_in_pdb_checked(pde3, va_sparse, 0x1000, true),
+            status::OK
+        );
+        assert!(eng.pending_unmap_invalidation);
+        assert!(eng.unresolved_pt_detaches.as_slice()[1].sparse_adopt_pending);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[1].sparse_adopted);
+
+        // Fail ONLY the initial pending invalidation in `deactivate()`, then let detach retries
+        // succeed so leaf 1's detach invalidation clears debt and promotes leaf 2.
+        let flushes_before = mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 1;
+            m.tlb_flushes
+        });
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert!(!eng.pending_unmap_invalidation);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_empty)), 0);
+        assert_eq!(mock.with(|m| m.read64(slot_sparse)), 0);
+        assert_eq!(mock.with(|m| m.tlb_flushes), flushes_before + 2);
+        eng.clear_and_free();
+
+        // (b) Same recovery path, except the `sparse_adopt_pending` leaf still holds a live PTE
+        // in slot 1: debt clears and the empty leaf reclaims, while the live PTE still blocks
+        // reclamation of the promoted sparse leaf.
+        mock.with(|m| {
+            m.vram.clear();
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 0;
+        });
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 27;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pde3_2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, va_empty, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(
+                pde3_2, va_sparse, 0x50_0000, 0x2000, 0, false, false, false
+            ),
+            status::OK
+        );
+        let (slot_empty2, pte_empty2) = eng2
+            .walk_v2_pte4k_with_slot_checked(pde3_2, va_empty)
+            .unwrap()
+            .expect("empty leaf present");
+        let (slot_sparse2, pte_sparse2) = eng2
+            .walk_v2_pte4k_with_slot_checked(pde3_2, va_sparse)
+            .unwrap()
+            .expect("sparse leaf present");
+        eng2.record_unresolved_pt_detach(
+            pde3_2,
+            slot_empty2,
+            pte_empty2,
+            0x1000,
+            false,
+            true,
+            false,
+        );
+        eng2.record_unresolved_pt_detach(
+            pde3_2,
+            slot_sparse2,
+            pte_sparse2,
+            0x1000,
+            false,
+            true,
+            false,
+        );
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng2.unmap_in_pdb_checked(pde3_2, va_empty, 0x1000, false),
+            status::OK
+        );
+        assert_ne!(
+            eng2.unmap_in_pdb_checked(pde3_2, va_sparse, 0x1000, true),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 1;
+        });
+        assert!(!eng2.deactivate());
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert!(!eng2.pending_unmap_invalidation);
+        assert_eq!(mock.with(|m| m.read64(slot_empty2)), 0);
+        assert_eq!(eng2.unresolved_pt_detaches.len(), 1);
+        assert!(eng2.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
+        assert_eq!(
+            mock.with(|m| m.read64(slot_sparse2)),
+            ((pte_sparse2 >> 12) << 8) | 2
+        );
+        eng2.clear_and_free();
+
+        // (c) Cross-PDB ordering: `pdb_sparse` appears BEFORE `pdb_empty` in `unresolved_pt_detaches`.
+        // After the initial teardown invalidate fails, `pdb_empty`'s detach retry confirms a full
+        // invalidate and promotes `pdb_sparse`'s leaf; `deactivate()`'s follow-up pass reclaims it.
+        mock.with(|m| {
+            m.vram.clear();
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 0;
+        });
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 28;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::VoltaGv100;
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        let pdb_sparse = eng3.alloc_vram(0x1000, 0x1000).unwrap();
+        let pdb_empty = eng3.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng3.map_vram_in_pdb_full(
+                pdb_sparse, va_sparse, 0x50_0000, 0x1000, 0, false, false, false
+            ),
+            status::OK
+        );
+        assert_eq!(
+            eng3.map_vram_in_pdb_full(
+                pdb_empty, va_empty, 0x40_0000, 0x1000, 0, false, false, false
+            ),
+            status::OK
+        );
+        let (slot_s3, pte_s3) = eng3
+            .walk_v2_pte4k_with_slot_checked(pdb_sparse, va_sparse)
+            .unwrap()
+            .expect("sparse leaf present");
+        let (slot_e3, pte_e3) = eng3
+            .walk_v2_pte4k_with_slot_checked(pdb_empty, va_empty)
+            .unwrap()
+            .expect("empty leaf present");
+        eng3.record_unresolved_pt_detach(pdb_sparse, slot_s3, pte_s3, 0x1000, false, true, false);
+        eng3.record_unresolved_pt_detach(pdb_empty, slot_e3, pte_e3, 0x1000, false, true, false);
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng3.unmap_in_pdb_checked(pdb_sparse, va_sparse, 0x1000, true),
+            status::OK
+        );
+        assert_ne!(
+            eng3.unmap_in_pdb_checked(pdb_empty, va_empty, 0x1000, false),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 1;
+        });
+        assert!(eng3.deactivate());
+        assert!(!eng3.pt_quiescence_unconfirmed());
+        assert!(!eng3.pending_unmap_invalidation);
+        assert!(eng3.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_s3)), 0);
+        assert_eq!(mock.with(|m| m.read64(slot_e3)), 0);
+        eng3.clear_and_free();
+    }
+
+    #[test]
+    fn pascal_flush_tlb_checked_rejects_pri_error_ack_word() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(0x1_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 29;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Valid FIFO-space read (`0x0001_0000`) passes the pre-trigger poll and submits the
+        // trigger, then the post-trigger acknowledgement read returns a PRI error-class word
+        // with bit 15 set (`0xbadf_8000`). `exec_legacy_mmio_checked` must reject it with
+        // `INVALID_STATE` rather than accepting bit 15 as a valid acknowledgement.
+        let flushes_before = mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_0000;
+            m.mmu_ctrl_post_trigger_val = Some(0xbadf_8000);
+            m.tlb_flushes
+        });
+        assert_eq!(eng.flush_tlb_checked(pde3), Err(status::INVALID_STATE));
+        assert_eq!(mock.with(|m| m.tlb_flushes), flushes_before + 1);
+
+        // Control: same valid FIFO-space read followed by a valid bit-15-set acknowledgement
+        // (`0x0001_8000`) succeeds cleanly.
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_0000;
+            m.mmu_ctrl_post_trigger_val = Some(0x0001_8000);
+        });
+        assert_eq!(eng.flush_tlb_checked(pde3), Ok(()));
+        assert_eq!(mock.with(|m| m.tlb_flushes), flushes_before + 2);
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn scatter_prefix_unmap_retires_failed_restore_outside_prefix_on_reclaimed_leaf() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000;
+        assert_eq!(eng.prepare_space_map(0, pdb, va, 0x2000), status::OK);
+        assert_eq!(
+            eng.map_space_vram_with_flags(0, pdb, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let leaf = eng
+            .walk_v2_pte4k_with_slot_checked(pdb, va)
+            .unwrap()
+            .unwrap()
+            .1;
+        let next_pte = leaf + 8;
+        mock.with(|m| {
+            m.fail_tlb_remaining = 1;
+            m.fail_window_restore_after_zeroing = Some(next_pte);
+        });
+        assert_ne!(
+            eng.map_space_vram_with_flags(
+                0,
+                pdb,
+                va + 0x1000,
+                0x50_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::OK
+        );
+        assert_eq!(mock.with(|m| m.read64(next_pte)), 0);
+        assert_eq!(eng.failed_pte_restores.len(), 1);
+        assert_eq!(eng.failed_pte_restores.as_slice()[0].va, va + 0x1000);
+
+        assert_eq!(
+            eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
+            status::OK
+        );
+        eng.finish_space_map(0, pdb, false);
+        assert!(eng.free_pt_4k.as_slice().contains(&leaf));
+        assert!(eng.failed_pte_restores.is_empty());
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn later_pdb_full_invalidation_resolves_earlier_parent_cleared_detach_and_ancestors() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va = 0x2000_0000u64;
+
+        // (a) PDB A has an empty leaf (`pde0_slot_a -> pte4k_a`) plus its ancestor (`pde1_slot_a
+        // -> pde0_a`) quarantined, and PDB B has an empty leaf (`pde0_slot_b -> pte4k_b`)
+        // quarantined, with ZERO sparse promotions. Running PDB A's retry with a one-shot TLB
+        // fault clears both `pde0_slot_a` and `pde1_slot_a` (`parent_cleared = true`) while
+        // leaving both records queued; running PDB B's retry then confirms an `ALL_VA | ALL_PDB`
+        // bus+TLB invalidate whose cross-PDB sweep in `on_full_invalidation_confirmed` immediately
+        // reclaims BOTH PDB A's leaf AND its ancestor BEFORE `deactivate()` is even called.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 30;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb_a = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pdb_b = eng.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb_a, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb_b, va, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot_a, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pdb_a, va)
+            .unwrap()
+            .expect("pdb_a leaf present");
+        let (pde0_slot_b, pte4k_b) = eng
+            .walk_v2_pte4k_with_slot_checked(pdb_b, va)
+            .unwrap()
+            .expect("pdb_b leaf present");
+
+        // Locate PDB A's PDE1 slot pointing to `pde0_a` so we also exercise ancestor follow-up.
+        let i3 = (va >> 47) & 0x3;
+        let pde2_a = (mock.with(|m| m.read64(pdb_a + i3 * 8)) >> 8) << 12;
+        let i2 = (va >> 38) & 0x1ff;
+        let pde1_a = (mock.with(|m| m.read64(pde2_a + i2 * 8)) >> 8) << 12;
+        let i1 = (va >> 29) & 0x1ff;
+        let pde1_slot_a = pde1_a + i1 * 8;
+        let pde0_a = (mock.with(|m| m.read64(pde1_slot_a)) >> 8) << 12;
+        assert!(pde0_slot_a >= pde0_a && pde0_slot_a < pde0_a + 0x2000);
+
+        // Zero both leaves directly so both are empty and ready to detach.
+        assert_eq!(eng.pramin_write64_checked(pte4k_a, 0), Ok(()));
+        assert_eq!(eng.pramin_write64_checked(pte4k_b, 0), Ok(()));
+        assert!(eng
+            .failed_pte_restores
+            .push(FailedPteRestore {
+                pdb: pdb_a,
+                va,
+                pte_addr: pte4k_a,
+            })
+            .is_some());
+        eng.record_unresolved_pt_detach(pdb_a, pde0_slot_a, pte4k_a, 0x1000, false, true, false);
+        eng.record_unresolved_pt_detach(pdb_a, pde1_slot_a, pde0_a, 0x2000, false, false, false);
+        eng.record_unresolved_pt_detach(pdb_b, pde0_slot_b, pte4k_b, 0x1000, false, true, false);
+
+        // Fail ONLY PDB A's TLB invalidate so PDB A clears both `pde0_slot_a` and `pde1_slot_a`
+        // (`parent_cleared = true`) but retains both records in `unresolved_pt_detaches`.
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 1;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pdb_a, true);
+        assert_eq!(eng.failed_pte_restores.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.pde3 == pdb_a && e.child_phys == pte4k_a && e.parent_cleared));
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.pde3 == pdb_a && e.child_phys == pde0_a && e.parent_cleared));
+
+        // Clear the TLB fault and run ONLY PDB B's per-PDB retry (BEFORE calling `deactivate()`).
+        // PDB B's confirmed `ALL_VA | ALL_PDB` invalidation MUST sweep and reclaim BOTH PDB A's
+        // cleared leaf AND its cleared ancestor immediately during B's retry.
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pdb_b);
+        assert!(
+            !eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == pdb_a),
+            "PDB B's confirmed ALL_VA|ALL_PDB invalidation must sweep both PDB A's leaf and ancestor before deactivate()"
+        );
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_a));
+        assert!(eng.failed_pte_restores.is_empty());
+        assert!(eng.free_pt_8k.as_slice().contains(&pde0_a));
+        assert!(eng.free_pt_4k.as_slice().contains(&pte4k_b));
+
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(pde0_slot_a)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde1_slot_a)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde0_slot_b)), 0);
+        eng.clear_and_free();
+
+        // (b) An unconfirmed parent clear (`parent_cleared == false`, e.g., PRAMIN write to
+        // `pde0_slot_a` keeps failing) MUST remain retained even after PDB B confirms an
+        // `ALL_VA | ALL_PDB` invalidation.
+        mock.with(|m| {
+            m.vram.clear();
+            m.fail_tlb_flush = false;
+            m.fail_tlb_remaining = 0;
+            m.fail_write_phys = None;
+        });
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 31;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pdb_a2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        let pdb_b2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pdb_a2, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pdb_b2, va, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (slot_a2, pte_a2) = eng2
+            .walk_v2_pte4k_with_slot_checked(pdb_a2, va)
+            .unwrap()
+            .expect("pdb_a2 leaf present");
+        let (slot_b2, pte_b2) = eng2
+            .walk_v2_pte4k_with_slot_checked(pdb_b2, va)
+            .unwrap()
+            .expect("pdb_b2 leaf present");
+        assert_eq!(eng2.pramin_write64_checked(pte_a2, 0), Ok(()));
+        assert_eq!(eng2.pramin_write64_checked(pte_b2, 0), Ok(()));
+        eng2.record_unresolved_pt_detach(pdb_a2, slot_a2, pte_a2, 0x1000, false, true, false);
+        eng2.record_unresolved_pt_detach(pdb_b2, slot_b2, pte_b2, 0x1000, false, true, false);
+
+        mock.with(|m| m.fail_write_phys = Some(slot_a2));
+        assert!(!eng2.deactivate());
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng2.unresolved_pt_detaches.as_slice()[0].pde3, pdb_a2);
+        assert!(!eng2.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert_eq!(
+            mock.with(|m| m.read64(slot_a2)),
+            ((pte_a2 >> 12) << 8) | 2
+        );
+        assert_eq!(mock.with(|m| m.read64(slot_b2)), 0);
+        eng2.clear_and_free();
+
+        // (c) A still-live PTE in PDB A's leaf MUST also remain retained and linked even after
+        // PDB B confirms an `ALL_VA | ALL_PDB` invalidation.
+        mock.with(|m| {
+            m.vram.clear();
+            m.fail_write_phys = None;
+        });
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 32;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::VoltaGv100;
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        let pdb_a3 = eng3.alloc_vram(0x1000, 0x1000).unwrap();
+        let pdb_b3 = eng3.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng3.map_vram_in_pdb_full(pdb_a3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng3.map_vram_in_pdb_full(pdb_b3, va, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (slot_a3, pte_a3) = eng3
+            .walk_v2_pte4k_with_slot_checked(pdb_a3, va)
+            .unwrap()
+            .expect("pdb_a3 leaf present");
+        let (slot_b3, pte_b3) = eng3
+            .walk_v2_pte4k_with_slot_checked(pdb_b3, va)
+            .unwrap()
+            .expect("pdb_b3 leaf present");
+        // Leave `pte_a3` with a live PTE; zero only `pte_b3`.
+        assert_eq!(eng3.pramin_write64_checked(pte_b3, 0), Ok(()));
+        eng3.record_unresolved_pt_detach(pdb_a3, slot_a3, pte_a3, 0x1000, false, true, false);
+        eng3.record_unresolved_pt_detach(pdb_b3, slot_b3, pte_b3, 0x1000, false, true, false);
+
+        assert!(!eng3.deactivate());
+        assert!(eng3.pt_quiescence_unconfirmed());
+        assert_eq!(eng3.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng3.unresolved_pt_detaches.as_slice()[0].pde3, pdb_a3);
+        assert!(!eng3.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert_eq!(
+            mock.with(|m| m.read64(slot_a3)),
+            ((pte_a3 >> 12) << 8) | 2
+        );
+        assert_eq!(mock.with(|m| m.read64(slot_b3)), 0);
+        eng3.clear_and_free();
+    }
+
+    #[test]
+    fn cleared_leaf_record_does_not_defer_reused_parent_table_retry_in_another_pdb() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va = 0x2000_0000u64;
+
+        // (a) Simulate a stale `parent_cleared == true` 4 KiB leaf record from PDB A whose
+        // `parent_entry_phys` aliases a reused 8 KiB PDE0 table now owned by PDB C. PDB C's
+        // detach retry must NOT be deferred by the already-cleared PDB A record.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 33;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb_a = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pdb_c = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let stale_leaf_a = eng.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb_c, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot_c, pte4k_c) = eng
+            .walk_v2_pte4k_with_slot_checked(pdb_c, va)
+            .unwrap()
+            .expect("pdb_c leaf present");
+        let i3 = (va >> 47) & 0x3;
+        let pde2_c = (mock.with(|m| m.read64(pdb_c + i3 * 8)) >> 8) << 12;
+        let i2 = (va >> 38) & 0x1ff;
+        let pde1_c = (mock.with(|m| m.read64(pde2_c + i2 * 8)) >> 8) << 12;
+        let i1 = (va >> 29) & 0x1ff;
+        let pde1_slot_c = pde1_c + i1 * 8;
+        let pde0_c = (mock.with(|m| m.read64(pde1_slot_c)) >> 8) << 12;
+        assert!(pde0_slot_c >= pde0_c && pde0_slot_c < pde0_c + 0x2000);
+
+        // Detach PDB C's leaf so `pde0_c` is all-zero and ready to detach.
+        assert_eq!(eng.pramin_write64_checked(pte4k_c, 0), Ok(()));
+        assert_eq!(eng.pramin_write64_checked(pde0_slot_c, 0), Ok(()));
+
+        // Insert PDB A's stale `parent_cleared == true` leaf record BEFORE PDB C's ancestor
+        // record, with `parent_entry_phys` lying inside `[pde0_c, pde0_c + 0x2000)`.
+        let stale_parent_slot = pde0_c + 0x18;
+        eng.record_unresolved_pt_detach(
+            pdb_a,
+            stale_parent_slot,
+            stale_leaf_a,
+            0x1000,
+            true,
+            true,
+            true,
+        );
+        eng.record_unresolved_pt_detach(pdb_c, pde1_slot_c, pde0_c, 0x2000, false, false, false);
+        assert!(!eng.table_has_quarantined_child(pde0_c, 0x2000));
+
+        eng.retry_unresolved_pt_detaches_for_pdb(pdb_c);
+        assert_eq!(mock.with(|m| m.read64(pde1_slot_c)), 0);
+        assert!(
+            !eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == pdb_c),
+            "stale parent_cleared record from PDB A must not defer PDB C's detach retry"
+        );
+        assert!(eng.free_pt_8k.as_slice().contains(&pde0_c));
+        assert!(eng.free_pt_4k.as_slice().contains(&stale_leaf_a));
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+
+        // (b) Control: an UN-CLEARED (`parent_cleared == false`) child record in the same PDB
+        // MUST still defer its parent table's detach retry so parent-write ordering stays intact.
+        mock.with(|m| m.vram.clear());
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 34;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pdb_d = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pdb_d, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde0_slot_d, pte4k_d) = eng2
+            .walk_v2_pte4k_with_slot_checked(pdb_d, va)
+            .unwrap()
+            .expect("pdb_d leaf present");
+        let pde2_d = (mock.with(|m| m.read64(pdb_d + i3 * 8)) >> 8) << 12;
+        let pde1_d = (mock.with(|m| m.read64(pde2_d + i2 * 8)) >> 8) << 12;
+        let pde1_slot_d = pde1_d + i1 * 8;
+        let pde0_d = (mock.with(|m| m.read64(pde1_slot_d)) >> 8) << 12;
+
+        // Leave `pte4k_d` populated with its live PTE and queue ancestor BEFORE child with
+        // `parent_cleared == false`: `pde0_d` must remain deferred and linked.
+        eng2.record_unresolved_pt_detach(pdb_d, pde1_slot_d, pde0_d, 0x2000, false, false, false);
+        eng2.record_unresolved_pt_detach(pdb_d, pde0_slot_d, pte4k_d, 0x1000, false, false, false);
+        assert!(eng2.table_has_quarantined_child(pde0_d, 0x2000));
+
+        eng2.retry_unresolved_pt_detaches_for_pdb(pdb_d);
+        assert_eq!(
+            mock.with(|m| m.read64(pde1_slot_d)),
+            ((pde0_d >> 12) << 8) | 2
+        );
+        assert_eq!(eng2.unresolved_pt_detaches.len(), 2);
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn failed_map_rollback_invalidation_persists_into_deactivate_and_keeps_restore_failure_distinct() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va = 0x2000_0000u64;
+
+        // (a) Existing leaf: both map invalidate and rollback invalidate fail -> no new links
+        // allocated, yet `pending_unmap_invalidation` persists after RM consumes `last_map_unconfirmed`,
+        // forcing `deactivate()` to retry and fail closed while TLB flush still fails.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 41;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va, 0x10_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        let st = eng.map_vram_in_pdb_full(pdb, va, 0x20_0000, 0x1000, 0, false, false, false);
+        assert_ne!(st, status::OK);
+        assert!(eng.last_map_unconfirmed);
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pdb);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+
+        // RM consumes `last_map_unconfirmed`; teardown debt must remain intact.
+        assert!(eng.take_last_map_unconfirmed(41));
+        assert!(!eng.last_map_unconfirmed);
+        assert!(eng.pending_unmap_invalidation);
+
+        // `deactivate()` retries invalidate while TLB flush still fails -> returns `false`.
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+
+        // (b) When TLB flush recovers before `deactivate()`, `deactivate()` retries and succeeds.
+        mock.with(|m| {
+            m.vram.clear();
+            m.fail_tlb_flush = false;
+        });
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 42;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pdb2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pdb2, va, 0x10_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng2.map_vram_in_pdb_full(pdb2, va, 0x20_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert!(eng2.take_last_map_unconfirmed(42));
+        assert!(eng2.pending_unmap_invalidation);
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert!(eng2.deactivate());
+        assert!(!eng2.pt_quiescence_unconfirmed());
+
+        // (c) Failed PTE restoration with successful rollback invalidate keeps `last_map_unconfirmed`
+        // set for RM (distinct from invalidation debt) without spuriously setting `pending_unmap_invalidation`.
+        mock.with(|m| m.vram.clear());
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 43;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::VoltaGv100;
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        let pdb3 = eng3.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng3.map_vram_in_pdb_full(pdb3, va, 0x10_0000, 0x2000, 0, false, false, false),
+            status::OK
+        );
+        let (_, pte4k3) = eng3
+            .walk_v2_pte4k_with_slot_checked(pdb3, va)
+            .unwrap()
+            .unwrap();
+        // Fail the second page's map write after writing page 0, and also fail page 0's rollback restore.
+        let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
+        assert!(old_ptes
+            .0
+            .push(JournaledPte {
+                va,
+                pte_addr: pte4k3,
+                prev: 0xdead_beef,
+                created_leaf_idx: NO_CREATED_LINK,
+            })
+            .is_some());
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte4k3);
+            m.skip_fail_write_hits = 0;
+        });
+        assert!(eng3.failed_pte_restores.reserve_one());
+        eng3.rollback_old_ptes(pdb3, &mut old_ptes.0, false);
+        mock.with(|m| m.fail_write_phys = None);
+        assert!(
+            eng3.last_map_unconfirmed,
+            "failed PTE restore must preserve last_map_unconfirmed even when rollback invalidate succeeds"
+        );
+        assert!(
+            !eng3.pending_unmap_invalidation,
+            "successful rollback invalidate must not leave stale invalidation debt"
+        );
+        assert!(eng3.take_last_map_unconfirmed(43));
+        eng3.on_full_invalidation_confirmed();
+        assert!(!eng3.deactivate());
+        assert!(eng3.pt_quiescence_unconfirmed());
+    }
+
+    #[test]
+    fn successful_map_clears_earlier_unmap_invalidation_debt_and_failed_map_preserves_status() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va = 0x2000_0000u64;
+
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 44;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va, 0x10_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        // Unmap mutates PTEs but TLB invalidate fails -> sets `pending_unmap_invalidation`.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng.unmap_in_pdb_checked(pdb, va, 0x1000, false),
+            status::OK
+        );
+        assert!(eng.pending_unmap_invalidation);
+
+        // A failed map (TLB flush still failing) preserves the failure status and debt.
+        let fail_st = eng.map_vram_in_pdb_full(pdb, va, 0x20_0000, 0x1000, 0, false, false, false);
+        assert_ne!(fail_st, status::OK);
+        assert!(eng.pending_unmap_invalidation);
+
+        // Once TLB flush recovers, a successful map clears the earlier invalidation debt.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va, 0x20_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert!(
+            !eng.pending_unmap_invalidation,
+            "successful map with confirmed bus+ALL_VA|ALL_PDB flush must clear prior invalidation debt"
+        );
+
+        // Even if TLB flush fails again at shutdown, no stale debt blocks clean deactivation.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+    }
+
+    #[test]
+    fn scatter_abort_transfers_sparse_confirmation_to_quarantine_and_blocks_live_ptes() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let va = 0x2000_0000u64;
+
+        // (a) Scatter prepare -> map page 0 -> sparse unmap rollback confirms SPARSE_PTE in
+        // prepared leaf -> abort hits transient parent-slot read error and queues leaf + ancestors
+        // -> reads recover -> `deactivate()` freshly verifies zero-or-sparse and reclaims cleanly.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 45;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+
+        assert_eq!(eng.begin_prepared_v2_tables(pdb, va, 0x2000), status::OK);
+        assert!(!eng.prepared_map_links.is_empty());
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va, 0x10_0000, 0x1000, 0, false, false, true),
+            status::OK
+        );
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pdb, va)
+            .unwrap()
+            .expect("prepared leaf present");
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pdb, va, 0x1000, true),
+            status::OK
+        );
+        assert!(
+            eng.prepared_map_links
+                .as_slice()
+                .iter()
+                .any(|l| l.child_phys == pte4k && l.sparse_adopted && !l.sparse_adopt_pending),
+            "prepared leaf must carry confirmed sparse_adopted after confirmed sparse unmap"
+        );
+
+        // Inject transient parent-slot read failure during scatter abort.
+        mock.with(|m| {
+            m.fail_read_phys = Some(pde0_slot);
+            m.fail_read_remaining = 1;
+        });
+        eng.finish_prepared_v2_tables(pdb, false);
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == pte4k && e.sparse_adopted && !e.parent_cleared),
+            "abort must transfer sparse_adopted into the quarantined detach record"
+        );
+        // Active-runtime retry must keep the sparse leaf linked.
+        eng.retry_unresolved_pt_detaches_for_pdb(pdb);
+        assert!(!eng.unresolved_pt_detaches.is_empty());
+        // Teardown verifies every PTE is 0/SPARSE_PTE, detaches, invalidates, and reclaims cleanly.
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+
+        // (b) Control: if a live PTE is present in that sparse_adopted leaf at teardown,
+        // reclamation must remain blocked and `deactivate()` must return `false`.
+        mock.with(|m| m.vram.clear());
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 46;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pdb2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(eng2.begin_prepared_v2_tables(pdb2, va, 0x2000), status::OK);
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pdb2, va, 0x10_0000, 0x2000, 0, false, false, true),
+            status::OK
+        );
+        let (pde0_slot2, pte4k2) = eng2
+            .walk_v2_pte4k_with_slot_checked(pdb2, va)
+            .unwrap()
+            .expect("prepared leaf 2 present");
+        // Sparse-unmap only page 0, leaving page 1 live!
+        assert_eq!(
+            eng2.unmap_in_pdb_checked(pdb2, va, 0x1000, true),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_read_phys = Some(pde0_slot2);
+            m.fail_read_remaining = 1;
+        });
+        eng2.finish_prepared_v2_tables(pdb2, false);
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        assert!(eng2
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.child_phys == pte4k2 && e.sparse_adopted));
+        assert!(
+            !eng2.deactivate(),
+            "live PTE in a sparse_adopted leaf must still block reclamation and fail teardown"
+        );
+        assert!(eng2.pt_quiescence_unconfirmed());
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn deactivate_fails_on_runlist_preempt_timeout_and_gr_idle_timeout_and_clears_on_ce_recovery() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) Stuck CE runlist preempt (GR idle is OK) -> `deactivate()` returns `false`,
+        // latches `pt_quiescence_unconfirmed`, preserves `used_runlists` & `gpu_id`, and blocks reuse.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 47;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3; // CE runlist 3
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 3;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+        });
+        assert!(
+            !eng.deactivate(),
+            "stuck CE runlist preempt must fail deactivate even when GR is idle"
+        );
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 3);
+        assert_eq!(eng.gpu_id, 47);
+        eng.clear_and_free();
+
+        // (b) Initial CE runlist preempt times out, then CE reset recovery clears RUNLIST_PREEMPT_REG
+        // -> independent confirmation clears the failure and `deactivate()` returns `true`.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 48;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 3;
+            m.clear_runlist_preempt_on_ce_reset = true;
+            m.hub_fault_status = 0x8000_0000;
+            m.gr_busy_forever = false;
+        });
+        assert!(
+            eng2.deactivate(),
+            "independent RUNLIST_PREEMPT_REG confirmation after CE reset recovery must allow clean stop"
+        );
+        assert!(!eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 0);
+
+        // (c) GR idle timeout with no PT/BAR1/runlist debt -> `deactivate()` returns `false`,
+        // latches `pt_quiescence_unconfirmed`, and preserves GR context VRAM state across teardown.
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 49;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::VoltaGv100;
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        eng3.gr_ctx_vram = 0x7_f000_0000;
+        eng3.bundle_cb_phys = 0x7_f010_0000;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = true;
+        });
+        assert!(
+            !eng3.deactivate(),
+            "GR idle timeout must not report a clean stop"
+        );
+        assert!(eng3.pt_quiescence_unconfirmed());
+        assert_eq!(eng3.gr_ctx_vram, 0x7_f000_0000);
+        assert_eq!(eng3.bundle_cb_phys, 0x7_f010_0000);
+        assert_eq!(eng3.gpu_id, 49);
+        eng3.clear_and_free();
+        mock.with(|m| m.gr_busy_forever = false);
+    }
+
+    #[test]
+    fn failed_first_scatter_extent_sparse_rollback_tracks_sparse_across_abort_read_error() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 51;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x1000_0000u64;
+        // Prepare a 2-page scatter map, then fail the first extent on page 2 after writing page 1
+        // so `rollback_old_ptes` restores `SPARSE_PTE` on page 1 and confirms invalidation.
+        assert_eq!(eng.begin_prepared_v2_tables(pde3, va, 0x2000), status::OK);
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .unwrap();
+        let page1_pte = pte4k + (((va + 0x1000) >> 12) & 0x1ff) * 8;
+        mock.with(|m| {
+            m.fail_write_phys = Some(page1_pte);
+            m.skip_fail_write_hits = 0;
+        });
+        assert_ne!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x20_0000, 0x2000, 0, false, false, true),
+            status::OK
+        );
+        mock.with(|m| m.fail_write_phys = None);
+        // The prepared leaf must already have been promoted to `sparse_adopted` by rollback's
+        // confirmed bus+TLB invalidation.
+        assert!(
+            eng.prepared_map_links
+                .as_slice()
+                .iter()
+                .any(|l| l.is_leaf && l.child_phys == pte4k && l.sparse_adopted),
+            "rollback restoring SPARSE_PTE + confirming invalidation must promote prepared leaf to sparse_adopted"
+        );
+        // Transient parent-slot read failure during scatter abort must queue the leaf WITH
+        // `sparse_adopted == true`, keep it linked during runtime, and reclaim cleanly on deactivate.
+        mock.with(|m| {
+            m.fail_read_phys = Some(pde0_slot);
+            m.fail_read_remaining = 2;
+        });
+        eng.abort_prepared_map_links();
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.child_phys == pte4k && e.sparse_adopted));
+        // Runtime retry keeps sparse leaf linked.
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot)),
+            ((pte4k >> 12) << 8) | 2,
+            "sparse leaf must remain linked during runtime"
+        );
+        // Teardown freshly verifies only 0/SPARSE_PTE, detaches, invalidates, and succeeds cleanly.
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+    }
+
+    #[test]
+    fn scatter_abort_confirmed_invalidation_clears_pending_unmap_invalidation_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 52;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va0 = 0x2000_0000u64;
+        // Prepare two distinct 2 MiB leaves (va0 and va0 + 2 MiB) in one scatter transaction.
+        assert_eq!(
+            eng.begin_prepared_v2_tables(pde3, va0, 0x40_0000),
+            status::OK
+        );
+        let (pde0_slot0, pte4k0) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va0)
+            .unwrap()
+            .unwrap();
+        let (pde0_slot1, _pte4k1) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va0 + 0x20_0000)
+            .unwrap()
+            .unwrap();
+        // Map leaf 0, then sparse-unmap leaf 0 with TLB flush failing so `pending_unmap_invalidation`
+        // is set and leaf 0 has `sparse_adopt_pending`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va0, 0x30_0000, 0x1000, 0, false, false, true),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng.unmap_in_pdb_checked(pde3, va0, 0x1000, true),
+            status::OK
+        );
+        assert!(eng.pending_unmap_invalidation);
+        // TLB flush recovers before scatter abort: abort retains sparse leaf 0, detaches untouched
+        // sibling leaf 1, and confirms both bus + TLB flushes -> must clear `pending_unmap_invalidation`.
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.abort_prepared_map_links();
+        assert!(
+            !eng.pending_unmap_invalidation,
+            "scatter abort confirming bus + ALL_VA|ALL_PDB TLB flush must clear pending_unmap_invalidation"
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot0)),
+            ((pte4k0 >> 12) << 8) | 2,
+            "sparse leaf 0 must stay linked during runtime"
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot1)),
+            0,
+            "untouched sibling leaf 1 must be detached"
+        );
+        // Even if TLB flush later fails during deactivate, no stale invalidation debt remains.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        mock.with(|m| m.fail_tlb_flush = false);
+    }
+
+    #[test]
+    fn deactivate_rejects_failed_preempt_write_pri_error_readbacks_and_failed_gr_read() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) Failed RUNLIST_PREEMPT_REG write with clear status readback (`0`) must NOT report clean.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 53;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = true;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0x8000_0000; // even if recovery runs, preempt was never issued
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = false;
+        });
+        assert!(
+            !eng.deactivate(),
+            "failed RUNLIST_PREEMPT_REG write must keep teardown unconfirmed even if register reads 0"
+        );
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 3);
+
+        // (b) PRI error readback `0xbadf_0000` (bit 7 is 0!) on `used_runlists = 1 << 7` must be
+        //     rejected by BOTH initial and post-recovery runlist-drain polls.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 54;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.used_runlists = 1 << 7;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0xbadf_0000;
+            m.fail_runlist_preempt_write = false;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0x8000_0000; // triggers recovery + second poll
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = false;
+        });
+        assert!(
+            !eng2.deactivate(),
+            "PRI error readback 0xbadf_0000 must never be accepted as drained runlist"
+        );
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 1 << 7);
+
+        // (c) Failed PCI MMIO read of `GR_CUR_CTX` must never be treated as idle (`0`).
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 55;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::VoltaGv100;
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        eng3.used_runlists = 1 << 7;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = true;
+        });
+        assert_eq!(
+            nv_rs_core::gpu::gr_golden::Io::read32(
+                &mut eng3,
+                nv_rs_core::gpu::gr_golden::GR_CUR_CTX
+            ),
+            u32::MAX,
+            "failed GR_CUR_CTX PCI read must return failure sentinel u32::MAX, not 0"
+        );
+        assert!(
+            !eng3.deactivate(),
+            "failed GR_CUR_CTX read must fail deactivate instead of reporting clean stop"
+        );
+        assert!(eng3.pt_quiescence_unconfirmed());
+
+        // (d) Genuine read of 0 on both RUNLIST_PREEMPT_REG and GR_CUR_CTX still reports clean stop.
+        let mut eng4 = LiveEngine::new();
+        eng4.active = true;
+        eng4.gpu_id = 56;
+        eng4.pci = mock.pci();
+        eng4.arch_mode = EngineArchMode::VoltaGv100;
+        eng4.vram_floor = floor;
+        eng4.vram_cursor = cursor;
+        eng4.used_runlists = 1 << 7;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = false;
+        });
+        assert!(
+            eng4.deactivate(),
+            "successful preempt write + genuine 0 readback must report clean stop"
+        );
+        assert!(!eng4.pt_quiescence_unconfirmed());
+        assert_eq!(eng4.used_runlists, 0);
     }
 }

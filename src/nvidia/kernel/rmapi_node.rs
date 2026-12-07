@@ -1852,15 +1852,8 @@ pub(crate) unsafe fn activate_runtime(
             vram_usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
-        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-            facts.vram_total_bytes = clamped_vram;
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
-                last: video_last,
-            });
-        }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let activation = engines.activate(
             gpu_id,
             pci,
             main_ctx_size,
@@ -1869,8 +1862,18 @@ pub(crate) unsafe fn activate_runtime(
             golden,
             &node.classes.channels,
         );
+        if activation.is_err() {
+            return;
+        }
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.vram_total_bytes = clamped_vram;
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                base: 0,
+                last: video_last,
+            });
+        }
         if nvlink_ready {
-            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
             engines.for_each_nvlink_state(|gid, mask, links| {
                 if let Some(f) = node.gpus.facts_mut(gid) {

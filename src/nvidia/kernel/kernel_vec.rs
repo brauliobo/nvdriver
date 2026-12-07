@@ -242,6 +242,30 @@ impl<T> KernelVec<T> {
         self.cap = new_cap;
         true
     }
+
+    #[inline(never)]
+    pub fn retain_unordered(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        for i in (0..self.len).rev() {
+            let entry = unsafe { self.ptr.add(i) };
+            if unsafe { keep(&mut *entry) } {
+                continue;
+            }
+            self.len -= 1;
+            let removed = unsafe { self.ptr.add(self.len) };
+            if entry != removed {
+                let entry = entry.cast::<MaybeUninit<u8>>();
+                let removed = removed.cast::<MaybeUninit<u8>>();
+                for byte in 0..mem::size_of::<T>() {
+                    unsafe {
+                        let saved = ptr::read_volatile(entry.add(byte));
+                        ptr::write_volatile(entry.add(byte), ptr::read_volatile(removed.add(byte)));
+                        ptr::write_volatile(removed.add(byte), saved);
+                    }
+                }
+            }
+            unsafe { ptr::drop_in_place(removed) };
+        }
+    }
 }
 
 impl<T: Copy> KernelVec<T> {
@@ -253,6 +277,39 @@ impl<T: Copy> KernelVec<T> {
         }
         self.len -= 1;
         Some(unsafe { ptr::read_volatile(self.ptr.add(self.len)) })
+    }
+
+    /// Retains only elements satisfying `keep`, preserving order in-place without
+    /// reallocating or emitting `memcpy`/`memmove` relocations.
+    #[inline(never)]
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
+        if self.ptr.is_null() || self.len == 0 {
+            return;
+        }
+        let elem_size = mem::size_of::<T>();
+        if elem_size == 0 {
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.len {
+            // SAFETY: `read < self.len <= self.cap` and `self.ptr` is valid.
+            let keep_elem = unsafe { keep(&*self.ptr.add(read)) };
+            if keep_elem {
+                if write != read {
+                    // SAFETY: `write < read < self.len <= self.cap`, so source and destination
+                    // slots are disjoint within `self.ptr[..self.cap]`.
+                    let src = unsafe { self.ptr.add(read) }.cast::<MaybeUninit<u8>>();
+                    let dst = unsafe { self.ptr.add(write) }.cast::<MaybeUninit<u8>>();
+                    for i in 0..elem_size {
+                        unsafe {
+                            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+                        }
+                    }
+                }
+                write += 1;
+            }
+        }
+        self.len = write;
     }
 }
 
@@ -267,6 +324,7 @@ impl<T> AutoKernelVec<T> {
 
 impl<T> Drop for AutoKernelVec<T> {
     fn drop(&mut self) {
+        unsafe { ptr::drop_in_place(self.0.as_mut_slice()) };
         self.0.clear_and_free();
     }
 }
@@ -294,6 +352,43 @@ impl KernelVec<usize> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_oom {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static FAIL_REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn should_fail() -> bool {
+        FAIL_REMAINING.with(|cell| match cell.get() {
+            Some(0) => true,
+            Some(n) => {
+                cell.set(Some(n - 1));
+                false
+            }
+            None => false,
+        })
+    }
+
+    pub(crate) struct FailAfterGuard(Option<usize>);
+
+    impl FailAfterGuard {
+        /// Fails all `nv_rs_uvm_kvzalloc` calls on the current thread after `succeed_count`
+        /// allocations succeed, restoring the prior state on drop.
+        pub(crate) fn fail_after(succeed_count: usize) -> Self {
+            let prev = FAIL_REMAINING.with(|cell| cell.replace(Some(succeed_count)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for FailAfterGuard {
+        fn drop(&mut self) {
+            FAIL_REMAINING.with(|cell| cell.set(self.0));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -302,7 +397,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
-        if size == 0 {
+        if size == 0 || test_oom::should_fail() {
             return ptr::null_mut();
         }
         let Some(total) = size.checked_add(HDR) else {
@@ -368,5 +463,76 @@ mod tests {
         v.clear_and_free();
         assert_eq!(v.len(), 0);
         assert_eq!(v.cap(), 0);
+    }
+
+    #[test]
+    fn retain_unordered_removes_last() {
+        let mut entries = AutoKernelVec::new();
+        for value in [1, 2, 3] {
+            assert!(entries.0.push(value).is_some());
+        }
+        entries.0.retain_unordered(|value| *value != 3);
+        assert_eq!(entries.0.as_slice(), &[1, 2]);
+    }
+
+    #[test]
+    fn retain_unordered_removes_none_then_all() {
+        let mut entries = AutoKernelVec::new();
+        for value in [1, 2, 3] {
+            assert!(entries.0.push(value).is_some());
+        }
+        let cap = entries.0.cap();
+        entries.0.retain_unordered(|_| true);
+        assert_eq!(entries.0.as_slice(), &[1, 2, 3]);
+        entries.0.retain_unordered(|_| false);
+        assert!(entries.0.is_empty());
+        assert_eq!(entries.0.cap(), cap);
+    }
+
+    #[test]
+    fn retain_unordered_drops_each_element_once() {
+        struct Tracked<'a> {
+            id: usize,
+            drops: &'a std::cell::Cell<u8>,
+        }
+
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = [const { std::cell::Cell::new(0) }; 5];
+        {
+            let mut entries = AutoKernelVec::new();
+            for (id, drops) in drops.iter().enumerate() {
+                assert!(entries.0.push(Tracked { id, drops }).is_some());
+            }
+            entries.0.retain_unordered(|entry| entry.id % 2 == 1);
+            assert_eq!(entries.0.len(), 2);
+            assert!(entries.0.as_slice().iter().any(|entry| entry.id == 1));
+            assert!(entries.0.as_slice().iter().any(|entry| entry.id == 3));
+            assert_eq!(drops.each_ref().map(std::cell::Cell::get), [1, 0, 1, 0, 1]);
+        }
+        assert_eq!(drops.each_ref().map(std::cell::Cell::get), [1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn retain_compacts_in_place_without_reallocation() {
+        let mut v: KernelVec<(u64, u64)> = KernelVec::new();
+        for i in 0..6u64 {
+            assert_eq!(v.push((i, i * 10)), Some(i as usize));
+        }
+        let cap_before = v.cap();
+        {
+            let _oom = test_oom::FailAfterGuard::fail_after(0);
+            v.retain(|&(k, _)| k % 2 == 1);
+        }
+        assert_eq!(v.cap(), cap_before);
+        assert_eq!(v.as_slice(), &[(1, 10), (3, 30), (5, 50)]);
+        v.retain(|_| false);
+        assert!(v.is_empty());
+        assert_eq!(v.cap(), cap_before);
+        v.clear_and_free();
     }
 }
