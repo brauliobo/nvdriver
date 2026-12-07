@@ -2490,17 +2490,10 @@ pub(crate) fn post(
                     }
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
-            } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
-                // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
-                // interrupts on the channel's GA10x GPU when notifyIndices are bound.
-                let client = rd(top, 0);
-                let h_channel = rd(params, 0);
-                if let Some(ch) = find(client, h_channel) {
-                    if let Some(g) = ga10x::get(ch.gpu) {
-                        crate::ga10x_events::arm(g);
-                    }
-                }
             }
+            // Note: `NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL` (`0x00da_0002`) subscribes
+            // and arms non-stall completion notifications directly via
+            // `LiveEnginePool::register_semsurf_notify` during `ControlNode::execute_full`.
         }
         0x2b if top.len() >= 0x20 => {
             let st_off = if top.len() >= 0x30 { 40 } else { 28 };
@@ -6132,9 +6125,35 @@ pub unsafe extern "C" fn nv_rs_gpu_events_dispatch_modeset(
     }
 }
 
+/// Dispatches a GPU non-stall completion interrupt (`mask`) to `node.semsurf_event_callback`
+/// only when `mask` hits an actively subscribed `NV_SEMAPHORE_SURFACE` completion slot in
+/// `subscribed_mask` (from `LiveEngine` / `LiveEnginePool` / `ga10x_events`).
+///
+/// Returns the matched non-stall slot bitmask (`0` when no subscribed completion slot fired).
+#[inline(never)]
+pub(crate) fn deliver_semsurf_completion_with_os<
+    const C: usize,
+    const R: usize,
+    A: nv_rs_core::rmapi::slab::RmAlloc,
+>(
+    node: &mut nv_rs_core::rmapi::node::ControlNode<C, R, A>,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    gpu: u32,
+    mask: u32,
+    subscribed_mask: u32,
+) -> u32 {
+    let matched = mask & crate::rmapi_engine::SEMSURF_ENGINE_NONSTALL_SLOT_MASK & subscribed_mask;
+    if matched == 0 {
+        return 0;
+    }
+    node.semsurf_event_callback(os, gpu, matched);
+    matched
+}
+
 /// The interrupts of nvdriver's GPU `gpu` whose slots are in `mask` happened:
 /// - Non-stall engine slots (GR0, CE0..9): every OS-event file registered for one of them on a subdevice of `gpu` is
-///   posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it).
+///   posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it), and any actively
+///   subscribed `NV_SEMAPHORE_SURFACE` completion slot invokes `node.semsurf_event_callback` + kernel-callback drain.
 /// - GSP stall slot (`SLOT_GSP`): drains GSP-RM's async MSGQ (`EVENT_POST_EVENT` `0x1003`), queuing hotplug masks
 ///   for post-lock modeset dispatch and waking matching RM OS-event FDs.
 /// Returns the number of non-stall events registered on the GPU for any slot. Runs under the RM API node's lock
@@ -6150,7 +6169,17 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
             return 0;
         }
         let node = &mut *(node as *mut Node);
-        let _ = poll_semsurf_waiters_and_queue(node, Some(gpu));
+        let semsurf_sub_mask = crate::rmapi_node::semsurf_subscribed_slot_mask(gpu);
+        let semsurf_matched = deliver_semsurf_completion_with_os(
+            node,
+            &mut crate::rmapi_node::memory_os::KernelOs,
+            gpu,
+            mask,
+            semsurf_sub_mask,
+        );
+        if semsurf_matched != 0 {
+            let _ = poll_semsurf_waiters_and_queue(node, Some(gpu));
+        }
         let events = &node.classes.events;
         let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {
@@ -6396,6 +6425,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                 fn nv_rs_rmapi_engine_events_later();
             }
             nv_rs_rmapi_engine_events_later();
+        }
+        if semsurf_matched != 0 {
+            registered = registered.saturating_add(1);
         }
         registered
     }

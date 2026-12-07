@@ -186,6 +186,10 @@ pub(crate) struct Events {
     /// Consecutive level-triggered stall fires without hardware source ack; masks slot at 8 to prevent IRQ storms.
     unhandled_gsp: AtomicU32,
     unhandled_disp: AtomicU32,
+    /// Active `NV_SEMAPHORE_SURFACE` (`0x00da_0002`) completion notification subscriptions:
+    /// specific engine slots bitmask (`1 << slot`) and `0x23` (`FIFO_EVENT_MTHD`) host-all flag.
+    semsurf_notify_slots: AtomicU32,
+    semsurf_notify_host_all: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -506,6 +510,53 @@ impl Events {
         dispatch_one_modeset(pm);
         self.dispatch_kernel_cbs();
     }
+
+    /// Subscribes a `NV_SEMAPHORE_SURFACE` completion notifier index on this GA10x GPU.
+    pub(crate) fn register_semsurf_notify(&self, notify_index: u32) -> nv_rs_abi::NvStatus {
+        match crate::rmapi_engine::semsurf_notify_target(notify_index) {
+            Some(crate::rmapi_engine::SemsurfNotifyTarget::Slot(slot)) => {
+                self.semsurf_notify_slots
+                    .fetch_or(1u32 << slot, Ordering::AcqRel);
+                nv_rs_core::rmapi::status::OK
+            }
+            Some(crate::rmapi_engine::SemsurfNotifyTarget::HostAll) => {
+                self.semsurf_notify_host_all.store(true, Ordering::Release);
+                nv_rs_core::rmapi::status::OK
+            }
+            None => nv_rs_core::rmapi::status::INVALID_ARGUMENT,
+        }
+    }
+
+    /// Unsubscribes a `NV_SEMAPHORE_SURFACE` completion notifier index on this GA10x GPU.
+    pub(crate) fn unregister_semsurf_notify(&self, notify_index: u32) {
+        match crate::rmapi_engine::semsurf_notify_target(notify_index) {
+            Some(crate::rmapi_engine::SemsurfNotifyTarget::Slot(slot)) => {
+                self.semsurf_notify_slots
+                    .fetch_and(!(1u32 << slot), Ordering::AcqRel);
+            }
+            Some(crate::rmapi_engine::SemsurfNotifyTarget::HostAll) => {
+                self.semsurf_notify_host_all.store(false, Ordering::Release);
+            }
+            None => {}
+        }
+    }
+
+    /// Clears all `NV_SEMAPHORE_SURFACE` completion notification subscriptions on this GPU.
+    pub(crate) fn clear_semsurf_notifies(&self) {
+        self.semsurf_notify_slots.store(0, Ordering::Release);
+        self.semsurf_notify_host_all.store(false, Ordering::Release);
+    }
+
+    /// Returns the bitmask of non-stall completion slots currently subscribed by bound
+    /// `NV_SEMAPHORE_SURFACE` channels on this GPU.
+    pub(crate) fn semsurf_subscribed_slot_mask(&self) -> u32 {
+        let slots = self.semsurf_notify_slots.load(Ordering::Acquire);
+        if self.semsurf_notify_host_all.load(Ordering::Acquire) {
+            slots | crate::rmapi_engine::SEMSURF_ENGINE_NONSTALL_SLOT_MASK
+        } else {
+            slots
+        }
+    }
 }
 
 /// Dispatches one GPU's snapshotted VBLANK and hotplug masks to `modeset_ffi` outside all RM locks,
@@ -711,6 +762,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     e.pci = g.pci;
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.pending.store(0, Ordering::Release);
+    e.clear_semsurf_notifies();
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -883,6 +935,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
     e.pending.store(0, Ordering::Release);
+    e.clear_semsurf_notifies();
     let mut closed = true;
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
@@ -1119,6 +1172,8 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     busy: AtomicU64::new(0),
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
+    semsurf_notify_slots: AtomicU32::new(0),
+    semsurf_notify_host_all: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
@@ -1143,6 +1198,7 @@ static GSP_EVENT_STATE: [AtomicU32; MAX_GSP_EVENT_SLOTS] =
 unsafe fn clear_gsp_slot_storage(slot_idx: usize) {
     let e = unsafe { &mut *GSP_EVENTS.0[slot_idx].get() };
     e.armed.store(false, Ordering::Release);
+    e.clear_semsurf_notifies();
     e.pci = core::ptr::null_mut();
 }
 
@@ -1186,6 +1242,7 @@ pub(crate) fn setup_and_arm_gsp(
         e.on.store(false, Ordering::Release);
         e.armed.store(false, Ordering::Release);
         e.pending.store(0, Ordering::Release);
+        e.clear_semsurf_notifies();
         e.irqs.store(0, Ordering::Relaxed);
         e.posts.store(0, Ordering::Relaxed);
         e.busy.store(0, Ordering::Relaxed);

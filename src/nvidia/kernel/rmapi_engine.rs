@@ -441,6 +441,103 @@ struct PascalUserdBar1 {
     ready: bool,
 }
 
+/// Non-stall engine completion interrupt slot mask (all 29 event slots except stall
+/// slots `SLOT_GSP = 11` and `SLOT_DISP = 12`). Matches `ga10x_events::SLOTS`.
+pub(crate) const SEMSURF_ENGINE_NONSTALL_SLOT_MASK: u32 =
+    ((1u32 << 29) - 1) & !((1u32 << 11) | (1u32 << 12));
+
+/// Classification of a `NV2080_NOTIFIERS_*` index passed to `NV_SEMAPHORE_SURFACE`
+/// `BIND_CHANNEL` (`0x00da_0002`) / `UNBIND_CHANNEL` (`0x00da_0006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SemsurfNotifyTarget {
+    /// Specific engine non-stall completion interrupt slot (0..28, excluding 11/12).
+    Slot(u32),
+    /// `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` (`0x23`): host-default non-stall completion
+    /// matching any non-stall engine interrupt (`SEMSURF_ENGINE_NONSTALL_SLOT_MASK`).
+    HostAll,
+}
+
+/// Maps a subdevice `NV2080_NOTIFIERS_*` index to its completion interrupt target.
+/// Matches `ga10x_events::slot_of_notifier` and 580.196.07
+/// `eventGetEngineTypeFromSubNotifyIndex` (`0x329820`) + `intrServiceNotificationRecords_IMPL`
+/// (`0x22d339..0x22d36d`, `bDefaultNonstallNotify` for `0x23`).
+pub(crate) const fn semsurf_notify_target(notify_index: u32) -> Option<SemsurfNotifyTarget> {
+    match notify_index {
+        0x23 => Some(SemsurfNotifyTarget::HostAll),
+        0x0c => Some(SemsurfNotifyTarget::Slot(0)),                        // GR0
+        0x17..=0x20 => Some(SemsurfNotifyTarget::Slot(1 + notify_index - 0x17)), // CE0..9
+        0x0e..=0x15 => Some(SemsurfNotifyTarget::Slot(13 + notify_index - 0x0e)), // NVDEC0..7
+        0x26..=0x28 => Some(SemsurfNotifyTarget::Slot(21 + notify_index - 0x26)), // NVENC0..2
+        0xb7 => Some(SemsurfNotifyTarget::Slot(24)),                       // NVENC3
+        0x7e => Some(SemsurfNotifyTarget::Slot(25)),                       // NVJPG0
+        0x99 => Some(SemsurfNotifyTarget::Slot(26)),                       // OFA0
+        0x73 => Some(SemsurfNotifyTarget::Slot(27)),                       // SEC2
+        _ => None,
+    }
+}
+
+/// Per-GPU active `NV_SEMAPHORE_SURFACE` completion notification subscriptions.
+/// Tracks individually subscribed engine slots (`1 << slot`) separately from `HostAll`
+/// (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`) so unbinding `0x23` never clears
+/// co-subscribed specific engine slots (and vice versa).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SemsurfSubState {
+    pub slots: u32,
+    pub host_all: bool,
+}
+
+impl SemsurfSubState {
+    pub const fn empty() -> Self {
+        Self {
+            slots: 0,
+            host_all: false,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.slots == 0 && !self.host_all
+    }
+
+    pub const fn slot_mask(&self) -> u32 {
+        if self.host_all {
+            self.slots | SEMSURF_ENGINE_NONSTALL_SLOT_MASK
+        } else {
+            self.slots
+        }
+    }
+
+    pub fn register(&mut self, notify_index: u32) -> NvStatus {
+        match semsurf_notify_target(notify_index) {
+            Some(SemsurfNotifyTarget::Slot(slot)) => {
+                self.slots |= 1u32 << slot;
+                status::OK
+            }
+            Some(SemsurfNotifyTarget::HostAll) => {
+                self.host_all = true;
+                status::OK
+            }
+            None => status::INVALID_ARGUMENT,
+        }
+    }
+
+    pub fn unregister(&mut self, notify_index: u32) {
+        match semsurf_notify_target(notify_index) {
+            Some(SemsurfNotifyTarget::Slot(slot)) => {
+                self.slots &= !(1u32 << slot);
+            }
+            Some(SemsurfNotifyTarget::HostAll) => {
+                self.host_all = false;
+            }
+            None => {}
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.slots = 0;
+        self.host_all = false;
+    }
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -528,6 +625,8 @@ pub struct LiveEngine {
     pub fan_policy: FanPolicyState,
     pub last_pmu_rpc: [u8; 16],
     pub last_throttle: ThermalThrottleLevel,
+    /// Active `NV_SEMAPHORE_SURFACE` completion notification subscriptions for this GPU.
+    pub(crate) semsurf_subs: SemsurfSubState,
 }
 
 impl LiveEngine {
@@ -598,7 +697,12 @@ impl LiveEngine {
             fan_policy: FanPolicyState::passive_board(),
             last_pmu_rpc: [0; 16],
             last_throttle: ThermalThrottleLevel::Nominal,
+            semsurf_subs: SemsurfSubState::empty(),
         }
+    }
+
+    pub(crate) const fn semsurf_subscribed_slot_mask(&self) -> u32 {
+        self.semsurf_subs.slot_mask()
     }
 
     fn record_channel(&mut self, channel: u32) {
@@ -631,6 +735,7 @@ impl LiveEngine {
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
+        self.semsurf_subs.clear();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -2117,6 +2222,7 @@ impl LiveEngine {
         self.vram_floor = vram_floor;
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
+        self.semsurf_subs.clear();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
@@ -3709,6 +3815,7 @@ impl LiveEngine {
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
+        self.semsurf_subs.clear();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -5125,21 +5232,111 @@ impl Engine for LiveEngine {
             }
         }
     }
+
+    #[inline(never)]
+    fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> NvStatus {
+        if !self.active || (gpu != 0 && self.gpu_id != gpu) {
+            return status::INVALID_STATE;
+        }
+        let st = self.semsurf_subs.register(notify_index);
+        if st != status::OK {
+            return st;
+        }
+        if !self.pci.is_null() && self.irq_handle.is_null() {
+            self.arm_pgraph_irq();
+        }
+        status::OK
+    }
+
+    #[inline(never)]
+    fn unregister_semsurf_notify(&mut self, gpu: u32, notify_index: u32) {
+        if gpu != 0 && self.gpu_id != gpu {
+            return;
+        }
+        self.semsurf_subs.unregister(notify_index);
+    }
 }
 
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
 pub const MAX_LIVE_GPUS: usize = 8;
 
+/// Per-GPU `NV_SEMAPHORE_SURFACE` completion subscription slot for GPUs managed outside
+/// `LiveEnginePool.engines` (e.g., GSP-RM sessions or software-only control mode).
+#[derive(Clone, Copy)]
+struct ExternalSemsurfSub {
+    gpu_id: u32,
+    subs: SemsurfSubState,
+}
+
+impl ExternalSemsurfSub {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: 0,
+            subs: SemsurfSubState::empty(),
+        }
+    }
+}
+
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
+    external_semsurf_subs: [ExternalSemsurfSub; MAX_LIVE_GPUS],
 }
 
 impl LiveEnginePool {
     pub const fn new() -> Self {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
+            external_semsurf_subs: [ExternalSemsurfSub::empty(); MAX_LIVE_GPUS],
+        }
+    }
+
+    /// Returns the bitmask of non-stall completion interrupt slots currently subscribed by
+    /// bound `NV_SEMAPHORE_SURFACE` channels on `gpu_id` (across native `LiveEngine`,
+    /// GA10x `ga10x_events`, and external/GSP-RM slots).
+    #[inline(never)]
+    pub(crate) fn semsurf_subscribed_slot_mask(&self, gpu_id: u32) -> u32 {
+        if gpu_id == 0 {
+            return 0;
+        }
+        let mut mask = 0u32;
+        if let Some(eng) = self.by_gpu(gpu_id) {
+            mask |= eng.semsurf_subscribed_slot_mask();
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            mask |= g.ev.semsurf_subscribed_slot_mask();
+        }
+        for slot in self.external_semsurf_subs.iter() {
+            if slot.gpu_id == gpu_id {
+                mask |= slot.subs.slot_mask();
+            }
+        }
+        mask
+    }
+
+    /// Clears all lingering `NV_SEMAPHORE_SURFACE` completion notification subscriptions for
+    /// `gpu_id` during GPU teardown/detach/reset.
+    #[inline(never)]
+    pub(crate) fn clear_semsurf_notifies(&mut self, gpu_id: u32) {
+        if gpu_id == 0 {
+            return;
+        }
+        for eng in self.engines.iter_mut() {
+            if eng.gpu_id == gpu_id {
+                eng.semsurf_subs.clear();
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            g.ev.clear_semsurf_notifies();
+        }
+        for slot in self.external_semsurf_subs.iter_mut() {
+            if slot.gpu_id == gpu_id {
+                slot.subs.clear();
+                slot.gpu_id = 0;
+            }
         }
     }
 
@@ -5352,6 +5549,7 @@ impl LiveEnginePool {
                 eng.deactivate();
             }
         }
+        self.clear_semsurf_notifies(gpu_id);
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
@@ -6071,6 +6269,10 @@ impl LiveEnginePool {
         for eng in self.engines.iter_mut() {
             eng.clear_and_free();
         }
+        for slot in self.external_semsurf_subs.iter_mut() {
+            slot.subs.clear();
+            slot.gpu_id = 0;
+        }
     }
 
     #[inline(never)]
@@ -6743,6 +6945,66 @@ impl Engine for LiveEnginePool {
             false
         }
     }
+
+    #[inline(never)]
+    fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> NvStatus {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.register_semsurf_notify(gpu, notify_index);
+        }
+        if gpu == 0 || semsurf_notify_target(notify_index).is_none() {
+            return status::INVALID_ARGUMENT;
+        }
+        if self.engines.iter().any(|e| !e.active && e.gpu_id == gpu) {
+            return status::INVALID_STATE;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(gpu) {
+            let st = g.ev.register_semsurf_notify(notify_index);
+            if st != status::OK {
+                return st;
+            }
+            crate::ga10x_events::arm(g);
+            return status::OK;
+        }
+        let idx = self
+            .external_semsurf_subs
+            .iter()
+            .position(|s| s.gpu_id == gpu)
+            .or_else(|| self.external_semsurf_subs.iter().position(|s| s.gpu_id == 0));
+        let Some(idx) = idx else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        let slot = &mut self.external_semsurf_subs[idx];
+        let was_free = slot.gpu_id == 0;
+        slot.gpu_id = gpu;
+        let st = slot.subs.register(notify_index);
+        if st != status::OK && was_free {
+            slot.gpu_id = 0;
+        }
+        st
+    }
+
+    #[inline(never)]
+    fn unregister_semsurf_notify(&mut self, gpu: u32, notify_index: u32) {
+        if gpu == 0 {
+            return;
+        }
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.unregister_semsurf_notify(gpu, notify_index);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(gpu) {
+            g.ev.unregister_semsurf_notify(notify_index);
+        }
+        for slot in self.external_semsurf_subs.iter_mut() {
+            if slot.gpu_id == gpu {
+                slot.subs.unregister(notify_index);
+                if slot.subs.is_empty() {
+                    slot.gpu_id = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Encodes a GV100 MMU v2 4 KiB coherent sysmem PTE (`NV_MMU_VER2_PTE_*`) with `read_only`
@@ -7005,5 +7267,840 @@ mod tests {
             pool.unmap_space_checked(0x1060, 0x2000_0000, 1, 0x1_2000_0000, 0x1000, false),
             status::NOT_SUPPORTED
         );
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    struct HostTestAlloc;
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    struct HostTestSlots<T>(std::vec::Vec<Option<T>>);
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    impl<T> nv_rs_core::rmapi::slab::SlotStorage<T> for HostTestSlots<T> {
+        const EMPTY: Self = Self(std::vec::Vec::new());
+        fn as_slice(&self) -> &[Option<T>] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+            &mut self.0
+        }
+        fn push_none(&mut self) -> Option<usize> {
+            let idx = self.0.len();
+            self.0.push(None);
+            Some(idx)
+        }
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    struct HostTestVec<T>(std::vec::Vec<T>);
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    impl<T> nv_rs_core::rmapi::slab::VecStorage<T> for HostTestVec<T> {
+        const EMPTY: Self = Self(std::vec::Vec::new());
+        fn as_slice(&self) -> &[T] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [T] {
+            &mut self.0
+        }
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+        fn try_push(&mut self, value: T) -> bool {
+            self.0.push(value);
+            true
+        }
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    impl nv_rs_core::rmapi::slab::RmAlloc for HostTestAlloc {
+        type Slots<T> = HostTestSlots<T>;
+        type Vec<T> = HostTestVec<T>;
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    type TestNode = nv_rs_core::rmapi::node::ControlNode<0, 0, HostTestAlloc>;
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    struct SemSurfTestOs {
+        next_token: u64,
+        mem: std::collections::BTreeMap<u64, std::vec::Vec<u8>>,
+        signaled: std::vec::Vec<u64>,
+        posted_files: std::vec::Vec<u64>,
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    impl SemSurfTestOs {
+        fn new() -> Self {
+            Self {
+                next_token: 1,
+                mem: std::collections::BTreeMap::new(),
+                signaled: std::vec::Vec::new(),
+                posted_files: std::vec::Vec::new(),
+            }
+        }
+
+        fn write_u64(&mut self, token: u64, offset: usize, val: u64) {
+            let buf = self.mem.get_mut(&token).expect("valid sysmem token");
+            buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    impl nv_rs_core::rmapi::memory::OsMemory for SemSurfTestOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            count: u64,
+            page: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<nv_rs_core::rmapi::memory::OsToken, NvStatus> {
+            let token = self.next_token;
+            self.next_token += 1;
+            self.mem
+                .insert(token, std::vec![0u8; (count * page) as usize]);
+            Ok(token)
+        }
+        fn free_pages(
+            &mut self,
+            _: u32,
+            token: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: bool,
+            _: u32,
+        ) {
+            self.mem.remove(&token);
+        }
+        fn kernel_map(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+        ) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: nv_rs_core::rmapi::memory::OsToken) {}
+        fn user_map(
+            &mut self,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64) {}
+        fn match_offset(
+            &mut self,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+        ) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &nv_rs_core::rmapi::memory::MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<nv_rs_core::rmapi::memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(
+            &mut self,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: bool,
+        ) {
+        }
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<nv_rs_core::rmapi::memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(
+            &mut self,
+            _: u32,
+            _: nv_rs_core::rmapi::memory::OsToken,
+            _: u64,
+        ) {
+        }
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_read(
+            &mut self,
+            _: u32,
+            token: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+            out: &mut [u8],
+        ) -> NvStatus {
+            let Some(buf) = self.mem.get(&token) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let off = offset as usize;
+            if off.checked_add(out.len()).is_none_or(|end| end > buf.len()) {
+                return status::INVALID_ARGUMENT;
+            }
+            out.copy_from_slice(&buf[off..off + out.len()]);
+            status::OK
+        }
+        fn kernel_write(
+            &mut self,
+            _: u32,
+            token: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+            data: &[u8],
+        ) -> NvStatus {
+            let Some(buf) = self.mem.get_mut(&token) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let off = offset as usize;
+            if off.checked_add(data.len()).is_none_or(|end| end > buf.len()) {
+                return status::INVALID_ARGUMENT;
+            }
+            buf[off..off + data.len()].copy_from_slice(data);
+            status::OK
+        }
+        fn kernel_read_u64(
+            &self,
+            token: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+        ) -> Option<u64> {
+            let buf = self.mem.get(&token)?;
+            let off = offset as usize;
+            let slice = buf.get(off..off + 8)?;
+            Some(u64::from_le_bytes(slice.try_into().ok()?))
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            token: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            let buf = self.mem.get_mut(&token).ok_or(status::OBJECT_NOT_FOUND)?;
+            let off = offset as usize;
+            if off + 8 > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let cur = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            if cur == expected {
+                buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(cur)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            token: nv_rs_core::rmapi::memory::OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, NvStatus> {
+            let buf = self.mem.get_mut(&token).ok_or(status::OBJECT_NOT_FOUND)?;
+            let off = offset as usize;
+            if off + 4 > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let cur = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            if cur == expected {
+                buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(cur)
+        }
+        fn signal_event(&mut self, notif_handle: u64) {
+            self.signaled.push(notif_handle);
+        }
+        fn post_os_event_file(&mut self, file: u64) {
+            self.posted_files.push(file);
+        }
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    fn test_gpu(minor: u32, gpu_id: u32, boot0: u32, dev_id: u16) -> nv_rs_core::rmapi::system::Gpu {
+        nv_rs_core::rmapi::system::Gpu {
+            card: nv_rs_abi::CardInfo {
+                valid: 0,
+                pci_info: nv_rs_abi::PciInfo {
+                    domain: 0,
+                    bus: ((gpu_id >> 8) & 0xff) as u8,
+                    slot: (gpu_id & 0xff) as u8,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: dev_id,
+                },
+                gpu_id,
+                interrupt_line: 0xd3,
+                reg_address: 0xa900_0000,
+                reg_size: 0x100_0000,
+                fb_address: 0x3870_0000_0000,
+                fb_size: 0x4_0000_0000,
+                minor_number: minor,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(nv_rs_core::rmapi::gpu::GpuFacts::new(
+                boot0,
+                (u32::from(dev_id) << 16) | 0x10de,
+                0x1249_10de,
+                0xa1,
+            )),
+            opens: 0,
+        }
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    fn exec_rm_escape(
+        node: &mut TestNode,
+        os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+        eng: &mut dyn Engine,
+        caller: nv_rs_core::rmapi::server::Caller,
+        escape: u32,
+        top: &mut [u8],
+        params: &mut [u8],
+    ) -> u32 {
+        let call = nv_rs_core::rmapi::node::Call {
+            caller,
+            escape,
+            control_node: true,
+        };
+        let mut writes = nv_rs_core::rmapi::client::UserWrites::default();
+        let rc = match node.prepare(&call, top) {
+            nv_rs_core::rmapi::node::Step::Finish(rc) => rc,
+            nv_rs_core::rmapi::node::Step::Copy { len, .. } => {
+                node.execute_full(os, eng, &call, top, &mut params[..len], &mut [], &mut writes)
+            }
+        };
+        assert_eq!(rc, 0);
+        match escape {
+            nv_rs_core::rmapi::escape::RM_ALLOC => {
+                u32::from_le_bytes(top[40..44].try_into().unwrap())
+            }
+            nv_rs_core::rmapi::escape::RM_CONTROL => {
+                u32::from_le_bytes(top[28..32].try_into().unwrap())
+            }
+            0xce => u32::from_le_bytes(top[12..16].try_into().unwrap()),
+            _ => 0,
+        }
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    fn alloc_rm_obj(
+        node: &mut TestNode,
+        os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+        eng: &mut dyn Engine,
+        caller: nv_rs_core::rmapi::server::Caller,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> (u32, u32) {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&handle.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let st = exec_rm_escape(
+            node,
+            os,
+            eng,
+            caller,
+            nv_rs_core::rmapi::escape::RM_ALLOC,
+            &mut top,
+            params,
+        );
+        let out_h = u32::from_le_bytes(top[8..12].try_into().unwrap());
+        (st, out_h)
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    fn rm_ctrl(
+        node: &mut TestNode,
+        os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+        eng: &mut dyn Engine,
+        caller: nv_rs_core::rmapi::server::Caller,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> u32 {
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        exec_rm_escape(
+            node,
+            os,
+            eng,
+            caller,
+            nv_rs_core::rmapi::escape::RM_CONTROL,
+            &mut top,
+            params,
+        )
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    fn setup_semsurf_fixture(
+        gpu_id: u32,
+        boot0: u32,
+        dev_id: u16,
+    ) -> (
+        std::boxed::Box<TestNode>,
+        SemSurfTestOs,
+        nv_rs_core::rmapi::server::Caller,
+        u32,
+        u32,
+        u32,
+        u32,
+        u64,
+        u32,
+    ) {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::gpu::{CLASS_DEVICE, CLASS_SEMAPHORE_SURFACE, CLASS_SUBDEVICE};
+        use nv_rs_core::rmapi::memory::{Backing, CLASS_SYSTEM, PARAMS as MEM_PARAMS};
+
+        let mut node = std::boxed::Box::new(TestNode::new());
+        node.gpus.add(test_gpu(0, gpu_id, boot0, dev_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 0x7777,
+            pid: 42,
+            admin: true,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let mut os = SemSurfTestOs::new();
+        let mut no_eng = NoEngine;
+
+        let (st, cl) = alloc_rm_obj(&mut node, &mut os, &mut no_eng, caller, 0, 0, 0, 0, &mut []);
+        assert_eq!(st, 0);
+
+        let mut dev_p = [0u8; 56];
+        dev_p[4..8].copy_from_slice(&cl.to_le_bytes());
+        let (st, dev) = alloc_rm_obj(
+            &mut node,
+            &mut os,
+            &mut no_eng,
+            caller,
+            cl,
+            cl,
+            0x0001_0001,
+            CLASS_DEVICE,
+            &mut dev_p,
+        );
+        assert_eq!(st, 0);
+
+        let mut sub_p = [0u8; 4];
+        let (st, sub) = alloc_rm_obj(
+            &mut node,
+            &mut os,
+            &mut no_eng,
+            caller,
+            cl,
+            dev,
+            0x0002_0001,
+            CLASS_SUBDEVICE,
+            &mut sub_p,
+        );
+        assert_eq!(st, 0);
+
+        // Allocate sysmem backing for the semaphore surface (4 KiB, zero-initialized).
+        let mut mem_p = [0u8; MEM_PARAMS];
+        mem_p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+        mem_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes()); // LOCATION_PCI
+        mem_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        let h_mem = 0x3e01u32;
+        let (st, _) = alloc_rm_obj(
+            &mut node,
+            &mut os,
+            &mut no_eng,
+            caller,
+            cl,
+            dev,
+            h_mem,
+            CLASS_SYSTEM,
+            &mut mem_p,
+        );
+        assert_eq!(st, 0);
+        let mem_tok = match node.classes.memory.find(cl, h_mem).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            _ => panic!("expected system memory backing"),
+        };
+
+        // Allocate NV_SEMAPHORE_SURFACE (0x00da).
+        let mut ss_p = [0u8; 16];
+        ss_p[0..4].copy_from_slice(&h_mem.to_le_bytes());
+        let h_ss = 0xda01u32;
+        let (st, _) = alloc_rm_obj(
+            &mut node,
+            &mut os,
+            &mut no_eng,
+            caller,
+            cl,
+            sub,
+            h_ss,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut ss_p,
+        );
+        assert_eq!(st, 0);
+
+        // Register an OS event file descriptor for userspace waiter wakeup verification.
+        let ev_fd = 99u32;
+        let mut ev_top = [0u8; 16];
+        ev_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        ev_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        ev_top[8..12].copy_from_slice(&ev_fd.to_le_bytes());
+        assert_eq!(
+            exec_rm_escape(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                caller,
+                0xce,
+                &mut ev_top,
+                &mut [],
+            ),
+            0
+        );
+
+        // Register two channels (ch1, ch2) on the GPU for BIND_CHANNEL / UNBIND_CHANNEL.
+        let (ch1, ch2) = (0x6f01u32, 0x6f02u32);
+        assert_eq!(
+            node.classes.insert_gsp_placeholder(cl, ch1, dev, 0xc36f),
+            status::OK
+        );
+        assert_eq!(
+            node.classes.insert_gsp_placeholder(cl, ch2, dev, 0xc36f),
+            status::OK
+        );
+
+        (node, os, caller, cl, h_ss, ch1, ch2, mem_tok, ev_fd)
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn live_engine_semsurf_notify_bind_deliver_unbind_end_to_end() {
+        let gpu_id = 0xb300u32;
+        let (mut node, mut os, caller, cl, h_ss, ch1, ch2, mem_tok, ev_fd) =
+            setup_semsurf_fixture(gpu_id, 0x1400_00a1, 0x1db5);
+
+        let mut eng = LiveEngine::new();
+        // Inactive LiveEngine rejects completion subscription registration.
+        assert_eq!(
+            eng.register_semsurf_notify(gpu_id, 0x0c),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
+
+        // Activate real LiveEngine for this GPU (pci=null avoids live BAR0 MMIO in host test).
+        eng.active = true;
+        eng.gpu_id = gpu_id;
+
+        // 1. Partial failure rollback through real LiveEngine: [0x0c (GR0), 0xdead (invalid)]
+        //    must reject with INVALID_ARGUMENT and unregister 0x0c cleanly.
+        let mut bind = [0u8; 40];
+        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
+        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        bind[12..16].copy_from_slice(&0xdeadu32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0002, &mut bind),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
+
+        // 2. BIND_CHANNEL ch1 -> [0x0c (GR0)]: invokes LiveEngine::register_semsurf_notify.
+        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0002, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), 1u32 << 0);
+
+        // 3. BIND_CHANNEL ch2 -> [0x0c (GR0, refcount 1->2), 0x17 (CE0, 0->1)].
+        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
+        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        bind[12..16].copy_from_slice(&0x17u32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0002, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), (1u32 << 0) | (1u32 << 1));
+
+        // 4. Register waiter on slot 0 (wait_val = 42), advance semaphore value to 42.
+        let mut wait_p = [0u8; 32];
+        wait_p[8..16].copy_from_slice(&42u64.to_le_bytes());
+        wait_p[24..32].copy_from_slice(&u64::from(ev_fd).to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
+            status::OK.0
+        );
+        os.write_u64(mem_tok, 0, 42);
+
+        // 5. Unsubscribed CE1 (slot 2) and stall GSP (slot 11) interrupts MUST NOT deliver.
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                (1u32 << 2) | (1u32 << crate::ga10x_events::SLOT_GSP),
+                eng.semsurf_subscribed_slot_mask(),
+            ),
+            0
+        );
+        assert!(os.posted_files.is_empty());
+        assert!(node.classes.has_semsurf_waiters());
+
+        // 6. Subscribed GR0 (slot 0) completion interrupt fires semsurf_event_callback & wakes waiter.
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                1u32 << 0,
+                eng.semsurf_subscribed_slot_mask(),
+            ),
+            1u32 << 0
+        );
+        assert_eq!(os.posted_files, std::vec![caller.owner]);
+        assert_eq!(os.signaled, std::vec![u64::from(ev_fd)]);
+        assert!(!node.classes.has_semsurf_waiters());
+
+        // 7. First UNBIND_CHANNEL (ch1) drops GR0 refcount 2 -> 1; GR0 remains subscribed.
+        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
+        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0006, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), (1u32 << 0) | (1u32 << 1));
+
+        os.posted_files.clear();
+        os.signaled.clear();
+        wait_p[8..16].copy_from_slice(&100u64.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
+            status::OK.0
+        );
+        os.write_u64(mem_tok, 0, 100);
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                1u32 << 0,
+                eng.semsurf_subscribed_slot_mask(),
+            ),
+            1u32 << 0
+        );
+        assert_eq!(os.posted_files, std::vec![caller.owner]);
+
+        // 8. Final UNBIND_CHANNEL (ch2) drops GR0 & CE0 refcounts 1 -> 0 -> unregisters both
+        //    on LiveEngine and stops completion delivery for both indices.
+        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
+        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        bind[12..16].copy_from_slice(&0x17u32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0006, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
+
+        os.posted_files.clear();
+        os.signaled.clear();
+        wait_p[8..16].copy_from_slice(&200u64.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
+            status::OK.0
+        );
+        os.write_u64(mem_tok, 0, 200);
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                (1u32 << 0) | (1u32 << 1),
+                eng.semsurf_subscribed_slot_mask(),
+            ),
+            0
+        );
+        assert!(os.posted_files.is_empty());
+        assert!(node.classes.has_semsurf_waiters());
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn live_engine_pool_semsurf_notify_host_all_ga10x_and_teardown_end_to_end() {
+        let gpu_id = 0x111bu32;
+        let (mut node, mut os, caller, cl, h_ss, ch1, ch2, mem_tok, ev_fd) =
+            setup_semsurf_fixture(gpu_id, 0x1760_00a1, 0x2504);
+
+        let mut pool = LiveEnginePool::new();
+        assert_eq!(pool.register_semsurf_notify(0, 0x0c), status::INVALID_ARGUMENT);
+        assert_eq!(
+            pool.register_semsurf_notify(gpu_id, 0xdead),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(pool.semsurf_subscribed_slot_mask(gpu_id), 0);
+
+        // Bind ch1 -> [0x23 (FIFO_EVENT_MTHD / HostAll)] and ch2 -> [0x0c (GR0)] via LiveEnginePool.
+        let mut bind = [0u8; 40];
+        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
+        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x23u32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0002, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(
+            pool.semsurf_subscribed_slot_mask(gpu_id),
+            SEMSURF_ENGINE_NONSTALL_SLOT_MASK
+        );
+
+        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0002, &mut bind),
+            status::OK.0
+        );
+
+        // With HostAll active, stall slots (GSP/DISP) must still NOT fire, while CE0 (slot 1) fires.
+        let mut wait_p = [0u8; 32];
+        wait_p[8..16].copy_from_slice(&10u64.to_le_bytes());
+        wait_p[24..32].copy_from_slice(&u64::from(ev_fd).to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
+            status::OK.0
+        );
+        os.write_u64(mem_tok, 0, 10);
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                (1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP),
+                pool.semsurf_subscribed_slot_mask(gpu_id),
+            ),
+            0
+        );
+        assert!(os.posted_files.is_empty());
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                1u32 << 1, // CE0 matches HostAll
+                pool.semsurf_subscribed_slot_mask(gpu_id),
+            ),
+            1u32 << 1
+        );
+        assert_eq!(os.posted_files, std::vec![caller.owner]);
+
+        // Unbinding ch1 clears HostAll (0x23) WITHOUT clobbering ch2's GR0 (0x0c) subscription.
+        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x23u32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0006, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(pool.semsurf_subscribed_slot_mask(gpu_id), 1u32 << 0);
+
+        os.posted_files.clear();
+        wait_p[8..16].copy_from_slice(&20u64.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
+            status::OK.0
+        );
+        os.write_u64(mem_tok, 0, 20);
+        // CE0 no longer delivers after HostAll unbind...
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                1u32 << 1,
+                pool.semsurf_subscribed_slot_mask(gpu_id),
+            ),
+            0
+        );
+        assert!(os.posted_files.is_empty());
+        // ...while GR0 still delivers!
+        assert_eq!(
+            crate::gsp_route::deliver_semsurf_completion_with_os(
+                &mut node,
+                &mut os,
+                gpu_id,
+                1u32 << 0,
+                pool.semsurf_subscribed_slot_mask(gpu_id),
+            ),
+            1u32 << 0
+        );
+        assert_eq!(os.posted_files, std::vec![caller.owner]);
+
+        // Final unbind of ch2 clears all subscriptions; GR0 no longer delivers.
+        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
+        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0006, &mut bind),
+            status::OK.0
+        );
+        assert_eq!(pool.semsurf_subscribed_slot_mask(gpu_id), 0);
+
+        // Verify native LiveEngine routing through LiveEnginePool + deactivate_gpu teardown cleanup.
+        let gv_gpu = 0xb300u32;
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = gv_gpu;
+        assert_eq!(pool.register_semsurf_notify(gv_gpu, 0x17), status::OK);
+        assert_eq!(pool.semsurf_subscribed_slot_mask(gv_gpu), 1u32 << 1);
+        assert_eq!(pool.engines[0].semsurf_subscribed_slot_mask(), 1u32 << 1);
+        pool.deactivate_gpu(gv_gpu);
+        assert_eq!(pool.semsurf_subscribed_slot_mask(gv_gpu), 0);
+
+        // Verify GA10x Events subscription state lifecycle directly.
+        let ev: crate::ga10x_events::Events = unsafe { core::mem::zeroed() };
+        assert_eq!(ev.register_semsurf_notify(0xdead), status::INVALID_ARGUMENT);
+        assert_eq!(ev.register_semsurf_notify(0x0c), status::OK);
+        assert_eq!(ev.register_semsurf_notify(0x23), status::OK);
+        assert_eq!(
+            ev.semsurf_subscribed_slot_mask(),
+            SEMSURF_ENGINE_NONSTALL_SLOT_MASK
+        );
+        ev.unregister_semsurf_notify(0x23);
+        assert_eq!(ev.semsurf_subscribed_slot_mask(), 1u32 << 0);
+        ev.clear_semsurf_notifies();
+        assert_eq!(ev.semsurf_subscribed_slot_mask(), 0);
     }
 }

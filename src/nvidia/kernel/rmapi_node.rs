@@ -1364,13 +1364,24 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn semsurf_subscribed_slot_mask(gpu_id: u32) -> u32 {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).semsurf_subscribed_slot_mask(gpu_id) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
+            (&mut *ptr).classes.clear_semsurf_notifies_for_gpu(
+                gpu_id,
+                |_| false,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            );
             (&mut *ptr).classes.remove_gpu(gpu_id);
         }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_semsurf_notifies(gpu_id);
     }
 }
 
@@ -3059,7 +3070,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         }
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+        {
+            (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_semsurf_notifies(gpu_id);
+        }
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
