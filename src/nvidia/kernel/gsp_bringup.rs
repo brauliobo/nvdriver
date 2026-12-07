@@ -1050,6 +1050,10 @@ struct LiveGspSession {
     /// Tracked owners for GSP-RM `0xc763`/`0xc863` access-bit buffers.
     #[cfg(not(nv_rs_edu_guest))]
     access_bits_owners: [AccessBitsOwner; 32],
+    /// Round-robin start cursor for [`Self::drain_pending_access_bits_cleanup`] so a
+    /// repeatedly timing-out entry cannot starve later `pending_cleanup` slots.
+    #[cfg(not(nv_rs_edu_guest))]
+    access_bits_drain_cursor: u8,
 }
 
 /// Ownership tracking entry for a GSP-RM `0xc763`/`0xc863` access-bit buffer.
@@ -1139,6 +1143,8 @@ impl LiveGspSession {
             subdevices: [(0, 0); 32],
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_owners: [AccessBitsOwner::EMPTY; 32],
+            #[cfg(not(nv_rs_edu_guest))]
+            access_bits_drain_cursor: 0,
         }
     }
 
@@ -1222,6 +1228,7 @@ impl LiveGspSession {
             owner.client = core::hint::black_box(0);
             owner.pending_cleanup = core::hint::black_box(false);
         }
+        self.access_bits_drain_cursor = 0;
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -1273,8 +1280,10 @@ impl LiveGspSession {
     }
 
     /// Retries compensating `FREE` on any `pending_cleanup` access-bits owner entries,
-    /// reclaiming every slot whose `FREE` confirms `NvStatus::OK`. Stops early if the
-    /// session becomes unquiesced or an RPC times out (`0x65`).
+    /// reclaiming every slot whose `FREE` confirms `NvStatus::OK` or
+    /// `NV_ERR_OBJECT_NOT_FOUND` (`0x57`). Stops early if the session becomes unquiesced
+    /// or an RPC times out (`0x65`), advancing `access_bits_drain_cursor` past the
+    /// attempted entry so later entries make progress on the next drain.
     #[cfg(not(nv_rs_edu_guest))]
     fn drain_pending_access_bits_cleanup<C>(
         &mut self,
@@ -1283,26 +1292,70 @@ impl LiveGspSession {
     ) -> usize {
         let mut reclaimed = 0usize;
         let len = self.access_bits_owners.len();
-        for idx in 0..len {
+        let start = (self.access_bits_drain_cursor as usize) % len;
+        for step in 0..len {
             if self.hs_unquiesced {
                 break;
             }
+            let idx = (start + step) % len;
             let owner = self.access_bits_owners[idx];
             if owner.is_empty() || !owner.pending_cleanup {
                 continue;
             }
+            let next_cursor = ((idx + 1) % len) as u8;
             match free_fn(self, ctx, owner.client, owner.handle) {
-                Ok(NvStatus::OK) => {
+                Ok(status) if status == NvStatus::OK || status == NvStatus(0x57) => {
                     self.access_bits_owners[idx] = AccessBitsOwner::EMPTY;
+                    self.access_bits_drain_cursor = next_cursor;
                     reclaimed += 1;
                 }
                 Err((NvStatus(0x65), _)) => {
+                    self.access_bits_drain_cursor = next_cursor;
                     break;
                 }
-                _ => {}
+                _ => {
+                    self.access_bits_drain_cursor = next_cursor;
+                }
             }
         }
         reclaimed
+    }
+
+    /// Frees the requested live access-bits owner `handle` before draining unrelated
+    /// `pending_cleanup` entries. Preserves the existing `hs_unquiesced` quarantine check
+    /// before sending any RPC, and preserves the requested handle's confirmed `FREE`
+    /// result even if subsequent unrelated cleanup latches `hs_unquiesced`.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn free_access_bits_owner<C>(
+        &mut self,
+        handle: u32,
+        ctx: &mut C,
+        mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
+    ) -> NvStatus {
+        if self.hs_unquiesced {
+            return NvStatus(0x40);
+        }
+        let result = if let Some(idx) = self
+            .access_bits_owners
+            .iter()
+            .position(|o| o.is_live() && o.handle == handle)
+        {
+            let client = self.access_bits_owners[idx].client;
+            let st = match free_fn(self, ctx, client, handle) {
+                Ok(st) => st,
+                Err((st, _)) => st,
+            };
+            if st == NvStatus::OK {
+                self.access_bits_owners[idx] = AccessBitsOwner::EMPTY;
+            }
+            st
+        } else {
+            NvStatus::OK
+        };
+        if !self.hs_unquiesced {
+            self.drain_pending_access_bits_cleanup(ctx, &mut free_fn);
+        }
+        result
     }
 
     /// Drains `pending_cleanup` access-bits entries, reserves an owner slot for `(handle, client)`,
@@ -3420,42 +3473,18 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
     }
     let ws = unsafe { &mut *session.workspace };
     let mut host = GspPciHost::with_ws(session.pci, ws);
-    {
-        let mut ctx = (&mut host, &mut *ws);
-        session.drain_pending_access_bits_cleanup(
-            &mut ctx,
-            |sess, (host, ws), free_client, free_handle| {
-                let free_res = sysmem_rm_free_staged(sess, host, ws, free_client, free_handle);
-                if host.unquiesced {
-                    sess.latch_unquiesced();
-                }
-                free_res
-            },
-        );
-    }
-    if session.hs_unquiesced || host.unquiesced {
-        session.latch_unquiesced();
-        return NV_ERR_INVALID_STATE;
-    }
-    let Some(idx) = session
-        .access_bits_owners
-        .iter()
-        .position(|o| o.is_live() && o.handle == handle)
-    else {
-        return NvStatus::OK;
-    };
-    let client = session.access_bits_owners[idx].client;
-    let st = match sysmem_rm_free_staged(session, &mut host, ws, client, handle) {
-        Ok(st) => st,
-        Err((st, _)) => st,
-    };
-    if host.unquiesced {
-        session.latch_unquiesced();
-    }
-    if st == NvStatus::OK {
-        session.access_bits_owners[idx] = AccessBitsOwner::EMPTY;
-    }
-    st
+    let mut ctx = (&mut host, &mut *ws);
+    session.free_access_bits_owner(
+        handle,
+        &mut ctx,
+        |sess, (host, ws), free_client, free_handle| {
+            let free_res = sysmem_rm_free_staged(sess, host, ws, free_client, free_handle);
+            if host.unquiesced {
+                sess.latch_unquiesced();
+            }
+            free_res
+        },
+    )
 }
 
 #[cfg(any(test, nv_rs_edu_guest))]
@@ -9270,6 +9299,216 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_drain_cursor_advances_past_timeout_and_wraps() {
+        const EXPECTED_LEN: usize = 528;
+        const CLIENT: u32 = 0xc1d0_1001;
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+
+        // Entry 0 repeatedly times out; entry 1 and entry 31 succeed.
+        session.access_bits_owners[0] = AccessBitsOwner {
+            handle: 0xab00_1000,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[1] = AccessBitsOwner {
+            handle: 0xab00_1001,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[31] = AccessBitsOwner {
+            handle: 0xab00_1031,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+
+        // First drain starts at 0, stops on timeout at 0 (one-timeout limit), advances cursor to 1.
+        let mut attempted: std::vec::Vec<u32> = std::vec::Vec::new();
+        let reclaimed_1 = session.drain_pending_access_bits_cleanup(&mut attempted, |_, log, _, h| {
+            log.push(h);
+            if h == 0xab00_1000 {
+                Err((NvStatus(0x65), true))
+            } else {
+                Ok(NvStatus::OK)
+            }
+        });
+        assert_eq!(reclaimed_1, 0);
+        assert_eq!(attempted, [0xab00_1000]);
+        assert_eq!(session.access_bits_drain_cursor, 1);
+        assert!(session.access_bits_owners[1].pending_cleanup);
+        assert!(session.access_bits_owners[31].pending_cleanup);
+
+        // Second drain starts at cursor 1, reclaims 1 and 31, wraps to 0, stops on timeout at 0.
+        attempted.clear();
+        let reclaimed_2 = session.drain_pending_access_bits_cleanup(&mut attempted, |_, log, _, h| {
+            log.push(h);
+            if h == 0xab00_1000 {
+                Err((NvStatus(0x65), true))
+            } else {
+                Ok(NvStatus::OK)
+            }
+        });
+        assert_eq!(reclaimed_2, 2);
+        assert_eq!(attempted, [0xab00_1001, 0xab00_1031, 0xab00_1000]);
+        assert_eq!(session.access_bits_drain_cursor, 1);
+        assert!(session.access_bits_owners[0].pending_cleanup);
+        assert!(session.access_bits_owners[1].is_empty());
+        assert!(session.access_bits_owners[31].is_empty());
+
+        // On a full 32-entry table where slot 0 times out and slot 1 succeeds, the second alloc
+        // starts at cursor 1, reclaims slot 1, and succeeds instead of returning 0x1a forever.
+        session.clear_subdevices();
+        assert_eq!(session.access_bits_drain_cursor, 0);
+        for idx in 0..32 {
+            session.access_bits_owners[idx] = AccessBitsOwner {
+                handle: 0xab00_2000 + idx as u32,
+                client: CLIENT,
+                pending_cleanup: true,
+            };
+        }
+        let mut dummy = ();
+        let first = session.alloc_access_bits_owner(
+            CLIENT,
+            0xab00_20ff,
+            EXPECTED_LEN,
+            &mut dummy,
+            |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+            |_, _, _, h| {
+                if h == 0xab00_2000 {
+                    Err((NvStatus(0x65), true))
+                } else {
+                    Ok(NvStatus::OK)
+                }
+            },
+        );
+        assert_eq!(first, Err(NvStatus(0x1a)));
+        assert_eq!(session.access_bits_drain_cursor, 1);
+
+        let second = session.alloc_access_bits_owner(
+            CLIENT,
+            0xab00_20ff,
+            EXPECTED_LEN,
+            &mut dummy,
+            |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+            |_, _, _, h| {
+                if h == 0xab00_2000 {
+                    Err((NvStatus(0x65), true))
+                } else {
+                    Ok(NvStatus::OK)
+                }
+            },
+        );
+        assert_eq!(second, Ok(()));
+        assert!(session.access_bits_owners[0].pending_cleanup);
+        assert!(session
+            .access_bits_owners
+            .iter()
+            .any(|o| o.is_live() && o.handle == 0xab00_20ff));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_drain_reclaims_object_not_found_and_keeps_other_errors_pending() {
+        const CLIENT: u32 = 0xc1d0_2001;
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+
+        session.access_bits_owners[0] = AccessBitsOwner {
+            handle: 0xab00_3000,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[1] = AccessBitsOwner {
+            handle: 0xab00_3001,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[2] = AccessBitsOwner {
+            handle: 0xab00_3002,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[3] = AccessBitsOwner {
+            handle: 0xab00_3003,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+
+        let mut dummy = ();
+        let reclaimed = session.drain_pending_access_bits_cleanup(&mut dummy, |_, _, _, h| {
+            match h {
+                0xab00_3000 => Ok(NvStatus(0x57)), // NV_ERR_OBJECT_NOT_FOUND
+                0xab00_3001 => Ok(NvStatus::OK),
+                0xab00_3002 => Ok(NvStatus(0x40)), // NV_ERR_INVALID_STATE -> stay pending
+                _ => Err((NvStatus(0x25), true)),  // transport error -> stay pending
+            }
+        });
+        assert_eq!(reclaimed, 2);
+        assert!(session.access_bits_owners[0].is_empty());
+        assert!(session.access_bits_owners[1].is_empty());
+        assert!(session.access_bits_owners[2].pending_cleanup);
+        assert!(session.access_bits_owners[3].pending_cleanup);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_free_processes_requested_handle_before_unrelated_cleanup() {
+        const CLIENT: u32 = 0xc1d0_3001;
+        const PENDING_A: u32 = 0xab00_4001;
+        const LIVE_B: u32 = 0xab00_4002;
+        const LIVE_C: u32 = 0xab00_4003;
+
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+        session.access_bits_owners[0] = AccessBitsOwner {
+            handle: PENDING_A,
+            client: CLIENT,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[1] = AccessBitsOwner {
+            handle: LIVE_B,
+            client: CLIENT,
+            pending_cleanup: false,
+        };
+        session.access_bits_owners[2] = AccessBitsOwner {
+            handle: LIVE_C,
+            client: CLIENT,
+            pending_cleanup: false,
+        };
+
+        // Freeing live buffer B must process B first and preserve Ok(NvStatus::OK)
+        // even when subsequent cleanup for unrelated pending buffer A latches hs_unquiesced.
+        let mut rpc_order: std::vec::Vec<u32> = std::vec::Vec::new();
+        let st_b = session.free_access_bits_owner(LIVE_B, &mut rpc_order, |sess, log, _, h| {
+            log.push(h);
+            if h == PENDING_A {
+                sess.latch_unquiesced();
+                Err((NvStatus(0x40), true))
+            } else {
+                Ok(NvStatus::OK)
+            }
+        });
+        assert_eq!(st_b, NvStatus::OK);
+        assert_eq!(rpc_order, [LIVE_B, PENDING_A]);
+        assert!(session.access_bits_owners[1].is_empty());
+        assert!(session.access_bits_owners[0].pending_cleanup);
+        assert!(session.hs_unquiesced);
+        assert!(session.dma_retained);
+
+        // Once hs_unquiesced is already latched, freeing live buffer C fails closed
+        // without issuing any RPC.
+        rpc_order.clear();
+        let st_c = session.free_access_bits_owner(LIVE_C, &mut rpc_order, |_, log, _, h| {
+            log.push(h);
+            Ok(NvStatus::OK)
+        });
+        assert_eq!(st_c, NvStatus(0x40));
+        assert!(rpc_order.is_empty());
+        assert!(session.access_bits_owners[2].is_live());
     }
 
     #[test]
