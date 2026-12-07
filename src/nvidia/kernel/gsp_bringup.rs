@@ -1047,9 +1047,41 @@ struct LiveGspSession {
     /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
     #[cfg(not(nv_rs_edu_guest))]
     subdevices: [(u32, u32); 32],
-    /// Tracked `(handle, client)` owners for GSP-RM `0xc763`/`0xc863` access-bit buffers.
+    /// Tracked owners for GSP-RM `0xc763`/`0xc863` access-bit buffers.
     #[cfg(not(nv_rs_edu_guest))]
-    access_bits_owners: [(u32, u32); 32],
+    access_bits_owners: [AccessBitsOwner; 32],
+}
+
+/// Ownership tracking entry for a GSP-RM `0xc763`/`0xc863` access-bit buffer.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccessBitsOwner {
+    handle: u32,
+    client: u32,
+    /// `true` when an uncertain `GSP_RM_ALLOC` failed and its immediate compensating `FREE`
+    /// did not confirm `NvStatus::OK`. UVM drops its registry slot and zeros `handle_out`,
+    /// so this entry is NOT a live UVM handle and is drained via compensating `FREE` on
+    /// subsequent access-bits operations (and cleared on client removal / session teardown).
+    pending_cleanup: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl AccessBitsOwner {
+    const EMPTY: Self = Self {
+        handle: 0,
+        client: 0,
+        pending_cleanup: false,
+    };
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.handle == 0
+    }
+
+    #[inline]
+    const fn is_live(&self) -> bool {
+        self.handle != 0 && self.client != 0 && !self.pending_cleanup
+    }
 }
 
 impl LiveGspSession {
@@ -1106,7 +1138,7 @@ impl LiveGspSession {
             #[cfg(not(nv_rs_edu_guest))]
             subdevices: [(0, 0); 32],
             #[cfg(not(nv_rs_edu_guest))]
-            access_bits_owners: [(0, 0); 32],
+            access_bits_owners: [AccessBitsOwner::EMPTY; 32],
         }
     }
 
@@ -1186,8 +1218,9 @@ impl LiveGspSession {
             slot.1 = core::hint::black_box(0);
         }
         for owner in self.access_bits_owners.iter_mut() {
-            owner.0 = core::hint::black_box(0);
-            owner.1 = core::hint::black_box(0);
+            owner.handle = core::hint::black_box(0);
+            owner.client = core::hint::black_box(0);
+            owner.pending_cleanup = core::hint::black_box(false);
         }
     }
 
@@ -1233,10 +1266,98 @@ impl LiveGspSession {
             }
         }
         for owner in self.access_bits_owners.iter_mut() {
-            if owner.1 == client {
-                *owner = (0, 0);
+            if owner.client == client {
+                *owner = AccessBitsOwner::EMPTY;
             }
         }
+    }
+
+    /// Retries compensating `FREE` on any `pending_cleanup` access-bits owner entries,
+    /// reclaiming every slot whose `FREE` confirms `NvStatus::OK`. Stops early if the
+    /// session becomes unquiesced or an RPC times out (`0x65`).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn drain_pending_access_bits_cleanup<C>(
+        &mut self,
+        ctx: &mut C,
+        mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
+    ) -> usize {
+        let mut reclaimed = 0usize;
+        let len = self.access_bits_owners.len();
+        for idx in 0..len {
+            if self.hs_unquiesced {
+                break;
+            }
+            let owner = self.access_bits_owners[idx];
+            if owner.is_empty() || !owner.pending_cleanup {
+                continue;
+            }
+            match free_fn(self, ctx, owner.client, owner.handle) {
+                Ok(NvStatus::OK) => {
+                    self.access_bits_owners[idx] = AccessBitsOwner::EMPTY;
+                    reclaimed += 1;
+                }
+                Err((NvStatus(0x65), _)) => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        reclaimed
+    }
+
+    /// Drains `pending_cleanup` access-bits entries, reserves an owner slot for `(handle, client)`,
+    /// runs `alloc_fn`, and settles ownership via [`settle_access_bits_buf_alloc`].
+    #[cfg(not(nv_rs_edu_guest))]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_access_bits_owner<C>(
+        &mut self,
+        client: u32,
+        handle: u32,
+        expected_params_len: usize,
+        ctx: &mut C,
+        mut alloc_fn: impl FnMut(&mut Self, &mut C) -> Result<(RmAllocReplyStatus, usize), (NvStatus, bool)>,
+        mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
+    ) -> Result<(), NvStatus> {
+        if handle == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.drain_pending_access_bits_cleanup(ctx, &mut free_fn);
+        if self.hs_unquiesced {
+            return Err(NvStatus(0x40));
+        }
+        if self.access_bits_owners.iter().any(|o| o.handle == handle) {
+            return Err(NvStatus(0x3a)); // NV_ERR_INVALID_OBJECT_HANDLE
+        }
+        let Some(owner_slot) = self
+            .access_bits_owners
+            .iter()
+            .position(AccessBitsOwner::is_empty)
+        else {
+            return Err(NvStatus(0x1a));
+        };
+        self.access_bits_owners[owner_slot] = AccessBitsOwner {
+            handle,
+            client,
+            pending_cleanup: false,
+        };
+        let res = alloc_fn(self, ctx);
+        let unquiesced = self.hs_unquiesced;
+        let (alloc_outcome, owner_action) = settle_access_bits_buf_alloc(
+            res,
+            expected_params_len,
+            unquiesced,
+            || free_fn(self, ctx, client, handle),
+        );
+        match owner_action {
+            AccessBitsOwnerAction::KeepLive => {}
+            AccessBitsOwnerAction::Clear => {
+                self.access_bits_owners[owner_slot] = AccessBitsOwner::EMPTY;
+            }
+            AccessBitsOwnerAction::RetainPendingCleanup => {
+                self.access_bits_owners[owner_slot].pending_cleanup = true;
+            }
+        }
+        alloc_outcome
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2904,16 +3025,16 @@ fn sysmem_rm_alloc_with_copyback(
     object: u32,
     class: u32,
     params: &mut [u8],
-) -> Result<(RmAllocReplyStatus, usize), NvStatus> {
+) -> Result<(RmAllocReplyStatus, usize), (NvStatus, bool)> {
     if session.hs_unquiesced || host.unquiesced {
         session.latch_unquiesced();
-        return Err(NvStatus(0x40));
+        return Err((NvStatus(0x40), false));
     }
     let total = RM_ALLOC_HEADER_BYTES
         .checked_add(params.len())
-        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        .ok_or((NvStatus::INVALID_ARGUMENT, false))?;
     if total > ws.tx_payload.len() || total > ws.rx_payload.len() {
-        return Err(NvStatus::INVALID_ARGUMENT);
+        return Err((NvStatus::INVALID_ARGUMENT, false));
     }
     zero_bytes_novec(&mut ws.tx_payload[..RM_ALLOC_HEADER_BYTES]);
     wr_u32_le(&mut ws.tx_payload, 0x00, client);
@@ -2923,7 +3044,7 @@ fn sysmem_rm_alloc_with_copyback(
     wr_u32_le(&mut ws.tx_payload, 0x10, 0);
     wr_u32_le(&mut ws.tx_payload, 0x14, params.len() as u32);
     copy_bytes_novec(&mut ws.tx_payload[RM_ALLOC_HEADER_BYTES..total], params);
-    let rpc_res = sysmem_rpc_call(
+    let rpc_res = sysmem_rpc_call_tracked(
         session.abi,
         &mut session.queue,
         &mut session.shared,
@@ -3130,49 +3251,67 @@ const NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES: usize = 528;
 static mut ACCESS_BITS_DUMP_SCRATCH: [u8; NVC763_ACCESS_BIT_DUMP_BYTES] =
     [0u8; NVC763_ACCESS_BIT_DUMP_BYTES];
 
+/// Disposition of the tentative `access_bits_owners` slot after settling a `GSP_RM_ALLOC`.
+#[cfg(any(all(not(test), not(nv_rs_edu_guest)), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessBitsOwnerAction {
+    /// Allocation succeeded; keep the slot live for UVM free/dump.
+    KeepLive,
+    /// Object is confirmed not live on firmware (firmware rejection, pre-publication error,
+    /// or compensating `FREE` confirmed `NvStatus::OK`); clear the slot immediately.
+    Clear,
+    /// Firmware may have created the object and compensating `FREE` was skipped or did not
+    /// confirm `NvStatus::OK`; retain the slot marked `pending_cleanup = true` for retry drain.
+    RetainPendingCleanup,
+}
+
 /// Settles the outcome of a `GSP_RM_ALLOC` for `access_bits_buf_alloc`, returning
-/// `(result, clear_owner)`:
+/// `(result, owner_action)`:
 /// - Confirmed firmware rejections (`FirmwareStatus(st)` with `st != OK`, including `0x40`)
-///   skip `free_fn` and clear the owner entry (`clear_owner = true`).
-/// - Unconfirmed outcomes (`MalformedCopyback`, incomplete copyback after `OK`, or RPC
-///   timeout `0x65`) run compensating `free_fn` when `!hs_unquiesced`, clear the owner entry
-///   ONLY if `free_fn` confirms `Ok(NvStatus::OK)` (retaining owner tracking otherwise), and
-///   always return the original error status.
+///   and pre-publication transport errors (`Err((st, false))`) skip `free_fn` and clear the
+///   owner entry (`AccessBitsOwnerAction::Clear`).
+/// - Unconfirmed/post-publication outcomes (`MalformedCopyback`, incomplete copyback after
+///   `OK`, or `Err((st, true))` — both `0x65` timeout and non-timeout receive errors) run
+///   compensating `free_fn` when `!hs_unquiesced`, clear the owner entry ONLY if `free_fn`
+///   confirms `Ok(NvStatus::OK)` (marking it `RetainPendingCleanup` otherwise), and always
+///   return the original error status.
 #[cfg(any(all(not(test), not(nv_rs_edu_guest)), test))]
 fn settle_access_bits_buf_alloc(
-    alloc_res: Result<(RmAllocReplyStatus, usize), NvStatus>,
+    alloc_res: Result<(RmAllocReplyStatus, usize), (NvStatus, bool)>,
     expected_params_len: usize,
     hs_unquiesced: bool,
     free_fn: impl FnOnce() -> Result<NvStatus, (NvStatus, bool)>,
-) -> (Result<(), NvStatus>, bool) {
+) -> (Result<(), NvStatus>, AccessBitsOwnerAction) {
     let attempt_compensating_free = || {
-        if !hs_unquiesced {
-            matches!(free_fn(), Ok(NvStatus::OK))
+        if !hs_unquiesced && matches!(free_fn(), Ok(NvStatus::OK)) {
+            AccessBitsOwnerAction::Clear
         } else {
-            false
+            AccessBitsOwnerAction::RetainPendingCleanup
         }
     };
     match alloc_res {
         Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), copied_back)) => {
             if copied_back < expected_params_len {
-                let clear_owner = attempt_compensating_free();
-                (Err(NvStatus(0x40)), clear_owner)
+                let action = attempt_compensating_free();
+                (Err(NvStatus(0x40)), action)
             } else {
-                (Ok(()), false)
+                (Ok(()), AccessBitsOwnerAction::KeepLive)
             }
         }
-        Ok((RmAllocReplyStatus::FirmwareStatus(st), _)) => (Err(st), true),
-        Ok((RmAllocReplyStatus::MalformedCopyback(st), _)) => {
-            let clear_owner = attempt_compensating_free();
-            (Err(st), clear_owner)
+        Ok((RmAllocReplyStatus::FirmwareStatus(st), _)) => {
+            (Err(st), AccessBitsOwnerAction::Clear)
         }
-        Err(st) => {
-            let clear_owner = if st == NvStatus(0x65) {
+        Ok((RmAllocReplyStatus::MalformedCopyback(st), _)) => {
+            let action = attempt_compensating_free();
+            (Err(st), action)
+        }
+        Err((st, published)) => {
+            let action = if published {
                 attempt_compensating_free()
             } else {
-                true
+                AccessBitsOwnerAction::Clear
             };
-            (Err(st), clear_owner)
+            (Err(st), action)
         }
     }
 }
@@ -3204,45 +3343,37 @@ pub(crate) fn access_bits_buf_alloc(
     else {
         return Err(NvStatus::NOT_SUPPORTED);
     };
-    let Some(owner_slot) = session.access_bits_owners.iter().position(|&(h, _)| h == 0) else {
-        return Err(NvStatus(0x1a));
-    };
     let ws = unsafe { &mut *session.workspace };
     let mut host = GspPciHost::with_ws(session.pci, ws);
     let alloc_params = unsafe {
         &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES]
     };
     zero_bytes_novec(alloc_params);
-    session.access_bits_owners[owner_slot] = (handle, client);
-    let res = sysmem_rm_alloc_with_copyback(
-        session,
-        &mut host,
-        ws,
-        client,
-        subdev,
-        handle,
-        class_id,
-        alloc_params,
-    );
-    if host.unquiesced {
-        session.latch_unquiesced();
+    {
+        let mut ctx = (&mut host, ws, &mut *alloc_params);
+        session.alloc_access_bits_owner(
+            client,
+            handle,
+            NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES,
+            &mut ctx,
+            |sess, (host, ws, params)| {
+                let res = sysmem_rm_alloc_with_copyback(
+                    sess, host, ws, client, subdev, handle, class_id, params,
+                );
+                if host.unquiesced {
+                    sess.latch_unquiesced();
+                }
+                res
+            },
+            |sess, (host, ws, _), free_client, free_handle| {
+                let free_res = sysmem_rm_free_staged(sess, host, ws, free_client, free_handle);
+                if host.unquiesced {
+                    sess.latch_unquiesced();
+                }
+                free_res
+            },
+        )?;
     }
-    let (alloc_outcome, clear_owner) = settle_access_bits_buf_alloc(
-        res,
-        NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES,
-        session.hs_unquiesced || host.unquiesced,
-        || {
-            let free_res = sysmem_rm_free_staged(session, &mut host, ws, client, handle);
-            if host.unquiesced {
-                session.latch_unquiesced();
-            }
-            free_res
-        },
-    );
-    if clear_owner {
-        session.access_bits_owners[owner_slot] = (0, 0);
-    }
-    alloc_outcome?;
     if let Some(d) = dirty_out {
         *d = alloc_params[0] != 0;
     }
@@ -3287,26 +3418,42 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
     if session.pci.is_null() || session.workspace.is_null() {
         return NvStatus::OK;
     }
+    let ws = unsafe { &mut *session.workspace };
+    let mut host = GspPciHost::with_ws(session.pci, ws);
+    {
+        let mut ctx = (&mut host, &mut *ws);
+        session.drain_pending_access_bits_cleanup(
+            &mut ctx,
+            |sess, (host, ws), free_client, free_handle| {
+                let free_res = sysmem_rm_free_staged(sess, host, ws, free_client, free_handle);
+                if host.unquiesced {
+                    sess.latch_unquiesced();
+                }
+                free_res
+            },
+        );
+    }
+    if session.hs_unquiesced || host.unquiesced {
+        session.latch_unquiesced();
+        return NV_ERR_INVALID_STATE;
+    }
     let Some(idx) = session
         .access_bits_owners
         .iter()
-        .position(|&(h, c)| h == handle && c != 0)
+        .position(|o| o.is_live() && o.handle == handle)
     else {
         return NvStatus::OK;
     };
-    let client = session.access_bits_owners[idx].1;
-    let ws = unsafe { &mut *session.workspace };
-    let mut host = GspPciHost::with_ws(session.pci, ws);
+    let client = session.access_bits_owners[idx].client;
     let st = match sysmem_rm_free_staged(session, &mut host, ws, client, handle) {
         Ok(st) => st,
         Err((st, _)) => st,
     };
     if host.unquiesced {
-        session.hs_unquiesced = true;
-        session.dma_retained = true;
+        session.latch_unquiesced();
     }
     if st == NvStatus::OK {
-        session.access_bits_owners[idx] = (0, 0);
+        session.access_bits_owners[idx] = AccessBitsOwner::EMPTY;
     }
     st
 }
@@ -3338,13 +3485,14 @@ pub(crate) fn access_bits_buf_dump(
     if session.hs_unquiesced || session.pci.is_null() || session.workspace.is_null() {
         return Err(NV_ERR_INVALID_STATE);
     }
-    let Some(&(_, client)) = session
+    let Some(owner) = session
         .access_bits_owners
         .iter()
-        .find(|&&(h, c)| h == handle && c != 0)
+        .find(|o| o.is_live() && o.handle == handle)
     else {
         return Err(NvStatus(0x3a)); // NV_ERR_INVALID_OBJECT_HANDLE
     };
+    let client = owner.client;
     let ws = unsafe { &mut *session.workspace };
     let mut host = GspPciHost::with_ws(session.pci, ws);
     let params = unsafe { &mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH) };
@@ -4444,7 +4592,7 @@ fn forward_r620_channel_alloc_580(
                 session, host, ws, client, parent, object, class, v580,
             )
             .map(|(s, _)| s.status())
-            .unwrap_or_else(|e| e);
+            .unwrap_or_else(|(e, _)| e);
             if st == NvStatus::OK {
                 let _ = nv_rs_core::rmapi::r620_translate::channel_alloc_580_cid_to_r620(
                     v580, params,
@@ -4686,7 +4834,7 @@ pub fn forward_escape(
                             session, &mut host, ws, client, parent, object, class, params,
                         )
                         .map(|(s, _)| s.status())
-                        .unwrap_or_else(|e| e)
+                        .unwrap_or_else(|(e, _)| e)
                     };
                     #[cfg(not(nv_rs_edu_guest))]
                     if st == NvStatus::OK {
@@ -8278,7 +8426,7 @@ mod tests {
                 0xc763,
                 &mut params,
             ),
-            Err(NvStatus(0x40))
+            Err((NvStatus(0x40), false))
         );
         assert_eq!(
             send_gsp_rm_control_in_ws(
@@ -8714,9 +8862,9 @@ mod tests {
     {
         const EXPECTED_LEN: usize = 528;
 
-        // 1. Complete FirmwareStatus(OK) -> Ok(()), no free, keep owner entry.
+        // 1. Complete FirmwareStatus(OK) -> Ok(()), no free, keep live owner entry.
         let mut free_calls = 0u32;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
             EXPECTED_LEN,
             false,
@@ -8726,12 +8874,12 @@ mod tests {
             },
         );
         assert_eq!(res, Ok(()));
-        assert!(!clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::KeepLive);
         assert_eq!(free_calls, 0);
 
         // 2. Explicit FirmwareStatus(0x40) -> Err(0x40), skips free, clears owner entry.
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus(0x40)), 0)),
             EXPECTED_LEN,
             false,
@@ -8741,13 +8889,13 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert!(clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::Clear);
         assert_eq!(free_calls, 0);
 
         // 3. MalformedCopyback(0x40) with compensating free succeeding -> runs free,
         //    clears owner entry, still returns Err(0x40).
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
             EXPECTED_LEN,
             false,
@@ -8757,13 +8905,13 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert!(clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::Clear);
         assert_eq!(free_calls, 1);
 
         // 4. MalformedCopyback(0x40) with compensating free failing (non-OK or transport Err) ->
-        //    runs free, RETAINS owner entry so firmware object tracking is not dropped, returns Err(0x40).
+        //    runs free, RETAINS owner entry as pending_cleanup, returns Err(0x40).
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
             EXPECTED_LEN,
             false,
@@ -8773,11 +8921,11 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert!(!clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::RetainPendingCleanup);
         assert_eq!(free_calls, 1);
 
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
             EXPECTED_LEN,
             false,
@@ -8787,12 +8935,12 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert!(!clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::RetainPendingCleanup);
         assert_eq!(free_calls, 1);
 
-        // 5. MalformedCopyback(0x40) while hs_unquiesced -> skips free, RETAINS owner entry.
+        // 5. MalformedCopyback(0x40) while hs_unquiesced -> skips free, RETAINS pending_cleanup.
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
             EXPECTED_LEN,
             true,
@@ -8802,13 +8950,13 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert!(!clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::RetainPendingCleanup);
         assert_eq!(free_calls, 0);
 
-        // 6. Incomplete copyback after FirmwareStatus(OK) & timeout Err(0x65) also retain owner
-        //    unless compensating free confirms NvStatus::OK.
+        // 6. Incomplete copyback after FirmwareStatus(OK) & published timeout Err((0x65, true))
+        //    also retain owner as pending_cleanup unless compensating free confirms NvStatus::OK.
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
+        let (res, action) = settle_access_bits_buf_alloc(
             Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN - 4)),
             EXPECTED_LEN,
             false,
@@ -8818,12 +8966,12 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert!(!clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::RetainPendingCleanup);
         assert_eq!(free_calls, 1);
 
         free_calls = 0;
-        let (res, clear_owner) = settle_access_bits_buf_alloc(
-            Err(NvStatus(0x65)),
+        let (res, action) = settle_access_bits_buf_alloc(
+            Err((NvStatus(0x65), true)),
             EXPECTED_LEN,
             false,
             || {
@@ -8832,8 +8980,296 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x65)));
-        assert!(clear_owner);
+        assert_eq!(action, AccessBitsOwnerAction::Clear);
         assert_eq!(free_calls, 1);
+
+        // 7. Published non-timeout ALLOC receive error (e.g., 0x25 malformed continuation):
+        //    runs compensating FREE; clears owner when FREE returns OK, retains as pending_cleanup
+        //    when FREE fails, and returns the original receive error.
+        free_calls = 0;
+        let (res, action) = settle_access_bits_buf_alloc(
+            Err((NvStatus(0x25), true)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x25)));
+        assert_eq!(action, AccessBitsOwnerAction::Clear);
+        assert_eq!(free_calls, 1);
+
+        free_calls = 0;
+        let (res, action) = settle_access_bits_buf_alloc(
+            Err((NvStatus(0x25), true)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus(0x40))
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x25)));
+        assert_eq!(action, AccessBitsOwnerAction::RetainPendingCleanup);
+        assert_eq!(free_calls, 1);
+
+        // 8. Pre-publication ALLOC errors (published == false, even for 0x65 or 0x25):
+        //    skip compensating FREE and clear the owner immediately.
+        free_calls = 0;
+        let (res, action) = settle_access_bits_buf_alloc(
+            Err((NvStatus(0x25), false)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x25)));
+        assert_eq!(action, AccessBitsOwnerAction::Clear);
+        assert_eq!(free_calls, 0);
+
+        free_calls = 0;
+        let (res, action) = settle_access_bits_buf_alloc(
+            Err((NvStatus(0x65), false)),
+            EXPECTED_LEN,
+            false,
+            || {
+                free_calls += 1;
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert_eq!(action, AccessBitsOwnerAction::Clear);
+        assert_eq!(free_calls, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_pending_cleanup_drains_on_subsequent_alloc_and_teardown() {
+        const EXPECTED_LEN: usize = 528;
+        const CLIENT_A: u32 = 0xc1d0_0001;
+        const CLIENT_B: u32 = 0xc1d0_0002;
+
+        // 1. Fill all 32 owner slots with failed-compensating-free allocations (simulating
+        //    published receive errors / malformed copybacks whose immediate FREE fails).
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+        let mut free_succeeds = false;
+        let mut free_calls = 0u32;
+        for idx in 0u32..32 {
+            let handle = 0xab00_0001 + idx;
+            let client = if idx < 16 { CLIENT_A } else { CLIENT_B };
+            let mut ctx = (&mut free_succeeds, &mut free_calls);
+            let res = session.alloc_access_bits_owner(
+                client,
+                handle,
+                EXPECTED_LEN,
+                &mut ctx,
+                |_, _| {
+                    if idx % 2 == 0 {
+                        Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0))
+                    } else {
+                        Err((NvStatus(0x25), true))
+                    }
+                },
+                |_, (succeeds, calls), _c, _h| {
+                    **calls += 1;
+                    if **succeeds {
+                        Ok(NvStatus::OK)
+                    } else {
+                        Ok(NvStatus(0x40))
+                    }
+                },
+            );
+            let expected_err = if idx % 2 == 0 {
+                NvStatus(0x40)
+            } else {
+                NvStatus(0x25)
+            };
+            assert_eq!(res, Err(expected_err));
+        }
+
+        // All 32 entries are retained as pending_cleanup and NOT visible as live UVM handles.
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| !o.is_empty() && o.pending_cleanup && !o.is_live())
+                .count(),
+            32
+        );
+
+        // While retry FREE still fails, a 33rd alloc hits table capacity (0x1a) and cannot
+        // collide with an existing pending_cleanup handle.
+        {
+            let mut ctx = (&mut free_succeeds, &mut free_calls);
+            let res = session.alloc_access_bits_owner(
+                CLIENT_A,
+                0xab00_0001,
+                EXPECTED_LEN,
+                &mut ctx,
+                |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+                |_, (_, calls), _c, _h| {
+                    **calls += 1;
+                    Ok(NvStatus(0x40))
+                },
+            );
+            assert_eq!(res, Err(NvStatus(0x3a)));
+        }
+        {
+            let mut ctx = (&mut free_succeeds, &mut free_calls);
+            let res = session.alloc_access_bits_owner(
+                CLIENT_A,
+                0xab00_00ff,
+                EXPECTED_LEN,
+                &mut ctx,
+                |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+                |_, (_, calls), _c, _h| {
+                    **calls += 1;
+                    Ok(NvStatus(0x40))
+                },
+            );
+            assert_eq!(res, Err(NvStatus(0x1a)));
+        }
+
+        // 2. Once compensating FREE starts returning OK, a subsequent alloc drains all 32
+        //    pending_cleanup slots and succeeds with the new allocation.
+        free_succeeds = true;
+        free_calls = 0;
+        {
+            let mut ctx = (&mut free_succeeds, &mut free_calls);
+            let res = session.alloc_access_bits_owner(
+                CLIENT_A,
+                0xab00_00ff,
+                EXPECTED_LEN,
+                &mut ctx,
+                |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+                |_, (succeeds, calls), _c, _h| {
+                    **calls += 1;
+                    if **succeeds {
+                        Ok(NvStatus::OK)
+                    } else {
+                        Ok(NvStatus(0x40))
+                    }
+                },
+            );
+            assert_eq!(res, Ok(()));
+        }
+        assert_eq!(free_calls, 32);
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| o.is_live())
+                .count(),
+            1
+        );
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| o.pending_cleanup)
+                .count(),
+            0
+        );
+        assert_eq!(session.access_bits_owners[0].handle, 0xab00_00ff);
+        assert!(session.access_bits_owners[0].is_live());
+
+        // 3. When retry FREE still fails, pending_cleanup entries remain retained and are
+        //    cleaned up by client removal (`remove_client_subdevices`) and session teardown
+        //    (`clear_subdevices`).
+        let mut dummy = ();
+        assert_eq!(
+            session.alloc_access_bits_owner(
+                CLIENT_A,
+                0xab00_0101,
+                EXPECTED_LEN,
+                &mut dummy,
+                |_, _| Err((NvStatus(0x25), true)),
+                |_, _, _, _| Err((NvStatus(0x65), true)),
+            ),
+            Err(NvStatus(0x25))
+        );
+        assert_eq!(
+            session.alloc_access_bits_owner(
+                CLIENT_B,
+                0xab00_0202,
+                EXPECTED_LEN,
+                &mut dummy,
+                |_, _| Ok((RmAllocReplyStatus::MalformedCopyback(NvStatus(0x40)), 0)),
+                |_, _, _, _| Err((NvStatus(0x65), true)),
+            ),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| o.pending_cleanup)
+                .count(),
+            2
+        );
+        session.remove_client_subdevices(CLIENT_A);
+        assert!(session
+            .access_bits_owners
+            .iter()
+            .all(|o| o.client != CLIENT_A));
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| o.pending_cleanup && o.client == CLIENT_B)
+                .count(),
+            1
+        );
+        session.clear_subdevices();
+        assert!(session.access_bits_owners.iter().all(AccessBitsOwner::is_empty));
+
+        // 4. If a retry FREE during drain latches `hs_unquiesced`, draining stops immediately
+        //    and `alloc_access_bits_owner` fails closed with `0x40` without calling `alloc_fn`.
+        session.access_bits_owners[0] = AccessBitsOwner {
+            handle: 0xab00_0301,
+            client: CLIENT_A,
+            pending_cleanup: true,
+        };
+        session.access_bits_owners[1] = AccessBitsOwner {
+            handle: 0xab00_0302,
+            client: CLIENT_A,
+            pending_cleanup: true,
+        };
+        let mut alloc_called = false;
+        let mut drain_frees = 0u32;
+        let mut ctx = (&mut alloc_called, &mut drain_frees);
+        let res = session.alloc_access_bits_owner(
+            CLIENT_A,
+            0xab00_0303,
+            EXPECTED_LEN,
+            &mut ctx,
+            |_, (called, _)| {
+                **called = true;
+                Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN))
+            },
+            |sess, (_, frees), _, _| {
+                **frees += 1;
+                sess.latch_unquiesced();
+                Err((NvStatus(0x40), true))
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(!alloc_called);
+        assert_eq!(drain_frees, 1);
+        assert!(session.hs_unquiesced);
+        assert!(session.dma_retained);
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| o.pending_cleanup)
+                .count(),
+            2
+        );
     }
 
     #[test]

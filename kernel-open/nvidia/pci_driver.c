@@ -27,7 +27,8 @@ extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
-extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
+extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
+extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
@@ -615,16 +616,22 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         return -EIO;
     }
     gpu = nv_rs_gpu_owner_state(owner);
-    decision = nv_rs_gpu_pm_runtime_resume(gpu, &flags);
+    decision = nv_rs_gpu_pm_runtime_resume_begin(gpu, &flags);
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
         error = nv_rs_pm_power_on_and_recover_retained(dev, pdev, gpu_id,
                                                        quarantine_state);
-        if (error)
+        if (error) {
+            /* Keep runtime-suspended state and restart_runtime intent intact when
+             * power-on or retained-DMA recovery fails (leaving the device in D3hot
+             * with bus mastering disabled) so a later runtime resume retries recovery. */
             return -EIO;
-        if (nv_rs_gpu_pm_verify_alive(gpu))
+        }
+        if (nv_rs_gpu_pm_verify_alive(gpu)) {
+            nv_rs_gpu_pm_runtime_resume_finish(gpu);
             return -EIO;
+        }
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
             if (lease)
@@ -634,9 +641,12 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pci_pm_resume_leave(lease);
                 nv_rs_pci_put(lease);
             }
-            if (error)
+            if (error) {
+                nv_rs_gpu_pm_runtime_resume_finish(gpu);
                 return -EIO;
+            }
         }
+        nv_rs_gpu_pm_runtime_resume_finish(gpu);
     }
     return 0;
 }
