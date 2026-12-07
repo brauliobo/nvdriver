@@ -2195,6 +2195,60 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Establishes deferred `pending_cleanup` recovery ownership when an out-of-band DMA map
+    /// (e.g. host-side `NV_MEMORY_MAPPER` `MAP`) touched GPU page tables and could not confirm
+    /// rollback (`unmap + fb_flush + tlb_invalidate`).
+    ///
+    /// Pins `phys_backing` in `memory` so freeing `h_phys` or closing the client cannot release
+    /// physical pages while GPU translations may still exist, and inserts a `pending_cleanup`
+    /// `DmaMapRecord` (demoting any overlapping live `DmaMapRecord` in the same space) so
+    /// `drain_pending_unmap_cleanups` owns retrying retirement and releasing the backing pin.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_unconfirmed_dma_map(
+        &mut self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        dma_sparse: bool,
+        phys_gpu: u32,
+        phys_size: u64,
+        phys_backing: memory::Backing,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let pinned = self.classes.memory.pin_export(phys_gpu, phys_backing);
+        let pending_rec = crate::rmapi::gpu::DmaMapRecord {
+            client: if dma_sparse { client } else { 0 },
+            dma: if dma_sparse { dma } else { 0 },
+            memory: 0,
+            resolved_mem: 0,
+            gpu,
+            space_pdb,
+            space_id,
+            va,
+            size,
+            phys_gpu,
+            phys_size,
+            phys_backing: pinned.then_some(phys_backing),
+            pending_cleanup: true,
+            hw_mapped: true,
+            dma_sparse,
+        };
+        if let Ok(Some(old)) = self.classes.record_dma_map(pending_rec) {
+            // `record_dma_map` returns `Ok(Some(old))` only when `old` had the same backing
+            // (or none) and was merged into `pending_rec`, which already holds a pin on it.
+            if let Some(old_b) = old.phys_backing {
+                self.classes.memory.unpin_export(old.phys_gpu, old_b);
+            }
+        }
+    }
+
     #[inline(never)]
     fn map_dma_backing_to_engine(
         &mut self,
@@ -5001,13 +5055,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     atomic_pinned,
                     order: 0,
                 };
-                if !self.classes.add_semsurf_waiter(waiter) {
+                let Some(waiter_slot) = self.classes.add_semsurf_waiter_slot(waiter) else {
                     if atomic_pinned {
                         self.classes.unpin_semsurf_atomic_backing(&rec, os);
                     }
                     return status::NO_MEMORY;
+                };
+                if let Err(st) = self.classes.update_semsurf_threshold(&rec, index, os) {
+                    if st == status::BUSY_RETRY || st == status::NO_MEMORY {
+                        self.classes.rollback_semsurf_waiter_slot(waiter_slot, os);
+                        return st;
+                    }
                 }
-                self.classes.update_semsurf_threshold(&rec, index, os);
                 status::OK
             }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (16 B):
@@ -5055,7 +5114,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     notify_handle,
                     os,
                 ) {
-                    self.classes.update_semsurf_threshold(&rec, index, os);
+                    self.classes
+                        .update_semsurf_threshold_or_defer(&rec, index, os);
                     status::OK
                 } else {
                     status::OBJECT_NOT_FOUND

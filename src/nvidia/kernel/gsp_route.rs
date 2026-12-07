@@ -2734,26 +2734,26 @@ fn map_dma_ga10x_no_flush(
     kind_override: u32,
     raw_va: u64,
     committed_size: Option<u64>,
-) -> Result<Option<(Ga10xMapSpaceBinding, u64, bool)>, (u32, Option<Ga10xMapSpaceBinding>, bool, bool)>
+) -> Result<Option<(Ga10xMapSpaceBinding, u64, bool)>, (u32, Option<Ga10xMapSpaceBinding>, u64, bool)>
 {
     let (resolved_mem, ctx_off) = node.classes.resolve_memory_with_offset(client, h_mem);
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
-        return Err((ST_INVALID_ARGUMENT, None, false, true));
+        return Err((ST_INVALID_ARGUMENT, None, 0, true));
     };
     let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
-        return Err((ST_INVALID_ARGUMENT, None, false, true));
+        return Err((ST_INVALID_ARGUMENT, None, 0, true));
     };
     if mem_offset > mem.size {
-        return Err((ST_INVALID_ARGUMENT, None, false, true));
+        return Err((ST_INVALID_ARGUMENT, None, 0, true));
     }
     let page_off = mem_offset & 0xfff;
     let aligned_off = mem_offset & !0xfff;
     if (raw_va & 0xfff) != 0 && (raw_va & 0xfff) != page_off {
-        return Err((ST_INVALID_ARGUMENT, None, false, true));
+        return Err((ST_INVALID_ARGUMENT, None, 0, true));
     }
     let va = raw_va & !0xfff;
     if (flags & 0x0008_0008) == 0x0008_0008 {
-        return Err((ST_INVALID_ARGUMENT, None, false, true));
+        return Err((ST_INVALID_ARGUMENT, None, 0, true));
     }
     let (explicit_vas, virt_range, dma_pte_kind, dma_sparse) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
@@ -2787,8 +2787,8 @@ fn map_dma_ga10x_no_flush(
                 let dev_space_id = node.classes.device_default_space_id(client, device);
                 match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
                     Ok((0, _)) => (device, Some(device)),
-                    Ok((st, _)) => return Err((st, None, false, true)),
-                    Err(e) => return Err((status(Err(e)), None, false, true)),
+                    Ok((st, _)) => return Err((st, None, 0, true)),
+                    Err(e) => return Err((status(Err(e)), None, 0, true)),
                 }
             } else {
                 (0, None)
@@ -2802,10 +2802,10 @@ fn map_dma_ga10x_no_flush(
     let avail = mem.size - mem_offset;
     let raw_len = if let Some(range) = virt_range {
         let Some(va_adj) = va.checked_add(page_off) else {
-            return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+            return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
         };
         if va_adj > range.last {
-            return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+            return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
         }
         let range_avail = range.last.saturating_sub(va_adj).saturating_add(1);
         if req_len != 0 {
@@ -2827,11 +2827,11 @@ fn map_dma_ga10x_no_flush(
         map_len = map_len.min(committed);
     }
     let Some(va_end_excl) = va.checked_add(map_len) else {
-        return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+        return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
     };
     // Never allow user DMA mappings to overwrite kernel-reserved GR context-buffer PTEs.
     if map_len != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
-        return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+        return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
     }
     let pages_n = map_len >> 12;
     if pages_n == 0 {
@@ -2850,7 +2850,7 @@ fn map_dma_ga10x_no_flush(
                 pte_kind,
                 dma_pte_kind,
             ) else {
-                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+                return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
             };
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
@@ -2895,7 +2895,7 @@ fn map_dma_ga10x_no_flush(
                 0,
                 dma_pte_kind,
             ) else {
-                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+                return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
             };
             let eff_ro = read_only || shared;
             let start_pg = aligned_off >> 12;
@@ -2943,7 +2943,7 @@ fn map_dma_ga10x_no_flush(
                 0,
                 dma_pte_kind,
             ) else {
-                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+                return Err((ST_INVALID_ARGUMENT, Some(binding), 0, true));
             };
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
@@ -2983,8 +2983,8 @@ fn map_dma_ga10x_no_flush(
         _ => return Ok(None),
     };
     if let Err(st) = res {
-        let touched = written_pages != 0;
-        let rollback_confirmed = if touched {
+        let touched_bytes = written_pages.saturating_mul(0x1000);
+        let rollback_confirmed = if written_pages != 0 {
             let unmap_ok = g
                 .mem
                 .unmap4k_range_opt(root, va, written_pages, dma_sparse)
@@ -3000,7 +3000,7 @@ fn map_dma_ga10x_no_flush(
         } else {
             st
         };
-        return Err((eff_st, Some(binding), touched, rollback_confirmed));
+        return Err((eff_st, Some(binding), touched_bytes, rollback_confirmed));
     }
     trace(
         b"map_dma -> GA10x PT (mem, va_page, pages, space)\0",
@@ -3010,6 +3010,22 @@ fn map_dma_ga10x_no_flush(
         space,
     );
     Ok(Some((binding, pages_n, dma_sparse)))
+}
+
+#[inline(never)]
+fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
+    let (root, _, dev_default_handle) = binding;
+    if let Some(dev_h) = dev_default_handle {
+        let _ = node.classes.set_device_default_directory(
+            client,
+            dev_h,
+            Some(nv_rs_core::rmapi::channel::PageDir {
+                address: root,
+                entries: 512,
+                sysmem: false,
+            }),
+        );
+    }
 }
 
 #[inline(never)]
@@ -3068,20 +3084,6 @@ fn post_map_memory_dma(
         }
         return None;
     };
-    let sync_dev_dir = |node: &mut Node, binding: Ga10xMapSpaceBinding| {
-        let (root, _, dev_default_handle) = binding;
-        if let Some(dev_h) = dev_default_handle {
-            let _ = node.classes.set_device_default_directory(
-                client,
-                dev_h,
-                Some(nv_rs_core::rmapi::channel::PageDir {
-                    address: root,
-                    entries: 512,
-                    sysmem: false,
-                }),
-            );
-        }
-    };
     let committed_size = pending.map(|(_, size)| size);
     match map_dma_ga10x_no_flush(
         node,
@@ -3100,7 +3102,7 @@ fn post_map_memory_dma(
     ) {
         Ok(Some((binding, pages_n, dma_sparse))) => {
             let (root, space_id, _) = binding;
-            sync_dev_dir(node, binding);
+            sync_dev_dir(node, client, binding);
             if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
                 let va = raw_va & !0xfff;
                 let retired_ok = g
@@ -3128,9 +3130,10 @@ fn post_map_memory_dma(
                 Some(0)
             }
         }
-        Err((st, binding, touched_ptes, rollback_confirmed)) => {
+        Err((st, binding, touched_bytes, rollback_confirmed)) => {
+            let touched_ptes = touched_bytes != 0;
             if let Some(b) = binding {
-                sync_dev_dir(node, b);
+                sync_dev_dir(node, client, b);
                 node.abort_pending_post_dma_map(
                     os,
                     engine,
@@ -3458,7 +3461,7 @@ fn reconcile_mem_mapper_semsurf_threshold(
     rec: &nv_rs_core::rmapi::gpu::SemSurfEntry,
     sem_idx: u64,
 ) {
-    node.classes.update_semsurf_threshold(
+    node.classes.update_semsurf_threshold_or_defer(
         rec,
         sem_idx,
         &mut crate::rmapi_node::memory_os::KernelOs,
@@ -3482,12 +3485,19 @@ fn reconcile_mem_mapper_semsurf_threshold(
             mem_mapper_semsurf(node, other.client, other.h_semsurf)
         {
             if other_idx < other_slots && node.classes.semsurf_shares_backing(rec, &other_rec) {
-                node.classes.lower_semsurf_threshold(
+                if let Err(st) = node.classes.lower_semsurf_threshold(
                     &other_rec,
                     other_idx,
                     other_op.virt_off,
                     &mut crate::rmapi_node::memory_os::KernelOs,
-                );
+                ) {
+                    if st == nv_rs_core::rmapi::status::BUSY_RETRY
+                        || st == nv_rs_core::rmapi::status::NO_MEMORY
+                    {
+                        node.classes
+                            .record_pending_semsurf_threshold(other_rec.id, other_idx);
+                    }
+                }
             }
         }
     }
@@ -3512,15 +3522,17 @@ fn exec_mm_op(
     match op.op_type {
         // 1: MAP
         1 => {
-            let ext = match node
+            let (ext, dma_sparse) = match node
                 .classes
                 .memory
                 .find(mm.client, op.h_virt)
                 .map(|m| m.backing)
             {
                 Some(nv_rs_core::rmapi::memory::Backing::Virtual {
-                    range: Some(ext), ..
-                }) => ext,
+                    range: Some(ext),
+                    sparse,
+                    ..
+                }) => (ext, sparse),
                 _ => return Err(ST_INVALID_ARGUMENT),
             };
             if op.size == 0 || (op.virt_off & 0xfff) != 0 || (op.size & 0xfff) != 0 {
@@ -3554,6 +3566,11 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
+            // Pre-reserve slab capacity for an unconfirmed-rollback `pending_cleanup` record and
+            // backing pin before touching any GPU PTEs so recovery ownership cannot fail with OOM.
+            if !node.classes.reserve_unconfirmed_dma_map() {
+                return Err(ST_NO_MEMORY);
+            }
             match map_dma_ga10x_no_flush(
                 node,
                 g,
@@ -3569,7 +3586,9 @@ fn exec_mm_op(
                 va,
                 None,
             ) {
-                Ok(Some(((root, _, _), _, _))) => {
+                Ok(Some((binding, _, _))) => {
+                    sync_dev_dir(node, mm.client, binding);
+                    let root = binding.0;
                     if dirty_root.is_some_and(|r| r != root) {
                         flush_dirty_vas(g, dirty_root);
                     }
@@ -3577,7 +3596,27 @@ fn exec_mm_op(
                     Ok(true)
                 }
                 Ok(None) => Ok(true),
-                Err((st, _, _, rollback_confirmed)) => {
+                Err((st, binding, touched_bytes, rollback_confirmed)) => {
+                    if let Some(b) = binding {
+                        sync_dev_dir(node, mm.client, b);
+                    }
+                    if touched_bytes != 0 && !rollback_confirmed {
+                        let (root, space_id) = binding.map_or((0, 0), |(r, sid, _)| (r, sid));
+                        node.record_unconfirmed_dma_map(
+                            mm.client,
+                            op.h_virt,
+                            mm.gpu,
+                            root,
+                            space_id,
+                            va,
+                            touched_bytes,
+                            dma_sparse,
+                            phys_mem.gpu,
+                            phys_mem.size,
+                            phys_mem.backing,
+                        );
+                        flush_dirty_vas(g, dirty_root);
+                    }
                     let outcome =
                         classify_mm_map_result(Err((nv_rs_abi::NvStatus(st), rollback_confirmed)));
                     if matches!(outcome, Ok(false)) {
@@ -3675,12 +3714,19 @@ fn exec_mm_op(
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
                 // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
-                node.classes.lower_semsurf_threshold(
+                if let Err(st) = node.classes.lower_semsurf_threshold(
                     &rec,
                     sem_idx,
                     wait_val,
                     &mut crate::rmapi_node::memory_os::KernelOs,
-                );
+                ) {
+                    if st == nv_rs_core::rmapi::status::BUSY_RETRY
+                        || st == nv_rs_core::rmapi::status::NO_MEMORY
+                    {
+                        crate::ga10x_events::arm(g);
+                        return Ok(false);
+                    }
+                }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 match node.classes.read_semsurf_value_mut(
                     &rec,
@@ -3892,7 +3938,7 @@ fn handle_mem_mapper_ctrl(
     }
     flush_dirty_vas(g, &mut dirty_root);
     wr(params, 0x3_8008, processed);
-    if signaled_any || queueing {
+    if signaled_any || queueing || node.classes.has_pending_semsurf_thresholds() {
         let (fired_any, still_waiting) = poll_semsurf_waiters_and_queue(node, None);
         if fired_any && owner == KERNEL_MODESET_OWNER {
             unsafe extern "C" {
@@ -5823,7 +5869,7 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
                     if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
                         let sem_idx = u64::from(op.h_virt);
                         if sem_idx < slots {
-                            node.classes.lower_semsurf_threshold(
+                            let _ = node.classes.lower_semsurf_threshold(
                                 &rec,
                                 sem_idx,
                                 op.virt_off,
@@ -5835,7 +5881,12 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
             }
         }
     }
-    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+    (
+        fired_any,
+        node.classes.has_semsurf_waiters()
+            || node.classes.has_pending_semsurf_thresholds()
+            || mm_pending,
+    )
 }
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads

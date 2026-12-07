@@ -175,6 +175,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
+    fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -520,9 +521,21 @@ impl OsMemory for KernelOs {
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
-        NvStatus(unsafe {
-            nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())
-        })
+        const MAX_RETRIES: u32 = 20;
+        let mut attempt = 0u32;
+        loop {
+            // SAFETY: caller holds the sleepable RMAPI node mutex; `nv_rs_rmapi_os_kernel_write`
+            // returns `BUSY_RETRY` only before writing any bytes when an overlapping DMA unmap is
+            // in flight, so bounded retries with a short sleep are idempotent.
+            let st = NvStatus(unsafe {
+                nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())
+            });
+            if st != status::BUSY_RETRY || attempt >= MAX_RETRIES {
+                return st;
+            }
+            attempt += 1;
+            unsafe { nv_rs_rmapi_os_sleep_us(50) };
+        }
     }
     fn kernel_read(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
         NvStatus(unsafe {

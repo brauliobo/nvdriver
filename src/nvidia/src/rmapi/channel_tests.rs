@@ -5695,6 +5695,178 @@ fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recov
     assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
 }
 
+#[test]
+fn round13_work_submit_token_and_rc_recover_retry_busy_retry() {
+    use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
+
+    struct BusyWriteOs<'a> {
+        inner: &'a mut TestOs,
+        busy_left: usize,
+        attempts: usize,
+    }
+    impl OsMemory for BusyWriteOs<'_> {
+        fn alloc_pages(
+            &mut self,
+            g: u32,
+            s: u64,
+            a: u64,
+            c: bool,
+            ca: u32,
+            n: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.inner.alloc_pages(g, s, a, c, ca, n)
+        }
+        fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+            self.inner.free_pages(g, p, s, c, ca);
+        }
+        fn kernel_map(&mut self, g: u32, p: OsToken, s: u64) -> Result<(), NvStatus> {
+            self.inner.kernel_map(g, p, s)
+        }
+        fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+            self.inner.kernel_unmap(g, p);
+        }
+        fn user_map(
+            &mut self,
+            p: OsToken,
+            o: u64,
+            po: u32,
+            l: u64,
+            pr: u32,
+        ) -> Result<u64, NvStatus> {
+            self.inner.user_map(p, o, po, l, pr)
+        }
+        fn user_unmap(&mut self, p: OsToken, a: u64) {
+            self.inner.user_unmap(p, a);
+        }
+        fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+            self.inner.match_offset(p, a)
+        }
+        fn add_context(&mut self, c: &MappingContext) -> NvStatus {
+            self.inner.add_context(c)
+        }
+        fn lock_user_pages(&mut self, a: u64, l: u64, w: bool) -> Result<OsToken, NvStatus> {
+            self.inner.lock_user_pages(a, l, w)
+        }
+        fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+            self.inner.unlock_user_pages(p, l, w);
+        }
+        fn lookup_user_io(&mut self, a: u64, l: u64) -> NvStatus {
+            self.inner.lookup_user_io(a, l)
+        }
+        fn register_user_pages(
+            &mut self,
+            g: u32,
+            l: OsToken,
+            s: u64,
+            w: bool,
+        ) -> Result<OsToken, NvStatus> {
+            self.inner.register_user_pages(g, l, s, w)
+        }
+        fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+            self.inner.unregister_user_pages(g, p, s);
+        }
+        fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> NvStatus {
+            self.inner.reserve_page_tables(g, a, s)
+        }
+        fn flush_gpu_cache(&mut self, g: u32) {
+            self.inner.flush_gpu_cache(g);
+        }
+        fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
+            self.inner.map_video(g, o, l, d)
+        }
+        fn unmap_video(&mut self, g: u32, a: u64) {
+            self.inner.unmap_video(g, a);
+        }
+        fn kernel_write(&mut self, g: u32, p: OsToken, o: u64, b: &[u8]) -> NvStatus {
+            self.attempts += 1;
+            if self.busy_left > 0 {
+                self.busy_left -= 1;
+                return status::BUSY_RETRY;
+            }
+            self.inner.kernel_write(g, p, o, b)
+        }
+    }
+
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let (ch_gpu, inst_addr) = {
+        let ch = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        (ch.gpu, ch.instance.address)
+    };
+
+    // 1) Transient BUSY_RETRY (2 failures then OK) succeeds in `work_submit_token`.
+    let mut params = [0u8; 4];
+    {
+        let mut bos = BusyWriteOs {
+            inner: &mut world.os,
+            busy_left: 2,
+            attempts: 0,
+        };
+        let st = world.node.classes.channels.work_submit_token(
+            &mut world.engine,
+            &mut bos,
+            world.client,
+            CH0,
+            &mut params,
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(bos.attempts, 7); // 2 retries + 5 writes
+    }
+
+    // 2) Persistent BUSY_RETRY in `work_submit_token` preserves `status::BUSY_RETRY` (not `INVALID_STATE`).
+    {
+        let mut bos = BusyWriteOs {
+            inner: &mut world.os,
+            busy_left: 16,
+            attempts: 0,
+        };
+        let st = world.node.classes.channels.work_submit_token(
+            &mut world.engine,
+            &mut bos,
+            world.client,
+            CH0,
+            &mut params,
+        );
+        assert_eq!(st, status::BUSY_RETRY);
+        assert_eq!(bos.attempts, 4);
+    }
+
+    // 3) Transient BUSY_RETRY (2 failures then OK) succeeds in `rc_recover_by_instance`.
+    {
+        let mut bos = BusyWriteOs {
+            inner: &mut world.os,
+            busy_left: 2,
+            attempts: 0,
+        };
+        let res = world.node.classes.channels.rc_recover_by_instance(
+            &mut world.engine,
+            &mut bos,
+            ch_gpu,
+            inst_addr,
+            31,
+            1,
+        );
+        assert!(res.is_some());
+        assert_eq!(
+            res.unwrap().3,
+            1,
+            "Xid notifier must be delivered after BUSY_RETRY clears"
+        );
+    }
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

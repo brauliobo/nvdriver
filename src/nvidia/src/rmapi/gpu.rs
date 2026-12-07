@@ -5963,6 +5963,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    pending_semsurf_thresholds: Slab<(u32, u64), 0, A>,
     in_flight_split: InFlightSplitGuard,
     split_failures: Slab<SplitSlotFailure, 0, A>,
     next_waiter_order: u64,
@@ -6008,6 +6009,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            pending_semsurf_thresholds: Slab::new(),
             in_flight_split: InFlightSplitGuard::new(),
             split_failures: Slab::new(),
             next_waiter_order: 0,
@@ -6072,6 +6074,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     }
                 }
             }
+            for tslot in self.pending_semsurf_thresholds.iter_mut() {
+                if tslot.is_some_and(|(sid, _)| sid == rec.id) {
+                    *tslot = None;
+                }
+            }
             for pin_handle in [0x8000_0000 | rec.id, 0x9000_0000 | rec.id] {
                 if let Some(mem) = self.memory.remove(0, pin_handle) {
                     if !self.memory.has_backing_ref(mem.gpu, mem.backing) {
@@ -6102,10 +6109,88 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> bool {
+    pub fn add_semsurf_waiter(&mut self, waiter: SemSurfWaiter) -> bool {
+        self.add_semsurf_waiter_slot(waiter).is_some()
+    }
+
+    pub fn add_semsurf_waiter_slot(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
-        self.semsurf_waiters.insert(waiter).is_some()
+        self.semsurf_waiters.insert(waiter)
+    }
+
+    pub fn rollback_semsurf_waiter_slot(&mut self, slot: usize, os: &mut dyn OsMemory) {
+        if let Some(w) = self.semsurf_waiters[slot].take() {
+            if w.atomic_pinned {
+                if let Some(rec) = self.find_semsurf(w.semsurf_id) {
+                    self.unpin_semsurf_atomic_backing(&rec, os);
+                }
+            }
+        }
+    }
+
+    pub fn has_pending_semsurf_thresholds(&self) -> bool {
+        self.pending_semsurf_thresholds.iter().any(Option::is_some)
+    }
+
+    pub fn record_pending_semsurf_threshold(&mut self, semsurf_id: u32, index: u64) {
+        let key = (semsurf_id, index);
+        if self
+            .pending_semsurf_thresholds
+            .iter()
+            .flatten()
+            .any(|&existing| existing == key)
+        {
+            return;
+        }
+        let _ = self.pending_semsurf_thresholds.insert(key);
+    }
+
+    /// Retries any deferred `monitoredFenceThreshold` updates whose earlier write returned
+    /// transient `BUSY_RETRY` or `NO_MEMORY`.
+    #[inline(never)]
+    pub fn flush_pending_semsurf_thresholds(&mut self, os: &mut dyn OsMemory) {
+        let total = self.pending_semsurf_thresholds.len();
+        for idx in 0..total {
+            let Some((sid, slot_index)) = self.pending_semsurf_thresholds[idx] else {
+                continue;
+            };
+            let Some(rec) = self.find_semsurf(sid) else {
+                self.pending_semsurf_thresholds[idx] = None;
+                continue;
+            };
+            match self.update_semsurf_threshold(&rec, slot_index, os) {
+                Ok(()) => {
+                    self.pending_semsurf_thresholds[idx] = None;
+                }
+                Err(st) if st == status::BUSY_RETRY || st == status::NO_MEMORY => {}
+                Err(_) => {
+                    self.pending_semsurf_thresholds[idx] = None;
+                }
+            }
+        }
+    }
+
+    /// Updates `monitoredFenceThreshold` for `(rec, index)` and defers it for retry if the write
+    /// fails transiently (`BUSY_RETRY` or `NO_MEMORY`).
+    #[inline(never)]
+    pub fn update_semsurf_threshold_or_defer(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) {
+        if let Err(st) = self.update_semsurf_threshold(rec, index, os) {
+            if st == status::BUSY_RETRY || st == status::NO_MEMORY {
+                self.record_pending_semsurf_threshold(rec.id, index);
+            }
+        }
+    }
+
+    /// Reserves slab capacity (`export_pins` + `dma_maps`) for an out-of-band unconfirmed DMA-map
+    /// recovery record before writing GPU page tables.
+    pub fn reserve_unconfirmed_dma_map(&mut self) -> bool {
+        self.memory.reserve_export_pins(1) && self.dma_maps.reserve_extra(1)
     }
 
     /// Removes the waiter. Of several that match, the one registered first.
@@ -6200,7 +6285,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             if let Some(rec) = rec {
                 for &idx in &dirty[..dirty_count] {
-                    self.update_semsurf_threshold(&rec, idx, os);
+                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if !more {
@@ -7085,30 +7170,47 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// remain), matching 580.178.04 `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26bf96`) &
     /// `_semsurfEventCallback` (`0x269f4f`).
     #[inline(never)]
-    pub fn update_semsurf_threshold(&self, rec: &SemSurfEntry, index: u64, os: &mut dyn OsMemory) {
+    pub fn update_semsurf_threshold(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<(), NvStatus> {
         if !rec.monitored_fence {
-            return;
+            return Ok(());
         }
         let Some(off) = index
             .checked_mul(SEMSURF_STRIDE)
             .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
         else {
-            return;
+            return Ok(());
         };
         let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
-            return;
+            return Ok(());
         };
         let memory::Backing::System {
             pages: sem_pages, ..
         } = sem_mem.backing
         else {
-            return;
+            return Ok(());
         };
         if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
-            return;
+            return Ok(());
         }
         let min_wait = self.min_wait_val_for_backing(sem_mem.gpu, sem_mem.backing, index);
-        let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &min_wait.to_le_bytes());
+        let bytes = min_wait.to_le_bytes();
+        let mut st = status::BUSY_RETRY;
+        for _ in 0..4 {
+            st = os.kernel_write(sem_mem.gpu, sem_pages, off, &bytes);
+            if st != status::BUSY_RETRY {
+                break;
+            }
+        }
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err(st)
+        }
     }
 
     /// Lowers `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to at most `wait_val` so
@@ -7121,32 +7223,50 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         wait_val: u64,
         os: &mut dyn OsMemory,
-    ) {
+    ) -> Result<(), NvStatus> {
         if !rec.monitored_fence {
-            return;
+            return Ok(());
         }
         let Some(off) = index
             .checked_mul(SEMSURF_STRIDE)
             .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
         else {
-            return;
+            return Ok(());
         };
         let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
-            return;
+            return Ok(());
         };
         let memory::Backing::System {
             pages: sem_pages, ..
         } = sem_mem.backing
         else {
-            return;
+            return Ok(());
         };
         if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
-            return;
+            return Ok(());
         }
-        let cur_thresh = os.kernel_read_u64(sem_pages, off).unwrap_or(u64::MAX);
+        let mut read_res = Err(status::BUSY_RETRY);
+        for _ in 0..4 {
+            read_res = os.kernel_read_u64_status(sem_mem.gpu, sem_pages, off);
+            if read_res != Err(status::BUSY_RETRY) {
+                break;
+            }
+        }
+        let cur_thresh = read_res?;
         if wait_val < cur_thresh {
-            let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &wait_val.to_le_bytes());
+            let bytes = wait_val.to_le_bytes();
+            let mut st = status::BUSY_RETRY;
+            for _ in 0..4 {
+                st = os.kernel_write(sem_mem.gpu, sem_pages, off, &bytes);
+                if st != status::BUSY_RETRY {
+                    break;
+                }
+            }
+            if st != status::OK {
+                return Err(st);
+            }
         }
+        Ok(())
     }
 
     /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
@@ -7162,6 +7282,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> usize {
+        self.flush_pending_semsurf_thresholds(os);
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
         loop {
@@ -7282,7 +7403,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(sid) {
-                    self.update_semsurf_threshold(&rec, idx, os);
+                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if emitted >= out.len() {
@@ -7311,6 +7432,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
     ) {
+        self.flush_pending_semsurf_thresholds(os);
         let filter_backing = semsurf_filter
             .and_then(|sid| self.find_semsurf(sid))
             .and_then(|rec| self.memory.find(0, rec.sem_pin))
@@ -7445,7 +7567,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(sid) {
-                    self.update_semsurf_threshold(&rec, idx, os);
+                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
                 }
             }
             if !progressed && !dirty_overflow {

@@ -3730,8 +3730,19 @@ impl<A: RmAlloc> Table<A> {
             image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
         {
             let value = value.to_le_bytes();
-            if os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]) != status::OK {
-                result = status::INVALID_STATE;
+            let mut st = status::BUSY_RETRY;
+            for _ in 0..4 {
+                st = os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]);
+                if st != status::BUSY_RETRY {
+                    break;
+                }
+            }
+            if st != status::OK {
+                result = if st == status::BUSY_RETRY {
+                    status::BUSY_RETRY
+                } else {
+                    status::INVALID_STATE
+                };
                 break;
             }
         }
@@ -3844,9 +3855,14 @@ impl<A: RmAlloc> Table<A> {
                     let mut ok = true;
                     for (offset, value, bytes) in writes {
                         let bytes_arr = value.to_le_bytes();
-                        if os.kernel_write(gpu, notifier.pages, offset, &bytes_arr[..bytes])
-                            != status::OK
-                        {
+                        let mut st = status::BUSY_RETRY;
+                        for _ in 0..4 {
+                            st = os.kernel_write(gpu, notifier.pages, offset, &bytes_arr[..bytes]);
+                            if st != status::BUSY_RETRY {
+                                break;
+                            }
+                        }
+                        if st != status::OK {
                             ok = false;
                             break;
                         }
