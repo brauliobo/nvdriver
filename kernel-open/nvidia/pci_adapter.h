@@ -78,6 +78,8 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *pci, u64 offset, u64 *value);
 int nv_rs_pci_bar0_write64(struct nv_rs_pci *pci, u64 offset, u64 value);
 int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *pci, u64 offset, u32 count, bool *all_zero);

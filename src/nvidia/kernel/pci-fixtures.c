@@ -85,8 +85,15 @@ int main(void){
  CHECK(nv_rs_pci_is_suspend_dma_revoked(lease) && !p.master);
  CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
  CHECK(!nv_rs_pci_bus_master(lease, false) && !p.master);
+ CHECK(nv_rs_pci_write32_unless_suspend_revoked(NULL, 4, 0xdeadbeef) == -EINVAL);
+ CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 1, 0xdeadbeef) == -EINVAL);
+ CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0xdeadbeef) == -EIO);
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
  nv_rs_pci_clear_suspend_dma_revoked(lease);
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
+ CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef) == -ERANGE);
+ CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0x55aa1234));
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  CHECK(!nv_rs_pci_quiesce_dma(lease) && !p.master);
  p.command_read_error = -EIO;
@@ -105,7 +112,7 @@ int main(void){
  p.device_status_read_error = 0;
  p.pcie = false;
  CHECK(nv_rs_pci_quiesce_dma(lease) == -ENODEV);
- CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
+ CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
  queries=lookup_calls;present=true;CHECK(nv_rs_pci_function_present(lease,0,0,0,0,&present)==-ENODEV&&!present&&lookup_calls==queries);
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);

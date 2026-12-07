@@ -692,16 +692,94 @@ pub(super) trait GspCallHost: SequencerHost {
     }
 }
 
-/// BAR0 + sequencer host operating over `LockedGpuRegisters` during boot.
-pub(super) struct BootBar0Host<'a> {
-    pub regs: &'a mut LockedGpuRegisters,
+/// Low-level register bus abstracted so native boot's revocation-checked BAR0 wrapper
+/// can be shared verbatim between production `LockedGpuRegisters` and host unit tests.
+pub(super) trait RevocationCheckedBus {
+    fn read_reg(&mut self, offset: u32) -> Result<u32, i32>;
+    fn write_reg_unless_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32>;
+    fn is_suspend_revoked(&self) -> bool;
+}
+
+impl RevocationCheckedBus for LockedGpuRegisters {
+    #[inline]
+    fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+        self.read(offset)
+    }
+
+    #[inline]
+    fn write_reg_unless_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.write_unless_suspend_revoked(offset, value)
+    }
+
+    #[inline]
+    fn is_suspend_revoked(&self) -> bool {
+        super::pci_is_suspend_dma_revoked(self.pci_token())
+    }
+}
+
+/// `RegisterIo` wrapper over `LockedGpuRegisters` (or a mock bus in tests) used during
+/// native GSP boot.
+///
+/// Serializes every BAR0 write against `nv_rs_pci_revoke_bus_master_for_suspend` via
+/// `nv_rs_pci_write32_unless_suspend_revoked` (under `nv_rs_pci->access`) and checks
+/// revocation before every BAR0 read so a lost-device suspend stops native boot before
+/// Falcon DMA/CPU startup (or aborts any in-flight poll immediately) without stalling
+/// suspend behind `GspSessionsGuard`.
+pub(super) struct RevocationCheckedRegisters<'a, B: RevocationCheckedBus = LockedGpuRegisters> {
+    bus: &'a mut B,
+    pub(super) revoked: bool,
+}
+
+impl<'a, B: RevocationCheckedBus> RevocationCheckedRegisters<'a, B> {
+    pub(super) fn new(bus: &'a mut B) -> Self {
+        let revoked = bus.is_suspend_revoked();
+        Self { bus, revoked }
+    }
+
+    pub(super) fn read(&mut self, offset: u32) -> Result<u32, i32> {
+        if self.revoked || self.bus.is_suspend_revoked() {
+            self.revoked = true;
+            return Err(-5);
+        }
+        self.bus.read_reg(offset)
+    }
+
+    pub(super) fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if self.revoked {
+            return Err(-5);
+        }
+        match self.bus.write_reg_unless_revoked(offset, value) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err == -5 || err == -19 || self.bus.is_suspend_revoked() {
+                    self.revoked = true;
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<B: RevocationCheckedBus> RegisterIo for RevocationCheckedRegisters<'_, B> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.read(offset).map_err(|_| NvStatus(0x40))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write(offset, value).map_err(|_| NvStatus(0x40))
+    }
+}
+
+/// BAR0 + sequencer host operating over revocation-checked `LockedGpuRegisters` during boot.
+pub(super) struct BootBar0Host<'a, 'b> {
+    pub regs: &'a mut RevocationCheckedRegisters<'b>,
     pub reg_save_area: [u32; 8],
     pub libos_args_dma: u64,
     pub boot_app_version: u32,
     pub unquiesced: bool,
 }
 
-impl RegisterIo for BootBar0Host<'_> {
+impl RegisterIo for BootBar0Host<'_, '_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.regs.read32(offset)
     }
@@ -710,7 +788,7 @@ impl RegisterIo for BootBar0Host<'_> {
     }
 }
 
-impl SequencerHost for BootBar0Host<'_> {
+impl SequencerHost for BootBar0Host<'_, '_> {
     fn delay_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
     }
@@ -739,7 +817,7 @@ impl SequencerHost for BootBar0Host<'_> {
     }
 }
 
-impl GspCallHost for BootBar0Host<'_> {
+impl GspCallHost for BootBar0Host<'_, '_> {
     fn is_unquiesced(&self) -> bool {
         self.unquiesced
     }
@@ -1360,10 +1438,17 @@ fn handle_fwsec_dma_after_exec(
 pub(super) fn ensure_wpr2_frts_ga102(
     pci: *mut c_void,
     dma: &mut LinuxDma,
-    regs: &mut LockedGpuRegisters,
+    regs: &mut RevocationCheckedRegisters<'_>,
     frts_offset: u64,
     frts_size: u64,
 ) -> Result<(), BootExecError> {
+    if regs.revoked || super::pci_is_suspend_dma_revoked(pci) {
+        regs.revoked = true;
+        return Err(BootExecError {
+            errno: -5,
+            unquiesced: true,
+        });
+    }
     let wpr2_hi = regs
         .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
         .map_err(status_errno)?;
@@ -1476,6 +1561,12 @@ pub(super) fn run_fwsec_sb_ga102(
     dma: &mut LinuxDma,
     regs: &mut impl RegisterIo,
 ) -> Result<(), BootExecError> {
+    if super::pci_is_suspend_dma_revoked(pci) {
+        return Err(BootExecError {
+            errno: -5,
+            unquiesced: true,
+        });
+    }
     let mut vbios_buf = HeapBuf::allocate(VBIOS_MAX_BYTES)?;
     let mut vbios_len = 0usize;
     let rc = unsafe {
@@ -1723,7 +1814,7 @@ pub(super) fn run_gsp_init_620_live(
     pci: *mut c_void,
     session: &mut LiveGspSession,
     state: &mut GspWorkspace,
-    host: &mut BootBar0Host<'_>,
+    host: &mut BootBar0Host<'_, '_>,
 ) -> Result<u32, BootExecError> {
     let q_handle = session.shared.handle;
     let mut linked = false;
@@ -1897,7 +1988,7 @@ pub(super) fn wait_gsp_init_done_live(
     pci: *mut c_void,
     queue: &mut SysmemGspQueue,
     shared: &mut SharedQueueOwned,
-    host: &mut BootBar0Host<'_>,
+    host: &mut BootBar0Host<'_, '_>,
     scratch: &mut [u8],
 ) -> Result<u32, BootExecError> {
     let q_handle = shared.handle;
@@ -2053,7 +2144,7 @@ fn log_session_dma_layout(
 }
 
 #[inline(never)]
-fn maybe_unlock_ada_tensor(guard: &mut LockedGpuRegisters, gpu_id: u32) {
+fn maybe_unlock_ada_tensor(guard: &mut RevocationCheckedRegisters<'_>, gpu_id: u32) {
     use nv_rs_core::gpu::ada_tensor_unlock::{
         probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus, TensorFp32Rate,
     };
@@ -2116,7 +2207,7 @@ pub(super) fn validated_fb_size_from_cstatus(cstatus_read: Result<u32, i32>) -> 
 #[allow(clippy::too_many_arguments)]
 fn stage_wpr_and_init_rpcs(
     pci: *mut c_void,
-    guard: &mut LockedGpuRegisters,
+    guard: &mut RevocationCheckedRegisters<'_>,
     dma: &mut LinuxDma,
     session: &mut LiveGspSession,
     state: &mut GspWorkspace,
@@ -2451,12 +2542,19 @@ fn stage_wpr_and_init_rpcs(
 #[inline(never)]
 fn stage_execute_and_wait_gsp(
     pci: *mut c_void,
-    guard: &mut LockedGpuRegisters,
+    guard: &mut RevocationCheckedRegisters<'_>,
     dma: &mut LinuxDma,
     session: &mut LiveGspSession,
     state: &mut GspWorkspace,
     boot_app_version: u32,
 ) -> Result<u32, BootExecError> {
+    if guard.revoked || super::pci_is_suspend_dma_revoked(pci) {
+        guard.revoked = true;
+        return Err(BootExecError {
+            errno: -5,
+            unquiesced: true,
+        });
+    }
     let pre_wlo = guard
         .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO)
         .unwrap_or(0)
@@ -2646,7 +2744,7 @@ fn stage_execute_and_wait_gsp(
     };
 
     if let Err(mut err) = init_res {
-        if host.unquiesced {
+        if host.unquiesced || host.regs.revoked || super::pci_is_suspend_dma_revoked(pci) {
             err.unquiesced = true;
         }
         // If the Falcon is already unquiesced, fail closed immediately rather than
@@ -2742,7 +2840,14 @@ pub(super) fn run_ga102_boot_sequence(
             b.write_all(dma, signature)?;
         }
 
-        let mut guard = unsafe { lease.lock_register_io() }?;
+        if super::pci_is_suspend_dma_revoked(pci) {
+            return Err(BootExecError {
+                errno: -5,
+                unquiesced: true,
+            });
+        }
+        let mut raw_guard = unsafe { lease.lock_register_io() }?;
+        let mut guard = RevocationCheckedRegisters::new(&mut raw_guard);
         maybe_unlock_ada_tensor(&mut guard, session.gpu_id);
 
         let debug_mode = is_debug_mode_ga100(&mut guard).map_err(status_errno)?;
@@ -2825,7 +2930,15 @@ pub(super) fn run_ga102_boot_sequence(
             signature.len() as u64,
         )?;
 
-        stage_execute_and_wait_gsp(pci, &mut guard, dma, session, state, boot_desc.app_version)
+        let exec_res =
+            stage_execute_and_wait_gsp(pci, &mut guard, dma, session, state, boot_desc.app_version);
+        if guard.revoked || super::pci_is_suspend_dma_revoked(pci) {
+            return Err(BootExecError {
+                errno: -5,
+                unquiesced: true,
+            });
+        }
+        exec_res
     })();
 
     // On a successful boot, GSP is executing out of WPR2 and no longer reads the boot image,

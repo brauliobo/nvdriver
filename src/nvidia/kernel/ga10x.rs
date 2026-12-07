@@ -25,7 +25,6 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
-    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_runtime_park(pci: *mut c_void);
     fn nv_rs_is_runtime_kthread() -> bool;
@@ -1582,11 +1581,10 @@ fn slot_slice_has_live_booting_gpu(slots: &[Slot], gpu_id: u32) -> bool {
 }
 
 /// Returns `true` when `gpu_id` currently owns an uncancelled `BOOTING` GA10x slot (not
-/// `BOOTING_LOST`) and is not marked suspend-lost.
+/// `BOOTING_LOST`).
 #[inline(never)]
 pub(crate) fn is_boot_slot_live(gpu_id: u32) -> bool {
-    !crate::gsp_bringup::is_gpu_suspend_lost(gpu_id)
-        && slot_slice_has_live_booting_gpu(&SLOTS, gpu_id)
+    slot_slice_has_live_booting_gpu(&SLOTS, gpu_id)
 }
 
 /// Verifies that `gpu_id` still owns an uncancelled `BOOTING` slot (not `BOOTING_LOST`) and is
@@ -1621,8 +1619,8 @@ where
     Ok(())
 }
 
-/// Production wrapper around [`verify_and_enable_slot_bus_master`] checking `SLOTS`, the
-/// persistent per-GPU suspend-lost table, and `nv_rs_pci_is_suspend_dma_revoked(pci)`.
+/// Production wrapper around [`verify_and_enable_slot_bus_master`] checking `SLOTS` and
+/// per-lease `nv_rs_pci_is_suspend_dma_revoked(pci)`.
 #[inline(never)]
 pub(crate) fn verify_and_enable_boot_bus_master(
     pci: *mut c_void,
@@ -1632,10 +1630,7 @@ pub(crate) fn verify_and_enable_boot_bus_master(
     verify_and_enable_slot_bus_master(
         &SLOTS,
         gpu_id,
-        || {
-            crate::gsp_bringup::is_gpu_suspend_lost(gpu_id)
-                || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
-        },
+        || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci),
         enable_bus_master,
     )
 }
@@ -2006,9 +2001,7 @@ fn try_begin_active_end(slot: &Slot, gpu_id: u32, expected_gen: Option<u64>) -> 
 
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
-    if crate::gsp_bringup::is_gpu_suspend_lost(gpu_id)
-        || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
-    {
+    if crate::gsp_bringup::pci_is_suspend_dma_revoked(pci) {
         return Err(EIO);
     }
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
@@ -2074,7 +2067,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     }
     let slot_gen = alloc_slot_generation();
     slot.generation.store(slot_gen, Ordering::Relaxed);
-    if !is_boot_slot_live(gpu_id) || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) } {
+    if !is_boot_slot_live(gpu_id) || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci) {
         finish_boot_failure(slot, gpu_id, pci as usize, cur_dsn, false, 0);
         return Err(EIO);
     }
@@ -2871,7 +2864,6 @@ mod tests {
             s.state_gpu
                 .store(pack_slot_state(QUARANTINED, GPU_B), Ordering::Release);
             s.pending_hbm_baseline.store(0x4321, Ordering::Relaxed);
-            s.dma_leaked.store(false, Ordering::Release);
         });
 
         assert_eq!(

@@ -1537,6 +1537,22 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
 }
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    int error = 0;
+    if (!p || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->suspend_dma_revoked))
+        error = -EIO;
+    else if (p->length < 4 || offset > p->length - 4)
+        error = -ERANGE;
+    else
+        writel(value, p->bar0 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *p, u64 offset, u64 *value)
 {
     int error = 0;

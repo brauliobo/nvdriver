@@ -2242,19 +2242,54 @@ impl Ga10xOwnershipRecord {
     }
 }
 
-/// Capacity of the per-GPU lost-device suspend table (matches the 32-GPU registry).
-const MAX_SUSPEND_LOST_GPUS: usize = 32;
+/// Per-PCI-lease suspend DMA revocation check.
+///
+/// In production kernels this reads `nv_rs_pci->suspend_dma_revoked` directly on the PCI
+/// lease (whose lifetime ends automatically on PCI removal, with zero fixed-size global
+/// table and zero cross-GPU overflow). In host unit tests it queries a per-`pci`-pointer
+/// test registry cleared by [`test_clear_sessions`].
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool {
+    !pci.is_null() && unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
+}
+
+#[cfg(test)]
+static TEST_REVOKED_PCI: std::sync::Mutex<std::vec::Vec<usize>> =
+    std::sync::Mutex::new(std::vec::Vec::new());
+
+#[cfg(test)]
+pub(crate) fn pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool {
+    if pci.is_null() {
+        return false;
+    }
+    let key = pci as usize;
+    TEST_REVOKED_PCI.lock().unwrap().contains(&key)
+}
+
+#[cfg(test)]
+pub(crate) fn test_revoke_pci_for_suspend(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let key = pci as usize;
+    let mut list = TEST_REVOKED_PCI.lock().unwrap();
+    if !list.contains(&key) {
+        list.push(key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_pci_suspend_revoked(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let key = pci as usize;
+    TEST_REVOKED_PCI.lock().unwrap().retain(|&p| p != key);
+}
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
-    /// Per-GPU lost-device suspend marks persisted even when no session slot exists yet
-    /// (e.g., an in-flight first-open that passed precheck and is still loading firmware),
-    /// blocking new boot claims / Bus Master enable until PM resume verifies hardware
-    /// recovery and clears the lost state.
-    suspend_lost_gpus: [Option<u32>; MAX_SUSPEND_LOST_GPUS],
-    /// Fail-closed latch if more than `MAX_SUSPEND_LOST_GPUS` distinct GPUs are marked lost
-    /// simultaneously.
-    suspend_lost_overflow: bool,
     #[cfg(not(nv_rs_edu_guest))]
     ga10x_claims: [Ga10xOwnershipRecord; MAX_GA10X_OWNERSHIP_RECORDS],
     #[cfg(not(nv_rs_edu_guest))]
@@ -2265,40 +2300,10 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
-            suspend_lost_gpus: [None; MAX_SUSPEND_LOST_GPUS],
-            suspend_lost_overflow: false,
             #[cfg(not(nv_rs_edu_guest))]
             ga10x_claims: [Ga10xOwnershipRecord::empty(); MAX_GA10X_OWNERSHIP_RECORDS],
             #[cfg(not(nv_rs_edu_guest))]
             next_claim_gen: 1,
-        }
-    }
-
-    fn is_gpu_suspend_lost(&self, gpu_id: u32) -> bool {
-        self.suspend_lost_overflow || self.suspend_lost_gpus.iter().any(|e| *e == Some(gpu_id))
-    }
-
-    fn record_gpu_suspend_lost(&mut self, gpu_id: u32) {
-        if self.suspend_lost_gpus.iter().any(|e| *e == Some(gpu_id)) {
-            return;
-        }
-        for slot in self.suspend_lost_gpus.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(gpu_id);
-                return;
-            }
-        }
-        self.suspend_lost_overflow = true;
-    }
-
-    fn clear_gpu_suspend_lost(&mut self, gpu_id: u32) {
-        for slot in self.suspend_lost_gpus.iter_mut() {
-            if *slot == Some(gpu_id) {
-                *slot = None;
-            }
-        }
-        if self.suspend_lost_gpus.iter().all(Option::is_none) {
-            self.suspend_lost_overflow = false;
         }
     }
 
@@ -2359,10 +2364,6 @@ impl GspSessionPool {
     where
         F: FnMut(*mut c_void) -> i32,
     {
-        // Persist lost-device state for `gpu_id` even when no slot exists yet so an in-flight
-        // first-open that passed precheck and is still loading firmware cannot claim a slot or
-        // enable Bus Master until PM resume verifies hardware recovery and clears this mark.
-        self.record_gpu_suspend_lost(gpu_id);
         let mut marked = false;
         for s in self.sessions.iter_mut() {
             if s.gpu_id == gpu_id && s.is_occupied() {
@@ -2403,7 +2404,7 @@ impl GspSessionPool {
     where
         F: FnOnce(*mut c_void) -> i32,
     {
-        if self.is_gpu_suspend_lost(gpu_id) {
+        if pci_is_suspend_dma_revoked(pci) {
             return Err(-5);
         }
         let Some(s) = self.sessions.get_mut(slot) else {
@@ -2428,8 +2429,8 @@ impl GspSessionPool {
 
     /// Re-verifies under `GspSessionsGuard` that an in-flight native boot reservation has
     /// not been cancelled/quarantined before installing DMA objects and launching firmware.
-    fn is_boot_claim_active(&self, slot: usize, gpu_id: u32) -> bool {
-        !self.is_gpu_suspend_lost(gpu_id)
+    fn is_boot_claim_active(&self, slot: usize, gpu_id: u32, pci: *mut c_void) -> bool {
+        !pci_is_suspend_dma_revoked(pci)
             && self.sessions.get(slot).is_some_and(|s| {
                 s.gpu_id == gpu_id
                     && s.booting
@@ -2496,8 +2497,8 @@ impl GspSessionPool {
     /// - Marks `booting = true` and `gpu_id = gpu_id` before returning so concurrent boots
     ///   and GA10x fallbacks observe the reservation immediately.
     #[inline(never)]
-    fn claim_boot_slot(&mut self, gpu_id: u32) -> Result<usize, i32> {
-        if self.is_gpu_suspend_lost(gpu_id) {
+    fn claim_boot_slot(&mut self, pci: *mut c_void, gpu_id: u32) -> Result<usize, i32> {
+        if pci_is_suspend_dma_revoked(pci) {
             return Err(-5);
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -2565,8 +2566,8 @@ impl GspSessionPool {
     ///   `booting = true` for the duration of initialization.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn claim_ga10x_fallback_slot(&mut self, gpu_id: u32) -> Result<u64, i32> {
-        if self.is_gpu_suspend_lost(gpu_id) {
+    fn claim_ga10x_fallback_slot(&mut self, pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
+        if pci_is_suspend_dma_revoked(pci) {
             return Err(-5);
         }
         for s in self.sessions.iter_mut() {
@@ -2654,6 +2655,7 @@ impl GspSessionPool {
 
     fn classify_gpu_for_boot(
         &self,
+        pci: *mut c_void,
         gpu_id: u32,
         level: u32,
         is_runtime_worker: bool,
@@ -2662,7 +2664,7 @@ impl GspSessionPool {
         ExistingSessionAction,
         Option<(u64, u64, u64, Option<nv_rs_core::rmapi::gpu::FbTopology>)>,
     ) {
-        if self.is_gpu_suspend_lost(gpu_id) {
+        if pci_is_suspend_dma_revoked(pci) {
             return (ExistingSessionAction::Busy, None);
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -2716,11 +2718,16 @@ struct BootSlotClaim {
 
 impl BootSlotClaim {
     #[inline(never)]
-    fn acquire(gpu_id: u32) -> Result<Self, i32> {
+    fn acquire_for_pci(pci: *mut c_void, gpu_id: u32) -> Result<Self, i32> {
         let _guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        let slot = pool.claim_boot_slot(gpu_id)?;
+        let slot = pool.claim_boot_slot(pci, gpu_id)?;
         Ok(Self { slot, armed: true })
+    }
+
+    #[cfg(test)]
+    fn acquire(gpu_id: u32) -> Result<Self, i32> {
+        Self::acquire_for_pci(ptr::null_mut(), gpu_id)
     }
 
     #[inline]
@@ -2757,15 +2764,20 @@ struct Ga10xFallbackClaim {
 #[cfg(not(nv_rs_edu_guest))]
 impl Ga10xFallbackClaim {
     #[inline(never)]
-    fn acquire(gpu_id: u32) -> Result<Self, i32> {
+    fn acquire_for_pci(pci: *mut c_void, gpu_id: u32) -> Result<Self, i32> {
         let _guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        let claim_gen = pool.claim_ga10x_fallback_slot(gpu_id)?;
+        let claim_gen = pool.claim_ga10x_fallback_slot(pci, gpu_id)?;
         Ok(Self {
             gpu_id,
             claim_gen,
             armed: true,
         })
+    }
+
+    #[cfg(test)]
+    fn acquire(gpu_id: u32) -> Result<Self, i32> {
+        Self::acquire_for_pci(ptr::null_mut(), gpu_id)
     }
 
     #[inline(never)]
@@ -2820,7 +2832,7 @@ pub(crate) fn release_ga10x_ownership(gpu_id: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn run_ga10x_fallback(pci: *mut c_void, gpu_id: u32, level: u32) -> Result<(), i32> {
-    let claim = Ga10xFallbackClaim::acquire(gpu_id)?;
+    let claim = Ga10xFallbackClaim::acquire_for_pci(pci, gpu_id)?;
     let res = crate::ga10x::open(pci, level, claim.claim_gen);
     claim.finish();
     res
@@ -3105,37 +3117,6 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     }
     #[cfg(not(nv_rs_edu_guest))]
     crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
-}
-
-/// Returns `true` while `gpu_id` carries a persistent lost-device suspend mark.
-#[inline(never)]
-pub(crate) fn is_gpu_suspend_lost(gpu_id: u32) -> bool {
-    let _guard = GspSessionsGuard::acquire();
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).is_gpu_suspend_lost(gpu_id) }
-}
-
-/// C FFI query for whether `gpu_id` carries a persistent lost-device suspend mark.
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_is_suspend_lost(gpu_id: u32) -> bool {
-    is_gpu_suspend_lost(gpu_id)
-}
-
-/// Clears the persistent lost-device suspend mark for `gpu_id` after PM resume (or AER/PCI
-/// remove) confirms hardware recovery and NO permanent DMA quarantine exists for `gpu_id`.
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_clear_suspend_lost(gpu_id: u32) {
-    let _guard = GspSessionsGuard::acquire();
-    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    let (native_permanent, _) = pool.native_quarantine_flags(gpu_id);
-    #[cfg(not(nv_rs_edu_guest))]
-    let ga10x_dma_leaked = crate::ga10x::has_dma_quarantined_slot_for(gpu_id);
-    #[cfg(nv_rs_edu_guest)]
-    let ga10x_dma_leaked = false;
-    if !native_permanent && !ga10x_dma_leaked {
-        pool.clear_gpu_suspend_lost(gpu_id);
-    }
 }
 
 #[inline(never)]
@@ -5761,7 +5742,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let precheck = {
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
-        pool.classify_gpu_for_boot(gpu_id, level, is_runtime_worker, ga10x_fallback_eligible)
+        pool.classify_gpu_for_boot(
+            pci,
+            gpu_id,
+            level,
+            is_runtime_worker,
+            ga10x_fallback_eligible,
+        )
     };
     match precheck.0 {
         ExistingSessionAction::ProceedToBoot => {}
@@ -5871,11 +5858,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // session guard for DMA setup and PCI bus-master enable, so concurrent boots (from
     // device open or runtime start) observe the reservation and return `-EBUSY` (-16)
     // without tearing down an active/in-progress session or disabling its bus mastering.
-    #[cfg(not(test))]
-    if unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) } {
-        return Err(-5);
-    }
-    let mut boot_claim = BootSlotClaim::acquire(gpu_id)?;
+    let mut boot_claim = BootSlotClaim::acquire_for_pci(pci, gpu_id)?;
 
     let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 40) } {
         Ok(d) => d,
@@ -5890,12 +5873,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let bm_res = {
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        let res = pool.verify_and_enable_boot_bus_master(boot_claim.slot, gpu_id, pci, |p| unsafe {
-            #[cfg(not(test))]
-            if nv_rs_pci_is_suspend_dma_revoked(p) {
+        let res = pool.verify_and_enable_boot_bus_master(boot_claim.slot, gpu_id, pci, |p| {
+            if pci_is_suspend_dma_revoked(p) {
                 return -5;
             }
-            nv_rs_pci_bus_master(p, true)
+            unsafe { nv_rs_pci_bus_master(p, true) }
         });
         if res.is_err() {
             let session = &mut pool.sessions[boot_claim.slot];
@@ -6000,11 +5982,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let keep_window = {
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        #[cfg(not(test))]
-        let pci_revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
-        #[cfg(test)]
-        let pci_revoked = false;
-        if pci_revoked || !pool.is_boot_claim_active(boot_claim.slot, gpu_id) {
+        if !pool.is_boot_claim_active(boot_claim.slot, gpu_id, pci) {
             // Lost-device suspend cancelled this boot reservation while DMA tables were
             // being allocated. Retain every allocated DMA object fail-closed in the
             // quarantined slot, keep Bus Master cleared, and abort before starting firmware.
@@ -6066,6 +6044,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         session.booting = false;
         match boot_res {
             Ok(_seq_cmds) => {
+                if pci_is_suspend_dma_revoked(pci) {
+                    session.hs_unquiesced = true;
+                    session.boot_cancelled = true;
+                    session.active = false;
+                    session.teardown_inner(false);
+                    return Err(-5);
+                }
                 let non_wpr = if session.abi == GspAbiVersion::R620
                     && session
                         .static_info_620
@@ -6178,8 +6163,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 }
             }
             Err(boot_err) => {
-                if boot_err.unquiesced {
+                if boot_err.unquiesced || pci_is_suspend_dma_revoked(pci) {
                     session.hs_unquiesced = true;
+                    if pci_is_suspend_dma_revoked(pci) {
+                        session.boot_cancelled = true;
+                    }
                 }
                 session.active = false;
                 session.teardown_inner(false);
@@ -6232,8 +6220,7 @@ pub(crate) fn test_clear_sessions() {
     for s in pool.sessions.iter_mut() {
         *s = LiveGspSession::empty();
     }
-    pool.suspend_lost_gpus = [None; MAX_SUSPEND_LOST_GPUS];
-    pool.suspend_lost_overflow = false;
+    TEST_REVOKED_PCI.lock().unwrap().clear();
     #[cfg(not(nv_rs_edu_guest))]
     {
         for r in pool.ga10x_claims.iter_mut() {
@@ -7698,7 +7685,7 @@ mod tests {
             assert!(s.dma_retained);
             assert!(s.hs_unquiesced);
             assert_eq!(s.gpu_id, GPU_A);
-            assert_eq!(pool.claim_boot_slot(GPU_A).err(), Some(-16));
+            assert_eq!(pool.claim_boot_slot(ptr::null_mut(), GPU_A).err(), Some(-16));
         }
         assert!(gpu_has_dma_retained(GPU_A));
         assert!(any_dma_retained_session());
@@ -8556,7 +8543,7 @@ mod tests {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
             assert_eq!(
-                pool.classify_gpu_for_boot(GPU_A, 9, true, true).0,
+                pool.classify_gpu_for_boot(ptr::null_mut(), GPU_A, 9, true, true).0,
                 ExistingSessionAction::Busy
             );
         }
@@ -8575,11 +8562,11 @@ mod tests {
             assert!(r.owned);
             assert!(!r.booting);
             assert_eq!(
-                pool.classify_gpu_for_boot(GPU_A, 9, true, true).0,
+                pool.classify_gpu_for_boot(ptr::null_mut(), GPU_A, 9, true, true).0,
                 ExistingSessionAction::RouteToGa10x
             );
             assert_eq!(
-                pool.classify_gpu_for_boot(GPU_A, 9, true, false).0,
+                pool.classify_gpu_for_boot(ptr::null_mut(), GPU_A, 9, true, false).0,
                 ExistingSessionAction::Busy
             );
         }
@@ -11219,7 +11206,9 @@ mod tests {
         //    `enable_bus_master`, retains permanent DMA quarantine across `BootSlotClaim` drop,
         //    and never publishes readiness (`verify_adoptable_active_session` fails with `-EIO`).
         {
-            let claim = BootSlotClaim::acquire(GPU_A).expect("claim native boot slot");
+            let claim =
+                BootSlotClaim::acquire_for_pci(fake_pci, GPU_A).expect("claim native boot slot");
+            test_revoke_pci_for_suspend(fake_pci);
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
             assert_eq!(
                 nv_rs_gpu_pm_quarantine_state(GPU_A),
@@ -11232,7 +11221,7 @@ mod tests {
                 assert!(pool.sessions[claim.slot].boot_cancelled);
                 assert!(pool.sessions[claim.slot].hs_unquiesced);
                 assert!(pool.sessions[claim.slot].dma_retained);
-                assert!(!pool.is_boot_claim_active(claim.slot, GPU_A));
+                assert!(!pool.is_boot_claim_active(claim.slot, GPU_A, fake_pci));
                 pool.verify_and_enable_boot_bus_master(claim.slot, GPU_A, fake_pci, |_| {
                     bm_enable_called = true;
                     0
@@ -11260,7 +11249,8 @@ mod tests {
         //    so the worker retains DMA and aborts before starting firmware.
         test_clear_sessions();
         {
-            let claim = BootSlotClaim::acquire(GPU_A).expect("claim native boot slot");
+            let claim =
+                BootSlotClaim::acquire_for_pci(fake_pci, GPU_A).expect("claim native boot slot");
             let mut bm_enable_calls = 0u32;
             let bm_res = {
                 let _guard = GspSessionsGuard::acquire();
@@ -11278,14 +11268,15 @@ mod tests {
             {
                 let _guard = GspSessionsGuard::acquire();
                 let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-                assert!(pool.is_boot_claim_active(claim.slot, GPU_A));
+                assert!(pool.is_boot_claim_active(claim.slot, GPU_A, fake_pci));
+                test_revoke_pci_for_suspend(fake_pci);
                 assert!(pool.mark_suspend_teardown_skipped_with(GPU_A, |p| {
                     assert_eq!(p, fake_pci);
                     bm_clear_calls += 1;
                     0
                 }));
                 assert_eq!(bm_clear_calls, 1);
-                assert!(!pool.is_boot_claim_active(claim.slot, GPU_A));
+                assert!(!pool.is_boot_claim_active(claim.slot, GPU_A, fake_pci));
                 assert!(pool.sessions[claim.slot].boot_cancelled);
                 assert!(pool.sessions[claim.slot].hs_unquiesced);
                 assert!(pool.sessions[claim.slot].dma_retained);
@@ -11307,7 +11298,8 @@ mod tests {
         // 3. Control: uncancelled boot reservation passes both Bus Master enable and pre-fw checks.
         test_clear_sessions();
         {
-            let claim = BootSlotClaim::acquire(GPU_A).expect("claim native boot slot");
+            let claim =
+                BootSlotClaim::acquire_for_pci(fake_pci, GPU_A).expect("claim native boot slot");
             let mut bm_enable_calls = 0u32;
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
@@ -11319,7 +11311,7 @@ mod tests {
                 Ok(())
             );
             assert_eq!(bm_enable_calls, 1);
-            assert!(pool.is_boot_claim_active(claim.slot, GPU_A));
+            assert!(pool.is_boot_claim_active(claim.slot, GPU_A, fake_pci));
             drop(_guard);
             drop(claim);
         }
@@ -11338,77 +11330,264 @@ mod tests {
         crate::ga10x::test_clear_slots();
         const GPU_A: u32 = 0x002e_0000;
         const GPU_B: u32 = 0x002f_0000;
-        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_2000);
+        let fake_pci_a = core::ptr::without_provenance_mut::<c_void>(0x4000_2000);
+        let fake_pci_b = core::ptr::without_provenance_mut::<c_void>(0x4000_3000);
+        let fake_pci_reprobed = core::ptr::without_provenance_mut::<c_void>(0x4000_4000);
 
-        // 1. Mark `GPU_A` lost during PM suspend when NO slot exists yet (simulating a
-        //    first-open that passed precheck and is still loading firmware from disk).
+        // 1. Revoke `fake_pci_a` during lost-device PM suspend when NO slot exists yet
+        //    (simulating a first-open that passed precheck and is still loading firmware).
+        test_revoke_pci_for_suspend(fake_pci_a);
         nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
-        assert!(nv_rs_gpu_pm_is_suspend_lost(GPU_A));
-        assert!(!nv_rs_gpu_pm_is_suspend_lost(GPU_B));
+        assert!(pci_is_suspend_dma_revoked(fake_pci_a));
+        assert!(!pci_is_suspend_dma_revoked(fake_pci_b));
         // No DMA was leaked because no slot existed yet.
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(GPU_A),
             PmQuarantineState::None as u32
         );
 
-        // 2. Late native and GA10x boot claims for `GPU_A` MUST fail closed with `-EIO`
+        // 2. Late native and GA10x boot claims on `fake_pci_a` MUST fail closed with `-EIO`
         //    without claiming a slot, enabling Bus Master, or starting firmware.
-        assert!(BootSlotClaim::acquire(GPU_A).is_err_and(|e| e == -5));
+        assert!(BootSlotClaim::acquire_for_pci(fake_pci_a, GPU_A).is_err_and(|e| e == -5));
         #[cfg(not(nv_rs_edu_guest))]
-        assert!(Ga10xFallbackClaim::acquire(GPU_A).is_err_and(|e| e == -5));
+        assert!(Ga10xFallbackClaim::acquire_for_pci(fake_pci_a, GPU_A).is_err_and(|e| e == -5));
         {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
             assert!(!pool.has_occupied_slot(GPU_A));
             assert_eq!(
-                pool.classify_gpu_for_boot(GPU_A, 9, true, true).0,
+                pool.classify_gpu_for_boot(fake_pci_a, GPU_A, 9, true, true)
+                    .0,
                 ExistingSessionAction::Busy
             );
         }
 
-        // Unrelated `GPU_B` is unaffected and can still claim a boot slot.
+        // Unrelated `GPU_B` (`fake_pci_b`) and a freshly re-probed PCI lease
+        // (`fake_pci_reprobed`) are never blocked even if >32 distinct PCI leases are revoked.
+        for i in 0..40usize {
+            let revoked_other =
+                core::ptr::without_provenance_mut::<c_void>(0x5000_0000 + i * 0x1000);
+            test_revoke_pci_for_suspend(revoked_other);
+        }
         {
-            let claim_b = BootSlotClaim::acquire(GPU_B).expect("unrelated GPU claim succeeds");
+            let claim_b = BootSlotClaim::acquire_for_pci(fake_pci_b, GPU_B)
+                .expect("unrelated GPU claim succeeds without overflow latch");
             drop(claim_b);
         }
-
-        // 3. Verified PM resume clears the lost-device mark (since no permanent DMA
-        //    quarantine exists), re-enabling clean boot claims for `GPU_A`.
-        nv_rs_gpu_pm_clear_suspend_lost(GPU_A);
-        assert!(!nv_rs_gpu_pm_is_suspend_lost(GPU_A));
         {
-            let claim_a = BootSlotClaim::acquire(GPU_A).expect("claim succeeds after resume clear");
+            let claim_reprobe = BootSlotClaim::acquire_for_pci(fake_pci_reprobed, GPU_A)
+                .expect("fresh PCI lease after removal/re-probe is not blocked");
+            drop(claim_reprobe);
+        }
+
+        // 3. Verified PM resume clears the PCI lease's revocation mark (when no permanent DMA
+        //    quarantine exists), re-enabling clean boot claims for `fake_pci_a`.
+        test_clear_pci_suspend_revoked(fake_pci_a);
+        assert!(!pci_is_suspend_dma_revoked(fake_pci_a));
+        {
+            let claim_a = BootSlotClaim::acquire_for_pci(fake_pci_a, GPU_A)
+                .expect("claim succeeds after resume clear");
             let mut bm_calls = 0u32;
             {
                 let _guard = GspSessionsGuard::acquire();
                 let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
                 assert_eq!(
-                    pool.verify_and_enable_boot_bus_master(claim_a.slot, GPU_A, fake_pci, |_| {
+                    pool.verify_and_enable_boot_bus_master(claim_a.slot, GPU_A, fake_pci_a, |_| {
                         bm_calls += 1;
                         0
                     }),
                     Ok(())
                 );
-                assert!(pool.is_boot_claim_active(claim_a.slot, GPU_A));
+                assert!(pool.is_boot_claim_active(claim_a.slot, GPU_A, fake_pci_a));
             }
             assert_eq!(bm_calls, 1);
             drop(claim_a);
         }
 
-        // 4. When a slot IS occupied during lost-device suspend (permanent DMA quarantine),
-        //    `nv_rs_gpu_pm_clear_suspend_lost` refuses to clear the lost mark.
+        // 4. When a slot IS occupied during lost-device suspend, permanent DMA quarantine
+        //    stays in the session slot even across PCI removal/re-probe (fresh PCI lease).
         {
-            let claim_q = BootSlotClaim::acquire(GPU_A).expect("claim before lost suspend");
+            let claim_q = BootSlotClaim::acquire_for_pci(fake_pci_a, GPU_A)
+                .expect("claim before lost suspend");
+            test_revoke_pci_for_suspend(fake_pci_a);
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
-            nv_rs_gpu_pm_clear_suspend_lost(GPU_A);
-            assert!(nv_rs_gpu_pm_is_suspend_lost(GPU_A));
             assert_eq!(
                 nv_rs_gpu_pm_quarantine_state(GPU_A),
                 PmQuarantineState::PermanentDmaQuarantined as u32
             );
             drop(claim_q);
         }
+        assert!(BootSlotClaim::acquire_for_pci(fake_pci_reprobed, GPU_A).is_err_and(|e| e == -16));
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::PermanentDmaQuarantined as u32
+        );
 
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn native_boot_revocation_after_bus_master_stops_before_falcon_dma() {
+        use super::gsp_boot_ga102::{RevocationCheckedBus, RevocationCheckedRegisters};
+        use nv_rs_core::gpu::gsp_hs_falcon::{
+            execute_hs_falcon_ga102, flcn_off, FalconRegs, HsFalconExecError, HsFalconExecParams,
+        };
+
+        struct MockRevocationBus {
+            pci: *mut c_void,
+            regs: FalconRegs,
+            revoke_before_dmatrfcmd: bool,
+            dmatrfcmd_writes: u32,
+            cpuctl_start_writes: u32,
+            fbif_ctl: u32,
+            transcfg: u32,
+        }
+
+        impl RevocationCheckedBus for MockRevocationBus {
+            fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+                if offset == self.regs.reg_base + flcn_off::DMACTL {
+                    Ok(0)
+                } else if offset == self.regs.reg_base + flcn_off::DMATRFCMD {
+                    Ok(flcn_off::DMATRFCMD_IDLE)
+                } else if offset == self.regs.reg_base + flcn_off::CPUCTL {
+                    Ok(flcn_off::CPUCTL_HALTED)
+                } else if offset == self.regs.fbif_base + flcn_off::FBIF_CTL {
+                    Ok(self.fbif_ctl)
+                } else if offset == self.regs.fbif_base + flcn_off::FBIF_TRANSCFG0 {
+                    Ok(self.transcfg)
+                } else {
+                    Ok(0)
+                }
+            }
+
+            fn write_reg_unless_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+                // Simulate suspend calling `nv_rs_pci_revoke_bus_master_for_suspend(lease)`
+                // right before the first Falcon DMA transfer trigger (`DMATRFCMD`).
+                if self.revoke_before_dmatrfcmd
+                    && offset == self.regs.reg_base + flcn_off::DMATRFCMD
+                {
+                    test_revoke_pci_for_suspend(self.pci);
+                }
+                if pci_is_suspend_dma_revoked(self.pci) {
+                    return Err(-5);
+                }
+                if offset == self.regs.reg_base + flcn_off::DMATRFCMD {
+                    self.dmatrfcmd_writes += 1;
+                } else if (offset == self.regs.reg_base + flcn_off::CPUCTL
+                    || offset == self.regs.reg_base + flcn_off::CPUCTL_ALIAS)
+                    && value == flcn_off::CPUCTL_STARTCPU
+                {
+                    self.cpuctl_start_writes += 1;
+                } else if offset == self.regs.fbif_base + flcn_off::FBIF_CTL {
+                    self.fbif_ctl = value;
+                } else if offset == self.regs.fbif_base + flcn_off::FBIF_TRANSCFG0 {
+                    self.transcfg = value;
+                }
+                Ok(())
+            }
+
+            fn is_suspend_revoked(&self) -> bool {
+                pci_is_suspend_dma_revoked(self.pci)
+            }
+        }
+
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0030_0000;
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_6000);
+        let sec2 = FalconRegs::GA102_SEC2;
+        let params = HsFalconExecParams {
+            image_dma: 0x1000_0000,
+            imem_off: 0,
+            imem_size: 0x100,
+            imem_pa: 0,
+            imem_va: 0,
+            dmem_off: 0x100,
+            dmem_size: 0x100,
+            dmem_pa: 0,
+            dmem_va: u32::MAX,
+            pkc_data_offset: 0,
+            engine_id_mask: 1,
+            ucode_id: 1,
+            mailbox0_in: 0,
+            mailbox1_in: 0,
+            max_poll_iters: 16,
+        };
+
+        // 1. Revocation races AFTER `verify_and_enable_boot_bus_master` and right BEFORE
+        //    Falcon DMA (`DMATRFCMD`): interlocked write rejects with `-EIO`, zero Falcon DMA
+        //    or CPU-start writes reach hardware, and boot aborts immediately without polling.
+        {
+            let claim =
+                BootSlotClaim::acquire_for_pci(fake_pci, GPU_A).expect("claim native boot slot");
+            {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                assert_eq!(
+                    pool.verify_and_enable_boot_bus_master(claim.slot, GPU_A, fake_pci, |_| 0),
+                    Ok(())
+                );
+                assert!(pool.is_boot_claim_active(claim.slot, GPU_A, fake_pci));
+            }
+            let mut bus = MockRevocationBus {
+                pci: fake_pci,
+                regs: sec2,
+                revoke_before_dmatrfcmd: true,
+                dmatrfcmd_writes: 0,
+                cpuctl_start_writes: 0,
+                fbif_ctl: 0,
+                transcfg: 0,
+            };
+            let mut checked = RevocationCheckedRegisters::new(&mut bus);
+            let mut delays_after_revoke = 0u32;
+            let res = execute_hs_falcon_ga102(&mut checked, sec2, &params, |_| {
+                if pci_is_suspend_dma_revoked(fake_pci) {
+                    delays_after_revoke += 1;
+                }
+            });
+            assert!(matches!(res, Err(HsFalconExecError::Unquiesced { .. })));
+            assert!(checked.revoked);
+            assert_eq!(delays_after_revoke, 0);
+            assert_eq!(bus.dmatrfcmd_writes, 0);
+            assert_eq!(bus.cpuctl_start_writes, 0);
+            {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+                assert!(!pool.is_boot_claim_active(claim.slot, GPU_A, fake_pci));
+            }
+            drop(claim);
+        }
+
+        // 2. Control: without revocation, Falcon DMA and CPU start succeed cleanly.
+        test_clear_sessions();
+        {
+            let claim =
+                BootSlotClaim::acquire_for_pci(fake_pci, GPU_A).expect("claim native boot slot");
+            {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                assert_eq!(
+                    pool.verify_and_enable_boot_bus_master(claim.slot, GPU_A, fake_pci, |_| 0),
+                    Ok(())
+                );
+            }
+            let mut bus = MockRevocationBus {
+                pci: fake_pci,
+                regs: sec2,
+                revoke_before_dmatrfcmd: false,
+                dmatrfcmd_writes: 0,
+                cpuctl_start_writes: 0,
+                fbif_ctl: 0,
+                transcfg: 0,
+            };
+            let mut checked = RevocationCheckedRegisters::new(&mut bus);
+            let res = execute_hs_falcon_ga102(&mut checked, sec2, &params, |_| {});
+            assert!(res.is_ok());
+            assert!(!checked.revoked);
+            assert_eq!(bus.dmatrfcmd_writes, 2); // 1 IMEM block + 1 DMEM block
+            assert_eq!(bus.cpuctl_start_writes, 1);
+            drop(claim);
+        }
         test_clear_sessions();
     }
 }

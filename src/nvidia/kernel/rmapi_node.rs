@@ -3120,7 +3120,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             crate::ga10x::end(gpu_id);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
-        crate::gsp_bringup::nv_rs_gpu_pm_clear_suspend_lost(gpu_id);
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);

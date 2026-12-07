@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar0_info(
@@ -811,6 +812,9 @@ impl LockedGpuRegisters {
     pub fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
         self.registers.write(offset, value)
     }
+    pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.registers.write_unless_suspend_revoked(offset, value)
+    }
 }
 impl Drop for LockedGpuRegisters {
     fn drop(&mut self) {
@@ -856,6 +860,16 @@ impl GpuRegisters {
         }
         let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
         match unsafe { nv_rs_pci_write32(pci, u64::from(offset), value) } {
+            0 => Ok(()),
+            error => Err(error),
+        }
+    }
+    pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if self.gpu.removed() {
+            return Err(-19);
+        }
+        let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
+        match unsafe { nv_rs_pci_write32_unless_suspend_revoked(pci, u64::from(offset), value) } {
             0 => Ok(()),
             error => Err(error),
         }

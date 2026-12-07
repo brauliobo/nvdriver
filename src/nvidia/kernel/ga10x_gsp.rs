@@ -29,8 +29,8 @@ use nv_rs_core::gpu::gsp_sequencer::Command;
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
-    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -100,6 +100,46 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
         if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(())
+    }
+}
+
+/// Process-context `RegisterIo` adapter whose `write32` uses
+/// `nv_rs_pci_write32_unless_suspend_revoked` so firmware launch doorbells
+/// (such as GB20x FSP `QUEUE_HEAD` or GH100/GB10x FMC bootstrap) are serialized
+/// under `nv_rs_pci->access` against `nv_rs_pci_revoke_bus_master_for_suspend`.
+struct RevocationCheckedPciRegIo {
+    pci: *mut c_void,
+    last_err: i32,
+}
+
+impl RevocationCheckedPciRegIo {
+    fn new(pci: *mut c_void) -> Self {
+        Self { pci, last_err: 0 }
+    }
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedPciRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+            self.last_err = EIO;
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        let mut v = 0u32;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.pci, u64::from(offset), &mut v) };
+        if rc != 0 {
+            self.last_err = rc;
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(v)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        let rc =
+            unsafe { nv_rs_pci_write32_unless_suspend_revoked(self.pci, u64::from(offset), value) };
+        if rc != 0 {
+            self.last_err = rc;
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(())
@@ -534,7 +574,7 @@ impl Ga10xGsp {
     #[inline(never)]
     fn is_boot_cancelled(&self) -> bool {
         !crate::ga10x::is_boot_slot_live(self.gpu_id)
-            || unsafe { nv_rs_pci_is_suspend_dma_revoked(self.pci) }
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci)
     }
 
     fn note(&self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
@@ -2695,8 +2735,21 @@ impl Ga10xGsp {
             self.fsp_dump(b"FSP: message queue busy\0", 0, 0);
             return Err(ETIMEDOUT);
         }
+        if self.is_boot_cancelled() {
+            return Err(EIO);
+        }
+        // Serialize the FSP launch message (and final `QUEUE_HEAD` doorbell write) with
+        // suspend Bus Master revocation under `nv_rs_pci->access` while keeping firmware
+        // loading and readiness/send-space polling outside that interlock.
+        let mut launch_io = RevocationCheckedPciRegIo::new(self.pci);
+        if fsp::send(&mut launch_io, packet.get()).is_err() {
+            return Err(if launch_io.last_err != 0 {
+                launch_io.last_err
+            } else {
+                EINVAL
+            });
+        }
         self.frts_started = true;
-        fsp::send(&mut io, packet.get()).map_err(|_| EINVAL)?;
         let mut reply = Ok(None);
         poll_sleep(5_000_000, || {
             reply = fsp::take_reply(&mut io);
@@ -2971,7 +3024,17 @@ impl Ga10xGsp {
                 os_version: 0,
                 cc_scratch_val: 0,
             };
-            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args).map_err(|_| EIO)?;
+            if self.is_boot_cancelled() {
+                return Err(EIO);
+            }
+            let mut launch_io = RevocationCheckedPciRegIo::new(self.pci);
+            if nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut launch_io, &args).is_err() {
+                return Err(if launch_io.last_err != 0 {
+                    launch_io.last_err
+                } else {
+                    EIO
+                });
+            }
             let mut fmc_ok = false;
             let fmc_end = now_ns() + 5_000_000_000;
             loop {
@@ -3471,7 +3534,7 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 /// remains unrestored.
 pub(crate) fn boot(pci: *mut c_void, gpu_id: u32) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
     if !crate::ga10x::is_boot_slot_live(gpu_id)
-        || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
+        || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci)
     {
         return Err((EIO, false, 0));
     }
@@ -3542,13 +3605,18 @@ pub(crate) fn boot(pci: *mut c_void, gpu_id: u32) -> Result<Heap<Ga10xGsp>, (i32
                     0,
                 );
                 if enabled {
-                    g.bus_master = true;
-                    let fini = g.fini();
-                    let dma_leaked = !fini.dma_closed;
-                    if dma_leaked {
-                        let _ = h.into_raw();
+                    // `init()` has not run yet (`fw_family` is still `Null` and no firmware was
+                    // launched), so disable Bus Master directly instead of invoking `fini()`.
+                    let bm_rc = unsafe { nv_rs_pci_bus_master(pci, false) };
+                    if bm_rc == 0 {
+                        g.bus_master = false;
+                        let _ = g.dma.close_in_place();
+                        g.dma_open = false;
+                        return Err((rc, false, 0));
                     }
-                    return Err((rc, dma_leaked, fini.pending_hbm_baseline));
+                    g.bus_master = true;
+                    let _ = h.into_raw();
+                    return Err((rc, true, 0));
                 }
                 let _ = g.dma.close_in_place();
                 g.dma_open = false;
