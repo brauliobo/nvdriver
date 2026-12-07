@@ -31,6 +31,7 @@ extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
+extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_reset_required(const void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_engine_quiescence_confirmed(u32 gpu_id);
@@ -693,6 +694,41 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
     .runtime_suspend = nv_rs_pmops_runtime_suspend,
     .runtime_resume  = nv_rs_pmops_runtime_resume,
 };
+
+/* Reconcile Linux runtime-PM state after clean PCIe AER recovery so any
+ * dev->power.runtime_error latched by a deferred/aborted RTD3 runtime_resume
+ * (-EBUSY or -EIO) is cleared and subsequent pm_runtime_resume_and_get() calls
+ * in nv_rs_pci_power_get() do not fail with -EINVAL.
+ *
+ * Match Linux runtime-PM status to both PCI power state and Rust PmState: if
+ * PCI is not in D0 or Rust still has PM_FLAG_RUNTIME_SUSPENDED set (e.g.,
+ * runtime_resume bailed out with -EBUSY before calling
+ * nv_rs_gpu_pm_runtime_resume()), set RPM_SUSPENDED so the next power_get
+ * invokes nv_rs_pmops_runtime_resume() to transition Rust PmState cleanly. */
+static void nv_rs_pci_reconcile_runtime_pm_after_aer(struct pci_dev *pdev,
+                                                     const void *gpu)
+{
+    bool rust_runtime_suspended = gpu && nv_rs_gpu_pm_is_runtime_suspended(gpu);
+    int rpm_err;
+
+    pm_runtime_disable(&pdev->dev);
+    if (pdev->current_state != PCI_D0 || rust_runtime_suspended)
+        rpm_err = pm_runtime_set_suspended(&pdev->dev);
+    else
+        rpm_err = pm_runtime_set_active(&pdev->dev);
+    pm_runtime_enable(&pdev->dev);
+    if (rpm_err)
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: failed to reconcile runtime-PM state after AER recovery (%d)\n",
+                 rpm_err);
+}
+#else
+static inline void nv_rs_pci_reconcile_runtime_pm_after_aer(struct pci_dev *pdev,
+                                                            const void *gpu)
+{
+    (void)pdev;
+    (void)gpu;
+}
 #endif /* CONFIG_PM */
 
 /* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): keep Bus
@@ -745,9 +781,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-#ifdef CONFIG_PM
-    bool clear_rpm_error = false;
-#endif
+    void *gpu = NULL;
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     /* All driver pci_save_state() snapshots are captured via
@@ -759,12 +793,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     pci_restore_state(pdev);
     pci_clear_master(pdev);
     if (owner) {
-        void *gpu = nv_rs_gpu_owner_state(owner);
         struct nv_rs_pci *lease;
         bool hw_reset_verified;
         int stop_err = 0;
         u32 gpu_id;
 
+        gpu = nv_rs_gpu_owner_state(owner);
         if (!nv_rs_gpu_owner_runtime_stop_bounded_status(owner, 10000, &stop_err)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: runtime worker still active after AER slot reset; disconnecting device\n");
@@ -809,9 +843,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             if (gpu)
                 nv_rs_gpu_pm_clear_reset_required(gpu);
             nv_rs_gpu_owner_aer_clear_stop_failed(owner);
-#ifdef CONFIG_PM
-            clear_rpm_error = true;
-#endif
         } else {
             bool stop_failed = nv_rs_gpu_owner_aer_stop_failed(owner);
             bool engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id);
@@ -831,30 +862,15 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         }
         nv_rs_pci_put(lease);
     }
+    /* Reconcile runtime-PM state before saving config space and enabling Bus
+     * Master so pm_runtime_disable() drains any pre-AER in-flight RTD3 resume
+     * (which may clear Bus Master and return -EBUSY) and clears runtime_error
+     * on both verified-reset and confirmed no-reset recovery paths. */
+    nv_rs_pci_reconcile_runtime_pm_after_aer(pdev, gpu);
     /* Refresh saved PCI config space while Bus Master is still disabled so
      * any future AER slot_reset or PM resume snapshot keeps MASTER == 0. */
     nv_rs_pci_save_state_no_master(pdev);
     pci_set_master(pdev);
-#ifdef CONFIG_PM
-    if (clear_rpm_error) {
-        int rpm_err;
-        /* Clear any dev->power.runtime_error latched by an earlier failed RTD3
-         * runtime_resume so subsequent pm_runtime_resume_and_get() calls in
-         * nv_rs_pci_power_get() do not keep failing with -EINVAL after a
-         * verified hardware reset. Match runtime-PM status to the device's
-         * actual post-reset PCI power state. */
-        pm_runtime_disable(&pdev->dev);
-        if (pdev->current_state == PCI_D0)
-            rpm_err = pm_runtime_set_active(&pdev->dev);
-        else
-            rpm_err = pm_runtime_set_suspended(&pdev->dev);
-        pm_runtime_enable(&pdev->dev);
-        if (rpm_err)
-            dev_warn(&pdev->dev,
-                     "nvidia_rs: failed to clear runtime-PM error state after AER reset (%d)\n",
-                     rpm_err);
-    }
-#endif
     return PCI_ERS_RESULT_RECOVERED;
 }
 
@@ -896,6 +912,11 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
             return;
         }
         nv_rs_gpu_owner_aer_cleanup(owner);
+        /* Reconcile runtime-PM state AFTER clearing aer_recovering so any
+         * concurrent RTD3 runtime_resume that hit -EBUSY between slot_reset
+         * and resume drains under pm_runtime_disable() and leaves runtime_error
+         * cleared for subsequent nv_rs_pci_power_get() calls. */
+        nv_rs_pci_reconcile_runtime_pm_after_aer(pdev, gpu);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }

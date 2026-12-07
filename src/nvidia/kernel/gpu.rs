@@ -1672,6 +1672,19 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_is_suspended(storage: *const KernelGpu) ->
     }
 }
 
+/// Query whether the GPU is currently in RTD3 runtime suspend.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_is_runtime_suspended(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).is_runtime_suspended()
+    }
+}
+
 /// Query whether `PM_FLAG_RESET_REQUIRED` is latched on the GPU.
 /// # Safety
 /// `storage` is a live `KernelGpu` or null.
