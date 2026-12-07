@@ -355,10 +355,18 @@ pub struct CreatedPtLink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JournaledPte {
     pte_addr: u64,
+    va: u64,
     prev: u64,
     /// Index of the newly created 4 KiB leaf link in `created_links` owning `pte_addr`,
     /// or `NO_CREATED_LINK` when the leaf table pre-existed this transaction.
     created_leaf_idx: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FailedPteRestore {
+    pdb: u64,
+    va: u64,
+    pte_addr: u64,
 }
 
 /// Tracks the most recently visited `(table_phys, created_link_idx)` at PDE2, PDE1, and PDE0
@@ -670,6 +678,7 @@ pub struct LiveEngine {
     /// (or after a verified hardware reset).
     pub pending_unmap_invalidation: bool,
     pub pending_unmap_invalidation_pdb: u64,
+    failed_pte_restores: KernelVec<FailedPteRestore>,
     /// True when `deactivate()` could not drain `unresolved_pt_detaches` (or left an active
     /// prepared-map journal un-aborted or an unconfirmed explicit-PDB unmap invalidation).
     /// Retained across deactivation so the runtime owner can inspect teardown status and so
@@ -759,6 +768,7 @@ impl LiveEngine {
             prepared_map_links: KernelVec::new(),
             pending_unmap_invalidation: false,
             pending_unmap_invalidation_pdb: 0,
+            failed_pte_restores: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
         }
     }
@@ -815,6 +825,7 @@ impl LiveEngine {
         self.prepared_map_pdb = 0;
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
+        self.failed_pte_restores.clear_and_free();
         self.pt_quiescence_unconfirmed = false;
         self.used_runlists = 0;
         self.gr_ctx_vram = 0;
@@ -864,6 +875,7 @@ impl LiveEngine {
         self.prepared_map_pdb = 0;
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
+        self.failed_pte_restores.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -1800,8 +1812,8 @@ impl LiveEngine {
                 }
             }
         }
-        let retired =
-            all_cleared && self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        let invalidated = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+        let retired = all_cleared && invalidated;
         if retired {
             let mut need_4k = 0usize;
             let mut need_8k = 0usize;
@@ -1839,6 +1851,7 @@ impl LiveEngine {
                         );
                     }
                 }
+                self.on_full_invalidation_confirmed();
                 return;
             }
         }
@@ -1857,6 +1870,9 @@ impl LiveEngine {
                 link.detach_started,
                 true,
             );
+        }
+        if invalidated {
+            self.on_full_invalidation_confirmed();
         }
     }
 
@@ -1939,6 +1955,14 @@ impl LiveEngine {
                     };
                     let expected = ((entry.child_phys >> 12) << 8) | 2;
                     if existing == expected {
+                        if !allow_sparse_teardown
+                            && self.table_has_failed_pte_restore(
+                                target_pde3, entry.child_phys, entry.child_bytes,
+                            )
+                        {
+                            let _ = remaining.0.push(entry);
+                            continue;
+                        }
                         let table_reclaimable = if allow_sparse_teardown
                             && entry.sparse_adopted
                             && entry.child_bytes == 0x1000
@@ -2010,6 +2034,12 @@ impl LiveEngine {
                 && self.flush_tlb_checked(target_pde3).is_ok();
             if can_reclaim {
                 for &entry in ready.0.as_slice() {
+                    if allow_sparse_teardown {
+                        let range = entry.child_phys..entry.child_phys + entry.child_bytes;
+                        self.failed_pte_restores.retain(|restore| {
+                            restore.pdb != target_pde3 || !range.contains(&restore.pte_addr)
+                        });
+                    }
                     if !self.return_pt_to_free_pool(entry.child_phys, entry.child_bytes) {
                         let _ = remaining.0.push(entry);
                     }
@@ -2280,20 +2310,19 @@ impl LiveEngine {
         restore_sparse: bool,
     ) {
         Self::mark_retained_created_links(old_ptes, created_links, restore_sparse);
-        self.rollback_old_ptes(pde3, old_ptes, restore_sparse);
+        let restore_failed = self.rollback_old_ptes(pde3, old_ptes, restore_sparse);
         // Keep every branch that rollback populated (e.g. restored `SPARSE_PTE` and its
         // ancestors), and retire only untouched newly created links once rollback invalidation
-        // is confirmed. When rollback invalidation is unconfirmed, hand non-retained links
-        // in child-first order to pre-reserved `unresolved_pt_detaches` so subsequent unmap
-        // and retry can reclaim empty tables once translations are retired.
+        // is confirmed. On an unconfirmed rollback, queue the non-retained links and any
+        // retained links with failed PTE restores so teardown can verify them before detaching.
         if !self.last_map_unconfirmed {
             self.retire_created_pt_links(pde3, created_links);
         } else {
             while let Some(link) = created_links.pop() {
-                if link.retain {
+                if link.retain && !restore_failed {
                     continue;
                 }
-                self.record_unresolved_pt_detach(
+                self.record_unresolved_pt_detach_with_sparse(
                     pde3,
                     link.parent_entry_phys,
                     link.child_phys,
@@ -2301,9 +2330,18 @@ impl LiveEngine {
                     false,
                     false,
                     false,
+                    restore_sparse && link.retain && link.is_leaf,
+                    false,
                 );
             }
         }
+    }
+
+    fn table_has_failed_pte_restore(&self, pdb: u64, child: u64, bytes: u64) -> bool {
+        self.failed_pte_restores
+            .as_slice()
+            .iter()
+            .any(|restore| restore.pdb == pdb && (child..child + bytes).contains(&restore.pte_addr))
     }
 
     #[inline(never)]
@@ -2312,9 +2350,9 @@ impl LiveEngine {
         pde3: u64,
         old_ptes: &mut KernelVec<JournaledPte>,
         restore_sparse: bool,
-    ) {
+    ) -> bool {
         if old_ptes.is_empty() {
-            return;
+            return false;
         }
         self.last_map_touched_ptes = true;
         let mut restore_ok = true;
@@ -2325,14 +2363,15 @@ impl LiveEngine {
             } else {
                 entry.prev
             };
-            let wrote_or_may = match self.pramin_write64_checked(entry.pte_addr, restore_val) {
-                Ok(()) => true,
-                Err((_, may_have_stored)) => {
-                    restore_ok = false;
-                    may_have_stored
-                }
-            };
-            if wrote_or_may && restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
+            if self.pramin_write64_checked(entry.pte_addr, restore_val).is_err() {
+                restore_ok = false;
+                let _ = self.failed_pte_restores.push(FailedPteRestore {
+                    pdb: pde3,
+                    va: entry.va,
+                    pte_addr: entry.pte_addr,
+                });
+            }
+            if restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
                 let leaf_phys = entry.pte_addr & !0xfff;
                 if leaf_phys != last_sparse_leaf {
                     self.mark_sparse_adopt_pending_by_leaf(pde3, leaf_phys);
@@ -2356,6 +2395,7 @@ impl LiveEngine {
         if !restore_ok || !inv_ok {
             self.last_map_unconfirmed = true;
         }
+        !restore_ok
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in `pde3`
@@ -2433,7 +2473,12 @@ impl LiveEngine {
         // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
         // page-table tree so journal OOM never leaves newly published intermediate tables behind.
         let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
-        if !old_ptes.0.reserve_total(pages_usize) {
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+            return status::NO_MEMORY;
+        };
+        if !old_ptes.0.reserve_total(pages_usize)
+            || !self.failed_pte_restores.reserve_total(restore_capacity)
+        {
             return status::NO_MEMORY;
         }
         // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs so an
@@ -2515,6 +2560,7 @@ impl LiveEngine {
                     // been stored; a failure before any store preserves an existing exact remap.
                     if may_have_stored {
                         let _ = old_ptes.0.push(JournaledPte {
+                            va: va + i * 0x1000,
                             pte_addr,
                             prev,
                             created_leaf_idx,
@@ -2529,6 +2575,7 @@ impl LiveEngine {
                     return st;
                 }
                 let _ = old_ptes.0.push(JournaledPte {
+                    va: va + i * 0x1000,
                     pte_addr,
                     prev,
                     created_leaf_idx,
@@ -2953,6 +3000,8 @@ impl LiveEngine {
         }
         // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
         self.on_full_invalidation_confirmed();
+        self.failed_pte_restores
+            .retain(|restore| restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va));
         let mut reclaim_failed = false;
         let empty_count = empty_tables.0.as_slice().len();
         if empty_count > 0 {
@@ -3083,11 +3132,11 @@ impl LiveEngine {
                 continue;
             }
             if link.deferred_by_child
+                || (link.is_leaf
+                    && self.table_has_failed_pte_restore(pde3, link.child_phys, link.child_bytes))
                 || self.table_has_quarantined_child(link.child_phys, link.child_bytes)
             {
-                // Retained right now ONLY because a child is quarantined: queue this ancestor
-                // for retry so once pending children resolve, retry scans it for all-zeros
-                // before detaching/reclaiming (keeping populated or sparse branches linked).
+                // Queue failed restores and their ancestors for a fresh teardown scan.
                 self.record_unresolved_pt_detach_with_sparse(
                     pde3,
                     link.parent_entry_phys,
@@ -3442,7 +3491,12 @@ impl LiveEngine {
         // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
         // page-table tree so journal OOM never leaves newly published intermediate tables behind.
         let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
-        if !old_ptes.0.reserve_total(pages_usize) {
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+            return status::NO_MEMORY;
+        };
+        if !old_ptes.0.reserve_total(pages_usize)
+            || !self.failed_pte_restores.reserve_total(restore_capacity)
+        {
             return status::NO_MEMORY;
         }
         // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs.
@@ -3520,6 +3574,7 @@ impl LiveEngine {
                 if let Err((st, may_have_stored)) = self.pramin_write64_checked(pte_addr, pte) {
                     if may_have_stored {
                         let _ = old_ptes.0.push(JournaledPte {
+                            va: va + i * 0x1000,
                             pte_addr,
                             prev,
                             created_leaf_idx,
@@ -3534,6 +3589,7 @@ impl LiveEngine {
                     return st;
                 }
                 let _ = old_ptes.0.push(JournaledPte {
+                    va: va + i * 0x1000,
                     pte_addr,
                     prev,
                     created_leaf_idx,
@@ -4010,7 +4066,7 @@ impl LiveEngine {
         self.pci_write32_checked(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
             let v = self.pci_read32_checked(BUS_FLUSH_REG)?;
-            if v == u32::MAX {
+            if v == u32::MAX || v >> 20 == 0xbad {
                 return Err(status::INVALID_STATE);
             }
             if v & 1 == 0 {
@@ -5224,19 +5280,20 @@ impl LiveEngine {
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
             && !self.pending_unmap_invalidation
+            && self.failed_pte_restores.is_empty()
             && !self.pt_quiescence_unconfirmed;
         let hw_clean = runlist_clean && gr_idle_clean;
         if !pt_clean || !hw_clean {
             self.pt_quiescence_unconfirmed = true;
             if !self.pci.is_null() {
-                let pending = self
-                    .unresolved_pt_detaches
-                    .len()
-                    .saturating_add(self.prepared_map_links.len())
-                    .saturating_add(usize::from(self.pending_unmap_invalidation))
-                    .saturating_add(usize::from(!runlist_clean))
-                    .saturating_add(usize::from(!gr_idle_clean))
-                    as u32;
+                let pending =
+                    self.unresolved_pt_detaches
+                        .len()
+                        .saturating_add(self.prepared_map_links.len())
+                        .saturating_add(usize::from(self.pending_unmap_invalidation))
+                        .saturating_add(self.failed_pte_restores.len())
+                        .saturating_add(usize::from(!runlist_clean))
+                        .saturating_add(usize::from(!gr_idle_clean)) as u32;
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
                 }
@@ -9259,6 +9316,7 @@ mod tests {
         fail_tlb_flush: bool,
         fail_tlb_remaining: usize,
         fail_tlb_after: Option<usize>,
+        bus_flush_readback: u32,
         bus_flushes: usize,
         fail_bus_flush_after: Option<usize>,
         fail_write_phys: Option<u64>,
@@ -9299,6 +9357,7 @@ mod tests {
                 fail_tlb_flush: false,
                 fail_tlb_remaining: 0,
                 fail_tlb_after: None,
+                bus_flush_readback: 0,
                 bus_flushes: 0,
                 fail_bus_flush_after: None,
                 fail_write_phys: None,
@@ -9352,7 +9411,7 @@ mod tests {
                 return Ok(0);
             }
             if offset == BUS_FLUSH_REG {
-                return Ok(0);
+                return Ok(self.bus_flush_readback);
             }
             if offset == RUNLIST_PREEMPT_REG {
                 return Ok(self.runlist_preempt_val);
@@ -10217,11 +10276,14 @@ mod tests {
             .walk_or_alloc_v2_pte4k_checked(pde3, 0x2000_0000, &mut created.0)
             .unwrap();
         assert_eq!(created.0.len(), 2); // new pde0 + new pte4k
+        eng.pending_unmap_invalidation = true;
+        eng.pending_unmap_invalidation_pdb = pde3;
         {
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
             eng.retire_created_pt_links(pde3, &mut created.0);
         }
         assert!(created.0.is_empty());
+        assert!(!eng.pending_unmap_invalidation);
         assert_eq!(eng.unresolved_pt_detaches.len(), 2);
         assert!(eng
             .unresolved_pt_detaches
@@ -10730,6 +10792,7 @@ mod tests {
         assert!(old_ptes
             .0
             .push(JournaledPte {
+                va: 0,
                 pte_addr: 0x0500,
                 prev: 0x1234,
                 created_leaf_idx: NO_CREATED_LINK,
@@ -10739,6 +10802,7 @@ mod tests {
         assert!(old_ptes
             .0
             .push(JournaledPte {
+                va: 0,
                 pte_addr: 0x7000,
                 prev: 0,
                 created_leaf_idx: 4,
@@ -10748,6 +10812,7 @@ mod tests {
         assert!(old_ptes
             .0
             .push(JournaledPte {
+                va: 0,
                 pte_addr: 0x6000,
                 prev: nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
                 created_leaf_idx: 3,
@@ -11610,6 +11675,7 @@ mod tests {
             eng.unmap_in_pdb_checked(pde3, 0x201f_f000, 0x1000, false),
             status::OK
         );
+        assert!(eng.failed_pte_restores.is_empty());
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_a));
         assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_1]);
@@ -11759,7 +11825,7 @@ mod tests {
     }
 
     #[test]
-    fn deactivate_retains_populated_failed_rollback_record_while_reclaiming_empty_tables() {
+    fn deactivate_quarantines_unconfirmed_sparse_restore_and_reclaims_empty_tables() {
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
         eng.active = true;
@@ -11790,7 +11856,7 @@ mod tests {
             m.skip_fail_write_hits = 4;
         });
         assert_eq!(
-            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, false),
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
             status::INVALID_STATE
         );
         assert_eq!(eng.unresolved_pt_detaches.len(), 3);
@@ -12739,6 +12805,19 @@ mod tests {
     }
 
     #[test]
+    fn bus_flush_rejects_pri_errors() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        for word in [0xbadf_0000, u32::MAX] {
+            mock.with(|m| m.bus_flush_readback = word);
+            assert_eq!(eng.flush_bus_checked(), Err(status::INVALID_STATE));
+        }
+        mock.with(|m| m.bus_flush_readback = 0);
+        assert_eq!(eng.flush_bus_checked(), Ok(()));
+    }
+
+    #[test]
     fn pascal_flush_tlb_checked_requires_mmu_ctrl_bit15_set() {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(0x1_0000_0000);
@@ -13489,6 +13568,7 @@ mod tests {
         assert!(old_ptes
             .0
             .push(JournaledPte {
+                va,
                 pte_addr: pte4k3,
                 prev: 0xdead_beef,
                 created_leaf_idx: NO_CREATED_LINK,
@@ -13498,6 +13578,7 @@ mod tests {
             m.fail_write_phys = Some(pte4k3);
             m.skip_fail_write_hits = 0;
         });
+        assert!(eng3.failed_pte_restores.reserve_one());
         eng3.rollback_old_ptes(pdb3, &mut old_ptes.0, false);
         mock.with(|m| m.fail_write_phys = None);
         assert!(
@@ -13508,7 +13589,10 @@ mod tests {
             !eng3.pending_unmap_invalidation,
             "successful rollback invalidate must not leave stale invalidation debt"
         );
-        assert!(eng3.deactivate());
+        assert!(eng3.take_last_map_unconfirmed(43));
+        eng3.on_full_invalidation_confirmed();
+        assert!(!eng3.deactivate());
+        assert!(eng3.pt_quiescence_unconfirmed());
     }
 
     #[test]

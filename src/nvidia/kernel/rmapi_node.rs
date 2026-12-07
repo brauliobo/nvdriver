@@ -1958,7 +1958,8 @@ pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32) -> bool 
         nv_rs_rmapi_node_lock();
         let confirmed = !(&*ptr::addr_of!(LIVE_ENGINES)).has_unconfirmed_quiescence(gpu_id)
             && !crate::gsp_bringup::has_session_for(gpu_id)
-            && !crate::gsp_bringup::has_teardown_unconfirmed(gpu_id);
+            && !crate::gsp_bringup::has_teardown_unconfirmed(gpu_id)
+            && !crate::ga10x::has_teardown_unconfirmed(gpu_id);
         nv_rs_rmapi_node_unlock();
         confirmed
     }
@@ -2002,6 +2003,9 @@ pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(
             .confirm_pt_quiescence_after_reset(gpu_id, pci, true);
         if res.is_ok() {
             res = crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, true);
+        }
+        if res.is_ok() {
+            res = crate::ga10x::confirm_teardown_after_reset(gpu_id, pci);
         }
         nv_rs_rmapi_node_unlock();
         match res {

@@ -8,6 +8,7 @@
 //!
 //! All entry points run under the RM API node's lock.
 use core::ffi::c_void;
+use core::ptr;
 
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
@@ -357,21 +358,14 @@ impl SysPool {
         );
     }
 
-    pub fn abandon_pci(&mut self) -> bool {
-        if !self.open {
-            return true;
-        }
-        if self.dma.abandon_pci().is_ok() {
-            self.open = false;
-            true
-        } else {
-            false
-        }
+    pub fn quarantine_dma(&mut self) -> *mut c_void {
+        self.open = false;
+        self.dma.quarantine()
     }
     #[inline(never)]
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> *mut c_void {
         if !self.open {
-            return;
+            return ptr::null_mut();
         }
         let (chunks, dma) = (&mut self.chunks, &mut self.dma);
         for c in chunks.iter_mut() {
@@ -379,7 +373,9 @@ impl SysPool {
         }
         if self.dma.close_in_place().is_ok() {
             self.open = false;
+            return ptr::null_mut();
         }
+        self.quarantine_dma()
     }
 }
 

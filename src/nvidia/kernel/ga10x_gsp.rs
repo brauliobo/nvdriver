@@ -3918,16 +3918,9 @@ impl Ga10xGsp {
         }
     }
 
-    pub(crate) fn abandon_dma_pci(&mut self) -> bool {
-        if !self.dma_open {
-            return true;
-        }
-        if self.dma.abandon_pci().is_ok() {
-            self.dma_open = false;
-            true
-        } else {
-            false
-        }
+    pub(crate) fn quarantine_dma(&mut self) -> *mut c_void {
+        self.dma_open = false;
+        self.dma.quarantine()
     }
 }
 
@@ -4903,16 +4896,16 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 }
 
 /// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
-/// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
+/// hardware allows); returns a retained DMA context on unconfirmed stop so the caller can
 /// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
 /// remains unrestored. `h` is the zeroed state from [`alloc_state`], allocated by the caller before the boot starts,
 /// so a failed allocation is told apart from a boot that touched the GPU.
-/// The error is `(errno, dma_leaked, pending_hbm_baseline, launch_reached)`: `launch_reached` false means the boot
+/// The error is `(errno, quarantined_dma, pending_hbm_baseline, launch_reached)`: `launch_reached` false means the boot
 /// failed before its first step that can start firmware on a falcon, with nothing started there.
 pub(crate) fn boot(
     mut h: Heap<Ga10xGsp>,
     pci: *mut c_void,
-) -> Result<Heap<Ga10xGsp>, (i32, bool, u32, bool)> {
+) -> Result<Heap<Ga10xGsp>, (i32, *mut c_void, u32, bool)> {
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     g.gmc = gmc_active();
@@ -4961,7 +4954,7 @@ pub(crate) fn boot(
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        (e.0, false, 0, false)
+        (e.0, ptr::null_mut(), 0, false)
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
@@ -4977,12 +4970,8 @@ pub(crate) fn boot(
             if g.dma_open && g.dma.close_in_place().is_ok() {
                 g.dma_open = false;
             }
-            let dma_leaked = g.dma_open;
-            if dma_leaked {
-                g.abandon_dma_pci();
-                let _ = h.into_raw();
-            }
-            return Err((rc, dma_leaked, 0, false));
+            let quarantined_dma = g.quarantine_dma();
+            return Err((rc, quarantined_dma, 0, false));
         }
         g.bus_master = true;
     }
@@ -4994,14 +4983,13 @@ pub(crate) fn boot(
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;
         let fini = g.fini();
-        let dma_leaked = !fini.dma_closed;
-        if dma_leaked {
-            // System memory kept on purpose (falcons were not confirmed stopped),
-            // but release the PCI lease so unbind/rmmod frees BAR0 (#739).
-            g.abandon_dma_pci();
-            let _ = h.into_raw();
-        }
-        return Err((e, dma_leaked, fini.pending_hbm_baseline, launch_reached));
+        let quarantined_dma = g.quarantine_dma();
+        return Err((
+            e,
+            quarantined_dma,
+            fini.pending_hbm_baseline,
+            launch_reached,
+        ));
     }
     Ok(h)
 }

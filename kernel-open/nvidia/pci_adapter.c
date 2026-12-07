@@ -174,7 +174,8 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     pci_release_region(p->pdev, 0);
-    pci_disable_device(p->pdev);
+    if (pci_is_enabled(p->pdev))
+        pci_disable_device(p->pdev);
     if (retained) {
         struct nv_rs_pci **link;
         mutex_lock(&retained_lock);

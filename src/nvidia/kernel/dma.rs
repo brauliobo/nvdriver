@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
     fn nv_rs_dma_context_abandon_pci(ctx: *mut c_void) -> i32;
+    fn nv_rs_dma_context_retire_after_reset(ctx: *mut c_void, pci: *mut c_void) -> i32;
     fn nv_rs_dma_allocate(
         ctx: *mut c_void,
         bytes: u64,
@@ -304,16 +305,22 @@ impl LinuxDma {
         self.context = None;
         Ok(())
     }
-    /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
-    /// physical memory while dropping the `nv_rs_pci` lease after verifying
-    /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).
-    /// Returns `Err` and retains the context handle if quiescence fails.
-    pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
-        let context = self.context()?;
-        status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;
-        self.context = None;
-        Ok(())
+    pub fn quarantine(&mut self) -> *mut c_void {
+        let Some(context) = self.context.take() else {
+            return core::ptr::null_mut();
+        };
+        // C retains the PCI lease and logs the error if DMA quiescence cannot be verified.
+        unsafe { nv_rs_dma_context_abandon_pci(context.as_ptr()) };
+        context.as_ptr()
     }
+
+    /// # Safety
+    /// `context` must be an exclusively owned handle returned by `quarantine`.
+    /// `pci` must be a live lease for a device that completed a verified hardware reset.
+    pub unsafe fn retire_quarantine(context: *mut c_void, pci: *mut c_void) -> Result<(), i32> {
+        status(unsafe { nv_rs_dma_context_retire_after_reset(context, pci) }).map_err(|e| e.0)
+    }
+
     /// Frees every allocation the context still holds and closes it; returns
     /// how many were freed. For a context whose `close` failed.
     /// # Safety

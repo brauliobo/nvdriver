@@ -111,8 +111,7 @@ static void context_destroy(struct nv_rs_dma_context *ctx)
 #ifndef NV_RS_DMA_HOST_FIXTURE
     mutex_destroy(&ctx->lock);
 #endif
-    if (!ctx->pci_abandoned)
-        context_release_owner(ctx->device, ctx->pci);
+    context_release_owner(ctx->device, ctx->pci);
     kfree(ctx);
 }
 int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
@@ -147,12 +146,13 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     context_destroy(ctx);
     return 0;
 }
-int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
+static int context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed,
+                               struct device *reset_device)
 {
     unsigned int i, count = 0;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
-    if (ctx->pci_abandoned) {
+    if (reset_device ? ctx->device != reset_device : ctx->pci_abandoned) {
         mutex_unlock(&ctx->lock);
         return -ENODEV;
     }
@@ -167,6 +167,15 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     if (freed) *freed = count;
     context_destroy(ctx);
     return 0;
+}
+int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
+{
+    return context_force_close(ctx, freed, NULL);
+}
+int nv_rs_dma_context_retire_after_reset(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)
+{
+    if (!pci) return -ENODEV;
+    return context_force_close(ctx, NULL, nv_rs_pci_device(pci));
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 {
@@ -216,6 +225,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
                  live);
         return quiesce_err;
     }
+    get_device(ctx->device);
     ctx->pci = NULL;
     ctx->pci_abandoned = true;
     mutex_unlock(&ctx->lock);

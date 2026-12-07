@@ -521,7 +521,21 @@ impl HeapWorkspace {
     fn allocate() -> Result<Self, i32> {
         let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<GspWorkspace>()) }
             .cast::<GspWorkspace>();
-        NonNull::new(raw).map(Self).ok_or(-12)
+        let workspace = NonNull::new(raw).ok_or(-12)?;
+        unsafe {
+            ptr::write(&raw mut (*raw).wpr_dma, None);
+            ptr::write(&raw mut (*raw).cmdq_dma, None);
+            ptr::write(&raw mut (*raw).msgq_dma, None);
+            ptr::write(&raw mut (*raw).radix3_dma, None);
+            let chunks = (&raw mut (*raw).radix3_data).cast::<Option<DmaBuffer>>();
+            for i in 0..GSP_RADIX3_MAX_CHUNKS {
+                ptr::write(chunks.add(i), None);
+            }
+            ptr::write(&raw mut (*raw).signature_dma, None);
+            ptr::write(&raw mut (*raw).crash_report_dma, None);
+            ptr::write(&raw mut (*raw).bootloader_dma, None);
+        }
+        Ok(Self(workspace))
     }
 
     fn as_mut(&mut self) -> &mut GspWorkspace {
@@ -2190,6 +2204,7 @@ struct GspSessionPool {
     quarantine: [QuarantinedGspDma; MAX_GSP_QUARANTINE],
     /// Fail-closed overflow latch if all [`MAX_GSP_QUARANTINE`] slots are ever exhausted.
     teardown_overflow: bool,
+    in_flight_boots: usize,
 }
 
 impl GspSessionPool {
@@ -2198,6 +2213,7 @@ impl GspSessionPool {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
             quarantine: [const { QuarantinedGspDma::empty() }; MAX_GSP_QUARANTINE],
             teardown_overflow: false,
+            in_flight_boots: 0,
         }
     }
 
@@ -2308,7 +2324,15 @@ impl GspSessionPool {
         }
         let used_q = self.quarantine.iter().filter(|q| q.occupied).count();
         let active_s = self.sessions.iter().filter(|s| s.active).count();
-        used_q.saturating_add(active_s) < MAX_GSP_QUARANTINE
+        used_q + active_s + self.in_flight_boots < MAX_GSP_QUARANTINE
+    }
+
+    fn reserve_boot(&mut self) -> Result<(), i32> {
+        if !self.can_admit_boot() {
+            return Err(-16);
+        }
+        self.in_flight_boots += 1;
+        Ok(())
     }
 
     #[inline(never)]
@@ -2531,6 +2555,27 @@ impl Drop for NodeLockGuard {
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
+
+struct BootReservation {
+    pending: bool,
+}
+
+impl BootReservation {
+    fn release(&mut self, pool: &mut GspSessionPool) {
+        pool.in_flight_boots -= 1;
+        self.pending = false;
+    }
+}
+
+impl Drop for BootReservation {
+    fn drop(&mut self) {
+        if self.pending {
+            #[cfg(not(test))]
+            let _node_guard = NodeLockGuard::acquire();
+            self.release(unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) });
+        }
+    }
+}
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
@@ -4215,36 +4260,20 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // it. Booting again would hand GSP a second set of payload addresses, and
     // `GspSessionPool::install` would then tear down (reset included) the session it had
     // just created, publishing a session whose engine is stopped.
-    #[cfg(not(test))]
-    let (already_live, teardown_unconfirmed, can_admit) = {
+    let mut reservation = {
+        #[cfg(not(test))]
         let _node_guard = NodeLockGuard::acquire();
         let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
-        (
-            level >= 9 && pool.has_session(gpu_id),
-            pool.has_teardown_unconfirmed(gpu_id),
-            pool.can_admit_boot(),
-        )
+        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        if pool.has_teardown_unconfirmed(gpu_id) {
+            return Err(-16);
+        }
+        if level >= 9 && pool.has_session(gpu_id) {
+            return Ok(());
+        }
+        pool.reserve_boot()?;
+        BootReservation { pending: true }
     };
-    #[cfg(test)]
-    let (already_live, teardown_unconfirmed, can_admit) = {
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
-        (
-            level >= 9 && pool.has_session(gpu_id),
-            pool.has_teardown_unconfirmed(gpu_id),
-            pool.can_admit_boot(),
-        )
-    };
-    if teardown_unconfirmed {
-        return Err(-16);
-    }
-    if already_live {
-        return Ok(());
-    }
-    if !can_admit {
-        return Err(-16);
-    }
 
     // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
@@ -4454,6 +4483,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             #[cfg(not(test))]
             let _node_guard = NodeLockGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            reservation.release(pool);
             if let Err(e) = pool.install(gpu_id, pci, family, outcome.indices, dma, ws) {
                 return Err(e);
             }
@@ -4495,7 +4525,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
             Ok(())
         }
-        res => unwind_boot_dma(lease, pci, family, bootstrap_begun, dma, ws, res.map(|_| ())),
+        res => unwind_boot_dma(
+            lease,
+            pci,
+            family,
+            bootstrap_begun,
+            dma,
+            ws,
+            res.map(|_| ()),
+            &mut reservation,
+        ),
     }
 }
 
@@ -4516,6 +4555,7 @@ const fn unconfirmed_boot_unwind_status(res: Result<(), i32>) -> Result<(), i32>
 /// `gpu_id` and latches unconfirmed teardown until a verified reset, preserving the original
 /// boot error (or returning `-EIO` if a diagnostic boot succeeded but its stop failed).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn unwind_boot_dma(
     lease: &GpuLease,
     pci: *mut c_void,
@@ -4524,6 +4564,7 @@ fn unwind_boot_dma(
     dma: LinuxDma,
     mut ws: HeapWorkspace,
     res: Result<(), i32>,
+    reservation: &mut BootReservation,
 ) -> Result<(), i32> {
     if !bootstrap_begun || stop_gsp_engine(lease, family) {
         release_boot_dma(dma, ws.as_mut());
@@ -4533,6 +4574,7 @@ fn unwind_boot_dma(
         #[cfg(not(test))]
         let _node_guard = NodeLockGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        reservation.release(pool);
         pool.quarantine_boot_dma(gpu_id, dma, ws.as_mut());
         unconfirmed_boot_unwind_status(res)
     }
@@ -5745,14 +5787,37 @@ mod tests {
 
         // Exhaust all remaining quarantine slots -> `can_admit_boot()` refuses admission, and any
         // extra distinct GPU latches fail-closed overflow instead of silently dropping the ID.
-        for j in 0..MAX_GSP_QUARANTINE {
+        let remaining = MAX_GSP_QUARANTINE - pool.quarantine.iter().filter(|q| q.occupied).count();
+        for j in 0..remaining {
             let gpu_id = 0x0002_0000 + (j as u32) * 0x100;
-            let _ = pool.record_teardown_unconfirmed(gpu_id);
+            assert!(pool.record_teardown_unconfirmed(gpu_id));
         }
+        assert!(!pool.teardown_overflow);
         assert!(!pool.can_admit_boot());
         let overflow_gpu = 0x0009_0000;
         assert!(!pool.record_teardown_unconfirmed(overflow_gpu));
         assert!(pool.has_teardown_unconfirmed(overflow_gpu));
+    }
+
+    #[test]
+    fn gsp_in_flight_boot_reserves_quarantine_capacity() {
+        let mut pool = GspSessionPool::new();
+        for gpu_id in 0..(MAX_GSP_QUARANTINE - 1) as u32 {
+            assert!(pool.record_teardown_unconfirmed(gpu_id));
+        }
+
+        assert_eq!(pool.reserve_boot(), Ok(()));
+        assert_eq!(pool.reserve_boot(), Err(-16));
+        BootReservation { pending: true }.release(&mut pool);
+        assert_eq!(pool.reserve_boot(), Ok(()));
+        BootReservation { pending: true }.release(&mut pool);
+        pool.sessions[0].active = true;
+        assert!(!pool.can_admit_boot());
+        pool.sessions[0].active = false;
+        assert_eq!(pool.reserve_boot(), Ok(()));
+        BootReservation { pending: true }.release(&mut pool);
+        assert!(pool.record_teardown_unconfirmed(u32::MAX));
+        assert!(!pool.teardown_overflow);
     }
 
     #[test]

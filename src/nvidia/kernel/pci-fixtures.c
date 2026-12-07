@@ -125,6 +125,9 @@ int main(void){
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
  nv_rs_pci_put(lease);CHECK(p.references==2&&p.region==1);nv_rs_pci_put(lease);clean(&p);CHECK(!p.master);CHECK(warnings==0);
+ p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
+ pci_disable_device(&p);
+ nv_rs_pci_mark_removed(lease);nv_rs_pci_put(lease);clean(&p);
  /* Exercise the real remove and deferred-drain paths. */
  p=initial();p.pcie=true;
  CHECK(!nv_rs_pci_open(&p,&lease));

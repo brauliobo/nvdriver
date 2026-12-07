@@ -2428,6 +2428,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if prep_st != status::OK {
             return Ok(prep_st);
         }
+        let result = self.map_prepared_video_scatter(os, engine, plan, kind, read_only, volatile);
+        engine.finish_space_map(plan.gpu, plan.space_pdb, result == Ok(status::OK));
+        result
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_prepared_video_scatter(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<NvStatus, NvStatus> {
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
@@ -2460,10 +2476,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             },
         ) {
-            Ok(()) => {
-                engine.finish_space_map(plan.gpu, plan.space_pdb, true);
-                Ok(status::OK)
-            }
+            Ok(()) => Ok(status::OK),
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
@@ -2471,12 +2484,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
                     if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
-                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Ok(st);
                     }
                     if mapped_bytes == 0 && !failed_unconfirmed && failed_touched {
                         let err = self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
-                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(err);
                     }
                     // Failed exact remap that already touched PTEs: retire the FULL old/new span
@@ -2527,7 +2538,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             plan.size,
                             plan.mem.backing,
                         );
-                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(st);
                     }
                     let pending_rec = crate::rmapi::gpu::DmaMapRecord {
@@ -2571,7 +2581,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             self.rollback_dma_va_table_after_pending(plan.dma_va_slot, None);
                         }
                     }
-                    engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                     return Err(undo);
                 }
                 if mapped_bytes > 0 {
@@ -2624,7 +2633,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
-                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(undo);
                     }
                 }
@@ -2660,11 +2668,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
-                        engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                         return Err(st);
                     }
                 }
-                engine.finish_space_map(plan.gpu, plan.space_pdb, false);
                 Ok(st)
             }
         }

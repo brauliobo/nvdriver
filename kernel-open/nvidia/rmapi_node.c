@@ -6616,9 +6616,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     }
     if (owner) {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        if (stop_err)
+        if (stop_err) {
+            if (pdev)
+                pci_clear_master(pdev);
             pr_err("nvidia_rs: runtime engine teardown failed during GPU removal (%d)\n",
                    stop_err);
+        }
     }
     if (dev) {
         nv_rs_rmapi_allocs_unmap_dev(dev);
