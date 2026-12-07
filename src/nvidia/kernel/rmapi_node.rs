@@ -1982,11 +1982,11 @@ pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32, pci: *mu
             fn nv_rs_rmapi_node_unlock();
         }
         nv_rs_rmapi_node_lock();
-        let confirmed = !(&*ptr::addr_of!(LIVE_ENGINES)).has_unconfirmed_quiescence(gpu_id)
+        let confirmed = !(&*ptr::addr_of!(LIVE_ENGINES)).has_unconfirmed_quiescence(gpu_id, pci)
             && !crate::gsp_bringup::has_session_for(gpu_id)
             && !crate::gsp_bringup::has_teardown_unconfirmed_for_pci(gpu_id, pci)
             && !crate::ga10x::is_ga10x(gpu_id)
-            && !crate::ga10x::has_teardown_unconfirmed(gpu_id);
+            && !crate::ga10x::has_teardown_unconfirmed(gpu_id, pci);
         nv_rs_rmapi_node_unlock();
         confirmed
     }
@@ -2411,7 +2411,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             let gsp_clean = crate::gsp_bringup::teardown_gsp_rm(gpu_id, Some(pci));
-            let pt_clean = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            let pt_clean = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id, pci);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -3177,6 +3177,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let _ = crate::ga10x::end(gpu_id, pci);
+            crate::gsp_bringup::detach_removed_gpu(gpu_id);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         #[cfg(nv_rs_edu_guest)]

@@ -242,6 +242,30 @@ impl<T> KernelVec<T> {
         self.cap = new_cap;
         true
     }
+
+    #[inline(never)]
+    pub fn retain_unordered(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        for i in (0..self.len).rev() {
+            let entry = unsafe { self.ptr.add(i) };
+            if unsafe { keep(&mut *entry) } {
+                continue;
+            }
+            self.len -= 1;
+            let removed = unsafe { self.ptr.add(self.len) };
+            if entry != removed {
+                let entry = entry.cast::<MaybeUninit<u8>>();
+                let removed = removed.cast::<MaybeUninit<u8>>();
+                for byte in 0..mem::size_of::<T>() {
+                    unsafe {
+                        let saved = ptr::read_volatile(entry.add(byte));
+                        ptr::write_volatile(entry.add(byte), ptr::read_volatile(removed.add(byte)));
+                        ptr::write_volatile(removed.add(byte), saved);
+                    }
+                }
+            }
+            unsafe { ptr::drop_in_place(removed) };
+        }
+    }
 }
 
 impl<T: Copy> KernelVec<T> {

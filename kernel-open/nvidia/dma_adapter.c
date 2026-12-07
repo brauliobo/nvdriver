@@ -152,7 +152,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
 static bool context_matches_pci(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)
 {
     return ctx->device == nv_rs_pci_device(pci) ||
-           (ctx->pci_abandoned && ctx->pci_dsn && ctx->pci_dsn == nv_rs_pci_dsn(pci));
+           (ctx->pci_dsn && ctx->pci_dsn == nv_rs_pci_dsn(pci));
 }
 
 bool nv_rs_dma_context_matches_pci(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)

@@ -323,7 +323,11 @@ impl LinuxDma {
 
     pub(crate) fn matches_pci(&self, pci: *mut c_void) -> bool {
         self.context()
-            .is_ok_and(|ctx| unsafe { nv_rs_dma_context_matches_pci(ctx, pci) })
+            .is_ok_and(|ctx| unsafe { Self::quarantine_matches_pci(ctx, pci) })
+    }
+
+    pub(crate) unsafe fn quarantine_matches_pci(context: *mut c_void, pci: *mut c_void) -> bool {
+        !context.is_null() && unsafe { nv_rs_dma_context_matches_pci(context, pci) }
     }
 
     /// # Safety

@@ -31,10 +31,10 @@ static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
-struct nv_rs_pci {struct device dev;u64 mask,dsn;unsigned refs,dma_users,bits;bool removed;};
+struct nv_rs_pci {struct device dev,*shared_device;u64 mask,dsn,instance_id;unsigned refs,dma_users,bits;bool removed;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
-static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}
+static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return p->shared_device ? p->shared_device : &p->dev;}
 static inline bool nv_rs_pci_is_removed(struct nv_rs_pci *p){return p->removed;}
 static inline int nv_rs_pci_dma_acquire(struct nv_rs_pci *p,unsigned bits){if(bits<32||bits>64)return -EINVAL;if(p->removed)return -ENODEV;if(p->dma_users&&p->bits!=bits)return -EBUSY;p->bits=bits;p->mask=DMA_BIT_MASK(bits);p->dev.coherent_dma_mask=p->mask;p->dma_users++;return 0;}
 static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_users);p->dma_users--;}

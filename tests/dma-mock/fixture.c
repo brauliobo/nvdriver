@@ -122,25 +122,35 @@ static void abandon_pci_on_quarantine(void)
  }
  CHECK(device.refs==1&&device.dev.refs==0&&device.dma_users==0&&mock_live_allocations==before);
 }
-static void retire_quarantine_after_serial_matched_reprobe(void)
+static void retire_quarantine_after_serial_matched_reprobe(bool abandon)
 {
     struct nv_rs_dma_context *ctx;
     struct nv_rs_dma_backing backing;
-    struct nv_rs_pci replacement = {0};
+    struct nv_rs_pci reprobed = {0};
+
     device.dsn = 42;
     CHECK(nv_rs_dma_context_create(&device, 40, &ctx) == 0);
     CHECK(nv_rs_dma_allocate(ctx, 4096, 4096, &backing) == 0);
-    replacement.dsn = device.dsn;
-    CHECK(nv_rs_dma_context_retire_after_reset(ctx, &replacement) == -ENODEV);
-    CHECK(nv_rs_dma_context_abandon_pci(ctx) == 0);
-    replacement.dsn = 43;
-    CHECK(nv_rs_dma_context_retire_after_reset(ctx, &replacement) == -ENODEV);
+    if (abandon) {
+        CHECK(nv_rs_dma_context_abandon_pci(ctx) == 0);
+    } else {
+        mock_quiesce_error = -ETIMEDOUT;
+        CHECK(nv_rs_dma_context_abandon_pci(ctx) == -ETIMEDOUT);
+        mock_quiesce_error = 0;
+        device.removed = true;
+        CHECK(device.refs == 2 && device.dma_users == 1);
+    }
+    reprobed.dsn = 43;
+    CHECK(!nv_rs_dma_context_matches_pci(ctx, &reprobed));
+    CHECK(nv_rs_dma_context_retire_after_reset(ctx, &reprobed) == -ENODEV);
     CHECK(mock_live_allocations == 1);
-    replacement.dsn = device.dsn;
-    CHECK(nv_rs_dma_context_retire_after_reset(ctx, &replacement) == 0);
+    reprobed.dsn = device.dsn;
+    CHECK(nv_rs_dma_context_matches_pci(ctx, &reprobed));
+    CHECK(nv_rs_dma_context_retire_after_reset(ctx, &reprobed) == 0);
     CHECK(device.refs == 1 && device.dma_users == 0);
     CHECK(device.dev.refs == 0 && mock_live_allocations == 0);
-    CHECK(replacement.refs == 0 && replacement.dev.refs == 0);
+    CHECK(reprobed.refs == 0 && reprobed.dev.refs == 0);
     device.dsn = 0;
+    device.removed = false;
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();retire_quarantine_after_serial_matched_reprobe();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();retire_quarantine_after_serial_matched_reprobe(false);retire_quarantine_after_serial_matched_reprobe(true);capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

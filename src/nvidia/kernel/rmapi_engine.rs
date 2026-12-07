@@ -567,11 +567,151 @@ struct PascalUserdBar1 {
     ready: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PciIdentity {
+    instance: u64,
+    dsn: u64,
+}
+
+impl PciIdentity {
+    const NONE: Self = Self { instance: 0, dsn: 0 };
+
+    fn of(pci: *mut c_void) -> Self {
+        if pci.is_null() {
+            return Self::NONE;
+        }
+        #[cfg(test)]
+        if let Some(instance) = tests::mock_pci_identity(pci) {
+            return Self { instance, dsn: 0 };
+        }
+        unsafe extern "C" {
+            fn nv_rs_pci_instance_id(pci: *mut c_void) -> u64;
+            fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
+        }
+        unsafe { Self { instance: nv_rs_pci_instance_id(pci), dsn: nv_rs_pci_dsn(pci) } }
+    }
+
+    fn matches(self, other: Self) -> bool {
+        (self.instance != 0 && self.instance == other.instance) || (self.dsn != 0 && self.dsn == other.dsn)
+    }
+}
+
+struct PascalRegisters(*mut c_void);
+
+impl PascalRegisters {
+    fn wait_pascal_bar1_bind(&self) -> bool {
+        use nv_rs_core::mmu::bar1_setup::BIND_STATUS;
+
+        for _ in 0..1000 {
+            let Some(word) = self.read_pascal_register(BIND_STATUS) else {
+                return false;
+            };
+            if word & 3 == 0 {
+                return true;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        false
+    }
+
+    fn restore_userd_bar1(&self, saved: &mut Option<PascalUserdBar1>) -> Result<(), i32> {
+        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
+
+        let Some(binding) = saved.as_mut() else {
+            return Ok(());
+        };
+        binding.ready = false;
+        let userd = self.write_pascal_register(u64::from(BAR1_USERD_BASE), binding.previous_userd);
+        let block = self.write_pascal_register(u64::from(BAR1_BLOCK), binding.previous_block);
+        userd.and(block)?;
+        if !self.userd_registers_restored(*binding) {
+            return Err(-5);
+        }
+        self.flush_pascal_bar1()?;
+        *saved = None;
+        Ok(())
+    }
+
+    fn userd_registers_restored(&self, binding: PascalUserdBar1) -> bool {
+        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
+
+        self.wait_pascal_bar1_bind()
+            && self.read_pascal_register(BAR1_BLOCK) == Some(binding.previous_block)
+            && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.previous_userd)
+    }
+
+    fn read_pci_checked(&self, reg: u64) -> Option<u32> {
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_read32(self.0, reg) {
+            return res.ok();
+        }
+        let mut value = 0;
+        (!self.0.is_null() && unsafe { nv_rs_pci_read32(self.0, reg, &mut value) } == 0)
+            .then_some(value)
+    }
+
+    fn read_pascal_register(&self, reg: u32) -> Option<u32> {
+        self.read_pci_checked(u64::from(reg))
+            .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
+    }
+
+    fn write_pascal_register(&self, reg: u64, value: u32) -> Result<(), i32> {
+        if self.0.is_null() {
+            return Err(-19);
+        }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_write32(self.0, reg, value) {
+            return res.map_err(|_| -5);
+        }
+        match unsafe { nv_rs_pci_write32(self.0, reg, value) } {
+            0 => Ok(()),
+            error => Err(error),
+        }
+    }
+
+    fn flush_pascal_bar1(&self) -> Result<(), i32> {
+        self.write_pascal_register(BUS_FLUSH_REG, 1)?;
+        for _ in 0..10_000 {
+            let value = self.read_pascal_register(BUS_FLUSH_REG as u32).ok_or(-5)?;
+            if value & 3 == 0 {
+                return Ok(());
+            }
+        }
+        Err(-110)
+    }
+}
+
+struct EngineQuarantine {
+    gpu_id: u32,
+    owner: PciIdentity,
+    pascal_userd_bar1: Option<PascalUserdBar1>,
+    pt_unconfirmed: bool,
+    unresolved_pt_detaches: KernelVec<UnresolvedPtDetach>,
+    prepared_map_links: KernelVec<CreatedPtLink>,
+    failed_pte_restores: KernelVec<FailedPteRestore>,
+    tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+}
+
+impl EngineQuarantine {
+    fn matches(&self, gpu_id: u32, owner: PciIdentity) -> bool {
+        self.gpu_id == gpu_id && self.owner.matches(owner)
+    }
+
+    fn clear_page_tables(&mut self) {
+        self.unresolved_pt_detaches.clear_and_free();
+        self.prepared_map_links.clear_and_free();
+        self.failed_pte_restores.clear_and_free();
+        self.tsg_gr_ctxs.clear_and_free();
+        self.pt_unconfirmed = false;
+    }
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
     pub gpu_id: u32,
     pub pci: *mut c_void,
+    pci_identity: PciIdentity,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
@@ -700,6 +840,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
+            pci_identity: PciIdentity::NONE,
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -837,14 +978,39 @@ impl LiveEngine {
             if pci.is_null() {
                 return Err(-19);
             }
-            self.pci = pci;
-            let bar1_res = self.restore_pascal_userd_bar1();
-            self.pci = core::ptr::null_mut();
-            bar1_res?;
+            PascalRegisters(pci).restore_userd_bar1(&mut self.pascal_userd_bar1)?;
         }
         if self.pascal_userd_bar1.is_none() {
             self.gpu_id = 0;
         }
+        Ok(())
+    }
+
+    fn recovery_pending(&self) -> bool {
+        !self.active && (self.pt_quiescence_unconfirmed() || self.has_pascal_userd_bar1())
+    }
+
+    fn detach_recovery(&mut self, detached: &mut KernelVec<EngineQuarantine>) -> Result<(), i32> {
+        if !detached.reserve_one() {
+            return Err(-12);
+        }
+        let entry = EngineQuarantine {
+            gpu_id: self.gpu_id,
+            owner: self.pci_identity,
+            pascal_userd_bar1: self.pascal_userd_bar1.take(),
+            pt_unconfirmed: self.pt_quiescence_unconfirmed,
+            unresolved_pt_detaches: core::mem::replace(&mut self.unresolved_pt_detaches, KernelVec::new()),
+            prepared_map_links: core::mem::replace(&mut self.prepared_map_links, KernelVec::new()),
+            failed_pte_restores: core::mem::replace(&mut self.failed_pte_restores, KernelVec::new()),
+            tsg_gr_ctxs: core::mem::replace(&mut self.tsg_gr_ctxs, KernelVec::new()),
+        };
+        detached.push(entry).unwrap();
+        self.gpu_id = 0;
+        self.pt_quiescence_unconfirmed = false;
+        self.prepared_map_pdb = 0;
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
+        self.used_runlists = 0;
         Ok(())
     }
 
@@ -4137,6 +4303,7 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.pci_identity = PciIdentity::of(pci);
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -5541,126 +5708,50 @@ impl LiveEngine {
         self.last_throttle = ThermalThrottleLevel::Nominal;
     }
 
-    fn wait_pascal_bar1_bind(&self) -> bool {
-        use nv_rs_core::mmu::bar1_setup::BIND_STATUS;
-
-        for _ in 0..1000 {
-            let Some(word) = self.read_pascal_register(BIND_STATUS) else {
-                return false;
-            };
-            if word & 3 == 0 {
-                return true;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-        false
+    fn pascal_io(&self) -> PascalRegisters {
+        PascalRegisters(self.pci)
     }
 
     fn restore_pascal_userd_bar1(&mut self) -> Result<(), i32> {
-        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
-
-        let Some(binding) = self.pascal_userd_bar1.as_mut() else {
-            return Ok(());
-        };
-        binding.ready = false;
-        let binding = *binding;
-        let userd = self.write_pascal_register(u64::from(BAR1_USERD_BASE), binding.previous_userd);
-        let block = self.write_pascal_register(u64::from(BAR1_BLOCK), binding.previous_block);
-        userd.and(block)?;
-        if !self.pascal_userd_registers_restored() {
-            return Err(-5);
-        }
-        self.flush_pascal_bar1()?;
-        self.pascal_userd_bar1 = None;
-        Ok(())
-    }
-
-    fn pascal_userd_registers_restored(&self) -> bool {
-        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
-
-        self.pascal_userd_bar1.is_some_and(|binding| {
-            self.wait_pascal_bar1_bind()
-                && self.read_pascal_register(BAR1_BLOCK) == Some(binding.previous_block)
-                && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.previous_userd)
-        })
-    }
-
-    fn read_pci_checked(&self, reg: u64) -> Option<u32> {
-        #[cfg(test)]
-        if let Some(res) = tests::mock_pci_read32(self.pci, reg) {
-            return res.ok();
-        }
-        let mut value = 0;
-        (!self.pci.is_null() && unsafe { nv_rs_pci_read32(self.pci, reg, &mut value) } == 0)
-            .then_some(value)
-    }
-
-    fn read_pascal_register(&self, reg: u32) -> Option<u32> {
-        self.read_pci_checked(u64::from(reg))
-            .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
-    }
-
-    fn write_pascal_register(&self, reg: u64, value: u32) -> Result<(), i32> {
-        if self.pci.is_null() {
-            return Err(-19);
-        }
-        #[cfg(test)]
-        if let Some(res) = tests::mock_pci_write32(self.pci, reg, value) {
-            return res.map_err(|_| -5);
-        }
-        match unsafe { nv_rs_pci_write32(self.pci, reg, value) } {
-            0 => Ok(()),
-            error => Err(error),
-        }
-    }
-
-    fn flush_pascal_bar1(&self) -> Result<(), i32> {
-        self.write_pascal_register(BUS_FLUSH_REG, 1)?;
-        for _ in 0..10_000 {
-            let value = self.read_pascal_register(BUS_FLUSH_REG as u32).ok_or(-5)?;
-            if value & 3 == 0 {
-                return Ok(());
-            }
-        }
-        Err(-110)
+        self.pascal_io().restore_userd_bar1(&mut self.pascal_userd_bar1)
     }
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
-        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32)?;
+        let saved = self.pascal_io().read_pascal_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self
-            .write_pascal_register(PRAMIN_WIN_REG, window)
+            .pascal_io().write_pascal_register(PRAMIN_WIN_REG, window)
             .ok()
-            .filter(|_| self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(window))
-            .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
-        self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved))
+            .filter(|_| self.pascal_io().read_pascal_register(PRAMIN_WIN_REG as u32) == Some(window))
+            .and_then(|_| self.pascal_io().read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
+        self.pascal_io().write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
+        (self.pascal_io().read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved))
             .then_some(word)
             .flatten()
     }
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let saved = self.pascal_io().read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
             for offset in (0..bytes).step_by(4) {
                 let address = phys + offset;
                 let window = (address >> 16) as u32;
                 if selected != Some(window) {
-                    self.write_pascal_register(PRAMIN_WIN_REG, window)?;
-                    if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                    self.pascal_io().write_pascal_register(PRAMIN_WIN_REG, window)?;
+                    if self.pascal_io().read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
                         return Err(-5);
                     }
                     selected = Some(window);
                 }
-                self.write_pascal_register(PRAMIN_BASE + (address & 0xffff), 0)?;
+                self.pascal_io().write_pascal_register(PRAMIN_BASE + (address & 0xffff), 0)?;
             }
             Ok(())
         })();
-        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+        self.pascal_io().write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.pascal_io().read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
             return Err(-5);
         }
         result
@@ -5670,7 +5761,7 @@ impl LiveEngine {
     fn wait_pascal_mmu(&self, mask: u32) -> Result<(), i32> {
         for _ in 0..10_000 {
             let state = self
-                .read_pascal_register(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL)
+                .pascal_io().read_pascal_register(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL)
                 .ok_or(-5)?;
             if state & mask != 0 {
                 return Ok(());
@@ -5707,7 +5798,7 @@ impl LiveEngine {
             }
         }
         self.wait_pascal_mmu(1 << 15)?;
-        self.flush_pascal_bar1()
+        self.pascal_io().flush_pascal_bar1()
     }
 
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
@@ -5717,13 +5808,13 @@ impl LiveEngine {
         use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
 
         let reg = u64::from(BAR1_BLOCK);
-        let previous = self.read_pascal_register(BAR1_BLOCK).ok_or(-5)?;
+        let previous = self.pascal_io().read_pascal_register(BAR1_BLOCK).ok_or(-5)?;
         let userd_reg = u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE);
-        let previous_userd = self.read_pascal_register(userd_reg as u32).ok_or(-5)?;
+        let previous_userd = self.pascal_io().read_pascal_register(userd_reg as u32).ok_or(-5)?;
         if self.pascal_userd_bar1.is_some()
             || previous & (1 << 31) != 0
             || previous_userd & (1 << 28) != 0
-            || !self.wait_pascal_bar1_bind()
+            || !self.pascal_io().wait_pascal_bar1_bind()
         {
             return Err(-16);
         }
@@ -5768,7 +5859,7 @@ impl LiveEngine {
         for (off, value) in samples {
             self.pramin_write32(data + off, value);
         }
-        let flushed = self.flush_pascal_bar1();
+        let flushed = self.pascal_io().flush_pascal_bar1();
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
@@ -5806,8 +5897,9 @@ impl LiveEngine {
             ready: false,
         });
         let result = (|| {
-            self.write_pascal_register(reg, bind)?;
-            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind)
+            self.pascal_io().write_pascal_register(reg, bind)?;
+            if !self.pascal_io().wait_pascal_bar1_bind()
+                || self.pascal_io().read_pascal_register(BAR1_BLOCK) != Some(bind)
             {
                 return Err(-5);
             }
@@ -5828,7 +5920,7 @@ impl LiveEngine {
                     return Err(rc);
                 }
             }
-            self.flush_pascal_bar1()?;
+            self.pascal_io().flush_pascal_bar1()?;
             for (off, expected) in samples {
                 let observed = self.pramin_read32_checked(data + off);
                 unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0073, observed.unwrap_or(u32::MAX)) };
@@ -5842,13 +5934,13 @@ impl LiveEngine {
         for (off, _) in samples {
             self.pramin_write32(data + off, 0);
         }
-        let flushed = self.flush_pascal_bar1();
+        let flushed = self.pascal_io().flush_pascal_bar1();
         if let Err(error) = result.and(flushed) {
             self.restore_pascal_userd_bar1()?;
             return Err(error);
         }
-        if self.write_pascal_register(userd_reg, userd).is_err()
-            || self.read_pascal_register(userd_reg as u32) != Some(userd)
+        if self.pascal_io().write_pascal_register(userd_reg, userd).is_err()
+            || self.pascal_io().read_pascal_register(userd_reg as u32) != Some(userd)
         {
             self.restore_pascal_userd_bar1()?;
             return Err(-5);
@@ -5894,8 +5986,8 @@ impl LiveEngine {
         let binding = self.pascal_userd_bar1?;
         (self.active
             && binding.ready
-            && self.read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
-            && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
+            && self.pascal_io().read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
+            && self.pascal_io().read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
         .then_some(binding)
     }
 
@@ -5924,8 +6016,8 @@ impl LiveEngine {
         if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
             return Ok(());
         }
-        let pmc = self.read_pascal_register(PMC_ENABLE).ok_or(-5)?;
-        if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pascal_register(PFIFO_INTR).is_none() {
+        let pmc = self.pascal_io().read_pascal_register(PMC_ENABLE).ok_or(-5)?;
+        if pmc & PMC_ENABLE_PFIFO == 0 || self.pascal_io().read_pascal_register(PFIFO_INTR).is_none() {
             return Err(-95);
         }
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
@@ -5961,6 +6053,7 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.pci_identity = PciIdentity::of(pci);
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -6935,7 +7028,7 @@ impl Engine for LiveEngine {
             return status::INVALID_ADDRESS;
         }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
-            || self.flush_pascal_bar1().is_err()
+            || self.pascal_io().flush_pascal_bar1().is_err()
         {
             return status::INVALID_STATE;
         }
@@ -6959,7 +7052,7 @@ impl Engine for LiveEngine {
             if self
                 .pramin_zero_pascal_checked(address, slot_bytes)
                 .is_err()
-                || self.flush_pascal_bar1().is_err()
+                || self.pascal_io().flush_pascal_bar1().is_err()
                 || self.pramin_read32_checked(address) != Some(0)
                 || self.pramin_read32_checked(address + slot_bytes - 4) != Some(0)
             {
@@ -7507,12 +7600,14 @@ pub const MAX_LIVE_GPUS: usize = 8;
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
+    detached_quarantine: KernelVec<EngineQuarantine>,
 }
 
 impl LiveEnginePool {
     pub const fn new() -> Self {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
+            detached_quarantine: KernelVec::new(),
         }
     }
 
@@ -7569,6 +7664,16 @@ impl LiveEnginePool {
         any.then_some((total, cancelled_gpu_id))
     }
 
+    #[inline(never)]
+    fn detach_foreign_recovery(&mut self, gpu_id: u32, owner: PciIdentity) -> Result<(), i32> {
+        for engine in &mut self.engines {
+            if engine.gpu_id == gpu_id && engine.recovery_pending() && !engine.pci_identity.matches(owner) {
+                engine.detach_recovery(&mut self.detached_quarantine)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate(
@@ -7581,11 +7686,8 @@ impl LiveEnginePool {
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) -> Result<(), i32> {
-        if self.engines.iter().any(|e| {
-            e.gpu_id == gpu_id
-                && !e.active
-                && (e.has_pascal_userd_bar1() || e.pt_quiescence_unconfirmed())
-        }) {
+        self.detach_foreign_recovery(gpu_id, PciIdentity::of(pci))?;
+        if self.has_retained_recovery(gpu_id, pci) {
             return Err(-16);
         }
         let slot = self
@@ -7622,37 +7724,53 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
-        if self
-            .engines
-            .iter()
-            .any(|e| e.gpu_id == gpu_id && !e.active && e.pt_quiescence_unconfirmed())
-        {
-            return Err(-16);
-        }
-        // A failed retirement retains the binding and GPU identity, but no
-        // PCI pointer. Retry only on a fresh lease and after a read-only
-        // check that the old BAR1 registers have already been restored.
-        if let Some(engine) = self
-            .engines
-            .iter_mut()
-            .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
-        {
-            engine.pci = pci;
-            let restored =
-                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
-            engine.pci = core::ptr::null_mut();
-            if !restored {
+        let owner = PciIdentity::of(pci);
+        self.detach_foreign_recovery(gpu_id, owner)?;
+        let registers = PascalRegisters(pci);
+        if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.recovery_pending()) {
+            if engine.pt_quiescence_unconfirmed() {
                 return Err(-16);
             }
-            engine.pascal_userd_bar1 = None;
+            Self::confirm_pascal_binding_restored(&registers, &mut engine.pascal_userd_bar1)?;
             engine.gpu_id = 0;
         }
+        let mut result = Ok(());
+        self.detached_quarantine.retain_unordered(|entry| {
+            if !entry.matches(gpu_id, owner) {
+                return true;
+            }
+            let recovered = if entry.pt_unconfirmed {
+                Err(-16)
+            } else {
+                Self::confirm_pascal_binding_restored(&registers, &mut entry.pascal_userd_bar1)
+            };
+            if recovered.is_ok() {
+                entry.clear_page_tables();
+            }
+            result = result.and(recovered);
+            recovered.is_err()
+        });
+        result?;
         let engine = self
             .engines
             .iter_mut()
             .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.pt_quiescence_unconfirmed())
             .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+    }
+
+    fn confirm_pascal_binding_restored(
+        registers: &PascalRegisters,
+        binding: &mut Option<PascalUserdBar1>,
+    ) -> Result<(), i32> {
+        if binding.is_some_and(|saved| registers.userd_registers_restored(saved))
+            && registers.flush_pascal_bar1().is_ok()
+        {
+            *binding = None;
+            Ok(())
+        } else {
+            Err(-16)
+        }
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -7731,7 +7849,7 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn deactivate_gpu(&mut self, gpu_id: u32) -> bool {
+    pub fn deactivate_gpu(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
         let mut all_clean = true;
         for eng in self.engines.iter_mut() {
             if eng.active && eng.gpu_id != gpu_id {
@@ -7749,13 +7867,9 @@ impl LiveEnginePool {
                 if !eng.deactivate() {
                     all_clean = false;
                 }
-            } else if eng.gpu_id == gpu_id
-                && (eng.pt_quiescence_unconfirmed() || eng.has_pascal_userd_bar1())
-            {
-                all_clean = false;
             }
         }
-        all_clean
+        all_clean && !self.has_retained_recovery(gpu_id, pci)
     }
 
     #[allow(dead_code)]
@@ -7765,13 +7879,17 @@ impl LiveEnginePool {
             .any(|e| e.gpu_id == gpu_id && e.pt_quiescence_unconfirmed())
     }
 
-    /// Returns `true` if any slot for `gpu_id` is still active, holds unconfirmed
-    /// PT/FECS quiescence quarantine, or retains an unrestored Pascal BAR1 binding.
-    pub fn has_unconfirmed_quiescence(&self, gpu_id: u32) -> bool {
+    fn has_retained_recovery(&self, gpu_id: u32, pci: *mut c_void) -> bool {
+        let owner = PciIdentity::of(pci);
         self.engines.iter().any(|e| {
-            e.gpu_id == gpu_id
-                && (e.active || e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
+            e.gpu_id == gpu_id && e.recovery_pending() && (pci.is_null() || e.pci_identity.matches(owner))
+        }) || self.detached_quarantine.iter().any(|entry| {
+            entry.gpu_id == gpu_id && (pci.is_null() || entry.owner.matches(owner))
         })
+    }
+
+    pub fn has_unconfirmed_quiescence(&self, gpu_id: u32, pci: *mut c_void) -> bool {
+        self.by_gpu(gpu_id).is_some() || self.has_retained_recovery(gpu_id, pci)
     }
 
     #[inline(never)]
@@ -7784,20 +7902,27 @@ impl LiveEnginePool {
         if !hw_reset_verified {
             return Err(-16);
         }
-        let mut first_err = None;
-        for eng in self.engines.iter_mut() {
-            if eng.gpu_id == gpu_id && !eng.active {
-                if let Err(err) = eng.confirm_pt_quiescence_after_reset(pci, true) {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
+        if pci.is_null() {
+            return if self.has_retained_recovery(gpu_id, pci) { Err(-19) } else { Ok(()) };
+        }
+        let owner = PciIdentity::of(pci);
+        self.detach_foreign_recovery(gpu_id, owner)?;
+        let mut result = Ok(());
+        for engine in &mut self.engines {
+            if engine.gpu_id == gpu_id && engine.recovery_pending() && engine.pci_identity.matches(owner) {
+                result = result.and(engine.confirm_pt_quiescence_after_reset(pci, true));
             }
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.detached_quarantine.retain_unordered(|entry| {
+            if !entry.matches(gpu_id, owner) {
+                return true;
+            }
+            entry.clear_page_tables();
+            let retired = PascalRegisters(pci).restore_userd_bar1(&mut entry.pascal_userd_bar1);
+            result = result.and(retired);
+            retired.is_err()
+        });
+        result
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
@@ -8517,6 +8642,10 @@ impl LiveEnginePool {
         for eng in self.engines.iter_mut() {
             eng.clear_and_free();
         }
+        for entry in self.detached_quarantine.iter_mut() {
+            entry.clear_page_tables();
+        }
+        self.detached_quarantine.clear_and_free();
     }
 
     #[inline(never)]
@@ -9627,11 +9756,19 @@ mod tests {
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
     }
 
+    pub(super) fn mock_pci_identity(pci: *mut c_void) -> Option<u64> {
+        ACTIVE_MOCK_PCI.with(|active| (active.get() == pci).then_some(pci as u64))
+    }
+
     struct MockPraminGuard(*mut c_void);
 
     impl MockPraminGuard {
         fn install() -> Self {
-            let token = 0x1000usize as *mut c_void;
+            Self::with_token(0x1000)
+        }
+
+        fn with_token(address: usize) -> Self {
+            let token = address as *mut c_void;
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(MockPramin::new()));
             ACTIVE_MOCK_PCI.with(|c| c.set(token));
             Self(token)
@@ -11801,7 +11938,7 @@ mod tests {
         );
         mock.with(|m| m.fail_tlb_flush = true);
         pool_eng.finish_space_map(7, pool_pde3, false);
-        assert!(!pool.deactivate_gpu(7));
+        assert!(!pool.deactivate_gpu(7, mock.pci()));
         assert!(pool.pt_quiescence_unconfirmed(7));
         assert!(pool.by_gpu(7).is_none());
 
@@ -11815,7 +11952,7 @@ mod tests {
             pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
             Ok(())
         );
-        assert!(pool.deactivate_gpu(8));
+        assert!(pool.deactivate_gpu(8, mock.pci()));
 
         assert_eq!(
             pool.confirm_pt_quiescence_after_reset(7, mock.pci(), true),
@@ -11826,7 +11963,7 @@ mod tests {
             pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
             Ok(())
         );
-        assert!(pool.deactivate_gpu(7));
+        assert!(pool.deactivate_gpu(7, mock.pci()));
         pool.clear_and_free();
     }
 
@@ -11952,7 +12089,7 @@ mod tests {
         );
         mock.with(|m| m.fail_tlb_flush = true);
         eng.finish_space_map(7, pde3, false);
-        assert!(!pool.deactivate_gpu(7));
+        assert!(!pool.deactivate_gpu(7, mock.pci()));
         assert!(pool.pt_quiescence_unconfirmed(7));
         assert!(pool.by_gpu(7).is_none());
 
@@ -11977,7 +12114,7 @@ mod tests {
             Ok(())
         );
         assert!(pool.by_gpu(7).is_some());
-        assert!(pool.deactivate_gpu(7));
+        assert!(pool.deactivate_gpu(7, mock.pci()));
         pool.clear_and_free();
     }
 
@@ -12170,7 +12307,7 @@ mod tests {
             Ok(())
         );
         assert!(pool.by_gpu(9).is_some());
-        assert!(pool.deactivate_gpu(9));
+        assert!(pool.deactivate_gpu(9, mock.pci()));
         pool.clear_and_free();
 
         // Conversely, a timed-out `fecs_bind` (`fecs_golden_ok = false`, mailbox reads 0 ->
@@ -12241,10 +12378,10 @@ mod tests {
         });
         // BAR1 restore failure must propagate as `false` even with no pending PT detaches,
         // while keeping `pt_quiescence_unconfirmed` separate from BAR1 retention.
-        assert!(!pool.deactivate_gpu(7));
+        assert!(!pool.deactivate_gpu(7, mock.pci()));
         assert!(!pool.pt_quiescence_unconfirmed(7));
-        assert!(pool.has_unconfirmed_quiescence(7));
-        assert!(!pool.deactivate_gpu(7));
+        assert!(pool.has_unconfirmed_quiescence(7, mock.pci()));
+        assert!(!pool.deactivate_gpu(7, mock.pci()));
         assert!(pool.by_gpu(7).is_none());
 
         // Simulate hardware GPU reset clearing BAR1 registers to 0 (different from saved
@@ -12276,15 +12413,54 @@ mod tests {
             pool.confirm_pt_quiescence_after_reset(7, mock.pci(), true),
             Ok(())
         );
-        assert!(!pool.has_unconfirmed_quiescence(7));
+        assert!(!pool.has_unconfirmed_quiescence(7, mock.pci()));
         assert_eq!(mock.with(|m| m.bar1_block), prev_block);
         assert_eq!(mock.with(|m| m.bar1_userd_base), prev_userd);
         assert_eq!(
             pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
             Ok(())
         );
-        assert!(pool.deactivate_gpu(7));
-        assert!(!pool.has_unconfirmed_quiescence(7));
+        assert!(pool.deactivate_gpu(7, mock.pci()));
+        assert!(!pool.has_unconfirmed_quiescence(7, mock.pci()));
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn replacement_reset_preserves_predecessor_pascal_binding() {
+        let old = MockPraminGuard::install();
+        let old_pci = old.pci();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let gpu_id = 7;
+        let mut pool = LiveEnginePool::new();
+        pool.activate_legacy(gpu_id, old_pci, gp100, 0x1000, 0x1_0000_0000, false).unwrap();
+        pool.by_gpu_mut(gpu_id).unwrap().pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data: 0x0010_0000,
+            bytes: 0x20_0000,
+            previous_block: 0x1234,
+            previous_userd: 0x5678,
+            programmed_block: 0x8000_2000,
+            programmed_userd: 0x1000_4000,
+            ready: true,
+        });
+        old.with(|m| m.fail_bar1_write = true);
+        assert!(!pool.deactivate_gpu(gpu_id, old_pci));
+        drop(old);
+
+        let replacement = MockPraminGuard::with_token(0x2000);
+        let pci = replacement.pci();
+        assert_eq!(pool.confirm_pt_quiescence_after_reset(gpu_id, pci, true), Ok(()));
+        assert!(!pool.has_unconfirmed_quiescence(gpu_id, pci));
+        assert_eq!(replacement.with(|m| (m.bar1_block, m.bar1_userd_base)), (0, 0));
+        assert_eq!(pool.detached_quarantine.len(), 1);
+        pool.activate_legacy(gpu_id, pci, gp100, 0x1000, 0x1_0000_0000, false).unwrap();
+        assert!(pool.deactivate_gpu(gpu_id, pci));
+        drop(replacement);
+
+        let returned = MockPraminGuard::install();
+        assert!(pool.has_unconfirmed_quiescence(gpu_id, returned.pci()));
+        assert_eq!(pool.confirm_pt_quiescence_after_reset(gpu_id, returned.pci(), true), Ok(()));
+        assert_eq!(returned.with(|m| (m.bar1_block, m.bar1_userd_base)), (0x1234, 0x5678));
+        assert!(pool.detached_quarantine.is_empty());
         pool.clear_and_free();
     }
 
@@ -12319,7 +12495,7 @@ mod tests {
         );
         mock.with(|m| m.fail_tlb_flush = true);
         eng.finish_space_map(7, pde3, false);
-        assert!(!pool.deactivate_gpu(7));
+        assert!(!pool.deactivate_gpu(7, mock.pci()));
         assert!(pool.pt_quiescence_unconfirmed(7));
 
         mock.with(|m| m.fail_tlb_flush = false);
@@ -12344,7 +12520,7 @@ mod tests {
             pool.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
             Ok(())
         );
-        assert!(pool.deactivate_gpu(7));
+        assert!(pool.deactivate_gpu(7, mock.pci()));
         pool.clear_and_free();
     }
 
@@ -12548,7 +12724,7 @@ mod tests {
         );
         assert_eq!(mock.with(|m| m.fecs_unload_count), 1);
         assert!(pool.pt_quiescence_unconfirmed(9));
-        assert!(pool.has_unconfirmed_quiescence(9));
+        assert!(pool.has_unconfirmed_quiescence(9, mock.pci()));
         let quarantined_slot = pool
             .engines
             .iter()
@@ -12567,7 +12743,7 @@ mod tests {
             pool.confirm_pt_quiescence_after_reset(9, mock.pci(), false),
             Err(-16)
         );
-        assert!(pool.has_unconfirmed_quiescence(9));
+        assert!(pool.has_unconfirmed_quiescence(9, mock.pci()));
 
         // Verified hardware reset clears quarantine and allows clean reactivation.
         assert_eq!(
@@ -12575,12 +12751,12 @@ mod tests {
             Ok(())
         );
         assert!(!pool.pt_quiescence_unconfirmed(9));
-        assert!(!pool.has_unconfirmed_quiescence(9));
+        assert!(!pool.has_unconfirmed_quiescence(9, mock.pci()));
         assert_eq!(
             pool.activate(9, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
             Ok(())
         );
-        assert!(pool.deactivate_gpu(9));
+        assert!(pool.deactivate_gpu(9, mock.pci()));
         pool.clear_and_free();
     }
 
