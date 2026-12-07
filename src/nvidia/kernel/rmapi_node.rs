@@ -2260,12 +2260,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
 
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
+/// Returns `true` if page-table quarantine drained cleanly (or no live engine was active for
+/// `pci`), and `false` if unresolved page-table cleanup remained and quiescence is unconfirmed.
+///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
+pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2285,7 +2288,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            let pt_clean = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -2295,7 +2298,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            return pt_clean;
         }
+        true
     }
 }
 

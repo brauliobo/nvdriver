@@ -793,7 +793,11 @@ pub(crate) fn run_runtime_hold(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
+            // If page-table quarantine could not drain cleanly, `LiveEngine::deactivate()`
+            // latches `pt_quiescence_unconfirmed` (and emits `NOTE_PT_QUIESCENCE_UNCONFIRMED`)
+            // so subsequent activation refuses to reset the VRAM allocation window until
+            // quiescence is explicitly confirmed.
+            let _ = crate::rmapi_node::deactivate_runtime(pci);
         }
         mapped
     } else {
