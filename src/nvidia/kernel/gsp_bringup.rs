@@ -2630,6 +2630,52 @@ pub fn teardown_all_gsp_sessions() {
     }
 }
 
+/// Reports the PM/AER DMA-quarantine state for `gpu_id` (`0` = none).
+/// Follow-up GSP session-pool PRs wire retained-DMA/unquiesced tracking here.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
+    let _ = gpu_id;
+    0
+}
+
+/// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation.
+/// Follow-up GSP session-pool PRs quarantine live sessions here.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
+    let _ = gpu_id;
+}
+
+/// Retries safe BAR0 teardown for transiently retained DMA on PM/AER resume.
+/// Follow-up GSP session-pool PRs implement retained-session retry here.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
+    let _ = gpu_id;
+    0
+}
+
+/// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
+/// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32) -> i32 {
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    {
+        let _node_guard = NodeLockGuard::acquire();
+        crate::ga10x::end(gpu_id);
+        crate::gsp_route::forget_gpu(gpu_id, None);
+        teardown_gsp_rm(gpu_id);
+        0
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn is_ambiguous_rm_control_result(res: &Result<NvStatus, (NvStatus, bool)>) -> bool {

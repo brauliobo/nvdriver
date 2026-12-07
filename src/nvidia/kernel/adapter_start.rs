@@ -2531,13 +2531,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    _ => break,
+                    rc => {
+                        if rc < 0 {
+                            park_err = Some(rc);
+                        }
+                        break;
+                    }
                 }
             }
             let mut restore_err: Option<i32> = None;
@@ -2579,7 +2585,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
-            return match restore_err {
+            return match restore_err.or(park_err) {
                 Some(err) => Err(err),
                 None => Ok(()),
             };

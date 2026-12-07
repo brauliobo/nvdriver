@@ -27,7 +27,7 @@ unsafe extern "C" {
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
-    fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
@@ -1805,11 +1805,12 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     }
     publish_facts(gpu_id);
     if level >= 9 {
-        unsafe {
+        let park_err = unsafe {
             nv_rs_rm_api_lock();
-            nv_rs_runtime_park(pci);
+            let rc = nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
-        }
+            rc
+        };
         // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
         // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
         // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
@@ -1817,6 +1818,9 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         end(gpu_id);
         crate::gsp_route::forget_gpu(gpu_id, None);
         unsafe { nv_rs_rmapi_node_unlock() };
+        if park_err < 0 {
+            return Err(park_err);
+        }
     }
     Ok(())
 }
