@@ -1696,6 +1696,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     })();
     match r {
         Ok(p) => {
+            // Capture the booted firmware version before publishing the slot as ACTIVE so
+            // concurrent removal cannot free `p` or `(*p).gsp` prior to the dereference.
+            let booted_ver = unsafe { (*(*p).gsp).booted_driver_version() };
             slot.pci_token.store(pci as usize, Ordering::Relaxed);
             slot.dsn.store(cur_dsn, Ordering::Relaxed);
             slot.dma_leaked.store(false, Ordering::Relaxed);
@@ -1703,6 +1706,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
             slot.gpu.store(p, Ordering::Relaxed);
             slot.state_gpu
                 .store(pack_slot_state(ACTIVE, gpu_id), Ordering::Release);
+            {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            }
             Ok(slot_gen)
         }
         Err((e, dma_leaked, pending_hbm)) => {

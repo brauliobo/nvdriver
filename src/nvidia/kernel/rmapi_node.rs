@@ -4759,10 +4759,10 @@ fn auto_default_version_for_abi() -> &'static [u8] {
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
-        match crate::gsp_bringup::gsp_abi() {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
-        }
+        nv_rs_core::rmapi::client::default_auto_driver_version(
+            crate::ga10x::gsp_enabled(),
+            crate::gsp_bringup::gsp_abi(),
+        )
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -4865,6 +4865,11 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
         match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
             Some(abi) => {
                 crate::gsp_bringup::set_gsp_abi(abi);
+                let _ver_guard = VersionLockGuard::acquire();
+                if nv_rs_core::rmapi::client::is_auto_driver_version() {
+                    let default_ver = auto_default_version_for_abi();
+                    nv_rs_core::rmapi::client::sync_auto_booted_driver_version(default_ver);
+                }
                 true
             }
             None => false,

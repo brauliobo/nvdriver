@@ -1747,6 +1747,10 @@ pub(crate) fn pre(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
+    if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len()) {
+        wr(top, 28, ST_NOT_SUPPORTED);
+        return Some(0);
+    }
     if let Some(target_len) = nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
     {
         return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
