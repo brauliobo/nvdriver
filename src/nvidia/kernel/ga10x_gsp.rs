@@ -164,6 +164,10 @@ const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// that could not be read (its shared-memory read failed, or GSP has not published all of its elements yet); later
 /// passes wait for an interrupt or an RPC wait to read the queue again.
 const GMC_RX_STALL_RETRIES: u8 = 8;
+/// [`Ga10xGsp::gmc_head_settled`]: reads of a stalled status-queue head that fail are retried this many times,
+/// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
+/// under the RM lock instead of the poll deadline (stock does not retry it at all).
+const GMC_HEAD_READ_RETRIES: u32 = 3;
 /// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
 const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
@@ -3476,12 +3480,11 @@ impl Ga10xGsp {
             }
             self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
                                      // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED;
-                                     // 615 tests the bit of MAILBOX0, the 580 path the whole value)
-            let mbox0 = self.frd(GSP, 0x040);
+                                     // 615 tests the bit of MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
             let suspended = if self.gmc {
-                mbox0 & 0x8000_0000 != 0
+                self.gsp_suspended()
             } else {
-                mbox0 == 0x8000_0000
+                self.frd(GSP, 0x040) == 0x8000_0000
             };
             if !self.riscv_active() && !suspended {
                 self.dump(b"RISC-V not active after booter-load\0");
@@ -3987,6 +3990,8 @@ struct DrainOut {
     records: u32,
     /// The drain ended on an empty queue (not on a record still being published, nor on its deadline).
     empty: bool,
+    /// The drain's error came from reading the queue head (`recv_gmc`), not from handling a record.
+    rx_failed: bool,
 }
 
 /// The payload of the status record `recv_gmc` left in `elem`: its logical length is the element header's
@@ -4188,9 +4193,10 @@ impl Ga10xGsp {
     }
 
     /// Before an RM RPC is published: a status queue head that stayed unreadable or incomplete through the deferred
-    /// passes ([`GMC_RX_STALL_RETRIES`]) is drained for up to one receive poll timeout. When it still yields no record
-    /// and no empty queue, the transport is taken out of service (`ENODEV`, nothing published), so callers do not
-    /// publish behind it and wait out their RPC deadline one after another under the RM lock.
+    /// passes ([`GMC_RX_STALL_RETRIES`]) is drained again. A head still being published is waited for up to one
+    /// receive poll timeout; a head whose read fails is retried [`GMC_HEAD_READ_RETRIES`] times only. When it still
+    /// yields no record and no empty queue, the transport is taken out of service (`ENODEV`, nothing published), so
+    /// callers do not publish behind it and wait out their RPC deadline one after another under the RM lock.
     #[cold]
     #[inline(never)]
     fn gmc_head_settled(&mut self) -> Result<(), i32> {
@@ -4198,13 +4204,20 @@ impl Ga10xGsp {
             return Ok(());
         }
         let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
+        let mut read_failures = 0u32;
         loop {
             let mut out = DrainOut::default();
             let r = self.drain_gmc(u32::MAX, 0, end, &mut out);
             if r.is_ok() && (out.records > 0 || out.empty) {
                 return Ok(());
             }
-            if r.is_err() || now_ns() > end {
+            if r.is_err() && out.rx_failed {
+                read_failures += 1;
+            }
+            // a failed read of the head gets a few short retries (a transient read recovers, a persistent one does
+            // not hold the RM lock); a failed dispatch of a record is final; a head still being published is waited
+            // for until the deadline
+            if (r.is_err() && !out.rx_failed) || read_failures > GMC_HEAD_READ_RETRIES || now_ns() > end {
                 self.error(
                     b"gmc: status queue head stays unreadable or incomplete: GSP-RM transport stopped (stalls)\0",
                     u64::from(self.gmc_rx_stalls),
@@ -4236,7 +4249,7 @@ impl Ga10xGsp {
             if now_ns() > end {
                 return Ok(false);
             }
-            let t = match self.recv_gmc()? {
+            let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
                 GmcRx::Empty => {
                     out.empty = true;
