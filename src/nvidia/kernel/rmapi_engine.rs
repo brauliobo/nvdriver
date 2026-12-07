@@ -332,6 +332,11 @@ pub struct CreatedPtLink {
     pub parent_link_idx: u32,
     pub parent_cleared: bool,
     pub retain: bool,
+    /// True when this link cannot be detached immediately ONLY because a child link was
+    /// quarantined (not because of genuine populated/sparse content). Ancestors with
+    /// `deferred_by_child && !retain` are queued into `unresolved_pt_detaches` so retry
+    /// re-scans and reclaims them once their pending children resolve.
+    pub deferred_by_child: bool,
     pub is_leaf: bool,
     pub detach_started: bool,
 }
@@ -393,11 +398,16 @@ pub struct UnresolvedPtDetach {
     pub child_bytes: u64,
     pub parent_cleared: bool,
     /// True if a detach write to `parent_entry_phys` may have already been issued for this
-    /// record. When false (recorded because abort could not read the parent slot or scan the
-    /// child table), retry only detaches if the parent still points to `child_phys` and the
-    /// child table is verified all-zero; if the slot no longer points to `child_phys`, retry
-    /// retires the record without double-freeing `child_phys`.
+    /// record. When false (and `!owns_child_alloc`), retry only detaches if the parent still
+    /// points to `child_phys` and the child table is verified all-zero; if the slot no longer
+    /// points to `child_phys`, retry retires the record without double-freeing `child_phys`.
     pub detach_started: bool,
+    /// True when this quarantine record still holds exclusive allocation ownership of
+    /// `child_phys` (e.g., a newly allocated page whose initial publication write failed
+    /// before storing and whose rollback detach could not select the PRAMIN window). When
+    /// `parent_entry_phys` no longer references `child_phys`, retry confirms bus flush +
+    /// TLB invalidation and recycles `child_phys` instead of dropping the record.
+    pub owns_child_alloc: bool,
 }
 
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
@@ -1043,6 +1053,15 @@ impl LiveEngine {
         Ok(val)
     }
 
+    /// Returns true if either 32-bit half of an MMU v2 PDE/PTE read via `pramin_read64_checked`
+    /// is all-ones (`0xFFFF_FFFF`), indicating a full or half-failed PCIe/MMIO read sentinel.
+    /// Legitimate MMU v2 PDEs, PTEs, and `SPARSE_PTE` always leave reserved bits zero in both
+    /// 32-bit halves (low bits `[7,5,4]` / PDE bits `[7:3,0]`; high bits `[55:54]`).
+    #[inline]
+    fn mmu_entry_half_all_ones(val: u64) -> bool {
+        (val as u32) == u32::MAX || ((val >> 32) as u32) == u32::MAX
+    }
+
     fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
         let saved = self
             .pci_read32_checked(PRAMIN_WIN_REG)
@@ -1548,6 +1567,7 @@ impl LiveEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_unresolved_pt_detach(
         &mut self,
         pde3: u64,
@@ -1556,6 +1576,7 @@ impl LiveEngine {
         child_bytes: u64,
         parent_cleared: bool,
         detach_started: bool,
+        owns_child_alloc: bool,
     ) {
         for existing in self.unresolved_pt_detaches.iter_mut() {
             if existing.pde3 == pde3
@@ -1564,6 +1585,7 @@ impl LiveEngine {
             {
                 existing.parent_cleared = existing.parent_cleared && parent_cleared;
                 existing.detach_started = existing.detach_started || detach_started;
+                existing.owns_child_alloc = existing.owns_child_alloc || owns_child_alloc;
                 return;
             }
         }
@@ -1574,31 +1596,55 @@ impl LiveEngine {
             child_bytes,
             parent_cleared,
             detach_started,
+            owns_child_alloc,
         });
     }
 
     /// Unwinds newly created parent->child page-table links (skipping any marked `retain`)
     /// in reverse creation order (child-most first), flushes the bus and invalidates the MMU
     /// TLB for `pde3`, and returns detached pages to `free_pt_4k` / `free_pt_8k` only when
-    /// every non-retained parent clear and invalidation succeeds. Unconfirmed detaches are
-    /// quarantined in `unresolved_pt_detaches` (for which capacity was pre-reserved).
+    /// every non-retained parent clear and invalidation succeeds. Unconfirmed detaches (and
+    /// any ancestors deferred behind a failed child clear) are quarantined in
+    /// `unresolved_pt_detaches` (for which capacity was pre-reserved) with
+    /// `owns_child_alloc = true`.
     #[inline(never)]
     fn retire_created_pt_links(&mut self, pde3: u64, created_links: &mut KernelVec<CreatedPtLink>) {
         if !created_links.as_slice().iter().any(|link| !link.retain) {
             return;
         }
         let mut all_cleared = true;
-        for link in created_links.as_mut_slice().iter_mut().rev() {
+        let link_count = created_links.len();
+        for idx in (0..link_count).rev() {
+            let link = created_links.as_slice()[idx];
             if link.retain {
+                continue;
+            }
+            if link.deferred_by_child {
+                if link.parent_link_idx != NO_CREATED_LINK {
+                    if let Some(parent) = created_links
+                        .as_mut_slice()
+                        .get_mut(link.parent_link_idx as usize)
+                    {
+                        parent.deferred_by_child = true;
+                    }
+                }
+                all_cleared = false;
                 continue;
             }
             match self.pramin_write64_checked(link.parent_entry_phys, 0) {
                 Ok(()) => {
-                    link.parent_cleared = true;
-                    link.detach_started = true;
+                    let slot = &mut created_links.as_mut_slice()[idx];
+                    slot.parent_cleared = true;
+                    slot.detach_started = true;
                 }
                 Err((_, may_have_stored)) => {
-                    link.detach_started = may_have_stored;
+                    let slice = created_links.as_mut_slice();
+                    slice[idx].detach_started = may_have_stored;
+                    if link.parent_link_idx != NO_CREATED_LINK {
+                        if let Some(parent) = slice.get_mut(link.parent_link_idx as usize) {
+                            parent.deferred_by_child = true;
+                        }
+                    }
                     all_cleared = false;
                 }
             }
@@ -1638,13 +1684,15 @@ impl LiveEngine {
                             link.child_bytes,
                             link.parent_cleared,
                             link.detach_started,
+                            true,
                         );
                     }
                 }
                 return;
             }
         }
-        // Quarantine in child-most-first order for later retry or teardown.
+        // Quarantine in child-most-first order for later retry or teardown, preserving exclusive
+        // child allocation ownership for links created by this failed transaction.
         while let Some(link) = created_links.pop() {
             if link.retain {
                 continue;
@@ -1656,6 +1704,7 @@ impl LiveEngine {
                 link.child_bytes,
                 link.parent_cleared,
                 link.detach_started,
+                true,
             );
         }
     }
@@ -1666,6 +1715,15 @@ impl LiveEngine {
     /// leaves it live and drops its quarantine record.
     #[inline(never)]
     fn retry_unresolved_pt_detaches_for_pdb(&mut self, target_pde3: u64) {
+        self.retry_unresolved_pt_detaches_for_pdb_inner(target_pde3, true);
+    }
+
+    #[inline(never)]
+    fn retry_unresolved_pt_detaches_for_pdb_inner(
+        &mut self,
+        target_pde3: u64,
+        drop_populated: bool,
+    ) {
         if self.unresolved_pt_detaches.is_empty()
             || !self.active
             || self.pci.is_null()
@@ -1673,30 +1731,34 @@ impl LiveEngine {
         {
             return;
         }
-        if !self
-            .unresolved_pt_detaches
-            .as_slice()
-            .iter()
-            .any(|e| e.pde3 == target_pde3)
-        {
-            return;
-        }
-        let total = self.unresolved_pt_detaches.len();
         let mut remaining = AutoKernelVec::<UnresolvedPtDetach>::new();
         let mut ready = AutoKernelVec::<UnresolvedPtDetach>::new();
-        if !remaining.0.reserve_total(total) || !ready.0.reserve_total(total) {
-            return;
-        }
-        let mut io_failed = false;
-        let mut need_4k = 0usize;
-        let mut need_8k = 0usize;
-        for cur_idx in 0..total {
-            let mut entry = self.unresolved_pt_detaches.as_slice()[cur_idx];
-            if entry.pde3 != target_pde3 || io_failed {
-                let _ = remaining.0.push(entry);
-                continue;
+        // Up to 5 passes (one per MMU v2 hierarchy level) so ancestors deferred behind an
+        // out-of-order pending child resolve once their children finish in an earlier pass.
+        for _pass in 0..5 {
+            if !self
+                .unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.pde3 == target_pde3)
+            {
+                return;
             }
-            if !entry.parent_cleared {
+            let total = self.unresolved_pt_detaches.len();
+            remaining.0.clear_len();
+            ready.0.clear_len();
+            if !remaining.0.reserve_total(total) || !ready.0.reserve_total(total) {
+                return;
+            }
+            let mut io_failed = false;
+            let mut need_4k = 0usize;
+            let mut need_8k = 0usize;
+            for cur_idx in 0..total {
+                let mut entry = self.unresolved_pt_detaches.as_slice()[cur_idx];
+                if entry.pde3 != target_pde3 || io_failed {
+                    let _ = remaining.0.push(entry);
+                    continue;
+                }
                 let entry_end = entry.child_phys.saturating_add(entry.child_bytes);
                 let has_pending_child = remaining
                     .0
@@ -1711,84 +1773,95 @@ impl LiveEngine {
                     let _ = remaining.0.push(entry);
                     continue;
                 }
-                let existing = match self.pramin_read64_checked(entry.parent_entry_phys) {
-                    Ok(v) if v != u64::MAX => v,
-                    _ => {
-                        io_failed = true;
-                        let _ = remaining.0.push(entry);
-                        continue;
-                    }
-                };
-                let expected = ((entry.child_phys >> 12) << 8) | 2;
-                if existing == expected {
-                    match self.table_all_zero_checked(entry.child_phys, entry.child_bytes) {
-                        Ok(true) => {
-                            match self.pramin_write64_checked(entry.parent_entry_phys, 0) {
-                                Ok(()) => {
-                                    entry.parent_cleared = true;
-                                    entry.detach_started = true;
-                                }
-                                Err((_, may_have_stored)) => {
-                                    if may_have_stored {
-                                        entry.detach_started = true;
-                                    }
-                                    io_failed = true;
-                                    let _ = remaining.0.push(entry);
-                                    continue;
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            // A subsequent mapping adopted and populated this still-linked table
-                            // (or it already held live/sparse PTEs when abort failed to scan it).
-                            continue;
-                        }
-                        Err(_) => {
+                if !entry.parent_cleared {
+                    let existing = match self.pramin_read64_checked(entry.parent_entry_phys) {
+                        Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                        _ => {
                             io_failed = true;
                             let _ = remaining.0.push(entry);
                             continue;
                         }
+                    };
+                    let expected = ((entry.child_phys >> 12) << 8) | 2;
+                    if existing == expected {
+                        match self.table_all_zero_checked(entry.child_phys, entry.child_bytes) {
+                            Ok(true) => {
+                                match self.pramin_write64_checked(entry.parent_entry_phys, 0) {
+                                    Ok(()) => {
+                                        entry.parent_cleared = true;
+                                        entry.detach_started = true;
+                                    }
+                                    Err((_, may_have_stored)) => {
+                                        if may_have_stored {
+                                            entry.detach_started = true;
+                                        }
+                                        io_failed = true;
+                                        let _ = remaining.0.push(entry);
+                                        continue;
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                // A subsequent mapping adopted and populated this still-linked
+                                // table (or it still holds unrolled-back PTEs that an in-flight
+                                // unmap is about to clear when `drop_populated == false`).
+                                if !drop_populated {
+                                    let _ = remaining.0.push(entry);
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                io_failed = true;
+                                let _ = remaining.0.push(entry);
+                                continue;
+                            }
+                        }
+                    } else if !entry.detach_started && !entry.owns_child_alloc {
+                        // Abort failed to read the parent slot before any detach write was
+                        // attempted (and this record does not carry exclusive allocation
+                        // ownership), and the slot no longer points to `child_phys` (already
+                        // reclaimed by prefix rollback/unmap or replaced). Retire the record
+                        // without double-freeing.
+                        continue;
+                    } else {
+                        entry.parent_cleared = true;
                     }
-                } else if !entry.detach_started {
-                    // Abort failed to read the parent slot before any detach write was attempted,
-                    // and the slot no longer points to `child_phys` (already reclaimed by prefix
-                    // rollback/unmap or replaced). Retire the record without double-freeing.
-                    continue;
-                } else {
-                    entry.parent_cleared = true;
+                }
+                match entry.child_bytes {
+                    0x1000 => need_4k = need_4k.saturating_add(1),
+                    0x2000 => need_8k = need_8k.saturating_add(1),
+                    _ => {}
+                }
+                let _ = ready.0.push(entry);
+            }
+            let can_reclaim = !ready.0.is_empty()
+                && self
+                    .free_pt_4k
+                    .reserve_total(self.free_pt_4k.len().saturating_add(need_4k))
+                && self
+                    .free_pt_8k
+                    .reserve_total(self.free_pt_8k.len().saturating_add(need_8k))
+                && self.flush_bus_checked().is_ok()
+                && self.flush_tlb_checked(target_pde3).is_ok();
+            if can_reclaim {
+                for &entry in ready.0.as_slice() {
+                    if !self.return_pt_to_free_pool(entry.child_phys, entry.child_bytes) {
+                        let _ = remaining.0.push(entry);
+                    }
                 }
             }
-            match entry.child_bytes {
-                0x1000 => need_4k = need_4k.saturating_add(1),
-                0x2000 => need_8k = need_8k.saturating_add(1),
-                _ => {}
-            }
-            let _ = ready.0.push(entry);
-        }
-        let can_reclaim = !ready.0.is_empty()
-            && self
-                .free_pt_4k
-                .reserve_total(self.free_pt_4k.len().saturating_add(need_4k))
-            && self
-                .free_pt_8k
-                .reserve_total(self.free_pt_8k.len().saturating_add(need_8k))
-            && self.flush_bus_checked().is_ok()
-            && self.flush_tlb_checked(target_pde3).is_ok();
-        if can_reclaim {
-            for &entry in ready.0.as_slice() {
-                if !self.return_pt_to_free_pool(entry.child_phys, entry.child_bytes) {
-                    let _ = remaining.0.push(entry);
+            self.unresolved_pt_detaches.clear_len();
+            if !can_reclaim {
+                for &entry in ready.0.as_slice() {
+                    let _ = self.unresolved_pt_detaches.push(entry);
                 }
             }
-        }
-        self.unresolved_pt_detaches.clear_len();
-        if !can_reclaim {
-            for &entry in ready.0.as_slice() {
+            for &entry in remaining.0.as_slice() {
                 let _ = self.unresolved_pt_detaches.push(entry);
             }
-        }
-        for &entry in remaining.0.as_slice() {
-            let _ = self.unresolved_pt_detaches.push(entry);
+            if io_failed || self.unresolved_pt_detaches.len() >= total {
+                break;
+            }
         }
     }
 
@@ -1811,7 +1884,7 @@ impl LiveEngine {
                                  is_leaf: bool|
          -> Result<(u64, Option<u32>), NvStatus> {
             let existing = self.pramin_read64_checked(entry_addr)?;
-            if existing == u64::MAX {
+            if Self::mmu_entry_half_all_ones(existing) {
                 return Err(status::INVALID_STATE);
             }
             // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
@@ -1876,6 +1949,7 @@ impl LiveEngine {
                                 parent_link_idx,
                                 parent_cleared: false,
                                 retain: false,
+                                deferred_by_child: false,
                                 is_leaf,
                                 detach_started: false,
                             });
@@ -1892,6 +1966,7 @@ impl LiveEngine {
                         parent_link_idx,
                         parent_cleared: false,
                         retain: false,
+                        deferred_by_child: false,
                         is_leaf,
                         detach_started: false,
                     });
@@ -2029,9 +2104,26 @@ impl LiveEngine {
         self.rollback_old_ptes(pde3, old_ptes, restore_sparse);
         // Keep every branch that rollback populated (e.g. restored `SPARSE_PTE` and its
         // ancestors), and retire only untouched newly created links once rollback invalidation
-        // is confirmed. Skip retirement entirely when rollback invalidation is unconfirmed.
+        // is confirmed. When rollback invalidation is unconfirmed, hand non-retained links
+        // in child-first order to pre-reserved `unresolved_pt_detaches` so subsequent unmap
+        // and retry can reclaim empty tables once translations are retired.
         if !self.last_map_unconfirmed {
             self.retire_created_pt_links(pde3, created_links);
+        } else {
+            while let Some(link) = created_links.pop() {
+                if link.retain {
+                    continue;
+                }
+                self.record_unresolved_pt_detach(
+                    pde3,
+                    link.parent_entry_phys,
+                    link.child_phys,
+                    link.child_bytes,
+                    false,
+                    false,
+                    false,
+                );
+            }
         }
     }
 
@@ -2193,7 +2285,7 @@ impl LiveEngine {
                 let phys = dma_addrs.0.as_slice()[(idx + i) as usize];
                 let pte_addr = pte4k + (pte_start + i) * 8;
                 let prev = match self.pramin_read64_checked(pte_addr) {
-                    Ok(v) if v != u64::MAX => v,
+                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                     Ok(_) => {
                         self.rollback_map_failure(
                             pde3,
@@ -2358,7 +2450,7 @@ impl LiveEngine {
     ) -> Result<Option<(u64, u64)>, NvStatus> {
         let read_next = |entry_addr: u64| -> Result<Option<u64>, NvStatus> {
             let existing = self.pramin_read64_checked(entry_addr)?;
-            if existing == u64::MAX {
+            if Self::mmu_entry_half_all_ones(existing) {
                 return Err(status::INVALID_STATE);
             }
             if (existing & 0x7) == 0x2 {
@@ -2391,7 +2483,11 @@ impl LiveEngine {
     fn table_all_zero_checked(&self, table_phys: u64, bytes: u64) -> Result<bool, NvStatus> {
         let qwords = bytes / 8;
         for idx in 0..qwords {
-            if self.pramin_read64_checked(table_phys + idx * 8)? != 0 {
+            let val = self.pramin_read64_checked(table_phys + idx * 8)?;
+            if Self::mmu_entry_half_all_ones(val) {
+                return Err(status::INVALID_STATE);
+            }
+            if val != 0 {
                 return Ok(false);
             }
         }
@@ -2436,7 +2532,7 @@ impl LiveEngine {
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
             return status::INVALID_ARGUMENT;
         }
-        self.retry_unresolved_pt_detaches_for_pdb(pde3);
+        self.retry_unresolved_pt_detaches_for_pdb_inner(pde3, false);
         let fill_pte = if restore_sparse {
             nv_rs_core::mmu::bar2_setup::SPARSE_PTE
         } else {
@@ -2482,6 +2578,7 @@ impl LiveEngine {
         if let Err(st) = self.flush_tlb_checked(pde3) {
             return st;
         }
+        let mut reclaim_failed = false;
         let empty_count = empty_tables.0.as_slice().len();
         if empty_count > 0 {
             let needed_free = self.free_pt_4k.len().checked_add(empty_count);
@@ -2526,25 +2623,31 @@ impl LiveEngine {
                         let _ = self.return_pt_to_free_pool(pte4k, 0x1000);
                     }
                 } else {
+                    reclaim_failed = true;
                     for &(pde0_slot, pte4k) in &empty_tables.0.as_slice()[..detached] {
                         if self
                             .pramin_write64_checked(pde0_slot, ((pte4k >> 12) << 8) | 2)
                             .is_err()
                         {
                             self.record_unresolved_pt_detach(
-                                pde3, pde0_slot, pte4k, 0x1000, false, true,
+                                pde3, pde0_slot, pte4k, 0x1000, false, true, false,
                             );
                         }
                     }
                     if self.flush_bus_checked().is_err() {
                         for &(pde0_slot, pte4k) in &empty_tables.0.as_slice()[..detached] {
                             self.record_unresolved_pt_detach(
-                                pde3, pde0_slot, pte4k, 0x1000, false, true,
+                                pde3, pde0_slot, pte4k, 0x1000, false, true, false,
                             );
                         }
                     }
                 }
+            } else {
+                reclaim_failed = true;
             }
+        }
+        if !reclaim_failed {
+            self.retry_unresolved_pt_detaches_for_pdb(pde3);
         }
         status::OK
     }
@@ -2560,8 +2663,10 @@ impl LiveEngine {
     /// (or quarantining) only newly prepared intermediate tables that remain all-zero and
     /// have no quarantined child records, while leaving pre-existing tables and populated/sparse
     /// branches intact. Links whose parent slot cannot be read or whose child table cannot be
-    /// scanned are recorded as unresolved retry entries (`detach_started = false`) into the
-    /// pre-reserved quarantine capacity while keeping their ancestors linked (`retain = true`).
+    /// scanned — and ancestors retained ONLY because a child was quarantined (not because of
+    /// genuine populated/sparse content) — are recorded as unresolved retry entries
+    /// (`detach_started = false`, `owns_child_alloc = false`) into pre-reserved quarantine
+    /// capacity so retry re-verifies emptiness before detaching.
     #[inline(never)]
     fn abort_prepared_map_links(&mut self) {
         let pde3 = self.prepared_map_pdb;
@@ -2591,17 +2696,44 @@ impl LiveEngine {
                     }
                 }
             };
-            if link.retain || self.table_has_quarantined_child(link.child_phys, link.child_bytes) {
+            let defer_parent = |slice: &mut [CreatedPtLink]| {
+                if link.parent_link_idx != NO_CREATED_LINK {
+                    if let Some(parent) = slice.get_mut(link.parent_link_idx as usize) {
+                        parent.deferred_by_child = true;
+                    }
+                }
+            };
+            if link.retain {
                 retain_with_parent(links.0.as_mut_slice());
+                continue;
+            }
+            if link.deferred_by_child
+                || self.table_has_quarantined_child(link.child_phys, link.child_bytes)
+            {
+                // Retained right now ONLY because a child is quarantined: queue this ancestor
+                // for retry so once pending children resolve, retry scans it for all-zeros
+                // before detaching/reclaiming (keeping populated or sparse branches linked).
+                self.record_unresolved_pt_detach(
+                    pde3,
+                    link.parent_entry_phys,
+                    link.child_phys,
+                    link.child_bytes,
+                    false,
+                    false,
+                    false,
+                );
+                let slice = links.0.as_mut_slice();
+                slice[idx].deferred_by_child = true;
+                defer_parent(slice);
                 continue;
             }
             let expected = ((link.child_phys >> 12) << 8) | 2;
             let existing = match self.pramin_read64_checked(link.parent_entry_phys) {
-                Ok(v) if v != u64::MAX => v,
+                Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                 _ => {
-                    // Parent slot unreadable or all-ones: record an unresolved retry entry
-                    // (`detach_started = false`) and retain ancestors until retry confirms
-                    // whether the child is still linked and all-zero.
+                    // Parent slot unreadable or has an all-ones half: record an unresolved retry
+                    // entry (`detach_started = false`, `owns_child_alloc = false`) and defer
+                    // ancestors until retry confirms whether the child is still linked and empty.
                     self.record_unresolved_pt_detach(
                         pde3,
                         link.parent_entry_phys,
@@ -2609,8 +2741,11 @@ impl LiveEngine {
                         link.child_bytes,
                         false,
                         false,
+                        false,
                     );
-                    retain_with_parent(links.0.as_mut_slice());
+                    let slice = links.0.as_mut_slice();
+                    slice[idx].deferred_by_child = true;
+                    defer_parent(slice);
                     continue;
                 }
             };
@@ -2630,13 +2765,19 @@ impl LiveEngine {
                             slot.detach_started = true;
                         }
                         Err((_, may_have_stored)) => {
+                            self.record_unresolved_pt_detach(
+                                pde3,
+                                link.parent_entry_phys,
+                                link.child_phys,
+                                link.child_bytes,
+                                false,
+                                may_have_stored,
+                                false,
+                            );
                             let slice = links.0.as_mut_slice();
                             slice[idx].detach_started = may_have_stored;
-                            if link.parent_link_idx != NO_CREATED_LINK {
-                                if let Some(parent) = slice.get_mut(link.parent_link_idx as usize) {
-                                    parent.retain = true;
-                                }
-                            }
+                            slice[idx].deferred_by_child = true;
+                            defer_parent(slice);
                             all_cleared = false;
                         }
                     }
@@ -2646,9 +2787,10 @@ impl LiveEngine {
                     retain_with_parent(links.0.as_mut_slice());
                 }
                 Err(_) => {
-                    // Child-table scan failed: record an unresolved retry entry
-                    // (`detach_started = false`) and retain ancestors so retry re-verifies
-                    // emptiness before detaching (and retires the entry if later populated).
+                    // Child-table scan failed or read an all-ones half: record an unresolved retry
+                    // entry (`detach_started = false`, `owns_child_alloc = false`) and defer
+                    // ancestors so retry re-verifies emptiness before detaching (and retires the
+                    // entry if later populated).
                     self.record_unresolved_pt_detach(
                         pde3,
                         link.parent_entry_phys,
@@ -2656,8 +2798,11 @@ impl LiveEngine {
                         link.child_bytes,
                         false,
                         false,
+                        false,
                     );
-                    retain_with_parent(links.0.as_mut_slice());
+                    let slice = links.0.as_mut_slice();
+                    slice[idx].deferred_by_child = true;
+                    defer_parent(slice);
                 }
             }
         }
@@ -2670,7 +2815,7 @@ impl LiveEngine {
             let mut need_4k = 0usize;
             let mut need_8k = 0usize;
             for link in links.0.as_slice() {
-                if link.retain {
+                if link.retain || link.deferred_by_child {
                     continue;
                 }
                 match link.child_bytes {
@@ -2687,7 +2832,7 @@ impl LiveEngine {
                 .reserve_total(self.free_pt_8k.len().saturating_add(need_8k));
             if cap_4k && cap_8k {
                 while let Some(link) = links.0.pop() {
-                    if link.retain {
+                    if link.retain || link.deferred_by_child {
                         continue;
                     }
                     self.retire_unresolved_pt_detach(pde3, link.parent_entry_phys, link.child_phys);
@@ -2699,6 +2844,7 @@ impl LiveEngine {
                             link.child_bytes,
                             link.parent_cleared,
                             link.detach_started,
+                            false,
                         );
                     }
                 }
@@ -2707,7 +2853,7 @@ impl LiveEngine {
         }
         // Quarantine in child-most-first order into pre-reserved `unresolved_pt_detaches`.
         while let Some(link) = links.0.pop() {
-            if link.retain {
+            if link.retain || link.deferred_by_child {
                 continue;
             }
             self.record_unresolved_pt_detach(
@@ -2717,6 +2863,7 @@ impl LiveEngine {
                 link.child_bytes,
                 link.parent_cleared,
                 link.detach_started,
+                false,
             );
         }
     }
@@ -2951,7 +3098,7 @@ impl LiveEngine {
                 let phys = vram_phys + (idx + i) * 0x1000;
                 let pte_addr = pte4k + (pte_start + i) * 8;
                 let prev = match self.pramin_read64_checked(pte_addr) {
-                    Ok(v) if v != u64::MAX => v,
+                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                     Ok(_) => {
                         self.rollback_map_failure(
                             pde3,
@@ -8415,7 +8562,10 @@ mod tests {
         fail_read_phys: Option<u64>,
         fail_read_remaining: usize,
         ones_read_phys: Option<u64>,
+        ones_read_skip: usize,
         ones_read_remaining: usize,
+        fail_pramin_win_read_after_write_fail: bool,
+        fail_pramin_win_read_armed: bool,
     }
 
     impl MockPramin {
@@ -8434,7 +8584,10 @@ mod tests {
                 fail_read_phys: None,
                 fail_read_remaining: 0,
                 ones_read_phys: None,
+                ones_read_skip: 0,
                 ones_read_remaining: 0,
+                fail_pramin_win_read_after_write_fail: false,
+                fail_pramin_win_read_armed: false,
             }
         }
 
@@ -8446,6 +8599,9 @@ mod tests {
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
             if offset == PRAMIN_WIN_REG {
+                if self.fail_pramin_win_read_armed {
+                    return Err(status::INVALID_STATE);
+                }
                 return Ok(self.win);
             }
             if offset == BUS_FLUSH_REG {
@@ -8472,9 +8628,13 @@ mod tests {
                     }
                 }
                 if let Some(target) = self.ones_read_phys {
-                    if (phys == target || phys == target + 4) && self.ones_read_remaining > 0 {
-                        self.ones_read_remaining -= 1;
-                        return Ok(u32::MAX);
+                    if phys == target || phys == target + 4 {
+                        if self.ones_read_skip > 0 {
+                            self.ones_read_skip -= 1;
+                        } else if self.ones_read_remaining > 0 {
+                            self.ones_read_remaining -= 1;
+                            return Ok(u32::MAX);
+                        }
                     }
                 }
                 return Ok(*self.vram.get(&phys).unwrap_or(&0));
@@ -8513,6 +8673,9 @@ mod tests {
                         if self.skip_fail_write_hits > 0 {
                             self.skip_fail_write_hits -= 1;
                         } else {
+                            if self.fail_pramin_win_read_after_write_fail {
+                                self.fail_pramin_win_read_armed = true;
+                            }
                             return Err(status::INVALID_STATE);
                         }
                     }
@@ -9605,6 +9768,7 @@ mod tests {
                 parent_link_idx: NO_CREATED_LINK,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: false,
                 detach_started: false,
             })
@@ -9619,6 +9783,7 @@ mod tests {
                 parent_link_idx: 0,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: false,
                 detach_started: false,
             })
@@ -9633,6 +9798,7 @@ mod tests {
                 parent_link_idx: 1,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: false,
                 detach_started: false,
             })
@@ -9647,6 +9813,7 @@ mod tests {
                 parent_link_idx: 2,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: true,
                 detach_started: false,
             })
@@ -9661,6 +9828,7 @@ mod tests {
                 parent_link_idx: 2,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: true,
                 detach_started: false,
             })
@@ -9675,6 +9843,7 @@ mod tests {
                 parent_link_idx: 1,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: false,
                 detach_started: false,
             })
@@ -9689,6 +9858,7 @@ mod tests {
                 parent_link_idx: 5,
                 parent_cleared: false,
                 retain: false,
+                deferred_by_child: false,
                 is_leaf: true,
                 detach_started: false,
             })
@@ -9755,7 +9925,7 @@ mod tests {
         // Map 3 chunks starting at `0x1ff_f000`:
         // - Chunk 0 (`0x1ff_f000`, 1 page): pre-existing leaf
         // - Chunk 1 (`0x200_0000`, 512 pages): new leaf `pte4k_1` (all 512 pages written -> SPARSE_PTE)
-        // - Chunk 2 (`0x400_0000`, 1 page): new leaf `pte4k_2` (fails read -> untouched sibling retired)
+        // - Chunk 2 (`0x0220_0000`, 1 page): new leaf `pte4k_2` (fails read -> untouched sibling retired)
         let predicted_pte4k_1 = eng.vram_cursor - 0x1000;
         let predicted_pte4k_2 = predicted_pte4k_1 - 0x1000;
         mock.with(|m| {
@@ -9784,7 +9954,7 @@ mod tests {
             mock.with(|m| m.read64(predicted_pte4k_1)),
             nv_rs_core::mmu::bar2_setup::SPARSE_PTE
         );
-        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x400_0000).unwrap(), None);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x0220_0000).unwrap(), None);
         assert_eq!(eng.free_pt_4k.as_slice(), &[predicted_pte4k_2]);
         eng.clear_and_free();
     }
@@ -9807,10 +9977,10 @@ mod tests {
         );
 
         // Case A: parent-slot read fails during `abort_prepared_map_links` under `kvzalloc` OOM
-        // -> pre-reserved quarantine captures the unreadable leaf (`detach_started = false`),
-        // its ancestor `pde0_1` stays linked, untouched sibling `pte4k_b` is reclaimed (with
-        // pre-reserved free-pool slot), and a later retry verifies emptiness before detaching
-        // and reclaiming `pte4k_a`.
+        // -> pre-reserved quarantine captures BOTH the unreadable leaf (`detach_started = false`)
+        // AND its deferred ancestor `pde0_1` (retained only because `pte4k_a` could not be
+        // checked), untouched sibling `pte4k_b` is reclaimed, and a later retry verifies emptiness
+        // before detaching and reclaiming BOTH `pte4k_a` and `pde0_1`.
         assert_eq!(
             eng.prepare_space_map(0, pde3, 0x2000_0000, 0x40_0000),
             status::OK
@@ -9835,21 +10005,27 @@ mod tests {
             eng.finish_space_map(0, pde3, false);
         }
         assert!(eng.prepared_map_links.is_empty());
-        // Sibling `pte4k_b` was detached & reclaimed; unreadable `pte4k_a` is quarantined with
-        // `detach_started = false` and its ancestor `pde0_1` remains linked.
+        // Sibling `pte4k_b` was detached & reclaimed; unreadable `pte4k_a` and its deferred
+        // ancestor `pde0_1` are both quarantined with `detach_started = false` and stay linked.
         assert_eq!(mock.with(|m| m.read64(slot_b)), 0);
         assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_b]);
         assert!(eng.free_pt_8k.is_empty());
         assert_ne!(mock.with(|m| m.read64(slot_a)), 0);
-        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
         let q = eng.unresolved_pt_detaches.as_slice()[0];
         assert_eq!(q.parent_entry_phys, slot_a);
         assert_eq!(q.child_phys, pte4k_a);
         assert!(!q.parent_cleared);
         assert!(!q.detach_started);
+        assert!(!q.owns_child_alloc);
+        let q_parent = eng.unresolved_pt_detaches.as_slice()[1];
+        assert_eq!(q_parent.child_phys, pde0_1);
+        assert!(!q_parent.parent_cleared);
+        assert!(!q_parent.detach_started);
+        assert!(!q_parent.owns_child_alloc);
 
         // Retry after read fault clears: verifies `pte4k_a` is all-zero, detaches `slot_a`,
-        // flushes TLB, and reclaims `pte4k_a` into `free_pt_4k` while `pde0_1` stays linked.
+        // then verifies `pde0_1` is all-zero, detaches `pde0_1`, flushes TLB, and reclaims BOTH.
         mock.with(|m| {
             m.fail_read_phys = None;
             m.fail_read_remaining = 0;
@@ -9858,17 +10034,19 @@ mod tests {
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert_eq!(mock.with(|m| m.read64(slot_a)), 0);
         assert!(eng.free_pt_4k.as_slice().contains(&pte4k_a));
-        assert!(!eng.free_pt_8k.as_slice().contains(&pde0_1));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_1]);
 
         // Case B: parent-slot read returns all-ones (`u64::MAX`) during abort for a leaf that
         // was ALREADY detached and reclaimed by prefix unmap -> retry sees `existing != expected`
-        // with `!detach_started` and retires the record WITHOUT double-freeing `pte4k_c`.
+        // with `!detach_started && !owns_child_alloc` and retires the leaf record WITHOUT
+        // double-freeing `pte4k_c`, while reclaiming the now-empty deferred ancestor `pde0_2`.
         eng.free_pt_4k.clear_len();
         eng.free_pt_8k.clear_len();
         assert_eq!(
             eng.prepare_space_map(0, pde3, 0x4000_0000, 0x20_0000),
             status::OK
         );
+        let pde0_2 = eng.prepared_map_links.as_slice()[0].child_phys;
         let (slot_c, pte4k_c) = eng
             .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
             .unwrap()
@@ -9900,26 +10078,31 @@ mod tests {
             m.ones_read_remaining = 2; // both 32-bit halves -> u64::MAX
         });
         eng.finish_space_map(0, pde3, false);
-        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
         assert!(!eng.unresolved_pt_detaches.as_slice()[0].detach_started);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].owns_child_alloc);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[1].child_phys, pde0_2);
         mock.with(|m| {
             m.ones_read_phys = None;
             m.ones_read_remaining = 0;
         });
         eng.retry_unresolved_pt_detaches_for_pdb(pde3);
         assert!(eng.unresolved_pt_detaches.is_empty());
-        // Must NOT double-free `pte4k_c` back into `free_pt_4k`.
+        // Must NOT double-free `pte4k_c` back into `free_pt_4k`, while reclaiming empty `pde0_2`.
         assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_2]);
 
         // Case C: child-table scan fails during `abort_prepared_map_links`, then a later map
-        // populates `pte4k_d` before retry succeeds -> retry re-verifies `pte4k_d`, sees it is
-        // non-empty, retires the quarantine entry, and leaves the populated table linked & live!
+        // populates `pte4k_d` before retry succeeds -> retry re-verifies `pte4k_d` and its
+        // deferred ancestor `pde0_3`, sees both are non-empty, retires both quarantine entries,
+        // and leaves the populated subtree linked & live!
         eng.free_pt_4k.clear_len();
         eng.free_pt_8k.clear_len();
         assert_eq!(
             eng.prepare_space_map(0, pde3, 0x6000_0000, 0x20_0000),
             status::OK
         );
+        let pde0_3 = eng.prepared_map_links.as_slice()[0].child_phys;
         let (slot_d, pte4k_d) = eng
             .walk_v2_pte4k_with_slot_checked(pde3, 0x6000_0000)
             .unwrap()
@@ -9934,15 +10117,17 @@ mod tests {
         assert!(eng.free_pt_4k.is_empty());
         assert!(eng.free_pt_8k.is_empty());
         assert_eq!(mock.with(|m| m.read64(slot_d)), expected_slot_d);
-        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
         let qd = eng.unresolved_pt_detaches.as_slice()[0];
         assert_eq!(qd.parent_entry_phys, slot_d);
         assert_eq!(qd.child_phys, pte4k_d);
         assert!(!qd.parent_cleared);
         assert!(!qd.detach_started);
+        assert!(!qd.owns_child_alloc);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[1].child_phys, pde0_3);
 
         // Skip the retry inside `map_vram_in_pdb_full` via a 1-shot read fault on `slot_d` so
-        // the map populates `pte4k_d` while the quarantine record is still pending.
+        // the map populates `pte4k_d` while the quarantine records are still pending.
         mock.with(|m| {
             m.fail_read_phys = Some(slot_d);
             m.fail_read_remaining = 1;
@@ -9962,10 +10147,10 @@ mod tests {
         );
         let live_pte_d = mock.with(|m| m.read64(pte4k_d));
         assert_ne!(live_pte_d, 0);
-        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
 
-        // Clear fault injection and run retry: must see populated `pte4k_d`, retire the entry,
-        // keep `slot_d` and `live_pte_d` intact, and never pool `pte4k_d`.
+        // Clear fault injection and run retry: must see populated `pte4k_d` and `pde0_3`, retire
+        // both entries, keep `slot_d` and `live_pte_d` intact, and never pool either table.
         mock.with(|m| {
             m.fail_read_phys = None;
             m.fail_read_remaining = 0;
@@ -9975,6 +10160,410 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(slot_d)), expected_slot_d);
         assert_eq!(mock.with(|m| m.read64(pte4k_d)), live_pte_d);
         assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn unconfirmed_child_publication_recycles_after_confirmed_tlb_invalidation() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // Anchor PDE2/PDE1/PDE0[0] via slot 0 (`va = 0x0`).
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (slot0, _) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x0)
+            .unwrap()
+            .unwrap();
+        // Slot 1 inside the same PDE0[0] covers `va = 0x20_0000`.
+        let slot1 = slot0 + 16;
+        let predicted_pte4k_1 = eng.vram_cursor - 0x1000;
+
+        // First parent write fails after `may_have_stored = true` WITHOUT storing into VRAM
+        // (`slot1` remains 0), and rollback's `pramin_write64_checked(slot1, 0)` fails to read
+        // `PRAMIN_WIN_REG` (`may_have_stored = false`), quarantining with `detach_started = false`
+        // and `owns_child_alloc = true`.
+        mock.with(|m| {
+            m.fail_write_phys = Some(slot1);
+            m.fail_pramin_win_read_after_write_fail = true;
+        });
+        assert_eq!(
+            eng.prepare_v2_tables(pde3, 0x20_0000, 0x1000),
+            status::INVALID_STATE
+        );
+        assert_eq!(mock.with(|m| m.read64(slot1)), 0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        let q = eng.unresolved_pt_detaches.as_slice()[0];
+        assert_eq!(q.parent_entry_phys, slot1);
+        assert_eq!(q.child_phys, predicted_pte4k_1);
+        assert!(!q.parent_cleared);
+        assert!(!q.detach_started);
+        assert!(q.owns_child_alloc);
+
+        // Retry #1: PRAMIN reads succeed (reading `slot1 == 0`), but TLB invalidation fails ->
+        // `predicted_pte4k_1` MUST NOT be recycled yet and the record must stay queued.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_pramin_win_read_after_write_fail = false;
+            m.fail_pramin_win_read_armed = false;
+            m.fail_tlb_flush = true;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.free_pt_4k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert!(eng.unresolved_pt_detaches.as_slice()[0].owns_child_alloc);
+
+        // Retry #2: TLB invalidation succeeds -> `predicted_pte4k_1` is returned to `free_pt_4k`
+        // and the quarantine record is retired.
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[predicted_pte4k_1]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn half_failed_parent_slot_and_all_ones_child_scan_preserve_quarantine_records() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        let pde0_1 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_a, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2000_0000)
+            .unwrap()
+            .unwrap();
+        let expected_slot_a = ((pte4k_a >> 12) << 8) | 2;
+
+        // Abort with lower-half all-ones (`0x0000_0000_FFFF_FFFF`) on `slot_a`: must treat as
+        // unreadable and quarantine both `pte4k_a` and deferred ancestor `pde0_1`.
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_a);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 1;
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert_eq!(mock.with(|m| m.read64(slot_a)), expected_slot_a);
+
+        // Retry with lower-half all-ones on `slot_a`: must preserve both records (never drop).
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_a);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 1;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng.free_pt_4k.is_empty());
+
+        // Retry with upper-half all-ones (`0xFFFF_FFFF_xxxx_xxxx`) on `slot_a`: must preserve both.
+        mock.with(|m| {
+            m.ones_read_phys = Some(slot_a);
+            m.ones_read_skip = 1;
+            m.ones_read_remaining = 1;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng.free_pt_4k.is_empty());
+
+        // Child-table scan returning `u64::MAX` or a half-all-ones word must return `Err`
+        // (unconfirmed), NOT `Ok(false)`, so retry preserves quarantine records.
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 16);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 2;
+        });
+        assert_eq!(
+            eng.table_all_zero_checked(pte4k_a, 0x1000),
+            Err(status::INVALID_STATE)
+        );
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 16);
+            m.ones_read_skip = 1;
+            m.ones_read_remaining = 1;
+        });
+        assert_eq!(
+            eng.table_all_zero_checked(pte4k_a, 0x1000),
+            Err(status::INVALID_STATE)
+        );
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 16);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 2;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+
+        // Once reads recover, retry reclaims both `pte4k_a` and `pde0_1`.
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_a]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_1]);
+
+        // Genuine nonzero entries (live PTE and `SPARSE_PTE`) still return `Ok(false)`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x4000_0000, 0x80_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (_, pte4k_live) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eng.table_all_zero_checked(pte4k_live, 0x1000), Ok(false));
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x4000_0000, 0x1000, true),
+            status::OK
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k_live)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(eng.table_all_zero_checked(pte4k_live, 0x1000), Ok(false));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn deferred_ancestor_reclaimed_after_child_resolves_and_preserved_if_populated() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Part A: `pde0_1` deferred behind unreadable `pte4k_a` resolves in a single retry call
+        // even if `pde0_1` appears BEFORE `pte4k_a` in `unresolved_pt_detaches` (multi-pass).
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x2000_0000, 0x20_0000),
+            status::OK
+        );
+        let pde0_1 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (_, pte4k_a) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x2000_0000)
+            .unwrap()
+            .unwrap();
+        mock.with(|m| {
+            m.ones_read_phys = Some(pte4k_a + 8);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 2; // all-ones child-table read
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 2);
+        // Reverse order so parent (`pde0_1`) precedes child (`pte4k_a`).
+        eng.unresolved_pt_detaches.as_mut_slice().swap(0, 1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, pde0_1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[1].child_phys, pte4k_a);
+
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_a]);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0_1]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x2000_0000).unwrap(), None);
+
+        // Part B: sibling leaf holds `SPARSE_PTE`, while second leaf is unreadable during abort ->
+        // `pde0_2` is genuinely retained (NOT queued for retry), and after retry reclaims the
+        // empty unreadable leaf, `pde0_2` and the sparse leaf remain linked and live.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        assert_eq!(
+            eng.prepare_space_map(0, pde3, 0x4000_0000, 0x40_0000),
+            status::OK
+        );
+        let pde0_2 = eng.prepared_map_links.as_slice()[0].child_phys;
+        let (slot_b, pte4k_b) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4000_0000)
+            .unwrap()
+            .unwrap();
+        let (slot_c, pte4k_c) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, 0x4020_0000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eng.map_space_vram_with_flags(
+                0,
+                pde3,
+                0x4000_0000,
+                0x80_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                true
+            ),
+            status::OK
+        );
+        assert_eq!(
+            eng.unmap_space_checked(0, pde3, 0, 0x4000_0000, 0x1000, true),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_read_phys = Some(slot_c);
+            m.fail_read_remaining = 1;
+        });
+        eng.finish_space_map(0, pde3, false);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, pte4k_c);
+
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(mock.with(|m| m.read64(slot_c)), 0);
+        assert_ne!(mock.with(|m| m.read64(slot_b)), 0);
+        assert_eq!(
+            mock.with(|m| m.read64(pte4k_b)),
+            nv_rs_core::mmu::bar2_setup::SPARSE_PTE
+        );
+        assert_eq!(eng.free_pt_4k.as_slice(), &[pte4k_c]);
+        assert!(!eng.free_pt_8k.as_slice().contains(&pde0_2));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn unconfirmed_rollback_queues_created_links_for_recovery_after_unmap_and_retry() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+
+        // Subcase A: direct explicit-PDB map creates `[pde0_1, pte4k_a, pte4k_b]` across a 2 MiB
+        // boundary (`0x201f_f000` -> `0x2020_0000`), writes page 0 into `pte4k_a`, fails reading
+        // `pte4k_b`, and fails the rollback write to `pte4k_a` -> `last_map_unconfirmed == true`,
+        // live PTE stays in `pte4k_a`, and all 3 created links are handed to `unresolved_pt_detaches`.
+        let predicted_pde0_1 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_a = predicted_pde0_1 - 0x1000;
+        let predicted_pte4k_b = predicted_pte4k_a - 0x1000;
+        let pte_a_addr = predicted_pte4k_a + 511 * 8;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_b);
+            m.fail_read_remaining = 1;
+            m.fail_write_phys = Some(pte_a_addr);
+            // 2 dwords for Pass-1 `pramin_zero_checked` + 2 dwords for Pass-2 PTE write ->
+            // fail the rollback write back to `pte_a_addr`.
+            m.skip_fail_write_hits = 4;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, false),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert_ne!(mock.with(|m| m.read64(pte_a_addr)), 0);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+        for &entry in eng.unresolved_pt_detaches.as_slice() {
+            assert!(!entry.parent_cleared);
+            assert!(!entry.detach_started);
+            assert!(!entry.owns_child_alloc);
+        }
+
+        // Subsequent checked unmap clears the leftover PTE in `pte4k_a`, reclaims `pte4k_b` and
+        // `pte4k_a`, AND reclaims the now-empty `pde0_1` via post-unmap retry.
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, 0x201f_f000, 0x2000, false),
+            status::OK
+        );
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_a));
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_b));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_1]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x201f_f000).unwrap(), None);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x2020_0000).unwrap(), None);
+
+        // Subcase B: rollback clears PTEs cleanly but fails TLB invalidation
+        // (`last_map_unconfirmed == true`) -> all 3 created tables are queued and reclaimed once
+        // TLB invalidation recovers and retry runs.
+        eng.free_pt_4k.clear_len();
+        eng.free_pt_8k.clear_len();
+        let predicted_pde0_2 = eng.vram_cursor - 0x2000;
+        let predicted_pte4k_c = predicted_pde0_2 - 0x1000;
+        let predicted_pte4k_d = predicted_pte4k_c - 0x1000;
+        mock.with(|m| {
+            m.fail_read_phys = Some(predicted_pte4k_d);
+            m.fail_read_remaining = 1;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, 0x401f_f000, 0xa0_0000, 0x2000, 0, false, false, false),
+            status::INVALID_STATE
+        );
+        assert!(eng.last_map_unconfirmed);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.unresolved_pt_detaches.len(), 3);
+
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+            m.fail_tlb_flush = false;
+        });
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_c));
+        assert!(eng.free_pt_4k.as_slice().contains(&predicted_pte4k_d));
+        assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_2]);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x401f_f000).unwrap(), None);
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x4020_0000).unwrap(), None);
         eng.clear_and_free();
     }
 }
