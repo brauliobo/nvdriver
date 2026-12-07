@@ -924,25 +924,40 @@ pub(crate) fn pre(
         }
         // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN
         0xc36f_0108 if is_gsp_channel_class(m.class) && params.len() >= 4 => {
-            if let Some(token) = objs::work_submit_token(g, client, object) {
-                wr(params, 0, token);
-                wr(top, 28, 0);
-                trace(
-                    b"kernel-side: work submit token (channel, token)\0",
-                    object,
-                    token,
-                    0,
-                    0,
-                );
-                return Some(0);
+            match objs::work_submit_token(g, client, object) {
+                Some(Ok(token)) => {
+                    wr(params, 0, token);
+                    wr(top, 28, 0);
+                    trace(
+                        b"kernel-side: work submit token (channel, token)\0",
+                        object,
+                        token,
+                        0,
+                        0,
+                    );
+                    return Some(0);
+                }
+                Some(Err(st)) => {
+                    wr(top, 28, st);
+                    trace(
+                        b"kernel-side: work submit token notifier write failed (channel, status)\0",
+                        object,
+                        st,
+                        0,
+                        0,
+                    );
+                    return Some(0);
+                }
+                None => {
+                    trace(
+                        b"kernel-side: no work submit token (channel)\0",
+                        object,
+                        0,
+                        0,
+                        0,
+                    );
+                }
             }
-            trace(
-                b"kernel-side: no work submit token (channel)\0",
-                object,
-                0,
-                0,
-                0,
-            );
         }
         // NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX (`0xc36f_010a`, 4 B):
         // host-side on GSP-RM (`kchannelCtrlCmdGpfifoSetWorkSubmitTokenNotifIndex_IMPL`).

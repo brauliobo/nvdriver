@@ -74,6 +74,7 @@ pub(crate) const fn ctx_sizes_for_family(
     }
 }
 
+const ST_BUSY_RETRY: u32 = nv_rs_core::rmapi::status::BUSY_RETRY.0;
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
@@ -2092,6 +2093,21 @@ pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
     fw::nv2080_to_rm_engine_type(nv2080)
 }
 
+fn kernel_write_retry(gpu_id: u32, token: u64, offset: u64, bytes: &[u8]) -> u32 {
+    const MAX_RETRIES: u32 = 20;
+    let mut attempt = 0u32;
+    loop {
+        let st = unsafe {
+            nv_rs_rmapi_os_kernel_write(gpu_id, token, offset, bytes.as_ptr(), bytes.len())
+        };
+        if st != ST_BUSY_RETRY || attempt >= MAX_RETRIES {
+            return st;
+        }
+        attempt += 1;
+        ga10x_gsp::sleep_us(50);
+    }
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
 /// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
@@ -2099,7 +2115,11 @@ pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
 /// timeStamp (PTIMER ns), info32 = token, info16 = 0, status = IN_PROGRESS | 0x7fff, the status written last. libcuda
 /// reads the token there and rings the doorbell only once it has it.
 #[inline(never)]
-pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
+pub(crate) fn work_submit_token(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+) -> Option<Result<u32, u32>> {
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
     let engine_nv2080 = if let Some(t) = g.objs.chan_tsg(c) {
@@ -2138,10 +2158,14 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         let _ = fw::wr32(&mut rec, 8, token);
         let tail = 0xffff_0000u32.to_le_bytes();
         let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
-        unsafe {
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), rec.len());
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base + 12, tail.as_ptr(), tail.len());
+        let st = kernel_write_retry(gpu_id, ch.err, base, &rec);
+        if st != 0 {
+            return Some(Err(st));
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        let st = kernel_write_retry(gpu_id, ch.err, base + 12, &tail);
+        if st != 0 {
+            return Some(Err(st));
         }
     } else if ch.err_vram && ch.err_pa != 0 && notif_off + 16 <= ch.err_size {
         let ns = ptimer(g);
@@ -2150,7 +2174,7 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         g.mem.wr32(ch.err_pa + notif_off + 12, 0xffff_0000);
     }
-    Some(token)
+    Some(Ok(token))
 }
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->

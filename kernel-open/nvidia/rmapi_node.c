@@ -20,6 +20,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -849,10 +850,15 @@ struct nv_rs_rmapi_alloc {
      * is rejected so an accepted auto-update waiter cannot lose atomic CAS support. */
     u64 atomic_pin_count;
     /* Number of published per-GPU DMA mappings popped from the registry and currently
-     * being unmapped outside `nv_rs_rmapi_alloc_lock` (e.g. during GPU hot-removal).
-     * While non-zero, atomic CAS / check / pin refuse this allocation so bare CPU
-     * `cmpxchg` cannot race a bounced SWIOTLB copy-back in `dma_unmap_*`. */
+     * being unmapped outside `nv_rs_rmapi_alloc_lock` (e.g. during GPU hot-removal or
+     * final allocation release). While non-zero, atomic CAS / check / pin / kernel write
+     * / DMA admission refuse overlapping pages so CPU access cannot race a bounced
+     * SWIOTLB copy-back in `dma_unmap_*`. */
     u32 pending_dma_unmaps;
+    /* Linked onto `nv_rs_rmapi_destroying_unmap_list` under `nv_rs_rmapi_alloc_lock`
+     * during final allocation release (`nv_rs_rmapi_alloc_unmap_dma`) while popped DMA
+     * mappings are being unmapped unlocked after the record has left `AllocLedger`. */
+    struct list_head destroying_unmap_node;
     /* Lazily computed physical PFN bounds and sorted unique PFNs of `pages[0..count]`
      * under `nv_rs_rmapi_alloc_lock` to prune and accelerate alias-overlap checks
      * without quadratic scans. */
@@ -863,10 +869,12 @@ struct nv_rs_rmapi_alloc {
     bool pfn_bounds_valid;
     struct page *pages[];
 };
-/* Global counts protected by `nv_rs_rmapi_alloc_lock` so O(1) fast paths skip alias scans
- * when no allocation holds an atomic pin or has an in-flight unlocked DMA unmap. */
+/* Global counts and destroying-unmap list protected by `nv_rs_rmapi_alloc_lock` so O(1)
+ * fast paths skip alias scans when no allocation holds an atomic pin or has an in-flight
+ * unlocked DMA unmap, while preserving overlap visibility across final-release unmaps. */
 static u64 nv_rs_rmapi_total_atomic_pins;
 static u32 nv_rs_rmapi_total_pending_dma_unmaps;
+static LIST_HEAD(nv_rs_rmapi_destroying_unmap_list);
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
@@ -2329,17 +2337,57 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
     return true;
 }
 
+/* Discards an unpublished whole-allocation scatterlist mapping without CPU sync so a
+ * non-contiguous allocation can fall back to mapping only the requested page(s).
+ * Called under `nv_rs_rmapi_alloc_lock` before `dm` is inserted into `DmaMapLedger`. */
+static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
+{
+    if (!dm->sg_mapped)
+        return;
+    dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+    sg_free_table(&dm->sgt);
+    memset(&dm->sgt, 0, sizeof(dm->sgt));
+    memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+    dm->sg_mapped = false;
+    dm->needs_sync = false;
+}
+
+/* Unmaps all DMA maps belonging to `alloc` during final release (`nv_rs_rmapi_alloc_destroy`).
+ * Because `alloc` has already been removed from `AllocLedger`, it is published on
+ * `nv_rs_rmapi_destroying_unmap_list` with `pending_dma_unmaps` /
+ * `nv_rs_rmapi_total_pending_dma_unmaps` elevated across the unlocked
+ * `nv_rs_rmapi_dma_map_destroy` calls so live physical-page aliases still observe the
+ * in-flight writeback until unmap completes. `alloc->pages` and `alloc->sorted_pfns`
+ * remain valid until after `alloc` is unlinked here. */
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 {
     struct nv_rs_rmapi_dma_map *dm;
+    bool linked = false;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
     for (;;) {
-        mutex_lock(&nv_rs_rmapi_alloc_lock);
         dm = nv_rs_dma_reg_pop_for_alloc(alloc);
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (!dm)
             break;
+        if (!linked) {
+            list_add(&alloc->destroying_unmap_node, &nv_rs_rmapi_destroying_unmap_list);
+            alloc->pending_dma_unmaps++;
+            nv_rs_rmapi_total_pending_dma_unmaps++;
+            linked = true;
+        }
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         nv_rs_rmapi_dma_map_destroy(dm);
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
     }
+    if (linked) {
+        list_del_init(&alloc->destroying_unmap_node);
+        if (alloc->pending_dma_unmaps > 0) {
+            alloc->pending_dma_unmaps--;
+            if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
+                nv_rs_rmapi_total_pending_dma_unmaps--;
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge);
@@ -3010,6 +3058,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
         nv_rs_rmapi_unreserve_record(count, charge, true);
         return NV_RS_STATUS_NO_MEMORY;
     }
+    INIT_LIST_HEAD(&alloc->destroying_unmap_node);
     alloc->extent = -1;
     /* The admission above answered with its own status; from here the range is only usable once every page is
      * pinned, so back to the "cannot pin" status the cleanup below returns: a pin that stops early must neither
@@ -3203,6 +3252,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
         nv_rs_rmapi_unreserve(count, true);
         return -ENOMEM;
     }
+    INIT_LIST_HEAD(&alloc->destroying_unmap_node);
     alloc->count = count;
     alloc->user_pinned = true;
     alloc->writable = true;
@@ -3291,6 +3341,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         nv_rs_rmapi_unreserve_record(count, count, false);
         return NV_RS_STATUS_NO_MEMORY;
     }
+    INIT_LIST_HEAD(&alloc->destroying_unmap_node);
     if (contiguous && count > 1) {
         unsigned int order = get_order(count << PAGE_SHIFT);
         struct page *head;
@@ -3444,6 +3495,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
         put_device(dev);
         return NV_RS_STATUS_NO_MEMORY;
     }
+    INIT_LIST_HEAD(&alloc->destroying_unmap_node);
     for (index = 0; index < count; index++) {
         void *pg_va = (u8 *)cpu + (index << PAGE_SHIFT);
         alloc->pages[index] = is_vmalloc_addr(pg_va) ? vmalloc_to_page(pg_va)
@@ -3755,6 +3807,9 @@ static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
     nv_rs_dma_sync_range(dm_ptr, ctx_ptr, true);
 }
 
+static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                    u64 start_pg, u64 pg_count);
+
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length)
 {
@@ -3773,7 +3828,18 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            if (!alloc->kernel) {
+            if (length > 0) {
+                u64 start_pg = offset >> PAGE_SHIFT;
+                u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
+                int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
+                                                                    end_pg - start_pg + 1);
+
+                if (pend < 0)
+                    rc = NV_RS_STATUS_NO_MEMORY;
+                else if (pend > 0)
+                    rc = NV_RS_STATUS_BUSY_RETRY;
+            }
+            if (!rc && !alloc->kernel) {
                 alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
                 if (!alloc->kernel)
                     rc = NV_RS_STATUS_NO_MEMORY;
@@ -4569,6 +4635,7 @@ static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *al
                                                     u64 start_pg, u64 pg_count)
 {
     struct nv_rs_alloc_overlap_ctx ctx;
+    struct nv_rs_rmapi_alloc *other;
 
     if (!alloc)
         return 0;
@@ -4585,7 +4652,20 @@ static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *al
     ctx.found = false;
     ctx.err = 0;
     nv_rs_alloc_reg_for_each(nv_rs_alloc_check_overlap_cb, &ctx);
-    return ctx.err ? ctx.err : (ctx.found ? 1 : 0);
+    if (ctx.err)
+        return ctx.err;
+    if (ctx.found)
+        return 1;
+    list_for_each_entry(other, &nv_rs_rmapi_destroying_unmap_list, destroying_unmap_node) {
+        int rc;
+
+        if (other == alloc || other->external_dma)
+            continue;
+        rc = nv_rs_rmapi_alloc_range_overlaps(alloc, start_pg, pg_count, other);
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
 }
 
 /* Returns 1 iff `[offset, offset + length)` on `alloc` shares any physical page with an
@@ -4658,7 +4738,12 @@ static u32 nv_rs_rmapi_dma_can_admit_range_locked(struct nv_rs_rmapi_alloc *allo
 
     if (!alloc)
         return NV_RS_STATUS_NOT_SUPPORTED;
-    check_existing_dm = candidate_needs_sync && exclude_dm &&
+    /* Re-validate `exclude_dm`'s existing per-page span only on the one-time transition
+     * from `!exclude_dm->needs_sync` to `needs_sync = true`. Once `exclude_dm->needs_sync`
+     * is already true, its previously mapped pages were already admitted under bounced
+     * exclusivity, so growing `exclude_dm` only validates `[start_pg, start_pg + pg_count)`
+     * without rebuilding `exclude_dm->sorted_mapped_pfns` on every newly added page. */
+    check_existing_dm = candidate_needs_sync && exclude_dm && !exclude_dm->needs_sync &&
                         !exclude_dm->sg_mapped && !exclude_dm->map_bytes &&
                         !exclude_dm->contiguous && exclude_dm->mapped_pages_count > 0;
     if (candidate_needs_sync) {
@@ -4723,8 +4808,14 @@ static u32 nv_rs_rmapi_dma_mark_needs_sync_range_locked(struct nv_rs_rmapi_alloc
                                                         struct nv_rs_rmapi_dma_map *dm,
                                                         u64 start_pg, u64 pg_count)
 {
-    u32 rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, start_pg, pg_count, true);
+    u32 rc;
 
+    /* Already marked `needs_sync`: existing pages were admitted at transition time and the
+     * caller already validated `[start_pg, start_pg + pg_count)` with `candidate_needs_sync = true`
+     * under the same `nv_rs_rmapi_alloc_lock` hold. */
+    if (dm->needs_sync)
+        return 0;
+    rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, start_pg, pg_count, true);
     if (rc != 0)
         return rc;
     if (!nv_rs_dma_reg_mark_needs_sync(alloc, gpu_id, dm->dev))
@@ -5159,41 +5250,56 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         }
         /* The whole-allocation path is attempted whenever it applies: its scatterlist was admitted with the record,
          * and the per-page fallback can lose the DMA adjacency a display span needs (nv_rs_rmapi_dma_map_pages). When
-         * the attempt does not produce a scatterlist, the pages reserved for it go back to the record's reservation,
-         * so the map holds what it actually uses and the record can still map its next GPU with them. */
-        if (!try_whole || !nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
-            sg_pages = alloc->count < 2 ? 0 : nv_rs_rmapi_dma_sg_pages(alloc->count);
-            if (sg_pages) {
-                u64 back = sg_pages < dm->reserved ? sg_pages : dm->reserved;
-                u64 fresh = sg_pages - back;
+         * the attempt does not produce a usable scatterlist, the pages reserved for it go back to the record's
+         * reservation, so the map holds what it actually uses and the record can still map its next GPU with them. */
+        {
+            bool whole_mapped = try_whole && nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
 
-                dm->reserved -= back;
-                dm->charge -= sg_pages;
-                /* What the record had reserved returns to it; what the fresh budget paid returns to the budget.
-                 * Returning all of `sg_pages` to the record when part of them were fresh would leave the fresh
-                 * portion booked to a map that no longer carries them until the allocation is destroyed
-                 * (CodeRabbit on #566, round 11). */
-                if (fresh)
-                    nv_rs_alloc_reg_uncharge_extra(fresh, user_pinned);
-                nv_rs_alloc_reg_return_map_charge(alloc->token, back, user_pinned);
+            if (whole_mapped) {
+                struct nv_rs_dma_check_ctx check_ctx = {
+                    .alloc = alloc,
+                    .offset = 0,
+                    .length = alloc->count << PAGE_SHIFT,
+                    .needs_sync = false,
+                };
+
+                nv_rs_dma_check_needs_sync(dm, &check_ctx);
+                dm_needs_sync = check_ctx.needs_sync;
+                if (dm_needs_sync) {
+                    admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
+                                                                      true);
+                    if (admit_rc != 0) {
+                        if (!alloc->contiguous && admit_rc != NV_RS_STATUS_NO_MEMORY) {
+                            /* A non-contiguous allocation whose whole-span mapping unexpectedly
+                             * requires sync and conflicts on an unrequested page discards the
+                             * unpublished scatterlist and falls back to per-page admission for
+                             * only the requested page. */
+                            nv_rs_rmapi_dma_unmap_whole_discard(dm);
+                            dm_needs_sync = false;
+                            whole_mapped = false;
+                        } else {
+                            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                            nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
+                            return admit_rc;
+                        }
+                    }
+                }
             }
-        } else {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = 0,
-                .length = alloc->count << PAGE_SHIFT,
-                .needs_sync = false,
-            };
+            if (!whole_mapped) {
+                sg_pages = alloc->count < 2 ? 0 : nv_rs_rmapi_dma_sg_pages(alloc->count);
+                if (sg_pages) {
+                    u64 back = sg_pages < dm->reserved ? sg_pages : dm->reserved;
+                    u64 fresh = sg_pages - back;
 
-            nv_rs_dma_check_needs_sync(dm, &check_ctx);
-            dm_needs_sync = check_ctx.needs_sync;
-            if (dm_needs_sync) {
-                admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
-                                                                  true);
-                if (admit_rc != 0) {
-                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-                    nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
-                    return admit_rc;
+                    dm->reserved -= back;
+                    dm->charge -= sg_pages;
+                    /* What the record had reserved returns to it; what the fresh budget paid returns to the budget.
+                     * Returning all of `sg_pages` to the record when part of them were fresh would leave the fresh
+                     * portion booked to a map that no longer carries them until the allocation is destroyed
+                     * (CodeRabbit on #566, round 11). */
+                    if (fresh)
+                        nv_rs_alloc_reg_uncharge_extra(fresh, user_pinned);
+                    nv_rs_alloc_reg_return_map_charge(alloc->token, back, user_pinned);
                 }
             }
         }
@@ -5452,9 +5558,16 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
                 admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
                                                                   true);
                 if (admit_rc != 0) {
-                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-                    nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
-                    return admit_rc;
+                    if (!alloc->contiguous && admit_rc != NV_RS_STATUS_NO_MEMORY) {
+                        /* Discard the unpublished scatterlist and fall back to per-page admission
+                         * for only the requested batch pages. */
+                        nv_rs_rmapi_dma_unmap_whole_discard(dm);
+                        dm_needs_sync = false;
+                    } else {
+                        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                        nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
+                        return admit_rc;
+                    }
                 }
             }
         }
@@ -8589,6 +8702,7 @@ void nv_rs_rmapi_node_exit(void)
             nv_rs_rmapi_alloc_destroy(rem, charge);
         nv_rs_rmapi_total_atomic_pins = 0;
         nv_rs_rmapi_total_pending_dma_unmaps = 0;
+        INIT_LIST_HEAD(&nv_rs_rmapi_destroying_unmap_list);
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }
