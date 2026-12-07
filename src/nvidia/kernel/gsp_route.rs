@@ -2501,11 +2501,22 @@ pub(crate) fn post(
                 return;
             }
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
+            let mut alloc_ok = true;
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
                     node.drop_failed_alloc(os, owner, client, object);
                     wr(top, st_off, st);
+                    alloc_ok = false;
                 }
+            }
+            if alloc_ok
+                && class == nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE
+                && node.classes.has_pending_semsurf_thresholds()
+            {
+                unsafe extern "C" {
+                    fn nv_rs_rmapi_engine_events_later();
+                }
+                unsafe { nv_rs_rmapi_engine_events_later() };
             }
         }
         0x29 if top.len() >= 16 => {

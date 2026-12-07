@@ -6327,13 +6327,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.pending_semsurf_thresholds.iter().flatten().count()
     }
 
-    fn arm_semsurf_threshold_rescan(&mut self) {
+    fn arm_semsurf_threshold_rescan_from(&mut self, pages: memory::OsToken, start_slot: u64) {
+        if self.pending_semsurf_threshold_rescan {
+            if self.semsurf_rescan_surface_cursor != 0
+                || self.semsurf_rescan_slot_cursor != 0
+                || self.semsurf_backing_rescan_pages != 0
+                || self.semsurf_backing_rescan_slot != 0
+            {
+                self.semsurf_rescan_needs_revisit = true;
+            }
+            return;
+        }
         self.pending_semsurf_threshold_rescan = true;
         self.semsurf_rescan_surface_cursor = 0;
         self.semsurf_rescan_slot_cursor = 0;
-        self.semsurf_backing_rescan_pages = 0;
-        self.semsurf_backing_rescan_slot = 0;
+        if pages != 0 {
+            self.semsurf_backing_rescan_pages = pages;
+            self.semsurf_backing_rescan_slot = start_slot;
+        } else {
+            self.semsurf_backing_rescan_pages = 0;
+            self.semsurf_backing_rescan_slot = 0;
+        }
         self.semsurf_rescan_needs_revisit = false;
+    }
+
+    fn arm_semsurf_threshold_rescan(&mut self) {
+        self.arm_semsurf_threshold_rescan_from(0, 0);
     }
 
     fn clear_semsurf_threshold_rescan(&mut self) {
@@ -6660,11 +6679,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 backing_all_ok = false;
             }
         }
+        if self.semsurf_backing_rescan_pages == pages {
+            self.semsurf_backing_rescan_pages = 0;
+            self.semsurf_backing_rescan_slot = 0;
+        }
         if backing_all_ok {
-            if self.semsurf_backing_rescan_pages == pages {
-                self.semsurf_backing_rescan_pages = 0;
-                self.semsurf_backing_rescan_slot = 0;
-            }
             for tslot in self.pending_semsurf_thresholds.iter_mut() {
                 if tslot.is_some_and(|e| e.pages == pages && e.slot_index >= start_slot) {
                     *tslot = None;
@@ -11999,6 +12018,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         4
                     };
                     let mut cursor = 0usize;
+                    let mut first_failed_slot: Option<u64> = None;
                     let mut i = 0u64;
                     while i < slots {
                         let off = i * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
@@ -12021,10 +12041,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                                 break;
                             }
                         }
-                        if st == status::BUSY_RETRY || st == status::NO_MEMORY {
-                            self.classes.record_pending_semsurf_threshold(id, i);
+                        if (st == status::BUSY_RETRY || st == status::NO_MEMORY)
+                            && first_failed_slot.is_none()
+                        {
+                            first_failed_slot = Some(i);
                         }
                         i += 1;
+                    }
+                    if let Some(failed_slot) = first_failed_slot {
+                        self.classes
+                            .arm_semsurf_threshold_rescan_from(pages, failed_slot);
                     }
                 }
             }
