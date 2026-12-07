@@ -2177,6 +2177,12 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
+    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
+    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
+    /// multiplying retry loops while holding the RMAPI node mutex.
+    fn kernel_write_retries_busy(&self) -> bool {
+        false
+    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -2201,6 +2207,61 @@ pub trait OsMemory {
         _bytes: &mut [u8],
     ) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+    /// Checks whether `[offset, offset + len)` of `pages` supports atomic compare-and-exchange
+    /// (`kernel_cmpxchg_u64` / `kernel_cmpxchg_u32`) without bounce-buffer or non-coherent DMA
+    /// synchronization hazards. Providers implementing CAS must override this alongside
+    /// `kernel_cmpxchg_*`; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn check_atomic_backing(
+        &self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Validates atomic CAS support on `[offset, offset + len)` of `pages` and pins the
+    /// allocation against later bounced / non-coherent DMA mappings until a matching
+    /// [`Self::unpin_atomic_backing`] call.
+    fn pin_atomic_backing(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), NvStatus> {
+        self.check_atomic_backing(gpu, pages, offset, len)
+    }
+    /// Releases one atomic-CAS pin acquired via [`Self::pin_atomic_backing`].
+    fn unpin_atomic_backing(&mut self, _gpu: u32, _pages: OsToken) {}
+    /// Atomically compares the 8-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    /// Providers must implement atomic compare-and-exchange explicitly; the default returns
+    /// `NOT_SUPPORTED` instead of emulating CAS with a non-atomic read and write.
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _expected: u64,
+        _desired: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Atomically compares the 4-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    /// Providers must implement atomic compare-and-exchange explicitly; the default returns
+    /// `NOT_SUPPORTED` instead of emulating CAS with a non-atomic read and write.
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _expected: u32,
+        _desired: u32,
+    ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
     /// Reads a kernel-space `NVOS10_EVENT_KERNEL_CALLBACK_EX` (`{ func, arg }`) pair
     /// for class `0x7e` (`NV01_EVENT_KERNEL_CALLBACK_EX`) when invoked by a kernel caller.
@@ -2233,6 +2294,42 @@ pub trait OsMemory {
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
         None
+    }
+    /// Reads an 8-byte little-endian value from an 8-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 64-bit load, preserving exact [`NvStatus`] error reporting (such as
+    /// `NO_MEMORY` on lazy `vmap` failure, `BUSY_RETRY`, `INVALID_ARGUMENT`, `OBJECT_NOT_FOUND`).
+    fn kernel_read_u64_status(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u64, NvStatus> {
+        if (offset & 7) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.kernel_read_u64(pages, offset)
+            .ok_or(status::NOT_SUPPORTED)
+    }
+    /// Reads a 4-byte little-endian value from a 4-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 32-bit load, preserving exact [`NvStatus`] error reporting.
+    fn kernel_read_u32_status(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u32, NvStatus> {
+        if (offset & 3) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.kernel_read_u64(pages, offset & !7)
+            .map(|v| {
+                if (offset & 4) == 0 {
+                    v as u32
+                } else {
+                    (v >> 32) as u32
+                }
+            })
+            .ok_or(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
     fn kernel_map_register(
