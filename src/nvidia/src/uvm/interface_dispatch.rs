@@ -1892,6 +1892,12 @@ impl UvmInterfaceRegistry {
         Some((gpu_id, vas.default_root(), vas.active_root()))
     }
 
+    /// Returns the vidmem root that owns this VA space's pending PRAMIN recovery.
+    pub fn vas_hw_recovery_pde3(&self, va_space: u64) -> u64 {
+        self.address_space_slot(va_space)
+            .map_or(0, AddressSpaceSlot::vidmem_recovery_pde3)
+    }
+
     /// Returns the last vidmem root for pending PRAMIN page-table cleanup.
     pub fn vas_hw_recovery(&self, va_space: u64) -> Option<(u32, u64)> {
         let vas = self.address_space_slot(va_space)?;

@@ -21,6 +21,7 @@ use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
+use nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot;
 
 /// `0` means unbounded dynamic growth via the kernel `kvzalloc`/`kvfree` slab backend.
 pub const MAX_CLIENTS: usize = 0;
@@ -250,6 +251,11 @@ mod kernel_alloc {
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_engine_pool() -> *mut LiveEnginePool {
+    ptr::addr_of_mut!(LIVE_ENGINES)
+}
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
@@ -2527,24 +2533,20 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     nv_rs_core::rmapi::status::OK
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-struct RmapiNodeLockGuard;
+/// The RM API lock precedes the node lock when both are needed.
+pub(crate) struct RmapiNodeLockGuard;
 
-#[cfg(not(nv_rs_edu_guest))]
 impl RmapiNodeLockGuard {
     #[inline(always)]
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe extern "C" {
             fn nv_rs_rmapi_node_lock();
         }
-        unsafe {
-            nv_rs_rmapi_node_lock();
-            Self
-        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
 impl Drop for RmapiNodeLockGuard {
     #[inline(always)]
     fn drop(&mut self) {
@@ -2555,22 +2557,23 @@ impl Drop for RmapiNodeLockGuard {
     }
 }
 
-/// Migrates a UVM VA space's top-level PDE3 on `gpu_id`.
-///
-/// Acquires `nv_rs_rmapi_node_lock` (respecting the strict `nv_rs_rm_api_lock` ->
-/// `nv_rs_rmapi_node_lock` ordering) so migration cannot race with `deactivate_runtime`.
+/// Serializes the hardware root update against runtime deactivation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
     va_space: u64,
-    old: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
-    new: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
+    old: UvmPageDirectoryRoot,
+    new: UvmPageDirectoryRoot,
+    copy_pde3_src: Option<u64>,
+    recovery_pde3: u64,
     channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => eng.uvm_set_page_directory(va_space, old, new, channel_insts),
+            Some(eng) => {
+                eng.uvm_set_page_directory(va_space, old, new, copy_pde3_src, recovery_pde3, channel_insts)
+            }
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -2580,8 +2583,44 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     _gpu_id: u32,
     _va_space: u64,
-    _old: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
-    _new: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
+    _old: UvmPageDirectoryRoot,
+    _new: UvmPageDirectoryRoot,
+    _copy_pde3_src: Option<u64>,
+    _recovery_pde3: u64,
+    _channel_insts: &[u64],
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_unset_page_directory(
+    gpu_id: u32,
+    va_space: u64,
+    old: UvmPageDirectoryRoot,
+    default: UvmPageDirectoryRoot,
+    recovery_pde3: u64,
+    channel_insts: &[u64],
+) -> nv_rs_abi::NvStatus {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+            return eng.uvm_unset_page_directory(va_space, old, default, recovery_pde3, channel_insts);
+        }
+        if old != default || engines.has_inactive_pd_migration(gpu_id, va_space) {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        nv_rs_core::rmapi::status::OK
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_unset_page_directory(
+    _gpu_id: u32,
+    _va_space: u64,
+    _old: UvmPageDirectoryRoot,
+    _default: UvmPageDirectoryRoot,
+    _recovery_pde3: u64,
     _channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK

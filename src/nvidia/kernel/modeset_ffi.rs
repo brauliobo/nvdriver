@@ -5,6 +5,7 @@
 //! can coexist with stock `nvidia.ko` during side-by-side Dual-GPU Parity runs without
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
+use crate::rmapi_node::RmapiNodeLockGuard;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
@@ -20,8 +21,6 @@ use nv_rs_core::gpu::display::{
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
-    fn nv_rs_rmapi_node_lock();
-    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
@@ -140,30 +139,6 @@ impl Drop for LockGuard {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
-    }
-}
-
-/// RAII guard for `nv_rs_rmapi_lock` (`kernel-open/nvidia/rmapi_node.c`).
-///
-/// Strict lock order: `nv_rs_rm_api_lock` (`LockGuard`) -> `nv_rs_rmapi_lock`
-/// (`RmapiNodeLockGuard`), NEVER reverse. Never call `nv_rs_modeset_dispatch_irq`
-/// or external callbacks while holding `RmapiNodeLockGuard`.
-struct RmapiNodeLockGuard;
-
-impl RmapiNodeLockGuard {
-    #[inline(always)]
-    unsafe fn acquire() -> Self {
-        unsafe {
-            nv_rs_rmapi_node_lock();
-            Self
-        }
-    }
-}
-
-impl Drop for RmapiNodeLockGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
 

@@ -378,12 +378,42 @@ struct UnresolvedPdMigration {
     va_space: u64,
     old: UvmPageDirectoryRoot,
     new: UvmPageDirectoryRoot,
+    copy_pde3_src: Option<u64>,
+    recovery_pde3: u64,
+    restore_new_pde3: Option<u64>,
     abandoned: bool,
+}
+
+impl UnresolvedPdMigration {
+    fn references(&self, root: UvmPageDirectoryRoot) -> bool {
+        self.old == root
+            || self.new == root
+            || (root.vidmem && (self.copy_pde3_src == Some(root.phys) || self.recovery_pde3 == root.phys))
+    }
+
+    fn same_update(&self, other: &Self) -> bool {
+        !self.abandoned
+            && self.va_space == other.va_space
+            && self.old == other.old
+            && self.new == other.new
+            && self.copy_pde3_src == other.copy_pde3_src
+            && self.recovery_pde3 == other.recovery_pde3
+    }
+}
+
+fn inst_pdb_addrs(inst: u64) -> Option<(u64, u64)> {
+    let addrs = (inst.checked_add(0x200)?, inst.checked_add(0x2a0)?);
+    (inst != 0 && (inst & 0xfff) == 0).then_some(addrs)
+}
+
+fn inst_pdb_value(root: UvmPageDirectoryRoot) -> u64 {
+    (root.phys & !0xfff) | 0xc00 | (u64::from(!root.vidmem) << 1)
 }
 
 #[derive(Clone, Copy)]
 struct SavedInstPdb {
-    inst: u64,
+    addr_200: u64,
+    addr_2a0: u64,
     old_200: u64,
     old_2a0: u64,
 }
@@ -1906,7 +1936,7 @@ impl LiveEngine {
     /// until their live/failed-rollback entries are unmapped.
     #[inline(never)]
     fn retry_unresolved_pt_detaches_for_pdb(&mut self, target_pde3: u64) {
-        let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(target_pde3, false);
+        let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(target_pde3, false, false);
     }
 
     #[inline(never)]
@@ -1914,6 +1944,7 @@ impl LiveEngine {
         &mut self,
         target_pde3: u64,
         allow_sparse_teardown: bool,
+        quiesced: bool,
     ) -> (bool, usize) {
         if self.unresolved_pt_detaches.is_empty()
             || !self.active
@@ -2062,6 +2093,9 @@ impl LiveEngine {
                 && self.flush_bus_checked().is_ok()
                 && self.flush_tlb_checked(target_pde3).is_ok();
             if can_reclaim {
+                if quiesced {
+                    self.unresolved_pd_migrations.clear_len();
+                }
                 for &entry in ready.0.as_slice() {
                     if !self.reclaim_invalidated_pt(
                         entry.parent_entry_phys,
@@ -3926,7 +3960,7 @@ impl LiveEngine {
 
     fn pdb_has_unresolved_migration(&self, pde3: u64) -> bool {
         let root = UvmPageDirectoryRoot { phys: pde3, vidmem: true };
-        self.unresolved_pd_migrations.as_slice().iter().any(|m| m.old == root || m.new == root)
+        self.unresolved_pd_migrations.as_slice().iter().any(|m| m.references(root))
     }
 
     fn record_unresolved_pd_migration(&mut self, migration: UnresolvedPdMigration) {
@@ -4019,6 +4053,7 @@ impl LiveEngine {
                 entry.pde3 = new_pde3;
                 if entry.parent_entry_phys == old_pde3 {
                     entry.parent_entry_phys = new_pde3;
+                    entry.parent_cleared = false;
                 }
             }
         }
@@ -4030,24 +4065,24 @@ impl LiveEngine {
         }
     }
 
-    /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory
-    /// (`nvUvmInterfaceSetPageDirectory`): copies PDE3[0] between distinct vidmem roots, updates
-    /// the PDB and subcontext 0 in every channel instance block, and invalidates the GV100 MMU TLB.
+    /// Installs an active UVM root and optionally copies the canonical RM vidmem branch.
     ///
-    /// Rejects overlapping migrations (e.g. `A -> C` while `A -> B` is unresolved) before writing
-    /// any hardware state, while allowing an exact retry of the recorded migration to resolve it.
-    /// Moves slot-0 recovery records from `old_pde3` to `new_pde3` and clears any pending
-    /// unresolved migration record for `(va_space, old_pde3, new_pde3)` only after all writes and
-    /// invalidations succeed. On partial failure, rolls back every modified entry and flushes;
-    /// if rollback cannot be confirmed, records `(va_space, old_pde3, new_pde3)` in
-    /// `unresolved_pd_migrations` to block PT reclaim through either root and keep teardown
-    /// unconfirmed until a retry or VA-space teardown succeeds.
+    /// RM's GPFIFO and channel control VAs lie in PDE3 slot 0 (0..128 TiB). On set, that
+    /// slot comes from the RM default root even when the active root is in sysmem. Slots
+    /// 1..3 belong to the destination. Unset supplies no copy source because the default
+    /// root already owns the RM branch. Slot-0 recovery follows the last vidmem root across
+    /// sysmem to the next vidmem root.
+    ///
+    /// An unconfirmed rollback retains the original destination slot and blocks overlapping
+    /// updates until an exact retry or a confirmed rollback during unset.
     #[inline(never)]
     pub fn uvm_set_page_directory(
         &mut self,
         va_space: u64,
         old: UvmPageDirectoryRoot,
         new: UvmPageDirectoryRoot,
+        copy_pde3_src: Option<u64>,
+        recovery_pde3: u64,
         channel_insts: &[u64],
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
@@ -4056,27 +4091,37 @@ impl LiveEngine {
         if old.phys == 0 || new.phys == 0 {
             return status::INVALID_ARGUMENT;
         }
-        let migration = UnresolvedPdMigration { va_space, old, new, abandoned: false };
-        let has_conflicting_migration = self.unresolved_pd_migrations.as_slice().iter().any(|m| {
-            let overlaps = m.old == old
-                || m.new == old
-                || m.old == new
-                || m.new == new
-                || (va_space != 0 && m.va_space == va_space);
-            overlaps && *m != migration
-        });
-        if has_conflicting_migration {
-            return status::INVALID_STATE;
+        let mut migration = UnresolvedPdMigration {
+            va_space,
+            old,
+            new,
+            copy_pde3_src,
+            recovery_pde3,
+            restore_new_pde3: None,
+            abandoned: false,
+        };
+        let mut retry_idx = None;
+        for (idx, m) in self.unresolved_pd_migrations.as_slice().iter().enumerate() {
+            if m.same_update(&migration) {
+                retry_idx = Some(idx);
+            } else if m.references(old)
+                || m.references(new)
+                || copy_pde3_src.is_some_and(|phys| m.references(UvmPageDirectoryRoot { phys, vidmem: true }))
+                || (recovery_pde3 != 0
+                    && m.references(UvmPageDirectoryRoot { phys: recovery_pde3, vidmem: true }))
+                || (va_space != 0 && m.va_space == va_space)
+            {
+                return status::INVALID_STATE;
+            }
         }
-        if !self.unresolved_pd_migrations.reserve_one() {
+        if retry_idx.is_none() && !self.unresolved_pd_migrations.reserve_one() {
             return status::NO_MEMORY;
         }
-        let copy_pde3 = old.vidmem && new.vidmem && old != new;
         let invalidate_new = new.vidmem && old != new;
         let mut rm_pde3_0 = 0u64;
         let mut saved_new_pde3_0 = 0u64;
-        if copy_pde3 {
-            rm_pde3_0 = match self.pramin_read64_checked(old.phys) {
+        if let Some(src) = copy_pde3_src {
+            rm_pde3_0 = match self.pramin_read64_checked(src) {
                 Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                 Ok(_) => return status::INVALID_STATE,
                 Err(st) => return st,
@@ -4092,15 +4137,15 @@ impl LiveEngine {
             return status::NO_MEMORY;
         }
         for &inst in channel_insts {
-            if inst == 0 {
-                continue;
-            }
-            let old_200 = match self.pramin_read64_checked(inst + 0x200) {
+            let Some((addr_200, addr_2a0)) = inst_pdb_addrs(inst) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let old_200 = match self.pramin_read64_checked(addr_200) {
                 Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                 Ok(_) => return status::INVALID_STATE,
                 Err(st) => return st,
             };
-            let old_2a0 = match self.pramin_read64_checked(inst + 0x2a0) {
+            let old_2a0 = match self.pramin_read64_checked(addr_2a0) {
                 Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
                 Ok(_) => return status::INVALID_STATE,
                 Err(st) => return st,
@@ -4108,7 +4153,8 @@ impl LiveEngine {
             if saved_insts
                 .0
                 .push(SavedInstPdb {
-                    inst,
+                    addr_200,
+                    addr_2a0,
                     old_200,
                     old_2a0,
                 })
@@ -4121,7 +4167,7 @@ impl LiveEngine {
         let mut touched_new_pde3 = false;
         let mut touched_inst_count = 0usize;
         let mut migration_err: Option<NvStatus> = None;
-        if copy_pde3 {
+        if copy_pde3_src.is_some() {
             match self.pramin_write64_checked(new.phys, rm_pde3_0) {
                 Ok(()) => touched_new_pde3 = true,
                 Err((st, may_have_stored)) => {
@@ -4130,11 +4176,10 @@ impl LiveEngine {
                 }
             }
         }
-        let aperture_bits = if new.vidmem { 0 } else { 0x2 };
-        let pdb_val = (new.phys & !0xfff) | 0xc00 | aperture_bits;
+        let pdb_val = inst_pdb_value(new);
         if migration_err.is_none() {
             for (idx, saved) in saved_insts.0.as_slice().iter().enumerate() {
-                match self.pramin_write64_checked(saved.inst + 0x200, pdb_val) {
+                match self.pramin_write64_checked(saved.addr_200, pdb_val) {
                     Ok(()) => touched_inst_count = idx + 1,
                     Err((st, may_have_stored)) => {
                         if may_have_stored {
@@ -4144,7 +4189,7 @@ impl LiveEngine {
                         break;
                     }
                 }
-                if let Err((st, _)) = self.pramin_write64_checked(saved.inst + 0x2a0, pdb_val) {
+                if let Err((st, _)) = self.pramin_write64_checked(saved.addr_2a0, pdb_val) {
                     migration_err = Some(st);
                     break;
                 }
@@ -4170,13 +4215,13 @@ impl LiveEngine {
                 let mut rollback_ok = true;
                 for saved in &saved_insts.0.as_slice()[..touched_inst_count] {
                     if self
-                        .pramin_write64_checked(saved.inst + 0x200, saved.old_200)
+                        .pramin_write64_checked(saved.addr_200, saved.old_200)
                         .is_err()
                     {
                         rollback_ok = false;
                     }
                     if self
-                        .pramin_write64_checked(saved.inst + 0x2a0, saved.old_2a0)
+                        .pramin_write64_checked(saved.addr_2a0, saved.old_2a0)
                         .is_err()
                     {
                         rollback_ok = false;
@@ -4194,18 +4239,85 @@ impl LiveEngine {
                         && self.flush_tlb_for_root_checked(old).is_ok()
                         && (!invalidate_new || self.flush_tlb_for_root_checked(new).is_ok());
                 }
-                if !rollback_ok {
+                if let Some(idx) = retry_idx {
+                    if touched_new_pde3 {
+                        self.unresolved_pd_migrations.as_mut_slice()[idx]
+                            .restore_new_pde3
+                            .get_or_insert(saved_new_pde3_0);
+                    }
+                } else if !rollback_ok {
+                    migration.restore_new_pde3 = touched_new_pde3.then_some(saved_new_pde3_0);
                     self.record_unresolved_pd_migration(migration);
                 }
             }
             return st;
         }
-        if copy_pde3 {
-            self.migrate_pde3_recovery(old.phys, new.phys);
+        if new.vidmem && recovery_pde3 != 0 && recovery_pde3 != new.phys {
+            self.migrate_pde3_recovery(recovery_pde3, new.phys);
         }
-        self.unresolved_pd_migrations.retain_unordered(|m| *m != migration);
+        self.unresolved_pd_migrations.retain_unordered(|m| !m.same_update(&migration));
         let _ = self.on_full_invalidation_confirmed();
         status::OK
+    }
+
+    /// Confirms recovery to the registered root before restoring the RM default root.
+    #[inline(never)]
+    pub fn uvm_unset_page_directory(
+        &mut self,
+        va_space: u64,
+        old: UvmPageDirectoryRoot,
+        default: UvmPageDirectoryRoot,
+        recovery_pde3: u64,
+        channel_insts: &[u64],
+    ) -> NvStatus {
+        if let Some(migration) = self.unresolved_pd_migration_for_vas(va_space) {
+            if migration.abandoned || migration.old != old {
+                return status::INVALID_STATE;
+            }
+            if let Err(st) = self.restore_uvm_page_directory(migration, channel_insts) {
+                return st;
+            }
+            self.unresolved_pd_migrations.retain_unordered(|m| *m != migration);
+            self.on_full_invalidation_confirmed();
+        }
+        if old == default {
+            return status::OK;
+        }
+        self.uvm_set_page_directory(va_space, old, default, None, recovery_pde3, channel_insts)
+    }
+
+    fn unresolved_pd_migration_for_vas(&self, va_space: u64) -> Option<UnresolvedPdMigration> {
+        self.unresolved_pd_migrations
+            .as_slice()
+            .iter()
+            .find(|m| m.va_space == va_space)
+            .copied()
+    }
+
+    #[inline(never)]
+    fn restore_uvm_page_directory(
+        &mut self,
+        migration: UnresolvedPdMigration,
+        channel_insts: &[u64],
+    ) -> Result<(), NvStatus> {
+        if !self.active || self.pci.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        let pdb = inst_pdb_value(migration.old);
+        for &inst in channel_insts {
+            let (addr_200, addr_2a0) = inst_pdb_addrs(inst).ok_or(status::INVALID_ARGUMENT)?;
+            self.pramin_write64_checked(addr_200, pdb).map_err(|(st, _)| st)?;
+            self.pramin_write64_checked(addr_2a0, pdb).map_err(|(st, _)| st)?;
+        }
+        if let Some(entry) = migration.restore_new_pde3 {
+            self.pramin_write64_checked(migration.new.phys, entry).map_err(|(st, _)| st)?;
+        }
+        self.flush_bus_checked()?;
+        self.flush_tlb_for_root_checked(migration.old)?;
+        if migration.new.vidmem && migration.old != migration.new {
+            self.flush_tlb_for_root_checked(migration.new)?;
+        }
+        Ok(())
     }
 
     /// Maps the 3 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`)
@@ -5539,6 +5651,7 @@ impl LiveEngine {
         if self.active && !self.pci.is_null() && !self.prepared_map_links.is_empty() {
             self.abort_prepared_map_links();
         }
+        let quiesced = runlist_clean && scheduler_clean && gr_idle_clean;
         let has_sparse_adopt_pending = self
             .unresolved_pt_detaches
             .as_slice()
@@ -5563,14 +5676,14 @@ impl LiveEngine {
                 self.vram_floor
             };
             if pdb != 0 && self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
-                if runlist_clean && scheduler_clean && gr_idle_clean {
+                if quiesced {
                     self.unresolved_pd_migrations.clear_len();
                 }
                 let _ = self.on_full_invalidation_confirmed();
             }
         }
         if self.active && !self.pci.is_null() {
-            if runlist_clean && scheduler_clean && gr_idle_clean {
+            if quiesced {
                 let _ = self.retire_pd_migrations_for_quiesced_teardown();
             } else {
                 let _ = self.retry_abandoned_pd_migrations();
@@ -5593,7 +5706,7 @@ impl LiveEngine {
                 let mut any_full_invalidation = false;
                 let mut promoted = 0usize;
                 for &pdb in pdbs.0.as_slice() {
-                    let (full_inv, p) = self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, true);
+                    let (full_inv, p) = self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, true, quiesced);
                     any_full_invalidation |= full_inv;
                     promoted = promoted.saturating_add(p);
                 }
@@ -5762,6 +5875,8 @@ impl LiveEngine {
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
         self.wait_gv100_mmu(0x00ff_0000)?;
+        // GV100 _nv040941rm: PDB aperture is bit 1 (0 = vidmem, 1 = sysmem).
+        // ALL_PDB in the command word bypasses target selection (_nv040663rm).
         let lo = (((pdb_phys >> 12) as u32) << 4) | (u32::from(pdb_is_sysmem) << 1);
         let hi = ((pdb_phys >> 40) & 0xf_ffff) as u32;
         self.pci_write32_checked(0x10_0cb8, lo)?;
@@ -8056,6 +8171,12 @@ impl LiveEnginePool {
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|e| {
             e.gpu_id == gpu_id && !e.active && (e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
+        })
+    }
+
+    pub(crate) fn has_inactive_pd_migration(&self, gpu_id: u32, va_space: u64) -> bool {
+        self.engines.iter().any(|e| {
+            e.gpu_id == gpu_id && !e.active && e.unresolved_pd_migration_for_vas(va_space).is_some()
         })
     }
 
@@ -12605,7 +12726,7 @@ mod tests {
             ),
             status::OK
         );
-        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true);
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true, false);
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
         assert_eq!(mock.with(|m| m.read64(pde0_slot)), ((pte4k >> 12) << 8) | 2);
 
@@ -12678,7 +12799,7 @@ mod tests {
         assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
 
         // Teardown retry for `pde3` reclaims the adopted leaf at index 65 cleanly.
-        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true);
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true, false);
         assert_eq!(eng.unresolved_pt_detaches.len(), 65);
         assert_eq!(mock.with(|m| m.read64(pde0_slot)), 0);
         eng.clear_and_free();
@@ -13392,7 +13513,7 @@ mod tests {
             m.fail_tlb_flush = false;
             m.fail_tlb_remaining = 1;
         });
-        eng.retry_unresolved_pt_detaches_for_pdb_impl(pdb_a, true);
+        eng.retry_unresolved_pt_detaches_for_pdb_impl(pdb_a, true, false);
         assert_eq!(eng.failed_pte_restores.len(), 1);
         assert_eq!(eng.unresolved_pt_detaches.len(), 3);
         assert!(eng
@@ -13982,7 +14103,7 @@ mod tests {
             })
             .is_some());
 
-        assert_eq!(eng.uvm_set_page_directory(1, video_root(old), video_root(new), &[]), status::OK);
+        assert_eq!(eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[]), status::OK);
         assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].pde3, new);
         assert_eq!(eng.failed_pte_restores.as_slice()[0].pdb, new);
         assert_eq!(eng.unmap_in_pdb_checked(new, va, 0x1000, false), status::OK);
@@ -14065,7 +14186,7 @@ mod tests {
             m.fail_read_remaining = 1;
         });
         assert_eq!(
-            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), &[inst0, inst1]),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(mock.with(|m| m.read64(new)), orig_new_entry);
@@ -14081,7 +14202,7 @@ mod tests {
         //    rollback restores every modified entry and confirms invalidation, leaving no debt.
         mock.with(|m| m.fail_tlb_remaining = 1);
         assert_eq!(
-            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), &[inst0, inst1]),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(mock.with(|m| m.read64(inst0 + 0x200)), orig_pdb_val);
@@ -14102,7 +14223,7 @@ mod tests {
         eng.pramin_write64(alt, orig_alt_entry);
         mock.with(|m| m.fail_write_phys = Some(inst1 + 0x200));
         assert_eq!(
-            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), &[inst0, inst1]),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].pde3, old);
@@ -14113,6 +14234,9 @@ mod tests {
                 va_space: VAS_1,
                 old: video_root(old),
                 new: video_root(new),
+                copy_pde3_src: Some(old),
+                recovery_pde3: old,
+                restore_new_pde3: Some(orig_new_entry),
                 abandoned: false,
             }]
         );
@@ -14120,12 +14244,16 @@ mod tests {
         // Conflicting migration `old -> alt` AND wrong-aperture retry (`vidmem=false`) must both
         // be refused before any HW write.
         assert_eq!(
-            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(alt), &[inst0, inst1]),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(alt), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(mock.with(|m| m.read64(alt)), orig_alt_entry);
         assert_eq!(
-            eng.uvm_set_page_directory(VAS_1, video_root(old), system_root(new), &[inst0, inst1]),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), system_root(new), None, old, &[inst0, inst1]),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), None, old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(eng.unresolved_pd_migrations.len(), 1);
@@ -14141,7 +14269,7 @@ mod tests {
         //    moves recovery records to `new`, clears `unresolved_pd_migrations`, allows reclaim
         //    on `new`, and deactivates cleanly.
         assert_eq!(
-            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), &[inst0, inst1]),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::OK
         );
         assert!(eng.unresolved_pd_migrations.is_empty());
@@ -14173,7 +14301,7 @@ mod tests {
         let inst2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
-            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), &[inst2]),
+            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), Some(old2), old2, &[inst2]),
             status::INVALID_STATE
         );
         assert_eq!(eng2.unresolved_pd_migrations.len(), 1);
@@ -14203,7 +14331,7 @@ mod tests {
         eng2.pci = mock.pci();
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
-            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), &[]),
+            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), Some(old2), old2, &[]),
             status::INVALID_STATE
         );
         assert_eq!(eng2.unresolved_pd_migrations.len(), 1);
@@ -14225,7 +14353,7 @@ mod tests {
         let pdb_unrelated = 0x2000_2000u64;
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
-            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), &[inst2]),
+            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), Some(old2), old2, &[inst2]),
             status::INVALID_STATE
         );
         eng2.record_pending_unmap_invalidation(pdb_a);
@@ -14268,6 +14396,9 @@ mod tests {
             va_space: 1,
             old: video_root(old),
             new: video_root(new),
+            copy_pde3_src: None,
+            recovery_pde3: old,
+            restore_new_pde3: None,
             abandoned: false,
         });
         eng.record_pending_unmap_invalidation(old);
@@ -14283,6 +14414,73 @@ mod tests {
     }
 
     #[test]
+    fn quiesced_detach_retry_retires_migration_after_dedicated_invalidate_fails() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let detach_pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let parent    = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let child     = eng.alloc_vram_pt(0x1000).unwrap();
+        eng.pramin_write64(parent, ((child >> 12) << 8) | 2);
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.record_unresolved_pt_detach(detach_pdb, 0, parent, child, 0x1000, false, true, false);
+        let old = video_root(0x2000_0000);
+        let new = video_root(0x2000_1000);
+        assert!(eng.unresolved_pd_migrations.reserve_one());
+        eng.record_unresolved_pd_migration(UnresolvedPdMigration {
+            va_space: 1,
+            old,
+            new,
+            copy_pde3_src: None,
+            recovery_pde3: old.phys,
+            restore_new_pde3: None,
+            abandoned: false,
+        });
+        mock.with(|m| m.fail_tlb_remaining = 1);
+
+        assert!(eng.deactivate());
+
+        assert_eq!(mock.with(|m| m.tlb_commands.len()), 2);
+        assert_eq!(mock.with(|m| m.tlb_flushes), 1);
+        assert!(eng.unresolved_pd_migrations.is_empty());
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn uvm_page_directory_rejects_invalid_channel_instances_before_writing() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        let old = video_root(0x1000);
+        let new = video_root(0x2000);
+        eng.pramin_write64(old.phys, 0x1234_5602);
+        eng.pramin_write64(new.phys, 0x2345_6702);
+
+        for inst in [0, 0x3004, u64::MAX - 0x100] {
+            assert_eq!(
+                eng.uvm_set_page_directory(1, old, new, Some(old.phys), old.phys, &[0x3000, inst]),
+                status::INVALID_ARGUMENT
+            );
+        }
+
+        mock.with(|m| {
+            assert_eq!(m.read64(new.phys), 0x2345_6702);
+            assert_eq!(m.read64(0x3200), 0);
+            assert!(m.tlb_commands.is_empty());
+        });
+        eng.clear_and_free();
+    }
+
+    #[test]
     fn abandoned_migration_retry_retires_after_one_invalidation() {
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
@@ -14294,6 +14492,9 @@ mod tests {
             va_space: 1,
             old: video_root(0x2000_0000),
             new: video_root(0x2000_1000),
+            copy_pde3_src: None,
+            recovery_pde3: 0x2000_0000,
+            restore_new_pde3: None,
             abandoned: false,
         });
         mock.with(|m| m.fail_tlb_remaining = 1);
@@ -14324,9 +14525,12 @@ mod tests {
         let insts = [eng.alloc_vram(0x1000, 0x1000).unwrap(), eng.alloc_vram(0x1000, 0x1000).unwrap()];
         let sys1 = system_root(old.phys);
         let sys2 = system_root(0x122_0034_5000);
-        let orig_entry = 0x1234_5602;
         let new_entry = 0x2345_6702;
-        eng.pramin_write64(old.phys, orig_entry);
+        assert_eq!(
+            eng.map_vram_in_pdb_full(old.phys, 0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let orig_entry = mock.with(|m| m.read64(old.phys));
         eng.pramin_write64(new.phys, new_entry);
         for inst in insts {
             eng.pramin_write64(inst + 0x200, old.phys | 0xc00);
@@ -14338,7 +14542,11 @@ mod tests {
                 assert_eq!(m.read64(inst + 0x2a0), expected);
             }
         });
+        let (parent, child) = eng.walk_v2_pte4k_with_slot_checked(old.phys, 0).unwrap().unwrap();
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.record_unresolved_pt_detach(old.phys, 0, parent, child, 0x1000, false, true, false);
         let take_commands = || mock.with(|m| core::mem::take(&mut m.tlb_commands));
+        take_commands();
         let old_command = ((old.phys >> 8) as u32, 0, 0x8000_00c3);
         let sys1_command = (old_command.0 | 2, 0, 0x8000_00c3);
         let sys2_command = (0x2200_3452, 1, 0x8000_00c3);
@@ -14349,10 +14557,10 @@ mod tests {
             m.fail_read_phys = Some(old.phys);
             m.fail_read_remaining = 1;
         });
-        assert_eq!(eng.uvm_set_page_directory(VAS, old, sys1, &insts), status::OK);
+        assert_eq!(eng.uvm_set_page_directory(VAS, old, sys1, None, old.phys, &insts), status::OK);
         assert_eq!(take_commands(), [old_command]);
         assert_inst_pdb(sys1.phys | 0xc02);
-        assert_eq!(eng.uvm_set_page_directory(VAS, sys1, sys2, &insts), status::OK);
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys1, sys2, None, old.phys, &insts), status::OK);
         assert_eq!(take_commands(), [sys1_command]);
         assert_inst_pdb(sys2.phys | 0xc02);
         assert_eq!(mock.with(|m| m.fail_read_remaining), 1);
@@ -14361,38 +14569,179 @@ mod tests {
             m.fail_read_phys = Some(sys2.phys);
             m.fail_tlb_remaining = 1;
         });
-        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, &insts), status::INVALID_STATE);
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts), status::INVALID_STATE);
         assert_eq!(take_commands(), [sys2_command, sys2_command, new_command]);
         assert_inst_pdb(sys2.phys | 0xc02);
         assert_eq!(mock.with(|m| m.read64(new.phys)), new_entry);
         assert!(eng.unresolved_pd_migrations.is_empty());
 
         mock.with(|m| m.fail_tlb_flush = true);
-        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, &insts), status::INVALID_STATE);
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts), status::INVALID_STATE);
         assert_eq!(eng.unresolved_pd_migrations.as_slice(), &[UnresolvedPdMigration {
             va_space: VAS,
             old: sys2,
             new,
+            copy_pde3_src: Some(old.phys),
+            recovery_pde3: old.phys,
+            restore_new_pde3: Some(new_entry),
             abandoned: false,
         }]);
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(eng.uvm_set_page_directory(VAS, video_root(sys2.phys), new, &insts), status::INVALID_STATE);
+        assert_eq!(eng.uvm_set_page_directory(VAS, video_root(sys2.phys), new, Some(old.phys), old.phys, &insts), status::INVALID_STATE);
         assert!(take_commands().is_empty());
         assert_inst_pdb(sys2.phys | 0xc02);
 
-        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, &insts), status::OK);
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts), status::OK);
         assert_eq!(take_commands(), [sys2_command, new_command]);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].pde3, new.phys);
+        assert_eq!(eng.walk_v2_pte4k_with_slot_checked(new.phys, 0), Ok(Some((parent, child))));
         assert_inst_pdb(new.phys | 0xc00);
         mock.with(|m| {
-            assert_eq!(m.read64(new.phys), new_entry);
+            assert_eq!(m.read64(new.phys), orig_entry);
             assert_eq!(m.read64(old.phys), orig_entry);
             assert_eq!(m.fail_read_remaining, 1);
             m.fail_read_phys = Some(new.phys);
         });
-        assert_eq!(eng.uvm_set_page_directory(VAS, new, new, &insts), status::OK);
+        assert_eq!(eng.uvm_set_page_directory(VAS, new, new, None, new.phys, &insts), status::OK);
         assert_eq!(take_commands(), [new_command]);
         assert!(eng.unresolved_pd_migrations.is_empty());
         eng.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn uvm_page_directory_ffi_recovers_unset_and_preserves_rm_branch() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_memory_alloc_sys, nv_rs_uvm_iface_memory_cpu_map,
+            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_iface_unset_page_directory,
+            test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::{
+            UvmGpuDescriptor, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED,
+        };
+
+        const GPU_ID: u32 = 42;
+        const UUID: [u8; 16] = [42; 16];
+        const PAGES: [u64; 1] = [0x1000];
+        const EXPECTED_ALLOC_VA: u64 = 0x1_0000_0000;
+        let mock = MockPraminGuard::install();
+        let pool = crate::rmapi_node::test_engine_pool();
+        let (default, target, inst, pde0) = unsafe {
+            let eng = &mut (*pool).engines[0];
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            eng.active = true;
+            eng.gpu_id = GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            let (default, pde0) = eng.uvm_create_vas().unwrap();
+            let target = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            let inst   = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            eng.pramin_write64(inst + 0x200, default | 0xc00);
+            eng.pramin_write64(inst + 0x2a0, default | 0xc00);
+            for slot in 0..4 {
+                eng.pramin_write64(target + slot * 8, 0x3456_7802 + slot * 0x100);
+            }
+            (default, target, inst, pde0)
+        };
+        let (vas, sess) = unsafe {
+            let reg = test_iface_registry();
+            let mut gpu = UvmGpuDescriptor::tesla_v100_32gb(UUID);
+            gpu.gpu_id = GPU_ID;
+            reg.add_probed_gpu(gpu).unwrap();
+            let (sess, _) = reg.session_create().unwrap();
+            let dev = reg.device_create(sess, &UUID).unwrap();
+            let (vas, _) = reg.address_space_create(dev, 0, 1 << 49, false).unwrap();
+            reg.set_vas_hw_pdb(vas, default, pde0);
+            let tsg = reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+            let channel = reg.channel_allocate(tsg, UvmGpuChannelAllocParams {
+                num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1,
+            }).unwrap();
+            reg.channel_set_hw(channel, GPU_ID, 0, 1, inst, 0x2000).unwrap();
+            (vas, sess)
+        };
+
+        let set = |phys, vidmem| {
+            let mut dma = 0;
+            let result = unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, vidmem, 0, &mut dma) };
+            assert_eq!(dma, if result == status::OK.0 { phys } else { 0 });
+            NvStatus(result)
+        };
+        let unset = || NvStatus(unsafe { nv_rs_uvm_iface_unset_page_directory(vas) });
+        let active = || unsafe { test_iface_registry().vas_hw_roots(vas).unwrap().2 };
+        let default_slot = mock.with(|m| m.read64(default));
+
+        mock.with(|m| {
+            m.fail_tlb_remaining = 1;
+            m.fail_write_phys = Some(inst + 0x200);
+            m.skip_fail_write_hits = 2;
+        });
+        assert_eq!(set(target, true), status::INVALID_STATE);
+        assert_eq!(active(), video_root(default));
+        assert_eq!(mock.with(|m| m.read64(inst + 0x200)), target | 0xc00);
+
+        unsafe { (*pool).engines[0].active = false };
+        assert_eq!(unset(), status::INVALID_STATE);
+        unsafe { (*pool).engines[0].active = true };
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_tlb_remaining = 1;
+        });
+        assert_eq!(unset(), status::INVALID_STATE);
+        assert_eq!(active(), video_root(default));
+        assert_eq!(unset(), status::OK);
+        mock.with(|m| {
+            assert_eq!(m.read64(inst + 0x200), default | 0xc00);
+            assert_eq!(m.read64(inst + 0x2a0), default | 0xc00);
+            assert_eq!(m.read64(target), 0x3456_7802);
+        });
+        let commands = mock.with(|m| m.tlb_commands.len());
+        assert_eq!(unset(), status::OK);
+        assert_eq!(mock.with(|m| m.tlb_commands.len()), commands);
+
+        let sysmem = system_root(0x1000_0000);
+        assert_eq!(set(sysmem.phys, false), status::OK);
+        assert_eq!(active(), sysmem);
+        let mut va = 0;
+        let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
+        assert_eq!(unsafe {
+            nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, PAGES.as_ptr(), 1, &mut va, &mut info)
+        }, NV_ERR_NOT_SUPPORTED.0);
+        assert_eq!(va, 0);
+        assert_eq!(info.h_phys_handle, 0);
+        let mut cpu = 0;
+        assert_eq!(unsafe { nv_rs_uvm_iface_memory_cpu_map(vas, EXPECTED_ALLOC_VA, 0x1000, &mut cpu) },
+            NV_ERR_INVALID_OBJECT_HANDLE.0);
+
+        assert_eq!(set(target, true), status::OK);
+        assert_eq!(active(), video_root(target));
+        mock.with(|m| {
+            assert_eq!(m.read64(target), default_slot);
+            for slot in 1..4 {
+                assert_eq!(m.read64(target + slot * 8), 0x3456_7802 + slot * 0x100);
+            }
+            assert_eq!(m.read64(inst + 0x200), target | 0xc00);
+            assert_eq!(m.read64(inst + 0x2a0), target | 0xc00);
+        });
+        unsafe { (*pool).engines[0].pramin_write64(target, 0x4567_8902) };
+        assert_eq!(unset(), status::OK);
+        assert_eq!(active(), video_root(default));
+        mock.with(|m| {
+            assert_eq!(m.read64(default), default_slot);
+            assert_eq!(m.read64(target), 0x4567_8902);
+            assert_eq!(m.read64(inst + 0x200), default | 0xc00);
+            assert_eq!(m.read64(inst + 0x2a0), default | 0xc00);
+        });
+
+        unsafe {
+            (*pool).engines[0].clear_and_free();
+            (*pool).engines[0] = LiveEngine::new();
+            let reg = test_iface_registry();
+            assert_eq!(reg.session_destroy(sess), status::OK);
+            reg.unregister_gpu(&UUID);
+        }
     }
 
     #[test]
@@ -14452,7 +14801,7 @@ mod tests {
         assert_eq!(collected.len(), COUNT);
 
         assert_eq!(
-            eng.uvm_set_page_directory(vas, video_root(old), video_root(new), collected),
+            eng.uvm_set_page_directory(vas, video_root(old), video_root(new), Some(old), old, collected),
             status::OK
         );
         let expected_pdb = u64::from(((new as u32) & !0xfff) | 0xc00) | ((new >> 32) << 32);

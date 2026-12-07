@@ -75,6 +75,11 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn test_iface_registry() -> &'static mut UvmInterfaceRegistry {
+    unsafe { iface_mut() }
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
@@ -473,7 +478,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
     alloc_info: *mut UvmGpuAllocInfo,
 ) -> u32 {
     unsafe {
-        if gpu_va_out.is_null() || alloc_info.is_null() {
+        if gpu_va_out.is_null() || alloc_info.is_null() || length == 0 {
             return NvStatus::INVALID_ARGUMENT.0;
         }
         if page_count > 0 && page_phys_list.is_null() {
@@ -485,9 +490,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
         };
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        if page_count_usize != 0
+            && iface
+                .vas_hw_roots(va_space)
+                .is_some_and(|(gpu_id, _, root)| gpu_id != 0 && !root.vidmem)
+        {
+            return NV_ERR_NOT_SUPPORTED.0;
+        }
         match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
             Ok(va) => {
-                if !page_phys_list.is_null() && page_count_usize > 0 {
+                if page_count_usize != 0 {
                     if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
                             let pages =
@@ -570,6 +582,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
     }
 }
 
+/// Removes the VA-space registry entry before returning any migration-retirement error.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) -> u32 {
@@ -600,21 +613,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
             return retire_st.0;
         }
         destroy_st
-    }
-}
-
-#[inline(never)]
-unsafe fn migrate_uvm_page_directory(
-    iface: &UvmInterfaceRegistry,
-    gpu_id: u32,
-    va_space: u64,
-    old: UvmPageDirectoryRoot,
-    new: UvmPageDirectoryRoot,
-) -> NvStatus {
-    unsafe {
-        let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-        let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
-        crate::rmapi_node::uvm_hw_set_page_directory(gpu_id, va_space, old, new, insts)
     }
 }
 
@@ -655,7 +653,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         } else if let Some((gpu_id, default, old)) = roots {
             if gpu_id != 0 && default.phys != 0 {
                 let new = UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture };
-                let st = migrate_uvm_page_directory(iface, gpu_id, va_space, old, new);
+                let copy_pde3_src =
+                    (new.vidmem && new != old && new != default).then_some(default.phys);
+                let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
+                let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
+                let st = crate::rmapi_node::uvm_hw_set_page_directory(
+                    gpu_id, va_space, old, new, copy_pde3_src, recovery_pde3, insts,
+                );
                 if st != NvStatus::OK {
                     return st.0;
                 }
@@ -689,8 +694,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 return st.0;
             }
         } else if let Some((gpu_id, default, old)) = iface.vas_hw_roots(va_space) {
-            if gpu_id != 0 && default.phys != 0 && old != default {
-                let st = migrate_uvm_page_directory(iface, gpu_id, va_space, old, default);
+            if gpu_id != 0 && default.phys != 0 {
+                let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
+                let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
+                let st = crate::rmapi_node::uvm_hw_unset_page_directory(
+                    gpu_id, va_space, old, default, recovery_pde3, insts,
+                );
                 if st != NvStatus::OK {
                     return st.0;
                 }
