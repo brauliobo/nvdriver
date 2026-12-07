@@ -1368,6 +1368,23 @@ pub(crate) fn semsurf_subscribed_slot_mask(gpu_id: u32) -> u32 {
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).semsurf_subscribed_slot_mask(gpu_id) }
 }
 
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn test_set_rmapi_node_ptr(node: *mut Node) {
+    unsafe {
+        RMAPI_NODE_PTR = node;
+    }
+}
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn test_rmapi_node_ptr() -> *mut Node {
+    unsafe { RMAPI_NODE_PTR }
+}
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn test_live_engines_mut() -> &'static mut LiveEnginePool {
+    unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
     unsafe {
@@ -1379,6 +1396,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
                 |_| false,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             );
+            (&mut *ptr).retire_semsurf_waiters_for_gpu(gpu_id, &mut KernelOs);
             (&mut *ptr).classes.remove_gpu(gpu_id);
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_semsurf_notifies(gpu_id);

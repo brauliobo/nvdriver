@@ -29892,4 +29892,201 @@ mod pr11_sem_surf_tests {
             assert_eq!(os.read_u64(tok_b, slot100_off), 60);
         }
     }
+
+    #[test]
+    fn round20_gpu_teardown_retires_unsatisfied_auto_update_waiters_and_releases_pins() {
+        use super::super::memory::OsToken;
+
+        let mut node = Box::new(Node::new());
+        let g_a = ga106(0, 0x111b);
+        let g_b = ga106(1, 0x222c);
+        let gpu_a = g_a.card.gpu_id;
+        let _gpu_b = g_b.card.gpu_id;
+        node.gpus.add(g_a).unwrap();
+        node.gpus.add(g_b).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_open(1).unwrap();
+
+        let who = caller(327, true, 3);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let dev_a_p = device_block(cl);
+        let (st, dev_a) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_a_p);
+        assert_eq!(st, 0);
+        let (st, sub_a) = alloc(&mut node, &who, dev_a, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut dev_b_p = device_block(cl);
+        dev_b_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev_b) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_b_p);
+        assert_eq!(st, 0);
+        let (st, sub_b) = alloc(&mut node, &who, dev_b, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        // Allocate sysmem backings and monitored semaphore surfaces on GPU A and GPU B.
+        let (h_mem_a, h_mem_b) = (0x3fa1u32, 0x3fb1u32);
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_a,
+                h_mem_a,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev_b,
+                h_mem_b,
+                memory::CLASS_SYSTEM,
+                &mut sysmem_params(0x1000),
+            ),
+            0
+        );
+        let tok_a = match node.classes.memory.find(cl, h_mem_a).unwrap().backing {
+            super::super::memory::Backing::System { pages, .. } => pages,
+            _ => panic!("expected system backing A"),
+        };
+        let tok_b = match node.classes.memory.find(cl, h_mem_b).unwrap().backing {
+            super::super::memory::Backing::System { pages, .. } => pages,
+            _ => panic!("expected system backing B"),
+        };
+
+        let (h_ss_a, h_ss_b) = (0x4fa1u32, 0x4fb1u32);
+        let mut ss_a_p = [0u8; 16];
+        ss_a_p[0..4].copy_from_slice(&h_mem_a.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub_a,
+                h_ss_a,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut ss_a_p,
+            ),
+            0
+        );
+        let mut ss_b_p = [0u8; 16];
+        ss_b_p[0..4].copy_from_slice(&h_mem_b.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub_b,
+                h_ss_b,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut ss_b_p,
+            ),
+            0
+        );
+
+        // Register unsatisfied auto-update waiters (new_val > wait_val) on BOTH GPU A and GPU B.
+        // Each auto-update waiter pins its backing against incompatible sync-required DMA.
+        let register_auto_waiter = |node: &mut Node,
+                                    os: &mut TestOs,
+                                    eng: &mut TestEngine,
+                                    h_ss: u32,
+                                    wait_val: u64,
+                                    new_val: u64| {
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&h_ss.to_le_bytes());
+            top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+            top[16..24].copy_from_slice(&0x7ffe_2200u64.to_le_bytes());
+            top[24..28].copy_from_slice(&32u32.to_le_bytes());
+            let mut p = [0u8; 32];
+            p[0..8].copy_from_slice(&0u64.to_le_bytes()); // slot 0
+            p[8..16].copy_from_slice(&wait_val.to_le_bytes());
+            p[16..24].copy_from_slice(&new_val.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, escape::RM_CONTROL, &mut top, &mut p),
+                0
+            );
+        };
+        register_auto_waiter(&mut node, &mut os, &mut eng, h_ss_a, 40, 41);
+        register_auto_waiter(&mut node, &mut os, &mut eng, h_ss_b, 50, 51);
+
+        let active_pins = |os: &TestOs, tok: OsToken| -> usize {
+            let pins = os.atomic_pins.iter().filter(|&&t| t == tok).count();
+            let unpins = os.atomic_unpins.iter().filter(|&&t| t == tok).count();
+            pins.saturating_sub(unpins)
+        };
+        assert_eq!(
+            active_pins(&os, tok_a),
+            1,
+            "GPU A auto-update waiter pins backing A"
+        );
+        assert_eq!(
+            active_pins(&os, tok_b),
+            1,
+            "GPU B auto-update waiter pins backing B"
+        );
+        assert_eq!(os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF), 40);
+        assert_eq!(os.read_u64(tok_b, SEMSURF_MONITORED_FENCE_OFF), 50);
+
+        // Simulate GSP session teardown on GPU A while the surface backing survives:
+        // `retire_semsurf_waiters_for_gpu` must retire GPU A's unsatisfied waiter, release its
+        // atomic backing pin (lifting the incompatible-DMA veto), reconcile its monitored
+        // threshold back to u64::MAX, and leave GPU B's waiter and atomic pin untouched.
+        let retired = node.retire_semsurf_waiters_for_gpu(gpu_a, &mut os);
+        assert_eq!(retired, 1);
+        assert_eq!(
+            active_pins(&os, tok_a),
+            0,
+            "GPU A teardown must release auto-update atomic pin (lifting DMA veto)"
+        );
+        assert_eq!(
+            os.read_u64(tok_a, SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX,
+            "GPU A monitored threshold must be reconciled after waiter retirement"
+        );
+        assert_eq!(
+            active_pins(&os, tok_b),
+            1,
+            "surviving GPU B auto-update waiter pin must stay intact"
+        );
+        assert_eq!(
+            os.read_u64(tok_b, SEMSURF_MONITORED_FENCE_OFF),
+            50,
+            "surviving GPU B monitored threshold must stay intact"
+        );
+        assert!(node.classes.has_semsurf_waiters());
+
+        // Second teardown pass on GPU A is idempotent (no double-unpin).
+        assert_eq!(node.retire_semsurf_waiters_for_gpu(gpu_a, &mut os), 0);
+        assert_eq!(active_pins(&os, tok_a), 0);
+        assert_eq!(
+            os.atomic_unpins.iter().filter(|&&t| t == tok_a).count(),
+            1,
+            "teardown must not double-unpin retired waiter"
+        );
+
+        // Re-register an unsatisfied auto-update waiter on GPU A and verify `detach_full`
+        // (called by `nv_rs_rmapi_gpu_remove`) also retires GPU A's waiter & pin while keeping
+        // GPU B's waiter intact.
+        register_auto_waiter(&mut node, &mut os, &mut eng, h_ss_a, 80, 81);
+        assert_eq!(active_pins(&os, tok_a), 1);
+        let _ = node.detach_full(&mut os, &mut eng, gpu_a);
+        assert_eq!(active_pins(&os, tok_a), 0);
+        assert_eq!(active_pins(&os, tok_b), 1);
+        assert!(node.classes.has_semsurf_waiters());
+    }
 }

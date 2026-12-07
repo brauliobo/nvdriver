@@ -7012,6 +7012,100 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// Retires all pending `NV_SEMAPHORE_SURFACE` waiters bound to `gpu_id` (skipping clients
+    /// where `should_skip_client(client)` returns `true`), releases any held auto-update atomic
+    /// backing pins via `os`, cancels any pending kernel callbacks, and reconciles monitored-fence
+    /// thresholds on the affected surfaces/aliases.
+    ///
+    /// Returns the number of retired waiters.
+    #[inline(never)]
+    pub fn retire_semsurf_waiters_for_gpu(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip_client: impl FnMut(u32) -> bool,
+        os: &mut dyn OsMemory,
+    ) -> usize {
+        if gpu_id == 0 {
+            return 0;
+        }
+        let mut retired = 0usize;
+        loop {
+            let mut dirty = [(0u32, 0u64); 8];
+            let mut dirty_count = 0usize;
+            let mut more = false;
+            for wslot in self.semsurf_waiters.iter_mut() {
+                let Some(w) = *wslot else {
+                    continue;
+                };
+                if w.gpu != gpu_id || should_skip_client(w.client) {
+                    continue;
+                }
+                let rec = self
+                    .semsurfs
+                    .iter()
+                    .flatten()
+                    .find(|s| s.id == w.semsurf_id)
+                    .copied();
+                let monitored_target_id = rec.and_then(|r| {
+                    if r.monitored_fence {
+                        Some(r.id)
+                    } else {
+                        self.memory
+                            .find(0, r.sem_pin)
+                            .and_then(|m| match m.backing {
+                                memory::Backing::System { pages, .. } if pages != 0 => self
+                                    .semsurfs
+                                    .iter()
+                                    .flatten()
+                                    .find(|s| {
+                                        s.monitored_fence
+                                            && self.memory.find(0, s.sem_pin).is_some_and(|sm| {
+                                                matches!(
+                                                    sm.backing,
+                                                    memory::Backing::System { pages: p, .. }
+                                                        if p == pages
+                                                )
+                                            })
+                                    })
+                                    .map(|s| s.id),
+                                _ => None,
+                            })
+                    }
+                });
+                if let Some(target_id) = monitored_target_id {
+                    let key = (target_id, w.index);
+                    if !dirty[..dirty_count].contains(&key) {
+                        if dirty_count == dirty.len() {
+                            more = true;
+                            break;
+                        }
+                        dirty[dirty_count] = key;
+                        dirty_count += 1;
+                    }
+                }
+                *wslot = None;
+                retired += 1;
+                if w.atomic_pinned {
+                    if let Some(rec) = rec {
+                        Self::unpin_semsurf_atomic_backing_in(&self.memory, &rec, os);
+                    }
+                }
+                if w.callback_fn != 0 && w.handle != 0 {
+                    os.cancel_kernel_event(w.gpu, w.client, w.handle);
+                }
+            }
+            for &(target_id, idx) in &dirty[..dirty_count] {
+                if let Some(rec) = self.find_semsurf(target_id) {
+                    self.update_semsurf_threshold_or_defer(&rec, idx, os);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        retired
+    }
+
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
     /// same hardware root / `space_id` as well as all live and pending-cleanup `dma_maps` records
     /// on the same `(gpu, space_pdb, space_id)` root (aligning with [`Self::reserve_dma_map`]).

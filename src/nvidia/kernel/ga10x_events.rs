@@ -511,6 +511,56 @@ impl Events {
         self.dispatch_kernel_cbs();
     }
 
+    /// Returns the bitmask of non-stall engine completion slots that have a configured interrupt
+    /// vector in this GPU's interrupt table (`vec[slot] != u32::MAX`).
+    pub(crate) fn nonstall_vector_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut slot = 0usize;
+        while slot < SLOTS {
+            if ((crate::rmapi_engine::SEMSURF_ENGINE_NONSTALL_SLOT_MASK >> slot) & 1) != 0
+                && self.vec[slot] != u32::MAX
+            {
+                mask |= 1u32 << slot;
+            }
+            slot += 1;
+        }
+        mask
+    }
+
+    /// Returns `true` when `notify_index` maps to at least one configured non-stall completion
+    /// interrupt vector on this GPU.
+    pub(crate) fn supports_semsurf_notify(&self, notify_index: u32) -> bool {
+        match crate::rmapi_engine::semsurf_notify_target(notify_index) {
+            Some(crate::rmapi_engine::SemsurfNotifyTarget::Slot(slot)) => {
+                (slot as usize) < SLOTS && self.vec[slot as usize] != u32::MAX
+            }
+            Some(crate::rmapi_engine::SemsurfNotifyTarget::HostAll) => {
+                self.nonstall_vector_mask() != 0
+            }
+            None => false,
+        }
+    }
+
+    /// Returns `true` when this GPU's interrupt handler is prepared, armed, and active.
+    pub(crate) fn is_armed(&self) -> bool {
+        !self.irq.load(Ordering::Acquire).is_null()
+            && self.armed.load(Ordering::Acquire)
+            && self.on.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn semsurf_notify_snapshot(&self) -> (u32, bool) {
+        (
+            self.semsurf_notify_slots.load(Ordering::Acquire),
+            self.semsurf_notify_host_all.load(Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn restore_semsurf_notifies(&self, slots: u32, host_all: bool) {
+        self.semsurf_notify_slots.store(slots, Ordering::Release);
+        self.semsurf_notify_host_all
+            .store(host_all, Ordering::Release);
+    }
+
     /// Subscribes a `NV_SEMAPHORE_SURFACE` completion notifier index on this GA10x GPU.
     pub(crate) fn register_semsurf_notify(&self, notify_index: u32) -> nv_rs_abi::NvStatus {
         match crate::rmapi_engine::semsurf_notify_target(notify_index) {
@@ -557,6 +607,56 @@ impl Events {
             slots
         }
     }
+}
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) fn test_prepare_ga10x_events(
+    g: &mut Ga10xGpu,
+    vectors: &[(usize, u32)],
+    prepare_irq: bool,
+) -> Result<(), i32> {
+    let e = &mut g.ev;
+    e.pci = g.pci;
+    e.gpu.store(g.gpu_id, Ordering::Relaxed);
+    e.pending.store(0, Ordering::Release);
+    e.armed.store(false, Ordering::Release);
+    e.on.store(false, Ordering::Release);
+    e.clear_semsurf_notifies();
+    for v in e.vec.iter_mut() {
+        *v = u32::MAX;
+    }
+    for &(slot, vec) in vectors {
+        if slot < SLOTS && vec < 32 * 64 {
+            e.vec[slot] = vec;
+        }
+    }
+    e.nleaf = 0;
+    for slot in 0..SLOTS {
+        let v = e.vec[slot];
+        if v == u32::MAX {
+            continue;
+        }
+        if !e.leaf[..e.nleaf].contains(&(v / 32)) {
+            e.leaf[e.nleaf] = v / 32;
+            e.nleaf += 1;
+        }
+    }
+    e.top = 0;
+    for &leaf in e.leaf[..e.nleaf].iter() {
+        e.top |= 1 << (leaf / 2);
+    }
+    if prepare_irq {
+        let mut irq = core::ptr::null_mut();
+        let ctx = (e as *mut Events).cast::<c_void>();
+        let rc = unsafe { nv_rs_irq_prepare(g.pci, MSI, 1, &GA10X_OPS, ctx, &mut irq) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        e.irq.store(irq, Ordering::Release);
+    } else {
+        e.irq.store(core::ptr::null_mut(), Ordering::Release);
+    }
+    Ok(())
 }
 
 /// Dispatches one GPU's snapshotted VBLANK and hotplug masks to `modeset_ffi` outside all RM locks,
@@ -902,12 +1002,16 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
 }
 
 /// A non-stall event was registered on a subdevice of the GPU: the interrupts go on (once).
+/// Returns `true` when completion interrupt delivery is armed and active for `g`.
 #[inline(never)]
-pub(crate) fn arm(g: &mut Ga10xGpu) {
+pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     let e = &g.ev;
     let irq = e.irq.load(Ordering::Acquire);
-    if irq.is_null() || e.armed.load(Ordering::Acquire) {
-        return;
+    if irq.is_null() {
+        return false;
+    }
+    if e.armed.load(Ordering::Acquire) {
+        return e.on.load(Ordering::Acquire);
     }
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.kcb_stopped.store(false, Ordering::Release);
@@ -926,6 +1030,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
         u64::from(rd(g.pci, INTR + 0x1608)),
         0,
     );
+    rc == 0
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -1453,6 +1558,125 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
             Err(next) => cur = next,
         }
     }
+}
+
+fn with_active_gsp_slot<R>(gpu_id: u32, mut f: impl FnMut(&Events) -> R) -> Option<R> {
+    if gpu_id == 0 {
+        return None;
+    }
+    for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
+        let mut cur = GSP_EVENT_STATE[idx].load(Ordering::Acquire);
+        let entered = loop {
+            if (cur >> GSP_SLOT_STATE_SHIFT) != GSP_SLOT_ACTIVE {
+                break false;
+            }
+            if (cur & GSP_SLOT_READER_MASK) == GSP_SLOT_READER_MASK {
+                break false;
+            }
+            match GSP_EVENT_STATE[idx].compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(next) => cur = next,
+            }
+        };
+        if !entered {
+            continue;
+        }
+        let result = {
+            let e = unsafe { &*cell.get() };
+            if e.gpu.load(Ordering::Acquire) == gpu_id {
+                Some(f(e))
+            } else {
+                None
+            }
+        };
+        let prev = GSP_EVENT_STATE[idx].fetch_sub(1, Ordering::AcqRel);
+        if (prev >> GSP_SLOT_STATE_SHIFT) == GSP_SLOT_STOPPING_IRQ_CLOSED
+            && (prev & GSP_SLOT_READER_MASK) == 1
+        {
+            core::sync::atomic::fence(Ordering::Acquire);
+            unsafe { clear_gsp_slot_storage(idx) };
+            GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
+        }
+        if let Some(res) = result {
+            return Some(res);
+        }
+    }
+    None
+}
+
+pub(crate) fn gsp_slot_register_semsurf_notify(
+    gpu_id: u32,
+    notify_index: u32,
+) -> Option<nv_rs_abi::NvStatus> {
+    with_active_gsp_slot(gpu_id, |e| {
+        if !e.is_armed() {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        if !e.supports_semsurf_notify(notify_index) {
+            return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+        }
+        let (prev_slots, prev_host_all) = e.semsurf_notify_snapshot();
+        let st = e.register_semsurf_notify(notify_index);
+        if st != nv_rs_core::rmapi::status::OK {
+            return st;
+        }
+        if !e.is_armed() {
+            e.restore_semsurf_notifies(prev_slots, prev_host_all);
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        nv_rs_core::rmapi::status::OK
+    })
+}
+
+pub(crate) fn gsp_slot_unregister_semsurf_notify(gpu_id: u32, notify_index: u32) {
+    let _ = with_active_gsp_slot(gpu_id, |e| {
+        e.unregister_semsurf_notify(notify_index);
+    });
+}
+
+pub(crate) fn gsp_slot_clear_semsurf_notifies(gpu_id: u32) {
+    let _ = with_active_gsp_slot(gpu_id, |e| {
+        e.clear_semsurf_notifies();
+    });
+}
+
+pub(crate) fn gsp_slot_semsurf_subscribed_slot_mask(gpu_id: u32) -> u32 {
+    with_active_gsp_slot(gpu_id, |e| e.semsurf_subscribed_slot_mask()).unwrap_or(0)
+}
+
+/// Returns the bitmask of GV100 non-stall engine slots (`0` = GR0, `1..=9` = CE0..CE8)
+/// whose `Gv100` interrupt callbacks are currently installed and armed (`on == true` and
+/// non-zero `mask`) for `pci`.
+pub(crate) fn gv100_armed_slot_mask(pci: *mut c_void) -> u32 {
+    if pci.is_null() {
+        return 0;
+    }
+    for cell in GV100.0.iter() {
+        let e = unsafe { &*cell.get() };
+        if e.pci.load(Ordering::Acquire) != pci {
+            continue;
+        }
+        let hw_mask = e.mask.load(Ordering::Acquire);
+        if !e.on.load(Ordering::Acquire) || hw_mask == 0 {
+            return 0;
+        }
+        let mut slots = 0u32;
+        if e.gr_bit < 32 && (hw_mask & (1u32 << e.gr_bit)) != 0 {
+            slots |= 1u32 << 0;
+        }
+        for (i, &b) in e.ce_bit.iter().enumerate() {
+            if b < 32 && (hw_mask & (1u32 << b)) != 0 {
+                slots |= 1u32 << (1 + i);
+            }
+        }
+        return slots;
+    }
+    0
 }
 
 /// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.

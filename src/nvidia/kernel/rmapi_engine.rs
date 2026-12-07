@@ -494,10 +494,6 @@ impl SemsurfSubState {
         }
     }
 
-    pub const fn is_empty(&self) -> bool {
-        self.slots == 0 && !self.host_all
-    }
-
     pub const fn slot_mask(&self) -> u32 {
         if self.host_all {
             self.slots | SEMSURF_ENGINE_NONSTALL_SLOT_MASK
@@ -832,29 +828,35 @@ impl LiveEngine {
         res
     }
 
-    /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
+    /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`,
+    /// or GV100 non-stall RM-event interrupts alone when `live_pci_irq=0`.
+    /// Returns `true` when an IRQ handle is installed and armed (`!self.irq_handle.is_null()`),
+    /// or `false` if lookup, callback bind, or IRQ arm failed.
     #[inline(never)]
-    pub fn arm_pgraph_irq(&mut self) {
+    pub fn arm_pgraph_irq(&mut self) -> bool {
         // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
         // (ga10x_events.rs) on the GPU's cold IRQ owner
         #[cfg(not(nv_rs_edu_guest))]
         if self.active
             && !self.pci.is_null()
             && !unsafe { nv_rs_live_pci_irq() }
-            && self.irq_handle.is_null()
             && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
         {
+            if !self.irq_handle.is_null() {
+                return true;
+            }
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
                 && r#gen != 0
                 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
             {
                 self.irq_handle = raw;
+                return true;
             }
-            return;
+            return false;
         }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
-            return;
+            return false;
         }
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
@@ -906,6 +908,7 @@ impl LiveEngine {
         } else {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
+        !self.irq_handle.is_null()
     }
 
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
@@ -5238,12 +5241,50 @@ impl Engine for LiveEngine {
         if !self.active || (gpu != 0 && self.gpu_id != gpu) {
             return status::INVALID_STATE;
         }
+        let Some(target) = semsurf_notify_target(notify_index) else {
+            return status::INVALID_ARGUMENT;
+        };
+        // Only GV100 (outside the EDU guest build) wires engine non-stall interrupts into
+        // `nv_rs_gpu_events` via `ga10x_events::gv100_alone` / `gv100_chain`. On Maxwell and
+        // Pascal, `LIVE_IRQ_OPS` only services PGRAPH stall interrupts and never forwards
+        // GR/CE non-stall completion slots into `nv_rs_gpu_events`.
+        if !matches!(self.arch_mode, EngineArchMode::VoltaGv100) || cfg!(nv_rs_edu_guest) {
+            return status::NOT_SUPPORTED;
+        }
+        // Without a PCI lease we cannot install or arm completion interrupts.
+        if self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        // GV100 non-stall delivery covers GR0 (slot 0) and CE0..CE8 (slots 1..=9).
+        if let SemsurfNotifyTarget::Slot(slot) = target {
+            if slot >= 10 {
+                return status::NOT_SUPPORTED;
+            }
+        }
+        let prev = self.semsurf_subs;
         let st = self.semsurf_subs.register(notify_index);
         if st != status::OK {
             return st;
         }
-        if !self.pci.is_null() && self.irq_handle.is_null() {
-            self.arm_pgraph_irq();
+        if self.irq_handle.is_null() && !self.arm_pgraph_irq() {
+            self.semsurf_subs = prev;
+            return status::INVALID_STATE;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let armed_slots = crate::ga10x_events::gv100_armed_slot_mask(self.pci);
+            let supported = match target {
+                SemsurfNotifyTarget::Slot(slot) => (armed_slots & (1u32 << slot)) != 0,
+                SemsurfNotifyTarget::HostAll => armed_slots != 0,
+            };
+            if !supported {
+                self.semsurf_subs = prev;
+                return if armed_slots == 0 {
+                    status::INVALID_STATE
+                } else {
+                    status::NOT_SUPPORTED
+                };
+            }
         }
         status::OK
     }
@@ -5260,41 +5301,22 @@ impl Engine for LiveEngine {
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
 pub const MAX_LIVE_GPUS: usize = 8;
 
-/// Per-GPU `NV_SEMAPHORE_SURFACE` completion subscription slot for GPUs managed outside
-/// `LiveEnginePool.engines` (e.g., GSP-RM sessions or software-only control mode).
-#[derive(Clone, Copy)]
-struct ExternalSemsurfSub {
-    gpu_id: u32,
-    subs: SemsurfSubState,
-}
-
-impl ExternalSemsurfSub {
-    const fn empty() -> Self {
-        Self {
-            gpu_id: 0,
-            subs: SemsurfSubState::empty(),
-        }
-    }
-}
-
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
-    external_semsurf_subs: [ExternalSemsurfSub; MAX_LIVE_GPUS],
 }
 
 impl LiveEnginePool {
     pub const fn new() -> Self {
         Self {
             engines: [const { LiveEngine::new() }; MAX_LIVE_GPUS],
-            external_semsurf_subs: [ExternalSemsurfSub::empty(); MAX_LIVE_GPUS],
         }
     }
 
     /// Returns the bitmask of non-stall completion interrupt slots currently subscribed by
     /// bound `NV_SEMAPHORE_SURFACE` channels on `gpu_id` (across native `LiveEngine`,
-    /// GA10x `ga10x_events`, and external/GSP-RM slots).
+    /// GA10x `ga10x_events`, and active GSP bringup event slots).
     #[inline(never)]
     pub(crate) fn semsurf_subscribed_slot_mask(&self, gpu_id: u32) -> u32 {
         if gpu_id == 0 {
@@ -5305,13 +5327,11 @@ impl LiveEnginePool {
             mask |= eng.semsurf_subscribed_slot_mask();
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            mask |= g.ev.semsurf_subscribed_slot_mask();
-        }
-        for slot in self.external_semsurf_subs.iter() {
-            if slot.gpu_id == gpu_id {
-                mask |= slot.subs.slot_mask();
+        {
+            if let Some(g) = crate::ga10x::get(gpu_id) {
+                mask |= g.ev.semsurf_subscribed_slot_mask();
             }
+            mask |= crate::ga10x_events::gsp_slot_semsurf_subscribed_slot_mask(gpu_id);
         }
         mask
     }
@@ -5329,14 +5349,11 @@ impl LiveEnginePool {
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            g.ev.clear_semsurf_notifies();
-        }
-        for slot in self.external_semsurf_subs.iter_mut() {
-            if slot.gpu_id == gpu_id {
-                slot.subs.clear();
-                slot.gpu_id = 0;
+        {
+            if let Some(g) = crate::ga10x::get(gpu_id) {
+                g.ev.clear_semsurf_notifies();
             }
+            crate::ga10x_events::gsp_slot_clear_semsurf_notifies(gpu_id);
         }
     }
 
@@ -5348,6 +5365,11 @@ impl LiveEnginePool {
         self.engines
             .iter_mut()
             .find(|e| e.active && e.gpu_id == gpu_id)
+    }
+
+    #[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+    pub(crate) fn test_engine_mut(&mut self, idx: usize) -> &mut LiveEngine {
+        &mut self.engines[idx]
     }
 
     pub fn any_fault_buffer_enabled(&self) -> bool {
@@ -6269,10 +6291,6 @@ impl LiveEnginePool {
         for eng in self.engines.iter_mut() {
             eng.clear_and_free();
         }
-        for slot in self.external_semsurf_subs.iter_mut() {
-            slot.subs.clear();
-            slot.gpu_id = 0;
-        }
     }
 
     #[inline(never)]
@@ -6958,30 +6976,29 @@ impl Engine for LiveEnginePool {
             return status::INVALID_STATE;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu) {
-            let st = g.ev.register_semsurf_notify(notify_index);
-            if st != status::OK {
+        {
+            if let Some(g) = crate::ga10x::get(gpu) {
+                if !g.ev.supports_semsurf_notify(notify_index) {
+                    return status::NOT_SUPPORTED;
+                }
+                let (prev_slots, prev_host_all) = g.ev.semsurf_notify_snapshot();
+                let st = g.ev.register_semsurf_notify(notify_index);
+                if st != status::OK {
+                    return st;
+                }
+                if !crate::ga10x_events::arm(g) {
+                    g.ev.restore_semsurf_notifies(prev_slots, prev_host_all);
+                    return status::INVALID_STATE;
+                }
+                return status::OK;
+            }
+            if let Some(st) =
+                crate::ga10x_events::gsp_slot_register_semsurf_notify(gpu, notify_index)
+            {
                 return st;
             }
-            crate::ga10x_events::arm(g);
-            return status::OK;
         }
-        let idx = self
-            .external_semsurf_subs
-            .iter()
-            .position(|s| s.gpu_id == gpu)
-            .or_else(|| self.external_semsurf_subs.iter().position(|s| s.gpu_id == 0));
-        let Some(idx) = idx else {
-            return status::INSUFFICIENT_RESOURCES;
-        };
-        let slot = &mut self.external_semsurf_subs[idx];
-        let was_free = slot.gpu_id == 0;
-        slot.gpu_id = gpu;
-        let st = slot.subs.register(notify_index);
-        if st != status::OK && was_free {
-            slot.gpu_id = 0;
-        }
-        st
+        status::INVALID_STATE
     }
 
     #[inline(never)]
@@ -6993,16 +7010,11 @@ impl Engine for LiveEnginePool {
             e.unregister_semsurf_notify(gpu, notify_index);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu) {
-            g.ev.unregister_semsurf_notify(notify_index);
-        }
-        for slot in self.external_semsurf_subs.iter_mut() {
-            if slot.gpu_id == gpu {
-                slot.subs.unregister(notify_index);
-                if slot.subs.is_empty() {
-                    slot.gpu_id = 0;
-                }
+        {
+            if let Some(g) = crate::ga10x::get(gpu) {
+                g.ev.unregister_semsurf_notify(notify_index);
             }
+            crate::ga10x_events::gsp_slot_unregister_semsurf_notify(gpu, notify_index);
         }
     }
 }
@@ -7340,6 +7352,7 @@ mod tests {
             }
         }
 
+        #[allow(dead_code)]
         fn write_u64(&mut self, token: u64, offset: usize, val: u64) {
             let buf = self.mem.get_mut(&token).expect("valid sysmem token");
             buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
@@ -7808,9 +7821,9 @@ mod tests {
 
     #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
     #[test]
-    fn live_engine_semsurf_notify_bind_deliver_unbind_end_to_end() {
+    fn live_engine_semsurf_notify_rejects_null_pci_inactive_and_legacy_arch() {
         let gpu_id = 0xb300u32;
-        let (mut node, mut os, caller, cl, h_ss, ch1, ch2, mem_tok, ev_fd) =
+        let (mut node, mut os, caller, cl, h_ss, ch1, _ch2, _mem_tok, _ev_fd) =
             setup_semsurf_fixture(gpu_id, 0x1400_00a1, 0x1db5);
 
         let mut eng = LiveEngine::new();
@@ -7821,273 +7834,71 @@ mod tests {
         );
         assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
 
-        // Activate real LiveEngine for this GPU (pci=null avoids live BAR0 MMIO in host test).
+        // Active LiveEngine with null PCI lease cannot install interrupts and must fail closed.
         eng.active = true;
         eng.gpu_id = gpu_id;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(
+            eng.register_semsurf_notify(gpu_id, 0x0c),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
 
-        // 1. Partial failure rollback through real LiveEngine: [0x0c (GR0), 0xdead (invalid)]
-        //    must reject with INVALID_ARGUMENT and unregister 0x0c cleanly.
+        // Invalid notifier index returns INVALID_ARGUMENT cleanly.
         let mut bind = [0u8; 40];
         bind[0..4].copy_from_slice(&ch1.to_le_bytes());
-        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        bind[12..16].copy_from_slice(&0xdeadu32.to_le_bytes());
+        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bind[8..12].copy_from_slice(&0xdeadu32.to_le_bytes());
         assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0002, &mut bind),
+            rm_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                caller,
+                cl,
+                h_ss,
+                0x00da_0002,
+                &mut bind
+            ),
             status::INVALID_ARGUMENT.0
         );
         assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
 
-        // 2. BIND_CHANNEL ch1 -> [0x0c (GR0)]: invokes LiveEngine::register_semsurf_notify.
-        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0002, &mut bind),
-            status::OK.0
-        );
-        assert_eq!(eng.semsurf_subscribed_slot_mask(), 1u32 << 0);
-
-        // 3. BIND_CHANNEL ch2 -> [0x0c (GR0, refcount 1->2), 0x17 (CE0, 0->1)].
-        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
-        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        bind[12..16].copy_from_slice(&0x17u32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0002, &mut bind),
-            status::OK.0
-        );
-        assert_eq!(eng.semsurf_subscribed_slot_mask(), (1u32 << 0) | (1u32 << 1));
-
-        // 4. Register waiter on slot 0 (wait_val = 42), advance semaphore value to 42.
-        let mut wait_p = [0u8; 32];
-        wait_p[8..16].copy_from_slice(&42u64.to_le_bytes());
-        wait_p[24..32].copy_from_slice(&u64::from(ev_fd).to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
-            status::OK.0
-        );
-        os.write_u64(mem_tok, 0, 42);
-
-        // 5. Unsubscribed CE1 (slot 2) and stall GSP (slot 11) interrupts MUST NOT deliver.
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                (1u32 << 2) | (1u32 << crate::ga10x_events::SLOT_GSP),
-                eng.semsurf_subscribed_slot_mask(),
-            ),
-            0
-        );
-        assert!(os.posted_files.is_empty());
-        assert!(node.classes.has_semsurf_waiters());
-
-        // 6. Subscribed GR0 (slot 0) completion interrupt fires semsurf_event_callback & wakes waiter.
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                1u32 << 0,
-                eng.semsurf_subscribed_slot_mask(),
-            ),
-            1u32 << 0
-        );
-        assert_eq!(os.posted_files, std::vec![caller.owner]);
-        assert_eq!(os.signaled, std::vec![u64::from(ev_fd)]);
-        assert!(!node.classes.has_semsurf_waiters());
-
-        // 7. First UNBIND_CHANNEL (ch1) drops GR0 refcount 2 -> 1; GR0 remains subscribed.
-        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
-        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0006, &mut bind),
-            status::OK.0
-        );
-        assert_eq!(eng.semsurf_subscribed_slot_mask(), (1u32 << 0) | (1u32 << 1));
-
-        os.posted_files.clear();
-        os.signaled.clear();
-        wait_p[8..16].copy_from_slice(&100u64.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
-            status::OK.0
-        );
-        os.write_u64(mem_tok, 0, 100);
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                1u32 << 0,
-                eng.semsurf_subscribed_slot_mask(),
-            ),
-            1u32 << 0
-        );
-        assert_eq!(os.posted_files, std::vec![caller.owner]);
-
-        // 8. Final UNBIND_CHANNEL (ch2) drops GR0 & CE0 refcounts 1 -> 0 -> unregisters both
-        //    on LiveEngine and stops completion delivery for both indices.
-        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
-        bind[4..8].copy_from_slice(&2u32.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        bind[12..16].copy_from_slice(&0x17u32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0006, &mut bind),
-            status::OK.0
-        );
+        // Maxwell and Pascal reject CE/GR0/HostAll notifiers with NOT_SUPPORTED.
+        for arch in [
+            EngineArchMode::Maxwell(ChipId::Gm204),
+            EngineArchMode::Pascal(ChipId::Gp100),
+        ] {
+            eng.arch_mode = arch;
+            for idx in [0x17u32, 0x0c, 0x23] {
+                assert_eq!(
+                    eng.register_semsurf_notify(gpu_id, idx),
+                    status::NOT_SUPPORTED
+                );
+            }
+        }
         assert_eq!(eng.semsurf_subscribed_slot_mask(), 0);
-
-        os.posted_files.clear();
-        os.signaled.clear();
-        wait_p[8..16].copy_from_slice(&200u64.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut eng, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
-            status::OK.0
-        );
-        os.write_u64(mem_tok, 0, 200);
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                (1u32 << 0) | (1u32 << 1),
-                eng.semsurf_subscribed_slot_mask(),
-            ),
-            0
-        );
-        assert!(os.posted_files.is_empty());
-        assert!(node.classes.has_semsurf_waiters());
     }
 
     #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
     #[test]
-    fn live_engine_pool_semsurf_notify_host_all_ga10x_and_teardown_end_to_end() {
+    fn live_engine_pool_semsurf_notify_validation_and_events_state() {
         let gpu_id = 0x111bu32;
-        let (mut node, mut os, caller, cl, h_ss, ch1, ch2, mem_tok, ev_fd) =
-            setup_semsurf_fixture(gpu_id, 0x1760_00a1, 0x2504);
-
         let mut pool = LiveEnginePool::new();
-        assert_eq!(pool.register_semsurf_notify(0, 0x0c), status::INVALID_ARGUMENT);
+        assert_eq!(
+            pool.register_semsurf_notify(0, 0x0c),
+            status::INVALID_ARGUMENT
+        );
         assert_eq!(
             pool.register_semsurf_notify(gpu_id, 0xdead),
             status::INVALID_ARGUMENT
         );
-        assert_eq!(pool.semsurf_subscribed_slot_mask(gpu_id), 0);
-
-        // Bind ch1 -> [0x23 (FIFO_EVENT_MTHD / HostAll)] and ch2 -> [0x0c (GR0)] via LiveEnginePool.
-        let mut bind = [0u8; 40];
-        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
-        bind[4..8].copy_from_slice(&1u32.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x23u32.to_le_bytes());
+        // Without an active LiveEngine, GA10x GPU, or armed GSP event slot, subscription fails.
         assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0002, &mut bind),
-            status::OK.0
-        );
-        assert_eq!(
-            pool.semsurf_subscribed_slot_mask(gpu_id),
-            SEMSURF_ENGINE_NONSTALL_SLOT_MASK
-        );
-
-        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0002, &mut bind),
-            status::OK.0
-        );
-
-        // With HostAll active, stall slots (GSP/DISP) must still NOT fire, while CE0 (slot 1) fires.
-        let mut wait_p = [0u8; 32];
-        wait_p[8..16].copy_from_slice(&10u64.to_le_bytes());
-        wait_p[24..32].copy_from_slice(&u64::from(ev_fd).to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
-            status::OK.0
-        );
-        os.write_u64(mem_tok, 0, 10);
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                (1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP),
-                pool.semsurf_subscribed_slot_mask(gpu_id),
-            ),
-            0
-        );
-        assert!(os.posted_files.is_empty());
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                1u32 << 1, // CE0 matches HostAll
-                pool.semsurf_subscribed_slot_mask(gpu_id),
-            ),
-            1u32 << 1
-        );
-        assert_eq!(os.posted_files, std::vec![caller.owner]);
-
-        // Unbinding ch1 clears HostAll (0x23) WITHOUT clobbering ch2's GR0 (0x0c) subscription.
-        bind[0..4].copy_from_slice(&ch1.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x23u32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0006, &mut bind),
-            status::OK.0
-        );
-        assert_eq!(pool.semsurf_subscribed_slot_mask(gpu_id), 1u32 << 0);
-
-        os.posted_files.clear();
-        wait_p[8..16].copy_from_slice(&20u64.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0003, &mut wait_p),
-            status::OK.0
-        );
-        os.write_u64(mem_tok, 0, 20);
-        // CE0 no longer delivers after HostAll unbind...
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                1u32 << 1,
-                pool.semsurf_subscribed_slot_mask(gpu_id),
-            ),
-            0
-        );
-        assert!(os.posted_files.is_empty());
-        // ...while GR0 still delivers!
-        assert_eq!(
-            crate::gsp_route::deliver_semsurf_completion_with_os(
-                &mut node,
-                &mut os,
-                gpu_id,
-                1u32 << 0,
-                pool.semsurf_subscribed_slot_mask(gpu_id),
-            ),
-            1u32 << 0
-        );
-        assert_eq!(os.posted_files, std::vec![caller.owner]);
-
-        // Final unbind of ch2 clears all subscriptions; GR0 no longer delivers.
-        bind[0..4].copy_from_slice(&ch2.to_le_bytes());
-        bind[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
-        assert_eq!(
-            rm_ctrl(&mut node, &mut os, &mut pool, caller, cl, h_ss, 0x00da_0006, &mut bind),
-            status::OK.0
+            pool.register_semsurf_notify(gpu_id, 0x0c),
+            status::INVALID_STATE
         );
         assert_eq!(pool.semsurf_subscribed_slot_mask(gpu_id), 0);
-
-        // Verify native LiveEngine routing through LiveEnginePool + deactivate_gpu teardown cleanup.
-        let gv_gpu = 0xb300u32;
-        pool.engines[0].active = true;
-        pool.engines[0].gpu_id = gv_gpu;
-        assert_eq!(pool.register_semsurf_notify(gv_gpu, 0x17), status::OK);
-        assert_eq!(pool.semsurf_subscribed_slot_mask(gv_gpu), 1u32 << 1);
-        assert_eq!(pool.engines[0].semsurf_subscribed_slot_mask(), 1u32 << 1);
-        pool.deactivate_gpu(gv_gpu);
-        assert_eq!(pool.semsurf_subscribed_slot_mask(gv_gpu), 0);
 
         // Verify GA10x Events subscription state lifecycle directly.
         let ev: crate::ga10x_events::Events = unsafe { core::mem::zeroed() };

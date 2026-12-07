@@ -113,6 +113,8 @@ mod rom_source;
 mod runtime_threads;
 #[allow(dead_code)]
 mod scheduling;
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+mod semsurf_irq_host_tests;
 #[allow(dead_code)]
 mod shared_bar2;
 #[allow(dead_code)]

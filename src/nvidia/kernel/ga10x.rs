@@ -1579,6 +1579,48 @@ pub(crate) fn any_active() -> bool {
         .any(|s| s.state.load(Ordering::Acquire) == ACTIVE)
 }
 
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) fn test_install_gpu(gpu_id: u32, pci: *mut c_void) -> &'static mut Ga10xGpu {
+    let boxed: std::boxed::Box<Ga10xGpu> = unsafe { std::boxed::Box::new_zeroed().assume_init() };
+    let ptr = std::boxed::Box::into_raw(boxed);
+    unsafe {
+        (*ptr).gpu_id = gpu_id;
+        (*ptr).pci = pci;
+        let _ = crate::ga10x_events::test_prepare_ga10x_events(&mut *ptr, &[], false);
+    }
+    for s in SLOTS.iter() {
+        if s.state
+            .compare_exchange(FREE, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            s.gpu_id.store(gpu_id, Ordering::Release);
+            s.pci_token.store(pci as usize, Ordering::Release);
+            s.gpu.store(ptr, Ordering::Release);
+            return unsafe { &mut *ptr };
+        }
+    }
+    unsafe { drop(std::boxed::Box::from_raw(ptr)) };
+    panic!("no free GA10x slot for host test");
+}
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) fn test_remove_gpu(gpu_id: u32) {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !p.is_null() {
+                unsafe {
+                    crate::ga10x_events::stop(&mut *p);
+                    drop(std::boxed::Box::from_raw(p));
+                }
+            }
+            s.gpu_id.store(0, Ordering::Release);
+            s.pci_token.store(0, Ordering::Release);
+            s.state.store(FREE, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }

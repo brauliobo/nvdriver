@@ -6542,6 +6542,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             |c| should_skip_client(c, server.client_owner(c)),
             engine,
         );
+        self.classes.retire_semsurf_waiters_for_gpu(
+            gpu_id,
+            |c| should_skip_client(c, server.client_owner(c)),
+            os,
+        );
         self.classes
             .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
         self.classes.channels.recover_retired_channels_with_memory(
@@ -6559,6 +6564,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         bound.drain_pending_unmap_cleanups();
         freed
+    }
+
+    /// Retires all pending `NV_SEMAPHORE_SURFACE` waiters bound to `gpu_id`, releasing their held
+    /// atomic backing pins via `os`, canceling any pending kernel callbacks, and reconciling
+    /// monitored-fence thresholds while leaving waiters on other GPUs untouched.
+    #[inline(never)]
+    pub fn retire_semsurf_waiters_for_gpu(&mut self, gpu_id: u32, os: &mut dyn OsMemory) -> usize {
+        self.classes
+            .retire_semsurf_waiters_for_gpu(gpu_id, |_| false, os)
     }
 }
 
