@@ -155,10 +155,26 @@ impl MemMapperQueue {
     }
 }
 
+/// Classifies a `MAP` (`map_dma_ga10x_no_flush`) outcome for `exec_mm_op`:
+/// - `Ok(())` -> `Ok(true)` (map completed, advance FIFO)
+/// - `Err((BUSY_RETRY, true))` -> `Ok(false)` (transient DMA teardown guard with any partial
+///   PTE writes confirmed rolled back; keep queued and retry)
+/// - `Err((BUSY_RETRY, false))` -> `Err(INVALID_STATE)` (rollback unconfirmed; terminal)
+/// - any other error `Err((st, _))` -> `Err(st.0)` (terminal; latch failure and abort FIFO)
+#[inline]
+pub fn classify_mm_map_result(res: Result<(), (NvStatus, bool)>) -> Result<bool, u32> {
+    match res {
+        Ok(()) => Ok(true),
+        Err((st, true)) if st == status::BUSY_RETRY => Ok(false),
+        Err((st, false)) if st == status::BUSY_RETRY => Err(status::INVALID_STATE.0),
+        Err((st, _)) => Err(st.0),
+    }
+}
+
 /// Classifies a `SEMAPHORE_SIGNAL` (`write_semsurf_value`) outcome for `exec_mm_op`:
 /// - `Ok(())` -> `Ok(true)` (signal completed, advance FIFO)
-/// - `Err(BUSY_RETRY | NO_MEMORY)` -> `Ok(false)` (pre-write or tracked `PendingRollback`
-///   transient failure; keep queued and retry)
+/// - `Err(BUSY_RETRY | NO_MEMORY)` -> `Ok(false)` (pre-write, clean-rollback transient, or
+///   tracked `PendingRollback` transient failure; keep queued and retry)
 /// - any other error -> `Err(INVALID_STATE)` (terminal; latch failure and abort FIFO)
 #[inline]
 pub fn classify_mm_signal_result(res: Result<(), NvStatus>) -> Result<bool, u32> {
@@ -272,5 +288,142 @@ mod tests {
         assert_eq!(q.q_len, 0);
         assert_eq!(pending, 0);
         assert_eq!(q.peek(&pool), None);
+    }
+
+    #[test]
+    fn mem_mapper_map_retries_busy_retry_only_with_confirmed_rollback() {
+        assert_eq!(classify_mm_map_result(Ok(())), Ok(true));
+        assert_eq!(
+            classify_mm_map_result(Err((status::BUSY_RETRY, true))),
+            Ok(false)
+        );
+        assert_eq!(
+            classify_mm_map_result(Err((status::BUSY_RETRY, false))),
+            Err(status::INVALID_STATE.0)
+        );
+        assert_eq!(
+            classify_mm_map_result(Err((status::NO_MEMORY, true))),
+            Err(status::NO_MEMORY.0)
+        );
+        assert_eq!(
+            classify_mm_map_result(Err((status::INVALID_STATE, true))),
+            Err(status::INVALID_STATE.0)
+        );
+
+        let mut pool = [MemMapperNode::EMPTY; 8];
+        let mut pending = 0u32;
+        let mut q = MemMapperQueue::with_max_size(8);
+
+        let map_op = MemMapperNode {
+            op_type: 1,
+            h_virt: 0x100,
+            h_phys: 0x200,
+            virt_off: 0x1000,
+            phys_off: 0,
+            size: 0x2000,
+            ..MemMapperNode::EMPTY
+        };
+        let sig_op = MemMapperNode {
+            op_type: 4,
+            h_virt: 0,
+            virt_off: 77,
+            ..MemMapperNode::EMPTY
+        };
+        assert!(q.push(&mut pool, &mut pending, map_op));
+        assert!(q.push(&mut pool, &mut pending, sig_op));
+
+        // Confirmed-rollback BUSY_RETRY during DMA teardown retains the MAP op at FIFO head
+        // without latching `failed_status` or discarding the following SEMAPHORE_SIGNAL.
+        assert!(!q.apply_op_outcome(
+            &mut pool,
+            &mut pending,
+            classify_mm_map_result(Err((status::BUSY_RETRY, true)))
+        ));
+        assert_eq!(q.failed_status, 0);
+        assert_eq!(q.q_len, 2);
+        assert_eq!(pending, 2);
+        assert_eq!(
+            q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.h_phys)),
+            Some((1, 0x100, 0x200))
+        );
+
+        // Once DMA teardown finishes, MAP completes cleanly and the following signal advances.
+        assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_map_result(Ok(()))));
+        assert_eq!(q.q_len, 1);
+        assert_eq!(pending, 1);
+        assert_eq!(
+            q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
+            Some((4, 0, 77))
+        );
+        assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
+        assert_eq!(q.q_len, 0);
+        assert_eq!(pending, 0);
+        assert_eq!(q.failed_status, 0);
+
+        // Unconfirmed rollback on BUSY_RETRY remains terminal: latches INVALID_STATE and aborts FIFO.
+        assert!(q.push(&mut pool, &mut pending, map_op));
+        assert!(q.push(&mut pool, &mut pending, sig_op));
+        assert!(!q.apply_op_outcome(
+            &mut pool,
+            &mut pending,
+            classify_mm_map_result(Err((status::BUSY_RETRY, false)))
+        ));
+        assert_eq!(q.failed_status, status::INVALID_STATE.0);
+        assert_eq!(q.q_len, 0);
+        assert_eq!(pending, 0);
+        assert_eq!(q.peek(&pool), None);
+    }
+
+    #[test]
+    fn mem_mapper_signal_deferred_pending_rollback_keeps_fifo_head_until_recovered() {
+        let mut pool = [MemMapperNode::EMPTY; 8];
+        let mut pending = 0u32;
+        let mut q = MemMapperQueue::with_max_size(8);
+
+        let split_sig = MemMapperNode {
+            op_type: 4,
+            h_virt: 2,
+            virt_off: 0x1_0000_0077,
+            ..MemMapperNode::EMPTY
+        };
+        let trailing_sig = MemMapperNode {
+            op_type: 4,
+            h_virt: 3,
+            virt_off: 0x1_0000_0088,
+            ..MemMapperNode::EMPTY
+        };
+        assert!(q.push(&mut pool, &mut pending, split_sig));
+        assert!(q.push(&mut pool, &mut pending, trailing_sig));
+
+        // Low-word failure whose `rollback_split_max` records `PendingRollback` returns
+        // transient `BUSY_RETRY` (or `NO_MEMORY`); the signal remains at FIFO head and
+        // trailing signals are preserved.
+        for transient in [status::BUSY_RETRY, status::NO_MEMORY] {
+            assert!(!q.apply_op_outcome(
+                &mut pool,
+                &mut pending,
+                classify_mm_signal_result(Err(transient))
+            ));
+            assert_eq!(q.failed_status, 0);
+            assert_eq!(q.q_len, 2);
+            assert_eq!(pending, 2);
+            assert_eq!(
+                q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
+                Some((4, 2, 0x1_0000_0077))
+            );
+        }
+
+        // Once the transient condition clears, `recover_pending_split_rollback` completes the
+        // deferred rollback, the retried signal commits, and the trailing signal completes.
+        assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
+        assert_eq!(q.q_len, 1);
+        assert_eq!(
+            q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
+            Some((4, 3, 0x1_0000_0088))
+        );
+        assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
+        assert_eq!(q.q_len, 0);
+        assert_eq!(pending, 0);
+        assert_eq!(q.failed_status, 0);
     }
 }

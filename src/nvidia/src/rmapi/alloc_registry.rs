@@ -832,9 +832,36 @@ impl DmaMapLedger {
         0
     }
 
+    /// Removes the entry for `(alloc_ptr, gpu_id, dev_ptr)`, returning its full record so
+    /// callers can maintain exact counters (e.g. active `needs_sync` count).
+    pub fn remove_record(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+    ) -> Option<DmaMapRecord> {
+        if alloc_ptr == 0 || dev_ptr == 0 {
+            return None;
+        }
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            match slots[i] {
+                None => return None,
+                Some(rec)
+                    if rec.alloc_ptr == alloc_ptr
+                        && rec.gpu_id == gpu_id
+                        && rec.dev_ptr == dev_ptr =>
+                {
+                    return Self::remove_at_record(slots, i);
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
     /// Removes the entry for `(alloc_ptr, gpu_id, dev_ptr)`, returning the map it named: a map this call created and
     /// that mapped no page is taken out again instead of staying charged in the registry. The table is open
-    /// addressing, so the slot is emptied with [`DmaMapLedger::remove_at`] - which moves later records of the probe
+    /// addressing, so the slot is emptied with [`DmaMapLedger::remove_at_record`] - which moves later records of the probe
     /// run back - to keep every other record of the allocation reachable from its home.
     pub fn remove(
         slots: &mut [Option<DmaMapRecord>],
@@ -842,23 +869,7 @@ impl DmaMapLedger {
         gpu_id: u32,
         dev_ptr: usize,
     ) -> usize {
-        if alloc_ptr == 0 || dev_ptr == 0 {
-            return 0;
-        }
-        for i in Self::probe(slots.len(), alloc_ptr) {
-            match slots[i] {
-                None => return 0,
-                Some(rec)
-                    if rec.alloc_ptr == alloc_ptr
-                        && rec.gpu_id == gpu_id
-                        && rec.dev_ptr == dev_ptr =>
-                {
-                    return Self::remove_at(slots, i);
-                }
-                Some(_) => {}
-            }
-        }
-        0
+        Self::remove_record(slots, alloc_ptr, gpu_id, dev_ptr).map_or(0, |r| r.dm_ptr)
     }
 
     /// Returns `true` if `alloc_ptr` may admit a mapping with `needs_sync` without violating
@@ -927,16 +938,17 @@ impl DmaMapLedger {
     }
 
     /// Marks an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)` as `needs_sync = true`,
-    /// returning `false` if any other DMA mapping is registered on `alloc_ptr` (leaving the
-    /// record unchanged).
-    pub fn mark_needs_sync(
+    /// returning `Some(true)` if transitioned `false -> true`, `Some(false)` if already
+    /// `needs_sync == true`, or `None` if absent or another DMA mapping is registered on
+    /// `alloc_ptr` (leaving the record unchanged).
+    pub fn mark_needs_sync_checked(
         slots: &mut [Option<DmaMapRecord>],
         alloc_ptr: usize,
         gpu_id: u32,
         dev_ptr: usize,
-    ) -> bool {
+    ) -> Option<bool> {
         if alloc_ptr == 0 || dev_ptr == 0 {
-            return false;
+            return None;
         }
         let mut target: Option<usize> = None;
         for i in Self::probe(slots.len(), alloc_ptr) {
@@ -947,17 +959,42 @@ impl DmaMapLedger {
                 if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                     target = Some(i);
                 } else {
-                    return false;
+                    return None;
                 }
             }
         }
         if let Some(idx) = target {
             if let Some(rec) = slots[idx].as_mut() {
+                let transitioned = !rec.needs_sync;
                 rec.needs_sync = true;
-                return true;
+                return Some(transitioned);
             }
         }
-        false
+        None
+    }
+
+    /// Marks an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)` as `needs_sync = true`,
+    /// returning `false` if any other DMA mapping is registered on `alloc_ptr` (leaving the
+    /// record unchanged).
+    pub fn mark_needs_sync(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+    ) -> bool {
+        Self::mark_needs_sync_checked(slots, alloc_ptr, gpu_id, dev_ptr).is_some()
+    }
+
+    /// Returns `true` if any active DMA mapping in `slots` requires synchronization
+    /// (`needs_sync == true`).
+    pub fn has_any_needs_sync(slots: &[Option<DmaMapRecord>]) -> bool {
+        slots.iter().flatten().any(|r| r.needs_sync)
+    }
+
+    /// Returns the active DMA-map record at table slot `idx`, if occupied.
+    #[inline]
+    pub fn entry_at(slots: &[Option<DmaMapRecord>], idx: usize) -> Option<DmaMapRecord> {
+        slots.get(idx).copied().flatten()
     }
 
     pub fn insert(
@@ -985,16 +1022,19 @@ impl DmaMapLedger {
         })
     }
 
-    /// Empties slot `hole` and moves later records of its probe run back, so every record stays
-    /// reachable from its home without tombstones.
-    fn remove_at(slots: &mut [Option<DmaMapRecord>], mut hole: usize) -> usize {
+    /// Empties slot `hole`, returning its removed record, and moves later records of its probe
+    /// run back so every remaining record stays reachable from its home without tombstones.
+    fn remove_at_record(
+        slots: &mut [Option<DmaMapRecord>],
+        mut hole: usize,
+    ) -> Option<DmaMapRecord> {
         let len = slots.len();
-        let dm = slots[hole].take().map_or(0, |r| r.dm_ptr);
+        let removed = slots[hole].take();
         let mut j = hole;
         loop {
             j = (j + 1) % len;
             let Some(rec) = slots[j] else {
-                return dm;
+                return removed;
             };
             let home = Self::home(len, rec.alloc_ptr);
             if (hole + len - home) % len < (j + len - home) % len {
@@ -1004,32 +1044,47 @@ impl DmaMapLedger {
         }
     }
 
-    pub fn pop_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
+    pub fn pop_for_alloc_record(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+    ) -> Option<DmaMapRecord> {
         if alloc_ptr == 0 {
-            return 0;
+            return None;
         }
         for i in Self::probe(slots.len(), alloc_ptr) {
             match slots[i] {
-                None => return 0,
-                Some(rec) if rec.alloc_ptr == alloc_ptr => return Self::remove_at(slots, i),
+                None => return None,
+                Some(rec) if rec.alloc_ptr == alloc_ptr => return Self::remove_at_record(slots, i),
                 Some(_) => {}
             }
         }
-        0
+        None
+    }
+
+    pub fn pop_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
+        Self::pop_for_alloc_record(slots, alloc_ptr).map_or(0, |r| r.dm_ptr)
     }
 
     /// Linear in the slot count; it runs only when a device goes away.
-    pub fn pop_for_dev(slots: &mut [Option<DmaMapRecord>], dev_ptr: usize) -> usize {
+    pub fn pop_for_dev_record(
+        slots: &mut [Option<DmaMapRecord>],
+        dev_ptr: usize,
+    ) -> Option<DmaMapRecord> {
         if dev_ptr == 0 {
-            return 0;
+            return None;
         }
         match slots
             .iter()
             .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr))
         {
-            Some(i) => Self::remove_at(slots, i),
-            None => 0,
+            Some(i) => Self::remove_at_record(slots, i),
+            None => None,
         }
+    }
+
+    /// Linear in the slot count; it runs only when a device goes away.
+    pub fn pop_for_dev(slots: &mut [Option<DmaMapRecord>], dev_ptr: usize) -> usize {
+        Self::pop_for_dev_record(slots, dev_ptr).map_or(0, |r| r.dm_ptr)
     }
 
     pub fn for_each_for_alloc(
@@ -2563,6 +2618,76 @@ mod tests {
             DmaMapLedger::insert_with_sync(&mut grown, alloc_a, 3, 0xd3, 0xa3, false),
             Ok(())
         );
+    }
+
+    #[test]
+    fn dma_map_ledger_tracks_has_any_needs_sync_entry_at_and_record_pops() {
+        let mut slots = [None; 16];
+        let alloc_a = 0x1000usize;
+        let alloc_b = 0x2000usize;
+
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
+        assert_eq!(DmaMapLedger::entry_at(&slots, 0), None);
+        assert_eq!(DmaMapLedger::entry_at(&slots, 999), None);
+
+        // Coherent mappings leave `has_any_needs_sync` false.
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_a, 1, 0xd1, 0xa1, false),
+            Ok(())
+        );
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_b, 2, 0xd2, 0xb2, false),
+            Ok(())
+        );
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
+
+        // Active entries are discoverable via `entry_at` over `0..slots.len()`.
+        let mut seen = [0usize; 2];
+        let mut n_seen = 0usize;
+        for i in 0..slots.len() {
+            if let Some(rec) = DmaMapLedger::entry_at(&slots, i) {
+                assert!(!rec.needs_sync);
+                seen[n_seen] = rec.dm_ptr;
+                n_seen += 1;
+            }
+        }
+        assert_eq!(n_seen, 2);
+        assert!(seen.contains(&0xa1) && seen.contains(&0xb2));
+
+        // Upgrading `alloc_b` transitions `false -> true` once; repeat call is idempotent (`Some(false)`).
+        assert_eq!(
+            DmaMapLedger::mark_needs_sync_checked(&mut slots, alloc_b, 2, 0xd2),
+            Some(true)
+        );
+        assert!(DmaMapLedger::has_any_needs_sync(&slots));
+        assert_eq!(
+            DmaMapLedger::mark_needs_sync_checked(&mut slots, alloc_b, 2, 0xd2),
+            Some(false)
+        );
+
+        // Removing the bounced record via `pop_for_dev_record` reports `needs_sync == true`
+        // and clears `has_any_needs_sync`.
+        let popped = DmaMapLedger::pop_for_dev_record(&mut slots, 0xd2).unwrap();
+        assert_eq!(popped.alloc_ptr, alloc_b);
+        assert_eq!(popped.dm_ptr, 0xb2);
+        assert!(popped.needs_sync);
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
+
+        // Insert another bounced mapping and verify `remove_record` and `pop_for_alloc_record`.
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_b, 2, 0xd2, 0xb3, true),
+            Ok(())
+        );
+        assert!(DmaMapLedger::has_any_needs_sync(&slots));
+        let rem = DmaMapLedger::remove_record(&mut slots, alloc_b, 2, 0xd2).unwrap();
+        assert_eq!(rem.dm_ptr, 0xb3);
+        assert!(rem.needs_sync);
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
+
+        let rem_a = DmaMapLedger::pop_for_alloc_record(&mut slots, alloc_a).unwrap();
+        assert_eq!(rem_a.dm_ptr, 0xa1);
+        assert!(!rem_a.needs_sync);
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
     }
 }
 

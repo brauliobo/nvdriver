@@ -6713,8 +6713,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 // Roll back the provisional `maxSubmitted` via CAS and track any failed rollback
                 // as `PendingRollback` (transient) or `Poisoned` (permanent) before `guard` drops
                 // so no subsequent reader can observe the uncommitted `maxSubmitted`.
-                let _ = rollback_split_max(os, &mut guard, max_gpu, max_pages, off, max_sub, val);
-                return Err(status::INVALID_STATE);
+                return Err(
+                    match rollback_split_max(os, &mut guard, max_gpu, max_pages, off, max_sub, val)
+                    {
+                        // Rollback succeeded cleanly: preserve transient low-word errors for
+                        // retry, and map permanent low-word errors to terminal `INVALID_STATE`.
+                        Ok(()) if is_transient_semsurf_status(st) => st,
+                        Ok(()) => status::INVALID_STATE,
+                        // Rollback deferred as `PendingRollback`: return the transient rollback
+                        // status so queued signals remain retryable and
+                        // `recover_pending_split_rollback` completes rollback before retrying.
+                        Err(rb_st) if is_transient_semsurf_status(rb_st) => rb_st,
+                        // Rollback failed permanently (`Poisoned`): fail closed.
+                        Err(_) => status::INVALID_STATE,
+                    },
+                );
             }
             return Ok(());
         }

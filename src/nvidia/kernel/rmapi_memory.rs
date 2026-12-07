@@ -1067,13 +1067,17 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
     slots.clear_and_free();
     let dma_slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     dma_slots.clear_and_free();
-    unsafe { DMA_MAP_COUNT = 0 };
+    unsafe {
+        DMA_MAP_COUNT = 0;
+        DMA_MAP_NEEDS_SYNC_COUNT = 0;
+    }
     let file_maps = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
     file_maps.clear_and_free();
 }
 
 static mut DMA_MAP_SLOTS: KernelVec<Option<DmaMapRecord>> = KernelVec::new();
 static mut DMA_MAP_COUNT: usize = 0;
+static mut DMA_MAP_NEEDS_SYNC_COUNT: usize = 0;
 static mut FILE_MAP_SLOTS: KernelVec<Option<FileMappingRecord>> = KernelVec::new();
 static mut GPU_SLOTS: GpuSlotLedger = GpuSlotLedger::new();
 
@@ -1156,6 +1160,9 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     ) {
         Ok(()) => {
             *count += 1;
+            if needs_sync {
+                unsafe { DMA_MAP_NEEDS_SYNC_COUNT += 1 };
+            }
             0
         }
         Err(DmaMapInsertError::Conflict) => status::NOT_SUPPORTED.0,
@@ -1172,12 +1179,64 @@ pub unsafe extern "C" fn nv_rs_dma_reg_mark_needs_sync(
     dev_ptr: *mut c_void,
 ) -> bool {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    DmaMapLedger::mark_needs_sync(
+    match DmaMapLedger::mark_needs_sync_checked(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
-    )
+    ) {
+        Some(true) => {
+            unsafe { DMA_MAP_NEEDS_SYNC_COUNT += 1 };
+            true
+        }
+        Some(false) => true,
+        None => false,
+    }
+}
+
+/// O(1) check for whether any active DMA mapping in the registry requires explicit
+/// synchronization (`needs_sync == true`). Used by `rmapi_node.c` to keep coherent
+/// multi-GPU sharing O(1) while enforcing bounced exclusivity across physical-page aliases.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_has_any_needs_sync() -> bool {
+    unsafe { DMA_MAP_NEEDS_SYNC_COUNT > 0 }
+}
+
+/// Returns the current table slot capacity for iterating active entries with
+/// `nv_rs_dma_reg_entry_at` under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_slot_len() -> usize {
+    let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
+    slots.len()
+}
+
+/// Reads the occupied DMA-map entry at `idx`, returning `true` iff the slot is occupied.
+/// Caller MUST hold `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_entry_at(
+    idx: usize,
+    out_alloc_ptr: *mut *mut c_void,
+    out_dev_ptr: *mut *mut c_void,
+    out_dm_ptr: *mut *mut c_void,
+    out_needs_sync: *mut bool,
+) -> bool {
+    let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
+    let Some(rec) = DmaMapLedger::entry_at(slots.as_slice(), idx) else {
+        return false;
+    };
+    if !out_alloc_ptr.is_null() {
+        unsafe { *out_alloc_ptr = rec.alloc_ptr as *mut c_void };
+    }
+    if !out_dev_ptr.is_null() {
+        unsafe { *out_dev_ptr = rec.dev_ptr as *mut c_void };
+    }
+    if !out_dm_ptr.is_null() {
+        unsafe { *out_dm_ptr = rec.dm_ptr as *mut c_void };
+    }
+    if !out_needs_sync.is_null() {
+        unsafe { *out_needs_sync = rec.needs_sync };
+    }
+    true
 }
 
 /// Removes the map registered for `(alloc_ptr, gpu_id, dev_ptr)`, for a map this call created and mapped no page.
@@ -1188,30 +1247,57 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    let dm = DmaMapLedger::remove(
+    match DmaMapLedger::remove_record(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
-    );
-    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
-    dm as *mut c_void
+    ) {
+        Some(rec) => {
+            unsafe {
+                DMA_MAP_COUNT -= 1;
+                if rec.needs_sync {
+                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
+                }
+            }
+            rec.dm_ptr as *mut c_void
+        }
+        None => ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    let dm = DmaMapLedger::pop_for_alloc(slots.as_mut_slice(), alloc_ptr as usize);
-    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
-    dm as *mut c_void
+    match DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize) {
+        Some(rec) => {
+            unsafe {
+                DMA_MAP_COUNT -= 1;
+                if rec.needs_sync {
+                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
+                }
+            }
+            rec.dm_ptr as *mut c_void
+        }
+        None => ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    let dm = DmaMapLedger::pop_for_dev(slots.as_mut_slice(), dev_ptr as usize);
-    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
-    dm as *mut c_void
+    match DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize) {
+        Some(rec) => {
+            unsafe {
+                DMA_MAP_COUNT -= 1;
+                if rec.needs_sync {
+                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
+                }
+            }
+            rec.dm_ptr as *mut c_void
+        }
+        None => ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]

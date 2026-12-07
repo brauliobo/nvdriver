@@ -45,6 +45,7 @@ unsafe extern "C" {
 }
 
 const CLASS_ROOT: u32 = 0;
+const ST_BUSY_RETRY: u32 = nv_rs_core::rmapi::status::BUSY_RETRY.0;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
@@ -313,7 +314,9 @@ fn wr(b: &mut [u8], off: usize, v: u32) {
 /// Operations blocked on an unsatisfied `SEMAPHORE_WAIT` (`type == 3`) are queued in a `.bss`
 /// FIFO pool and pumped asynchronously from GPU interrupts, `0x00da_0004` signals, and event
 /// retries — never sleeping while holding `nv_rs_rmapi_lock`.
-use nv_rs_core::rmapi::mem_mapper::{classify_mm_signal_result, MemMapperNode, MemMapperQueue};
+use nv_rs_core::rmapi::mem_mapper::{
+    classify_mm_map_result, classify_mm_signal_result, MemMapperNode, MemMapperQueue,
+};
 
 #[derive(Clone, Copy)]
 struct MemMapper {
@@ -2886,11 +2889,15 @@ fn map_dma_ga10x_no_flush(
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
-                if unsafe {
+                let dma_rc = unsafe {
                     nv_rs_rmapi_os_page_dma_batch(map_gpu, pages, start_pg + mapped_pages, n, ptr)
-                } != 0
-                {
-                    r = Err(ST_INVALID_STATE);
+                };
+                if dma_rc != 0 {
+                    r = Err(if dma_rc == ST_BUSY_RETRY {
+                        ST_BUSY_RETRY
+                    } else {
+                        ST_INVALID_STATE
+                    });
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
@@ -2929,11 +2936,15 @@ fn map_dma_ga10x_no_flush(
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
-                if unsafe {
+                let dma_rc = unsafe {
                     nv_rs_rmapi_os_page_dma_batch(map_gpu, pages, start_pg + mapped_pages, n, ptr)
-                } != 0
-                {
-                    r = Err(ST_INVALID_STATE);
+                };
+                if dma_rc != 0 {
+                    r = Err(if dma_rc == ST_BUSY_RETRY {
+                        ST_BUSY_RETRY
+                    } else {
+                        ST_INVALID_STATE
+                    });
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
@@ -2969,7 +2980,12 @@ fn map_dma_ga10x_no_flush(
         } else {
             true
         };
-        return Err((st, Some(binding), touched, rollback_confirmed));
+        let eff_st = if st == ST_BUSY_RETRY && !rollback_confirmed {
+            ST_INVALID_STATE
+        } else {
+            st
+        };
+        return Err((eff_st, Some(binding), touched, rollback_confirmed));
     }
     trace(
         b"map_dma -> GA10x PT (mem, va_page, pages, space)\0",
@@ -3546,7 +3562,14 @@ fn exec_mm_op(
                     Ok(true)
                 }
                 Ok(None) => Ok(true),
-                Err((st, _, _, _)) => Err(st),
+                Err((st, _, _, rollback_confirmed)) => {
+                    let outcome =
+                        classify_mm_map_result(Err((nv_rs_abi::NvStatus(st), rollback_confirmed)));
+                    if matches!(outcome, Ok(false)) {
+                        crate::ga10x_events::arm(g);
+                    }
+                    outcome
+                }
             }
         }
         // 2: UNMAP

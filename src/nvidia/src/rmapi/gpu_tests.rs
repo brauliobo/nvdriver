@@ -24687,9 +24687,10 @@ mod pr11_sem_surf_tests {
             Ok(0x1_0000_0042)
         );
 
-        // 3) If `maxSubmitted` was already written and the subsequent payload write fails with
-        //    `NO_MEMORY`, `write_semsurf_value` must return terminal `INVALID_STATE` (NOT
-        //    retryable `NO_MEMORY`) and CAS-restore `maxSubmitted`.
+        // 3a) If `maxSubmitted` was already written and the subsequent payload write fails
+        //     transiently with `NO_MEMORY` while CAS rollback succeeds cleanly,
+        //     `write_semsurf_value` restores `maxSubmitted`, returns retryable `NO_MEMORY`,
+        //     and a subsequent retry succeeds cleanly.
         let slot1_off = SEMSURF_STRIDE;
         os.write_u64(tok_sem, slot1_off, 10);
         os.write_u64(tok_max, slot1_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
@@ -24707,7 +24708,7 @@ mod pr11_sem_surf_tests {
             assert_eq!(
                 node.classes
                     .write_semsurf_value(&rec_split, 1, 0x1_0000_0099, &mut to),
-                Err(status::INVALID_STATE)
+                Err(status::NO_MEMORY)
             );
             assert_eq!(
                 to.observed_max_at_fail,
@@ -24731,10 +24732,51 @@ mod pr11_sem_surf_tests {
                 "successful CAS rollback must leave no failure entry"
             );
         });
+        assert_eq!(
+            node.classes
+                .write_semsurf_value(&rec_split, 1, 0x1_0000_0099, &mut os),
+            Ok(())
+        );
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_split, 1, &mut os),
+            Ok(0x1_0000_0099)
+        );
+
+        // 3b) If the subsequent payload write fails permanently (`INVALID_ARGUMENT`) while
+        //     CAS rollback succeeds, `write_semsurf_value` restores `maxSubmitted` and returns
+        //     terminal `INVALID_STATE`.
+        let slot1b_off = 4 * SEMSURF_STRIDE;
+        os.write_u64(tok_sem, slot1b_off, 10);
+        os.write_u64(tok_max, slot1b_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+        {
+            let mut to = TypedOnlyOs {
+                inner: &mut os,
+                read_status_override: None,
+                fail_write_tok: Some((tok_sem, status::INVALID_ARGUMENT)),
+                observe_max_on_fail: Some((tok_max, slot1b_off + SEMSURF_MAX_SUBMITTED_OFF)),
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: None,
+                u64_reads: 0,
+                u32_reads: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .write_semsurf_value(&rec_split, 4, 0x1_0000_00aa, &mut to),
+                Err(status::INVALID_STATE)
+            );
+            assert_eq!(to.observed_max_at_fail, Some(0x1_0000_00aa));
+        }
+        assert_eq!(os.read_u64(tok_sem, slot1b_off), 10);
+        assert_eq!(
+            os.read_u64(tok_max, slot1b_off + SEMSURF_MAX_SUBMITTED_OFF),
+            10
+        );
 
         // 4) If both payload write AND rollback CAS fail transiently (`BUSY_RETRY`/`NO_MEMORY`),
-        //    `write_semsurf_value` must record `PendingRollback` so readers NEVER observe the
-        //    uncommitted provisional `maxSubmitted`, and recovery completes rollback once clear.
+        //    `write_semsurf_value` must record `PendingRollback` AND return the transient status
+        //    (`BUSY_RETRY`) so queued mapper signals stay retryable instead of aborting the FIFO,
+        //    readers never observe uncommitted provisional `maxSubmitted`, and retrying once clear
+        //    recovers `PendingRollback` and completes the signal cleanly.
         let slot2_off = 2 * SEMSURF_STRIDE;
         os.write_u64(tok_sem, slot2_off, 10);
         os.write_u64(tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
@@ -24752,7 +24794,7 @@ mod pr11_sem_surf_tests {
             assert_eq!(
                 node.classes
                     .write_semsurf_value(&rec_split, 2, 0x1_0000_0077, &mut to),
-                Err(status::INVALID_STATE)
+                Err(status::BUSY_RETRY)
             );
             assert_eq!(to.observed_max_at_fail, Some(0x1_0000_0077));
             assert_eq!(
@@ -24779,14 +24821,16 @@ mod pr11_sem_surf_tests {
             node.classes.read_semsurf_value(&rec_split, 2, &os),
             Err(status::BUSY_RETRY)
         );
-        // Once the transient fault clears, `read_semsurf_value_mut` completes rollback to 10.
+        // Once the transient fault clears, retrying `write_semsurf_value` recovers
+        // `PendingRollback` first and then commits the signal cleanly.
         assert_eq!(
-            node.classes.read_semsurf_value_mut(&rec_split, 2, &mut os),
-            Ok(10)
+            node.classes
+                .write_semsurf_value(&rec_split, 2, 0x1_0000_0077, &mut os),
+            Ok(())
         );
         assert_eq!(
-            os.read_u64(tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF),
-            10
+            node.classes.read_semsurf_value_mut(&rec_split, 2, &mut os),
+            Ok(0x1_0000_0077)
         );
         node.classes.test_with_split_parts(|_, _, failures| {
             assert_eq!(
