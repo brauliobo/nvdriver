@@ -4960,7 +4960,11 @@ enum SplitReadResult {
     Consistent(u64, u32),
     /// A split write on this exact slot was in-flight; caller should return `prior_value`.
     InFlightPrior(u64),
-    /// Slot is poisoned; caller must fail closed with `INVALID_STATE`.
+    /// Slot has a deferred rollback from a transient `BUSY_RETRY` (or read contention exhausted
+    /// retries); caller should treat this as transient `BUSY_RETRY` and retry later.
+    Retry,
+    /// Slot is permanently poisoned (or backing read failed); caller must fail closed with
+    /// `INVALID_STATE`.
     Poisoned,
 }
 
@@ -4970,30 +4974,40 @@ enum SplitReadResult {
 /// ensures a reader that checked `in_flight` just before a writer activated it and raised
 /// `maxSubmitted` retries instead of observing a provisionally raised (and rolled-back) epoch.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn read_split_consistent(
     in_flight: &InFlightSplitGuard,
+    lookup_failure: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
     os: &mut dyn OsMemory,
     sem_gpu: u32,
     sem_pages: memory::OsToken,
     max_gpu: u32,
     max_pages: memory::OsToken,
     slot_off: u64,
-) -> Option<SplitReadResult> {
+) -> SplitReadResult {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     for _ in 0..64 {
         let seq1 = in_flight.seq_load();
-        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
-            return Some(SplitReadResult::Poisoned);
+        match lookup_failure(max_pages, slot_off) {
+            Some(SplitSlotFailureKind::Poisoned) => return SplitReadResult::Poisoned,
+            Some(SplitSlotFailureKind::PendingRollback { .. }) => return SplitReadResult::Retry,
+            Some(SplitSlotFailureKind::Reserved) | None => {}
         }
         if (seq1 & 1) != 0 {
             if let Some(prior) = in_flight.matching_at_seq(seq1, sem_pages, max_pages, slot_off) {
-                return Some(SplitReadResult::InFlightPrior(prior));
+                return SplitReadResult::InFlightPrior(prior);
             }
             continue;
         }
-        let max1 = GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off)?;
-        let lo = os_read_u32_mut(os, sem_gpu, sem_pages, slot_off)?;
-        let max2 = GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off)?;
+        let Some(max1) = GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off) else {
+            return SplitReadResult::Poisoned;
+        };
+        let Some(lo) = os_read_u32_mut(os, sem_gpu, sem_pages, slot_off) else {
+            return SplitReadResult::Poisoned;
+        };
+        let Some(max2) = GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off) else {
+            return SplitReadResult::Poisoned;
+        };
         if max1 != max2 {
             continue;
         }
@@ -5001,38 +5015,49 @@ fn read_split_consistent(
         if in_flight.seq_load() != seq1 {
             continue;
         }
-        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
-            return Some(SplitReadResult::Poisoned);
+        match lookup_failure(max_pages, slot_off) {
+            Some(SplitSlotFailureKind::Poisoned) => return SplitReadResult::Poisoned,
+            Some(SplitSlotFailureKind::PendingRollback { .. }) => return SplitReadResult::Retry,
+            Some(SplitSlotFailureKind::Reserved) | None => {}
         }
-        return Some(SplitReadResult::Consistent(max1, lo));
+        return SplitReadResult::Consistent(max1, lo);
     }
-    None
+    SplitReadResult::Retry
 }
 
 /// Immutable-OS variant of [`read_split_consistent`] for [`GpuClasses::read_semsurf_value`].
 #[inline(never)]
 fn read_split_consistent_ref(
     in_flight: &InFlightSplitGuard,
+    lookup_failure: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
     os: &dyn OsMemory,
     sem_pages: memory::OsToken,
     max_pages: memory::OsToken,
     slot_off: u64,
-) -> Option<SplitReadResult> {
+) -> SplitReadResult {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     for _ in 0..64 {
         let seq1 = in_flight.seq_load();
-        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
-            return Some(SplitReadResult::Poisoned);
+        match lookup_failure(max_pages, slot_off) {
+            Some(SplitSlotFailureKind::Poisoned) => return SplitReadResult::Poisoned,
+            Some(SplitSlotFailureKind::PendingRollback { .. }) => return SplitReadResult::Retry,
+            Some(SplitSlotFailureKind::Reserved) | None => {}
         }
         if (seq1 & 1) != 0 {
             if let Some(prior) = in_flight.matching_at_seq(seq1, sem_pages, max_pages, slot_off) {
-                return Some(SplitReadResult::InFlightPrior(prior));
+                return SplitReadResult::InFlightPrior(prior);
             }
             continue;
         }
-        let max1 = os.kernel_read_u64(max_pages, max_off)?;
-        let lo = os.kernel_read_u64(sem_pages, slot_off)? as u32;
-        let max2 = os.kernel_read_u64(max_pages, max_off)?;
+        let Some(max1) = os.kernel_read_u64(max_pages, max_off) else {
+            return SplitReadResult::Poisoned;
+        };
+        let Some(lo) = os.kernel_read_u64(sem_pages, slot_off).map(|v| v as u32) else {
+            return SplitReadResult::Poisoned;
+        };
+        let Some(max2) = os.kernel_read_u64(max_pages, max_off) else {
+            return SplitReadResult::Poisoned;
+        };
         if max1 != max2 {
             continue;
         }
@@ -5040,34 +5065,143 @@ fn read_split_consistent_ref(
         if in_flight.seq_load() != seq1 {
             continue;
         }
-        if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
-            return Some(SplitReadResult::Poisoned);
+        match lookup_failure(max_pages, slot_off) {
+            Some(SplitSlotFailureKind::Poisoned) => return SplitReadResult::Poisoned,
+            Some(SplitSlotFailureKind::PendingRollback { .. }) => return SplitReadResult::Retry,
+            Some(SplitSlotFailureKind::Reserved) | None => {}
         }
-        return Some(SplitReadResult::Consistent(max1, lo));
+        return SplitReadResult::Consistent(max1, lo);
+    }
+    SplitReadResult::Retry
+}
+
+/// Per-`maxSubmitted`-backing cap on concurrent split-counter rollback-recovery / poison
+/// tracking entries so one backing's failures can never exhaust capacity for unrelated surfaces.
+const MAX_SPLIT_FAILURES_PER_BACKING: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitSlotFailureKind {
+    /// Pre-reserved before a provisional `maxSubmitted` write; freed on commit or clean rollback.
+    Reserved,
+    /// Rollback CAS failed with transient `BUSY_RETRY` (e.g. pending DMA unmap); recoverable on
+    /// subsequent mutable reads/updates by completing `cmpxchg_u64(max_off, provisional_max, orig_max)`.
+    PendingRollback { orig_max: u64, provisional_max: u64 },
+    /// Rollback failed permanently (or observed an unexpected intermediate value); fail closed
+    /// with `INVALID_STATE` until `max_pages` is finally released.
+    Poisoned,
+}
+
+/// Per-slot split-counter recovery/poison record keyed solely to the `maxSubmitted` backing
+/// (`max_pages`) and slot offset (`slot_off`, where `max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF`),
+/// so releasing only a payload backing cannot clear poison while `maxSubmitted` is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitSlotFailure {
+    max_pages: memory::OsToken,
+    slot_off: u64,
+    kind: SplitSlotFailureKind,
+}
+
+fn find_split_failure(
+    failures: &[Option<SplitSlotFailure>],
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Option<SplitSlotFailureKind> {
+    for entry in failures.iter().flatten() {
+        if entry.max_pages == max_pages && entry.slot_off == slot_off {
+            return Some(entry.kind);
+        }
     }
     None
 }
 
-const POISONED_SPLIT_SLOTS: usize = 8;
-const POISON_SLOT_FREE: u8 = 0;
-const POISON_SLOT_RESERVED: u8 = 1;
-const POISON_SLOT_POISONED: u8 = 2;
-
-struct PoisonedSplitSlot {
-    state: core::sync::atomic::AtomicU8,
-    sem_pages: core::sync::atomic::AtomicU64,
-    max_pages: core::sync::atomic::AtomicU64,
-    slot_off: core::sync::atomic::AtomicU64,
+fn try_reserve_split_failure<A: RmAlloc>(
+    failures: &mut Slab<SplitSlotFailure, 0, A>,
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Result<usize, NvStatus> {
+    let mut backing_count = 0usize;
+    for entry in failures.iter().flatten() {
+        if entry.max_pages == max_pages {
+            if entry.slot_off == slot_off {
+                return match entry.kind {
+                    SplitSlotFailureKind::PendingRollback { .. } => Err(status::BUSY_RETRY),
+                    SplitSlotFailureKind::Poisoned | SplitSlotFailureKind::Reserved => {
+                        Err(status::INVALID_STATE)
+                    }
+                };
+            }
+            backing_count += 1;
+        }
+    }
+    if backing_count >= MAX_SPLIT_FAILURES_PER_BACKING {
+        return Err(status::INSUFFICIENT_RESOURCES);
+    }
+    failures
+        .insert(SplitSlotFailure {
+            max_pages,
+            slot_off,
+            kind: SplitSlotFailureKind::Reserved,
+        })
+        .ok_or(status::INSUFFICIENT_RESOURCES)
 }
 
-impl PoisonedSplitSlot {
-    const fn new() -> Self {
-        use core::sync::atomic::{AtomicU64, AtomicU8};
-        Self {
-            state: AtomicU8::new(POISON_SLOT_FREE),
-            sem_pages: AtomicU64::new(0),
-            max_pages: AtomicU64::new(0),
-            slot_off: AtomicU64::new(0),
+/// Checks `(max_pages, slot_off)` for a prior `Poisoned` or `PendingRollback` entry.
+/// For `PendingRollback`, retries `cmpxchg_u64(max_off, provisional_max, orig_max)`:
+/// - `Ok(prev)` with `prev >= provisional_max || prev <= orig_max`: clears the pending-rollback
+///   entry and returns `Ok(())` so the slot resumes normal reads and updates without surface release.
+/// - `Err(status::BUSY_RETRY)`: keeps the entry and returns `Err(status::BUSY_RETRY)`.
+/// - Any other `Ok(_)` or permanent `Err(_)`: promotes the entry to permanent `Poisoned` and
+///   returns `Err(status::INVALID_STATE)`.
+#[inline(never)]
+fn recover_pending_split_rollback<A: RmAlloc>(
+    failures: &mut Slab<SplitSlotFailure, 0, A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+    max_gpu: u32,
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Result<(), NvStatus> {
+    let mut found: Option<(usize, SplitSlotFailureKind)> = None;
+    for (idx, slot) in failures.iter().enumerate() {
+        if let Some(entry) = *slot {
+            if entry.max_pages == max_pages && entry.slot_off == slot_off {
+                found = Some((idx, entry.kind));
+                break;
+            }
+        }
+    }
+    let Some((idx, kind)) = found else {
+        return Ok(());
+    };
+    match kind {
+        SplitSlotFailureKind::Reserved => Ok(()),
+        SplitSlotFailureKind::Poisoned => Err(status::INVALID_STATE),
+        SplitSlotFailureKind::PendingRollback {
+            orig_max,
+            provisional_max,
+        } => {
+            let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
+            match os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, provisional_max, orig_max) {
+                Ok(prev) if prev >= provisional_max || prev <= orig_max => {
+                    failures[idx] = None;
+                    in_flight
+                        .seq
+                        .fetch_add(2, core::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+                Err(st) if st == status::BUSY_RETRY => Err(status::BUSY_RETRY),
+                Ok(_) | Err(_) => {
+                    failures[idx] = Some(SplitSlotFailure {
+                        max_pages,
+                        slot_off,
+                        kind: SplitSlotFailureKind::Poisoned,
+                    });
+                    in_flight
+                        .seq
+                        .fetch_add(2, core::sync::atomic::Ordering::SeqCst);
+                    Err(status::INVALID_STATE)
+                }
+            }
         }
     }
 }
@@ -5076,16 +5210,13 @@ impl PoisonedSplitSlot {
 /// rollback) with `read_semsurf_value` / `read_semsurf_value_mut` via a monotonic seqlock
 /// (`seq`: even = idle, odd = write in progress) so readers observe either the prior consistent
 /// value or the fully committed update — never an intermediate torn `maxSubmitted` that could
-/// subsequently be rolled back. Also pre-reserves per-slot poison tracking entries before any
-/// provisional `maxSubmitted` write so failed rollbacks infallibly poison only the affected slot
-/// without ever disabling unrelated semaphore surfaces.
-struct InFlightSplitGuard {
+/// subsequently be rolled back.
+pub(crate) struct InFlightSplitGuard {
     seq: core::sync::atomic::AtomicU64,
     sem_pages: core::sync::atomic::AtomicU64,
     max_pages: core::sync::atomic::AtomicU64,
     slot_off: core::sync::atomic::AtomicU64,
     prior_value: core::sync::atomic::AtomicU64,
-    poisoned: [PoisonedSplitSlot; POISONED_SPLIT_SLOTS],
 }
 
 impl InFlightSplitGuard {
@@ -5097,7 +5228,6 @@ impl InFlightSplitGuard {
             max_pages: AtomicU64::new(0),
             slot_off: AtomicU64::new(0),
             prior_value: AtomicU64::new(0),
-            poisoned: [const { PoisonedSplitSlot::new() }; POISONED_SPLIT_SLOTS],
         }
     }
 
@@ -5106,56 +5236,15 @@ impl InFlightSplitGuard {
         self.seq.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    fn try_reserve_poison_slot(
-        &self,
-        sem_pages: memory::OsToken,
-        max_pages: memory::OsToken,
-        slot_off: u64,
-    ) -> Result<usize, NvStatus> {
-        use core::sync::atomic::Ordering;
-        if self.is_poisoned(sem_pages, max_pages, slot_off) {
-            return Err(status::INVALID_STATE);
-        }
-        for (idx, slot) in self.poisoned.iter().enumerate() {
-            if slot
-                .state
-                .compare_exchange(
-                    POISON_SLOT_FREE,
-                    POISON_SLOT_RESERVED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                slot.sem_pages.store(sem_pages, Ordering::Relaxed);
-                slot.max_pages.store(max_pages, Ordering::Relaxed);
-                slot.slot_off.store(slot_off, Ordering::Relaxed);
-                return Ok(idx);
-            }
-        }
-        Err(status::INSUFFICIENT_RESOURCES)
-    }
-
-    fn commit_poison_slot(&self, idx: usize) {
-        self.poisoned[idx]
-            .state
-            .store(POISON_SLOT_POISONED, core::sync::atomic::Ordering::Release);
-    }
-
-    fn release_poison_slot(&self, idx: usize) {
-        self.poisoned[idx]
-            .state
-            .store(POISON_SLOT_FREE, core::sync::atomic::Ordering::Release);
-    }
-
-    fn begin(
-        &self,
+    fn begin<'a, A: RmAlloc>(
+        &'a self,
         sem_pages: memory::OsToken,
         max_pages: memory::OsToken,
         slot_off: u64,
         prior_value: u64,
-        poison_slot: Option<usize>,
-    ) -> SplitGuardScope<'_> {
+        failures: &'a mut Slab<SplitSlotFailure, 0, A>,
+        failure_slot: Option<usize>,
+    ) -> SplitGuardScope<'a, A> {
         use core::sync::atomic::Ordering;
         self.sem_pages.store(sem_pages, Ordering::Relaxed);
         self.max_pages.store(max_pages, Ordering::Relaxed);
@@ -5166,7 +5255,8 @@ impl InFlightSplitGuard {
         self.seq.fetch_add(1, Ordering::SeqCst);
         SplitGuardScope {
             guard: self,
-            poison_slot,
+            failures,
+            failure_slot,
         }
     }
 
@@ -5192,51 +5282,17 @@ impl InFlightSplitGuard {
             None
         }
     }
-
-    fn is_poisoned(
-        &self,
-        sem_pages: memory::OsToken,
-        max_pages: memory::OsToken,
-        slot_off: u64,
-    ) -> bool {
-        use core::sync::atomic::Ordering;
-        for slot in &self.poisoned {
-            if slot.state.load(Ordering::Acquire) == POISON_SLOT_POISONED
-                && slot.slot_off.load(Ordering::Relaxed) == slot_off
-                && (slot.max_pages.load(Ordering::Relaxed) == max_pages
-                    || slot.sem_pages.load(Ordering::Relaxed) == sem_pages)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn clear_poisoned_pages(&self, pages: memory::OsToken) {
-        use core::sync::atomic::Ordering;
-        for slot in &self.poisoned {
-            if slot.state.load(Ordering::Acquire) == POISON_SLOT_POISONED
-                && (slot.max_pages.load(Ordering::Relaxed) == pages
-                    || slot.sem_pages.load(Ordering::Relaxed) == pages)
-            {
-                let _ = slot.state.compare_exchange(
-                    POISON_SLOT_POISONED,
-                    POISON_SLOT_FREE,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-        }
-    }
 }
 
 /// Rolls back a provisional `maxSubmitted` raise (`orig_max -> desired`) after a failed split
-/// payload CAS. If rollback fails (leaving provisional `desired` potentially live in memory),
-/// infallibly commits the pre-reserved poison slot before the in-flight guard drops so later
-/// reads of that slot fail closed with `INVALID_STATE` without affecting unrelated surfaces.
-fn rollback_split_max(
+/// payload CAS. If rollback fails transiently with `BUSY_RETRY` (e.g. pending DMA unmap), records
+/// a recoverable `PendingRollback` entry so subsequent reads/updates complete the rollback once
+/// the unmap finishes; on any permanent failure (or unexpected intermediate value), commits the
+/// pre-reserved slot as permanently `Poisoned` so readers fail closed with `INVALID_STATE` until
+/// `max_pages` is finally released.
+fn rollback_split_max<A: RmAlloc>(
     os: &mut dyn OsMemory,
-    guard: &mut SplitGuardScope<'_>,
+    guard: &mut SplitGuardScope<'_, A>,
     max_gpu: u32,
     max_pages: memory::OsToken,
     slot_off: u64,
@@ -5249,34 +5305,52 @@ fn rollback_split_max(
         // `maxSubmitted` past `desired` (`prev > desired`), or `maxSubmitted` is already
         // at/below `orig_max` (`prev <= orig_max`).
         Ok(prev) if prev >= desired || prev <= orig_max => {}
-        // Rollback CAS failed (`Err(_)`) — meaning our provisional `desired` may still sit
-        // in `maxSubmitted` — or returned an unexpected intermediate value in
-        // `(orig_max, desired)`. Commit the reserved poison slot so readers fail closed.
+        // Transient refusal during pending DMA unmap: defer rollback so later reads/updates
+        // complete it cleanly once the unmap finishes, without permanently poisoning the slot.
+        Err(st) if st == status::BUSY_RETRY => {
+            guard.commit_pending_rollback(orig_max, desired);
+        }
+        // Permanent rollback CAS failure or unexpected intermediate value in `(orig_max, desired)`:
+        // commit the pre-reserved slot as permanently poisoned so readers fail closed.
         Ok(_) | Err(_) => {
             guard.commit_poison();
         }
     }
 }
 
-struct SplitGuardScope<'a> {
+struct SplitGuardScope<'a, A: RmAlloc> {
     guard: &'a InFlightSplitGuard,
-    poison_slot: Option<usize>,
+    failures: &'a mut Slab<SplitSlotFailure, 0, A>,
+    failure_slot: Option<usize>,
 }
 
-impl SplitGuardScope<'_> {
+impl<A: RmAlloc> SplitGuardScope<'_, A> {
+    fn commit_pending_rollback(&mut self, orig_max: u64, provisional_max: u64) {
+        if let Some(idx) = self.failure_slot.take() {
+            if let Some(entry) = self.failures[idx].as_mut() {
+                entry.kind = SplitSlotFailureKind::PendingRollback {
+                    orig_max,
+                    provisional_max,
+                };
+            }
+        }
+    }
+
     fn commit_poison(&mut self) {
-        if let Some(idx) = self.poison_slot.take() {
-            self.guard.commit_poison_slot(idx);
+        if let Some(idx) = self.failure_slot.take() {
+            if let Some(entry) = self.failures[idx].as_mut() {
+                entry.kind = SplitSlotFailureKind::Poisoned;
+            }
         }
     }
 }
 
-impl Drop for SplitGuardScope<'_> {
+impl<A: RmAlloc> Drop for SplitGuardScope<'_, A> {
     fn drop(&mut self) {
-        if let Some(idx) = self.poison_slot.take() {
-            self.guard.release_poison_slot(idx);
+        if let Some(idx) = self.failure_slot.take() {
+            self.failures[idx] = None;
         }
-        // Advance odd -> even after commit, clean rollback, or poison publication.
+        // Advance odd -> even after commit, clean rollback, or failure-state publication.
         self.guard
             .seq
             .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -5313,9 +5387,10 @@ fn atomic_raise_u64(
 /// to `desired` only while the reconstructed live 64-bit value is strictly below `desired`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn atomic_raise_split_32(
+fn atomic_raise_split_32<A: RmAlloc>(
     os: &mut dyn OsMemory,
     in_flight: &InFlightSplitGuard,
+    failures: &mut Slab<SplitSlotFailure, 0, A>,
     sem_gpu: u32,
     sem_pages: memory::OsToken,
     max_gpu: u32,
@@ -5325,16 +5400,22 @@ fn atomic_raise_split_32(
 ) -> Result<bool, NvStatus> {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
-    if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
-        return Err(status::INVALID_STATE);
-    }
+    recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, slot_off)?;
     let mut checked_atomic = false;
     for _ in 0..64 {
         let (cur_max, sem_lo) = match read_split_consistent(
-            in_flight, os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
+            in_flight,
+            |mp, off| find_split_failure(failures.as_slice(), mp, off),
+            os,
+            sem_gpu,
+            sem_pages,
+            max_gpu,
+            max_pages,
+            slot_off,
         ) {
-            Some(SplitReadResult::Consistent(m, lo)) => (m, lo),
-            Some(SplitReadResult::Poisoned) | Some(SplitReadResult::InFlightPrior(_)) | None => {
+            SplitReadResult::Consistent(m, lo) => (m, lo),
+            SplitReadResult::Retry => return Err(status::BUSY_RETRY),
+            SplitReadResult::Poisoned | SplitReadResult::InFlightPrior(_) => {
                 return Err(status::INVALID_STATE);
             }
         };
@@ -5350,15 +5431,17 @@ fn atomic_raise_split_32(
         let orig_max = cur_max;
         let mut bumped_max = false;
         let needs_max_bump = desired > cur_max;
-        // Pre-reserve a poison tracking slot before performing any provisional `maxSubmitted`
-        // write so a failed rollback can infallibly poison only this slot; reject upfront if
-        // all slots are occupied without modifying either word.
-        let poison_slot = if needs_max_bump {
-            Some(in_flight.try_reserve_poison_slot(sem_pages, max_pages, slot_off)?)
+        // Pre-reserve a per-backing recovery/poison tracking slot before performing any
+        // provisional `maxSubmitted` write so a failed rollback can infallibly record
+        // `PendingRollback` or `Poisoned`; reject upfront if this backing's slots are full
+        // without modifying either word.
+        let failure_slot = if needs_max_bump {
+            Some(try_reserve_split_failure(failures, max_pages, slot_off)?)
         } else {
             None
         };
-        let mut guard = in_flight.begin(sem_pages, max_pages, slot_off, live, poison_slot);
+        let mut guard =
+            in_flight.begin(sem_pages, max_pages, slot_off, live, failures, failure_slot);
         if needs_max_bump {
             let observed = os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired)?;
             if observed == cur_max {
@@ -5448,7 +5531,7 @@ fn atomic_set_monotonic_u64(
         if desired == cur {
             return match os.check_atomic_backing(gpu, pages, off, 8) {
                 Ok(()) => status::OK,
-                Err(st) if st == status::NOT_SUPPORTED => status::NOT_SUPPORTED,
+                Err(st) if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY => st,
                 Err(_) => status::INVALID_STATE,
             };
         }
@@ -5456,8 +5539,8 @@ fn atomic_set_monotonic_u64(
             Ok(prev) if prev == cur => return status::OK,
             Ok(prev) => cur = prev,
             Err(st) => {
-                return if st == status::NOT_SUPPORTED {
-                    status::NOT_SUPPORTED
+                return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                    st
                 } else {
                     status::INVALID_STATE
                 };
@@ -5471,9 +5554,10 @@ fn atomic_set_monotonic_u64(
 /// to `desired` only while the reconstructed live 64-bit value is `<= desired`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn atomic_set_monotonic_split_32(
+fn atomic_set_monotonic_split_32<A: RmAlloc>(
     os: &mut dyn OsMemory,
     in_flight: &InFlightSplitGuard,
+    failures: &mut Slab<SplitSlotFailure, 0, A>,
     sem_gpu: u32,
     sem_pages: memory::OsToken,
     max_gpu: u32,
@@ -5483,16 +5567,26 @@ fn atomic_set_monotonic_split_32(
 ) -> NvStatus {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
-    if in_flight.is_poisoned(sem_pages, max_pages, slot_off) {
-        return status::INVALID_STATE;
+    if let Err(st) =
+        recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, slot_off)
+    {
+        return st;
     }
     let mut checked_atomic = false;
     for _ in 0..64 {
         let (cur_max, sem_lo) = match read_split_consistent(
-            in_flight, os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
+            in_flight,
+            |mp, off| find_split_failure(failures.as_slice(), mp, off),
+            os,
+            sem_gpu,
+            sem_pages,
+            max_gpu,
+            max_pages,
+            slot_off,
         ) {
-            Some(SplitReadResult::Consistent(m, lo)) => (m, lo),
-            Some(SplitReadResult::Poisoned) | Some(SplitReadResult::InFlightPrior(_)) | None => {
+            SplitReadResult::Consistent(m, lo) => (m, lo),
+            SplitReadResult::Retry => return status::BUSY_RETRY,
+            SplitReadResult::Poisoned | SplitReadResult::InFlightPrior(_) => {
                 return status::INVALID_STATE;
             }
         };
@@ -5502,15 +5596,15 @@ fn atomic_set_monotonic_split_32(
         }
         if !checked_atomic {
             if let Err(st) = os.check_atomic_backing(sem_gpu, sem_pages, slot_off, 4) {
-                return if st == status::NOT_SUPPORTED {
-                    status::NOT_SUPPORTED
+                return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                    st
                 } else {
                     status::INVALID_STATE
                 };
             }
             if let Err(st) = os.check_atomic_backing(max_gpu, max_pages, max_off, 8) {
-                return if st == status::NOT_SUPPORTED {
-                    status::NOT_SUPPORTED
+                return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                    st
                 } else {
                     status::INVALID_STATE
                 };
@@ -5523,18 +5617,20 @@ fn atomic_set_monotonic_split_32(
         let orig_max = cur_max;
         let mut bumped_max = false;
         let needs_max_bump = desired > cur_max;
-        // Pre-reserve a poison tracking slot before performing any provisional `maxSubmitted`
-        // write so a failed rollback can infallibly poison only this slot; reject upfront if
-        // all slots are occupied without modifying either word.
-        let poison_slot = if needs_max_bump {
-            match in_flight.try_reserve_poison_slot(sem_pages, max_pages, slot_off) {
+        // Pre-reserve a per-backing recovery/poison tracking slot before performing any
+        // provisional `maxSubmitted` write so a failed rollback can infallibly record
+        // `PendingRollback` or `Poisoned`; reject upfront if this backing's slots are full
+        // without modifying either word.
+        let failure_slot = if needs_max_bump {
+            match try_reserve_split_failure(failures, max_pages, slot_off) {
                 Ok(idx) => Some(idx),
                 Err(st) => return st,
             }
         } else {
             None
         };
-        let mut guard = in_flight.begin(sem_pages, max_pages, slot_off, live, poison_slot);
+        let mut guard =
+            in_flight.begin(sem_pages, max_pages, slot_off, live, failures, failure_slot);
         if needs_max_bump {
             match os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired) {
                 Ok(observed) if observed == cur_max => {
@@ -5544,8 +5640,8 @@ fn atomic_set_monotonic_split_32(
                     continue;
                 }
                 Err(st) => {
-                    return if st == status::NOT_SUPPORTED {
-                        status::NOT_SUPPORTED
+                    return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                        st
                     } else {
                         status::INVALID_STATE
                     };
@@ -5597,8 +5693,8 @@ fn atomic_set_monotonic_split_32(
                             os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
                         );
                     }
-                    return if st == status::NOT_SUPPORTED {
-                        status::NOT_SUPPORTED
+                    return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                        st
                     } else {
                         status::INVALID_STATE
                     };
@@ -5721,6 +5817,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     in_flight_split: InFlightSplitGuard,
+    split_failures: Slab<SplitSlotFailure, 0, A>,
     next_waiter_order: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -5765,6 +5862,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
             in_flight_split: InFlightSplitGuard::new(),
+            split_failures: Slab::new(),
             next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
@@ -5838,11 +5936,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Releases any poisoned split-counter tracking slots referencing `backing` once the last
-    /// reference to that system-memory backing is released.
-    pub fn clear_poisoned_backing(&self, backing: Backing) {
+    /// Releases any poisoned or pending-rollback split-counter tracking slots keyed to
+    /// `backing` (`maxSubmitted` backing) once the last reference to that system-memory backing
+    /// is released. Releasing an unrelated payload-only backing leaves `maxSubmitted` entries
+    /// intact until `maxSubmitted` itself is released (shared-backing surfaces release both
+    /// together because `max_pages == sem_pages`).
+    pub fn clear_poisoned_backing(&mut self, backing: Backing) {
         if let memory::Backing::System { pages, .. } = backing {
-            self.in_flight_split.clear_poisoned_pages(pages);
+            for slot in self.split_failures.iter_mut() {
+                if let Some(entry) = *slot {
+                    if entry.max_pages == pages
+                        && !matches!(entry.kind, SplitSlotFailureKind::Reserved)
+                    {
+                        *slot = None;
+                    }
+                }
+            }
         }
     }
 
@@ -6094,19 +6203,50 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         os: &dyn OsMemory,
     ) -> Result<u64, NvStatus> {
-        Self::read_semsurf_value_in(&self.memory, &self.in_flight_split, rec, index, os)
+        Self::read_semsurf_value_in(
+            &self.memory,
+            &self.in_flight_split,
+            |mp, off| find_split_failure(self.split_failures.as_slice(), mp, off),
+            rec,
+            index,
+            os,
+        )
     }
 
-    /// Mutable-OS variant of [`Self::read_semsurf_value`] that falls back to `OsMemory::kernel_read`
-    /// when `OsMemory::kernel_read_u64` is unimplemented by the caller's OS adapter.
+    /// Mutable-OS variant of [`Self::read_semsurf_value`] that also attempts to complete any
+    /// deferred split-counter rollback (`PendingRollback`) once a transient `BUSY_RETRY` clears,
+    /// and falls back to `OsMemory::kernel_read` when `OsMemory::kernel_read_u64` is unimplemented.
     #[inline(never)]
     pub fn read_semsurf_value_mut(
-        &self,
+        &mut self,
         rec: &SemSurfEntry,
         index: u64,
         os: &mut dyn OsMemory,
     ) -> Result<u64, NvStatus> {
-        Self::read_semsurf_value_in_mut(&self.memory, &self.in_flight_split, rec, index, os)
+        Self::read_semsurf_value_in_mut(
+            &self.memory,
+            &self.in_flight_split,
+            &mut self.split_failures,
+            rec,
+            index,
+            os,
+        )
+    }
+
+    /// Returns `true` when `a` and `b` refer to the same semaphore surface or share the same
+    /// underlying payload backing memory resource.
+    #[inline(never)]
+    pub fn semsurf_shares_backing(&self, a: &SemSurfEntry, b: &SemSurfEntry) -> bool {
+        if a.id == b.id {
+            return true;
+        }
+        let Some(ma) = self.memory.find(0, a.sem_pin) else {
+            return false;
+        };
+        let Some(mb) = self.memory.find(0, b.sem_pin) else {
+            return false;
+        };
+        memory::backing_shares_resource(ma.gpu, ma.backing, mb.gpu, mb.backing)
     }
 
     fn os_read_u64_mut(os: &mut dyn OsMemory, gpu: u32, pages: u64, off: u64) -> Option<u64> {
@@ -6122,9 +6262,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     #[inline(never)]
-    fn read_semsurf_value_in(
+    pub(crate) fn read_semsurf_value_in(
         memory: &memory::Table<A>,
         in_flight: &InFlightSplitGuard,
+        lookup_failure: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
         rec: &SemSurfEntry,
         index: u64,
         os: &dyn OsMemory,
@@ -6166,19 +6307,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             pages
         };
-        match read_split_consistent_ref(in_flight, os, sem_pages, max_pages, off) {
-            Some(SplitReadResult::Consistent(max_sub, sem32)) => {
-                Ok(reconstruct_split_64(max_sub, sem32))
-            }
-            Some(SplitReadResult::InFlightPrior(prior)) => Ok(prior),
-            Some(SplitReadResult::Poisoned) | None => Err(status::INVALID_STATE),
+        match read_split_consistent_ref(in_flight, lookup_failure, os, sem_pages, max_pages, off) {
+            SplitReadResult::Consistent(max_sub, sem32) => Ok(reconstruct_split_64(max_sub, sem32)),
+            SplitReadResult::InFlightPrior(prior) => Ok(prior),
+            SplitReadResult::Retry => Err(status::BUSY_RETRY),
+            SplitReadResult::Poisoned => Err(status::INVALID_STATE),
         }
     }
 
+    #[cfg(test)]
     #[inline(never)]
-    fn read_semsurf_value_in_mut(
+    pub(crate) fn read_semsurf_value_in_mut_with_lookup(
         memory: &memory::Table<A>,
         in_flight: &InFlightSplitGuard,
+        lookup_failure: impl Fn(memory::OsToken, u64) -> Option<SplitSlotFailureKind>,
         rec: &SemSurfEntry,
         index: u64,
         os: &mut dyn OsMemory,
@@ -6221,6 +6363,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         match read_split_consistent(
             in_flight,
+            lookup_failure,
             os,
             sem_mem.gpu,
             sem_pages,
@@ -6228,11 +6371,73 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             max_pages,
             off,
         ) {
-            Some(SplitReadResult::Consistent(max_sub, sem32)) => {
-                Ok(reconstruct_split_64(max_sub, sem32))
+            SplitReadResult::Consistent(max_sub, sem32) => Ok(reconstruct_split_64(max_sub, sem32)),
+            SplitReadResult::InFlightPrior(prior) => Ok(prior),
+            SplitReadResult::Retry => Err(status::BUSY_RETRY),
+            SplitReadResult::Poisoned => Err(status::INVALID_STATE),
+        }
+    }
+
+    #[inline(never)]
+    fn read_semsurf_value_in_mut(
+        memory: &memory::Table<A>,
+        in_flight: &InFlightSplitGuard,
+        failures: &mut Slab<SplitSlotFailure, 0, A>,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<u64, NvStatus> {
+        let off = index
+            .checked_mul(SEMSURF_STRIDE)
+            .ok_or(status::INVALID_STATE)?;
+        let sem_mem = memory.find(0, rec.sem_pin).ok_or(status::INVALID_STATE)?;
+        let memory::Backing::System {
+            pages: sem_pages, ..
+        } = sem_mem.backing
+        else {
+            return Err(status::INVALID_STATE);
+        };
+        if off
+            .checked_add(SEMSURF_STRIDE)
+            .is_none_or(|end| end > sem_mem.size)
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let use_64bit = semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0);
+        if use_64bit {
+            return Self::os_read_u64_mut(os, sem_mem.gpu, sem_pages, off)
+                .ok_or(status::INVALID_STATE);
+        }
+        let (max_gpu, max_pages) = if rec.same_as_sem {
+            (sem_mem.gpu, sem_pages)
+        } else {
+            let max_mem = memory.find(0, rec.max_pin).ok_or(status::INVALID_STATE)?;
+            let memory::Backing::System { pages, .. } = max_mem.backing else {
+                return Err(status::INVALID_STATE);
+            };
+            if off
+                .checked_add(SEMSURF_STRIDE)
+                .is_none_or(|end| end > max_mem.size)
+            {
+                return Err(status::INVALID_STATE);
             }
-            Some(SplitReadResult::InFlightPrior(prior)) => Ok(prior),
-            Some(SplitReadResult::Poisoned) | None => Err(status::INVALID_STATE),
+            (max_mem.gpu, pages)
+        };
+        recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, off)?;
+        match read_split_consistent(
+            in_flight,
+            |mp, slot_off| find_split_failure(failures.as_slice(), mp, slot_off),
+            os,
+            sem_mem.gpu,
+            sem_pages,
+            max_gpu,
+            max_pages,
+            off,
+        ) {
+            SplitReadResult::Consistent(max_sub, sem32) => Ok(reconstruct_split_64(max_sub, sem32)),
+            SplitReadResult::InFlightPrior(prior) => Ok(prior),
+            SplitReadResult::Retry => Err(status::BUSY_RETRY),
+            SplitReadResult::Poisoned => Err(status::INVALID_STATE),
         }
     }
 
@@ -6241,71 +6446,77 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// (`if val > max_sub`) before writing the 32-bit payload at `+0x00` in 32-bit mode.
     #[inline(never)]
     pub fn write_semsurf_value(
-        &self,
+        &mut self,
         rec: &SemSurfEntry,
         index: u64,
         val: u64,
         os: &mut dyn OsMemory,
-    ) -> bool {
-        Self::write_semsurf_value_in(&self.memory, &self.in_flight_split, rec, index, val, os)
+    ) -> Result<(), NvStatus> {
+        Self::write_semsurf_value_in(
+            &self.memory,
+            &self.in_flight_split,
+            &mut self.split_failures,
+            rec,
+            index,
+            val,
+            os,
+        )
     }
 
     #[inline(never)]
     fn write_semsurf_value_in(
         memory: &memory::Table<A>,
         in_flight: &InFlightSplitGuard,
+        failures: &mut Slab<SplitSlotFailure, 0, A>,
         rec: &SemSurfEntry,
         index: u64,
         val: u64,
         os: &mut dyn OsMemory,
-    ) -> bool {
-        let Some(off) = index.checked_mul(SEMSURF_STRIDE) else {
-            return false;
-        };
-        let Some(sem_mem) = memory.find(0, rec.sem_pin) else {
-            return false;
-        };
+    ) -> Result<(), NvStatus> {
+        let off = index
+            .checked_mul(SEMSURF_STRIDE)
+            .ok_or(status::INVALID_STATE)?;
+        let sem_mem = memory.find(0, rec.sem_pin).ok_or(status::INVALID_STATE)?;
         let memory::Backing::System {
             pages: sem_pages, ..
         } = sem_mem.backing
         else {
-            return false;
+            return Err(status::INVALID_STATE);
         };
         if off
             .checked_add(SEMSURF_STRIDE)
             .is_none_or(|end| end > sem_mem.size)
         {
-            return false;
+            return Err(status::INVALID_STATE);
         }
         let use_64bit = semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0);
         if use_64bit {
-            return os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes()) == status::OK;
+            return if os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes()) == status::OK
+            {
+                Ok(())
+            } else {
+                Err(status::INVALID_STATE)
+            };
         }
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
         } else {
-            let Some(max_mem) = memory.find(0, rec.max_pin) else {
-                return false;
-            };
+            let max_mem = memory.find(0, rec.max_pin).ok_or(status::INVALID_STATE)?;
             let memory::Backing::System { pages, .. } = max_mem.backing else {
-                return false;
+                return Err(status::INVALID_STATE);
             };
             if off
                 .checked_add(SEMSURF_STRIDE)
                 .is_none_or(|end| end > max_mem.size)
             {
-                return false;
+                return Err(status::INVALID_STATE);
             }
             (max_mem.gpu, pages)
         };
-        if in_flight.is_poisoned(sem_pages, max_pages, off) {
-            return false;
-        }
-        let Some(max_sub) =
+        recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, off)?;
+        let max_sub =
             Self::os_read_u64_mut(os, max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
-        else {
-            return false;
-        };
+                .ok_or(status::INVALID_STATE)?;
         let updated_max = val > max_sub;
         if updated_max
             && os.kernel_write(
@@ -6315,7 +6526,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 &val.to_le_bytes(),
             ) != status::OK
         {
-            return false;
+            return Err(status::INVALID_STATE);
         }
         if os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes()) != status::OK {
             if updated_max {
@@ -6326,9 +6537,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     &max_sub.to_le_bytes(),
                 );
             }
-            return false;
+            return Err(status::INVALID_STATE);
         }
-        true
+        Ok(())
     }
 
     /// Validates atomic CAS support for slot `index` of `rec` and pins its backing
@@ -6428,7 +6639,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// never overwritten backwards.
     #[inline(never)]
     pub fn raise_semsurf_value(
-        &self,
+        &mut self,
         rec: &SemSurfEntry,
         index: u64,
         expected_cur: u64,
@@ -6438,6 +6649,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self::raise_semsurf_value_in(
             &self.memory,
             &self.in_flight_split,
+            &mut self.split_failures,
             rec,
             index,
             expected_cur,
@@ -6447,9 +6659,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn raise_semsurf_value_in(
         memory: &memory::Table<A>,
         in_flight: &InFlightSplitGuard,
+        failures: &mut Slab<SplitSlotFailure, 0, A>,
         rec: &SemSurfEntry,
         index: u64,
         expected_cur: u64,
@@ -6498,6 +6712,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         atomic_raise_split_32(
             os,
             in_flight,
+            failures,
             sem_mem.gpu,
             sem_pages,
             max_gpu,
@@ -6511,7 +6726,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// `<= new_val` (enforcing the monotonic shared-counter contract for `SET_VALUE`).
     #[inline(never)]
     pub fn set_semsurf_value_monotonic(
-        &self,
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        new_val: u64,
+        os: &mut dyn OsMemory,
+    ) -> NvStatus {
+        Self::set_semsurf_value_monotonic_in(
+            &self.memory,
+            &self.in_flight_split,
+            &mut self.split_failures,
+            rec,
+            index,
+            new_val,
+            os,
+        )
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_semsurf_value_monotonic_in(
+        memory: &memory::Table<A>,
+        in_flight: &InFlightSplitGuard,
+        failures: &mut Slab<SplitSlotFailure, 0, A>,
         rec: &SemSurfEntry,
         index: u64,
         new_val: u64,
@@ -6520,7 +6756,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let Some(off) = index.checked_mul(SEMSURF_STRIDE) else {
             return NvStatus(0x2c);
         };
-        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+        let Some(sem_mem) = memory.find(0, rec.sem_pin) else {
             return status::OBJECT_NOT_FOUND;
         };
         let memory::Backing::System {
@@ -6542,7 +6778,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
         } else {
-            let Some(max_mem) = self.memory.find(0, rec.max_pin) else {
+            let Some(max_mem) = memory.find(0, rec.max_pin) else {
                 return status::OBJECT_NOT_FOUND;
             };
             let memory::Backing::System { pages, .. } = max_mem.backing else {
@@ -6558,7 +6794,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         atomic_set_monotonic_split_32(
             os,
-            &self.in_flight_split,
+            in_flight,
+            failures,
             sem_mem.gpu,
             sem_pages,
             max_gpu,
@@ -6566,6 +6803,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             off,
             new_val,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_split_parts<R>(
+        &mut self,
+        f: impl FnOnce(&memory::Table<A>, &InFlightSplitGuard, &mut Slab<SplitSlotFailure, 0, A>) -> R,
+    ) -> R {
+        f(
+            &self.memory,
+            &self.in_flight_split,
+            &mut self.split_failures,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_find_split_failure(
+        failures: &[Option<SplitSlotFailure>],
+        max_pages: memory::OsToken,
+        slot_off: u64,
+    ) -> Option<SplitSlotFailureKind> {
+        find_split_failure(failures, max_pages, slot_off)
     }
 
     /// Collects `(index, wait_val)` pairs for all pending waiters on surfaces sharing
@@ -6731,16 +6989,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     *slot = None;
                     continue;
                 };
-                let Ok(cur) = Self::read_semsurf_value_in_mut(
+                let mut retire_uncompletable = false;
+                let cur = match Self::read_semsurf_value_in_mut(
                     &self.memory,
                     &self.in_flight_split,
+                    &mut self.split_failures,
                     &rec,
                     w.index,
                     os,
-                ) else {
-                    continue;
+                ) {
+                    Ok(v) => v,
+                    Err(st) if st == status::BUSY_RETRY => {
+                        continue;
+                    }
+                    Err(_) => {
+                        // Permanent read failure (e.g. permanently poisoned split slot): retire
+                        // the uncompletable waiter without emitting a completion event so the
+                        // shared 1 ms event retry worker stops cleanly.
+                        retire_uncompletable = true;
+                        0
+                    }
                 };
-                if cur < w.wait_val {
+                if !retire_uncompletable && cur < w.wait_val {
                     continue;
                 }
                 let key = (rec.id, w.index);
@@ -6749,11 +7019,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dirty_overflow = true;
                     break;
                 }
-                let mut auto_update_unsupported = false;
-                if w.new_val != 0 && w.new_val > cur {
+                if !retire_uncompletable && w.new_val != 0 && w.new_val > cur {
                     match Self::raise_semsurf_value_in(
                         &self.memory,
                         &self.in_flight_split,
+                        &mut self.split_failures,
                         &rec,
                         w.index,
                         cur,
@@ -6763,15 +7033,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         Ok(_) => {
                             wrote_new = true;
                         }
-                        Err(st) if st == status::NOT_SUPPORTED => {
-                            // Defense-in-depth: if the backing lost atomic CAS support,
-                            // retire the uncompletable waiter rather than spinning the
-                            // shared event worker forever, without emitting a false
-                            // completion event for an unapplied auto-update.
-                            auto_update_unsupported = true;
+                        Err(st) if st == status::BUSY_RETRY => {
+                            // Transient refusal (e.g. pending DMA unmap during GPU teardown or
+                            // recoverable deferred split rollback): keep the waiter queued and
+                            // retry once the unmap finishes.
+                            continue;
                         }
                         Err(_) => {
-                            continue;
+                            // Permanent failure (NOT_SUPPORTED, INVALID_STATE,
+                            // INSUFFICIENT_RESOURCES, etc.): retire the uncompletable waiter
+                            // rather than spinning the shared 1 ms retry worker forever, without
+                            // emitting a false completion event for an unapplied auto-update.
+                            retire_uncompletable = true;
                         }
                     }
                 }
@@ -6793,7 +7066,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 } else {
                     0
                 };
-                if !auto_update_unsupported && !w.notified && (w.callback_fn != 0 || os_file != 0) {
+                if !retire_uncompletable && !w.notified && (w.callback_fn != 0 || os_file != 0) {
                     out[emitted] = FiredSemWaiter {
                         gpu: w.gpu,
                         client: w.client,
@@ -6878,16 +7151,30 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         continue;
                     }
                 }
-                let Ok(cur) = Self::read_semsurf_value_in_mut(
+                let mut retire_uncompletable = false;
+                let cur = match Self::read_semsurf_value_in_mut(
                     &self.memory,
                     &self.in_flight_split,
+                    &mut self.split_failures,
                     &rec,
                     w.index,
                     os,
-                ) else {
-                    continue;
+                ) {
+                    Ok(v) => v,
+                    Err(st) if st == status::BUSY_RETRY => {
+                        if slot_idx < 64 {
+                            failed_mask |= 1u64 << slot_idx;
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        // Permanent read failure (e.g. permanently poisoned split slot): retire
+                        // the uncompletable waiter without emitting a completion event.
+                        retire_uncompletable = true;
+                        0
+                    }
                 };
-                if cur < w.wait_val {
+                if !retire_uncompletable && cur < w.wait_val {
                     continue;
                 }
                 let key = (rec.id, w.index);
@@ -6896,11 +7183,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dirty_overflow = true;
                     break;
                 }
-                let mut auto_update_unsupported = false;
-                if w.new_val != 0 && w.new_val > cur {
+                if !retire_uncompletable && w.new_val != 0 && w.new_val > cur {
                     match Self::raise_semsurf_value_in(
                         &self.memory,
                         &self.in_flight_split,
+                        &mut self.split_failures,
                         &rec,
                         w.index,
                         cur,
@@ -6910,22 +7197,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         Ok(_) => {
                             progressed = true;
                         }
-                        Err(st) if st == status::NOT_SUPPORTED => {
-                            // Defense-in-depth: retire uncompletable waiter instead of
-                            // stranding it in the waiter queue when CAS is unsupported,
-                            // without emitting a false completion event for an unapplied
-                            // auto-update.
-                            auto_update_unsupported = true;
-                        }
-                        Err(_) => {
+                        Err(st) if st == status::BUSY_RETRY => {
+                            // Transient refusal (e.g. pending DMA unmap or recoverable deferred
+                            // rollback): keep the waiter queued and retry later.
                             if slot_idx < 64 {
                                 failed_mask |= 1u64 << slot_idx;
                             }
                             continue;
                         }
+                        Err(_) => {
+                            // Permanent failure (NOT_SUPPORTED, INVALID_STATE,
+                            // INSUFFICIENT_RESOURCES, etc.): retire uncompletable waiter without
+                            // emitting a false completion event for an unapplied auto-update.
+                            retire_uncompletable = true;
+                        }
                     }
                 }
-                if !auto_update_unsupported && !w.notified && w.os_record != 0 {
+                if !retire_uncompletable && !w.notified && w.os_record != 0 {
                     if let Some(os_ev) = self
                         .events
                         .os

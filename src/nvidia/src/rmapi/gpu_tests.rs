@@ -10093,6 +10093,7 @@ mod pr10_tests {
         fail_add_context: bool,
         pub(super) fail_kernel_write: bool,
         pub(super) non_atomic_tokens: Vec<OsToken>,
+        pub(super) busy_retry_tokens: Vec<OsToken>,
         pub(super) atomic_pins: Vec<OsToken>,
         pub(super) atomic_unpins: Vec<OsToken>,
         pub(super) write_calls: usize,
@@ -10287,6 +10288,9 @@ mod pr10_tests {
             if len == 0 || off.saturating_add(len) > buf.len() {
                 return Err(status::INVALID_ARGUMENT);
             }
+            if self.busy_retry_tokens.contains(&pages) {
+                return Err(status::BUSY_RETRY);
+            }
             if self.non_atomic_tokens.contains(&pages) {
                 return Err(status::NOT_SUPPORTED);
             }
@@ -10314,6 +10318,9 @@ mod pr10_tests {
             expected: u64,
             desired: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if self.busy_retry_tokens.contains(&pages) {
+                return Err(status::BUSY_RETRY);
+            }
             if self.non_atomic_tokens.contains(&pages) {
                 return Err(status::NOT_SUPPORTED);
             }
@@ -10333,7 +10340,7 @@ mod pr10_tests {
             let prev = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
             if prev == expected {
                 if self.fail_kernel_write {
-                    return Err(status::INVALID_STATE);
+                    return Err(status::BUSY_RETRY);
                 }
                 self.write_calls += 1;
                 buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
@@ -10348,6 +10355,9 @@ mod pr10_tests {
             expected: u32,
             desired: u32,
         ) -> Result<u32, nv_rs_abi::NvStatus> {
+            if self.busy_retry_tokens.contains(&pages) {
+                return Err(status::BUSY_RETRY);
+            }
             if self.non_atomic_tokens.contains(&pages) {
                 return Err(status::NOT_SUPPORTED);
             }
@@ -10370,7 +10380,7 @@ mod pr10_tests {
             let prev = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
             if prev == expected {
                 if self.fail_kernel_write {
-                    return Err(status::INVALID_STATE);
+                    return Err(status::BUSY_RETRY);
                 }
                 self.write_calls += 1;
                 buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
@@ -19764,7 +19774,8 @@ mod pr11_sem_surf_tests {
 
         struct MidUpdateReaderOs<'a> {
             inner: &'a mut TestOs,
-            classes: &'a crate::rmapi::gpu::GpuClasses<64>,
+            memory: &'a super::super::memory::Table,
+            in_flight: &'a super::super::gpu::InFlightSplitGuard,
             rec: crate::rmapi::gpu::SemSurfEntry,
             max_tok: OsToken,
             observed_mid_read: Option<u64>,
@@ -19914,7 +19925,16 @@ mod pr11_sem_surf_tests {
                 // and BEFORE payload CAS fails and rolls back maxSubmitted.
                 self.raw_max_mid =
                     Some(self.inner.read_u64(self.max_tok, SEMSURF_MAX_SUBMITTED_OFF));
-                self.observed_mid_read = self.classes.read_semsurf_value(&self.rec, 0, self).ok();
+                self.observed_mid_read =
+                    super::super::gpu::GpuClasses::<64>::read_semsurf_value_in(
+                        self.memory,
+                        self.in_flight,
+                        |_, _| None,
+                        &self.rec,
+                        0,
+                        self,
+                    )
+                    .ok();
                 if self.fail_u32 {
                     return Err(status::INVALID_STATE);
                 }
@@ -19922,24 +19942,35 @@ mod pr11_sem_surf_tests {
             }
         }
         {
-            let mut probe = MidUpdateReaderOs {
-                inner: &mut os,
-                classes: &node.classes,
-                rec: rec_split,
-                max_tok: tok_m1,
-                observed_mid_read: None,
-                raw_max_mid: None,
-                fail_u32: true,
-            };
-            assert_eq!(
-                node.classes
-                    .set_semsurf_value_monotonic(&rec_split, 0, 0x1_0000_0014, &mut probe),
-                status::INVALID_STATE
-            );
-            // Confirm maxSubmitted was raised in backing memory at the exact instant of the
-            // mid-update read, yet read_semsurf_value still returned the prior value 10.
-            assert_eq!(probe.raw_max_mid, Some(0x1_0000_0014));
-            assert_eq!(probe.observed_mid_read, Some(10));
+            node.classes
+                .test_with_split_parts(|memory, in_flight, failures| {
+                    let mut probe = MidUpdateReaderOs {
+                        inner: &mut os,
+                        memory,
+                        in_flight,
+                        rec: rec_split,
+                        max_tok: tok_m1,
+                        observed_mid_read: None,
+                        raw_max_mid: None,
+                        fail_u32: true,
+                    };
+                    assert_eq!(
+                        super::super::gpu::GpuClasses::<64>::set_semsurf_value_monotonic_in(
+                            memory,
+                            in_flight,
+                            failures,
+                            &rec_split,
+                            0,
+                            0x1_0000_0014,
+                            &mut probe,
+                        ),
+                        status::INVALID_STATE
+                    );
+                    // Confirm maxSubmitted was raised in backing memory at the exact instant of
+                    // the mid-update read, yet read_semsurf_value still returned the prior value 10.
+                    assert_eq!(probe.raw_max_mid, Some(0x1_0000_0014));
+                    assert_eq!(probe.observed_mid_read, Some(10));
+                });
         }
         // After rollback, both raw backing words and read_semsurf_value_mut remain 10.
         assert_eq!(os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF), 10);
@@ -20749,6 +20780,13 @@ mod pr11_sem_surf_tests {
             os.write_u64(tok_a_sem, off, 10);
             os.write_u64(tok_a_max, off + SEMSURF_MAX_SUBMITTED_OFF, 10);
         }
+        // Slot 9 on surface A has maxSubmitted=20 > payload=7 so desired=15 needs no bump.
+        os.write_u64(tok_a_sem, 9 * SEMSURF_STRIDE, 7);
+        os.write_u64(
+            tok_a_max,
+            9 * SEMSURF_STRIDE + SEMSURF_MAX_SUBMITTED_OFF,
+            20,
+        );
         os.write_u64(tok_b_sem, 0, 42);
         os.write_u64(tok_b_max, SEMSURF_MAX_SUBMITTED_OFF, 42);
         os.write_u64(tok_b_sem, SEMSURF_STRIDE, 7);
@@ -20967,22 +21005,35 @@ mod pr11_sem_surf_tests {
             Ok(7)
         );
 
-        // 9th distinct split update requiring a provisional `maxSubmitted` raise MUST be rejected
-        // upfront with INSUFFICIENT_RESOURCES BEFORE touching either `maxSubmitted` or `payload`.
+        // 9th distinct split update requiring a provisional `maxSubmitted` raise on the SAME
+        // `maxSubmitted` backing (surface A slot 8) MUST be rejected upfront with
+        // INSUFFICIENT_RESOURCES with ZERO backing writes (`os.write_calls` unchanged).
+        let slot8_off = 8 * SEMSURF_STRIDE;
+        let writes_before = os.write_calls;
         assert_eq!(
             node.classes
-                .raise_semsurf_value(&rec_b, 0, 42, 0x1_0000_0050, &mut os),
+                .raise_semsurf_value(&rec_a, 8, 10, 0x1_0000_0050, &mut os),
             Err(status::INSUFFICIENT_RESOURCES)
         );
-        assert_eq!(os.read_u64(tok_b_max, SEMSURF_MAX_SUBMITTED_OFF), 42);
-        assert_eq!(os.read_u64(tok_b_sem, 0) & 0xffff_ffff, 42);
+        assert_eq!(os.write_calls, writes_before);
+        assert_eq!(
+            os.read_u64(tok_a_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF),
+            10
+        );
+        assert_eq!(os.read_u64(tok_a_sem, slot8_off) & 0xffff_ffff, 10);
+
+        let writes_before = os.write_calls;
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_b, 0, 0x1_0000_0050, &mut os),
+                .set_semsurf_value_monotonic(&rec_a, 8, 0x1_0000_0050, &mut os),
             status::INSUFFICIENT_RESOURCES
         );
+        assert_eq!(os.write_calls, writes_before);
+
         let mut set_p = [0u8; 16];
+        set_p[0..8].copy_from_slice(&8u64.to_le_bytes());
         set_p[8..16].copy_from_slice(&0x1_0000_0050u64.to_le_bytes());
+        let writes_before = os.write_calls;
         assert_eq!(
             ctrl_with_flags(
                 &mut node,
@@ -20990,40 +21041,40 @@ mod pr11_sem_surf_tests {
                 &mut eng,
                 who,
                 cl,
-                0xda61,
+                0xda60,
                 0x00da_0004,
                 0,
                 &mut set_p,
             ),
             status::INSUFFICIENT_RESOURCES.0
         );
-        // Surface B slot 0 was never modified and remains readable and unpoisoned.
-        assert_eq!(os.read_u64(tok_b_max, SEMSURF_MAX_SUBMITTED_OFF), 42);
-        assert_eq!(os.read_u64(tok_b_sem, 0) & 0xffff_ffff, 42);
+        assert_eq!(os.write_calls, writes_before);
+        // Surface A slot 8 was never modified and remains readable and unpoisoned.
         assert_eq!(
-            node.classes.read_semsurf_value_mut(&rec_b, 0, &mut os),
-            Ok(42)
+            os.read_u64(tok_a_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF),
+            10
+        );
+        assert_eq!(os.read_u64(tok_a_sem, slot8_off) & 0xffff_ffff, 10);
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_a, 8, &mut os),
+            Ok(10)
         );
 
-        // A split update on slot 1 where `desired <= cur_max` (no provisional `maxSubmitted`
-        // write, so rollback cannot occur) still succeeds even while all 8 poison slots are full.
+        // A split update on surface A slot 9 where `desired <= cur_max` (no provisional
+        // `maxSubmitted` write, so rollback cannot occur) still succeeds even while all 8 poison
+        // slots for surface A's backing are full.
         assert_eq!(
-            node.classes.raise_semsurf_value(&rec_b, 1, 7, 15, &mut os),
+            node.classes.raise_semsurf_value(&rec_a, 9, 7, 15, &mut os),
             Ok(true)
         );
         assert_eq!(
-            node.classes.read_semsurf_value_mut(&rec_b, 1, &mut os),
+            node.classes.read_semsurf_value_mut(&rec_a, 9, &mut os),
             Ok(15)
         );
 
-        // Releasing surface A and its backings clears its 8 poisoned slots and restores capacity
-        // for subsequent split updates on surface B.
-        for (parent, h) in [(sub, 0xda60u32), (dev, 0x3e60), (dev, 0x3e61)] {
-            assert_eq!(
-                free_handle(&mut node, &mut os, &mut eng, who, cl, parent, h),
-                0
-            );
-        }
+        // Per-backing poison scoping: unrelated surface B (on a distinct `maxSubmitted` backing)
+        // STILL succeeds for provisional `maxSubmitted` raises even while surface A's 8 poison
+        // slots are completely full!
         assert_eq!(
             node.classes
                 .set_semsurf_value_monotonic(&rec_b, 0, 0x1_0000_0050, &mut os),
@@ -21044,6 +21095,18 @@ mod pr11_sem_surf_tests {
                 .raise_semsurf_value(&rec_b, 0, 0x1_0000_0050, 0x2_0000_0060, &mut os),
             Ok(true)
         );
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_b, 0, &mut os),
+            Ok(0x2_0000_0060)
+        );
+
+        // Releasing surface A and its backings clears its 8 poisoned slots cleanly.
+        for (parent, h) in [(sub, 0xda60u32), (dev, 0x3e60), (dev, 0x3e61)] {
+            assert_eq!(
+                free_handle(&mut node, &mut os, &mut eng, who, cl, parent, h),
+                0
+            );
+        }
         assert_eq!(
             node.classes.read_semsurf_value_mut(&rec_b, 0, &mut os),
             Ok(0x2_0000_0060)
@@ -21122,7 +21185,8 @@ mod pr11_sem_surf_tests {
         // back cleanly (`fail_rollback == false`) or poisons the slot (`fail_rollback == true`).
         struct WriterRaceOs<'a> {
             inner: &'a mut TestOs,
-            classes: &'a super::super::gpu::GpuClasses<64>,
+            memory: &'a super::super::memory::Table,
+            in_flight: &'a super::super::gpu::InFlightSplitGuard,
             rec: super::super::gpu::SemSurfEntry,
             slot_idx: u64,
             max_tok: OsToken,
@@ -21276,10 +21340,15 @@ mod pr11_sem_surf_tests {
             ) -> Result<u32, nv_rs_abi::NvStatus> {
                 let max_off = self.slot_idx * SEMSURF_STRIDE + SEMSURF_MAX_SUBMITTED_OFF;
                 self.saw_mid_max = Some(self.inner.read_u64(self.max_tok, max_off));
-                self.saw_mid_read = self
-                    .classes
-                    .read_semsurf_value(&self.rec, self.slot_idx, self)
-                    .ok();
+                self.saw_mid_read = super::super::gpu::GpuClasses::<64>::read_semsurf_value_in(
+                    self.memory,
+                    self.in_flight,
+                    |_, _| None,
+                    &self.rec,
+                    self.slot_idx,
+                    self,
+                )
+                .ok();
                 Err(status::INVALID_STATE)
             }
         }
@@ -21288,9 +21357,13 @@ mod pr11_sem_surf_tests {
         // `InFlightSplitGuard` idle (even `seq1`), and feeds the provisional `0x1_0000_0014`
         // for BOTH `max1` and `max2` on attempt 1 so only the seqlock `seq` check can catch
         // the race and force a retry.
-        struct SeqlockInterleavingOs<'a> {
-            inner: RefCell<&'a mut TestOs>,
-            classes: &'a super::super::gpu::GpuClasses<64>,
+        struct SeqlockInterleavingOs<'a, 'b> {
+            inner: RefCell<&'b mut TestOs>,
+            memory: &'a super::super::memory::Table,
+            in_flight: &'a super::super::gpu::InFlightSplitGuard,
+            failures: &'a RefCell<
+                &'a mut super::super::slab::Slab<super::super::gpu::SplitSlotFailure, 0>,
+            >,
             rec: super::super::gpu::SemSurfEntry,
             slot_idx: u64,
             max_tok: OsToken,
@@ -21300,7 +21373,7 @@ mod pr11_sem_surf_tests {
             writer_saw_mid_max: Cell<Option<u64>>,
             writer_saw_mid_read: Cell<Option<u64>>,
         }
-        impl SeqlockInterleavingOs<'_> {
+        impl SeqlockInterleavingOs<'_, '_> {
             fn intercept_max_read(&self, pages: OsToken, offset: u64) -> Option<u64> {
                 let expected_max_off = self.slot_idx * SEMSURF_STRIDE + SEMSURF_MAX_SUBMITTED_OFF;
                 if pages == self.max_tok && offset == expected_max_off {
@@ -21308,9 +21381,11 @@ mod pr11_sem_surf_tests {
                     self.max_reads.set(n);
                     if !self.triggered.replace(true) {
                         let mut inner = self.inner.borrow_mut();
+                        let mut failures = self.failures.borrow_mut();
                         let mut writer_os = WriterRaceOs {
                             inner: &mut inner,
-                            classes: self.classes,
+                            memory: self.memory,
+                            in_flight: self.in_flight,
                             rec: self.rec,
                             slot_idx: self.slot_idx,
                             max_tok: self.max_tok,
@@ -21320,7 +21395,10 @@ mod pr11_sem_surf_tests {
                             saw_mid_read: None,
                         };
                         assert_eq!(
-                            self.classes.set_semsurf_value_monotonic(
+                            super::super::gpu::GpuClasses::<64>::set_semsurf_value_monotonic_in(
+                                self.memory,
+                                self.in_flight,
+                                &mut failures,
                                 &self.rec,
                                 self.slot_idx,
                                 0x1_0000_0014,
@@ -21341,7 +21419,7 @@ mod pr11_sem_surf_tests {
                 None
             }
         }
-        impl OsMemory for SeqlockInterleavingOs<'_> {
+        impl OsMemory for SeqlockInterleavingOs<'_, '_> {
             fn alloc_pages(
                 &mut self,
                 g: u32,
@@ -21469,73 +21547,1314 @@ mod pr11_sem_surf_tests {
         //    idle before first read; writer activates guard, provisionally raises maxSubmitted
         //    to 0x1_0000_0014, and rolls back to 10; reader detects seq change, retries, and
         //    returns Ok(10) (never rolled-back provisional 0x1_0000_000a!).
-        {
-            let race_os = SeqlockInterleavingOs {
-                inner: RefCell::new(&mut os),
-                classes: &node.classes,
-                rec,
-                slot_idx: 0,
-                max_tok: tok_max,
-                fail_rollback: false,
-                triggered: Cell::new(false),
-                max_reads: Cell::new(0),
-                writer_saw_mid_max: Cell::new(None),
-                writer_saw_mid_read: Cell::new(None),
-            };
-            assert_eq!(node.classes.read_semsurf_value(&rec, 0, &race_os), Ok(10));
-            assert_eq!(race_os.writer_saw_mid_max.get(), Some(0x1_0000_0014));
-            assert_eq!(race_os.writer_saw_mid_read.get(), Some(10));
-            assert_eq!(race_os.max_reads.get(), 4);
-        }
+        node.classes
+            .test_with_split_parts(|memory, in_flight, failures| {
+                let failures_cell = RefCell::new(failures);
+                {
+                    let race_os = SeqlockInterleavingOs {
+                        inner: RefCell::new(&mut os),
+                        memory,
+                        in_flight,
+                        failures: &failures_cell,
+                        rec,
+                        slot_idx: 0,
+                        max_tok: tok_max,
+                        fail_rollback: false,
+                        triggered: Cell::new(false),
+                        max_reads: Cell::new(0),
+                        writer_saw_mid_max: Cell::new(None),
+                        writer_saw_mid_read: Cell::new(None),
+                    };
+                    assert_eq!(
+                        super::super::gpu::GpuClasses::<64>::read_semsurf_value_in(
+                            memory,
+                            in_flight,
+                            |mp, off| {
+                                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                                    failures_cell.borrow().as_slice(),
+                                    mp,
+                                    off,
+                                )
+                            },
+                            &rec,
+                            0,
+                            &race_os,
+                        ),
+                        Ok(10)
+                    );
+                    assert_eq!(race_os.writer_saw_mid_max.get(), Some(0x1_0000_0014));
+                    assert_eq!(race_os.writer_saw_mid_read.get(), Some(10));
+                    assert_eq!(race_os.max_reads.get(), 4);
+                }
 
-        // 2) Mutable `read_semsurf_value_mut` (`read_split_consistent`): same interleaving!
-        {
-            let mut race_os = SeqlockInterleavingOs {
-                inner: RefCell::new(&mut os),
-                classes: &node.classes,
-                rec,
-                slot_idx: 0,
-                max_tok: tok_max,
-                fail_rollback: false,
-                triggered: Cell::new(false),
-                max_reads: Cell::new(0),
-                writer_saw_mid_max: Cell::new(None),
-                writer_saw_mid_read: Cell::new(None),
-            };
+                // 2) Mutable `read_semsurf_value_mut` (`read_split_consistent`): same interleaving!
+                {
+                    let mut race_os = SeqlockInterleavingOs {
+                        inner: RefCell::new(&mut os),
+                        memory,
+                        in_flight,
+                        failures: &failures_cell,
+                        rec,
+                        slot_idx: 0,
+                        max_tok: tok_max,
+                        fail_rollback: false,
+                        triggered: Cell::new(false),
+                        max_reads: Cell::new(0),
+                        writer_saw_mid_max: Cell::new(None),
+                        writer_saw_mid_read: Cell::new(None),
+                    };
+                    assert_eq!(
+                        super::super::gpu::GpuClasses::<64>::read_semsurf_value_in_mut_with_lookup(
+                            memory,
+                            in_flight,
+                            |mp, off| {
+                                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                                    failures_cell.borrow().as_slice(),
+                                    mp,
+                                    off,
+                                )
+                            },
+                            &rec,
+                            0,
+                            &mut race_os,
+                        ),
+                        Ok(10)
+                    );
+                    assert_eq!(race_os.writer_saw_mid_max.get(), Some(0x1_0000_0014));
+                    assert_eq!(race_os.writer_saw_mid_read.get(), Some(10));
+                    assert_eq!(race_os.max_reads.get(), 4);
+                }
+
+                // 3) If the interleaved writer fails rollback and poisons slot 1 while the reader
+                //    was mid-read, the seqlock retry observes the committed poison slot and fails
+                //    closed with `Err(status::INVALID_STATE)` rather than returning `0x1_0000_000a`.
+                {
+                    let race_os = SeqlockInterleavingOs {
+                        inner: RefCell::new(&mut os),
+                        memory,
+                        in_flight,
+                        failures: &failures_cell,
+                        rec,
+                        slot_idx: 1,
+                        max_tok: tok_max,
+                        fail_rollback: true,
+                        triggered: Cell::new(false),
+                        max_reads: Cell::new(0),
+                        writer_saw_mid_max: Cell::new(None),
+                        writer_saw_mid_read: Cell::new(None),
+                    };
+                    assert_eq!(
+                        super::super::gpu::GpuClasses::<64>::read_semsurf_value_in(
+                            memory,
+                            in_flight,
+                            |mp, off| {
+                                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                                    failures_cell.borrow().as_slice(),
+                                    mp,
+                                    off,
+                                )
+                            },
+                            &rec,
+                            1,
+                            &race_os,
+                        ),
+                        Err(status::INVALID_STATE)
+                    );
+                    assert_eq!(race_os.writer_saw_mid_max.get(), Some(0x1_0000_0014));
+                    assert_eq!(race_os.writer_saw_mid_read.get(), Some(10));
+                    // Attempt 1 read max1+max2 (2 reads), seqlock retried, attempt 2 failed closed
+                    // on `Poisoned` before reading backing memory again.
+                    assert_eq!(race_os.max_reads.get(), 2);
+                }
+            });
+    }
+
+    #[test]
+    fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
+        use super::super::gpu::SEMSURF_MAX_SUBMITTED_OFF;
+        use super::super::memory::{MappingContext, OsMemory, OsToken};
+
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(173, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        // Allocate sem_A (0x3e80), shared maxSubmitted (0x3e81), and sem_B (0x3e82).
+        for h in [0x3e80u32, 0x3e81, 0x3e82] {
             assert_eq!(
-                node.classes.read_semsurf_value_mut(&rec, 0, &mut race_os),
-                Ok(10)
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
             );
-            assert_eq!(race_os.writer_saw_mid_max.get(), Some(0x1_0000_0014));
-            assert_eq!(race_os.writer_saw_mid_read.get(), Some(10));
-            assert_eq!(race_os.max_reads.get(), 4);
         }
+        let tok_sem_a = os.pages[0].0;
+        let tok_max_shared = os.pages[1].0;
+        let tok_sem_b = os.pages[2].0;
 
-        // 3) If the interleaved writer fails rollback and poisons slot 1 while the reader was
-        //    mid-read, the seqlock retry observes the committed poison slot and fails closed
-        //    with `Err(status::INVALID_STATE)` rather than returning `0x1_0000_000a`.
-        {
-            let race_os = SeqlockInterleavingOs {
-                inner: RefCell::new(&mut os),
-                classes: &node.classes,
-                rec,
-                slot_idx: 1,
-                max_tok: tok_max,
-                fail_rollback: true,
-                triggered: Cell::new(false),
-                max_reads: Cell::new(0),
-                writer_saw_mid_max: Cell::new(None),
-                writer_saw_mid_read: Cell::new(None),
-            };
-            assert_eq!(
-                node.classes.read_semsurf_value(&rec, 1, &race_os),
+        let mut p_a = [0u8; 16];
+        p_a[0..4].copy_from_slice(&0x3e80u32.to_le_bytes());
+        p_a[4..8].copy_from_slice(&0x3e81u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda80,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_a,
+            ),
+            0
+        );
+        let rec_a = node
+            .classes
+            .find_semsurf(node.classes.find(cl, 0xda80).unwrap().instance)
+            .unwrap();
+        os.write_u64(tok_sem_a, 0, 10);
+        os.write_u64(tok_max_shared, SEMSURF_MAX_SUBMITTED_OFF, 10);
+        os.write_u64(tok_sem_b, 0, 10);
+
+        struct PoisonOs<'a> {
+            inner: &'a mut TestOs,
+            u64_cas_calls: u32,
+        }
+        impl OsMemory for PoisonOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                f: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, f)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
+                let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == p)?;
+                let off = o as usize;
+                Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+            }
+            fn kernel_read(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &mut [u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_read(g, p, o, b)
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn check_atomic_backing(
+                &self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                l: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.check_atomic_backing(g, p, o, l)
+            }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u64,
+                d: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.u64_cas_calls += 1;
+                if self.u64_cas_calls >= 2 {
+                    return Err(status::INVALID_STATE);
+                }
+                self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+            }
+            fn kernel_cmpxchg_u32(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u32,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
                 Err(status::INVALID_STATE)
-            );
-            assert_eq!(race_os.writer_saw_mid_max.get(), Some(0x1_0000_0014));
-            assert_eq!(race_os.writer_saw_mid_read.get(), Some(10));
-            // Attempt 1 read max1+max2 (2 reads), seqlock retried, attempt 2 failed closed on
-            // `is_poisoned` before reading backing memory again.
-            assert_eq!(race_os.max_reads.get(), 2);
+            }
         }
+
+        // Poison slot 0 on `(sem_A, max_shared)` — provisional 0x1_0000_0014 stays on `max_shared`.
+        {
+            let mut pos = PoisonOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .set_semsurf_value_monotonic(&rec_a, 0, 0x1_0000_0014, &mut pos),
+                status::INVALID_STATE
+            );
+        }
+        assert_eq!(
+            os.read_u64(tok_max_shared, SEMSURF_MAX_SUBMITTED_OFF),
+            0x1_0000_0014
+        );
+
+        // Release surface A AND release payload backing `sem_A` while retaining `max_shared`.
+        assert_eq!(
+            free_handle(&mut node, &mut os, &mut eng, who, cl, sub, 0xda80),
+            0
+        );
+        assert_eq!(
+            free_handle(&mut node, &mut os, &mut eng, who, cl, dev, 0x3e80),
+            0
+        );
+
+        // Pair retained `max_shared` with brand-new payload backing `sem_B`: poison MUST persist!
+        let mut p_b = [0u8; 16];
+        p_b[0..4].copy_from_slice(&0x3e82u32.to_le_bytes());
+        p_b[4..8].copy_from_slice(&0x3e81u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda81,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_b,
+            ),
+            0
+        );
+        let rec_b = node
+            .classes
+            .find_semsurf(node.classes.find(cl, 0xda81).unwrap().instance)
+            .unwrap();
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec_b, 0, &os),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_b, 0, &mut os),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            node.classes
+                .set_semsurf_value_monotonic(&rec_b, 0, 0x2_0000_0000, &mut os),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            node.classes
+                .raise_semsurf_value(&rec_b, 0, 10, 0x2_0000_0000, &mut os),
+            Err(status::INVALID_STATE)
+        );
+
+        // Final release of `max_shared` clears the poison entry cleanly.
+        assert_eq!(
+            free_handle(&mut node, &mut os, &mut eng, who, cl, sub, 0xda81),
+            0
+        );
+        assert_eq!(
+            free_handle(&mut node, &mut os, &mut eng, who, cl, dev, 0x3e81),
+            0
+        );
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max_shared,
+                    0,
+                ),
+                None
+            );
+        });
+
+        // Shared-backing (`same_as_sem`) surface also clears poison when its shared backing frees.
+        let mut p_shared = [0u8; 16];
+        p_shared[0..4].copy_from_slice(&0x3e82u32.to_le_bytes());
+        p_shared[4..8].copy_from_slice(&0x3e82u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda82,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_shared,
+            ),
+            0
+        );
+        let rec_s = node
+            .classes
+            .find_semsurf(node.classes.find(cl, 0xda82).unwrap().instance)
+            .unwrap();
+        os.write_u64(tok_sem_b, 0, 10);
+        os.write_u64(tok_sem_b, SEMSURF_MAX_SUBMITTED_OFF, 10);
+        {
+            let mut pos = PoisonOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .set_semsurf_value_monotonic(&rec_s, 0, 0x1_0000_0014, &mut pos),
+                status::INVALID_STATE
+            );
+        }
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec_s, 0, &os),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            free_handle(&mut node, &mut os, &mut eng, who, cl, sub, 0xda82),
+            0
+        );
+        assert_eq!(
+            free_handle(&mut node, &mut os, &mut eng, who, cl, dev, 0x3e82),
+            0
+        );
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_sem_b,
+                    0,
+                ),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
+        use super::super::gpu::{SEMSURF_MAX_SUBMITTED_OFF, SEMSURF_STRIDE};
+        use super::super::memory::{MappingContext, OsMemory, OsToken};
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x110au32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(174, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        for h in [0x3e90u32, 0x3e91] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let tok_sem = os.pages[0].0;
+        let tok_max = os.pages[1].0;
+        let mut p_split = [0u8; 16];
+        p_split[0..4].copy_from_slice(&0x3e90u32.to_le_bytes());
+        p_split[4..8].copy_from_slice(&0x3e91u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xda90,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_split,
+            ),
+            0
+        );
+        let rec = node
+            .classes
+            .find_semsurf(node.classes.find(cl, 0xda90).unwrap().instance)
+            .unwrap();
+        for idx in 0..4u64 {
+            let off = idx * SEMSURF_STRIDE;
+            os.write_u64(tok_sem, off, 10);
+            os.write_u64(tok_max, off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+        }
+
+        // Wrapper simulating pending DMA unmap (`BUSY_RETRY`) hitting AFTER the provisional
+        // `maxSubmitted` CAS succeeded, causing both payload CAS and rollback CAS to return
+        // `BUSY_RETRY`.
+        struct BusyRollbackOs<'a> {
+            inner: &'a mut TestOs,
+            u64_cas_calls: u32,
+        }
+        impl OsMemory for BusyRollbackOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                f: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, f)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
+                let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == p)?;
+                let off = o as usize;
+                Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+            }
+            fn kernel_read(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &mut [u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_read(g, p, o, b)
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn check_atomic_backing(
+                &self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                l: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.check_atomic_backing(g, p, o, l)
+            }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u64,
+                d: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.u64_cas_calls += 1;
+                if self.u64_cas_calls >= 2 {
+                    return Err(status::BUSY_RETRY);
+                }
+                self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+            }
+            fn kernel_cmpxchg_u32(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u32,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
+                Err(status::BUSY_RETRY)
+            }
+        }
+
+        // 1) Slot 0: `raise_semsurf_value` hits BUSY_RETRY on payload + rollback -> PendingRollback.
+        {
+            let mut br = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .raise_semsurf_value(&rec, 0, 10, 0x1_0000_0014, &mut br),
+                Err(status::BUSY_RETRY)
+            );
+            assert_eq!(br.u64_cas_calls, 2);
+        }
+        assert_eq!(
+            os.read_u64(tok_max, SEMSURF_MAX_SUBMITTED_OFF),
+            0x1_0000_0014
+        );
+        // Immutable read sees `PendingRollback` and returns `BUSY_RETRY` (never torn value or permanent poison).
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec, 0, &os),
+            Err(status::BUSY_RETRY)
+        );
+        // While `tok_max` is still in `busy_retry_tokens`, mutable read also returns `BUSY_RETRY` and keeps `PendingRollback`.
+        os.busy_retry_tokens.push(tok_max);
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec, 0, &mut os),
+            Err(status::BUSY_RETRY)
+        );
+        assert_eq!(
+            os.read_u64(tok_max, SEMSURF_MAX_SUBMITTED_OFF),
+            0x1_0000_0014
+        );
+        // Once `BUSY_RETRY` clears, `read_semsurf_value_mut` automatically rolls back `maxSubmitted` to 10!
+        os.busy_retry_tokens.clear();
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec, 0, &mut os),
+            Ok(10)
+        );
+        assert_eq!(os.read_u64(tok_max, SEMSURF_MAX_SUBMITTED_OFF), 10);
+        // Subsequent immutable read and split update succeed without releasing the surface!
+        {
+            let rd = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(node.classes.read_semsurf_value(&rec, 0, &rd), Ok(10));
+        }
+        assert_eq!(
+            node.classes
+                .set_semsurf_value_monotonic(&rec, 0, 0x1_0000_0020, &mut os),
+            status::OK
+        );
+        {
+            let rd = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes.read_semsurf_value(&rec, 0, &rd),
+                Ok(0x1_0000_0020)
+            );
+        }
+
+        // 2) Slot 1: `set_semsurf_value_monotonic` enters `PendingRollback`, then directly recovers on retry.
+        {
+            let mut br = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .set_semsurf_value_monotonic(&rec, 1, 0x1_0000_0014, &mut br),
+                status::BUSY_RETRY
+            );
+        }
+        {
+            let rd = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes.read_semsurf_value(&rec, 1, &rd),
+                Err(status::BUSY_RETRY)
+            );
+        }
+        assert_eq!(
+            node.classes
+                .set_semsurf_value_monotonic(&rec, 1, 0x1_0000_0030, &mut os),
+            status::OK
+        );
+        {
+            let rd = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes.read_semsurf_value(&rec, 1, &rd),
+                Ok(0x1_0000_0030)
+            );
+        }
+
+        // 3) Slot 2: `PendingRollback` directly recovers on subsequent `raise_semsurf_value`.
+        {
+            let mut br = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .raise_semsurf_value(&rec, 2, 10, 0x1_0000_0014, &mut br),
+                Err(status::BUSY_RETRY)
+            );
+        }
+        assert_eq!(
+            node.classes
+                .raise_semsurf_value(&rec, 2, 10, 0x1_0000_0040, &mut os),
+            Ok(true)
+        );
+        {
+            let rd = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes.read_semsurf_value(&rec, 2, &rd),
+                Ok(0x1_0000_0040)
+            );
+        }
+
+        // 4) Slot 3: if deferred rollback later hits a permanent error (`NOT_SUPPORTED`), it
+        //    promotes `PendingRollback` -> permanent `Poisoned` (`INVALID_STATE`).
+        {
+            let mut br = BusyRollbackOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .raise_semsurf_value(&rec, 3, 10, 0x1_0000_0014, &mut br),
+                Err(status::BUSY_RETRY)
+            );
+        }
+        os.non_atomic_tokens.push(tok_max);
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec, 3, &mut os),
+            Err(status::INVALID_STATE)
+        );
+        os.non_atomic_tokens.clear();
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec, 3, &os),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec, 3, &mut os),
+            Err(status::INVALID_STATE)
+        );
+    }
+
+    #[test]
+    fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
+        use super::super::gpu::{
+            FiredSemWaiter, SEMSURF_MAX_SUBMITTED_OFF, SEMSURF_MONITORED_FENCE_OFF, SEMSURF_STRIDE,
+        };
+        use super::super::memory::{MappingContext, OsMemory, OsToken};
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x110bu32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(175, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let ev_ser = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 95);
+
+        // Allocate 64-bit backing (0x3ea0) and split backings (0x3ea1 sem, 0x3ea2 max).
+        for h in [0x3ea0u32, 0x3ea1, 0x3ea2] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_SYSTEM,
+                    &mut sysmem_params(0x1000),
+                ),
+                0
+            );
+        }
+        let tok_64 = os.pages[0].0;
+        let tok_sem = os.pages[1].0;
+        let tok_max = os.pages[2].0;
+
+        let mut p_64 = [0u8; 16];
+        p_64[0..4].copy_from_slice(&0x3ea0u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xdaa0,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_64
+            ),
+            0
+        );
+        let mut p_split = [0u8; 16];
+        p_split[0..4].copy_from_slice(&0x3ea1u32.to_le_bytes());
+        p_split[4..8].copy_from_slice(&0x3ea2u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                sub,
+                0xdaa1,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut p_split
+            ),
+            0
+        );
+        let rec_64 = node
+            .classes
+            .find_semsurf(node.classes.find(cl, 0xdaa0).unwrap().instance)
+            .unwrap();
+        let rec_split = node
+            .classes
+            .find_semsurf(node.classes.find(cl, 0xdaa1).unwrap().instance)
+            .unwrap();
+
+        // 1) `BUSY_RETRY` during `poll_semsurf_waiters` AND `service_user_semsurf_waiters` keeps
+        //    the accepted auto-update waiter queued and completes it once `BUSY_RETRY` clears.
+        os.write_u64(tok_64, 0, 5);
+        os.write_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF, u64::MAX);
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&10u64.to_le_bytes());
+        reg[16..24].copy_from_slice(&20u64.to_le_bytes());
+        reg[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xdaa0,
+                0x00da_0003,
+                0,
+                &mut reg
+            ),
+            0
+        );
+        assert!(node.classes.has_semsurf_waiters());
+        os.atomic_unpins.clear();
+        os.signaled_events.clear();
+        os.posted_event_files.clear();
+
+        // Satisfy wait value while pending DMA unmap (`BUSY_RETRY`) is active on `tok_64`.
+        os.write_u64(tok_64, 0, 10);
+        os.busy_retry_tokens.push(tok_64);
+        let mut fired = [FiredSemWaiter::default(); 4];
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert!(node.classes.has_semsurf_waiters());
+        assert!(os.atomic_unpins.is_empty());
+        assert_eq!(os.read_u64(tok_64, 0), 10);
+
+        node.classes
+            .service_user_semsurf_waiters(Some(rec_64.id), Some(0), None, &mut os);
+        assert!(node.classes.has_semsurf_waiters());
+        assert!(os.signaled_events.is_empty());
+        assert!(os.posted_event_files.is_empty());
+        assert!(os.atomic_unpins.is_empty());
+
+        // Clear pending DMA unmap: waiter completes, counter raises to 20, pin released, event fired.
+        os.busy_retry_tokens.clear();
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            1
+        );
+        assert_eq!(fired[0].os_file, who.owner);
+        assert_eq!(os.read_u64(tok_64, 0), 20);
+        assert_eq!(os.atomic_unpins, vec![tok_64]);
+        assert!(!node.classes.has_semsurf_waiters());
+
+        // 2) Permanent `INVALID_STATE` (poisoned slot on read) retires waiters in BOTH
+        //    `poll_semsurf_waiters` and `service_user_semsurf_waiters` without emitting an event
+        //    so `has_semsurf_waiters()` becomes false.
+        for idx in 0..9u64 {
+            let off = idx * SEMSURF_STRIDE;
+            os.write_u64(tok_sem, off, 10);
+            os.write_u64(tok_max, off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+            os.write_u64(tok_sem, off + SEMSURF_MONITORED_FENCE_OFF, u64::MAX);
+        }
+        // Register two waiters on slot 0 (one to retire via poll, one after re-registering via service).
+        let mut reg_s0 = [0u8; 32];
+        reg_s0[8..16].copy_from_slice(&50u64.to_le_bytes());
+        reg_s0[16..24].copy_from_slice(&60u64.to_le_bytes());
+        reg_s0[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xdaa1,
+                0x00da_0003,
+                0,
+                &mut reg_s0
+            ),
+            0
+        );
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), 50);
+
+        // Register a second waiter on slot 1 (will be retired via `service_user_semsurf_waiters`).
+        let mut reg_s1 = [0u8; 32];
+        reg_s1[0..8].copy_from_slice(&1u64.to_le_bytes());
+        reg_s1[8..16].copy_from_slice(&50u64.to_le_bytes());
+        reg_s1[16..24].copy_from_slice(&60u64.to_le_bytes());
+        reg_s1[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xdaa1,
+                0x00da_0003,
+                0,
+                &mut reg_s1
+            ),
+            0
+        );
+
+        // Also register an auto-update waiter on slot 8 (`wait_val=20, new_val=0x1_0000_0050`)
+        // before poisoning slots 0..8 so slot 8 hits `INSUFFICIENT_RESOURCES` when satisfied!
+        let mut reg_s8 = [0u8; 32];
+        reg_s8[0..8].copy_from_slice(&8u64.to_le_bytes());
+        reg_s8[8..16].copy_from_slice(&20u64.to_le_bytes());
+        reg_s8[16..24].copy_from_slice(&0x1_0000_0050u64.to_le_bytes());
+        reg_s8[24..32].copy_from_slice(&ev_ser.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xdaa1,
+                0x00da_0003,
+                0,
+                &mut reg_s8
+            ),
+            0
+        );
+
+        // Poison all 8 slots (0..8) on `tok_max`.
+        struct PermFailOs<'a> {
+            inner: &'a mut TestOs,
+            u64_cas_calls: u32,
+        }
+        impl OsMemory for PermFailOs<'_> {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                s: u64,
+                a: u64,
+                c: bool,
+                ca: u32,
+                n: i32,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.alloc_pages(g, s, a, c, ca, n)
+            }
+            fn free_pages(&mut self, g: u32, p: OsToken, s: u64, c: bool, ca: u32) {
+                self.inner.free_pages(g, p, s, c, ca);
+            }
+            fn kernel_map(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                s: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, g: u32, p: OsToken) {
+                self.inner.kernel_unmap(g, p);
+            }
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                o: u64,
+                po: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.user_map(p, o, po, l, pr)
+            }
+            fn user_unmap(&mut self, p: OsToken, a: u64) {
+                self.inner.user_unmap(p, a);
+            }
+            fn match_offset(&mut self, p: OsToken, a: u64) -> Option<u64> {
+                self.inner.match_offset(p, a)
+            }
+            fn add_context(&mut self, c: &MappingContext) -> nv_rs_abi::NvStatus {
+                self.inner.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                l: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.lock_user_pages(a, l, w)
+            }
+            fn unlock_user_pages(&mut self, p: OsToken, l: u64, w: bool) {
+                self.inner.unlock_user_pages(p, l, w);
+            }
+            fn lookup_user_io(&mut self, a: u64, l: u64) -> nv_rs_abi::NvStatus {
+                self.inner.lookup_user_io(a, l)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                s: u64,
+                w: bool,
+            ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+                self.inner.register_user_pages(g, l, s, w)
+            }
+            fn unregister_user_pages(&mut self, g: u32, p: OsToken, s: u64) {
+                self.inner.unregister_user_pages(g, p, s);
+            }
+            fn reserve_page_tables(&mut self, g: u32, a: u64, s: u64) -> nv_rs_abi::NvStatus {
+                self.inner.reserve_page_tables(g, a, s)
+            }
+            fn flush_gpu_cache(&mut self, g: u32) {
+                self.inner.flush_gpu_cache(g);
+            }
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                f: i32,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.inner.map_video(g, o, l, f)
+            }
+            fn unmap_video(&mut self, g: u32, a: u64) {
+                self.inner.unmap_video(g, a);
+            }
+            fn kernel_read_u64(&self, p: OsToken, o: u64) -> Option<u64> {
+                let (_, buf) = self.inner.pages.iter().find(|(t, _)| *t == p)?;
+                let off = o as usize;
+                Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+            }
+            fn kernel_read(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &mut [u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_read(g, p, o, b)
+            }
+            fn kernel_write(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                b: &[u8],
+            ) -> nv_rs_abi::NvStatus {
+                self.inner.kernel_write(g, p, o, b)
+            }
+            fn check_atomic_backing(
+                &self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                l: u64,
+            ) -> Result<(), nv_rs_abi::NvStatus> {
+                self.inner.check_atomic_backing(g, p, o, l)
+            }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                e: u64,
+                d: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                self.u64_cas_calls += 1;
+                if self.u64_cas_calls >= 2 {
+                    return Err(status::INVALID_STATE);
+                }
+                self.inner.kernel_cmpxchg_u64(g, p, o, e, d)
+            }
+            fn kernel_cmpxchg_u32(
+                &mut self,
+                _: u32,
+                _: OsToken,
+                _: u64,
+                _: u32,
+                _: u32,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
+                Err(status::INVALID_STATE)
+            }
+        }
+        for idx in 0..8u64 {
+            let mut pf = PermFailOs {
+                inner: &mut os,
+                u64_cas_calls: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .set_semsurf_value_monotonic(&rec_split, idx, 0x1_0000_0014, &mut pf),
+                status::INVALID_STATE
+            );
+        }
+
+        // First retire slot 1's poisoned waiter via `service_user_semsurf_waiters(index=1)`.
+        os.atomic_unpins.clear();
+        os.signaled_events.clear();
+        os.posted_event_files.clear();
+        node.classes
+            .service_user_semsurf_waiters(Some(rec_split.id), Some(1), None, &mut os);
+        assert!(os.signaled_events.is_empty());
+        assert!(os.posted_event_files.is_empty());
+        assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
+        assert_eq!(
+            os.read_u64(tok_sem, SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX
+        );
+
+        // Now satisfy slot 8 (hits `INSUFFICIENT_RESOURCES` on auto-update raise) while slot 0
+        // is permanently poisoned (`INVALID_STATE` on read), and poll!
+        let slot8_off = 8 * SEMSURF_STRIDE;
+        os.write_u64(tok_sem, slot8_off, 20);
+        os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 20);
+        os.atomic_unpins.clear();
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        // BOTH slot 0 (poisoned read -> INVALID_STATE) and slot 8 (raise -> INSUFFICIENT_RESOURCES)
+        // must be retired without emitting events so `has_semsurf_waiters()` becomes false!
+        assert!(!node.classes.has_semsurf_waiters());
+        assert_eq!(os.atomic_unpins.len(), 4);
+        assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
+        assert_eq!(
+            os.read_u64(tok_sem, slot8_off + SEMSURF_MONITORED_FENCE_OFF),
+            u64::MAX
+        );
+        // Slot 8 counter was never bumped to 0x1_0000_0050.
+        assert_eq!(
+            os.read_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF),
+            20
+        );
+        assert_eq!(os.read_u64(tok_sem, slot8_off) & 0xffff_ffff, 20);
+
+        // Also confirm `service_user_semsurf_waiters` retires a slot-8 `INSUFFICIENT_RESOURCES`
+        // auto-update waiter without posting any event.
+        os.write_u64(tok_sem, slot8_off, 10);
+        os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0xdaa1,
+                0x00da_0003,
+                0,
+                &mut reg_s8
+            ),
+            0
+        );
+        assert!(node.classes.has_semsurf_waiters());
+        os.write_u64(tok_sem, slot8_off, 20);
+        os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 20);
+        os.atomic_unpins.clear();
+        os.signaled_events.clear();
+        os.posted_event_files.clear();
+        node.classes
+            .service_user_semsurf_waiters(Some(rec_split.id), Some(8), None, &mut os);
+        assert!(!node.classes.has_semsurf_waiters());
+        assert!(os.signaled_events.is_empty());
+        assert!(os.posted_event_files.is_empty());
+        assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
     }
 }

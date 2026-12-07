@@ -661,6 +661,7 @@ static u64 nv_rs_rmapi_total_max_pages(void)
     u64 ram = (u64)totalram_pages();
     return ram - ram / 8;
 }
+#define NV_RS_STATUS_BUSY_RETRY 0x03
 #define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
@@ -3971,7 +3972,7 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else if (alloc->pending_dma_unmaps > 0) {
-            rc = NV_RS_STATUS_NOT_SUPPORTED;
+            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
@@ -4010,7 +4011,7 @@ u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length)
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else if (alloc->pending_dma_unmaps > 0) {
-            rc = NV_RS_STATUS_NOT_SUPPORTED;
+            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
@@ -4072,7 +4073,7 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
         if (offset > total || 8 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else if (alloc->pending_dma_unmaps > 0) {
-            rc = NV_RS_STATUS_NOT_SUPPORTED;
+            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
@@ -4121,7 +4122,7 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
         if (offset > total || 4 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else if (alloc->pending_dma_unmaps > 0) {
-            rc = NV_RS_STATUS_NOT_SUPPORTED;
+            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,

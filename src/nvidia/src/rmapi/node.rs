@@ -4936,8 +4936,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         os_record = rec_os.serial;
                     }
                 }
-                let Ok(cur) = self.classes.read_semsurf_value_mut(&rec, index, os) else {
-                    return status::INVALID_STATE;
+                let cur = match self.classes.read_semsurf_value_mut(&rec, index, os) {
+                    Ok(v) => v,
+                    Err(st) if st == status::BUSY_RETRY => return status::BUSY_RETRY,
+                    Err(_) => return status::INVALID_STATE,
                 };
                 if cur >= wait_val {
                     if new_val != 0 && new_val > cur {
@@ -4947,6 +4949,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         {
                             return if st == status::NOT_SUPPORTED
                                 || st == status::INSUFFICIENT_RESOURCES
+                                || st == status::BUSY_RETRY
                             {
                                 st
                             } else {
@@ -4974,8 +4977,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let atomic_pinned = new_val > wait_val;
                 if atomic_pinned {
                     if let Err(st) = self.classes.pin_semsurf_atomic_backing(&rec, index, os) {
-                        return if st == status::NOT_SUPPORTED {
-                            status::NOT_SUPPORTED
+                        return if st == status::NOT_SUPPORTED || st == status::BUSY_RETRY {
+                            st
                         } else {
                             status::INVALID_STATE
                         };

@@ -3493,6 +3493,53 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
     }
 }
 
+/// Reconciles `monitoredFenceThreshold` (`+0x10`) for `(rec, sem_idx)` after a MemMapper
+/// `SEMAPHORE_WAIT` completes or is abandoned: recomputes the minimum pending RMAPI waiter
+/// threshold, then re-applies any lower threshold required by other pending `NV_MEMORY_MAPPER`
+/// `SEMAPHORE_WAIT` heads (excluding `skip_mm_idx`) targeting the same slot/backing.
+#[inline(never)]
+fn reconcile_mem_mapper_semsurf_threshold(
+    node: &mut Node,
+    skip_mm_idx: usize,
+    rec: &nv_rs_core::rmapi::gpu::SemSurfEntry,
+    sem_idx: u64,
+) {
+    node.classes.update_semsurf_threshold(
+        rec,
+        sem_idx,
+        &mut crate::rmapi_node::memory_os::KernelOs,
+    );
+    for j in 0..MAX_MEM_MAPPERS {
+        if j == skip_mm_idx {
+            continue;
+        }
+        let other = mem_mappers()[j];
+        if !other.used || other.q_head == 0 {
+            continue;
+        }
+        let other_op = mm_pool()[(other.q_head - 1) as usize];
+        if other_op.op_type != 3 {
+            continue;
+        }
+        let other_idx = u64::from(other_op.h_virt);
+        if other_idx != sem_idx {
+            continue;
+        }
+        if let Some((other_rec, other_slots)) =
+            mem_mapper_semsurf(node, other.client, other.h_semsurf)
+        {
+            if other_idx < other_slots && node.classes.semsurf_shares_backing(rec, &other_rec) {
+                node.classes.lower_semsurf_threshold(
+                    &other_rec,
+                    other_idx,
+                    other_op.virt_off,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                );
+            }
+        }
+    }
+}
+
 /// Executes one decoded `MemMapperNode` non-blockingly.
 /// Returns `Ok(true)` if executed, `Ok(false)` if blocked on an unsatisfied `SEMAPHORE_WAIT`,
 /// or `Err(status)` on a mapping/argument error. Sets `*signaled = true` on `SEMAPHORE_SIGNAL`.
@@ -3503,6 +3550,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
 fn exec_mm_op(
     node: &mut Node,
     g: &mut Ga10xGpu,
+    mm_idx: usize,
     mm: MemMapper,
     op: MemMapperNode,
     dirty_root: &mut Option<u64>,
@@ -3644,12 +3692,22 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let Ok(mut cur) = node.classes.read_semsurf_value(
+            let mut cur = match node.classes.read_semsurf_value_mut(
                 &rec,
                 sem_idx,
                 &mut crate::rmapi_node::memory_os::KernelOs,
-            ) else {
-                return Err(ST_INVALID_STATE);
+            ) {
+                Ok(v) => v,
+                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    // Transient read contention or deferred split rollback during pending DMA
+                    // unmap: retain the wait queued and retry once the unmap/contention clears.
+                    crate::ga10x_events::arm(g);
+                    return Ok(false);
+                }
+                Err(_) => {
+                    reconcile_mem_mapper_semsurf_threshold(node, mm_idx, &rec, sem_idx);
+                    return Err(ST_INVALID_STATE);
+                }
             };
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
@@ -3661,21 +3719,28 @@ fn exec_mm_op(
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 );
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                let Ok(re_cur) = node.classes.read_semsurf_value(
+                match node.classes.read_semsurf_value_mut(
                     &rec,
                     sem_idx,
                     &mut crate::rmapi_node::memory_os::KernelOs,
-                ) else {
-                    return Err(ST_INVALID_STATE);
-                };
-                cur = re_cur;
+                ) {
+                    Ok(re_cur) => cur = re_cur,
+                    Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                        // Keep the lowered threshold and retain the wait queued for retry.
+                        crate::ga10x_events::arm(g);
+                        return Ok(false);
+                    }
+                    Err(_) => {
+                        // Reconcile the threshold across remaining RMAPI & MemMapper waiters
+                        // before abandoning this wait so other waiters' thresholds are preserved
+                        // while our lowered threshold is not left stranded.
+                        reconcile_mem_mapper_semsurf_threshold(node, mm_idx, &rec, sem_idx);
+                        return Err(ST_INVALID_STATE);
+                    }
+                }
             }
             if cur >= wait_val {
-                node.classes.update_semsurf_threshold(
-                    &rec,
-                    sem_idx,
-                    &mut crate::rmapi_node::memory_os::KernelOs,
-                );
+                reconcile_mem_mapper_semsurf_threshold(node, mm_idx, &rec, sem_idx);
                 Ok(true)
             } else {
                 crate::ga10x_events::arm(g);
@@ -3693,13 +3758,18 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            if !node.classes.write_semsurf_value(
+            match node.classes.write_semsurf_value(
                 &rec,
                 sem_idx,
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
-                return Err(ST_INVALID_STATE);
+                Ok(()) => {}
+                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    crate::ga10x_events::arm(g);
+                    return Ok(false);
+                }
+                Err(_) => return Err(ST_INVALID_STATE),
             }
             crate::ga10x_events::arm(g);
             *signaled = true;
@@ -3724,7 +3794,7 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     while mem_mappers()[idx].q_head != 0 {
         let head_i = (mem_mappers()[idx].q_head - 1) as usize;
         let op = mm_pool()[head_i];
-        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled) {
+        match exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled) {
             Ok(true) => {
                 let _ = mm_pop(idx);
             }
@@ -3836,7 +3906,7 @@ fn handle_mem_mapper_ctrl(
             processed += 1;
             continue;
         }
-        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled_any) {
+        match exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled_any) {
             Ok(true) => {
                 processed += 1;
             }
