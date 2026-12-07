@@ -29,6 +29,7 @@ extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern void nv_rs_engine_confirm_pt_quiescence_after_reset(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -366,14 +367,21 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
+    if (!lost) {
         /* Wait for worker retirement before disabling PCI / entering D3hot:
          * modeset suspend and USERD VMA revocation have already occurred, so
          * entering D3hot with a live worker is unsafe and mid-teardown cannot
          * be rolled back without first retiring the worker. */
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        if (stop_err) {
+            dev_err(dev,
+                    "nvidia_rs: runtime engine teardown failed during PM suspend (%d)\n",
+                    stop_err);
+            return -EIO;
+        }
+    } else {
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -499,7 +507,15 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        if (stop_err) {
+            u32 dummy_flags = 0;
+            dev_err(dev,
+                    "nvidia_rs: runtime engine teardown failed during RTD3 suspend (%d)\n",
+                    stop_err);
+            (void)nv_rs_gpu_pm_runtime_resume(nv_rs_gpu_owner_state(owner), &dummy_flags);
+            return -EIO;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -601,9 +617,33 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     pci_set_master(pdev);
+    if (owner) {
+        void *gpu = nv_rs_gpu_owner_state(owner);
+        struct nv_rs_pci *lease;
+        u32 gpu_id;
+
+        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: runtime worker still active after AER slot reset; disconnecting device\n");
+            return PCI_ERS_RESULT_DISCONNECT;
+        }
+        if (gpu && nv_rs_gpu_pm_verify_alive(gpu) != 0) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed after AER slot reset\n");
+            return PCI_ERS_RESULT_DISCONNECT;
+        }
+        lease = nv_rs_gpu_owner_pci_get(owner);
+        if (lease) {
+            gpu_id = nv_rs_pci_gpu_id(lease);
+            nv_rs_pci_put(lease);
+            if (gpu_id != U32_MAX)
+                nv_rs_engine_confirm_pt_quiescence_after_reset(gpu_id);
+        }
+    }
     return PCI_ERS_RESULT_RECOVERED;
 }
 

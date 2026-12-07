@@ -71,7 +71,7 @@ void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, 
 void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 state_a, u32 state_b);
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);

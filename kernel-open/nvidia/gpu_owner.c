@@ -52,6 +52,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    int runtime_stop_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -634,6 +635,8 @@ static int runtime_kthread_fn(void *data)
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
         complete(&owner->runtime_ready);
+    } else {
+        WRITE_ONCE(owner->runtime_stop_error, err);
     }
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
@@ -848,6 +851,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    WRITE_ONCE(owner->runtime_stop_error, 0);
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -915,11 +919,15 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
 }
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
-                                              unsigned int timeout_ms, bool wait_forever)
+                                              unsigned int timeout_ms, bool wait_forever,
+                                              int *out_error)
 {
     bool retired = true;
+    int stop_err = 0;
     unsigned long deadline = 0;
 
+    if (out_error)
+        *out_error = 0;
     if (!owner)
         return true;
     if (wait_forever) {
@@ -975,22 +983,37 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                 put_task_struct(task);
                 WRITE_ONCE(owner->runtime_task, NULL);
             }
+            stop_err = READ_ONCE(owner->runtime_stop_error);
+            WRITE_ONCE(owner->runtime_stop_error, 0);
             owner->runtime_parked = false;
             smp_store_release(&owner->runtime_stopping, false);
         }
     }
     mutex_unlock(&owner->runtime_lock);
+    if (out_error)
+        *out_error = stop_err;
     return retired;
 }
 
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
-    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true);
+    int stop_err = 0;
+
+    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err);
+    return stop_err;
 }
 
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
+    int stop_err = 0;
+    bool retired = nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, &stop_err);
+
+    if (retired && stop_err && owner && owner->pci) {
+        dev_err(nv_rs_pci_device(owner->pci),
+                "nvidia_rs: runtime engine teardown failed during bounded stop (%d)\n",
+                stop_err);
+    }
+    return retired;
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)

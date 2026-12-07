@@ -1820,7 +1820,7 @@ pub(crate) unsafe fn activate_runtime(
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
-) {
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -1828,25 +1828,17 @@ pub(crate) unsafe fn activate_runtime(
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
         let clamped_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
             vram_usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
-        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-            facts.vram_total_bytes = clamped_vram;
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
-                last: video_last,
-            });
-        }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
             gpu_id,
             pci,
@@ -1855,7 +1847,15 @@ pub(crate) unsafe fn activate_runtime(
             clamped_vram,
             golden,
             &node.classes.channels,
-        );
+        )?;
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.vram_total_bytes = clamped_vram;
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                base: 0,
+                last: video_last,
+            });
+        }
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
@@ -1924,7 +1924,31 @@ pub(crate) unsafe fn activate_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
+        Ok(())
     }
+}
+
+/// Confirms page-table quiescence for `gpu_id` after a verified hardware reset
+/// (such as PCIe AER `.slot_reset`), releasing any latched quarantine on that GPU slot.
+///
+/// # Safety
+/// Must be called in sleepable process context without `nv_rs_rmapi_node_lock` held,
+/// and only after hardware reset has established that the GPU can no longer use its
+/// prior page tables.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).confirm_pt_quiescence_after_reset(gpu_id);
+        nv_rs_rmapi_node_unlock();
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
 }
 
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
