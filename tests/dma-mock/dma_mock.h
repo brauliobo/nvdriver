@@ -48,10 +48,58 @@ static u64 mock_address;
 static void *mock_last_cpu;
 static size_t mock_last_bytes;
 static struct nv_rs_pci *mock_pci;
-struct mock_dma_record { void *cpu; size_t bytes; dma_addr_t address; };
+struct mock_dma_record {
+    void *cpu;
+    size_t bytes;
+    dma_addr_t address;
+    struct device *dev;
+};
 static struct mock_dma_record mock_dma_records[256];
-static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address?mock_address:(0x100000+((u64)mock_alloc_calls<<16));mock_live_allocations++;for(unsigned i=0;i<256;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i!=255);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
-static inline void dma_free_coherent(struct device*d,size_t n,void*p,dma_addr_t a){(void)d;(void)n;(void)a;assert(mock_live_allocations);mock_live_allocations--;mock_free_calls++;for(unsigned i=0;i<256;i++){if(mock_dma_records[i].cpu==p){mock_dma_records[i].cpu=NULL;break;}assert(i!=255);}free(p);}
+static inline void *dma_alloc_coherent(struct device *dev, size_t bytes, dma_addr_t *addr, int flags)
+{
+    void *cpu;
+
+    (void)flags;
+    assert(!mock_require_op_allocation || mock_op_allocation_held);
+    mock_alloc_calls++;
+    if (mock_alloc_failure || mock_alloc_calls == mock_alloc_fail_at)
+        return NULL;
+    cpu = malloc(bytes);
+    if (!cpu)
+        return NULL;
+    mock_last_cpu = cpu;
+    mock_last_bytes = bytes;
+    memset(cpu, 0xab, bytes);
+    *addr = mock_address ? mock_address : (0x100000 + ((u64)mock_alloc_calls << 16));
+    mock_live_allocations++;
+    for (unsigned i = 0; i < 256; i++) {
+        if (!mock_dma_records[i].cpu) {
+            mock_dma_records[i] = (struct mock_dma_record){cpu, bytes, *addr, dev};
+            break;
+        }
+        assert(i != 255);
+    }
+    if (mock_remove_during_allocate)
+        mock_pci->removed = true;
+    return cpu;
+}
+static inline void dma_free_coherent(struct device *dev, size_t bytes, void *cpu, dma_addr_t addr)
+{
+    (void)bytes;
+    (void)addr;
+    assert(mock_live_allocations);
+    mock_live_allocations--;
+    mock_free_calls++;
+    for (unsigned i = 0; i < 256; i++) {
+        if (mock_dma_records[i].cpu == cpu) {
+            assert(mock_dma_records[i].dev == dev);
+            mock_dma_records[i].cpu = NULL;
+            break;
+        }
+        assert(i != 255);
+    }
+    free(cpu);
+}
 #define dma_wmb() do{atomic_thread_fence(memory_order_release);mock_device_barriers++;}while(0)
 static unsigned mock_full_barriers;
 static unsigned mock_leak_reports,mock_leak_reported_allocations;

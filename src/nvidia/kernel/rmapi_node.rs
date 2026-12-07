@@ -1941,9 +1941,8 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
-/// Queries whether `gpu_id` currently has confirmed engine quiescence (no active
-/// live engine slot, no latched PT/FECS quiescence quarantine, and no retained
-/// Pascal BAR1 binding awaiting restore).
+/// Queries whether `gpu_id` has no live engine, admitted legacy boot,
+/// teardown quarantine, or retained Pascal BAR1 binding awaiting restore.
 ///
 /// # Safety
 /// Must be called in sleepable process context without `nv_rs_rmapi_node_lock` held.
@@ -1959,6 +1958,7 @@ pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32) -> bool 
         let confirmed = !(&*ptr::addr_of!(LIVE_ENGINES)).has_unconfirmed_quiescence(gpu_id)
             && !crate::gsp_bringup::has_session_for(gpu_id)
             && !crate::gsp_bringup::has_teardown_unconfirmed(gpu_id)
+            && !crate::ga10x::is_ga10x(gpu_id)
             && !crate::ga10x::has_teardown_unconfirmed(gpu_id);
         nv_rs_rmapi_node_unlock();
         confirmed

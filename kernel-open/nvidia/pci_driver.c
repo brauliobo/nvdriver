@@ -385,12 +385,17 @@ static void nv_rs_pci_contain_reset_required_impl(struct pci_dev *pdev,
                                                   bool keep_modeset_pending)
 {
     struct nv_rs_pci *lease = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
+    u16 command;
+
     if (lease) {
         nv_rs_pci_set_reset_dma_blocked(lease, true);
         nv_rs_pci_put(lease);
     } else {
         pci_clear_master(pdev);
     }
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+        (command & PCI_COMMAND_MASTER))
+        dev_err(&pdev->dev, "nvidia_rs: could not verify Bus Master is disabled\n");
     if (keep_modeset_pending)
         nv_rs_gpu_pm_abort_resume_reset_required(gpu);
     else
@@ -619,51 +624,42 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err) {
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
             void *gpu = nv_rs_gpu_owner_state(owner);
+            u32 gpu_id = lease ? nv_rs_pci_gpu_id(lease) : U32_MAX;
             u32 resume_flags = 0;
             int resume_decision;
 
             dev_err(dev,
                     "nvidia_rs: runtime engine teardown failed during RTD3 suspend (%d)\n",
                     stop_err);
-            resume_decision = nv_rs_gpu_pm_runtime_resume(gpu, &resume_flags);
-            if (resume_decision == 1 &&
-                (resume_flags & NV_RS_PM_RESUME_RESTART_RUNTIME) &&
-                nv_rs_runtime_engines()) {
-                struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-                int start_err;
+            if (gpu_id != U32_MAX && nv_rs_engine_quiescence_confirmed(gpu_id) &&
+                !nv_rs_gpu_pm_is_reset_required(gpu)) {
+                resume_decision = nv_rs_gpu_pm_runtime_resume(gpu, &resume_flags);
+                if (resume_decision == 1 &&
+                    (resume_flags & NV_RS_PM_RESUME_RESTART_RUNTIME) &&
+                    nv_rs_runtime_engines()) {
+                    int start_err;
 
-                if (lease)
                     nv_rs_pci_pm_resume_enter(lease);
-                start_err = nv_rs_gpu_owner_runtime_start(owner);
-                if (lease) {
+                    start_err = nv_rs_gpu_owner_runtime_start(owner);
                     nv_rs_pci_pm_resume_leave(lease);
-                    nv_rs_pci_put(lease);
+                    if (!start_err && !nv_rs_gpu_pm_is_reset_required(gpu)) {
+                        nv_rs_gpu_pm_runtime_resume_finish(gpu);
+                        nv_rs_pci_put(lease);
+                        dev_warn(dev,
+                                 "nvidia_rs: RTD3 suspend teardown failed (%d) but runtime rollback succeeded; keeping GPU active in D0\n",
+                                 stop_err);
+                        return -EBUSY;
+                    }
+                    dev_err(dev,
+                            "nvidia_rs: runtime engine restart failed during RTD3 rollback (%d)\n",
+                            start_err);
                 }
-                if (!start_err && !nv_rs_gpu_pm_is_reset_required(gpu)) {
-                    /* Rollback cleanly restored the active runtime in D0
-                     * without latching reset-required; commit runtime resume
-                     * and return -EBUSY so Linux runtime PM treats this as a
-                     * retryable suspend refusal rather than latching
-                     * dev->power.runtime_error = -EIO. */
-                    nv_rs_gpu_pm_runtime_resume_finish(gpu);
-                    dev_warn(dev,
-                             "nvidia_rs: RTD3 suspend teardown failed (%d) but runtime rollback succeeded; keeping GPU active in D0\n",
-                             stop_err);
-                    return -EBUSY;
-                }
-                /* Runtime teardown already failed with stop_err, so leaving
-                 * rollback without an active runtime (or with reset-required)
-                 * leaves hardware state unconfirmed; contain DMA and latch
-                 * reset-required. */
-                dev_err(dev,
-                        "nvidia_rs: runtime engine restart failed during RTD3 rollback (%d); "
-                        "clearing Bus Master and marking GPU reset-required\n",
-                        start_err);
-                nv_rs_pci_contain_reset_required(pdev, owner, gpu);
-            } else {
-                nv_rs_pci_contain_reset_required(pdev, owner, gpu);
             }
+            if (lease)
+                nv_rs_pci_put(lease);
+            nv_rs_pci_contain_reset_required(pdev, owner, gpu);
             return -EIO;
         }
         nv_rs_pci_save_state_no_master(pdev);

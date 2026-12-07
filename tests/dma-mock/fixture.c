@@ -138,7 +138,9 @@ static void retire_quarantine_after_serial_matched_reprobe(void)
     CHECK(mock_live_allocations == 1);
     replacement.dsn = device.dsn;
     CHECK(nv_rs_dma_context_retire_after_reset(ctx, &replacement) == 0);
+    CHECK(device.refs == 1 && device.dma_users == 0);
     CHECK(device.dev.refs == 0 && mock_live_allocations == 0);
+    CHECK(replacement.refs == 0 && replacement.dev.refs == 0);
     device.dsn = 0;
 }
 int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();retire_quarantine_after_serial_matched_reprobe();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
