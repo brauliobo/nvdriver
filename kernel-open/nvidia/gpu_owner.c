@@ -1062,6 +1062,11 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     smp_store_release(&owner->aer_recovering, recovering);
 }
 
+bool nv_rs_gpu_owner_is_aer_recovering(struct nv_rs_gpu_owner *owner)
+{
+    return owner ? smp_load_acquire(&owner->aer_recovering) : false;
+}
+
 #define NV_RS_PBUS_BAR0_WINDOW_REG 0x1700ULL
 #define NV_RS_AER_RESET_CANARY_WIN 0x000000a5u
 

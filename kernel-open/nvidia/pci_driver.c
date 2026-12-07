@@ -438,8 +438,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
     pci_restore_state(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) {
-        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d); marking GPU reset-required\n",
+        dev_err(dev, "pci_enable_device_mem failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                 error);
+        pci_clear_master(pdev);
         nv_rs_gpu_pm_abort_reset_required(gpu);
         return -EIO;
     }
@@ -448,8 +449,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
-        dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d); marking GPU reset-required\n",
+        dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                 error);
+        pci_clear_master(pdev);
         nv_rs_gpu_pm_abort_reset_required(gpu);
         return -EIO;
     }
@@ -466,8 +468,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
         }
         if (error) {
             if (worker_started || !nv_rs_engine_quiescence_confirmed(gpu_id)) {
-                dev_err(dev, "runtime engine bring-up failed on PM resume (%d); marking GPU reset-required\n",
+                dev_err(dev, "runtime engine bring-up failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                         error);
+                pci_clear_master(pdev);
                 nv_rs_gpu_pm_abort_reset_required(gpu);
             } else {
                 dev_err(dev, "runtime engine worker start failed on PM resume before bring-up (%d); leaving GPU retryable\n",
@@ -596,6 +599,14 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    /* Prevent RTD3 runtime resume from enabling Bus Master or touching hardware
+     * during overlapping PCIe AER recovery on kernels without the AER runtime-PM
+     * backport. */
+    if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+        dev_warn(dev,
+                 "nvidia_rs: deferring RTD3 runtime resume while PCIe AER recovery is active\n");
+        return -EBUSY;
+    }
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_runtime_resume(gpu, &flags);
     if (decision < 0)
@@ -606,16 +617,24 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         error = pci_enable_device_mem(pdev);
         if (error) {
             dev_err(dev,
-                    "pci_enable_device_mem failed on RTD3 runtime resume (%d); marking GPU reset-required\n",
+                    "pci_enable_device_mem failed on RTD3 runtime resume (%d); clearing Bus Master and marking GPU reset-required\n",
                     error);
+            pci_clear_master(pdev);
             nv_rs_gpu_pm_abort_reset_required(gpu);
             return -EIO;
         }
         nv_rs_pci_save_state_no_master(pdev);
+        if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+            dev_warn(dev,
+                     "nvidia_rs: PCIe AER recovery became active during RTD3 runtime resume; keeping Bus Master disabled\n");
+            pci_clear_master(pdev);
+            return -EBUSY;
+        }
         pci_set_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             dev_err(dev,
-                    "GPU BAR0 PMC_BOOT_0 verification failed on RTD3 runtime resume; marking GPU reset-required\n");
+                    "GPU BAR0 PMC_BOOT_0 verification failed on RTD3 runtime resume; clearing Bus Master and marking GPU reset-required\n");
+            pci_clear_master(pdev);
             nv_rs_gpu_pm_abort_reset_required(gpu);
             return -EIO;
         }
@@ -634,10 +653,15 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 if (worker_started || gpu_id == U32_MAX ||
                     !nv_rs_engine_quiescence_confirmed(gpu_id)) {
                     dev_err(dev,
-                            "runtime engine bring-up failed on RTD3 runtime resume (%d); marking GPU reset-required\n",
+                            "runtime engine bring-up failed on RTD3 runtime resume (%d); clearing Bus Master and marking GPU reset-required\n",
                             error);
+                    pci_clear_master(pdev);
                     nv_rs_gpu_pm_abort_reset_required(gpu);
                     return -EIO;
+                }
+                if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+                    pci_clear_master(pdev);
+                    return -EBUSY;
                 }
                 /* PCI is back in D0, BAR0 is alive, and no runtime worker touched
                  * hardware. Return 0 so Linux runtime PM does not latch
@@ -650,6 +674,10 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                          error);
                 return 0;
             }
+        }
+        if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+            pci_clear_master(pdev);
+            return -EBUSY;
         }
     }
     return 0;
