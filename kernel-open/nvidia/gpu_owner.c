@@ -22,6 +22,8 @@
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
+extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -816,8 +818,9 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
-     * between Linux PM runtime and runtime_lock). Inside a PM resume callback
-     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference. */
+     * between Linux PM runtime and runtime_lock). Only the active PM resume
+     * task (and the runtime kthread it spawns) takes the non-blocking bypass;
+     * concurrent callers block in Linux PM core until resume finishes. */
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
@@ -833,6 +836,18 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
         return err;
+    }
+    /* Defense-in-depth: never spawn a runtime worker if PCI was rolled back
+     * out of D0 / disabled, or if a non-resume caller raced with a suspended
+     * PmState (e.g., failed resume that refused D3hot). */
+    if (nv_rs_pci_is_suspended(pci) ||
+        (!nv_rs_pci_is_pm_resume_caller(pci) &&
+         (nv_rs_gpu_pm_is_suspended(owner->gpu) ||
+          nv_rs_gpu_pm_is_runtime_suspended(owner->gpu)))) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EIO;
     }
     if (!nv_rs_gpu_owner_runtime_reclaim_locked(owner)) {
         mutex_unlock(&owner->runtime_lock);
@@ -892,6 +907,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     mutex_lock(&runtime_owner_lock);
     WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
     mutex_unlock(&runtime_owner_lock);
+    if (nv_rs_pci_is_pm_resuming_current(pci))
+        nv_rs_pci_pm_resume_set_rt_task(pci, task);
     WRITE_ONCE(owner->runtime_task, task);
     wake_up_process(task);
     wait_for_completion(&owner->runtime_ready);
@@ -904,6 +921,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
+    if (nv_rs_pci_is_pm_resuming_current(pci))
+        nv_rs_pci_pm_resume_set_rt_task(pci, NULL);
     atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
     nv_rs_pci_power_put(pci);

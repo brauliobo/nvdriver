@@ -6,6 +6,7 @@
 #endif
 struct pci_dev;
 struct device;
+struct task_struct;
 struct nv_rs_pci;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
@@ -15,6 +16,7 @@ void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
@@ -24,6 +26,9 @@ int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *pci, struct task_struct *task);
 void nv_rs_pci_pm_runtime_err_schedule(struct nv_rs_pci *pci,
                                        bool (*can_retry)(struct pci_dev *pdev));
 void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *pci);

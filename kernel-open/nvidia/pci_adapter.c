@@ -151,7 +151,8 @@ struct nv_rs_pci {
     unsigned int dma_users;
     bool dma_widen_warned;
 #ifndef NV_RS_PCI_HOST_FIXTURE
-    atomic_t pm_resuming;
+    struct task_struct *pm_resuming_task;
+    struct task_struct *pm_resuming_rt_task;
 #ifdef CONFIG_PM
     struct work_struct pm_runtime_err_work;
     struct mutex pm_runtime_err_lock;
@@ -229,16 +230,48 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     return 0;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
+bool nv_rs_pci_is_suspended(struct nv_rs_pci *p)
+{
+    if (nv_rs_pci_is_removed(p))
+        return true;
+    return READ_ONCE(p->pdev->current_state) != PCI_D0 ||
+           !pci_is_enabled(p->pdev);
+}
+
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
 {
-    if (p)
-        atomic_inc(&p->pm_resuming);
+    if (!p)
+        return;
+    smp_store_release(&p->pm_resuming_rt_task, NULL);
+    smp_store_release(&p->pm_resuming_task, current);
 }
 
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
 {
-    if (p)
-        atomic_dec(&p->pm_resuming);
+    if (!p)
+        return;
+    smp_store_release(&p->pm_resuming_rt_task, NULL);
+    smp_store_release(&p->pm_resuming_task, NULL);
+}
+
+bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *p)
+{
+    return p && smp_load_acquire(&p->pm_resuming_task) == current;
+}
+
+bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *p)
+{
+    if (!p)
+        return false;
+    return smp_load_acquire(&p->pm_resuming_task) == current ||
+           smp_load_acquire(&p->pm_resuming_rt_task) == current;
+}
+
+void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *p, struct task_struct *task)
+{
+    if (!p)
+        return;
+    smp_store_release(&p->pm_resuming_rt_task, task);
 }
 
 #ifdef CONFIG_PM
@@ -264,13 +297,14 @@ static void nv_rs_pci_pm_runtime_err_work_fn(struct work_struct *work)
             break;
         /* Wait until nv_rs_pmops_runtime_resume() has returned and the PM core
          * has recorded dev->power.runtime_error, then clear runtime_error while
-         * keeping RPM_SUSPENDED and D3hot so the next runtime resume retries. */
+         * keeping RPM_SUSPENDED so the next runtime resume retries — even if the
+         * device refused D3hot and remained in D0 with Bus Master cleared and
+         * PCI disabled. */
         pm_runtime_disable(dev);
         can_retry = READ_ONCE(p->pm_runtime_err_can_retry);
         if (!atomic_read(&p->pm_runtime_err_stopping) &&
             !nv_rs_pci_is_removed(p) &&
-            (!can_retry || can_retry(p->pdev)) &&
-            READ_ONCE(p->pdev->current_state) != PCI_D0) {
+            (!can_retry || can_retry(p->pdev))) {
             int err = pm_runtime_set_suspended(dev);
             if (err)
                 dev_warn(dev,
@@ -338,10 +372,10 @@ void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
 
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
- * may sleep, so it runs outside the BAR-access mutex. When called from the
- * runtime kthread spawned synchronously inside a PM/RTD3 resume callback
- * (`pm_resuming > 0`), take a non-blocking refcount so `pm_runtime_resume_and_get`
- * cannot deadlock waiting for the in-progress `RPM_RESUMING` callback. */
+ * may sleep, so it runs outside the BAR-access mutex. Only the active PM/RTD3
+ * resume task (or the runtime kthread it synchronously spawns while waiting on
+ * `runtime_ready`) may take the non-blocking refcount bypass; every concurrent
+ * caller waits in `pm_runtime_resume_and_get()` until resume finishes. */
 int nv_rs_pci_power_get(struct nv_rs_pci *p)
 {
     struct device *dev;
@@ -350,7 +384,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
     dev = &p->pdev->dev;
-    if (atomic_read(&p->pm_resuming) == 0) {
+    if (!nv_rs_pci_is_pm_resume_caller(p)) {
 #ifdef CONFIG_PM
         bool retried = false;
 
@@ -397,7 +431,7 @@ retry_power_get:
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (READ_ONCE(p->pdev->current_state) != PCI_D0)
+    else if (READ_ONCE(p->pdev->current_state) != PCI_D0 || !pci_is_enabled(p->pdev))
         error = -EIO;
     mutex_unlock(&p->access);
 

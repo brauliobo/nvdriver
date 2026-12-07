@@ -1028,6 +1028,12 @@ struct LiveGspSession {
     /// or SEC2 teardown fails to confirm Falcon quiescence and WPR2 clear.
     /// Forces fail-closed RPC rejection and DMA/slot retention.
     hs_unquiesced: bool,
+    /// `true` when teardown observed `NV_PFB_PRI_MMU_WPR2_ADDR_HI[31:4] != 0`
+    /// (WPR2 still active after Falcon reset / unload attempt). Because PM resume
+    /// retained-DMA retry forbids PCI Bus Master (required for SEC2 `BooterUnload`),
+    /// PM retry can never clear WPR2, so PM classifies this slot as
+    /// `PmQuarantineState::PermanentDmaQuarantined` rather than `RetryableNativeRetained`.
+    wpr2_active: bool,
     /// `true` while PCI bus mastering was enabled for this session (or re-enabled during
     /// fallback teardown) and a subsequent `nv_rs_pci_bus_master(pci, false)` has not yet
     /// succeeded, allowing later teardowns to retry ONLY bus-master disable even while
@@ -1129,6 +1135,7 @@ impl LiveGspSession {
             boot_sig_dma: None,
             dma_retained: false,
             hs_unquiesced: false,
+            wpr2_active: false,
             pci_bus_master_disable_pending: false,
             booter_unload_params: None,
             has_static_info: false,
@@ -1279,22 +1286,33 @@ impl LiveGspSession {
         }
     }
 
-    /// Retries compensating `FREE` on any `pending_cleanup` access-bits owner entries,
-    /// reclaiming every slot whose `FREE` confirms `NvStatus::OK` or
-    /// `NV_ERR_OBJECT_NOT_FOUND` (`0x57`). Stops early if the session becomes unquiesced
-    /// or an RPC times out (`0x65`), advancing `access_bits_drain_cursor` past the
-    /// attempted entry so later entries make progress on the next drain.
+    /// Maximum number of `pending_cleanup` access-bits entries attempted per foreground
+    /// alloc/free drain so slow GSP-RM `FREE` replies cannot hold `NodeLockGuard` and
+    /// `GspSessionsGuard` across all 32 slots in a single call.
+    #[cfg(not(nv_rs_edu_guest))]
+    const ACCESS_BITS_DRAIN_MAX_ATTEMPTS: usize = 4;
+
+    /// Retries compensating `FREE` on up to `max_attempts` `pending_cleanup` access-bits
+    /// owner entries, reclaiming every slot whose `FREE` confirms `NvStatus::OK` or
+    /// `NV_ERR_OBJECT_NOT_FOUND` (`0x57`). Advances `access_bits_drain_cursor` past every
+    /// attempted entry for round-robin progress across all 32 slots, and stops early if
+    /// `attempts >= max_attempts`, the session becomes unquiesced, or an RPC times out (`0x65`).
     #[cfg(not(nv_rs_edu_guest))]
     fn drain_pending_access_bits_cleanup<C>(
         &mut self,
         ctx: &mut C,
+        max_attempts: usize,
         mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
     ) -> usize {
+        if max_attempts == 0 {
+            return 0;
+        }
         let mut reclaimed = 0usize;
+        let mut attempts = 0usize;
         let len = self.access_bits_owners.len();
         let start = (self.access_bits_drain_cursor as usize) % len;
         for step in 0..len {
-            if self.hs_unquiesced {
+            if self.hs_unquiesced || attempts >= max_attempts {
                 break;
             }
             let idx = (start + step) % len;
@@ -1302,6 +1320,7 @@ impl LiveGspSession {
             if owner.is_empty() || !owner.pending_cleanup {
                 continue;
             }
+            attempts += 1;
             let next_cursor = ((idx + 1) % len) as u8;
             match free_fn(self, ctx, owner.client, owner.handle) {
                 Ok(status) if status == NvStatus::OK || status == NvStatus(0x57) => {
@@ -1353,7 +1372,11 @@ impl LiveGspSession {
             NvStatus::OK
         };
         if !self.hs_unquiesced {
-            self.drain_pending_access_bits_cleanup(ctx, &mut free_fn);
+            self.drain_pending_access_bits_cleanup(
+                ctx,
+                Self::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+                &mut free_fn,
+            );
         }
         result
     }
@@ -1374,7 +1397,11 @@ impl LiveGspSession {
         if handle == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        self.drain_pending_access_bits_cleanup(ctx, &mut free_fn);
+        self.drain_pending_access_bits_cleanup(
+            ctx,
+            Self::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            &mut free_fn,
+        );
         if self.hs_unquiesced {
             return Err(NvStatus(0x40));
         }
@@ -1537,9 +1564,11 @@ impl LiveGspSession {
             Ok(v) => v >> 4,
             Err(_) => u32::MAX,
         };
+        let wpr2_active = matches!(wpr2_hi_read, Ok(v) if (v >> 4) != 0);
         FallbackTeardownOutcome {
             confirmed: confirmed && !hs_unquiesced,
             hs_unquiesced,
+            wpr2_active,
             whi_log,
             unload_log,
         }
@@ -1729,6 +1758,7 @@ impl LiveGspSession {
                                 }
                             };
                             let wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+                            self.wpr2_active = matches!(wpr2_hi_read, Ok(v) if (v >> 4) != 0);
                             let whi_log = match wpr2_hi_read {
                                 Ok(v) => v >> 4,
                                 Err(_) => u32::MAX,
@@ -1794,6 +1824,7 @@ impl LiveGspSession {
                 if outcome.hs_unquiesced {
                     this.hs_unquiesced = true;
                 }
+                this.wpr2_active = outcome.wpr2_active;
                 if let Some((mb0, mb1)) = outcome.unload_log {
                     unsafe { gsp_log(pci, 91, mb0, mb1) };
                 }
@@ -1892,6 +1923,7 @@ impl LiveGspSession {
             drop(self.fw_radix3.take());
             self.dma_retained = false;
             self.hs_unquiesced = false;
+            self.wpr2_active = false;
             self.pci_bus_master_disable_pending = false;
             self.sysmem_flush_programmed = false;
             self.booter_unload_params = None;
@@ -1946,6 +1978,7 @@ impl LiveGspSession {
 struct FallbackTeardownOutcome {
     confirmed: bool,
     hs_unquiesced: bool,
+    wpr2_active: bool,
     whi_log: u32,
     unload_log: Option<(u32, u32)>,
 }
@@ -2027,21 +2060,26 @@ impl GspSessionPool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
 
-    /// Returns `(has_hs_unquiesced, has_dma_retained)` across native session slots for `gpu_id`.
+    /// Returns `(has_permanent_native_quarantine, has_retryable_native_retained)` across
+    /// native session slots for `gpu_id`.
+    ///
+    /// A retained native slot with `wpr2_active` still set requires Bus-Master-enabled SEC2
+    /// `BooterUnload` to clear WPR2, which PM resume retry (with Bus Master disabled) can
+    /// never perform; classify it as permanent rather than retryable so PM never enters
+    /// futile retry loops.
     fn native_quarantine_flags(&self, gpu_id: u32) -> (bool, bool) {
-        let mut hs_unquiesced = false;
-        let mut dma_retained = false;
+        let mut permanent = false;
+        let mut retryable_retained = false;
         for s in self.sessions.iter() {
             if s.gpu_id == gpu_id {
-                if s.hs_unquiesced {
-                    hs_unquiesced = true;
-                }
-                if s.dma_retained {
-                    dma_retained = true;
+                if s.hs_unquiesced || (s.dma_retained && s.wpr2_active) {
+                    permanent = true;
+                } else if s.dma_retained {
+                    retryable_retained = true;
                 }
             }
         }
-        (hs_unquiesced, dma_retained)
+        (permanent, retryable_retained)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2614,13 +2652,15 @@ pub fn gpu_has_dma_retained(gpu_id: u32) -> bool {
 ///   (`dma_leaked == false`, Falcon DMA already quiesced and released) — allow normal PM
 ///   resume so GA10x boot can retry HBM baseline restoration on the same verified device.
 /// - `1` (`RetryableNativeRetained`): one or more native sessions have
-///   `dma_retained && !hs_unquiesced` and NO permanent DMA quarantine exists — PM resume
-///   must restore BAR0 MMIO with PCI Bus Master kept disabled, retry retained cleanup via
-///   [`nv_rs_gpu_pm_retry_retained_cleanup`], and enable bus mastering only if cleanup
-///   clears quarantine.
-/// - `2` (`PermanentDmaQuarantined`): native `hs_unquiesced` OR GA10x `QUARANTINED` with
-///   `dma_leaked == true` — hard refusal (`-EIO`) before D0 / `pci_enable_device_mem` /
-///   `pci_set_master`.
+///   `dma_retained && !hs_unquiesced && !wpr2_active` (WPR2 already cleared; only
+///   Bus-Master-disabled MMIO cleanup such as clearing `sysmem_flush_programmed` remains)
+///   and NO permanent DMA quarantine exists — PM resume must restore BAR0 MMIO with PCI Bus
+///   Master kept disabled, retry retained cleanup via [`nv_rs_gpu_pm_retry_retained_cleanup`],
+///   and enable bus mastering only if cleanup clears quarantine.
+/// - `2` (`PermanentDmaQuarantined`): native `hs_unquiesced`, native `dma_retained &&
+///   wpr2_active` (clearing WPR2 requires Bus-Master-enabled `BooterUnload`, which PM retry
+///   cannot perform), OR GA10x `QUARANTINED` with `dma_leaked == true` — hard refusal
+///   (`-EIO`) before D0 / `pci_enable_device_mem` / `pci_set_master`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PmQuarantineState {
@@ -2631,13 +2671,13 @@ pub(crate) enum PmQuarantineState {
 
 #[inline]
 const fn classify_pm_quarantine_state(
-    native_hs_unquiesced: bool,
-    native_dma_retained: bool,
+    native_permanent: bool,
+    native_retryable_retained: bool,
     ga10x_dma_leaked: bool,
 ) -> PmQuarantineState {
-    if native_hs_unquiesced || ga10x_dma_leaked {
+    if native_permanent || ga10x_dma_leaked {
         PmQuarantineState::PermanentDmaQuarantined
-    } else if native_dma_retained {
+    } else if native_retryable_retained {
         PmQuarantineState::RetryableNativeRetained
     } else {
         PmQuarantineState::None
@@ -2645,7 +2685,7 @@ const fn classify_pm_quarantine_state(
 }
 
 pub(crate) fn pm_quarantine_state(gpu_id: u32) -> PmQuarantineState {
-    let (native_hs_unquiesced, native_dma_retained) = {
+    let (native_permanent, native_retryable_retained) = {
         let _guard = GspSessionsGuard::acquire();
         unsafe { (*ptr::addr_of!(GSP_SESSIONS)).native_quarantine_flags(gpu_id) }
     };
@@ -2653,13 +2693,18 @@ pub(crate) fn pm_quarantine_state(gpu_id: u32) -> PmQuarantineState {
     let ga10x_dma_leaked = crate::ga10x::has_dma_quarantined_slot_for(gpu_id);
     #[cfg(nv_rs_edu_guest)]
     let ga10x_dma_leaked = false;
-    classify_pm_quarantine_state(native_hs_unquiesced, native_dma_retained, ga10x_dma_leaked)
+    classify_pm_quarantine_state(
+        native_permanent,
+        native_retryable_retained,
+        ga10x_dma_leaked,
+    )
 }
 
 /// Returns the PM quarantine classification for `gpu_id`:
 /// `0` = none (or HBM-only GA10x quarantine with DMA already quiesced),
-/// `1` = retryable native `dma_retained && !hs_unquiesced`,
-/// `2` = permanent DMA quarantine (`hs_unquiesced` or GA10x `dma_leaked`).
+/// `1` = retryable native `dma_retained && !hs_unquiesced && !wpr2_active`,
+/// `2` = permanent DMA quarantine (`hs_unquiesced`, `dma_retained && wpr2_active`,
+///       or GA10x `dma_leaked`).
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
@@ -2684,7 +2729,7 @@ fn retry_retained_native_cleanup_locked(gpu_id: u32) -> Result<(), i32> {
         if session.gpu_id != gpu_id {
             continue;
         }
-        if session.hs_unquiesced {
+        if session.hs_unquiesced || (session.dma_retained && session.wpr2_active) {
             still_quarantined = true;
             continue;
         }
@@ -9163,8 +9208,10 @@ mod tests {
             assert_eq!(res, Err(NvStatus(0x1a)));
         }
 
-        // 2. Once compensating FREE starts returning OK, a subsequent alloc drains all 32
-        //    pending_cleanup slots and succeeds with the new allocation.
+        // 2. Once compensating FREE starts returning OK, a foreground alloc drains at most
+        //    ACCESS_BITS_DRAIN_MAX_ATTEMPTS (4) pending_cleanup slots (bounding lock hold
+        //    time) and immediately succeeds with the new allocation; subsequent bounded
+        //    drains clear the remaining 28 pending entries round-robin.
         free_succeeds = true;
         free_calls = 0;
         {
@@ -9186,7 +9233,10 @@ mod tests {
             );
             assert_eq!(res, Ok(()));
         }
-        assert_eq!(free_calls, 32);
+        assert_eq!(
+            free_calls,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS as u32
+        );
         assert_eq!(
             session
                 .access_bits_owners
@@ -9201,10 +9251,37 @@ mod tests {
                 .iter()
                 .filter(|o| o.pending_cleanup)
                 .count(),
+            32 - LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS
+        );
+        assert!(session
+            .access_bits_owners
+            .iter()
+            .any(|o| o.is_live() && o.handle == 0xab00_00ff));
+        // Finish draining the remaining 28 pending entries in bounded batches of 4.
+        let mut total_reclaimed = LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS;
+        for _ in 0..7 {
+            let mut ctx = (&mut free_succeeds, &mut free_calls);
+            let reclaimed = session.drain_pending_access_bits_cleanup(
+                &mut ctx,
+                LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+                |_, (_, calls), _, _| {
+                    **calls += 1;
+                    Ok(NvStatus::OK)
+                },
+            );
+            assert_eq!(reclaimed, LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS);
+            total_reclaimed += reclaimed;
+        }
+        assert_eq!(total_reclaimed, 32);
+        assert_eq!(free_calls, 32);
+        assert_eq!(
+            session
+                .access_bits_owners
+                .iter()
+                .filter(|o| o.pending_cleanup)
+                .count(),
             0
         );
-        assert_eq!(session.access_bits_owners[0].handle, 0xab00_00ff);
-        assert!(session.access_bits_owners[0].is_live());
 
         // 3. When retry FREE still fails, pending_cleanup entries remain retained and are
         //    cleaned up by client removal (`remove_client_subdevices`) and session teardown
@@ -9328,14 +9405,18 @@ mod tests {
 
         // First drain starts at 0, stops on timeout at 0 (one-timeout limit), advances cursor to 1.
         let mut attempted: std::vec::Vec<u32> = std::vec::Vec::new();
-        let reclaimed_1 = session.drain_pending_access_bits_cleanup(&mut attempted, |_, log, _, h| {
-            log.push(h);
-            if h == 0xab00_1000 {
-                Err((NvStatus(0x65), true))
-            } else {
-                Ok(NvStatus::OK)
-            }
-        });
+        let reclaimed_1 = session.drain_pending_access_bits_cleanup(
+            &mut attempted,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            |_, log, _, h| {
+                log.push(h);
+                if h == 0xab00_1000 {
+                    Err((NvStatus(0x65), true))
+                } else {
+                    Ok(NvStatus::OK)
+                }
+            },
+        );
         assert_eq!(reclaimed_1, 0);
         assert_eq!(attempted, [0xab00_1000]);
         assert_eq!(session.access_bits_drain_cursor, 1);
@@ -9344,14 +9425,18 @@ mod tests {
 
         // Second drain starts at cursor 1, reclaims 1 and 31, wraps to 0, stops on timeout at 0.
         attempted.clear();
-        let reclaimed_2 = session.drain_pending_access_bits_cleanup(&mut attempted, |_, log, _, h| {
-            log.push(h);
-            if h == 0xab00_1000 {
-                Err((NvStatus(0x65), true))
-            } else {
-                Ok(NvStatus::OK)
-            }
-        });
+        let reclaimed_2 = session.drain_pending_access_bits_cleanup(
+            &mut attempted,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            |_, log, _, h| {
+                log.push(h);
+                if h == 0xab00_1000 {
+                    Err((NvStatus(0x65), true))
+                } else {
+                    Ok(NvStatus::OK)
+                }
+            },
+        );
         assert_eq!(reclaimed_2, 2);
         assert_eq!(attempted, [0xab00_1001, 0xab00_1031, 0xab00_1000]);
         assert_eq!(session.access_bits_drain_cursor, 1);
@@ -9439,19 +9524,92 @@ mod tests {
         };
 
         let mut dummy = ();
-        let reclaimed = session.drain_pending_access_bits_cleanup(&mut dummy, |_, _, _, h| {
-            match h {
+        let reclaimed = session.drain_pending_access_bits_cleanup(
+            &mut dummy,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            |_, _, _, h| match h {
                 0xab00_3000 => Ok(NvStatus(0x57)), // NV_ERR_OBJECT_NOT_FOUND
                 0xab00_3001 => Ok(NvStatus::OK),
                 0xab00_3002 => Ok(NvStatus(0x40)), // NV_ERR_INVALID_STATE -> stay pending
                 _ => Err((NvStatus(0x25), true)),  // transport error -> stay pending
-            }
-        });
+            },
+        );
         assert_eq!(reclaimed, 2);
         assert!(session.access_bits_owners[0].is_empty());
         assert!(session.access_bits_owners[1].is_empty());
         assert!(session.access_bits_owners[2].pending_cleanup);
         assert!(session.access_bits_owners[3].pending_cleanup);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_drain_bounds_foreground_attempts_and_wraps_round_robin() {
+        const CLIENT: u32 = 0xc1d0_2501;
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+
+        // Place 10 pending entries straddling the end/start of the 32-slot table
+        // (slots 28, 29, 30, 31, 0, 1, 2, 3, 4, 5) and start the cursor at 29.
+        let slots = [28usize, 29, 30, 31, 0, 1, 2, 3, 4, 5];
+        for &idx in &slots {
+            session.access_bits_owners[idx] = AccessBitsOwner {
+                handle: 0xab00_5000 + idx as u32,
+                client: CLIENT,
+                pending_cleanup: true,
+            };
+        }
+        session.access_bits_drain_cursor = 29;
+
+        // Foreground free of an absent handle triggers one bounded drain (at most 4 attempts):
+        // visits 29, 30, 31, wraps to 0 -> cursor advances to 1.
+        let mut attempted: std::vec::Vec<u32> = std::vec::Vec::new();
+        let st = session.free_access_bits_owner(0xab00_9999, &mut attempted, |_, log, _, h| {
+            log.push(h);
+            Ok(NvStatus::OK)
+        });
+        assert_eq!(st, NvStatus::OK);
+        assert_eq!(
+            attempted,
+            [0xab00_5000 + 29, 0xab00_5000 + 30, 0xab00_5000 + 31, 0xab00_5000]
+        );
+        assert_eq!(session.access_bits_drain_cursor, 1);
+
+        // Next bounded drain starts at cursor 1, attempts 1, 2, 3, 4 -> cursor advances to 5.
+        attempted.clear();
+        let reclaimed_2 = session.drain_pending_access_bits_cleanup(
+            &mut attempted,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            |_, log, _, h| {
+                log.push(h);
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(reclaimed_2, 4);
+        assert_eq!(
+            attempted,
+            [
+                0xab00_5000 + 1,
+                0xab00_5000 + 2,
+                0xab00_5000 + 3,
+                0xab00_5000 + 4,
+            ]
+        );
+        assert_eq!(session.access_bits_drain_cursor, 5);
+
+        // Final bounded drain starts at cursor 5, reclaims remaining 5 and 28 -> cursor advances to 29.
+        attempted.clear();
+        let reclaimed_3 = session.drain_pending_access_bits_cleanup(
+            &mut attempted,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            |_, log, _, h| {
+                log.push(h);
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(reclaimed_3, 2);
+        assert_eq!(attempted, [0xab00_5000 + 5, 0xab00_5000 + 28]);
+        assert_eq!(session.access_bits_drain_cursor, 29);
+        assert!(session.access_bits_owners.iter().all(AccessBitsOwner::is_empty));
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -9546,7 +9704,9 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_A), PmQuarantineState::None as u32);
         assert!(!gpu_has_dma_retained(GPU_A));
 
-        // 3b. PM resume recovery fails closed (`-5`) when `sysmem_flush_programmed` still cannot
+        // 3b. Flush-only retained native session (`dma_retained && !hs_unquiesced && !wpr2_active`
+        //     with `sysmem_flush_programmed == true`) -> RetryableNativeRetained (1).
+        //     PM resume recovery fails closed (`-5`) when `sysmem_flush_programmed` still cannot
         //     be cleared (`pci == null`), keeping RetryableNativeRetained state intact.
         {
             let _guard = GspSessionsGuard::acquire();
@@ -9556,6 +9716,7 @@ mod tests {
             s.gpu_id = GPU_A;
             s.dma_retained = true;
             s.sysmem_flush_programmed = true;
+            s.wpr2_active = false;
         }
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(GPU_A),
@@ -9566,6 +9727,71 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(GPU_A),
             PmQuarantineState::RetryableNativeRetained as u32
         );
+
+        // 3c. WPR2-active retained native session (`dma_retained && !hs_unquiesced && wpr2_active`)
+        //     -> PermanentDmaQuarantined (2), NOT RetryableNativeRetained, because PM retry forbids
+        //     PCI Bus Master and therefore can never run SEC2 BooterUnload to clear WPR2.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.gpu_id = GPU_A;
+            s.dma_retained = true;
+            s.hs_unquiesced = false;
+            s.wpr2_active = true;
+        }
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::PermanentDmaQuarantined as u32
+        );
+        assert!(nv_rs_gpu_has_quarantined_session(GPU_A));
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), -5);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_B), PmQuarantineState::None as u32);
+
+        // 3d. Fallback engine teardown reports `wpr2_active == true` when Falcon resets succeed
+        //     but `NV_PFB_PRI_MMU_WPR2_ADDR_HI[31:4] != 0` and Bus Master is disallowed for PM retry,
+        //     and `wpr2_active == false` when WPR2 is cleared.
+        {
+            struct MockWpr2Regs {
+                wpr2_hi: u32,
+            }
+            impl RegisterIo for MockWpr2Regs {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI {
+                        Ok(self.wpr2_hi)
+                    } else {
+                        Ok(0)
+                    }
+                }
+                fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+            }
+            let mut active_wpr2 = MockWpr2Regs { wpr2_hi: 0x1234_0010 };
+            let out_active = LiveGspSession::run_fallback_engine_teardown(
+                &mut active_wpr2,
+                None,
+                || false,
+                |_| Ok(()),
+                |_| {},
+            );
+            assert!(!out_active.confirmed);
+            assert!(!out_active.hs_unquiesced);
+            assert!(out_active.wpr2_active);
+
+            let mut cleared_wpr2 = MockWpr2Regs { wpr2_hi: 0 };
+            let out_clear = LiveGspSession::run_fallback_engine_teardown(
+                &mut cleared_wpr2,
+                None,
+                || false,
+                |_| Ok(()),
+                |_| {},
+            );
+            assert!(out_clear.confirmed);
+            assert!(!out_clear.hs_unquiesced);
+            assert!(!out_clear.wpr2_active);
+        }
 
         // 4. Native `hs_unquiesced` (even without `dma_retained`) -> PermanentDmaQuarantined (2),
         //    and retry helper refuses with `-5`.
