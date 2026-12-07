@@ -2531,10 +2531,11 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     new_pde3: u64,
     vidmem: bool,
     channel_insts: &[u64],
-) {
+) -> nv_rs_abi::NvStatus {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts);
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_set_page_directory(old_pde3, new_pde3, vidmem, channel_insts),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
 }
@@ -2546,7 +2547,8 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _new_pde3: u64,
     _vidmem: bool,
     _channel_insts: &[u64],
-) {
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
 }
 
 #[cfg(not(nv_rs_edu_guest))]
