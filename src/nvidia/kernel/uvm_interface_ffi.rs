@@ -11,6 +11,8 @@
 //! directly to these entry points.
 
 use core::{ptr, slice};
+#[cfg(not(nv_rs_edu_guest))]
+use core::sync::atomic::{AtomicBool, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
 use nv_rs_core::uvm::interface_abi::{
@@ -35,6 +37,8 @@ unsafe extern "C" {
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
     nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
+#[cfg(not(nv_rs_edu_guest))]
+static HAS_PENDING_FB_FREES: AtomicBool = AtomicBool::new(false);
 static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
 static mut UVM_INST_SCRATCH: [u64; UVM_INST_SCRATCH_LEN] = [0; UVM_INST_SCRATCH_LEN];
 static mut UVM_VAS_SCRATCH: [(u32, u64, u64); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES] =
@@ -73,6 +77,36 @@ impl Drop for LockGuard {
 #[inline(always)]
 unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_fb_frees(iface: &mut UvmInterfaceRegistry) {
+    if HAS_PENDING_FB_FREES.load(Ordering::Relaxed) {
+        crate::rmapi_node::with_uvm_fb_backing(|engines| {
+            let pending = iface.reclaim_pending_fb_frees(|gpu, range| engines.uvm_fb_backing_in_use(gpu, range));
+            HAS_PENDING_FB_FREES.store(pending, Ordering::Relaxed);
+        });
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+pub(crate) fn notify_fb_retirement() {
+    unsafe extern "C" {
+        fn nv_rs_uvm_queue_fb_reclaim();
+    }
+    if HAS_PENDING_FB_FREES.load(Ordering::Relaxed) {
+        unsafe { nv_rs_uvm_queue_fb_reclaim() };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_reclaim_fb_frees() {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        reclaim_fb_frees(iface_mut());
+    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -466,7 +500,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().memory_alloc_fb(va_space, length, &mut *alloc_info) {
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        reclaim_fb_frees(iface);
+        match iface.memory_alloc_fb(va_space, length, &mut *alloc_info) {
             Ok(va) => {
                 *gpu_va_out = va;
                 NvStatus::OK.0
@@ -528,18 +565,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64) {
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some((gpu_id, phys)) = iface.fb_memory_backing(va_space, gpu_va) {
-            if gpu_id != 0 && crate::rmapi_node::uvm_fb_backing_in_use(gpu_id, phys) {
-                return false;
-            }
+        {
+            reclaim_fb_frees(iface);
+            iface.memory_free_with(va_space, gpu_va, |gpu, range| {
+                if gpu == 0 {
+                    return false;
+                }
+                crate::rmapi_node::with_uvm_fb_backing(|engines| {
+                    let pinned = engines.uvm_fb_backing_in_use(gpu, range);
+                    if pinned {
+                        HAS_PENDING_FB_FREES.store(true, Ordering::Relaxed);
+                    }
+                    pinned
+                })
+            });
         }
+        #[cfg(nv_rs_edu_guest)]
         iface.memory_free(va_space, gpu_va);
-        true
     }
 }
 
@@ -626,6 +673,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
         // invalidations or `deactivate()` will retry them even though `nvUvmInterfaceAddressSpaceDestroy`
         // is `void`. Always destroy the registry entry to avoid leaking one of the 64 VA-space slots.
         let destroy_st = iface.address_space_destroy(va_space).0;
+        #[cfg(not(nv_rs_edu_guest))]
+        reclaim_fb_frees(iface);
         if retire_st != nv_rs_core::rmapi::status::OK {
             return retire_st.0;
         }
@@ -721,7 +770,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 }
             }
         }
-        iface.unset_page_directory(va_space).0
+        let st = iface.unset_page_directory(va_space).0;
+        #[cfg(not(nv_rs_edu_guest))]
+        reclaim_fb_frees(iface);
+        st
     }
 }
 

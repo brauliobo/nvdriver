@@ -2571,13 +2571,10 @@ mod test_locks {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_fb_backing_in_use(
-    gpu_id: u32,
-    phys: core::ops::Range<u64>,
-) -> bool {
+pub(crate) fn with_uvm_fb_backing<T>(inspect: impl FnOnce(&LiveEnginePool) -> T) -> T {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        (&*ptr::addr_of!(LIVE_ENGINES)).uvm_fb_backing_in_use(gpu_id, phys)
+        inspect(&*ptr::addr_of!(LIVE_ENGINES))
     }
 }
 

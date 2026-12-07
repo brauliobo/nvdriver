@@ -214,6 +214,24 @@ extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_uvm_reclaim_fb_frees(void);
+
+static void nv_rs_uvm_fb_reclaim_workfn(struct work_struct *work)
+{
+    nv_rs_uvm_reclaim_fb_frees();
+}
+
+static DECLARE_WORK(nv_rs_uvm_fb_reclaim_work, nv_rs_uvm_fb_reclaim_workfn);
+static bool nv_rs_uvm_fb_reclaim_stopping;
+
+void nv_rs_uvm_queue_fb_reclaim(void);
+void nv_rs_uvm_queue_fb_reclaim(void)
+{
+    if (!READ_ONCE(nv_rs_uvm_fb_reclaim_stopping))
+        schedule_work(&nv_rs_uvm_fb_reclaim_work);
+}
+#endif
 /* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
  * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: this lock, then the UVM
  * lock. This lock is held across pin_user_pages (mmap_lock) and the UVM lock is taken under mmap_lock (the UVM .mmap
@@ -7007,6 +7025,8 @@ void nv_rs_rmapi_node_exit(void)
 #ifndef NV_RS_PCI_TEST_EDU
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    WRITE_ONCE(nv_rs_uvm_fb_reclaim_stopping, true);
+    cancel_work_sync(&nv_rs_uvm_fb_reclaim_work);
 #endif
     {
         unsigned long flags;

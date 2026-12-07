@@ -310,11 +310,16 @@ struct MemoryAllocSlot {
     gpu_va: u64,
     length: u64,
     is_vidmem: bool,
+    pending_free: bool,
     fb_backing: Option<(u32, u64)>,
     phys_handle: u32,
 }
 
 impl MemoryAllocSlot {
+    fn matches_handle(&self, va_space: u64, gpu_va: u64) -> bool {
+        !self.pending_free && self.va_space_handle == va_space && self.gpu_va == gpu_va
+    }
+
     fn fb_memory_backing(&self) -> Option<(u32, core::ops::Range<u64>)> {
         let (gpu_id, phys) = self.fb_backing?;
         Some((gpu_id, phys..phys + self.length.next_multiple_of(0x1000)))
@@ -1296,6 +1301,39 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    fn find_contiguous_fb_va(
+        &self,
+        gpu: &UvmGpuDescriptor,
+        start: u64,
+        length: u64,
+        align: u64,
+    ) -> Option<u64> {
+        const WINDOW: u64 = 1 << 32;
+        let last_offset = gpu.fb_size_bytes.min(WINDOW).checked_sub(length)?;
+        let start_offset = start % WINDOW;
+        let base = start - start_offset;
+        for (cycle, first, end) in [(0, start_offset, WINDOW), (1, 0, start_offset)] {
+            let mut offset = first;
+            while offset < end && offset <= last_offset {
+                let conflict_end = self
+                    .allocs
+                    .iter()
+                    .flatten()
+                    .filter_map(MemoryAllocSlot::fb_memory_backing)
+                    .filter(|(id, range)| {
+                        *id == gpu.gpu_id && offset < range.end && range.start < offset + length
+                    })
+                    .map(|(_, range)| range.end)
+                    .max();
+                match conflict_end {
+                    Some(end) => offset = end.next_multiple_of(align),
+                    None => return base.checked_add(cycle * WINDOW)?.checked_add(offset),
+                }
+            }
+        }
+        None
+    }
+
     fn alloc_memory_common(
         &mut self,
         va_space: u64,
@@ -1309,14 +1347,11 @@ impl UvmInterfaceRegistry {
         let vas = self
             .address_space_slot(va_space)
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-        let gpu_id = self
-            .device_hw_ids(vas.device_handle)
-            .map_or(0, |(gpu_id, _)| gpu_id);
         let align = alloc_info.alignment.max(0x1000);
         if !align.is_power_of_two() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let gpu_va = self
+        let start = self
             .next_gpu_va
             .checked_add(align - 1)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
@@ -1325,26 +1360,18 @@ impl UvmInterfaceRegistry {
             .checked_add(0xfff)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
             & !0xfff;
+        let (gpu_va, fb_backing) = if is_vidmem && alloc_info.b_contiguous_phys_alloc != 0 {
+            let gpu = self.device_gpu(vas.device_handle)?;
+            let va = self
+                .find_contiguous_fb_va(gpu, start, aligned_len, align)
+                .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
+            (va, Some((gpu.gpu_id, va & 0xffff_ffff)))
+        } else {
+            (start, None)
+        };
         let next = gpu_va
             .checked_add(aligned_len)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
-        let phys_offset = gpu_va & 0xffff_ffff;
-        let fb_backing =
-            (is_vidmem && alloc_info.b_contiguous_phys_alloc != 0).then_some((gpu_id, phys_offset));
-        if fb_backing.is_some()
-            && self
-                .allocs
-                .iter()
-                .flatten()
-                .filter_map(MemoryAllocSlot::fb_memory_backing)
-                .any(|(id, range)| {
-                    id == gpu_id
-                        && phys_offset < range.end
-                        && range.start < phys_offset + aligned_len
-                })
-        {
-            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
-        }
         let phys_handle = if alloc_info.h_phys_handle != 0 {
             alloc_info.h_phys_handle
         } else {
@@ -1357,13 +1384,14 @@ impl UvmInterfaceRegistry {
                     gpu_va,
                     length,
                     is_vidmem,
+                    pending_free: false,
                     fb_backing,
                     phys_handle,
                 });
                 self.next_gpu_va = next;
                 alloc_info.h_phys_handle = phys_handle;
                 if alloc_info.b_contiguous_phys_alloc != 0 {
-                    alloc_info.gpu_phys_offset = phys_offset;
+                    alloc_info.gpu_phys_offset = gpu_va & 0xffff_ffff;
                 }
                 return Ok(gpu_va);
             }
@@ -1391,28 +1419,52 @@ impl UvmInterfaceRegistry {
         self.alloc_memory_common(va_space, length, false, alloc_info)
     }
 
-    pub fn fb_memory_backing(
-        &self,
-        va_space: u64,
-        gpu_va: u64,
-    ) -> Option<(u32, core::ops::Range<u64>)> {
-        let alloc = self
-            .allocs
-            .iter()
-            .flatten()
-            .find(|a| a.va_space_handle == va_space && a.gpu_va == gpu_va)?;
-        alloc.fb_memory_backing()
-    }
-
     /// `nvUvmInterfaceMemoryFree` (`nv_uvm_interface.c:497-506`).
     pub fn memory_free(&mut self, va_space: u64, gpu_va: u64) -> NvStatus {
-        for slot in self.allocs.iter_mut() {
-            if slot.is_some_and(|a| a.va_space_handle == va_space && a.gpu_va == gpu_va) {
-                *slot = None;
-                return NvStatus::OK;
+        self.memory_free_with(va_space, gpu_va, |_, _| false)
+    }
+
+    pub fn memory_free_with(
+        &mut self,
+        va_space: u64,
+        gpu_va: u64,
+        in_use: impl FnOnce(u32, core::ops::Range<u64>) -> bool,
+    ) -> NvStatus {
+        let Some(slot) = self
+            .allocs
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|a| a.matches_handle(va_space, gpu_va)))
+        else {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        };
+        let alloc = slot.as_mut().unwrap();
+        if alloc
+            .fb_memory_backing()
+            .is_some_and(|(id, range)| in_use(id, range))
+        {
+            alloc.pending_free = true;
+        } else {
+            *slot = None;
+        }
+        NvStatus::OK
+    }
+
+    pub fn reclaim_pending_fb_frees(
+        &mut self,
+        mut in_use: impl FnMut(u32, core::ops::Range<u64>) -> bool,
+    ) -> bool {
+        let mut pending = false;
+        for slot in &mut self.allocs {
+            if let Some(alloc) = slot.filter(|alloc| alloc.pending_free) {
+                let (id, range) = alloc.fb_memory_backing().unwrap();
+                if in_use(id, range) {
+                    pending = true;
+                } else {
+                    *slot = None;
+                }
             }
         }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        pending
     }
 
     /// `nvUvmInterfaceInitAccessCntrInfo` (`nv_uvm_interface.c:912-932`).
@@ -1613,7 +1665,7 @@ impl UvmInterfaceRegistry {
             .allocs
             .iter()
             .flatten()
-            .find(|a| a.va_space_handle == src_va_space && a.gpu_va == src_address)
+            .find(|a| a.matches_handle(src_va_space, src_address))
             .copied()
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         let mut info = UvmGpuAllocInfo {
@@ -1675,7 +1727,7 @@ impl UvmInterfaceRegistry {
             .allocs
             .iter()
             .flatten()
-            .find(|a| a.va_space_handle == va_space && a.gpu_va == gpu_va)
+            .find(|a| a.matches_handle(va_space, gpu_va))
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         if length > alloc.length {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -2948,14 +3000,13 @@ mod tests {
         };
         let va_fb = reg.memory_alloc_fb(vas, 128 * 1024, &mut fb_alloc).unwrap();
         assert_ne!(fb_alloc.h_phys_handle, 0);
-        let next = reg.next_gpu_va;
+        let original_offset = fb_alloc.gpu_phys_offset;
         reg.next_gpu_va = va_fb + (1 << 32);
-        assert_eq!(
-            reg.memory_alloc_fb(vas, 128 * 1024, &mut fb_alloc),
-            Err(NV_ERR_INSUFFICIENT_RESOURCES)
-        );
+        let next_fb = reg.memory_alloc_fb(vas, 128 * 1024, &mut fb_alloc).unwrap();
+        assert_eq!(next_fb, va_fb + (1 << 32) + 128 * 1024);
+        assert_eq!(fb_alloc.gpu_phys_offset, original_offset + 128 * 1024);
         assert_eq!(reg.memory_free(vas, va_fb), NvStatus::OK);
-        reg.next_gpu_va = next;
+        assert_eq!(reg.memory_free(vas, next_fb), NvStatus::OK);
         let va_sys = reg.memory_alloc_sys(vas, 4096, &mut fb_alloc).unwrap();
         assert_eq!(reg.memory_free(vas, va_sys), NvStatus::OK);
 
