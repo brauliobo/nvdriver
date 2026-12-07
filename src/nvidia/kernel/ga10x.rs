@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
@@ -35,17 +36,46 @@ unsafe extern "C" {
 
 const MAX_GPUS: usize = 8;
 const DUP_OBJECT_PAYLOAD_BYTES: usize = 28;
-const FREE: u32 = 0;
-const BOOTING: u32 = 1;
-const ACTIVE: u32 = 2;
-const ENDING: u32 = 3;
+const FREE: u8 = 0;
+const BOOTING: u8 = 1;
+const ACTIVE: u8 = 2;
+const ENDING: u8 = 3;
 /// GSP-RM could not be confirmed stopped on teardown (its DMA buffers were retained).
 /// The slot stays reserved for `gpu_id` so no second GSP-RM instance can boot on top of it.
-const QUARANTINED: u32 = 4;
+const QUARANTINED: u8 = 4;
+const SLOT_FREE: u64 = 0;
+const SLOT_STATE_MASK: u64 = 0xff;
+
+/// Packs a GA10x slot `state` and `gpu_id` into one atomic 64-bit word.
+///
+/// `FREE` always encodes as `SLOT_FREE` (`0`), while non-`FREE` states encode
+/// `(u64::from(gpu_id) << 8) | u64::from(state)` (supporting `gpu_id == 0` too),
+/// eliminating any race window between `FREE -> BOOTING` and `gpu_id` publication.
+#[inline]
+const fn pack_slot_state(state: u8, gpu_id: u32) -> u64 {
+    if state == FREE {
+        SLOT_FREE
+    } else {
+        ((gpu_id as u64) << 8) | (state as u64)
+    }
+}
+
+#[inline]
+const fn unpack_slot_state(packed: u64) -> u8 {
+    (packed & SLOT_STATE_MASK) as u8
+}
+
+#[inline]
+const fn unpack_slot_gpu_id(packed: u64) -> u32 {
+    (packed >> 8) as u32
+}
 
 struct Slot {
-    state: AtomicU32,
-    gpu_id: AtomicU32,
+    /// Atomic packed `(gpu_id << 8) | state` (`SLOT_FREE == 0` when free).
+    state_gpu: AtomicU64,
+    /// Monotonic session generation assigned on `FREE -> BOOTING` and cleared on `-> FREE`.
+    /// Binds ordinary runtime-worker teardown to the exact session generation it owns.
+    generation: AtomicU64,
     gpu: AtomicPtr<Ga10xGpu>,
     pci_token: AtomicUsize,
     dsn: AtomicU64,
@@ -55,8 +85,8 @@ struct Slot {
 
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY: Slot = Slot {
-    state: AtomicU32::new(FREE),
-    gpu_id: AtomicU32::new(0),
+    state_gpu: AtomicU64::new(SLOT_FREE),
+    generation: AtomicU64::new(0),
     gpu: AtomicPtr::new(ptr::null_mut()),
     pci_token: AtomicUsize::new(0),
     dsn: AtomicU64::new(0),
@@ -64,6 +94,16 @@ const EMPTY: Slot = Slot {
     pending_hbm_baseline: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+static NEXT_SLOT_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_slot_generation() -> u64 {
+    loop {
+        let g = NEXT_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        if g != 0 {
+            return g;
+        }
+    }
+}
 
 /// GR context buffers of a GA102 by `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID` (GRAPHICS 0,
 /// GRAPHICS_PM 9, PATCH 0x10, BUNDLE_CB 0x11, PAGEPOOL_GLOBAL 0x12, ATTRIBUTE_CB 0x13, RTV_CB_GLOBAL 0x14,
@@ -1397,8 +1437,9 @@ impl Ga10xGpu {
 
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    let target = pack_slot_state(ACTIVE, gpu_id);
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+        if s.state_gpu.load(Ordering::Acquire) == target {
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
                 return Some(unsafe { &mut *p });
@@ -1408,10 +1449,24 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Returns the active session generation for `gpu_id`, if currently `ACTIVE`.
+fn active_slot_gen(gpu_id: u32) -> Option<u64> {
+    let target = pack_slot_state(ACTIVE, gpu_id);
+    for s in SLOTS.iter() {
+        if s.state_gpu.load(Ordering::Acquire) == target {
+            let slot_gen = s.generation.load(Ordering::Acquire);
+            if slot_gen != 0 && s.state_gpu.load(Ordering::Acquire) == target {
+                return Some(slot_gen);
+            }
+        }
+    }
+    None
+}
+
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
 pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
+        if unpack_slot_state(s.state_gpu.load(Ordering::Acquire)) == ACTIVE {
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
                 f(unsafe { &mut *p });
@@ -1446,32 +1501,81 @@ pub(crate) fn gsp_enabled() -> bool {
 pub(crate) fn any_active() -> bool {
     SLOTS
         .iter()
-        .any(|s| s.state.load(Ordering::Acquire) == ACTIVE)
+        .any(|s| unpack_slot_state(s.state_gpu.load(Ordering::Acquire)) == ACTIVE)
 }
 
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
 
-/// Returns `true` while any GA10x slot for `gpu_id` is non-`FREE` (`BOOTING`, `ACTIVE`,
-/// `ENDING`, or `QUARANTINED`).
-pub(crate) fn has_slot_for(gpu_id: u32) -> bool {
-    SLOTS.iter().any(|s| {
-        s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Acquire) == gpu_id
+fn slot_slice_has_gpu(slots: &[Slot], gpu_id: u32) -> bool {
+    slots.iter().any(|s| {
+        let v = s.state_gpu.load(Ordering::Acquire);
+        unpack_slot_state(v) != FREE && unpack_slot_gpu_id(v) == gpu_id
     })
 }
+
+/// Returns `true` while any GA10x slot for `gpu_id` is non-`FREE` (`BOOTING`, `ACTIVE`,
+/// `ENDING`, or `QUARANTINED`), reading state and GPU ID from one atomic word.
+pub(crate) fn has_slot_for(gpu_id: u32) -> bool {
+    slot_slice_has_gpu(&SLOTS, gpu_id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ga10xOpenLifecycle {
+    /// Non-worker diagnostic open or `level < 9`: leaves the live session active and
+    /// holds `ga10x_booting` until `open` returns so `Ga10xFallbackClaim::finish` hands
+    /// off adoptable ownership only after the opener has relinquished control.
+    LeaveActive,
+    /// Dedicated runtime kthread at `level >= 9`: transitions ownership to live `owned`,
+    /// parks until stop, and tears down only the exact slot generation it owns.
+    ParkAndTeardownOwned,
+}
+
+#[inline]
+const fn ga10x_open_lifecycle(level: u32, is_runtime_worker: bool) -> Ga10xOpenLifecycle {
+    if level >= 9 && is_runtime_worker {
+        Ga10xOpenLifecycle::ParkAndTeardownOwned
+    } else {
+        Ga10xOpenLifecycle::LeaveActive
+    }
+}
+
+/// Attempts to claim an `ACTIVE` slot for teardown (`ACTIVE -> ENDING`), verifying
+/// `expected_gen` when provided (ordinary opener teardown) or matching any generation
+/// when `None` (forced device removal).
+fn try_begin_active_end(slot: &Slot, gpu_id: u32, expected_gen: Option<u64>) -> bool {
+    let active_val = pack_slot_state(ACTIVE, gpu_id);
+    if slot.state_gpu.load(Ordering::Acquire) != active_val {
+        return false;
+    }
+    if let Some(expected) = expected_gen {
+        if slot.generation.load(Ordering::Acquire) != expected {
+            return false;
+        }
+    }
+    slot.state_gpu
+        .compare_exchange(
+            active_val,
+            pack_slot_state(ENDING, gpu_id),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+}
+
 #[inline(never)]
-fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let quarantined_val = pack_slot_state(QUARANTINED, gpu_id);
+    let ending_val = pack_slot_state(ENDING, gpu_id);
     // Check any quarantined slot for this `gpu_id`:
     // - If DMA/falcons were not confirmed stopped (`dma_leaked`), refuse new boots until hardware reset.
     // - If quarantined solely for an unrestored GA100 HBM baseline, retry the baseline restore when
     //   bound to the same device (`pci_token` or matching non-zero PCIe DSN) and clear quarantine
     //   only after verified readback.
     for o in SLOTS.iter() {
-        if o.state.load(Ordering::Acquire) != QUARANTINED
-            || o.gpu_id.load(Ordering::Acquire) != gpu_id
-        {
+        if o.state_gpu.load(Ordering::Acquire) != quarantined_val {
             continue;
         }
         if o.dma_leaked.load(Ordering::Acquire) {
@@ -1493,8 +1597,13 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         let slot_dsn = o.dsn.load(Ordering::Acquire);
         let same_device =
             (slot_pci != 0 && slot_pci == pci as usize) || (cur_dsn != 0 && slot_dsn == cur_dsn);
-        if o.state
-            .compare_exchange(QUARANTINED, ENDING, Ordering::AcqRel, Ordering::Acquire)
+        if o.state_gpu
+            .compare_exchange(
+                quarantined_val,
+                ending_val,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return Err(EBUSY);
@@ -1505,9 +1614,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 o.pci_token.store(0, Ordering::Relaxed);
                 o.dsn.store(0, Ordering::Relaxed);
                 o.dma_leaked.store(false, Ordering::Relaxed);
-                o.state.store(FREE, Ordering::Release);
+                o.generation.store(0, Ordering::Relaxed);
+                o.state_gpu.store(SLOT_FREE, Ordering::Release);
             } else {
-                o.state.store(QUARANTINED, Ordering::Release);
+                o.state_gpu.store(quarantined_val, Ordering::Release);
                 ga10x_gsp::error(
                     pci,
                     b"GA100 HBM baseline restore retry failed: hardware reset required (gpu_id, coeff)\0",
@@ -1525,31 +1635,38 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             o.pci_token.store(0, Ordering::Relaxed);
             o.dsn.store(0, Ordering::Relaxed);
             o.dma_leaked.store(false, Ordering::Relaxed);
-            o.state.store(FREE, Ordering::Release);
+            o.generation.store(0, Ordering::Relaxed);
+            o.state_gpu.store(SLOT_FREE, Ordering::Release);
         }
     }
-    // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
+    // Atomically reserve a free slot with both `BOOTING` state and `gpu_id` in one CAS so
+    // readers never observe `BOOTING` paired with a previous GPU's ID.
+    let booting_val = pack_slot_state(BOOTING, gpu_id);
     let slot = SLOTS
         .iter()
         .find(|s| {
-            s.state
-                .compare_exchange(FREE, BOOTING, Ordering::AcqRel, Ordering::Relaxed)
+            s.state_gpu
+                .compare_exchange(SLOT_FREE, booting_val, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
         })
         .ok_or(-28)?;
-    // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
-    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
-    // Also catches a concurrent transition to QUARANTINED (state != FREE).
-    slot.gpu_id.store(gpu_id, Ordering::SeqCst);
+    // First opens are serialized per GPU; if two ever race anyway, at least one sees the other
+    // here (SeqCst CAS above ordered before SeqCst loads below) and backs off instead of booting
+    // GSP-RM twice. Also catches a concurrent transition to `QUARANTINED` (`state != FREE`).
     let twin = SLOTS.iter().any(|o| {
-        !ptr::eq(o, slot)
-            && o.state.load(Ordering::SeqCst) != FREE
-            && o.gpu_id.load(Ordering::SeqCst) == gpu_id
+        if ptr::eq(o, slot) {
+            return false;
+        }
+        let v = o.state_gpu.load(Ordering::SeqCst);
+        unpack_slot_state(v) != FREE && unpack_slot_gpu_id(v) == gpu_id
     });
     if twin {
-        slot.state.store(FREE, Ordering::Release);
+        slot.generation.store(0, Ordering::Relaxed);
+        slot.state_gpu.store(SLOT_FREE, Ordering::Release);
         return Err(EBUSY);
     }
+    let slot_gen = alloc_slot_generation();
+    slot.generation.store(slot_gen, Ordering::Relaxed);
     let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
         let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
@@ -1584,8 +1701,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             slot.dma_leaked.store(false, Ordering::Relaxed);
             slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
             slot.gpu.store(p, Ordering::Relaxed);
-            slot.state.store(ACTIVE, Ordering::Release);
-            Ok(())
+            slot.state_gpu
+                .store(pack_slot_state(ACTIVE, gpu_id), Ordering::Release);
+            Ok(slot_gen)
         }
         Err((e, dma_leaked, pending_hbm)) => {
             let quarantine = dma_leaked || pending_hbm != 0;
@@ -1596,8 +1714,15 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             slot.dma_leaked.store(dma_leaked, Ordering::Relaxed);
             slot.pending_hbm_baseline
                 .store(pending_hbm, Ordering::Relaxed);
-            slot.state.store(
-                if quarantine { QUARANTINED } else { FREE },
+            if !quarantine {
+                slot.generation.store(0, Ordering::Relaxed);
+            }
+            slot.state_gpu.store(
+                if quarantine {
+                    quarantined_val
+                } else {
+                    SLOT_FREE
+                },
                 Ordering::Release,
             );
             Err(e)
@@ -1619,46 +1744,55 @@ fn publish_facts(gpu_id: u32) {
 }
 
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
-/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
-/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
-/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
+/// dedicated runtime kthread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/
+/// hibernate suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded
+/// (scoped to the exact slot generation it owns) and route state cleared before returning so D3hot / PM resume
+/// cold-boots a clean GSP-RM instance. Non-worker diagnostic opens leave the live session active and hold
+/// `ga10x_booting` until `open` returns so `Ga10xFallbackClaim::finish` makes the slot adoptable only after
+/// the diagnostic open has relinquished control.
 #[inline(never)]
-pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
+pub(crate) fn open(pci: *mut c_void, level: u32, claim_gen: u64) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if get(gpu_id).is_none() {
-        boot(pci, gpu_id)?;
-    }
-    crate::gsp_bringup::on_ga10x_boot_complete(gpu_id);
+    let is_runtime_worker = unsafe { nv_rs_is_runtime_kthread() };
+    let slot_gen = match active_slot_gen(gpu_id) {
+        Some(slot_gen) => slot_gen,
+        None => boot(pci, gpu_id)?,
+    };
     publish_facts(gpu_id);
-    if level >= 9 {
+    if ga10x_open_lifecycle(level, is_runtime_worker) == Ga10xOpenLifecycle::ParkAndTeardownOwned {
+        crate::gsp_bringup::on_ga10x_boot_complete(gpu_id, claim_gen);
         unsafe {
             nv_rs_rm_api_lock();
             nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
         }
-        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`, and
+        // generation-scoped so a waking worker can never tear down a newer session.
         // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
         // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
         unsafe { nv_rs_rmapi_node_lock() };
-        end(gpu_id);
-        crate::gsp_route::forget_gpu(gpu_id, None);
+        if end_generation(gpu_id, slot_gen) || !has_slot_for(gpu_id) {
+            crate::gsp_route::forget_gpu(gpu_id, None);
+        }
         unsafe { nv_rs_rmapi_node_unlock() };
     }
     Ok(())
 }
 
-/// The GPU goes away (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
+/// Tears down a GA10x slot for `gpu_id` under `nv_rs_rmapi_node_lock`.
+///
+/// When `expected_gen` is `Some(gen)`, only an `ACTIVE` slot with that exact generation
+/// is torn down (ordinary runtime-worker cleanup). When `None`, any `ACTIVE` slot and
+/// any HBM-only `QUARANTINED` slot for `gpu_id` are processed (forced device removal).
 #[inline(never)]
-pub(crate) fn end(gpu_id: u32) {
+fn end_inner(gpu_id: u32, expected_gen: Option<u64>) -> bool {
+    let mut ended_active = false;
     let mut cleared_slot = false;
+    let quarantined_val = pack_slot_state(QUARANTINED, gpu_id);
+    let ending_val = pack_slot_state(ENDING, gpu_id);
     for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
-            continue;
-        }
-        if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
+        if try_begin_active_end(s, gpu_id, expected_gen) {
+            ended_active = true;
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
@@ -1692,8 +1826,15 @@ pub(crate) fn end(gpu_id: u32) {
                 .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
             s.dma_leaked.store(dma_leaked, Ordering::Relaxed);
             s.pending_hbm_baseline.store(pending_hbm, Ordering::Relaxed);
-            s.state.store(
-                if quarantine { QUARANTINED } else { FREE },
+            if !quarantine {
+                s.generation.store(0, Ordering::Relaxed);
+            }
+            s.state_gpu.store(
+                if quarantine {
+                    quarantined_val
+                } else {
+                    SLOT_FREE
+                },
                 Ordering::Release,
             );
             if !quarantine {
@@ -1701,11 +1842,18 @@ pub(crate) fn end(gpu_id: u32) {
             }
             continue;
         }
-        // Also retry any previously quarantined HBM-only slot while `pci_token` is still live.
-        if !s.dma_leaked.load(Ordering::Acquire)
+        // Forced device removal also retries any previously quarantined HBM-only slot while `pci_token` is still live.
+        if expected_gen.is_none()
+            && s.state_gpu.load(Ordering::Acquire) == quarantined_val
+            && !s.dma_leaked.load(Ordering::Acquire)
             && s.pending_hbm_baseline.load(Ordering::Acquire) != 0
-            && s.state
-                .compare_exchange(QUARANTINED, ENDING, Ordering::AcqRel, Ordering::Relaxed)
+            && s.state_gpu
+                .compare_exchange(
+                    quarantined_val,
+                    ending_val,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
                 .is_ok()
         {
             let pci_raw = s.pci_token.load(Ordering::Acquire) as *mut c_void;
@@ -1715,7 +1863,8 @@ pub(crate) fn end(gpu_id: u32) {
                 s.pci_token.store(0, Ordering::Relaxed);
                 s.dsn.store(0, Ordering::Relaxed);
                 s.dma_leaked.store(false, Ordering::Relaxed);
-                s.state.store(FREE, Ordering::Release);
+                s.generation.store(0, Ordering::Relaxed);
+                s.state_gpu.store(SLOT_FREE, Ordering::Release);
                 cleared_slot = true;
             } else {
                 if !pci_raw.is_null() {
@@ -1729,20 +1878,34 @@ pub(crate) fn end(gpu_id: u32) {
                     );
                 }
                 s.pci_token.store(0, Ordering::Relaxed);
-                s.state.store(QUARANTINED, Ordering::Release);
+                s.state_gpu.store(quarantined_val, Ordering::Release);
             }
         }
     }
     if cleared_slot && !has_slot_for(gpu_id) {
         crate::gsp_bringup::release_ga10x_ownership(gpu_id);
     }
+    ended_active
+}
+
+/// Ordinary opener cleanup bound to the exact session generation owned by the runtime worker.
+#[inline(never)]
+fn end_generation(gpu_id: u32, slot_gen: u64) -> bool {
+    end_inner(gpu_id, Some(slot_gen))
+}
+
+/// Forced device removal (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
+#[inline(never)]
+pub(crate) fn end(gpu_id: u32) {
+    let _ = end_inner(gpu_id, None);
 }
 
 /// Every GA10x GPU ends (module unload).
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
-            end(s.gpu_id.load(Ordering::Relaxed));
+        let v = s.state_gpu.load(Ordering::Acquire);
+        if unpack_slot_state(v) == ACTIVE {
+            end(unpack_slot_gpu_id(v));
         }
     }
 }
@@ -1752,5 +1915,136 @@ pub(crate) fn status_to_errno(st: u32) -> i32 {
         0
     } else {
         EREMOTEIO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_slot_state_prevents_freed_slot_stale_gpu_match_and_preserves_quarantine() {
+        // Round-trip encoding including `gpu_id == 0` and `u32::MAX`, and `FREE == 0`.
+        assert_eq!(pack_slot_state(FREE, 0), SLOT_FREE);
+        assert_eq!(pack_slot_state(FREE, 0xdead_beef), SLOT_FREE);
+        for gpu_id in [0u32, 1, 0x000a_0000, u32::MAX] {
+            for state in [BOOTING, ACTIVE, ENDING, QUARANTINED] {
+                let packed = pack_slot_state(state, gpu_id);
+                assert_ne!(packed, SLOT_FREE);
+                assert_eq!(unpack_slot_state(packed), state);
+                assert_eq!(unpack_slot_gpu_id(packed), gpu_id);
+            }
+        }
+
+        const GPU_A: u32 = 0x000a_0000;
+        const GPU_B: u32 = 0x000b_0000;
+        let slots = [EMPTY, EMPTY];
+
+        // GPU A claims slot 0 (`FREE -> BOOTING`), then fails cleanly (`-> FREE`).
+        assert_eq!(
+            slots[0].state_gpu.compare_exchange(
+                SLOT_FREE,
+                pack_slot_state(BOOTING, GPU_A),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ),
+            Ok(SLOT_FREE)
+        );
+        assert!(slot_slice_has_gpu(&slots, GPU_A));
+        assert!(!slot_slice_has_gpu(&slots, GPU_B));
+
+        slots[0].state_gpu.store(SLOT_FREE, Ordering::Release);
+        assert!(!slot_slice_has_gpu(&slots, GPU_A));
+        assert!(!slot_slice_has_gpu(&slots, GPU_B));
+
+        // GPU B immediately claims the freed slot 0 (`FREE -> BOOTING` in one atomic CAS):
+        // GPU A must never match the slot GPU B is booting.
+        assert_eq!(
+            slots[0].state_gpu.compare_exchange(
+                SLOT_FREE,
+                pack_slot_state(BOOTING, GPU_B),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ),
+            Ok(SLOT_FREE)
+        );
+        assert!(!slot_slice_has_gpu(&slots, GPU_A));
+        assert!(slot_slice_has_gpu(&slots, GPU_B));
+
+        // A genuinely quarantined or active slot for GPU A still matches GPU A.
+        slots[1]
+            .state_gpu
+            .store(pack_slot_state(QUARANTINED, GPU_A), Ordering::Release);
+        assert!(slot_slice_has_gpu(&slots, GPU_A));
+        assert!(slot_slice_has_gpu(&slots, GPU_B));
+
+        slots[1]
+            .state_gpu
+            .store(pack_slot_state(ACTIVE, GPU_A), Ordering::Release);
+        assert!(slot_slice_has_gpu(&slots, GPU_A));
+    }
+
+    #[test]
+    fn ga10x_open_lifecycle_and_generation_scoped_teardown_protect_worker_adoption() {
+        // Non-worker diagnostic opens never park and never tear down the session on return,
+        // holding `ga10x_booting` until `Ga10xFallbackClaim::finish` transfers ownership.
+        assert_eq!(
+            ga10x_open_lifecycle(8, false),
+            Ga10xOpenLifecycle::LeaveActive
+        );
+        assert_eq!(
+            ga10x_open_lifecycle(9, false),
+            Ga10xOpenLifecycle::LeaveActive
+        );
+        assert_eq!(
+            ga10x_open_lifecycle(10, false),
+            Ga10xOpenLifecycle::LeaveActive
+        );
+        // Only the dedicated runtime worker at `level >= 9` parks and owns teardown.
+        assert_eq!(
+            ga10x_open_lifecycle(8, true),
+            Ga10xOpenLifecycle::LeaveActive
+        );
+        assert_eq!(
+            ga10x_open_lifecycle(9, true),
+            Ga10xOpenLifecycle::ParkAndTeardownOwned
+        );
+
+        // Generation-scoped teardown refuses to tear down a newer session generation,
+        // while matching generation or forced removal (`None`) transitions `ACTIVE -> ENDING`.
+        const GPU_A: u32 = 0x000c_0000;
+        let slot = EMPTY;
+        slot.generation.store(42, Ordering::Relaxed);
+        slot.state_gpu
+            .store(pack_slot_state(ACTIVE, GPU_A), Ordering::Release);
+
+        // Stale caller generation cannot tear down generation 42.
+        assert!(!try_begin_active_end(&slot, GPU_A, Some(41)));
+        assert_eq!(
+            slot.state_gpu.load(Ordering::Acquire),
+            pack_slot_state(ACTIVE, GPU_A)
+        );
+        // Wrong GPU ID cannot tear down GPU A's slot.
+        assert!(!try_begin_active_end(&slot, GPU_A + 1, Some(42)));
+        assert_eq!(
+            slot.state_gpu.load(Ordering::Acquire),
+            pack_slot_state(ACTIVE, GPU_A)
+        );
+        // Exact owning generation claims `ACTIVE -> ENDING`.
+        assert!(try_begin_active_end(&slot, GPU_A, Some(42)));
+        assert_eq!(
+            slot.state_gpu.load(Ordering::Acquire),
+            pack_slot_state(ENDING, GPU_A)
+        );
+
+        // Forced device removal (`expected_gen == None`) tears down regardless of generation.
+        slot.generation.store(99, Ordering::Relaxed);
+        slot.state_gpu
+            .store(pack_slot_state(ACTIVE, GPU_A), Ordering::Release);
+        assert!(try_begin_active_end(&slot, GPU_A, None));
+        assert_eq!(
+            slot.state_gpu.load(Ordering::Acquire),
+            pack_slot_state(ENDING, GPU_A)
+        );
     }
 }

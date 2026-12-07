@@ -989,14 +989,6 @@ struct LiveGspSession {
     /// DMA setup / PCI bus-master enable, preventing concurrent boots from racing or
     /// tearing down an in-progress session.
     booting: bool,
-    /// `true` while the GA10x split-RM fallback backend (`ga10x::open`) is reserving this GPU
-    /// during initialization, preventing concurrent native boots or overlapping GA10x boots.
-    ga10x_booting: bool,
-    /// `true` while the GA10x split-RM fallback backend owns this GPU (live `ACTIVE` or
-    /// `QUARANTINED` in `ga10x::SLOTS`), cleared only when `ga10x` confirms the slot is `FREE`.
-    ga10x_owned: bool,
-    /// Monotonic reservation generation for ABA-safe `Ga10xFallbackClaim` cleanup.
-    ga10x_claim_gen: u64,
     gpu_id: u32,
     pci: *mut c_void,
     family: ArchFamily,
@@ -1061,9 +1053,6 @@ impl LiveGspSession {
         Self {
             active: false,
             booting: false,
-            ga10x_booting: false,
-            ga10x_owned: false,
-            ga10x_claim_gen: 0,
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Ampere,
@@ -1117,12 +1106,7 @@ impl LiveGspSession {
 
     #[inline]
     const fn is_occupied(&self) -> bool {
-        self.active
-            || self.booting
-            || self.dma_retained
-            || self.hs_unquiesced
-            || self.ga10x_booting
-            || self.ga10x_owned
+        self.active || self.booting || self.dma_retained || self.hs_unquiesced
     }
 
     #[inline]
@@ -1279,25 +1263,92 @@ impl LiveGspSession {
         gsp_reset_ok && sec2_reset_ok && Self::wpr2_clear_confirmed(wpr2_hi_read)
     }
 
-    /// Resets GSP and SEC2 falcons on the inactive fallback teardown path and performs a checked
-    /// read of `NV_PFB_PRI_MMU_WPR2_ADDR_HI`. Never assumes falcon resets clear WPR2: requires
-    /// both resets to succeed AND a successful read with `(WPR2_ADDR_HI >> 4) == 0`.
+    /// Resets GSP and SEC2 falcons on the inactive fallback / retained-slot teardown path and
+    /// performs a checked read of `NV_PFB_PRI_MMU_WPR2_ADDR_HI`.
+    ///
+    /// When both Falcon resets succeed and `(WPR2_ADDR_HI >> 4) != 0` (regardless of FRTS offset)
+    /// and `booter_unload_params` is available, temporarily enables bus master via
+    /// `enable_bus_master`, runs optional `run_fwsec_sb` + SEC2 `BooterUnload`, and re-checks
+    /// `WPR2_ADDR_HI[31:4] == 0` + `mailbox0 == 0`. Never assumes Falcon resets clear WPR2,
+    /// and latches `hs_unquiesced` on `HsFalconExecError::Unquiesced` or unquiesced FWSEC-SB.
+    #[inline(never)]
     fn run_fallback_engine_teardown<H: RegisterIo>(
         host: &mut H,
+        booter_unload_params: Option<&HsFalconExecParams>,
+        mut enable_bus_master: impl FnMut() -> bool,
+        mut run_fwsec_sb: impl FnMut(&mut H) -> Result<(), bool>,
         mut delay_us: impl FnMut(u32),
-    ) -> (bool, u32) {
+    ) -> FallbackTeardownOutcome {
         let gsp_reset_ok =
             reset_falcon_ga102(host, FalconRegs::GA102_GSP, 200_000, &mut delay_us).is_ok();
         let sec2_reset_ok =
             reset_falcon_ga102(host, FalconRegs::GA102_SEC2, 200_000, &mut delay_us).is_ok();
-        let wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+        let mut wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+        let mut hs_unquiesced = false;
+        let mut unload_log = None;
+        let mut confirmed =
+            Self::fallback_teardown_confirmed(gsp_reset_ok, sec2_reset_ok, wpr2_hi_read);
+
+        if !confirmed
+            && gsp_reset_ok
+            && sec2_reset_ok
+            && matches!(wpr2_hi_read, Ok(v) if (v >> 4) != 0)
+        {
+            if let Some(params) = booter_unload_params {
+                if enable_bus_master() {
+                    if let Err(sb_unquiesced) = run_fwsec_sb(host) {
+                        if sb_unquiesced {
+                            hs_unquiesced = true;
+                        }
+                    }
+                    if !hs_unquiesced {
+                        let sec2_pre_ok =
+                            reset_falcon_ga102(host, FalconRegs::GA102_SEC2, 200_000, &mut delay_us)
+                                .is_ok();
+                        let unload_mb0 = if sec2_pre_ok {
+                            match execute_hs_falcon_ga102(
+                                host,
+                                FalconRegs::GA102_SEC2,
+                                params,
+                                &mut delay_us,
+                            ) {
+                                Ok(o) => {
+                                    unload_log = Some((o.mailbox0, o.mailbox1));
+                                    Some(o.mailbox0)
+                                }
+                                Err(e) => {
+                                    unload_log = Some((0x8000_0000 | e.status().0, 0));
+                                    if matches!(e, HsFalconExecError::Unquiesced { .. }) {
+                                        hs_unquiesced = true;
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+                        confirmed = !hs_unquiesced
+                            && Self::sec2_teardown_confirmed(
+                                gsp_reset_ok && sec2_pre_ok,
+                                unload_mb0,
+                                wpr2_hi_read,
+                            );
+                    }
+                }
+            }
+        }
+
         let whi_log = match wpr2_hi_read {
             Ok(v) => v >> 4,
             Err(_) => u32::MAX,
         };
-        let confirmed =
-            Self::fallback_teardown_confirmed(gsp_reset_ok, sec2_reset_ok, wpr2_hi_read);
-        (confirmed, whi_log)
+        FallbackTeardownOutcome {
+            confirmed: confirmed && !hs_unquiesced,
+            hs_unquiesced,
+            whi_log,
+            unload_log,
+        }
     }
 
     #[inline(never)]
@@ -1472,18 +1523,42 @@ impl LiveGspSession {
             let engines_ok = if active_sec2_teardown_attempted {
                 active_sec2_teardown_ok
             } else {
-                let mut host = GspPciHost::new(self.pci);
-                let (confirmed, whi_log) =
-                    Self::run_fallback_engine_teardown(&mut host, |us| unsafe {
+                let pci = self.pci;
+                let unload_params = self.booter_unload_params;
+                let mut host = GspPciHost::new(pci);
+                let mut dma_opt = self.dma.as_mut();
+                let outcome = Self::run_fallback_engine_teardown(
+                    &mut host,
+                    unload_params.as_ref(),
+                    || unsafe { nv_rs_pci_bus_master(pci, true) == 0 },
+                    |h| {
+                        if let Some(dma) = dma_opt.as_deref_mut() {
+                            run_fwsec_sb_ga102(pci, dma, h).map_err(|e| e.unquiesced)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |us| unsafe {
                         nv_rs_os_busy_us(us);
-                    });
-                unsafe { gsp_log(self.pci, 92, whi_log, 0) };
-                confirmed
+                    },
+                );
+                if outcome.hs_unquiesced {
+                    self.hs_unquiesced = true;
+                }
+                if let Some((mb0, mb1)) = outcome.unload_log {
+                    unsafe { gsp_log(pci, 91, mb0, mb1) };
+                }
+                unsafe { gsp_log(pci, 92, outcome.whi_log, 0) };
+                outcome.confirmed && !self.hs_unquiesced
             };
             let bm = unsafe { nv_rs_pci_bus_master(self.pci, false) };
             let mut drain_val = 0u32;
             let rd = unsafe { nv_rs_pci_read32(self.pci, 0, &mut drain_val) };
-            (engines_ok && bm == 0 && rd == 0 && drain_val != u32::MAX, bm, rd)
+            (
+                engines_ok && !self.hs_unquiesced && bm == 0 && rd == 0 && drain_val != u32::MAX,
+                bm,
+                rd,
+            )
         } else {
             (!has_dma_resources && !self.sysmem_flush_programmed, 0, 0)
         };
@@ -1607,7 +1682,7 @@ impl LiveGspSession {
         self.reset_queue_in_place();
         self.active = false;
         self.booting = false;
-        if quiesced && !self.ga10x_booting && !self.ga10x_owned {
+        if quiesced {
             self.gpu_id = 0;
             self.pci = ptr::null_mut();
         }
@@ -1619,8 +1694,56 @@ impl LiveGspSession {
     }
 }
 
+/// Result of [`LiveGspSession::run_fallback_engine_teardown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FallbackTeardownOutcome {
+    confirmed: bool,
+    hs_unquiesced: bool,
+    whi_log: u32,
+    unload_log: Option<(u32, u32)>,
+}
+
+/// Capacity of the dedicated GA10x fallback ownership table (matches the 32-GPU registry).
+#[cfg(not(nv_rs_edu_guest))]
+const MAX_GA10X_OWNERSHIP_RECORDS: usize = 32;
+
+/// Per-GPU GA10x split-RM fallback ownership record stored separately from the 8-entry
+/// native `LiveGspSession` pool so native occupancy by other GPUs never blocks GA10x
+/// fallback admission.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct Ga10xOwnershipRecord {
+    gpu_id: u32,
+    /// `true` while `ga10x::open` holds an exclusive boot/init reservation for `gpu_id`.
+    booting: bool,
+    /// `true` while the GA10x backend owns `gpu_id` (live `ACTIVE` or `QUARANTINED`
+    /// in `ga10x::SLOTS`), cleared only when `ga10x` confirms no slot remains for `gpu_id`.
+    owned: bool,
+    /// Monotonic reservation generation for ABA-safe `Ga10xFallbackClaim` cleanup.
+    claim_gen: u64,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Ga10xOwnershipRecord {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: 0,
+            booting: false,
+            owned: false,
+            claim_gen: 0,
+        }
+    }
+
+    #[inline]
+    const fn is_occupied(&self) -> bool {
+        self.booting || self.owned
+    }
+}
+
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
+    #[cfg(not(nv_rs_edu_guest))]
+    ga10x_claims: [Ga10xOwnershipRecord; MAX_GA10X_OWNERSHIP_RECORDS],
     #[cfg(not(nv_rs_edu_guest))]
     next_claim_gen: u64,
 }
@@ -1629,6 +1752,8 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
+            #[cfg(not(nv_rs_edu_guest))]
+            ga10x_claims: [Ga10xOwnershipRecord::empty(); MAX_GA10X_OWNERSHIP_RECORDS],
             #[cfg(not(nv_rs_edu_guest))]
             next_claim_gen: 1,
         }
@@ -1655,30 +1780,72 @@ impl GspSessionPool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
 
-    /// Returns `true` when `gpu_id` owns any active, booting, retained/unquiesced, or
-    /// GA10x-reserved/owned slot in `GSP_SESSIONS`.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn ga10x_record_for(&self, gpu_id: u32) -> Option<&Ga10xOwnershipRecord> {
+        self.ga10x_claims
+            .iter()
+            .find(|r| r.is_occupied() && r.gpu_id == gpu_id)
+    }
+
+    /// Verifies that `gpu_id` currently holds an active, quiesced native session suitable
+    /// for publishing facts and parking in `AdoptActive` / post-boot park.
+    ///
+    /// Returns:
+    /// - `Ok(())` when the session is active and quiesced (`!booting && !dma_retained && !hs_unquiesced`).
+    /// - `Err(-5)` (`-EIO`) when `hs_unquiesced` is latched on `gpu_id`'s slot.
+    /// - `Err(-16)` (`-EBUSY`) when the session is missing, inactive, booting, or `dma_retained`.
+    fn verify_adoptable_active_session(&self, gpu_id: u32) -> Result<(), i32> {
+        let Some(s) = self
+            .sessions
+            .iter()
+            .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
+        else {
+            return Err(-16);
+        };
+        if s.hs_unquiesced {
+            return Err(-5);
+        }
+        if !s.active || s.booting || s.dma_retained {
+            return Err(-16);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `gpu_id` owns any active, booting, retained/unquiesced native slot
+    /// or any GA10x-reserved/owned record in `GSP_SESSIONS`.
     #[cfg(test)]
     fn has_occupied_slot(&self, gpu_id: u32) -> bool {
-        self.sessions
+        let native = self
+            .sessions
             .iter()
-            .any(|s| s.is_occupied() && s.gpu_id == gpu_id)
+            .any(|s| s.is_occupied() && s.gpu_id == gpu_id);
+        #[cfg(not(nv_rs_edu_guest))]
+        let ga10x = self.ga10x_record_for(gpu_id).is_some();
+        #[cfg(nv_rs_edu_guest)]
+        let ga10x = false;
+        native || ga10x
     }
 
     /// Atomically claims a native boot-in-progress slot for `gpu_id` under `GspSessionsGuard`.
     ///
-    /// - Rejects with `-EBUSY` (`-16`) if `gpu_id` already has an active, booting, unquiesced,
-    ///   or GA10x-reserved/owned session (never tearing down another backend's session or
-    ///   disabling its bus mastering).
+    /// - Rejects with `-EBUSY` (`-16`) if `gpu_id` already has a GA10x fallback reservation/
+    ///   ownership record or an active, booting, or unquiesced native session (never tearing
+    ///   down another backend's session or disabling its bus mastering).
     /// - If `gpu_id` has a transiently `dma_retained` slot (with `!hs_unquiesced`), retries
-    ///   quiescence and rejects with `-EBUSY` (`-16`) if DMA remains retained.
+    ///   quiescence (including WPR2 Booter Unload when `booter_unload_params` is present) and
+    ///   rejects with `-EBUSY` (`-16`) if DMA remains retained.
     /// - Marks `booting = true` and `gpu_id = gpu_id` before returning so concurrent boots
     ///   and GA10x fallbacks observe the reservation immediately.
     #[inline(never)]
     fn claim_boot_slot(&mut self, gpu_id: u32) -> Result<usize, i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.ga10x_record_for(gpu_id).is_some() {
+            return Err(-16);
+        }
         let mut idx = None;
         for (i, s) in self.sessions.iter_mut().enumerate() {
             if s.is_occupied() && s.gpu_id == gpu_id {
-                if s.active || s.booting || s.hs_unquiesced || s.ga10x_booting || s.ga10x_owned {
+                if s.active || s.booting || s.hs_unquiesced {
                     return Err(-16);
                 }
                 s.teardown_inner(false);
@@ -1719,31 +1886,25 @@ impl GspSessionPool {
     }
 
     /// Atomically reserves `gpu_id` for the GA10x split-RM fallback backend (`ga10x::open`)
-    /// under `GspSessionsGuard` so concurrent native boots and overlapping GA10x boots cannot
-    /// race on hardware.
+    /// in the dedicated 32-entry `ga10x_claims` table under `GspSessionsGuard` so native
+    /// session occupancy by other GPUs never blocks GA10x fallback admission, while preserving
+    /// strict single-GPU cross-backend mutual exclusion.
     ///
-    /// - Rejects with `-EBUSY` (`-16`) if a native session is active, booting, or `hs_unquiesced`,
-    ///   or if another GA10x boot reservation is already in progress.
-    /// - If `gpu_id` is already owned by the GA10x backend (`ga10x_owned && !ga10x_booting`),
-    ///   allows re-entry (e.g., runtime worker adoption or HBM-baseline retry) while marking
-    ///   `ga10x_booting = true` for the duration of initialization.
+    /// - Rejects with `-EBUSY` (`-16`) if a native session for `gpu_id` is active, booting, or
+    ///   `hs_unquiesced`, or if another GA10x boot reservation is already in progress.
     /// - If `gpu_id` has a transiently `dma_retained` native slot (`!hs_unquiesced`), retries
     ///   native teardown first and returns `-EBUSY` (`-16`) if DMA remains retained — never
     ///   admitting `ga10x::open` while native DMA is still retained.
+    /// - If `gpu_id` is already owned by the GA10x backend (`owned && !booting`), allows
+    ///   re-entry (e.g., runtime worker adoption or HBM-baseline retry) while marking
+    ///   `booting = true` for the duration of initialization.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     fn claim_ga10x_fallback_slot(&mut self, gpu_id: u32) -> Result<u64, i32> {
-        let mut idx = None;
-        let mut already_ga10x_owned = false;
-        for (i, s) in self.sessions.iter_mut().enumerate() {
+        for s in self.sessions.iter_mut() {
             if s.is_occupied() && s.gpu_id == gpu_id {
-                if s.active || s.booting || s.hs_unquiesced || s.ga10x_booting {
+                if s.active || s.booting || s.hs_unquiesced {
                     return Err(-16);
-                }
-                if s.ga10x_owned {
-                    idx = Some(i);
-                    already_ga10x_owned = true;
-                    break;
                 }
                 // Transiently `dma_retained` native slot (`!hs_unquiesced`): retry quiescence
                 // before admitting the GA10x backend.
@@ -1751,13 +1912,24 @@ impl GspSessionPool {
                 if s.dma_retained || s.hs_unquiesced {
                     return Err(-16);
                 }
+                break;
+            }
+        }
+        let mut idx = None;
+        let mut already_ga10x_owned = false;
+        for (i, r) in self.ga10x_claims.iter().enumerate() {
+            if r.is_occupied() && r.gpu_id == gpu_id {
+                if r.booting {
+                    return Err(-16);
+                }
                 idx = Some(i);
+                already_ga10x_owned = r.owned;
                 break;
             }
         }
         if idx.is_none() {
-            for (i, s) in self.sessions.iter().enumerate() {
-                if !s.is_occupied() {
+            for (i, r) in self.ga10x_claims.iter().enumerate() {
+                if !r.is_occupied() {
                     idx = Some(i);
                     break;
                 }
@@ -1766,56 +1938,100 @@ impl GspSessionPool {
         let i = idx.ok_or(-12)?;
         let claim_gen = self.next_claim_gen;
         self.next_claim_gen = self.next_claim_gen.wrapping_add(1).max(1);
-        let s = &mut self.sessions[i];
-        s.gpu_id = gpu_id;
-        s.ga10x_booting = true;
-        s.ga10x_owned = already_ga10x_owned;
-        s.ga10x_claim_gen = claim_gen;
+        let r = &mut self.ga10x_claims[i];
+        r.gpu_id = gpu_id;
+        r.booting = true;
+        r.owned = already_ga10x_owned;
+        r.claim_gen = claim_gen;
         Ok(claim_gen)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    fn mark_ga10x_active(&mut self, gpu_id: u32) {
-        if let Some(s) = self
-            .sessions
+    fn mark_ga10x_active(&mut self, gpu_id: u32, claim_gen: u64) {
+        if let Some(r) = self
+            .ga10x_claims
             .iter_mut()
-            .find(|s| s.gpu_id == gpu_id && s.ga10x_booting)
+            .find(|r| r.is_occupied() && r.gpu_id == gpu_id && r.booting && r.claim_gen == claim_gen)
         {
-            s.ga10x_booting = false;
-            s.ga10x_owned = true;
+            r.booting = false;
+            r.owned = true;
         }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     fn finish_ga10x_fallback_claim(&mut self, gpu_id: u32, claim_gen: u64, still_owned: bool) {
-        if let Some(s) = self
-            .sessions
+        if let Some(r) = self
+            .ga10x_claims
             .iter_mut()
-            .find(|s| s.gpu_id == gpu_id && s.ga10x_claim_gen == claim_gen)
+            .find(|r| r.is_occupied() && r.gpu_id == gpu_id && r.claim_gen == claim_gen)
         {
-            s.ga10x_booting = false;
-            s.ga10x_owned = still_owned;
-            if !s.is_occupied() {
-                s.gpu_id = 0;
-                s.pci = ptr::null_mut();
-                s.ga10x_claim_gen = 0;
+            r.booting = false;
+            r.owned = still_owned;
+            if !r.is_occupied() {
+                *r = Ga10xOwnershipRecord::empty();
             }
         }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     fn release_ga10x_ownership(&mut self, gpu_id: u32) {
-        if let Some(s) = self
-            .sessions
+        if let Some(r) = self
+            .ga10x_claims
             .iter_mut()
-            .find(|s| s.gpu_id == gpu_id && s.ga10x_owned && !s.ga10x_booting)
+            .find(|r| r.is_occupied() && r.gpu_id == gpu_id && r.owned && !r.booting)
         {
-            s.ga10x_owned = false;
-            s.ga10x_claim_gen = 0;
-            if !s.is_occupied() {
-                s.gpu_id = 0;
-                s.pci = ptr::null_mut();
+            *r = Ga10xOwnershipRecord::empty();
+        }
+    }
+
+    fn classify_gpu_for_boot(
+        &self,
+        gpu_id: u32,
+        level: u32,
+        is_runtime_worker: bool,
+        ga10x_fallback_eligible: bool,
+    ) -> (
+        ExistingSessionAction,
+        Option<(u64, u64, u64, Option<nv_rs_core::rmapi::gpu::FbTopology>)>,
+    ) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(rec) = self.ga10x_record_for(gpu_id) {
+            if rec.booting {
+                return (ExistingSessionAction::Busy, None);
             }
+            if rec.owned {
+                return if ga10x_fallback_eligible {
+                    (ExistingSessionAction::RouteToGa10x, None)
+                } else {
+                    (ExistingSessionAction::Busy, None)
+                };
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = ga10x_fallback_eligible;
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
+        {
+            let action = classify_existing_session(existing, level, is_runtime_worker);
+            let adopted_facts = if action == ExistingSessionAction::AdoptActive {
+                #[cfg(not(nv_rs_edu_guest))]
+                let topo = existing.published_fb_topology;
+                #[cfg(nv_rs_edu_guest)]
+                let topo: Option<nv_rs_core::rmapi::gpu::FbTopology> = None;
+                Some((
+                    existing.published_usable_base,
+                    existing.published_client_end,
+                    existing.published_vram_total_bytes,
+                    topo,
+                ))
+            } else {
+                None
+            };
+            (action, adopted_facts)
+        } else {
+            (ExistingSessionAction::ProceedToBoot, None)
         }
     }
 }
@@ -1854,11 +2070,12 @@ impl Drop for BootSlotClaim {
     }
 }
 
-/// RAII guard for a per-GPU GA10x fallback reservation in `GSP_SESSIONS`.
+/// RAII guard for a per-GPU GA10x fallback reservation in `GSP_SESSIONS.ga10x_claims`.
 ///
 /// Reserves `gpu_id` before `ga10x::open` runs so concurrent native boots cannot claim the GPU
-/// across the lock drop, transitions to live `ga10x_owned` visibility once `ga10x::boot` completes,
-/// and releases the reservation cleanly on failure if `ga10x` holds no active/quarantined slot.
+/// across the lock drop, transitions to live `owned` visibility when the runtime worker enters
+/// park (or on return from a diagnostic open), and releases the reservation cleanly on failure
+/// if `ga10x` holds no active/quarantined slot.
 #[cfg(not(nv_rs_edu_guest))]
 struct Ga10xFallbackClaim {
     gpu_id: u32,
@@ -1903,18 +2120,18 @@ impl Drop for Ga10xFallbackClaim {
     }
 }
 
-/// Transitions an in-progress GA10x fallback reservation in `GSP_SESSIONS` from `ga10x_booting`
-/// to live `ga10x_owned` once `ga10x::open` confirms the GPU is booted (before parking).
+/// Transitions an in-progress GA10x fallback reservation in `GSP_SESSIONS.ga10x_claims` from
+/// `booting` to live `owned` for the dedicated runtime worker once `ga10x::open` is ready to park.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn on_ga10x_boot_complete(gpu_id: u32) {
+pub(crate) fn on_ga10x_boot_complete(gpu_id: u32, claim_gen: u64) {
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    pool.mark_ga10x_active(gpu_id);
+    pool.mark_ga10x_active(gpu_id, claim_gen);
 }
 
-/// Clears live `ga10x_owned` ownership in `GSP_SESSIONS` after `ga10x::end` confirms the GA10x
-/// slot returned cleanly to `FREE`.
+/// Clears live `owned` GA10x ownership in `GSP_SESSIONS.ga10x_claims` after `ga10x::end`
+/// confirms no GA10x slot remains for `gpu_id`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn release_ga10x_ownership(gpu_id: u32) {
@@ -1927,7 +2144,7 @@ pub(crate) fn release_ga10x_ownership(gpu_id: u32) {
 #[inline(never)]
 fn run_ga10x_fallback(pci: *mut c_void, gpu_id: u32, level: u32) -> Result<(), i32> {
     let claim = Ga10xFallbackClaim::acquire(gpu_id)?;
-    let res = crate::ga10x::open(pci, level);
+    let res = crate::ga10x::open(pci, level, claim.claim_gen);
     claim.finish(crate::ga10x::has_slot_for(gpu_id));
     res
 }
@@ -1937,7 +2154,7 @@ enum ExistingSessionAction {
     /// No blocking active/booting/quarantined/GA10x session prevents proceeding to boot or
     /// retrying a transiently `dma_retained` slot.
     ProceedToBoot,
-    /// Slot is already owned by the GA10x backend (and not currently booting); route to
+    /// GPU is already owned by the GA10x backend (and not currently booting); route to
     /// `run_ga10x_fallback` so runtime-worker adoption / re-entry reaches `ga10x::open`.
     RouteToGa10x,
     /// Active quiesced native session reused by a non-worker `level >= 9` open.
@@ -1952,17 +2169,9 @@ fn classify_existing_session(
     existing: &LiveGspSession,
     level: u32,
     is_runtime_worker: bool,
-    ga10x_fallback_eligible: bool,
 ) -> ExistingSessionAction {
-    if existing.booting || existing.hs_unquiesced || existing.ga10x_booting {
+    if existing.booting || existing.hs_unquiesced {
         return ExistingSessionAction::Busy;
-    }
-    if existing.ga10x_owned {
-        return if ga10x_fallback_eligible {
-            ExistingSessionAction::RouteToGa10x
-        } else {
-            ExistingSessionAction::Busy
-        };
     }
     if existing.active {
         if existing.dma_retained {
@@ -4248,6 +4457,35 @@ fn publish_gsp_session_facts(
     }
 }
 
+/// Verifies under `GspSessionsGuard` that `gpu_id` still holds an active, quiesced native
+/// session immediately before publishing facts and again under the park guard immediately
+/// before entering `nv_rs_runtime_park`, skipping publish/park if the session became
+/// `hs_unquiesced` (`-EIO`) or inactive/gone (`-EBUSY`).
+#[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
+fn run_verified_publish_and_park<FPub, FPark>(
+    gpu_id: u32,
+    publish: FPub,
+    park_locked: FPark,
+) -> Result<(), i32>
+where
+    FPub: FnOnce(),
+    FPark: FnOnce(),
+{
+    {
+        let _check_guard = GspSessionsGuard::acquire();
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+        pool.verify_adoptable_active_session(gpu_id)?;
+    }
+    publish();
+    {
+        let _park_guard = GspSessionsGuard::acquire();
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+        pool.verify_adoptable_active_session(gpu_id)?;
+        park_locked();
+    }
+    Ok(())
+}
+
 /// Executes the Turing–Blackwell GSP-RM boot pipeline (R620 default with GA102/GA106
 /// HS-Falcon FWSEC/Booter + `GMCAPI_CMD_GSP_INIT`, R580 compat/fallback) and installs
 /// a persistent `LiveGspSession` when `level >= 9` (`runtime_engines=1`).
@@ -4302,35 +4540,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         let is_runtime_worker = false;
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
-        if let Some(existing) = pool
-            .sessions
-            .iter()
-            .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
-        {
-            let action = classify_existing_session(
-                existing,
-                level,
-                is_runtime_worker,
-                ga10x_fallback_eligible,
-            );
-            let adopted_facts = if action == ExistingSessionAction::AdoptActive {
-                #[cfg(not(nv_rs_edu_guest))]
-                let topo = existing.published_fb_topology;
-                #[cfg(nv_rs_edu_guest)]
-                let topo: Option<nv_rs_core::rmapi::gpu::FbTopology> = None;
-                Some((
-                    existing.published_usable_base,
-                    existing.published_client_end,
-                    existing.published_vram_total_bytes,
-                    topo,
-                ))
-            } else {
-                None
-            };
-            (action, adopted_facts)
-        } else {
-            (ExistingSessionAction::ProceedToBoot, None)
-        }
+        pool.classify_gpu_for_boot(gpu_id, level, is_runtime_worker, ga10x_fallback_eligible)
     };
     match precheck.0 {
         ExistingSessionAction::ProceedToBoot => {}
@@ -4346,17 +4556,19 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             if let Some((usable_base, client_end, vram_total_bytes, fb_topology)) = precheck.1 {
                 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
                 {
-                    publish_gsp_session_facts(
+                    run_verified_publish_and_park(
                         gpu_id,
-                        usable_base,
-                        client_end,
-                        vram_total_bytes,
-                        fb_topology,
-                    );
-                    {
-                        let _park_guard = GspSessionsGuard::acquire();
-                        unsafe { nv_rs_runtime_park(pci) };
-                    }
+                        || {
+                            publish_gsp_session_facts(
+                                gpu_id,
+                                usable_base,
+                                client_end,
+                                vram_total_bytes,
+                                fb_topology,
+                            );
+                        },
+                        || unsafe { nv_rs_runtime_park(pci) },
+                    )?;
                     let _node_guard = NodeLockGuard::acquire();
                     teardown_gsp_rm(gpu_id);
                 }
@@ -4652,17 +4864,19 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         #[cfg(all(not(nv_rs_edu_guest), not(test)))]
         {
             let is_runtime_worker = unsafe { nv_rs_is_runtime_kthread() };
-            publish_gsp_session_facts(
+            run_verified_publish_and_park(
                 gpu_id,
-                usable_base,
-                client_end,
-                vram_total_bytes,
-                fb_topology,
-            );
-            {
-                let _park_guard = GspSessionsGuard::acquire();
-                unsafe { nv_rs_runtime_park(pci) };
-            }
+                || {
+                    publish_gsp_session_facts(
+                        gpu_id,
+                        usable_base,
+                        client_end,
+                        vram_total_bytes,
+                        fb_topology,
+                    );
+                },
+                || unsafe { nv_rs_runtime_park(pci) },
+            )?;
             // Only the dedicated runtime kthread tears down the session on stop-request exit;
             // a direct diagnostic VFS open returns immediately from `nv_rs_runtime_park` and
             // leaves the session alive. Always take `NodeLockGuard` before `GspSessionsGuard`
@@ -4687,6 +4901,13 @@ pub(crate) fn test_clear_sessions() {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for s in pool.sessions.iter_mut() {
         *s = LiveGspSession::empty();
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        for r in pool.ga10x_claims.iter_mut() {
+            *r = Ga10xOwnershipRecord::empty();
+        }
+        pool.next_claim_gen = 1;
     }
 }
 
@@ -6723,17 +6944,24 @@ mod tests {
             Ok(0)
         ));
 
-        // Even when both GSP and SEC2 falcon resets succeed, non-zero WPR2_ADDR_HI must NOT
-        // confirm teardown (do not assume falcon resets clear WPR2).
+        // Even when both GSP and SEC2 falcon resets succeed, non-zero WPR2_ADDR_HI with no
+        // `booter_unload_params` must NOT confirm teardown (do not assume falcon resets clear WPR2).
         let mut host_nonzero = FallbackWpr2Host {
             wpr2_hi: Ok(0x0012_3450),
             fail_sec2_reset: false,
             saw_wpr2_read: false,
         };
-        let (ok_nz, log_nz) = LiveGspSession::run_fallback_engine_teardown(&mut host_nonzero, |_| {});
+        let out_nz = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_nonzero,
+            None,
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
         assert!(host_nonzero.saw_wpr2_read);
-        assert!(!ok_nz);
-        assert_eq!(log_nz, 0x0001_2345);
+        assert!(!out_nz.confirmed);
+        assert!(!out_nz.hs_unquiesced);
+        assert_eq!(out_nz.whi_log, 0x0001_2345);
 
         // Failed WPR2_ADDR_HI read is treated as uncleared (fail-closed).
         let mut host_err = FallbackWpr2Host {
@@ -6741,10 +6969,16 @@ mod tests {
             fail_sec2_reset: false,
             saw_wpr2_read: false,
         };
-        let (ok_err, log_err) = LiveGspSession::run_fallback_engine_teardown(&mut host_err, |_| {});
+        let out_err = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_err,
+            None,
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
         assert!(host_err.saw_wpr2_read);
-        assert!(!ok_err);
-        assert_eq!(log_err, u32::MAX);
+        assert!(!out_err.confirmed);
+        assert_eq!(out_err.whi_log, u32::MAX);
 
         // Both resets succeed AND checked WPR2_ADDR_HI read confirms `(val >> 4) == 0`.
         let mut host_clear = FallbackWpr2Host {
@@ -6752,11 +6986,16 @@ mod tests {
             fail_sec2_reset: false,
             saw_wpr2_read: false,
         };
-        let (ok_clr, log_clr) =
-            LiveGspSession::run_fallback_engine_teardown(&mut host_clear, |_| {});
+        let out_clr = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_clear,
+            None,
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
         assert!(host_clear.saw_wpr2_read);
-        assert!(ok_clr);
-        assert_eq!(log_clr, 0);
+        assert!(out_clr.confirmed);
+        assert_eq!(out_clr.whi_log, 0);
 
         // SEC2 reset failure keeps teardown unconfirmed even if WPR2 reads clear.
         let mut host_sec2_fail = FallbackWpr2Host {
@@ -6764,8 +7003,205 @@ mod tests {
             fail_sec2_reset: true,
             saw_wpr2_read: false,
         };
-        let (ok_s2, _) = LiveGspSession::run_fallback_engine_teardown(&mut host_sec2_fail, |_| {});
-        assert!(!ok_s2);
+        let out_s2 = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_sec2_fail,
+            None,
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_s2.confirmed);
+    }
+
+    #[test]
+    fn fallback_teardown_runs_booter_unload_for_nonzero_wpr2_and_fails_closed_on_error() {
+        struct FallbackUnloadHost {
+            wpr2_hi: Result<u32, NvStatus>,
+            wpr2_after_unload: Result<u32, NvStatus>,
+            unload_mb0: u32,
+            unload_mb1: u32,
+            halt_timeout: bool,
+            fail_quiesce_after_start: bool,
+            sec2_started: bool,
+        }
+        impl RegisterIo for FallbackUnloadHost {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI {
+                    return self.wpr2_hi;
+                }
+                let sec2 = FalconRegs::GA102_SEC2;
+                if self.sec2_started && self.fail_quiesce_after_start {
+                    if offset == sec2.reg_base + flcn_off::CPUCTL {
+                        return Ok(0); // never halted -> triggers halt timeout
+                    }
+                    if offset >= sec2.reg_base && offset < sec2.reg_base + 0x1000 {
+                        return Err(NvStatus(0x55)); // quiesce reset fails -> Unquiesced
+                    }
+                }
+                if offset == sec2.reg_base + flcn_off::DMATRFCMD {
+                    return Ok(flcn_off::DMATRFCMD_IDLE);
+                }
+                if offset == sec2.reg_base + flcn_off::CPUCTL {
+                    return Ok(if self.halt_timeout {
+                        0
+                    } else {
+                        flcn_off::CPUCTL_HALTED
+                    });
+                }
+                if offset == sec2.reg_base + flcn_off::MAILBOX0 {
+                    return Ok(self.unload_mb0);
+                }
+                if offset == sec2.reg_base + flcn_off::MAILBOX1 {
+                    return Ok(self.unload_mb1);
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                let sec2 = FalconRegs::GA102_SEC2;
+                if offset == sec2.reg_base + flcn_off::CPUCTL {
+                    self.sec2_started = true;
+                    if !self.halt_timeout && !self.fail_quiesce_after_start {
+                        self.wpr2_hi = self.wpr2_after_unload;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let ul_params = HsFalconExecParams {
+            image_dma: 0x1000_0000,
+            imem_off: 0,
+            imem_size: 0,
+            imem_pa: 0,
+            imem_va: 0,
+            dmem_off: 0,
+            dmem_size: 0,
+            dmem_pa: 0,
+            dmem_va: u32::MAX,
+            pkc_data_offset: 0,
+            engine_id_mask: 0x1,
+            ucode_id: 1,
+            mailbox0_in: 0,
+            mailbox1_in: 0,
+            max_poll_iters: 2,
+        };
+
+        // 1. Nonzero WPR2 (regardless of FRTS offset) + Booter Unload succeeds with mailbox0 == 0
+        //    and checked WPR2 read returns 0 -> teardown confirmed, not unquiesced.
+        let mut host_ok = FallbackUnloadHost {
+            wpr2_hi: Ok(0x00ff_fff0),
+            wpr2_after_unload: Ok(0),
+            unload_mb0: 0,
+            unload_mb1: 0,
+            halt_timeout: false,
+            fail_quiesce_after_start: false,
+            sec2_started: false,
+        };
+        let mut bm_enabled = false;
+        let mut sb_called = false;
+        let out_ok = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_ok,
+            Some(&ul_params),
+            || {
+                bm_enabled = true;
+                true
+            },
+            |_| {
+                sb_called = true;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(bm_enabled);
+        assert!(sb_called);
+        assert!(host_ok.sec2_started);
+        assert!(out_ok.confirmed);
+        assert!(!out_ok.hs_unquiesced);
+        assert_eq!(out_ok.whi_log, 0);
+        assert_eq!(out_ok.unload_log, Some((0, 0)));
+
+        // 2. Booter Unload returns nonzero mailbox0 -> stays unconfirmed (DMA retained).
+        let mut host_mb_err = FallbackUnloadHost {
+            wpr2_hi: Ok(0x0012_3450),
+            wpr2_after_unload: Ok(0),
+            unload_mb0: 0x29,
+            unload_mb1: 0,
+            halt_timeout: false,
+            fail_quiesce_after_start: false,
+            sec2_started: false,
+        };
+        let out_mb = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_mb_err,
+            Some(&ul_params),
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_mb.confirmed);
+        assert!(!out_mb.hs_unquiesced);
+        assert_eq!(out_mb.unload_log, Some((0x29, 0)));
+
+        // 3. Booter Unload returns mailbox0 == 0 but WPR2 stays nonzero -> stays unconfirmed.
+        let mut host_wpr_stuck = FallbackUnloadHost {
+            wpr2_hi: Ok(0x0012_3450),
+            wpr2_after_unload: Ok(0x0012_3450),
+            unload_mb0: 0,
+            unload_mb1: 0,
+            halt_timeout: false,
+            fail_quiesce_after_start: false,
+            sec2_started: false,
+        };
+        let out_stuck = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_wpr_stuck,
+            Some(&ul_params),
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_stuck.confirmed);
+        assert!(!out_stuck.hs_unquiesced);
+        assert_eq!(out_stuck.whi_log, 0x0001_2345);
+
+        // 4. Booter Unload hits HsFalconExecError::Unquiesced -> latches `hs_unquiesced`.
+        let mut host_unq = FallbackUnloadHost {
+            wpr2_hi: Ok(0x0012_3450),
+            wpr2_after_unload: Ok(0x0012_3450),
+            unload_mb0: 0,
+            unload_mb1: 0,
+            halt_timeout: true,
+            fail_quiesce_after_start: true,
+            sec2_started: false,
+        };
+        let out_unq = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_unq,
+            Some(&ul_params),
+            || true,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!out_unq.confirmed);
+        assert!(out_unq.hs_unquiesced);
+
+        // 5. Failed bus-master enable prevents SEC2 DMA execution and retains DMA.
+        let mut host_no_bm = FallbackUnloadHost {
+            wpr2_hi: Ok(0x0012_3450),
+            wpr2_after_unload: Ok(0),
+            unload_mb0: 0,
+            unload_mb1: 0,
+            halt_timeout: false,
+            fail_quiesce_after_start: false,
+            sec2_started: false,
+        };
+        let out_no_bm = LiveGspSession::run_fallback_engine_teardown(
+            &mut host_no_bm,
+            Some(&ul_params),
+            || false,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(!host_no_bm.sec2_started);
+        assert!(!out_no_bm.confirmed);
+        assert!(!out_no_bm.hs_unquiesced);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -6775,46 +7211,63 @@ mod tests {
         test_clear_sessions();
         const GPU_A: u32 = 0x000d_0000;
 
-        // 1. Fresh uncontended GA10x fallback reserves the slot (`ga10x_booting = true`) before
-        //    `ga10x::open` runs, blocking concurrent native boots and overlapping GA10x boots.
+        // 1. Fresh uncontended GA10x fallback reserves a GA10x ownership record (`booting = true`)
+        //    before `ga10x::open` runs, blocking concurrent native boots and overlapping GA10x boots.
         let claim1 = Ga10xFallbackClaim::acquire(GPU_A).expect("uncontended GA10x fallback");
+        let gen1 = claim1.claim_gen;
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
         assert_eq!(Ga10xFallbackClaim::acquire(GPU_A).err(), Some(-16));
         assert!(!has_session_for(GPU_A));
+        // While diagnostic open still holds `claim1` (without calling `on_ga10x_boot_complete`),
+        // `classify_gpu_for_boot` returns `Busy` so a runtime worker cannot prematurely adopt.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert_eq!(
+                pool.classify_gpu_for_boot(GPU_A, 9, true, true).0,
+                ExistingSessionAction::Busy
+            );
+        }
 
-        // 2. Completing `ga10x::boot` exposes live `ga10x_owned = true, ga10x_booting = false`.
-        //    Native boot remains rejected with -EBUSY, while a subsequent GA10x worker adoption
-        //    can re-enter cleanly.
-        on_ga10x_boot_complete(GPU_A);
+        // 2. Completing diagnostic open (`claim1.finish(true)`) hands off live `owned = true,
+        //    booting = false`. Native boot remains rejected with -EBUSY, while a subsequent
+        //    GA10x worker adoption routes cleanly via `RouteToGa10x`.
         claim1.finish(true);
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
         {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
-            let s = pool
-                .sessions
-                .iter()
-                .find(|s| s.is_occupied() && s.gpu_id == GPU_A)
-                .expect("ga10x_owned slot present");
-            assert!(s.ga10x_owned);
-            assert!(!s.ga10x_booting);
+            let r = pool
+                .ga10x_record_for(GPU_A)
+                .expect("ga10x ownership record present");
+            assert!(r.owned);
+            assert!(!r.booting);
             assert_eq!(
-                classify_existing_session(s, 9, true, true),
+                pool.classify_gpu_for_boot(GPU_A, 9, true, true).0,
                 ExistingSessionAction::RouteToGa10x
             );
             assert_eq!(
-                classify_existing_session(s, 9, true, false),
+                pool.classify_gpu_for_boot(GPU_A, 9, true, false).0,
                 ExistingSessionAction::Busy
             );
         }
 
-        // 3. Subsequent runtime worker open on an already-GA10x-owned GPU re-acquires cleanly.
+        // 3. Subsequent runtime worker open on an already-GA10x-owned GPU re-acquires cleanly;
+        //    stale `on_ga10x_boot_complete(GPU_A, gen1)` cannot clear the worker's `booting` state.
         let claim2 =
             Ga10xFallbackClaim::acquire(GPU_A).expect("worker adoption on ga10x-owned GPU");
+        let gen2 = claim2.claim_gen;
+        assert_ne!(gen1, gen2);
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
-        on_ga10x_boot_complete(GPU_A);
+        on_ga10x_boot_complete(GPU_A, gen1);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert!(pool.ga10x_record_for(GPU_A).unwrap().booting);
+        }
+        on_ga10x_boot_complete(GPU_A, gen2);
 
-        // 4. `ga10x::end` releasing ownership frees the slot so a later native boot succeeds, and
+        // 4. `ga10x::end` releasing ownership frees the record so a later native boot succeeds, and
         //    a stale `claim2.finish(false)` after re-claim does NOT clobber the new native slot.
         release_ga10x_ownership(GPU_A);
         {
@@ -6829,7 +7282,7 @@ mod tests {
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
         drop(native_claim);
 
-        // 5. Quarantined GA10x failure (`finish(true)`) keeps `ga10x_owned` set so native boot
+        // 5. Quarantined GA10x failure (`finish(true)`) keeps `owned` set so native boot
         //    cannot touch a GPU that `ga10x` quarantined.
         let claim3 = Ga10xFallbackClaim::acquire(GPU_A).expect("fresh GA10x fallback");
         claim3.finish(true);
@@ -6858,6 +7311,130 @@ mod tests {
         test_clear_sessions();
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ga10x_fallback_admits_ninth_gpu_when_all_native_slots_are_occupied() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+
+        // Fill all 8 native `GSP_SESSIONS` slots with active GPUs 0..7.
+        for i in 0..MAX_GSP_SESSIONS {
+            test_set_session(i, 0x0020_0000 + i as u32, true, false);
+        }
+        const GPU_9TH: u32 = 0x0020_0008;
+
+        // Native boot for the 9th GPU hits native pool capacity (-ENOMEM = -12).
+        assert_eq!(BootSlotClaim::acquire(GPU_9TH).err(), Some(-12));
+
+        // GA10x fallback for the 9th GPU uses the dedicated 32-entry ownership table and SUCCEEDS.
+        let claim9 = Ga10xFallbackClaim::acquire(GPU_9TH)
+            .expect("GA10x fallback must succeed for 9th GPU when native slots are full");
+        // Cross-backend single-GPU exclusion still holds in both directions.
+        assert_eq!(Ga10xFallbackClaim::acquire(0x0020_0000).err(), Some(-16));
+        assert_eq!(BootSlotClaim::acquire(GPU_9TH).err(), Some(-16));
+        claim9.finish(false);
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn adopt_active_recheck_rejects_unquiesced_or_inactive_before_publish_and_before_park() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0021_0000;
+
+        // 1. Active & quiesced session: both publish and park run cleanly.
+        test_set_session(0, GPU_A, true, false);
+        let mut published = false;
+        let mut parked = false;
+        assert_eq!(
+            run_verified_publish_and_park(
+                GPU_A,
+                || published = true,
+                || parked = true,
+            ),
+            Ok(())
+        );
+        assert!(published);
+        assert!(parked);
+
+        // 2. Session latches `hs_unquiesced` BEFORE publish -> Err(-5), neither runs.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            pool.sessions[0].hs_unquiesced = true;
+        }
+        published = false;
+        parked = false;
+        assert_eq!(
+            run_verified_publish_and_park(
+                GPU_A,
+                || published = true,
+                || parked = true,
+            ),
+            Err(-5)
+        );
+        assert!(!published);
+        assert!(!parked);
+
+        // 3. Session latches `hs_unquiesced` in the window BETWEEN publish and park ->
+        //    publish ran, park is skipped, returns Err(-5).
+        test_set_session(0, GPU_A, true, false);
+        published = false;
+        parked = false;
+        assert_eq!(
+            run_verified_publish_and_park(
+                GPU_A,
+                || {
+                    published = true;
+                    let _guard = GspSessionsGuard::acquire();
+                    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                    pool.sessions[0].hs_unquiesced = true;
+                },
+                || parked = true,
+            ),
+            Err(-5)
+        );
+        assert!(published);
+        assert!(!parked);
+
+        // 4. Session becomes inactive (`active = false`) between publish and park ->
+        //    park is skipped, returns Err(-16).
+        test_set_session(0, GPU_A, true, false);
+        published = false;
+        parked = false;
+        assert_eq!(
+            run_verified_publish_and_park(
+                GPU_A,
+                || {
+                    published = true;
+                    let _guard = GspSessionsGuard::acquire();
+                    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                    pool.sessions[0].active = false;
+                },
+                || parked = true,
+            ),
+            Err(-16)
+        );
+        assert!(published);
+        assert!(!parked);
+
+        // 5. Missing slot -> Err(-16), neither runs.
+        test_clear_sessions();
+        published = false;
+        parked = false;
+        assert_eq!(
+            run_verified_publish_and_park(
+                GPU_A,
+                || published = true,
+                || parked = true,
+            ),
+            Err(-16)
+        );
+        assert!(!published);
+        assert!(!parked);
+    }
+
     #[test]
     fn transient_dma_retained_slot_retries_on_boot_while_hs_unquiesced_stays_quarantined() {
         let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
@@ -6872,7 +7449,7 @@ mod tests {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
             assert_eq!(
-                classify_existing_session(&pool.sessions[0], 9, true, false),
+                classify_existing_session(&pool.sessions[0], 9, true),
                 ExistingSessionAction::ProceedToBoot
             );
         }
@@ -6891,7 +7468,7 @@ mod tests {
             s.dma_retained = true;
             s.sysmem_flush_programmed = true;
             assert_eq!(
-                classify_existing_session(s, 9, true, false),
+                classify_existing_session(s, 9, true),
                 ExistingSessionAction::ProceedToBoot
             );
         }
@@ -6909,7 +7486,7 @@ mod tests {
             s.hs_unquiesced = true;
             s.dma_retained = true;
             assert_eq!(
-                classify_existing_session(s, 9, true, false),
+                classify_existing_session(s, 9, true),
                 ExistingSessionAction::Busy
             );
         }
@@ -6929,61 +7506,53 @@ mod tests {
         // - non-worker diagnostic open reuses it (`ReuseActive`)
         // - level < 9 is rejected (`Busy`)
         assert_eq!(
-            classify_existing_session(&s, 9, true, true),
+            classify_existing_session(&s, 9, true),
             ExistingSessionAction::AdoptActive
         );
         assert_eq!(
-            classify_existing_session(&s, 9, false, true),
+            classify_existing_session(&s, 9, false),
             ExistingSessionAction::ReuseActive
         );
         assert_eq!(
-            classify_existing_session(&s, 8, true, true),
+            classify_existing_session(&s, 8, true),
             ExistingSessionAction::Busy
         );
         assert_eq!(
-            classify_existing_session(&s, 8, false, true),
+            classify_existing_session(&s, 8, false),
             ExistingSessionAction::Busy
         );
 
-        // `booting`, `dma_retained` (while active), `hs_unquiesced`, and `ga10x_booting` all
+        // `booting`, `dma_retained` (while active), and `hs_unquiesced` all
         // return `Busy` (-EBUSY) for both worker and non-worker opens.
         s.booting = true;
         assert_eq!(
-            classify_existing_session(&s, 9, true, true),
+            classify_existing_session(&s, 9, true),
             ExistingSessionAction::Busy
         );
         assert_eq!(
-            classify_existing_session(&s, 9, false, true),
+            classify_existing_session(&s, 9, false),
             ExistingSessionAction::Busy
         );
         s.booting = false;
 
         s.dma_retained = true;
         assert_eq!(
-            classify_existing_session(&s, 9, true, true),
+            classify_existing_session(&s, 9, true),
             ExistingSessionAction::Busy
         );
         assert_eq!(
-            classify_existing_session(&s, 9, false, true),
+            classify_existing_session(&s, 9, false),
             ExistingSessionAction::Busy
         );
         s.dma_retained = false;
 
         s.hs_unquiesced = true;
         assert_eq!(
-            classify_existing_session(&s, 9, true, true),
+            classify_existing_session(&s, 9, true),
             ExistingSessionAction::Busy
         );
         assert_eq!(
-            classify_existing_session(&s, 9, false, true),
-            ExistingSessionAction::Busy
-        );
-        s.hs_unquiesced = false;
-
-        s.active = false;
-        s.ga10x_booting = true;
-        assert_eq!(
-            classify_existing_session(&s, 9, true, true),
+            classify_existing_session(&s, 9, false),
             ExistingSessionAction::Busy
         );
     }
