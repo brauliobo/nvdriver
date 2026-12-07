@@ -105,6 +105,26 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
     return ordered
 
 
+def validate_desktop_serial(serial: str) -> list[str]:
+    errors = []
+    for marker in (
+        "NV_RS_DESKTOP_VM_START",
+        "NV_RS_DESKTOP_MODULES_LOADED",
+        "NV_RS_DESKTOP_SMOKE_OK",
+        "NV_RS_DESKTOP_CLEAN_UNLOAD",
+    ):
+        if marker not in serial:
+            errors.append(f"missing marker: {marker}")
+    for bad in (
+        "BUG:", "Oops:", "WARNING: CPU:", "Kernel panic", "checksum is invalid",
+        "NV_RS_MOD_FAIL", "NV_RS_DESKTOP_SMOKE_FAIL", "NV_RS_DESKTOP_UNLOAD_FAIL",
+        "NV_RS_DESKTOP_POWEROFF_FAIL",
+    ):
+        if bad in serial:
+            errors.append(f"found error pattern: {bad}")
+    return errors
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     smoke_src = ROOT / "tools" / "desktop_drm_smoke.c"
@@ -159,11 +179,21 @@ def main() -> int:
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+shutdown_guest() {{
+    sync
+    # Some BusyBox builds omit poweroff. SysRq can return before the kernel
+    # shuts down, so keep PID 1 alive and report a request that never completes.
+    if poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger; then
+        sleep 10
+    fi
+    echo NV_RS_DESKTOP_POWEROFF_FAIL
+    exit 1
+}}
 echo NV_RS_DESKTOP_VM_START
 {dep_lines}
-insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; poweroff -f; }}
-insmod /mods/nvidia_rs_modeset.ko virtual_display=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; poweroff -f; }}
-insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; poweroff -f; }}
+insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; shutdown_guest; }}
+insmod /mods/nvidia_rs_modeset.ko virtual_display=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; shutdown_guest; }}
+insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; shutdown_guest; }}
 echo NV_RS_DESKTOP_MODULES_LOADED
 ls -la /dev/dri /dev/nvidia-rs-modeset 2>&1 || true
 if /desktop-drm-smoke /dev/dri/card0 /dev/nvidia-rs-modeset > /tmp/smoke.json; then
@@ -179,8 +209,7 @@ if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs; then
 else
     echo NV_RS_DESKTOP_UNLOAD_FAIL
 fi
-sync
-poweroff -f
+shutdown_guest
 """
         init_path = fs / "init"
         init_path.write_text(init_script)
@@ -250,17 +279,7 @@ poweroff -f
     log_path = ROOT / "reports" / "vm-desktop-drm-serial.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(out)
-    for marker in (
-        "NV_RS_DESKTOP_VM_START",
-        "NV_RS_DESKTOP_MODULES_LOADED",
-        "NV_RS_DESKTOP_SMOKE_OK",
-        "NV_RS_DESKTOP_CLEAN_UNLOAD",
-    ):
-        if marker not in out:
-            errors.append(f"missing marker: {marker}")
-    for bad in ("BUG:", "Oops:", "WARNING: CPU:", "checksum is invalid", "NV_RS_MOD_FAIL", "NV_RS_DESKTOP_SMOKE_FAIL", "NV_RS_DESKTOP_UNLOAD_FAIL"):
-        if bad in out:
-            errors.append(f"found error pattern: {bad}")
+    errors.extend(validate_desktop_serial(out))
 
     smoke_json = None
     for line in out.splitlines():

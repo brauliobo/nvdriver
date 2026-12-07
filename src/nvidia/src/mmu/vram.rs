@@ -231,8 +231,15 @@ pub fn read_vram_bytes_for_family(
         | ArchFamily::Blackwell1
         | ArchFamily::Blackwell2
         | ArchFamily::Rubin => {
-            let raw = read32(0x0011_83a4).filter(|&v| valid(v))?;
-            u64::from(raw & 0x000f_ffff) << 20
+            // GA100 (PMC_BOOT_42 chip 0x170) keeps `kmemsysReadUsableFbSize_GP102`: its 0x1183a4 is a
+            // priv error. GA102 and later use `_GA102`, which has no fallback.
+            match read32(0x0011_83a4).filter(|&v| valid(v)) {
+                Some(raw) => u64::from(raw & 0x000f_ffff) << 20,
+                None if read32(0x0000_0a00).is_some_and(|b| (b >> 20) & 0x3ff == 0x170) => {
+                    usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+                }
+                None => return None,
+            }
         }
     };
     if VRAM_BYTES_PLAUSIBLE.contains(&bytes) {
@@ -914,11 +921,36 @@ mod tests {
                 .then_some(raw_22g_100ce0)),
             Some(g22)
         );
-        // GA100 0x1183a4 reports exact MiB in [19:0]: 40960 / 65536 / 81920 MiB.
+        // Ampere 0x1183a4 reports exact MiB in [19:0]: 40960 / 65536 / 81920 MiB.
         for (mb, expected) in [(40960u32, g40), (65536u32, g64), (81920u32, g80)] {
             assert_eq!(
                 read_vram_bytes_for_family(ArchFamily::Ampere, |r| (r == 0x11_83a4).then_some(mb)),
                 Some(expected)
+            );
+        }
+        // A100 PCIe 40 GB (seen in a VFIO guest): 0x1183a4 is a priv error, 0x100ce0 is 0x28a (40 x 1 GiB).
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Ampere, |r| match r {
+                0x11_83a4 => Some(0xbadf_5040),
+                0x10_0ce0 => Some(0x28a),
+                0xa00 => Some(0x1700_00a1),
+                _ => None,
+            }),
+            Some(g40)
+        );
+        // GA102 and later (kmemsysReadUsableFbSize_GA102) have no 0x100ce0 fallback, as on master.
+        for (family, boot42) in [
+            (ArchFamily::Ampere, 0x1720_00a1),
+            (ArchFamily::Ada, 0x1940_00a1),
+        ] {
+            assert_eq!(
+                read_vram_bytes_for_family(family, |r| match r {
+                    0x11_83a4 => Some(0xbadf_5040),
+                    0x10_0ce0 => Some(0x28a),
+                    0xa00 => Some(boot42),
+                    _ => None,
+                }),
+                None
             );
         }
 

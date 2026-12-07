@@ -1772,6 +1772,7 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
     selected_device: str | None = None
     listed_device: str | None = None
     gflops: dict[str, float] = {}
+    giops: dict[str, float] = {}
     bandwidth_gbps: dict[str, float] = {}
     for line in section_text.splitlines():
         s = line.strip()
@@ -1786,7 +1787,7 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
             listed_device = m_dev.group(1).strip()
             continue
         m = re.match(
-            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GB/s|GBPS)\b",
+            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)\b",
             s,
             flags=re.IGNORECASE,
         )
@@ -1795,11 +1796,14 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
             val = float(val_str)
             if unit == "GFLOPS":
                 gflops[metric] = val
+            elif unit == "GIOPS":
+                giops[metric] = val
             else:
                 bandwidth_gbps[metric] = val
     return {
         "device": selected_device or listed_device,
         "gflops": gflops,
+        "giops": giops,
         "bandwidth_gbps": bandwidth_gbps,
     }
 

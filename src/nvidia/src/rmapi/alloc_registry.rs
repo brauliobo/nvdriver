@@ -19,7 +19,7 @@ pub struct AllocRecord {
     /// Pages of this record's charge held for the encoded addresses of its first per-device DMA map
     /// (`nv_rs_rmapi_page_array_pages`). They are admitted with the record, so a record admitted up to a ceiling can
     /// still be mapped: without them its map would be refused by the headroom its own admission consumed. The first
-    /// map takes them over ([`AllocLedger::take_map_charge`]); what no map takes over returns with the record.
+    /// map takes them over ([`AllocLedger::charge_map`]); what no map takes over returns with the record.
     pub map_charge: u64,
     pub users: u32,
     pub user_pinned: bool,
@@ -418,14 +418,14 @@ impl AllocLedger {
         (token as u32 as usize).checked_sub(1)
     }
 
-    /// Charges `pages` for the encoded addresses of the per-device DMA map of the record at `ptr`: up to what the
+    /// Charges `pages` for the encoded addresses of the per-device DMA map of the record named by `token`: up to what the
     /// record reserved for it at admission ([`AllocRecord::map_charge`]), then a fresh admission for the rest, so a
     /// record admitted up to a ceiling can still be mapped on its first GPU. Either all of `pages` is charged and the
     /// caller owns them ([`AllocLedger::uncharge_detached`] returns them), or nothing moves and this returns `false`.
     pub fn charge_map(
         &mut self,
         slots: &mut [Option<AllocRecord>],
-        ptr: usize,
+        token: u64,
         pages: u64,
         user_pinned: bool,
         pool_pages: u64,
@@ -435,16 +435,21 @@ impl AllocLedger {
         if pages == 0 {
             return None;
         }
-        // The refund below is keyed by the record's token, which is what a map outliving this critical section needs
-        // ([`AllocLedger::return_map_charge`]).
-        let token = Self::token_of(slots, ptr);
-        let taken = self.take_map_charge(slots, ptr, pages);
-        let rest = pages - taken;
-        if rest > 0 && !self.admits_fresh(rest, user_pinned, pool_pages, total_max, mem_max) {
-            // Nothing was spent: the record keeps the pages it had reserved for this map.
-            self.return_map_charge(slots, token, taken, user_pinned);
+        // The caller already has the allocation token under the allocation lock.
+        // Check the full identity (including its generation), not just the slot.
+        let rec = slots.get_mut(Self::slot_of(token)?)?.as_mut()?;
+        if rec.token != token {
             return None;
         }
+        let taken = pages.min(rec.map_charge);
+        let rest = pages - taken;
+        // Moving the record's reservation does not alter the total charge.
+        // Admit the fresh part before changing either owner, so failure is a no-op.
+        if rest > 0 && !self.admits_fresh(rest, user_pinned, pool_pages, total_max, mem_max) {
+            return None;
+        }
+        rec.map_charge -= taken;
+        rec.charge = rec.charge.saturating_sub(taken);
         self.charge_detached(rest, user_pinned);
         Some(taken)
     }
@@ -469,29 +474,15 @@ impl AllocLedger {
         if pages == 0 {
             return;
         }
-        if token != 0 {
-            for rec in slots.iter_mut().flatten() {
-                if rec.token == token {
-                    rec.map_charge = rec.map_charge.saturating_add(pages);
-                    rec.charge = rec.charge.saturating_add(pages);
-                    return;
-                }
+        if let Some(Some(rec)) = Self::slot_of(token).and_then(|i| slots.get_mut(i)) {
+            if rec.token == token {
+                // A freed record can still hold references and its charge.
+                rec.map_charge = rec.map_charge.saturating_add(pages);
+                rec.charge = rec.charge.saturating_add(pages);
+                return;
             }
         }
         self.uncharge_detached(pages, user_pinned);
-    }
-
-    /// The token of the live or freed record at `ptr`, 0 when no record has that address.
-    fn token_of(slots: &[Option<AllocRecord>], ptr: usize) -> u64 {
-        if ptr == 0 {
-            return 0;
-        }
-        for rec in slots.iter().flatten() {
-            if rec.ptr == ptr {
-                return rec.token;
-            }
-        }
-        0
     }
 
     /// Charges `pages` on behalf of something that is not an allocation record - a shared-file extent, a record's
@@ -503,35 +494,6 @@ impl AllocLedger {
         if user_pinned {
             self.user_pinned_pages = self.user_pinned_pages.saturating_add(pages);
         }
-    }
-
-    /// Takes up to `pages` of the map charge of the record at `ptr` over into a per-device DMA map
-    /// ([`AllocRecord::map_charge`]). The pages stay in `total_pages` - the map owes them to the budget from here and
-    /// returns them when it goes ([`AllocLedger::uncharge_detached`]) - so only their owner changes. Returns how many
-    /// the record held: 0 for a map on a second GPU, or for a record that reserved none.
-    pub fn take_map_charge(
-        &mut self,
-        slots: &mut [Option<AllocRecord>],
-        ptr: usize,
-        pages: u64,
-    ) -> u64 {
-        if ptr == 0 || pages == 0 {
-            return 0;
-        }
-        for rec in slots.iter_mut().flatten() {
-            if rec.ptr != ptr {
-                continue;
-            }
-            let taken = if pages > rec.map_charge {
-                rec.map_charge
-            } else {
-                pages
-            };
-            rec.map_charge -= taken;
-            rec.charge = rec.charge.saturating_sub(taken);
-            return taken;
-        }
-        0
     }
 
     /// Returns a detached charge when what it paid for goes.
@@ -1311,7 +1273,7 @@ mod tests {
         assert!(!ledger.admits_fresh(1, false, 0, 65, 65));
         // the map's array still fits: the record already holds it
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 1, false, 0, 65, 65)
+            .charge_map(&mut slots, token, 1, false, 0, 65, 65)
             .is_some());
         // and the map now owns it: the record returns 64, the map 1
         let released = ledger.mark_freed_and_put(&mut slots, token);
@@ -1336,14 +1298,14 @@ mod tests {
         let token = ledger.insert(&mut slots, 0x1000, 64, 64, 1, false).unwrap();
         // 64 charged + 1 reserved for the map = 65, so 5 pages of headroom
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 1, false, 0, 70, 70)
+            .charge_map(&mut slots, token, 1, false, 0, 70, 70)
             .is_some());
         // a second map has no reservation left: 5 pages fit, 6 do not
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 5, false, 0, 70, 70)
+            .charge_map(&mut slots, token, 5, false, 0, 70, 70)
             .is_some());
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 6, false, 0, 70, 70)
+            .charge_map(&mut slots, token, 6, false, 0, 70, 70)
             .is_none());
         // a refused map charge moves nothing
         assert_eq!(ledger.total_pages(), 70);
@@ -1366,12 +1328,12 @@ mod tests {
         // the first two pages come from the reservation, the two that follow do not fit
         assert_eq!(ledger.total_pages(), 20);
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 6, false, 0, 20, 20)
+            .charge_map(&mut slots, token, 6, false, 0, 20, 20)
             .is_none());
         // nothing moved: the record still holds its four pages, which the next attempt gets
         assert_eq!(ledger.total_pages(), 20);
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 3, false, 0, 20, 20)
+            .charge_map(&mut slots, token, 3, false, 0, 20, 20)
             .is_some());
         assert_eq!(ledger.total_pages(), 20);
         let released = ledger.mark_freed_and_put(&mut slots, token);
@@ -1398,16 +1360,16 @@ mod tests {
         assert_eq!(ledger.total_pages(), 18);
         // the first map takes the whole reservation, and nothing is left over for a second one
         let taken = ledger
-            .charge_map(&mut slots, 0x1000, 2, false, 0, 18, 18)
+            .charge_map(&mut slots, token, 2, false, 0, 18, 18)
             .unwrap();
         assert_eq!(taken, 2);
         assert!(ledger
-            .charge_map(&mut slots, 0x1000, 1, false, 0, 18, 18)
+            .charge_map(&mut slots, token, 1, false, 0, 18, 18)
             .is_none());
         // the map is not created: the record gets its two pages back and can try again
         ledger.return_map_charge(&mut slots, token, taken, false);
         assert_eq!(
-            ledger.charge_map(&mut slots, 0x1000, 2, false, 0, 18, 18),
+            ledger.charge_map(&mut slots, token, 2, false, 0, 18, 18),
             Some(2)
         );
         assert_eq!(ledger.total_pages(), 18);
@@ -1427,7 +1389,7 @@ mod tests {
         assert!(ledger.reserve(16, false, false, 0, 20, 20));
         let token = ledger.insert(&mut slots, 0x1000, 16, 16, 2, false).unwrap();
         let taken = ledger
-            .charge_map(&mut slots, 0x1000, 2, false, 0, 20, 20)
+            .charge_map(&mut slots, token, 2, false, 0, 20, 20)
             .unwrap();
         // the record dies first; the map still holds the two pages it took over
         let released = ledger.mark_freed_and_put(&mut slots, token);
@@ -1452,7 +1414,7 @@ mod tests {
         assert!(ledger.reserve(16, false, false, 0, 40, 40));
         let old = ledger.insert(&mut slots, ptr, 16, 16, 2, false).unwrap();
         let taken = ledger
-            .charge_map(&mut slots, ptr, 2, false, 0, 40, 40)
+            .charge_map(&mut slots, old, 2, false, 0, 40, 40)
             .unwrap();
         assert_eq!(taken, 2);
         // the record goes, and the next one is allocated at the same address
@@ -1470,7 +1432,7 @@ mod tests {
         assert_eq!(ledger.total_pages(), 18);
         // the new record still holds the reservation for its own first map
         assert_eq!(
-            ledger.charge_map(&mut slots, ptr, 2, false, 0, 40, 40),
+            ledger.charge_map(&mut slots, new, 2, false, 0, 40, 40),
             Some(2)
         );
         assert_eq!(ledger.total_pages(), 18);
@@ -2464,6 +2426,47 @@ mod tests {
         assert!(t2 != 0 && t2 != t1);
         assert_eq!(alloc.find_live(&slots, t1), 0x1000);
         assert_eq!(alloc.find_live(&slots, t2), 0x2000);
+    }
+
+    #[test]
+    fn indexed_map_charge_checks_identity_and_preserves_retained_reservations() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 8];
+        let a = ledger.insert(&mut slots, 0x1000, 4, 4, 2, true).unwrap();
+        let b = ledger.insert(&mut slots, 0x2000, 8, 8, 3, false).unwrap();
+        assert_eq!(ledger.retain_live(&mut slots, a), 0x1000);
+        assert!(!ledger.mark_freed_and_put(&mut slots, a).destroy);
+        let state = (ledger, slots);
+        for invalid in [0, u64::MAX, b ^ (1 << 32), 8] {
+            assert_eq!(
+                ledger.charge_map(&mut slots, invalid, 1, false, 0, 100, 100),
+                None
+            );
+            assert_eq!((ledger, slots), state);
+        }
+        assert_eq!(ledger.charge_map(&mut slots, b, 4, false, 0, 17, 100), None);
+        assert_eq!((ledger, slots), state);
+        // A retained freed record still owns its reservation until the last reference drops.
+        assert_eq!(
+            ledger.charge_map(&mut slots, a, 2, true, 0, 100, 100),
+            Some(2)
+        );
+        ledger.return_map_charge(&mut slots, a, 2, true);
+        assert_eq!((ledger, slots), state);
+        assert_eq!(ledger.put_token(&mut slots, a).charge, 6);
+        ledger.release_charge(6, true);
+        let c = ledger.insert(&mut slots, 0x1000, 4, 4, 2, true).unwrap();
+        assert_ne!(a, c);
+        let state = (ledger, slots);
+        assert_eq!(ledger.charge_map(&mut slots, a, 1, true, 0, 100, 100), None);
+        assert_eq!((ledger, slots), state);
+        assert_eq!(
+            ledger.charge_map(&mut slots, c, 3, true, 0, 100, 100),
+            Some(2)
+        );
+        ledger.return_map_charge(&mut slots, c, 2, true);
+        ledger.uncharge_detached(1, true);
+        assert_eq!((ledger, slots), state);
     }
 
     #[test]
