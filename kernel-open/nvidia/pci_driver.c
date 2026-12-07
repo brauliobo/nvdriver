@@ -36,7 +36,7 @@ extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern void nv_rs_gpu_pm_runtime_resume_abort(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
-extern bool nv_rs_engine_quiescence_confirmed(u32 gpu_id);
+extern bool nv_rs_engine_quiescence_confirmed(u32 gpu_id, struct nv_rs_pci *pci);
 extern int nv_rs_engine_confirm_pt_quiescence_after_reset(u32 gpu_id, void *pci,
                                                           bool hw_reset_verified);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
@@ -541,12 +541,14 @@ static int nv_rs_pm_do_resume(struct device *dev)
         if (lease)
             nv_rs_pci_pm_resume_enter(lease);
         error = nv_rs_gpu_owner_runtime_start_tracked(owner, &worker_started);
-        if (lease) {
+        if (lease)
             nv_rs_pci_pm_resume_leave(lease);
-            nv_rs_pci_put(lease);
-        }
         if (error) {
-            if (worker_started || !nv_rs_engine_quiescence_confirmed(gpu_id)) {
+            bool quiescent = !worker_started && nv_rs_engine_quiescence_confirmed(gpu_id, lease);
+
+            if (lease)
+                nv_rs_pci_put(lease);
+            if (!quiescent) {
                 dev_err(dev, "runtime engine bring-up failed on PM resume (%d); clearing Bus Master and marking GPU reset-required\n",
                         error);
                 nv_rs_pci_contain_resume_reset_required(pdev, owner, gpu);
@@ -562,6 +564,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
             }
             return -EIO;
         }
+        if (lease)
+            nv_rs_pci_put(lease);
     }
 
     nv_rs_gpu_pm_resume_finish(gpu);
@@ -633,7 +637,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
             dev_err(dev,
                     "nvidia_rs: runtime engine teardown failed during RTD3 suspend (%d)\n",
                     stop_err);
-            if (gpu_id != U32_MAX && nv_rs_engine_quiescence_confirmed(gpu_id) &&
+            if (gpu_id != U32_MAX && nv_rs_engine_quiescence_confirmed(gpu_id, lease) &&
                 !nv_rs_gpu_pm_is_reset_required(gpu)) {
                 resume_decision = nv_rs_gpu_pm_runtime_resume(gpu, &resume_flags);
                 if (resume_decision == 1 &&
@@ -748,13 +752,15 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
             if (lease)
                 nv_rs_pci_pm_resume_enter(lease);
             error = nv_rs_gpu_owner_runtime_start_tracked(owner, &worker_started);
-            if (lease) {
+            if (lease)
                 nv_rs_pci_pm_resume_leave(lease);
-                nv_rs_pci_put(lease);
-            }
             if (error) {
-                if (worker_started || gpu_id == U32_MAX ||
-                    !nv_rs_engine_quiescence_confirmed(gpu_id)) {
+                bool quiescent = !worker_started && gpu_id != U32_MAX &&
+                    nv_rs_engine_quiescence_confirmed(gpu_id, lease);
+
+                if (lease)
+                    nv_rs_pci_put(lease);
+                if (!quiescent) {
                     dev_err(dev,
                             "runtime engine bring-up failed on RTD3 runtime resume (%d); clearing Bus Master and marking GPU reset-required\n",
                             error);
@@ -775,6 +781,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                          error);
                 return 0;
             }
+            if (lease)
+                nv_rs_pci_put(lease);
         }
         if (nv_rs_gpu_owner_is_aer_recovering(owner))
             goto aer_defer;
@@ -890,11 +898,20 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
     udelay(1);
 }
 
+static bool nv_rs_aer_drain_sync_open(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    if (!owner || nv_rs_gpu_owner_aer_drain_sync_open(owner, 10000))
+        return true;
+    dev_err(&pdev->dev, "nvidia_rs: synchronous first open still active during AER\n");
+    return false;
+}
+
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
+    bool sync_open_drained;
     int stop_err = 0;
     bool frozen = (state == pci_channel_io_frozen);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
@@ -912,8 +929,9 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         if (stop_err)
             nv_rs_gpu_owner_aer_mark_stop_failed(owner);
     }
+    sync_open_drained = nv_rs_aer_drain_sync_open(pdev, owner);
     nv_rs_pci_contain_aer_dma(pdev, owner, true);
-    if (state == pci_channel_io_perm_failure)
+    if (!sync_open_drained || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
@@ -935,6 +953,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     void *gpu = NULL;
     bool was_enabled;
     bool runtime_suspended;
+
+    if (!nv_rs_aer_drain_sync_open(pdev, owner))
+        return PCI_ERS_RESULT_DISCONNECT;
 
     /* Drain any pre-AER in-flight RTD3 runtime PM callback and block new
      * runtime PM callbacks across PCI restore, quiescence/reset-required
@@ -1013,7 +1034,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             nv_rs_gpu_owner_aer_clear_stop_failed(owner);
         } else {
             bool stop_failed = nv_rs_gpu_owner_aer_stop_failed(owner);
-            bool engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id);
+            bool engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id, lease);
             bool pm_reset_req = gpu && nv_rs_gpu_pm_is_reset_required(gpu);
             if (stop_failed || !engine_quiescent || pm_reset_req) {
                 dev_err(&pdev->dev,
@@ -1076,6 +1097,9 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         bool stop_failed;
         bool pm_reset_req;
 
+        if (!nv_rs_aer_drain_sync_open(pdev, owner))
+            return;
+
         /* Hold pm_runtime_disable() across the final quiescence/reset-required
          * checks, runtime-PM state reconciliation, and the two-phase recovery
          * release:
@@ -1106,7 +1130,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         if (lease) {
             gpu_id = nv_rs_pci_gpu_id(lease);
             if (gpu_id != U32_MAX)
-                engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id);
+                engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id, lease);
         }
         stop_failed = nv_rs_gpu_owner_aer_stop_failed(owner);
         pm_reset_req = gpu && nv_rs_gpu_pm_is_reset_required(gpu);

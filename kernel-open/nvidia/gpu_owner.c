@@ -49,6 +49,9 @@ struct nv_rs_gpu_owner {
     atomic_t aer_recovery_gen;
     bool aer_recovering;
     bool aer_admission_blocked;
+    spinlock_t aer_admission_lock;
+    unsigned int sync_open_active;
+    wait_queue_head_t sync_open_wq;
     bool aer_frozen;
     bool aer_stop_failed;
     bool aer_reset_canary_armed;
@@ -1094,6 +1097,7 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 {
     if (!owner)
         return;
+    spin_lock(&owner->aer_admission_lock);
     if (recovering) {
         smp_store_release(&owner->aer_admission_blocked, true);
         smp_store_release(&owner->aer_recovering, true);
@@ -1103,6 +1107,7 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
         (void)atomic_inc_return(&owner->aer_recovery_gen);
         smp_store_release(&owner->aer_admission_blocked, false);
     }
+    spin_unlock(&owner->aer_admission_lock);
 }
 
 bool nv_rs_gpu_owner_is_aer_recovering(struct nv_rs_gpu_owner *owner)
@@ -1117,13 +1122,17 @@ void nv_rs_gpu_owner_aer_begin_error(struct nv_rs_gpu_owner *owner, bool frozen)
 {
     if (!owner)
         return;
-    smp_store_release(&owner->aer_admission_blocked, true);
-    smp_store_release(&owner->aer_recovering, true);
-    (void)atomic_inc_return(&owner->aer_recovery_gen);
+    nv_rs_gpu_owner_set_aer_recovering(owner, true);
     WRITE_ONCE(owner->aer_frozen, frozen);
     WRITE_ONCE(owner->aer_stop_failed, false);
     WRITE_ONCE(owner->aer_reset_canary_armed, false);
     WRITE_ONCE(owner->aer_saved_pramin_win, 0);
+}
+
+bool nv_rs_gpu_owner_aer_drain_sync_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+{
+    return wait_event_timeout(owner->sync_open_wq, !READ_ONCE(owner->sync_open_active),
+                              msecs_to_jiffies(timeout_ms)) != 0;
 }
 
 void nv_rs_gpu_owner_aer_mark_stop_failed(struct nv_rs_gpu_owner *owner)
@@ -1246,8 +1255,10 @@ void nv_rs_gpu_owner_aer_finish_recovery(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
         return;
+    spin_lock(&owner->aer_admission_lock);
     (void)atomic_inc_return(&owner->aer_recovery_gen);
     smp_store_release(&owner->aer_admission_blocked, false);
+    spin_unlock(&owner->aer_admission_lock);
 }
 
 void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
@@ -1398,6 +1409,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
     atomic_set(&owner->aer_recovery_gen, 0);
+    spin_lock_init(&owner->aer_admission_lock);
+    init_waitqueue_head(&owner->sync_open_wq);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
@@ -1434,6 +1447,7 @@ static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    int err;
 
     if (!device)
         return -ENODEV;
@@ -1471,8 +1485,23 @@ static int open_gpu(struct inode *inode, struct file *file)
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
+    spin_lock(&owner->aer_admission_lock);
+    if (owner->aer_admission_blocked) {
+        spin_unlock(&owner->aer_admission_lock);
+        return -EBUSY;
+    }
+    WRITE_ONCE(owner->sync_open_active, owner->sync_open_active + 1);
+    spin_unlock(&owner->aer_admission_lock);
+
     nv_rs_open_trace("glue-enter");
-    return nv_rs_gpu_first_open(&owner->key);
+    err = nv_rs_gpu_first_open(&owner->key);
+
+    spin_lock(&owner->aer_admission_lock);
+    WRITE_ONCE(owner->sync_open_active, owner->sync_open_active - 1);
+    if (!owner->sync_open_active)
+        wake_up_all(&owner->sync_open_wq);
+    spin_unlock(&owner->aer_admission_lock);
+    return err;
 }
 
 static const struct file_operations gpu_open_operations = {

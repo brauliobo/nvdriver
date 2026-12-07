@@ -17,6 +17,7 @@ use crate::ga10x_gsp::{
 };
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
+use crate::rmapi_node::NodeLockGuard;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -45,6 +46,7 @@ const ENDING: u32 = 3;
 /// GSP-RM could not be confirmed stopped on teardown (its DMA buffers were retained).
 /// The slot stays reserved for `gpu_id` so no second GSP-RM instance can boot on top of it.
 const QUARANTINED: u32 = 4;
+const BOOT_RESET: u32 = 5;
 
 struct Slot {
     state: AtomicU32,
@@ -1735,10 +1737,26 @@ pub(crate) fn any_active() -> bool {
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
+fn reserve_boot(gpu_id: u32, instance_id: u64, dsn: u64) -> Result<&'static Slot, i32> {
+    if SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+    }) {
+        return Err(EBUSY);
+    }
+    let slot = SLOTS
+        .iter()
+        .find(|s| s.state.load(Ordering::Acquire) == FREE)
+        .ok_or(-28)?;
+    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    slot.pci_instance.store(instance_id, Ordering::Relaxed);
+    slot.dsn.store(dsn, Ordering::Relaxed);
+    slot.state.store(BOOTING, Ordering::Release);
+    Ok(slot)
+}
+
 #[inline(never)]
-fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
-    let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let instance_id = unsafe { nv_rs_pci_instance_id(pci) };
+fn prepare_boot_slot(pci: *mut c_void, gpu_id: u32, instance_id: u64, cur_dsn: u64) -> Result<&'static Slot, i32> {
+    let _node_guard = NodeLockGuard::acquire();
     // Check any quarantined slot for this `gpu_id`:
     // - If DMA/falcons were not confirmed stopped, refuse new boots until hardware reset.
     // - If quarantined solely for an unrestored GA100 HBM baseline, retry the baseline restore when
@@ -1789,32 +1807,34 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         }
         result.map_err(|_| EBUSY)?;
     }
-    // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
-    let slot = SLOTS
-        .iter()
-        .find(|s| {
-            s.state
-                .compare_exchange(FREE, BOOTING, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        })
-        .ok_or(-28)?;
-    // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
-    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
-    // Also catches a concurrent transition to QUARANTINED (state != FREE).
-    slot.gpu_id.store(gpu_id, Ordering::SeqCst);
-    let twin = SLOTS.iter().any(|o| {
-        !ptr::eq(o, slot)
-            && o.state.load(Ordering::SeqCst) != FREE
-            && o.gpu_id.load(Ordering::SeqCst) == gpu_id
-    });
-    if twin {
-        slot.state.store(FREE, Ordering::Release);
-        return Err(EBUSY);
+    reserve_boot(gpu_id, instance_id, cur_dsn)
+}
+
+#[inline(never)]
+fn finish_boot(slot: &Slot, gpu_id: u32, pci: *mut c_void, p: *mut Ga10xGpu) -> Result<(), i32> {
+    let _node_guard = NodeLockGuard::acquire();
+    slot.gpu.store(p, Ordering::Relaxed);
+    if slot.state.load(Ordering::Relaxed) == BOOT_RESET {
+        detach_after_reset(slot, gpu_id, BOOT_RESET)?;
+        retire_reset_quarantine(slot, gpu_id, pci)?;
+        return Err(EIO);
     }
+    slot.state.store(ACTIVE, Ordering::Release);
+    Ok(())
+}
+
+#[inline(never)]
+fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+    let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let instance_id = unsafe { nv_rs_pci_instance_id(pci) };
+    let slot = prepare_boot_slot(pci, gpu_id, instance_id, cur_dsn)?;
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
     if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, cur_dsn) {
-        slot.state.store(FREE, Ordering::Release);
+        {
+            let _node_guard = NodeLockGuard::acquire();
+            slot.publish_teardown(QuarantinedDma::EMPTY, 0, false);
+        }
         ga10x_gsp::note(
             pci,
             b"gmc: GSP-RM boot on this GPU failed or was not confirmed stopped in this module load: open refused without booting again (gpu)\0",
@@ -1888,12 +1908,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             // Capture the booted firmware version before publishing the slot as ACTIVE so
             // concurrent removal cannot free `p` or `(*p).gsp` prior to the dereference.
             let booted_ver = unsafe { (*(*p).gsp).booted_driver_version() };
-            slot.pci_instance.store(instance_id, Ordering::Relaxed);
-            slot.dsn.store(cur_dsn, Ordering::Relaxed);
-
-            slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
-            slot.gpu.store(p, Ordering::Relaxed);
-            slot.state.store(ACTIVE, Ordering::Release);
+            finish_boot(slot, gpu_id, pci, p)?;
             {
                 let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
                 nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
@@ -1905,8 +1920,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 // out of memory before GSP-RM was touched: not an attempt, the next open may boot it
                 gmc_rearm(gpu_id, cur_dsn);
             }
-            slot.pci_instance.store(instance_id, Ordering::Relaxed);
-            slot.dsn.store(cur_dsn, Ordering::Relaxed);
+            let _node_guard = NodeLockGuard::acquire();
             slot.publish_teardown(dma, pending_hbm, false);
             Err(e)
         }
@@ -2041,46 +2055,59 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
 }
 
 pub(crate) fn has_teardown_unconfirmed(gpu_id: u32) -> bool {
-    SLOTS.iter().any(|slot| slot.is_quarantined(gpu_id))
+    SLOTS.iter().any(|slot| {
+        matches!(slot.state.load(Ordering::Acquire), BOOTING | BOOT_RESET | QUARANTINED)
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
+    })
 }
 
 pub(crate) fn confirm_teardown_after_reset(gpu_id: u32, pci: *mut c_void) -> Result<(), i32> {
     for slot in &SLOTS {
         let state = slot.state.load(Ordering::Acquire);
-        if !matches!(state, ACTIVE | QUARANTINED) || slot.gpu_id.load(Ordering::Relaxed) != gpu_id {
+        if !matches!(state, BOOTING | BOOT_RESET | ACTIVE | QUARANTINED)
+            || slot.gpu_id.load(Ordering::Relaxed) != gpu_id
+        {
             continue;
         }
         if pci.is_null() {
             return Err(ENODEV);
         }
-        if state == ACTIVE {
-            detach_active_after_reset(slot, gpu_id, pci)?;
+        if matches!(state, BOOTING | BOOT_RESET | ACTIVE) {
+            if slot.pci_instance.load(Ordering::Relaxed) != unsafe { nv_rs_pci_instance_id(pci) } {
+                return Err(ENODEV);
+            }
+            if state == BOOTING {
+                slot.state.store(BOOT_RESET, Ordering::Release);
+            } else if state == ACTIVE || !slot.gpu.load(Ordering::Relaxed).is_null() {
+                detach_after_reset(slot, gpu_id, state)?;
+            }
         }
-        if slot.is_quarantined(gpu_id) {
-            slot.finish_quarantine(|| retire_reset_slot(slot, gpu_id, pci))?;
-        }
+        retire_reset_quarantine(slot, gpu_id, pci)?;
+    }
+    Ok(())
+}
+
+fn retire_reset_quarantine(slot: &Slot, gpu_id: u32, pci: *mut c_void) -> Result<(), i32> {
+    if slot.is_quarantined(gpu_id) {
+        slot.finish_quarantine(|| retire_reset_slot(slot, gpu_id, pci))?;
     }
     Ok(())
 }
 
 #[inline(never)]
-fn detach_active_after_reset(slot: &Slot, gpu_id: u32, pci: *mut c_void) -> Result<(), i32> {
-    let instance = unsafe { nv_rs_pci_instance_id(pci) };
-    if slot.pci_instance.load(Ordering::Relaxed) != instance {
-        return Err(ENODEV);
-    }
-    slot.state
-        .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| EBUSY)?;
+fn detach_after_reset(slot: &Slot, gpu_id: u32, state: u32) -> Result<(), i32> {
+    slot.state.store(ENDING, Ordering::Release);
     let p = slot.gpu.load(Ordering::Relaxed);
     if let Err(err) = crate::ga10x_events::stop(unsafe { &mut *p }) {
-        slot.state.store(ACTIVE, Ordering::Release);
+        slot.state.store(state, Ordering::Release);
         return Err(err);
     }
     slot.gpu.store(ptr::null_mut(), Ordering::Relaxed);
     let mut gpu = unsafe { Heap::from_raw(p) }.unwrap();
     let (dma, baseline) = gpu.get().detach_after_reset();
-    crate::gsp_route::forget_gpu(gpu_id, None);
+    if state == ACTIVE {
+        crate::gsp_route::forget_gpu(gpu_id, None);
+    }
     if !dma.present() && baseline == 0 {
         gmc_rearm(gpu_id, slot.dsn.load(Ordering::Relaxed));
     }
@@ -2125,6 +2152,15 @@ mod tests {
 
     #[test]
     fn verified_reset_retires_active_split_rm_without_firmware_access() {
+        test_verified_reset_retires_split_rm(false);
+    }
+
+    #[test]
+    fn verified_reset_rejects_split_rm_boot_publication_and_retires_dma() {
+        test_verified_reset_retires_split_rm(true);
+    }
+
+    fn test_verified_reset_retires_split_rm(booting: bool) {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -2147,20 +2183,24 @@ mod tests {
         g.sys.open(pci).unwrap();
         g.sys.alloc(0x1000).unwrap();
 
-        let slot = &SLOTS[0];
-        assert_eq!(slot.state.load(Ordering::Acquire), FREE);
-        slot.gpu_id.store(gpu_id, Ordering::Relaxed);
-        slot.pci_instance
-            .store(unsafe { nv_rs_pci_instance_id(pci) }, Ordering::Relaxed);
-        slot.dsn
-            .store(unsafe { nv_rs_pci_dsn(pci) }, Ordering::Relaxed);
-        slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
-        slot.state.store(ACTIVE, Ordering::Release);
+        let slot = reserve_boot(gpu_id, unsafe { nv_rs_pci_instance_id(pci) }, unsafe {
+            nv_rs_pci_dsn(pci)
+        })
+        .unwrap();
+        let gpu = gpu.into_raw();
+        if !booting {
+            assert_eq!(finish_boot(slot, gpu_id, pci, gpu), Ok(()));
+        }
 
         unsafe { fixture_register_reset() };
         assert_eq!(confirm_teardown_after_reset(gpu_id, other), Err(ENODEV));
-        assert!(is_ga10x(gpu_id));
+        assert_eq!(is_ga10x(gpu_id), !booting);
         assert_eq!(confirm_teardown_after_reset(gpu_id, pci), Ok(()));
+        if booting {
+            assert_eq!(slot.state.load(Ordering::Acquire), BOOT_RESET);
+            assert_eq!(finish_boot(slot, gpu_id, pci, gpu), Err(EIO));
+        }
+        assert!(!is_ga10x(gpu_id));
         assert_eq!(unsafe { fixture_register_accesses() }, 0);
         assert_eq!(slot.state.load(Ordering::Acquire), FREE);
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());

@@ -81,6 +81,7 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 bool nv_rs_gpu_owner_is_aer_recovering(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_aer_begin_error(struct nv_rs_gpu_owner *owner, bool frozen);
+bool nv_rs_gpu_owner_aer_drain_sync_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 void nv_rs_gpu_owner_aer_mark_stop_failed(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_aer_clear_stop_failed(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_aer_stop_failed(struct nv_rs_gpu_owner *owner);

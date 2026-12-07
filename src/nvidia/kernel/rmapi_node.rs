@@ -12,7 +12,7 @@ pub(crate) mod memory_os;
 
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
-use core::{mem, ptr, slice};
+use core::{ffi::c_void, mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
@@ -32,6 +32,33 @@ const EINVAL: i32 = -22;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
+
+pub(crate) struct NodeLockGuard;
+
+impl NodeLockGuard {
+    pub(crate) fn acquire() -> Self {
+        #[cfg(not(test))]
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_node_lock();
+            }
+            nv_rs_rmapi_node_lock();
+        }
+        Self
+    }
+}
+
+impl Drop for NodeLockGuard {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_node_unlock();
+            }
+            nv_rs_rmapi_node_unlock();
+        }
+    }
+}
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
@@ -1947,7 +1974,7 @@ pub(crate) unsafe fn activate_runtime(
 /// # Safety
 /// Must be called in sleepable process context without `nv_rs_rmapi_node_lock` held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32) -> bool {
+pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32, pci: *mut c_void) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         unsafe extern "C" {
@@ -1957,7 +1984,7 @@ pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32) -> bool 
         nv_rs_rmapi_node_lock();
         let confirmed = !(&*ptr::addr_of!(LIVE_ENGINES)).has_unconfirmed_quiescence(gpu_id)
             && !crate::gsp_bringup::has_session_for(gpu_id)
-            && !crate::gsp_bringup::has_teardown_unconfirmed(gpu_id)
+            && !crate::gsp_bringup::has_teardown_unconfirmed_for_pci(gpu_id, pci)
             && !crate::ga10x::is_ga10x(gpu_id)
             && !crate::ga10x::has_teardown_unconfirmed(gpu_id);
         nv_rs_rmapi_node_unlock();
@@ -1965,7 +1992,7 @@ pub unsafe extern "C" fn nv_rs_engine_quiescence_confirmed(gpu_id: u32) -> bool 
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu_id;
+        let _ = (gpu_id, pci);
         true
     }
 }
@@ -2383,7 +2410,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> bool {
             }
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
-            let gsp_clean = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+            let gsp_clean = crate::gsp_bringup::teardown_gsp_rm(gpu_id, Some(pci));
             let pt_clean = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
@@ -4993,7 +5020,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
             if freed > 0 && crate::gsp_bringup::has_session_for(gpu_id) {
-                let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+                let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id, None);
             }
             // nvdriver's device trees of a GA10x GPU went: their GSP-RM mirrors go too
             if freed > 0 {

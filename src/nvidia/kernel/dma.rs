@@ -71,6 +71,7 @@ unsafe extern "C" {
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
     fn nv_rs_dma_context_abandon_pci(ctx: *mut c_void) -> i32;
+    fn nv_rs_dma_context_matches_pci(ctx: *mut c_void, pci: *mut c_void) -> bool;
     fn nv_rs_dma_context_retire_after_reset(ctx: *mut c_void, pci: *mut c_void) -> i32;
     fn nv_rs_dma_allocate(
         ctx: *mut c_void,
@@ -318,6 +319,11 @@ impl LinuxDma {
         // C retains the PCI lease and logs the error if DMA quiescence cannot be verified.
         unsafe { nv_rs_dma_context_abandon_pci(context.as_ptr()) };
         context.as_ptr()
+    }
+
+    pub(crate) fn matches_pci(&self, pci: *mut c_void) -> bool {
+        self.context()
+            .is_ok_and(|ctx| unsafe { nv_rs_dma_context_matches_pci(ctx, pci) })
     }
 
     /// # Safety

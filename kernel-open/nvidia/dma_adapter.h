@@ -31,6 +31,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *);
  * device can no longer reach system memory (bus mastering off, or removed);
  * otherwise the device writes into freed pages. Stores the number freed. */
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *, unsigned int *freed);
+bool nv_rs_dma_context_matches_pci(struct nv_rs_dma_context *, struct nv_rs_pci *);
 int nv_rs_dma_context_retire_after_reset(struct nv_rs_dma_context *, struct nv_rs_pci *);
 /* Allocations the context still holds. */
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *);

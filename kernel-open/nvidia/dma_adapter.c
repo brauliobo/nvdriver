@@ -149,16 +149,31 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     context_destroy(ctx);
     return 0;
 }
+static bool context_matches_pci(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)
+{
+    return ctx->device == nv_rs_pci_device(pci) ||
+           (ctx->pci_abandoned && ctx->pci_dsn && ctx->pci_dsn == nv_rs_pci_dsn(pci));
+}
+
+bool nv_rs_dma_context_matches_pci(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)
+{
+    bool matches;
+
+    if (!pci)
+        return false;
+    mutex_lock(&ctx->lock);
+    matches = context_matches_pci(ctx, pci);
+    mutex_unlock(&ctx->lock);
+    return matches;
+}
+
 static int context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed,
                                struct nv_rs_pci *reset_pci)
 {
     unsigned int i, count = 0;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
-    if (reset_pci ?
-        ctx->device != nv_rs_pci_device(reset_pci) &&
-        !(ctx->pci_abandoned && ctx->pci_dsn && ctx->pci_dsn == nv_rs_pci_dsn(reset_pci)) :
-        ctx->pci_abandoned) {
+    if (reset_pci ? !context_matches_pci(ctx, reset_pci) : ctx->pci_abandoned) {
         mutex_unlock(&ctx->lock);
         return -ENODEV;
     }
