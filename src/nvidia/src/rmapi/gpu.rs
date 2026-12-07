@@ -6490,6 +6490,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    pub(super) fn has_overlapping_quarantined_va(
+        &self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+    ) -> bool {
+        va < end
+            && self.memory.objects.iter().flatten().any(|obj| {
+                matches!(
+                    obj.backing,
+                    Backing::QuarantinedVirtual {
+                        space_pdb: q_pdb,
+                        space_id: q_sid,
+                        range,
+                    } if memory::hw_space_matches(obj.gpu, q_pdb, q_sid, gpu, space_pdb, space_id)
+                        && va <= range.last
+                        && range.base < end
+                )
+            })
+    }
+
     /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
     /// Rejects any overlapping interval in the same `(gpu, space_pdb, space_id)` (including
     /// `Backing::QuarantinedVirtual` extents) or `(client, dma)` unless it is an exact same-key,
@@ -6508,23 +6531,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
     ) -> Result<(), NvStatus> {
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
-        if size != 0 {
-            let end_incl = end - 1;
-            for obj in self.memory.objects.iter().flatten() {
-                if let Backing::QuarantinedVirtual {
-                    space_pdb: q_pdb,
-                    space_id: q_sid,
-                    range: ext,
-                } = obj.backing
-                {
-                    if memory::hw_space_matches(obj.gpu, q_pdb, q_sid, gpu, space_pdb, space_id)
-                        && va <= ext.last
-                        && end_incl >= ext.base
-                    {
-                        return Err(status::INVALID_ARGUMENT);
-                    }
-                }
-            }
+        if self.has_overlapping_quarantined_va(gpu, space_pdb, space_id, va, end) {
+            return Err(status::INVALID_ARGUMENT);
         }
         let mut exact_match = false;
         for slot in self.dma_maps.iter().flatten() {
@@ -6849,6 +6857,30 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn has_overlapping_pending_unmap_cleanup(
+        &self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> bool {
+        size != 0
+            && self.has_overlapping_dma_map_in_space(
+                client,
+                dma,
+                gpu,
+                space_pdb,
+                space_id,
+                va,
+                va.saturating_add(size),
+                true,
+            )
+    }
+
     pub(super) fn reserve_unconfirmed_dma_map(&mut self, record: DmaMapRecord) -> Option<usize> {
         #[cfg(test)]
         if self.fail_dma_map_record {
@@ -6857,12 +6889,31 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.dma_maps.insert(record)
     }
 
-    pub(super) fn finish_unconfirmed_dma_map(&mut self, slot: usize, record: Option<DmaMapRecord>) {
-        if let Some(record) = record {
-            self.dma_maps[slot] = Some(record);
-        } else {
-            self.dma_maps.clear_slot(slot);
+    pub(super) fn unconfirmed_dma_map_backing(&self, slot: usize) -> (u32, Backing) {
+        let record = self.dma_maps[slot]
+            .as_ref()
+            .expect("reserved Memory Mapper MAP");
+        (
+            record.phys_gpu,
+            record.phys_backing.expect("pinned MAP backing"),
+        )
+    }
+
+    pub(super) fn discard_unconfirmed_dma_map(&mut self, slot: usize) {
+        self.dma_maps.clear_slot(slot);
+    }
+
+    pub(super) fn commit_unconfirmed_dma_map(&mut self, slot: usize, size: u64, dma_sparse: bool) {
+        let record = self.dma_maps[slot]
+            .as_mut()
+            .expect("reserved Memory Mapper MAP");
+        if !dma_sparse {
+            record.client = 0;
+            record.dma = 0;
         }
+        record.size = size;
+        record.hw_mapped = true;
+        record.dma_sparse = dma_sparse;
     }
 
     pub fn has_overlapping_dma_map(&self, client: u32, dma: u32, va: u64, size: u64) -> bool {

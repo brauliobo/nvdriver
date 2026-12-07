@@ -1866,6 +1866,9 @@ pub(crate) fn end(gpu_id: u32) {
                 stopped = true;
                 drop(h);
             }
+            if stopped && !dma_leaked {
+                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+            }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
                 if ga10x_gsp::retry_ga100_hbm_baseline_restore(pci_raw, pending_hbm) {

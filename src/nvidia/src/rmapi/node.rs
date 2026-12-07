@@ -32,8 +32,7 @@ use nv_rs_abi::NvStatus;
 #[must_use = "release the MAP pin or transfer it to pending cleanup"]
 pub struct MemMapperMapPin {
     slot: usize,
-    record: DmaMapRecord,
-    backing: Backing,
+    phys_size: u64,
 }
 
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
@@ -2296,6 +2295,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         phys_backing: Backing,
     ) -> Result<MemMapperMapPin, NvStatus> {
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
+        if self
+            .classes
+            .has_overlapping_quarantined_va(gpu, space_pdb, space_id, va, end)
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
         if size != 0 {
             if self.classes.has_overlapping_dma_map_in_space(
                 client, dma, gpu, space_pdb, space_id, va, end, true,
@@ -2338,56 +2343,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .reserve_unconfirmed_dma_map(record)
             .ok_or(status::NO_MEMORY)?;
         if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
-            self.classes.finish_unconfirmed_dma_map(slot, None);
+            self.classes.discard_unconfirmed_dma_map(slot);
             return Err(status::NO_MEMORY);
         }
-        Ok(MemMapperMapPin {
-            slot,
-            record,
-            backing: phys_backing,
-        })
+        Ok(MemMapperMapPin { slot, phys_size })
     }
 
-    pub fn release_mem_mapper_map_pin(&mut self, pin: MemMapperMapPin) {
-        self.classes.finish_unconfirmed_dma_map(pin.slot, None);
-        self.classes
-            .memory
-            .unpin_export(pin.record.phys_gpu, pin.backing);
-    }
-
-    /// Transfers the pre-acquired pin to the actual root and span touched by the failed MAP.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_unconfirmed_dma_map(
+    pub fn release_mem_mapper_map_pin(
         &mut self,
-        client: u32,
-        dma: u32,
-        gpu: u32,
-        space_pdb: u64,
-        space_id: u64,
-        va: u64,
-        size: u64,
-        dma_sparse: bool,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
         pin: MemMapperMapPin,
     ) {
+        let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
+        self.classes.discard_unconfirmed_dma_map(pin.slot);
+        Self::unpin_and_release_backing_raw(
+            &mut self.classes,
+            os,
+            engine,
+            gpu,
+            pin.phys_size,
+            backing,
+        );
+    }
+
+    /// Transfers the pre-acquired pin to the part of the reserved range touched by a failed MAP.
+    #[inline(never)]
+    pub fn record_unconfirmed_dma_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        pin: MemMapperMapPin,
+        size: u64,
+        dma_sparse: bool,
+    ) {
         if size == 0 {
-            self.release_mem_mapper_map_pin(pin);
+            self.release_mem_mapper_map_pin(os, engine, pin);
             return;
         }
-        let record = DmaMapRecord {
-            client: if dma_sparse { client } else { 0 },
-            dma: if dma_sparse { dma } else { 0 },
-            gpu,
-            space_pdb,
-            space_id,
-            va,
-            size,
-            hw_mapped: true,
-            dma_sparse,
-            ..pin.record
-        };
         self.classes
-            .finish_unconfirmed_dma_map(pin.slot, Some(record));
+            .commit_unconfirmed_dma_map(pin.slot, size, dma_sparse);
     }
 
     /// Retires pending Memory Mapper ranges and pins for a session being torn down.

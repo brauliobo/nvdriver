@@ -145,12 +145,14 @@ impl MemMapperQueue {
         let Some(pi) = pool.iter().position(|n| !n.used) else {
             return false;
         };
+        let Ok(handle) = u16::try_from(pi + 1) else {
+            return false;
+        };
         pool[pi] = MemMapperNode {
             used: true,
             next: 0,
             ..node
         };
-        let handle = (pi + 1) as u16;
         if self.q_tail != 0 {
             pool[(self.q_tail - 1) as usize].next = handle;
         } else {
@@ -294,11 +296,9 @@ pub fn classify_mm_map_result(res: Result<(), (NvStatus, bool)>) -> Result<bool,
     }
 }
 
-/// Classifies a `SEMAPHORE_SIGNAL` (`write_semsurf_value`) outcome for `exec_mm_op`:
-/// - `Ok(())` -> `Ok(true)` (signal completed, advance FIFO)
-/// - `Err(BUSY_RETRY | NO_MEMORY)` -> `Ok(false)` (pre-write, clean-rollback transient, or
-///   tracked `PendingRollback` transient failure; keep queued and retry)
-/// - any other error -> `Err(INVALID_STATE)` (terminal; latch failure and abort FIFO)
+/// Advances the FIFO after a successful `SEMAPHORE_SIGNAL` and defers on `BUSY_RETRY`
+/// or a synthetic `NO_MEMORY` input. `write_semsurf_value_in` preserves `BUSY_RETRY`
+/// from OS accesses and reports other failures as terminal `INVALID_STATE`.
 #[inline]
 pub fn classify_mm_signal_result(res: Result<(), NvStatus>) -> Result<bool, u32> {
     match res {
@@ -311,6 +311,33 @@ pub fn classify_mm_signal_result(res: Result<(), NvStatus>) -> Result<bool, u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_rejects_unrepresentable_pool_index() {
+        let limit = usize::from(u16::MAX);
+        extern crate alloc;
+        let mut pool = alloc::vec![
+            MemMapperNode {
+                used: true,
+                ..MemMapperNode::EMPTY
+            };
+            limit + 1
+        ];
+        pool[limit - 1] = MemMapperNode::EMPTY;
+        pool[limit] = MemMapperNode::EMPTY;
+        let mut queue = MemMapperQueue::with_max_size(2);
+        let mut pending = 0;
+
+        assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
+        assert_eq!(queue.q_tail, u16::MAX);
+        let before = queue;
+        assert!(!queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
+        assert_eq!(queue, before);
+        assert_eq!(pending, 1);
+        assert_eq!(pool[limit], MemMapperNode::EMPTY);
+        assert!(queue.pop(&mut pool, &mut pending).is_some());
+        assert_eq!(pending, 0);
+    }
 
     #[test]
     fn mem_mapper_signal_retries_transient_no_memory_without_latching_error() {
@@ -498,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn mem_mapper_signal_deferred_pending_rollback_keeps_fifo_head_until_recovered() {
+    fn mem_mapper_signal_retry_preserves_fifo_order() {
         let mut pool = [MemMapperNode::EMPTY; 8];
         let mut pending = 0u32;
         let mut q = MemMapperQueue::with_max_size(8);
@@ -518,9 +545,6 @@ mod tests {
         assert!(q.push(&mut pool, &mut pending, split_sig));
         assert!(q.push(&mut pool, &mut pending, trailing_sig));
 
-        // Low-word failure whose `rollback_split_max` records `PendingRollback` returns
-        // transient `BUSY_RETRY` (or `NO_MEMORY`); the signal remains at FIFO head and
-        // trailing signals are preserved.
         for transient in [status::BUSY_RETRY, status::NO_MEMORY] {
             assert!(!q.apply_op_outcome(
                 &mut pool,
@@ -536,8 +560,6 @@ mod tests {
             );
         }
 
-        // Once the transient condition clears, `recover_pending_split_rollback` completes the
-        // deferred rollback, the retried signal commits, and the trailing signal completes.
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
         assert_eq!(q.q_len, 1);
         assert_eq!(

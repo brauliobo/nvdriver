@@ -97,6 +97,18 @@ impl MapperFixture {
         va: u64,
         phys: u32,
     ) -> Result<MemMapperMapPin, NvStatus> {
+        self.admit_in_space(client, dma, PDB, SPACE, va, phys)
+    }
+
+    fn admit_in_space(
+        &mut self,
+        client: u32,
+        dma: u32,
+        pdb: u64,
+        space: u64,
+        va: u64,
+        phys: u32,
+    ) -> Result<MemMapperMapPin, NvStatus> {
         let phys = self.phys(phys);
         self.node.admit_mem_mapper_dma_map(
             &mut self.os,
@@ -104,8 +116,8 @@ impl MapperFixture {
             client,
             dma,
             GPU,
-            PDB,
-            SPACE,
+            pdb,
+            space,
             va,
             SPAN,
             phys.gpu,
@@ -114,18 +126,14 @@ impl MapperFixture {
         )
     }
 
-    fn record(&mut self, pin: MemMapperMapPin, va: u64) {
-        self.node.record_unconfirmed_dma_map(
-            self.client,
-            DMA,
-            GPU,
-            PDB,
-            SPACE,
-            va,
-            SPAN,
-            false,
-            pin,
-        );
+    fn record(&mut self, pin: MemMapperMapPin, touched: u64) {
+        self.node
+            .record_unconfirmed_dma_map(&mut self.os, &mut self.engine, pin, touched, false);
+    }
+
+    fn release(&mut self, pin: MemMapperMapPin) {
+        self.node
+            .release_mem_mapper_map_pin(&mut self.os, &mut self.engine, pin);
     }
 
     fn backing_pages(&self) -> OsToken {
@@ -153,7 +161,7 @@ fn round13_mem_mapper_unconfirmed_dma_map_pins_backing_until_drain() {
     f.engine.dma_cleanup_log = Some(log.clone());
     let pages = f.backing_pages();
     let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
-    f.record(pin, VA);
+    f.record(pin, 0x1000);
 
     f.engine.fail_unmap = true;
     f.free(f.device, PHYS);
@@ -171,7 +179,7 @@ fn round13_mem_mapper_unconfirmed_dma_map_pins_backing_until_drain() {
     assert_eq!(
         *log.borrow(),
         [
-            DmaCleanupEvent::Unmap(GPU, PDB, SPACE, VA, SPAN),
+            DmaCleanupEvent::Unmap(GPU, PDB, SPACE, VA, 0x1000),
             DmaCleanupEvent::Free(pages)
         ]
     );
@@ -182,7 +190,7 @@ fn round14_mem_mapper_overlapping_map_blocked_until_pending_cleanup_retires() {
     let mut f = MapperFixture::new();
     let pages = f.backing_pages();
     let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
-    f.record(pin, VA);
+    f.record(pin, SPAN);
     f.engine.fail_unmap = true;
     f.free(f.device, PHYS);
     f.sysmem(PHYS);
@@ -198,12 +206,12 @@ fn round14_mem_mapper_overlapping_map_blocked_until_pending_cleanup_retires() {
 
     let pin = f.admit(f.client, DMA, VA + SPAN, PHYS).unwrap();
     assert_eq!(f.node.classes.memory.export_pin_count(), 2);
-    f.node.release_mem_mapper_map_pin(pin);
+    f.release(pin);
     assert_eq!(f.node.classes.memory.export_pin_count(), 1);
 
     f.engine.fail_unmap = false;
     let pin = f.admit(f.client, DMA, VA + 0x1000, PHYS).unwrap();
-    f.node.release_mem_mapper_map_pin(pin);
+    f.release(pin);
     assert_eq!(f.node.classes.memory.export_pin_count(), 0);
     assert_eq!(f.os.freed_pages, [pages]);
     assert_eq!(f.engine.unmap_space_ids, [(GPU, PDB, SPACE, VA, SPAN)]);
@@ -242,13 +250,17 @@ fn round15_mem_mapper_rejects_live_dma_map_overlap_and_matches_shared_space_id()
         Some(record)
     );
     assert_eq!(f.node.classes.memory.export_pin_count(), 1);
+    let independent = f
+        .admit_in_space(f.client + 1, DMA + 1, PDB, SPACE + 1, VA, PHYS)
+        .unwrap();
+    f.release(independent);
 
     let pin = f.admit(f.client, DMA, VA + SPAN, PHYS).unwrap();
     let pins = f.node.classes.memory.export_pin_count();
     let calls = f.node.classes.memory.pin_export_calls;
     assert_eq!(pins, 2);
     f.node.classes.fail_dma_map_record = true;
-    f.record(pin, VA + SPAN);
+    f.record(pin, SPAN);
     assert_eq!(f.node.classes.memory.export_pin_count(), pins);
     assert_eq!(f.node.classes.memory.pin_export_calls, calls);
 
@@ -260,11 +272,78 @@ fn round15_mem_mapper_rejects_live_dma_map_overlap_and_matches_shared_space_id()
 }
 
 #[test]
+fn mem_mapper_admission_rejects_orphan_quarantined_ranges() {
+    let mut f = MapperFixture::new();
+    f.node
+        .classes
+        .memory
+        .insert(memory::Object {
+            client: 0,
+            handle: 0,
+            gpu: GPU,
+            size: SPAN,
+            backing: Backing::QuarantinedVirtual {
+                space_pdb: PDB,
+                space_id: SPACE,
+                range: memory::Extent {
+                    base: VA,
+                    last: VA + SPAN - 1,
+                },
+            },
+            p2p: 0,
+            duped: false,
+        })
+        .unwrap();
+
+    assert_eq!(
+        f.admit(f.client, DMA, VA + 0x1000, PHYS),
+        Err(status::INVALID_ARGUMENT)
+    );
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+
+    let adjacent = f.admit(f.client, DMA, VA + SPAN, PHYS).unwrap();
+    f.release(adjacent);
+    let independent = f
+        .admit_in_space(f.client, DMA, PDB + 0x1000, SPACE + 1, VA, PHYS)
+        .unwrap();
+    f.release(independent);
+}
+
+#[test]
+fn mem_mapper_map_pin_releases_backing_only_after_the_last_reference() {
+    let mut f = MapperFixture::new();
+    let pages = f.backing_pages();
+    let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
+    f.release(pin);
+    assert!(f.os.freed_pages.is_empty());
+
+    let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
+    f.free(f.device, PHYS);
+    assert!(f.os.freed_pages.is_empty());
+    f.release(pin);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+    assert_eq!(f.os.freed_pages, [pages]);
+}
+
+#[test]
+fn untouched_mem_mapper_map_releases_the_last_backing_pin() {
+    let mut f = MapperFixture::new();
+    let pages = f.backing_pages();
+    let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
+    f.free(f.device, PHYS);
+    f.node
+        .record_unconfirmed_dma_map(&mut f.os, &mut f.engine, pin, 0, false);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+    assert_eq!(f.os.freed_pages, [pages]);
+    assert!(f.engine.unmap_space_ids.is_empty());
+}
+
+#[test]
 fn mem_mapper_runtime_handoff_retires_pins_on_confirmed_quiescence() {
     let mut f = MapperFixture::new();
     let pages = f.backing_pages();
     let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
-    f.record(pin, VA);
+    f.record(pin, SPAN);
     f.engine.fail_unmap = true;
     f.free(f.device, PHYS);
 
@@ -278,14 +357,14 @@ fn mem_mapper_runtime_handoff_retires_pins_on_confirmed_quiescence() {
 
     f.sysmem(PHYS);
     let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
-    f.node.release_mem_mapper_map_pin(pin);
+    f.release(pin);
 }
 
 #[test]
 fn mem_mapper_runtime_handoff_preserves_pins_when_quiescence_is_unconfirmed() {
     let mut f = MapperFixture::new();
     let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
-    f.record(pin, VA);
+    f.record(pin, SPAN);
     f.engine.fail_unmap = true;
     f.engine.space_active = false;
     f.free(f.device, PHYS);
