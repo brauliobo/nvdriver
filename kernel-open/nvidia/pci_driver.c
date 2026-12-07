@@ -431,6 +431,32 @@ static void nv_rs_pm_schedule_runtime_err_recovery(struct nv_rs_gpu_owner *owner
     nv_rs_pci_put(lease);
 }
 
+static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
+                                                      u32 gpu_id)
+{
+    int err;
+
+    if (nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
+        return;
+
+    /* System resume runs with runtime PM disabled by the PM core
+     * (dpm_prepare / __device_suspend incremented disable_depth). Wrap with
+     * pm_runtime_disable()/pm_runtime_enable() so this helper is also safe if
+     * invoked outside dpm_resume(). Reconciling to RPM_SUSPENDED ensures a
+     * device that was RPM_ACTIVE at system suspend invokes
+     * nv_rs_pmops_runtime_resume() on the very next pm_runtime_resume_and_get()
+     * with no async window, while preserving RPM_SUSPENDED (and clearing any
+     * stale runtime_error) if the device was already runtime-suspended. */
+    pm_runtime_disable(dev);
+    err = pm_runtime_set_suspended(dev);
+    pm_runtime_enable(dev);
+    if (err) {
+        dev_warn(dev,
+                 "failed to reconcile runtime PM state to RPM_SUSPENDED after system resume failure (%d)\n",
+                 err);
+    }
+}
+
 /* Faithful 580.178.04 S3/S4 & RTD3 power-management lifecycle matching
  * nvidia/nv.c (nv_pmops_*, nvidia_suspend/resume, nvidia_transition_dynamic_power)
  * and nv-kernel.o_binary (rm_power_management @ 0x6ee4bd0,
@@ -560,17 +586,21 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = nv_rs_pm_power_on_and_recover_retained(dev, pdev, gpu_id,
                                                    quarantine_state);
     if (error) {
-        /* Preserve suspended / pending-resume state (never clear PM flags) so
-         * either a subsequent system resume or a runtime PM wakeup retries
+        /* Preserve suspended / pending-resume state (never clear PM flags) and
+         * reconcile Linux runtime PM to RPM_SUSPENDED (when retryable) so either
+         * a subsequent system resume or the very next runtime PM wakeup retries
          * power-on instead of returning AlreadyRunning / Noop while in D3hot. */
         nv_rs_gpu_pm_resume_fail(gpu);
+        nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
         return -EIO;
     }
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
-        nv_rs_gpu_pm_resume_finish(gpu);
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        nv_rs_gpu_pm_resume_fail(gpu);
+        nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
         return -EIO;
     }
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
@@ -585,7 +615,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
         }
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
-            nv_rs_gpu_pm_resume_finish(gpu);
+            nv_rs_pm_return_to_d3hot(pdev, true);
+            nv_rs_gpu_pm_resume_fail(gpu);
+            nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
             return -EIO;
         }
     }

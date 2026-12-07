@@ -1094,6 +1094,60 @@ impl AccessBitsOwner {
     }
 }
 
+/// Outcome of one bounded [`LiveGspSession::drain_pending_access_bits_cleanup_in_budget`] pass.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccessBitsDrainOutcome {
+    /// Number of `pending_cleanup` slots reclaimed (`NvStatus::OK` or `NV_ERR_OBJECT_NOT_FOUND`).
+    reclaimed: usize,
+    /// Number of `pending_cleanup` slots attempted during this pass.
+    attempted: usize,
+    /// Number of table slots inspected (both skipped and attempted) before stopping.
+    scanned: usize,
+    /// `true` when the pass hit `max_attempts` while at least one unvisited `pending_cleanup`
+    /// slot remained within `scan_limit` (and neither `hs_unquiesced` nor RPC timeout `0x65`
+    /// stopped the pass).
+    deferred_by_cap: bool,
+    /// `true` when the pass stopped early due to an RPC timeout (`NvStatus(0x65)`).
+    stopped_on_timeout: bool,
+}
+
+/// Result of a single lock-bounded allocation attempt in
+/// [`LiveGspSession::alloc_access_bits_owner_step`].
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessBitsAllocStep {
+    Done(Result<(), NvStatus>),
+    /// No slot was available (or a pending duplicate handle remained unvisited) only because the
+    /// bounded drain hit `ACCESS_BITS_DRAIN_MAX_ATTEMPTS` while unvisited `pending_cleanup` slots
+    /// remained. Caller should drop its lock guards and continue draining with the remaining scan
+    /// budget.
+    ContinueDrain { scanned: usize },
+}
+
+/// Executes [`LiveGspSession::alloc_access_bits_owner_step`] across bounded lock holds so each
+/// hold attempts at most [`LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS`] pending-cleanup `FREE`
+/// RPCs, while still giving every `pending_cleanup` slot in the table one chance to reclaim space
+/// before reporting `0x1a` (`NV_ERR_INSUFFICIENT_RESOURCES`).
+#[cfg(not(nv_rs_edu_guest))]
+fn run_access_bits_alloc_batches(
+    mut step_fn: impl FnMut(usize) -> AccessBitsAllocStep,
+) -> Result<(), NvStatus> {
+    let mut remaining_scan = LiveGspSession::ACCESS_BITS_OWNERS_MAX;
+    loop {
+        match step_fn(remaining_scan) {
+            AccessBitsAllocStep::Done(res) => return res,
+            AccessBitsAllocStep::ContinueDrain { scanned } => {
+                let advance = scanned.max(LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS);
+                remaining_scan = remaining_scan.saturating_sub(advance);
+                if remaining_scan == 0 {
+                    return Err(NvStatus(0x1a));
+                }
+            }
+        }
+    }
+}
+
 impl LiveGspSession {
     const fn empty() -> Self {
         Self {
@@ -1286,50 +1340,71 @@ impl LiveGspSession {
         }
     }
 
+    /// Total capacity of `access_bits_owners` per live GSP session.
+    #[cfg(not(nv_rs_edu_guest))]
+    const ACCESS_BITS_OWNERS_MAX: usize = 32;
+
     /// Maximum number of `pending_cleanup` access-bits entries attempted per foreground
-    /// alloc/free drain so slow GSP-RM `FREE` replies cannot hold `NodeLockGuard` and
-    /// `GspSessionsGuard` across all 32 slots in a single call.
+    /// lock hold so slow GSP-RM `FREE` replies cannot hold `NodeLockGuard` and
+    /// `GspSessionsGuard` across all 32 slots in a single lock acquisition.
     #[cfg(not(nv_rs_edu_guest))]
     const ACCESS_BITS_DRAIN_MAX_ATTEMPTS: usize = 4;
 
     /// Retries compensating `FREE` on up to `max_attempts` `pending_cleanup` access-bits
-    /// owner entries, reclaiming every slot whose `FREE` confirms `NvStatus::OK` or
+    /// owner entries within `scan_limit` table slots starting at `access_bits_drain_cursor`,
+    /// reclaiming every slot whose `FREE` confirms `NvStatus::OK` or
     /// `NV_ERR_OBJECT_NOT_FOUND` (`0x57`). Advances `access_bits_drain_cursor` past every
     /// attempted entry for round-robin progress across all 32 slots, and stops early if
-    /// `attempts >= max_attempts`, the session becomes unquiesced, or an RPC times out (`0x65`).
+    /// `attempts >= max_attempts` (setting `deferred_by_cap` only if another unvisited
+    /// `pending_cleanup` slot remains within `scan_limit`), the session becomes unquiesced,
+    /// or an RPC times out (`0x65`).
     #[cfg(not(nv_rs_edu_guest))]
-    fn drain_pending_access_bits_cleanup<C>(
+    fn drain_pending_access_bits_cleanup_in_budget<C>(
         &mut self,
         ctx: &mut C,
         max_attempts: usize,
+        scan_limit: usize,
         mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
-    ) -> usize {
-        if max_attempts == 0 {
-            return 0;
+    ) -> AccessBitsDrainOutcome {
+        let mut outcome = AccessBitsDrainOutcome {
+            reclaimed: 0,
+            attempted: 0,
+            scanned: 0,
+            deferred_by_cap: false,
+            stopped_on_timeout: false,
+        };
+        if max_attempts == 0 || scan_limit == 0 {
+            return outcome;
         }
-        let mut reclaimed = 0usize;
-        let mut attempts = 0usize;
         let len = self.access_bits_owners.len();
+        let scan_len = scan_limit.min(len);
         let start = (self.access_bits_drain_cursor as usize) % len;
-        for step in 0..len {
-            if self.hs_unquiesced || attempts >= max_attempts {
+        for step in 0..scan_len {
+            if self.hs_unquiesced {
                 break;
             }
             let idx = (start + step) % len;
             let owner = self.access_bits_owners[idx];
             if owner.is_empty() || !owner.pending_cleanup {
+                outcome.scanned += 1;
                 continue;
             }
-            attempts += 1;
+            if outcome.attempted >= max_attempts {
+                outcome.deferred_by_cap = true;
+                break;
+            }
+            outcome.scanned += 1;
+            outcome.attempted += 1;
             let next_cursor = ((idx + 1) % len) as u8;
             match free_fn(self, ctx, owner.client, owner.handle) {
                 Ok(status) if status == NvStatus::OK || status == NvStatus(0x57) => {
                     self.access_bits_owners[idx] = AccessBitsOwner::EMPTY;
                     self.access_bits_drain_cursor = next_cursor;
-                    reclaimed += 1;
+                    outcome.reclaimed += 1;
                 }
                 Err((NvStatus(0x65), _)) => {
                     self.access_bits_drain_cursor = next_cursor;
+                    outcome.stopped_on_timeout = true;
                     break;
                 }
                 _ => {
@@ -1337,7 +1412,20 @@ impl LiveGspSession {
                 }
             }
         }
-        reclaimed
+        outcome
+    }
+
+    /// Convenience wrapper over [`Self::drain_pending_access_bits_cleanup_in_budget`] scanning up
+    /// to the full `access_bits_owners` table.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn drain_pending_access_bits_cleanup<C>(
+        &mut self,
+        ctx: &mut C,
+        max_attempts: usize,
+        free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
+    ) -> AccessBitsDrainOutcome {
+        let len = self.access_bits_owners.len();
+        self.drain_pending_access_bits_cleanup_in_budget(ctx, max_attempts, len, free_fn)
     }
 
     /// Frees the requested live access-bits owner `handle` before draining unrelated
@@ -1372,7 +1460,7 @@ impl LiveGspSession {
             NvStatus::OK
         };
         if !self.hs_unquiesced {
-            self.drain_pending_access_bits_cleanup(
+            let _ = self.drain_pending_access_bits_cleanup(
                 ctx,
                 Self::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
                 &mut free_fn,
@@ -1381,39 +1469,63 @@ impl LiveGspSession {
         result
     }
 
-    /// Drains `pending_cleanup` access-bits entries, reserves an owner slot for `(handle, client)`,
-    /// runs `alloc_fn`, and settles ownership via [`settle_access_bits_buf_alloc`].
+    /// Runs one lock-bounded drain+alloc step for `(handle, client)`.
+    ///
+    /// Attempts at most [`Self::ACCESS_BITS_DRAIN_MAX_ATTEMPTS`] `pending_cleanup` entries within
+    /// `scan_limit`. If no slot is free (or a `pending_cleanup` entry with `handle` has not yet
+    /// been visited) solely because the per-hold attempt cap stopped the drain while additional
+    /// unvisited `pending_cleanup` entries remain, returns [`AccessBitsAllocStep::ContinueDrain`]
+    /// so the caller can drop locks and continue draining in the next batch.
     #[cfg(not(nv_rs_edu_guest))]
     #[allow(clippy::too_many_arguments)]
-    fn alloc_access_bits_owner<C>(
+    fn alloc_access_bits_owner_step<C>(
         &mut self,
         client: u32,
         handle: u32,
         expected_params_len: usize,
+        scan_limit: usize,
         ctx: &mut C,
         mut alloc_fn: impl FnMut(&mut Self, &mut C) -> Result<(RmAllocReplyStatus, usize), (NvStatus, bool)>,
         mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
-    ) -> Result<(), NvStatus> {
+    ) -> AccessBitsAllocStep {
         if handle == 0 {
-            return Err(NvStatus::INVALID_ARGUMENT);
+            return AccessBitsAllocStep::Done(Err(NvStatus::INVALID_ARGUMENT));
         }
-        self.drain_pending_access_bits_cleanup(
+        let drain = self.drain_pending_access_bits_cleanup_in_budget(
             ctx,
             Self::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
+            scan_limit,
             &mut free_fn,
         );
         if self.hs_unquiesced {
-            return Err(NvStatus(0x40));
+            return AccessBitsAllocStep::Done(Err(NvStatus(0x40)));
+        }
+        if self
+            .access_bits_owners
+            .iter()
+            .any(|o| o.is_live() && o.handle == handle)
+        {
+            return AccessBitsAllocStep::Done(Err(NvStatus(0x3a))); // NV_ERR_INVALID_OBJECT_HANDLE
         }
         if self.access_bits_owners.iter().any(|o| o.handle == handle) {
-            return Err(NvStatus(0x3a)); // NV_ERR_INVALID_OBJECT_HANDLE
+            if drain.deferred_by_cap && !drain.stopped_on_timeout {
+                return AccessBitsAllocStep::ContinueDrain {
+                    scanned: drain.scanned,
+                };
+            }
+            return AccessBitsAllocStep::Done(Err(NvStatus(0x3a))); // NV_ERR_INVALID_OBJECT_HANDLE
         }
         let Some(owner_slot) = self
             .access_bits_owners
             .iter()
             .position(AccessBitsOwner::is_empty)
         else {
-            return Err(NvStatus(0x1a));
+            if drain.deferred_by_cap && !drain.stopped_on_timeout {
+                return AccessBitsAllocStep::ContinueDrain {
+                    scanned: drain.scanned,
+                };
+            }
+            return AccessBitsAllocStep::Done(Err(NvStatus(0x1a)));
         };
         self.access_bits_owners[owner_slot] = AccessBitsOwner {
             handle,
@@ -1437,7 +1549,34 @@ impl LiveGspSession {
                 self.access_bits_owners[owner_slot].pending_cleanup = true;
             }
         }
-        alloc_outcome
+        AccessBitsAllocStep::Done(alloc_outcome)
+    }
+
+    /// Drains `pending_cleanup` access-bits entries in bounded batches, reserves an owner slot
+    /// for `(handle, client)`, runs `alloc_fn`, and settles ownership via
+    /// [`settle_access_bits_buf_alloc`].
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_access_bits_owner<C>(
+        &mut self,
+        client: u32,
+        handle: u32,
+        expected_params_len: usize,
+        ctx: &mut C,
+        mut alloc_fn: impl FnMut(&mut Self, &mut C) -> Result<(RmAllocReplyStatus, usize), (NvStatus, bool)>,
+        mut free_fn: impl FnMut(&mut Self, &mut C, u32, u32) -> Result<NvStatus, (NvStatus, bool)>,
+    ) -> Result<(), NvStatus> {
+        run_access_bits_alloc_batches(|scan_limit| {
+            self.alloc_access_bits_owner_step(
+                client,
+                handle,
+                expected_params_len,
+                scan_limit,
+                ctx,
+                &mut alloc_fn,
+                &mut free_fn,
+            )
+        })
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -1464,6 +1603,17 @@ impl LiveGspSession {
     #[inline]
     fn wpr2_clear_confirmed(wpr2_hi_read: Result<u32, NvStatus>) -> bool {
         matches!(wpr2_hi_read, Ok(v) if (v >> 4) == 0)
+    }
+
+    /// Returns `true` only when a checked BAR0 read of `NV_PFB_PRI_MMU_WPR2_ADDR_HI`
+    /// succeeded with a valid (non-`u32::MAX`) register value whose address field
+    /// `[31:4]` is nonzero. Treats `Err(_)` and all-ones (`Ok(u32::MAX)`, silent
+    /// faulted/disconnected BAR0 read) identically as unavailable (`false`) so the
+    /// session remains retryable while [`Self::wpr2_clear_confirmed`] keeps the DMA
+    /// release gate closed.
+    #[inline]
+    fn wpr2_active_confirmed(wpr2_hi_read: Result<u32, NvStatus>) -> bool {
+        matches!(wpr2_hi_read, Ok(v) if v != u32::MAX && (v >> 4) != 0)
     }
 
     #[inline]
@@ -1513,7 +1663,7 @@ impl LiveGspSession {
         if !confirmed
             && gsp_reset_ok
             && sec2_reset_ok
-            && matches!(wpr2_hi_read, Ok(v) if (v >> 4) != 0)
+            && Self::wpr2_active_confirmed(wpr2_hi_read)
         {
             if let Some(params) = booter_unload_params {
                 if enable_bus_master() {
@@ -1561,10 +1711,10 @@ impl LiveGspSession {
         }
 
         let whi_log = match wpr2_hi_read {
-            Ok(v) => v >> 4,
-            Err(_) => u32::MAX,
+            Ok(v) if v != u32::MAX => v >> 4,
+            _ => u32::MAX,
         };
-        let wpr2_active = matches!(wpr2_hi_read, Ok(v) if (v >> 4) != 0);
+        let wpr2_active = Self::wpr2_active_confirmed(wpr2_hi_read);
         FallbackTeardownOutcome {
             confirmed: confirmed && !hs_unquiesced,
             hs_unquiesced,
@@ -1758,10 +1908,10 @@ impl LiveGspSession {
                                 }
                             };
                             let wpr2_hi_read = host.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
-                            self.wpr2_active = matches!(wpr2_hi_read, Ok(v) if (v >> 4) != 0);
+                            self.wpr2_active = Self::wpr2_active_confirmed(wpr2_hi_read);
                             let whi_log = match wpr2_hi_read {
-                                Ok(v) => v >> 4,
-                                Err(_) => u32::MAX,
+                                Ok(v) if v != u32::MAX => v >> 4,
+                                _ => u32::MAX,
                             };
                             unsafe {
                                 gsp_log(self.pci, 91, mb0, mb1);
@@ -3414,32 +3564,35 @@ fn settle_access_bits_buf_alloc(
     }
 }
 
-/// Allocates a real GSP-RM `0xc763`/`0xc863` `MMU_VIDMEM_ACCESS_BIT_BUFFER` object under
-/// the live GSP session for `gpu_id`. Caller must NOT hold `nv_rs_uvm_lock`.
+/// Single lock-bounded batch for [`access_bits_buf_alloc`]. Acquires `NodeLockGuard` and
+/// `GspSessionsGuard` for at most [`LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS`] pending
+/// `FREE` RPCs plus the target `GSP_RM_ALLOC`, copying back output parameters before releasing
+/// the guards.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
-pub(crate) fn access_bits_buf_alloc(
+fn access_bits_buf_alloc_batch(
     gpu_id: u32,
     handle: u32,
+    scan_limit: usize,
     dirty_out: Option<&mut bool>,
     granularity_out: Option<&mut u32>,
     mask_out: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
-) -> Result<(), NvStatus> {
+) -> AccessBitsAllocStep {
     let _node_guard = NodeLockGuard::acquire();
     let _sessions_guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
-        return Err(NvStatus::NOT_SUPPORTED);
+        return AccessBitsAllocStep::Done(Err(NvStatus::NOT_SUPPORTED));
     };
     let Some(class_id) = access_bits_buf_class(session.family) else {
-        return Err(NvStatus::NOT_SUPPORTED);
+        return AccessBitsAllocStep::Done(Err(NvStatus::NOT_SUPPORTED));
     };
     if session.hs_unquiesced || session.pci.is_null() || session.workspace.is_null() {
-        return Err(NV_ERR_INVALID_STATE);
+        return AccessBitsAllocStep::Done(Err(NV_ERR_INVALID_STATE));
     }
     let Some(&(client, subdev)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0)
     else {
-        return Err(NvStatus::NOT_SUPPORTED);
+        return AccessBitsAllocStep::Done(Err(NvStatus::NOT_SUPPORTED));
     };
     let ws = unsafe { &mut *session.workspace };
     let mut host = GspPciHost::with_ws(session.pci, ws);
@@ -3447,12 +3600,13 @@ pub(crate) fn access_bits_buf_alloc(
         &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES]
     };
     zero_bytes_novec(alloc_params);
-    {
+    let step = {
         let mut ctx = (&mut host, ws, &mut *alloc_params);
-        session.alloc_access_bits_owner(
+        session.alloc_access_bits_owner_step(
             client,
             handle,
             NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES,
+            scan_limit,
             &mut ctx,
             |sess, (host, ws, params)| {
                 let res = sysmem_rm_alloc_with_copyback(
@@ -3470,23 +3624,48 @@ pub(crate) fn access_bits_buf_alloc(
                 }
                 free_res
             },
-        )?;
-    }
-    if let Some(d) = dirty_out {
-        *d = alloc_params[0] != 0;
-    }
-    if let Some(g) = granularity_out {
-        *g = rd_u32_le(alloc_params, 4);
-    }
-    if let Some(mask) = mask_out {
-        for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
-            let off = 8 + i * 8;
-            let lo = rd_u32_le(alloc_params, off);
-            let hi = rd_u32_le(alloc_params, off + 4);
-            mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
+        )
+    };
+    if matches!(step, AccessBitsAllocStep::Done(Ok(()))) {
+        if let Some(d) = dirty_out {
+            *d = alloc_params[0] != 0;
+        }
+        if let Some(g) = granularity_out {
+            *g = rd_u32_le(alloc_params, 4);
+        }
+        if let Some(mask) = mask_out {
+            for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
+                let off = 8 + i * 8;
+                let lo = rd_u32_le(alloc_params, off);
+                let hi = rd_u32_le(alloc_params, off + 4);
+                mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
+            }
         }
     }
-    Ok(())
+    step
+}
+
+/// Allocates a real GSP-RM `0xc763`/`0xc863` `MMU_VIDMEM_ACCESS_BIT_BUFFER` object under
+/// the live GSP session for `gpu_id`. Caller must NOT hold `nv_rs_uvm_lock`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+pub(crate) fn access_bits_buf_alloc(
+    gpu_id: u32,
+    handle: u32,
+    mut dirty_out: Option<&mut bool>,
+    mut granularity_out: Option<&mut u32>,
+    mut mask_out: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
+) -> Result<(), NvStatus> {
+    run_access_bits_alloc_batches(|scan_limit| {
+        access_bits_buf_alloc_batch(
+            gpu_id,
+            handle,
+            scan_limit,
+            dirty_out.as_deref_mut(),
+            granularity_out.as_deref_mut(),
+            mask_out.as_deref_mut(),
+        )
+    })
 }
 
 #[cfg(any(test, nv_rs_edu_guest))]
@@ -9261,7 +9440,7 @@ mod tests {
         let mut total_reclaimed = LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS;
         for _ in 0..7 {
             let mut ctx = (&mut free_succeeds, &mut free_calls);
-            let reclaimed = session.drain_pending_access_bits_cleanup(
+            let drain = session.drain_pending_access_bits_cleanup(
                 &mut ctx,
                 LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
                 |_, (_, calls), _, _| {
@@ -9269,8 +9448,11 @@ mod tests {
                     Ok(NvStatus::OK)
                 },
             );
-            assert_eq!(reclaimed, LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS);
-            total_reclaimed += reclaimed;
+            assert_eq!(
+                drain.reclaimed,
+                LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS
+            );
+            total_reclaimed += drain.reclaimed;
         }
         assert_eq!(total_reclaimed, 32);
         assert_eq!(free_calls, 32);
@@ -9405,7 +9587,7 @@ mod tests {
 
         // First drain starts at 0, stops on timeout at 0 (one-timeout limit), advances cursor to 1.
         let mut attempted: std::vec::Vec<u32> = std::vec::Vec::new();
-        let reclaimed_1 = session.drain_pending_access_bits_cleanup(
+        let drain_1 = session.drain_pending_access_bits_cleanup(
             &mut attempted,
             LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
             |_, log, _, h| {
@@ -9417,7 +9599,9 @@ mod tests {
                 }
             },
         );
-        assert_eq!(reclaimed_1, 0);
+        assert_eq!(drain_1.reclaimed, 0);
+        assert!(drain_1.stopped_on_timeout);
+        assert!(!drain_1.deferred_by_cap);
         assert_eq!(attempted, [0xab00_1000]);
         assert_eq!(session.access_bits_drain_cursor, 1);
         assert!(session.access_bits_owners[1].pending_cleanup);
@@ -9425,7 +9609,7 @@ mod tests {
 
         // Second drain starts at cursor 1, reclaims 1 and 31, wraps to 0, stops on timeout at 0.
         attempted.clear();
-        let reclaimed_2 = session.drain_pending_access_bits_cleanup(
+        let drain_2 = session.drain_pending_access_bits_cleanup(
             &mut attempted,
             LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
             |_, log, _, h| {
@@ -9437,7 +9621,9 @@ mod tests {
                 }
             },
         );
-        assert_eq!(reclaimed_2, 2);
+        assert_eq!(drain_2.reclaimed, 2);
+        assert!(drain_2.stopped_on_timeout);
+        assert!(!drain_2.deferred_by_cap);
         assert_eq!(attempted, [0xab00_1001, 0xab00_1031, 0xab00_1000]);
         assert_eq!(session.access_bits_drain_cursor, 1);
         assert!(session.access_bits_owners[0].pending_cleanup);
@@ -9524,7 +9710,7 @@ mod tests {
         };
 
         let mut dummy = ();
-        let reclaimed = session.drain_pending_access_bits_cleanup(
+        let drain = session.drain_pending_access_bits_cleanup(
             &mut dummy,
             LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
             |_, _, _, h| match h {
@@ -9534,7 +9720,9 @@ mod tests {
                 _ => Err((NvStatus(0x25), true)),  // transport error -> stay pending
             },
         );
-        assert_eq!(reclaimed, 2);
+        assert_eq!(drain.reclaimed, 2);
+        assert!(!drain.deferred_by_cap);
+        assert!(!drain.stopped_on_timeout);
         assert!(session.access_bits_owners[0].is_empty());
         assert!(session.access_bits_owners[1].is_empty());
         assert!(session.access_bits_owners[2].pending_cleanup);
@@ -9576,7 +9764,7 @@ mod tests {
 
         // Next bounded drain starts at cursor 1, attempts 1, 2, 3, 4 -> cursor advances to 5.
         attempted.clear();
-        let reclaimed_2 = session.drain_pending_access_bits_cleanup(
+        let drain_2 = session.drain_pending_access_bits_cleanup(
             &mut attempted,
             LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
             |_, log, _, h| {
@@ -9584,7 +9772,8 @@ mod tests {
                 Ok(NvStatus::OK)
             },
         );
-        assert_eq!(reclaimed_2, 4);
+        assert_eq!(drain_2.reclaimed, 4);
+        assert!(drain_2.deferred_by_cap);
         assert_eq!(
             attempted,
             [
@@ -9598,7 +9787,7 @@ mod tests {
 
         // Final bounded drain starts at cursor 5, reclaims remaining 5 and 28 -> cursor advances to 29.
         attempted.clear();
-        let reclaimed_3 = session.drain_pending_access_bits_cleanup(
+        let drain_3 = session.drain_pending_access_bits_cleanup(
             &mut attempted,
             LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS,
             |_, log, _, h| {
@@ -9606,10 +9795,193 @@ mod tests {
                 Ok(NvStatus::OK)
             },
         );
-        assert_eq!(reclaimed_3, 2);
+        assert_eq!(drain_3.reclaimed, 2);
+        assert!(!drain_3.deferred_by_cap);
         assert_eq!(attempted, [0xab00_5000 + 5, 0xab00_5000 + 28]);
         assert_eq!(session.access_bits_drain_cursor, 29);
         assert!(session.access_bits_owners.iter().all(AccessBitsOwner::is_empty));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_full_table_batched_drain_reclaims_beyond_attempt_cap() {
+        const EXPECTED_LEN: usize = 528;
+        const CLIENT: u32 = 0xc1d0_2601;
+
+        // (a) & (b): Full 32-entry table where slots 0..4 fail with non-timeout errors and slot 4
+        // (the 5th slot) returns OK. Single step must stay bounded to 4 attempts and request a
+        // lock-drop continuation; batched execution reclaims slot 4 in batch 2 and succeeds.
+        let mut session = LiveGspSession::empty();
+        session.active = true;
+        for idx in 0..32usize {
+            session.access_bits_owners[idx] = AccessBitsOwner {
+                handle: 0xab00_6000 + idx as u32,
+                client: CLIENT,
+                pending_cleanup: true,
+            };
+        }
+
+        let mut lock_holds = 0usize;
+        let mut max_attempts_per_hold = 0usize;
+        let mut attempted_all: std::vec::Vec<u32> = std::vec::Vec::new();
+        let mut alloc_calls = 0usize;
+        let res = run_access_bits_alloc_batches(|scan_limit| {
+            lock_holds += 1;
+            let mut hold_attempts = 0usize;
+            let mut ctx = (&mut hold_attempts, &mut attempted_all, &mut alloc_calls);
+            let step = session.alloc_access_bits_owner_step(
+                CLIENT,
+                0xab00_60ff,
+                EXPECTED_LEN,
+                scan_limit,
+                &mut ctx,
+                |_, (_, _, allocs)| {
+                    **allocs += 1;
+                    Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN))
+                },
+                |_, (attempts, log, _), _, h| {
+                    **attempts += 1;
+                    log.push(h);
+                    if h < 0xab00_6004 {
+                        if h % 2 == 0 {
+                            Ok(NvStatus(0x40))
+                        } else {
+                            Err((NvStatus(0x25), true))
+                        }
+                    } else if h == 0xab00_6004 {
+                        Ok(NvStatus::OK)
+                    } else {
+                        Ok(NvStatus(0x40))
+                    }
+                },
+            );
+            max_attempts_per_hold = max_attempts_per_hold.max(hold_attempts);
+            step
+        });
+        assert_eq!(res, Ok(()));
+        assert_eq!(lock_holds, 2);
+        assert_eq!(
+            max_attempts_per_hold,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS
+        );
+        assert_eq!(alloc_calls, 1);
+        assert_eq!(
+            attempted_all,
+            [
+                0xab00_6000,
+                0xab00_6001,
+                0xab00_6002,
+                0xab00_6003,
+                0xab00_6004,
+                0xab00_6005,
+                0xab00_6006,
+                0xab00_6007,
+            ]
+        );
+        assert!(session.access_bits_owners[4].is_live());
+        assert_eq!(session.access_bits_owners[4].handle, 0xab00_60ff);
+
+        // (c): When all 32 pending slots fail with non-timeout errors, every pending slot is
+        // attempted once across 8 bounded lock holds of 4 and 0x1a is still returned.
+        session.clear_subdevices();
+        for idx in 0..32usize {
+            session.access_bits_owners[idx] = AccessBitsOwner {
+                handle: 0xab00_7000 + idx as u32,
+                client: CLIENT,
+                pending_cleanup: true,
+            };
+        }
+        lock_holds = 0;
+        max_attempts_per_hold = 0;
+        attempted_all.clear();
+        alloc_calls = 0;
+        let res_full = run_access_bits_alloc_batches(|scan_limit| {
+            lock_holds += 1;
+            let mut hold_attempts = 0usize;
+            let mut ctx = (&mut hold_attempts, &mut attempted_all, &mut alloc_calls);
+            let step = session.alloc_access_bits_owner_step(
+                CLIENT,
+                0xab00_70ff,
+                EXPECTED_LEN,
+                scan_limit,
+                &mut ctx,
+                |_, (_, _, allocs)| {
+                    **allocs += 1;
+                    Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN))
+                },
+                |_, (attempts, log, _), _, h| {
+                    **attempts += 1;
+                    log.push(h);
+                    Ok(NvStatus(0x40))
+                },
+            );
+            max_attempts_per_hold = max_attempts_per_hold.max(hold_attempts);
+            step
+        });
+        assert_eq!(res_full, Err(NvStatus(0x1a)));
+        assert_eq!(lock_holds, 8);
+        assert_eq!(
+            max_attempts_per_hold,
+            LiveGspSession::ACCESS_BITS_DRAIN_MAX_ATTEMPTS
+        );
+        assert_eq!(attempted_all.len(), 32);
+        assert_eq!(alloc_calls, 0);
+
+        // (d): When a pending entry collides with the requested handle in slot 5 and is
+        // reclaimable in batch 2, continuation reclaims it and succeeds; if un-reclaimable,
+        // 0x3a is preserved after trying all pending entries.
+        session.access_bits_drain_cursor = 0;
+        let mut dummy = ();
+        let dup_ok = session.alloc_access_bits_owner(
+            CLIENT,
+            0xab00_7005,
+            EXPECTED_LEN,
+            &mut dummy,
+            |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+            |_, _, _, h| {
+                if h == 0xab00_7005 {
+                    Ok(NvStatus::OK)
+                } else {
+                    Ok(NvStatus(0x40))
+                }
+            },
+        );
+        assert_eq!(dup_ok, Ok(()));
+        assert!(session.access_bits_owners[5].is_live());
+        assert_eq!(session.access_bits_owners[5].handle, 0xab00_7005);
+
+        // (e): A timeout (0x65) stops immediately within 1 lock hold (never spins across batches).
+        session.clear_subdevices();
+        for idx in 0..32usize {
+            session.access_bits_owners[idx] = AccessBitsOwner {
+                handle: 0xab00_8000 + idx as u32,
+                client: CLIENT,
+                pending_cleanup: true,
+            };
+        }
+        lock_holds = 0;
+        let res_timeout = run_access_bits_alloc_batches(|scan_limit| {
+            lock_holds += 1;
+            let mut ctx = ();
+            session.alloc_access_bits_owner_step(
+                CLIENT,
+                0xab00_80ff,
+                EXPECTED_LEN,
+                scan_limit,
+                &mut ctx,
+                |_, _| Ok((RmAllocReplyStatus::FirmwareStatus(NvStatus::OK), EXPECTED_LEN)),
+                |_, _, _, h| {
+                    if h == 0xab00_8000 {
+                        Err((NvStatus(0x65), true))
+                    } else {
+                        Ok(NvStatus::OK)
+                    }
+                },
+            )
+        });
+        assert_eq!(res_timeout, Err(NvStatus(0x1a)));
+        assert_eq!(lock_holds, 1);
+        assert_eq!(session.access_bits_drain_cursor, 1);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -9749,17 +10121,20 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(GPU_A), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(GPU_B), PmQuarantineState::None as u32);
 
-        // 3d. Fallback engine teardown reports `wpr2_active == true` when Falcon resets succeed
-        //     but `NV_PFB_PRI_MMU_WPR2_ADDR_HI[31:4] != 0` and Bus Master is disallowed for PM retry,
-        //     and `wpr2_active == false` when WPR2 is cleared.
+        // 3d. Fallback engine teardown reports `wpr2_active == true` only for a valid checked
+        //     nonzero WPR2 value (`v != u32::MAX && (v >> 4) != 0`), keeping `PermanentDmaQuarantined`;
+        //     an all-ones `Ok(u32::MAX)` BAR0 read is treated as unavailable (identical to `Err(_)`):
+        //     keeps the release gate closed (`confirmed == false`, `dma_retained = true`), does not
+        //     enable Bus Master, leaves `wpr2_active == false`, and classifies as
+        //     `RetryableNativeRetained`.
         {
             struct MockWpr2Regs {
-                wpr2_hi: u32,
+                wpr2_hi: Result<u32, NvStatus>,
             }
             impl RegisterIo for MockWpr2Regs {
                 fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                     if offset == riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI {
-                        Ok(self.wpr2_hi)
+                        self.wpr2_hi
                     } else {
                         Ok(0)
                     }
@@ -9768,7 +10143,27 @@ mod tests {
                     Ok(())
                 }
             }
-            let mut active_wpr2 = MockWpr2Regs { wpr2_hi: 0x1234_0010 };
+            let dummy_unload = HsFalconExecParams {
+                image_dma: 0x1000_0000,
+                imem_off: 0,
+                imem_size: 0,
+                imem_pa: 0,
+                imem_va: 0,
+                dmem_off: 0,
+                dmem_size: 0,
+                dmem_pa: 0,
+                dmem_va: u32::MAX,
+                pkc_data_offset: 0,
+                engine_id_mask: 0x1,
+                ucode_id: 1,
+                mailbox0_in: 0,
+                mailbox1_in: 0,
+                max_poll_iters: 2,
+            };
+
+            let mut active_wpr2 = MockWpr2Regs {
+                wpr2_hi: Ok(0x0010_0001),
+            };
             let out_active = LiveGspSession::run_fallback_engine_teardown(
                 &mut active_wpr2,
                 None,
@@ -9779,8 +10174,78 @@ mod tests {
             assert!(!out_active.confirmed);
             assert!(!out_active.hs_unquiesced);
             assert!(out_active.wpr2_active);
+            {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                let s = &mut pool.sessions[0];
+                *s = LiveGspSession::empty();
+                s.gpu_id = GPU_A;
+                s.dma_retained = !out_active.confirmed;
+                s.hs_unquiesced = out_active.hs_unquiesced;
+                s.wpr2_active = out_active.wpr2_active;
+            }
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::PermanentDmaQuarantined as u32
+            );
 
-            let mut cleared_wpr2 = MockWpr2Regs { wpr2_hi: 0 };
+            // All-ones silent BAR0 read (`Ok(u32::MAX)`): release gate stays closed
+            // (`confirmed == false`), Bus Master is never enabled, `wpr2_active == false`,
+            // and the retained session remains `RetryableNativeRetained`.
+            let mut all_ones_wpr2 = MockWpr2Regs {
+                wpr2_hi: Ok(u32::MAX),
+            };
+            let mut bm_enabled_on_ff = false;
+            let out_ff = LiveGspSession::run_fallback_engine_teardown(
+                &mut all_ones_wpr2,
+                Some(&dummy_unload),
+                || {
+                    bm_enabled_on_ff = true;
+                    true
+                },
+                |_| Ok(()),
+                |_| {},
+            );
+            assert!(!out_ff.confirmed);
+            assert!(!out_ff.hs_unquiesced);
+            assert!(!out_ff.wpr2_active);
+            assert_eq!(out_ff.whi_log, u32::MAX);
+            assert!(!bm_enabled_on_ff);
+            {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                let s = &mut pool.sessions[0];
+                *s = LiveGspSession::empty();
+                s.gpu_id = GPU_A;
+                s.dma_retained = !out_ff.confirmed;
+                s.hs_unquiesced = out_ff.hs_unquiesced;
+                s.wpr2_active = out_ff.wpr2_active;
+            }
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::RetryableNativeRetained as u32
+            );
+
+            let mut err_wpr2 = MockWpr2Regs {
+                wpr2_hi: Err(NvStatus(0x40)),
+            };
+            let out_err = LiveGspSession::run_fallback_engine_teardown(
+                &mut err_wpr2,
+                Some(&dummy_unload),
+                || {
+                    bm_enabled_on_ff = true;
+                    true
+                },
+                |_| Ok(()),
+                |_| {},
+            );
+            assert!(!out_err.confirmed);
+            assert!(!out_err.hs_unquiesced);
+            assert!(!out_err.wpr2_active);
+            assert_eq!(out_err.whi_log, u32::MAX);
+            assert!(!bm_enabled_on_ff);
+
+            let mut cleared_wpr2 = MockWpr2Regs { wpr2_hi: Ok(0) };
             let out_clear = LiveGspSession::run_fallback_engine_teardown(
                 &mut cleared_wpr2,
                 None,
