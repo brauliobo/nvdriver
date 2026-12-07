@@ -12523,7 +12523,10 @@ mod tests {
                         // Verify facts really were written during publish before park failed.
                         let f = c.node.gpus.facts(GPU_A).unwrap();
                         assert!(f.gpu_initialized);
+                        #[cfg(not(nv_rs_edu_guest))]
                         assert_eq!(f.fb_topology, Some(topo1));
+                        #[cfg(nv_rs_edu_guest)]
+                        assert_eq!(f.fb_topology, None);
                     },
                     |c| {
                         assert!(TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
@@ -12611,7 +12614,10 @@ mod tests {
                 })
             );
             assert_eq!(f.vram_total_bytes, 0x3_0000_0000);
+            #[cfg(not(nv_rs_edu_guest))]
             assert_eq!(f.fb_topology, Some(topo1));
+            #[cfg(nv_rs_edu_guest)]
+            assert_eq!(f.fb_topology, None);
             assert!(f.gpu_initialized);
             assert_eq!(f.uuid, uuid1);
             assert_eq!(f.gpu_name, name1);
