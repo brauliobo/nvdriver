@@ -68,55 +68,62 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// A driver profile's GSP-RM boot of a GPU is tried once until it is confirmed over: after a failed boot later opens of
 /// that GPU are refused instead of booting GSP-RM again on it; a GPU whose GSP-RM was stopped cleanly (`end`: falcons
 /// and DMA confirmed stopped, nothing left to restore, e.g. for suspend or RTD3) is re-armed, so the open after resume
-/// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before `ga10x_gsp::boot`). Other GPUs keep their own attempt. Each entry is [`gmc_key`] of a GPU that was tried (0: free): its PCI
-/// address and its PCIe device serial number, so another card later found at the same address is a GPU of its own
-/// (a card without a serial number cannot be told apart and stays refused). An address holds one entry: a different
-/// card found there replaces the previous card's entry, since that card was physically removed (a logical remove and
-/// rescan of the same card keeps its serial number, and so its refusal). The table only fills when more addresses
-/// than [`GMC_TRIED_ENTRIES`] had a failed boot. The slot quarantine is separate and is not touched here.
-static GMC_TRIED: [AtomicU64; GMC_TRIED_ENTRIES] = [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
+/// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before
+/// `ga10x_gsp::boot`). Other GPUs keep their own attempt. An entry is a GPU that was tried: its PCI address
+/// ([`GMC_TRIED_ID`], `gpu_id + 1`, 0: free) and its whole PCIe device serial number ([`GMC_TRIED_DSN`]), so another
+/// card later found at the same address is a GPU of its own (a card without a serial number cannot be told apart and
+/// stays refused). An address holds one entry: a different card found there replaces the previous card's entry, since
+/// that card was physically removed (a logical remove and rescan of the same card keeps its serial number, and so its
+/// refusal). The table only fills when more addresses than [`GMC_TRIED_ENTRIES`] had a failed boot. A free entry is
+/// claimed by its address (compare-exchange), so two GPUs never share one; an entry's serial number is only written
+/// by the boot or the stop of the GPU at that address. The slot quarantine is separate and is not touched here.
+static GMC_TRIED_ID: [AtomicU64; GMC_TRIED_ENTRIES] =
+    [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
+static GMC_TRIED_DSN: [AtomicU64; GMC_TRIED_ENTRIES] =
+    [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
 const GMC_TRIED_ENTRIES: usize = 32;
 
-/// `gpu_id + 1` in the high half (never 0), the device serial number folded into the low half.
-fn gmc_key(gpu_id: u32, dsn: u64) -> u64 {
-    ((u64::from(gpu_id) + 1) << 32) | ((dsn ^ (dsn >> 32)) & 0xffff_ffff)
+/// The entry of the GPU at `gpu_id` (whichever card), if any.
+fn gmc_entry(gpu_id: u32) -> Option<usize> {
+    let id = u64::from(gpu_id) + 1;
+    GMC_TRIED_ID
+        .iter()
+        .position(|t| t.load(Ordering::Acquire) == id)
 }
 
 /// Records the first GMCAPI boot of the GPU at `gpu_id` with serial number `dsn`; `true` when it was tried already
 /// (or no entry is left to record it).
 fn gmc_tried_before(gpu_id: u32, dsn: u64) -> bool {
-    let key = gmc_key(gpu_id, dsn);
-    if GMC_TRIED.iter().any(|t| t.load(Ordering::Acquire) == key) {
-        return true;
-    }
-    // rmapi_node serializes boots under its lock; the CAS keeps one entry per GPU even so. The entry of another card
-    // at this address is taken over first, then a free one.
-    for t in GMC_TRIED.iter() {
-        let v = t.load(Ordering::Acquire);
-        if v >> 32 == key >> 32 {
-            match t.compare_exchange(v, key, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return false,
-                Err(w) if w == key => return true,
-                Err(_) => {}
+    // the entry of another card at this address is taken over, else a free one is claimed
+    match gmc_entry(gpu_id) {
+        Some(i) if GMC_TRIED_DSN[i].load(Ordering::Acquire) == dsn => true,
+        Some(i) => {
+            GMC_TRIED_DSN[i].store(dsn, Ordering::Release);
+            false
+        }
+        None => {
+            let id = u64::from(gpu_id) + 1;
+            for (i, t) in GMC_TRIED_ID.iter().enumerate() {
+                if t.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    GMC_TRIED_DSN[i].store(dsn, Ordering::Release);
+                    return false;
+                }
             }
+            true
         }
     }
-    for t in GMC_TRIED.iter() {
-        match t.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return false,
-            Err(v) if v == key => return true,
-            Err(_) => {}
-        }
-    }
-    true
 }
 
-/// A clean stop of the GMCAPI GSP-RM of the card at `gpu_id` with serial number `dsn` (see [`GMC_TRIED`]): its next
-/// open may boot it again. Only that card's entry is cleared; another card's failed attempt at the same address stays.
+/// A clean stop of the GMCAPI GSP-RM of the card at `gpu_id` with serial number `dsn` (see [`GMC_TRIED_ID`]): its
+/// next open may boot it again. Only that card's entry is cleared; another card's failed attempt at the same address
+/// stays.
 fn gmc_rearm(gpu_id: u32, dsn: u64) {
-    let key = gmc_key(gpu_id, dsn);
-    for t in GMC_TRIED.iter() {
-        let _ = t.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+    if let Some(i) = gmc_entry(gpu_id) {
+        if GMC_TRIED_DSN[i].load(Ordering::Acquire) == dsn {
+            GMC_TRIED_ID[i].store(0, Ordering::Release);
+        }
     }
 }
 
@@ -187,6 +194,9 @@ pub(crate) struct Ga10xGpu {
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
     pub hwmon_temp_max_c: u32,
     pub hwmon_temp_crit_c: u32,
+    /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
+    /// unlinked again before GSP-RM unloads.
+    pub rusd_linked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1470,6 +1480,14 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
+        // only logged); the buffer itself is the RM API node's, released when the GPU goes
+        if self.rusd_linked {
+            let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
+            let _ =
+                self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
+            self.rusd_linked = false;
+        }
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -1788,6 +1806,7 @@ fn publish_facts(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
+        unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
@@ -1920,6 +1939,16 @@ pub(crate) fn end(gpu_id: u32) {
             }
         }
     }
+}
+
+/// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory): system memory it
+/// was given may still be written.
+pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) == QUARANTINED
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && s.dma_leaked.load(Ordering::Acquire)
+    })
 }
 
 /// Every GA10x GPU ends (module unload).

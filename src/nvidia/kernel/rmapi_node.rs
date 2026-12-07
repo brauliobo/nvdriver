@@ -271,6 +271,19 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
     }
 }
 
+/// The GPU's RUSD buffer, linked to the GSP-RM just booted (`gsp_route::rusd_link`). The caller holds the RM API
+/// node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        crate::gsp_route::rusd_link(&mut *node_ptr, &mut KernelOs, g);
+    }
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3059,6 +3072,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+        // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
+        #[cfg(not(nv_rs_edu_guest))]
+        (&mut *node).rusd_release(
+            &mut KernelOs,
+            gpu_id,
+            !crate::ga10x::dma_quarantined(gpu_id),
+        );
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
@@ -4488,8 +4508,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
-            (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
-                as i32
+            let freed = (&mut *node).close_full(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                owner,
+            ) as i32;
+            // the RUSD objects of the closed clients drop out of what GSP-RM polls
+            crate::gsp_route::rusd_reconcile(&mut *node);
+            freed
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -4887,6 +4913,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             // nvdriver's device trees of a GA10x GPU went: their GSP-RM mirrors go too
             if freed > 0 {
                 crate::gsp_route::sync_gpu(&mut *node, gpu_id);
+                crate::gsp_route::rusd_reconcile(&mut *node);
             }
         }
         freed

@@ -2042,6 +2042,12 @@ pub trait OsMemory {
     ) -> Result<OsToken, NvStatus>;
     /// `nv_free_pages`.
     fn free_pages(&mut self, gpu: u32, pages: OsToken, count: u64, contiguous: bool, cache: u32);
+    /// The GPU's RM User Shared Data buffer of `count` pages (`gpuCreateRusdMemory_IMPL`): zeroed, contiguous and
+    /// seen by GSP-RM and by userspace mappings without a sync. Released with [`Self::free_pages`]. A provider
+    /// without such memory hands out ordinary contiguous pages (the default).
+    fn alloc_shared_data(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
+        self.alloc_pages(gpu, count, 0x1000, true, 0, -1)
+    }
     /// Retains one RM-object reference on a driver-owned shared `OsToken` (e.g. RUSD buffer).
     fn retain_shared_pages(&mut self, _pages: OsToken) -> NvStatus {
         status::NOT_SUPPORTED
@@ -2049,6 +2055,9 @@ pub trait OsMemory {
     /// Drops one RM-object reference on a driver-owned shared `OsToken` without marking the
     /// underlying driver allocation as freed.
     fn release_shared_pages(&mut self, _pages: OsToken) {}
+    /// Leaves `pages` allocated for good: a device may still write them, so no later path, module unload
+    /// included, may hand them back.
+    fn abandon_pages(&mut self, _gpu: u32, _pages: OsToken) {}
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
     fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus>;
     /// The address of the kernel mapping [`Self::kernel_map`] made. A provider that does

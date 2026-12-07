@@ -1341,10 +1341,9 @@ def referenced_controls():
     """Control commands nvdriver's GMCAPI-path code and its native control handlers name (hex literals of the form
     0xCCCC_MMMM), and the handler files this checkout does not have."""
     out, absent = {}, []
-    # every file that answers controls on the GMCAPI path; one a later change adds (RUSD's rmapi/rusd.rs) joins the
-    # list with it
+    # every file that answers controls on the GMCAPI path
     for path in [ROOT / "src/nvidia/kernel/gsp_route.rs", ROOT / "src/nvidia/kernel/ga10x.rs",
-                 ROOT / "src/nvidia/kernel/ga10x_objects.rs",
+                 ROOT / "src/nvidia/kernel/ga10x_objects.rs", ROOT / "src/nvidia/src/rmapi/rusd.rs",
                  ROOT / "src/nvidia/src/rmapi/abi.rs", ROOT / "src/nvidia/src/gpu/cpu_rm_info.rs",
                  ROOT / "src/nvidia/src/rmapi/gpu.rs"]:  # the controls CPU-RM answers natively
         if not path.is_file():
