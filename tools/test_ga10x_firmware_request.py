@@ -412,6 +412,7 @@ struct Ga10xGsp {
     pci: *mut c_void,
     release: Release,
     fw_family: Family,
+    gmc: bool,
     dma: LinuxDma,
     booter_load: Hs,
     booter_unload: Hs,
@@ -423,7 +424,7 @@ struct Ga10xGsp {
 impl Ga10xGsp {
     fn new(release: Release, family: Family) -> Self {
         Self {
-            pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
+            pci: 7usize as *mut c_void, release, fw_family: family, gmc: false, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
             vbios: ptr::null_mut(),
@@ -436,6 +437,9 @@ impl Ga10xGsp {
     fn rd(&self, _register: u32) -> u32 { 0 }
     fn request_fw_path(&mut self, _: &str) -> Result<(*const u8, usize, *mut c_void), i32> {
         panic!("non-GA10x booter firmware request is outside this fallback path")
+    }
+    fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
+        panic!("GMC firmware load is outside this R580 fallback path")
     }
     @BOOTER_METHODS@
     @HS_PATCH@

@@ -20,6 +20,7 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
+#include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -1148,7 +1149,7 @@ int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **d
     if (!pci || !name || !data || !size || !handle)
         return -EINVAL;
     might_sleep();
-    error = request_firmware(&firmware, name, nv_rs_pci_device(pci));
+    error = nv_rs_request_gsp_firmware(&firmware, name, nv_rs_pci_device(pci));
     if (error)
         return error;
     *data = firmware->data;
