@@ -5,6 +5,7 @@
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -381,12 +382,14 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         if (stop_err) {
             dev_err(dev,
                     "nvidia_rs: runtime engine teardown failed during PM suspend (%d); "
-                    "keeping PCI in D0, resuming modeset, and marking GPU reset-required\n",
+                    "clearing Bus Master, keeping PCI in D0, resuming modeset, and marking GPU reset-required\n",
                     stop_err);
-            /* Undo the completed modeset suspend notification before clearing
+            /* Contain PCI DMA after the runtime worker has retired, then undo
+             * the completed modeset suspend notification before clearing
              * PM_FLAG_SUSPENDED and latching PM_FLAG_RESET_REQUIRED. PCI stays
              * in D0 and any page-table quarantine remains latched until a
              * verified hardware reset clears it. */
+            pci_clear_master(pdev);
             nv_rs_modeset_notify_resume(gpu_id);
             nv_rs_gpu_pm_abort_reset_required(gpu);
             return -EIO;
@@ -440,17 +443,29 @@ static int nv_rs_pm_do_resume(struct device *dev)
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        bool worker_started = false;
         if (lease)
             nv_rs_pci_pm_resume_enter(lease);
-        error = nv_rs_gpu_owner_runtime_start(owner);
+        error = nv_rs_gpu_owner_runtime_start_tracked(owner, &worker_started);
         if (lease) {
             nv_rs_pci_pm_resume_leave(lease);
             nv_rs_pci_put(lease);
         }
         if (error) {
-            dev_err(dev, "runtime engine bring-up failed on PM resume (%d); marking GPU reset-required\n",
-                    error);
-            nv_rs_gpu_pm_abort_reset_required(gpu);
+            if (worker_started || !nv_rs_engine_quiescence_confirmed(gpu_id)) {
+                dev_err(dev, "runtime engine bring-up failed on PM resume (%d); marking GPU reset-required\n",
+                        error);
+                nv_rs_gpu_pm_abort_reset_required(gpu);
+            } else {
+                dev_err(dev, "runtime engine worker start failed on PM resume before bring-up (%d); leaving GPU retryable\n",
+                        error);
+                /* PCI is back in D0 and BAR0 is alive, and no worker touched
+                 * hardware. Clear PM_FLAG_SUSPENDED and balance modeset resume
+                 * without latching PM_FLAG_RESET_REQUIRED so later opens or
+                 * suspend/resume cycles can retry cleanly. */
+                nv_rs_gpu_pm_suspend_rollback(gpu);
+                nv_rs_modeset_notify_resume(gpu_id);
+            }
             return -EIO;
         }
     }
@@ -535,13 +550,18 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
                     nv_rs_pci_put(lease);
                 }
                 if (start_err) {
+                    /* Runtime teardown already failed with stop_err, so leaving
+                     * rollback without an active runtime leaves hardware state
+                     * unconfirmed; contain DMA and latch reset-required. */
                     dev_err(dev,
                             "nvidia_rs: runtime engine restart failed during RTD3 rollback (%d); "
-                            "marking GPU reset-required\n",
+                            "clearing Bus Master and marking GPU reset-required\n",
                             start_err);
+                    pci_clear_master(pdev);
                     nv_rs_gpu_pm_abort_reset_required(gpu);
                 }
             } else {
+                pci_clear_master(pdev);
                 nv_rs_gpu_pm_abort_reset_required(gpu);
             }
             return -EIO;
@@ -587,18 +607,27 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         }
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            bool worker_started = false;
+            u32 gpu_id = lease ? nv_rs_pci_gpu_id(lease) : U32_MAX;
             if (lease)
                 nv_rs_pci_pm_resume_enter(lease);
-            error = nv_rs_gpu_owner_runtime_start(owner);
+            error = nv_rs_gpu_owner_runtime_start_tracked(owner, &worker_started);
             if (lease) {
                 nv_rs_pci_pm_resume_leave(lease);
                 nv_rs_pci_put(lease);
             }
             if (error) {
-                dev_err(dev,
-                        "runtime engine bring-up failed on RTD3 runtime resume (%d); marking GPU reset-required\n",
-                        error);
-                nv_rs_gpu_pm_abort_reset_required(gpu);
+                if (worker_started ||
+                    (gpu_id != U32_MAX && !nv_rs_engine_quiescence_confirmed(gpu_id))) {
+                    dev_err(dev,
+                            "runtime engine bring-up failed on RTD3 runtime resume (%d); marking GPU reset-required\n",
+                            error);
+                    nv_rs_gpu_pm_abort_reset_required(gpu);
+                } else {
+                    dev_err(dev,
+                            "runtime engine worker start failed on RTD3 runtime resume before bring-up (%d); leaving GPU retryable\n",
+                            error);
+                }
                 return -EIO;
             }
         }
@@ -668,10 +697,16 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+#ifdef CONFIG_PM
+    bool clear_rpm_error = false;
+#endif
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
-    /* Keep Bus Master disabled until quiescence or verified reset + BAR1 restore
-     * confirms DMA is safe. */
+    /* Restore saved PCI config space (no-op if no state was saved) before
+     * clearing Bus Master so a device recovering from a failed suspend/reset
+     * regains its BARs while DMA stays strictly contained until quiescence or
+     * verified reset + BAR1 restore confirms DMA is safe. */
+    pci_restore_state(pdev);
     pci_clear_master(pdev);
     if (owner) {
         void *gpu = nv_rs_gpu_owner_state(owner);
@@ -683,6 +718,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         if (!nv_rs_gpu_owner_runtime_stop_bounded_status(owner, 10000, &stop_err)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: runtime worker still active after AER slot reset; disconnecting device\n");
+            pci_clear_master(pdev);
             return PCI_ERS_RESULT_DISCONNECT;
         }
         if (stop_err)
@@ -690,22 +726,25 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         if (gpu && nv_rs_gpu_pm_verify_alive(gpu) != 0) {
             dev_err(&pdev->dev,
                     "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed after AER slot reset\n");
+            pci_clear_master(pdev);
             return PCI_ERS_RESULT_DISCONNECT;
         }
         lease = nv_rs_gpu_owner_pci_get(owner);
         if (!lease) {
             dev_err(&pdev->dev,
                     "nvidia_rs: PCI lease unavailable after AER slot reset; disconnecting device\n");
+            pci_clear_master(pdev);
             return PCI_ERS_RESULT_DISCONNECT;
         }
-        hw_reset_verified = nv_rs_gpu_owner_aer_consume_hw_reset_verified(owner, lease);
         gpu_id = nv_rs_pci_gpu_id(lease);
         if (gpu_id == U32_MAX) {
             dev_err(&pdev->dev,
                     "nvidia_rs: PCI device identity unavailable after AER slot reset; disconnecting device\n");
+            pci_clear_master(pdev);
             nv_rs_pci_put(lease);
             return PCI_ERS_RESULT_DISCONNECT;
         }
+        hw_reset_verified = nv_rs_gpu_owner_aer_consume_hw_reset_verified(owner, lease);
         if (hw_reset_verified) {
             int confirm_err = nv_rs_engine_confirm_pt_quiescence_after_reset(
                 gpu_id, lease, true);
@@ -713,12 +752,16 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 dev_err(&pdev->dev,
                         "nvidia_rs: post-reset Pascal BAR1 restore failed after AER slot reset (%d); keeping Bus Master disabled and disconnecting device\n",
                         confirm_err);
+                pci_clear_master(pdev);
                 nv_rs_pci_put(lease);
                 return PCI_ERS_RESULT_DISCONNECT;
             }
             if (gpu)
                 nv_rs_gpu_pm_clear_reset_required(gpu);
             nv_rs_gpu_owner_aer_clear_stop_failed(owner);
+#ifdef CONFIG_PM
+            clear_rpm_error = true;
+#endif
         } else {
             bool stop_failed = nv_rs_gpu_owner_aer_stop_failed(owner);
             bool engine_quiescent = nv_rs_engine_quiescence_confirmed(gpu_id);
@@ -729,6 +772,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                         stop_failed ? 1 : 0,
                         engine_quiescent ? 1 : 0,
                         pm_reset_req ? 1 : 0);
+                pci_clear_master(pdev);
                 nv_rs_pci_put(lease);
                 return PCI_ERS_RESULT_DISCONNECT;
             }
@@ -738,6 +782,26 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         nv_rs_pci_put(lease);
     }
     pci_set_master(pdev);
+#ifdef CONFIG_PM
+    if (clear_rpm_error) {
+        int rpm_err;
+        /* Clear any dev->power.runtime_error latched by an earlier failed RTD3
+         * runtime_resume so subsequent pm_runtime_resume_and_get() calls in
+         * nv_rs_pci_power_get() do not keep failing with -EINVAL after a
+         * verified hardware reset. Match runtime-PM status to the device's
+         * actual post-reset PCI power state. */
+        pm_runtime_disable(&pdev->dev);
+        if (pdev->current_state == PCI_D0)
+            rpm_err = pm_runtime_set_active(&pdev->dev);
+        else
+            rpm_err = pm_runtime_set_suspended(&pdev->dev);
+        pm_runtime_enable(&pdev->dev);
+        if (rpm_err)
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: failed to clear runtime-PM error state after AER reset (%d)\n",
+                     rpm_err);
+    }
+#endif
     return PCI_ERS_RESULT_RECOVERED;
 }
 

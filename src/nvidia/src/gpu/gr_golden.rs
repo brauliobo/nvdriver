@@ -14,6 +14,7 @@ use nv_rs_abi::NvStatus;
 pub const GR_STATUS: u32 = 0x40_0700;
 pub const GR_ACTIVITY_PENDING: u32 = 0x40_060c;
 pub const GR_CUR_CTX: u32 = 0x40_9b00;
+pub const GR_CUR_CTX_VALID: u32 = 0x8000_0000;
 pub const PMC_ENABLE: u32 = 0x200;
 pub const PMC_ENABLE_GR: u32 = 1 << 12;
 
@@ -344,7 +345,9 @@ pub fn fecs_golden_save<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
 }
 
 /// `_nv033702rm`: unloads the scratch context via FECS bind (method `0x03`) +
-/// save/unload (method `0x01`), then clears bit 31 of `0x409b00` (`GR_CUR_CTX`).
+/// save/unload (method `0x01`), clears bit 31 (`GR_CUR_CTX_VALID`) of `0x409b00`
+/// (`GR_CUR_CTX`), and verifies via readback that the valid bit is cleared without
+/// a PCIe bus/PRI error.
 pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
@@ -352,8 +355,24 @@ pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     }
     let st = fecs_save(io, inst_block_phys, FECS_METHOD_SAVE);
     let cur = io.read32(GR_CUR_CTX);
-    io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
-    st
+    if st != NvStatus::OK {
+        if !is_pri_error(cur) {
+            io.write32(GR_CUR_CTX, cur & !GR_CUR_CTX_VALID);
+        }
+        return st;
+    }
+    if is_pri_error(cur) {
+        return TIMEOUT;
+    }
+    io.write32(GR_CUR_CTX, cur & !GR_CUR_CTX_VALID);
+    let verify = io.read32(GR_CUR_CTX);
+    if is_pri_error(verify) {
+        return TIMEOUT;
+    }
+    if (verify & GR_CUR_CTX_VALID) != 0 {
+        return GENERIC;
+    }
+    NvStatus::OK
 }
 
 /// `_nv033774rm(..., 0)` + `_nv031689rm` (Rows 9-10 of `_nv033275rm`):
@@ -675,10 +694,13 @@ pub struct GoldenOutcome {
     pub step: u32,
     pub fecs_mailbox0: u32,
     pub gr_status: u32,
-    /// True when either `fecs_bind` never succeeded OR `fecs_unload_ctx` + `wait_gr_idle`
-    /// subsequently confirmed the scratch context was cleanly unbound so its VRAM can be
-    /// safely reused. False when `fecs_bind` succeeded and clean unload/idle could not be
-    /// confirmed (caller must keep scratch/golden VRAM reserved until a verified GPU reset).
+    /// True when either `fecs_bind` was never reached or returned an explicit FECS
+    /// rejection (non-`TIMEOUT`, e.g. mailbox `0x21` -> `GENERIC`), OR `fecs_unload_ctx`
+    /// (SAVE + `GR_CUR_CTX.VALID == 0` readback) and `wait_gr_idle` subsequently confirmed
+    /// the scratch context was cleanly unbound so its VRAM can be safely reused. False when
+    /// `fecs_bind` timed out (FECS may still have accepted the bind) or succeeded and clean
+    /// unload/clear/idle could not be confirmed (caller must keep scratch/golden VRAM
+    /// reserved until a verified GPU reset).
     pub scratch_ctx_quiesced: bool,
 }
 
@@ -707,7 +729,8 @@ pub fn create_golden_diag<I: Io>(
     }
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
-        return finish(io, st, 3, true);
+        // A timed-out bind may still be accepted by FECS, so the scratch context is not confirmed quiesced.
+        return finish(io, st, 3, st != TIMEOUT);
     }
     let st = replay_init_lists(io, regions, global_cbs);
     if st != NvStatus::OK {
@@ -776,6 +799,7 @@ mod tests {
     struct FakeGr {
         writes: Vec<(u32, u32)>,
         last_fecs_method: u32,
+        cur_ctx: u32,
         fail_save: bool,
     }
 
@@ -784,6 +808,7 @@ mod tests {
             Self {
                 writes: Vec::new(),
                 last_fecs_method: 0,
+                cur_ctx: 0x807f_db90,
                 fail_save: false,
             }
         }
@@ -793,7 +818,7 @@ mod tests {
         fn read32(&mut self, offset: u32) -> u32 {
             match offset {
                 GR_STATUS => 0,
-                GR_CUR_CTX => 0x807f_db90,
+                GR_CUR_CTX => self.cur_ctx,
                 PMC_ENABLE => PMC_ENABLE_GR,
                 GR_ACTIVITY_PENDING => 0,
                 FE_CTXSW_USER_STATE => 0,
@@ -817,6 +842,8 @@ mod tests {
             self.writes.push((offset, value));
             if offset == FECS_METHOD_PUSH {
                 self.last_fecs_method = value;
+            } else if offset == GR_CUR_CTX {
+                self.cur_ctx = value;
             }
         }
         fn delay_us(&mut self, _microseconds: u32) {}
@@ -1065,9 +1092,27 @@ mod tests {
         struct SplitSaveGr {
             writes: Vec<(u32, u32)>,
             last_fecs_method: u32,
+            cur_ctx: u32,
+            bind_reply: u32,
             fail_golden_save: bool,
             fail_unload_save: bool,
             fail_bundle_wait: bool,
+            drop_cur_ctx_clear: bool,
+        }
+
+        impl SplitSaveGr {
+            fn new() -> Self {
+                Self {
+                    writes: Vec::new(),
+                    last_fecs_method: 0,
+                    cur_ctx: 0x807f_db90,
+                    bind_reply: 0x10,
+                    fail_golden_save: false,
+                    fail_unload_save: false,
+                    fail_bundle_wait: false,
+                    drop_cur_ctx_clear: false,
+                }
+            }
         }
 
         impl Io for SplitSaveGr {
@@ -1082,14 +1127,14 @@ mod tests {
                             0
                         }
                     }
-                    GR_CUR_CTX => 0x807f_db90,
+                    GR_CUR_CTX => self.cur_ctx,
                     PMC_ENABLE => PMC_ENABLE_GR,
                     GR_ACTIVITY_PENDING => 0,
                     FE_CTXSW_USER_STATE => 0,
                     FE_CTXSW_HALT_REG => 0x1800,
                     GR_CLK_GATE_CTRL => 0xfe07_bfe7,
                     FECS_MAILBOX0 => match self.last_fecs_method {
-                        FECS_METHOD_BIND => 0x10,
+                        FECS_METHOD_BIND => self.bind_reply,
                         FECS_METHOD_GOLDEN_SAVE => {
                             if self.fail_golden_save {
                                 0x02
@@ -1113,19 +1158,17 @@ mod tests {
                 self.writes.push((offset, value));
                 if offset == FECS_METHOD_PUSH {
                     self.last_fecs_method = value;
+                } else if offset == GR_CUR_CTX && !self.drop_cur_ctx_clear {
+                    self.cur_ctx = value;
                 }
             }
             fn delay_us(&mut self, _us: u32) {}
         }
 
-        // Case 1: golden save fails after fecs_bind, but unload succeeds -> scratch_ctx_quiesced = true.
-        let mut gr_ok = SplitSaveGr {
-            writes: Vec::new(),
-            last_fecs_method: 0,
-            fail_golden_save: true,
-            fail_unload_save: false,
-            fail_bundle_wait: false,
-        };
+        // Case 1: golden save fails after fecs_bind, but unload succeeds and GR_CUR_CTX.VALID
+        // clears on readback -> scratch_ctx_quiesced = true.
+        let mut gr_ok = SplitSaveGr::new();
+        gr_ok.fail_golden_save = true;
         let out_ok = create_golden_diag(
             &mut gr_ok,
             0x7_fdb9_0000,
@@ -1135,6 +1178,7 @@ mod tests {
         assert_eq!(out_ok.status, GENERIC);
         assert_eq!(out_ok.step, 5);
         assert!(out_ok.scratch_ctx_quiesced);
+        assert_eq!(gr_ok.cur_ctx & GR_CUR_CTX_VALID, 0);
         assert!(gr_ok.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
 
         // Case 2: replay_init_lists fails after fecs_bind and GR_STATUS PRI error also prevents
@@ -1146,13 +1190,8 @@ mod tests {
             sw_bundle_init: &bundle,
             ..GoldenRegions::default()
         };
-        let mut gr_replay_fail = SplitSaveGr {
-            writes: Vec::new(),
-            last_fecs_method: 0,
-            fail_golden_save: false,
-            fail_unload_save: false,
-            fail_bundle_wait: true,
-        };
+        let mut gr_replay_fail = SplitSaveGr::new();
+        gr_replay_fail.fail_bundle_wait = true;
         let out_replay = create_golden_diag(
             &mut gr_replay_fail,
             0x7_fdb9_0000,
@@ -1166,14 +1205,9 @@ mod tests {
             .writes
             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
 
-        // Case 3: golden save succeeds, fecs_unload_ctx fails -> scratch_ctx_quiesced = false.
-        let mut gr_unload_fail = SplitSaveGr {
-            writes: Vec::new(),
-            last_fecs_method: 0,
-            fail_golden_save: false,
-            fail_unload_save: true,
-            fail_bundle_wait: false,
-        };
+        // Case 3: golden save succeeds, fecs_unload_ctx SAVE fails -> scratch_ctx_quiesced = false.
+        let mut gr_unload_fail = SplitSaveGr::new();
+        gr_unload_fail.fail_unload_save = true;
         let out_unload = create_golden_diag(
             &mut gr_unload_fail,
             0x7_fdb9_0000,
@@ -1183,6 +1217,60 @@ mod tests {
         assert_eq!(out_unload.status, GENERIC);
         assert_eq!(out_unload.step, 6);
         assert!(!out_unload.scratch_ctx_quiesced);
+
+        // Case 4: dropped GR_CUR_CTX clear (readback still has VALID set) -> fecs_unload_ctx
+        // fails and scratch_ctx_quiesced = false on both golden-save failure and step-6 unload.
+        let mut gr_dropped_clear_save_fail = SplitSaveGr::new();
+        gr_dropped_clear_save_fail.fail_golden_save = true;
+        gr_dropped_clear_save_fail.drop_cur_ctx_clear = true;
+        let out_dropped_5 = create_golden_diag(
+            &mut gr_dropped_clear_save_fail,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_dropped_5.status, GENERIC);
+        assert_eq!(out_dropped_5.step, 5);
+        assert!(!out_dropped_5.scratch_ctx_quiesced);
+
+        let mut gr_dropped_clear_step6 = SplitSaveGr::new();
+        gr_dropped_clear_step6.drop_cur_ctx_clear = true;
+        let out_dropped_6 = create_golden_diag(
+            &mut gr_dropped_clear_step6,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_dropped_6.status, GENERIC);
+        assert_eq!(out_dropped_6.step, 6);
+        assert!(!out_dropped_6.scratch_ctx_quiesced);
+
+        // Case 5: step-3 fecs_bind explicit FECS error (0x21 -> GENERIC) confirms bind failed
+        // (scratch_ctx_quiesced = true), whereas TIMEOUT (e.g. mailbox PRI error or poll
+        // timeout) may still be accepted by FECS (scratch_ctx_quiesced = false).
+        let mut gr_bind_generic = SplitSaveGr::new();
+        gr_bind_generic.bind_reply = 0x21;
+        let out_bind_generic = create_golden_diag(
+            &mut gr_bind_generic,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_bind_generic.status, GENERIC);
+        assert_eq!(out_bind_generic.step, 3);
+        assert!(out_bind_generic.scratch_ctx_quiesced);
+
+        let mut gr_bind_timeout = SplitSaveGr::new();
+        gr_bind_timeout.bind_reply = 0xbad0_0000;
+        let out_bind_timeout = create_golden_diag(
+            &mut gr_bind_timeout,
+            0x7_fdb9_0000,
+            &GoldenRegions::default(),
+            &GlobalCtxBuffers::default(),
+        );
+        assert_eq!(out_bind_timeout.status, TIMEOUT);
+        assert_eq!(out_bind_timeout.step, 3);
+        assert!(!out_bind_timeout.scratch_ctx_quiesced);
     }
 
     #[test]

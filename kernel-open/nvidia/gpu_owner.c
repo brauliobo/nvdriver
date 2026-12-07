@@ -805,13 +805,21 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
-int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
+                                          bool *out_worker_started)
 {
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
+    if (out_worker_started)
+        *out_worker_started = false;
     if (!owner || !runtime_engines)
         return 0;
+    /* Refuse to spawn a runtime worker while PCIe AER recovery is in flight so
+     * concurrent RM-node opens or PM resumes cannot touch hardware or re-enable
+     * Bus Master before slot_reset decides recovery. */
+    if (smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
@@ -826,14 +834,26 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (smp_load_acquire(&owner->aer_recovering)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
+        if (out_worker_started)
+            *out_worker_started = true;
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
         return err;
     }
     if (!nv_rs_gpu_owner_runtime_reclaim_locked(owner)) {
+        /* A previously timed-out worker has not yet retired; hardware state
+         * remains unconfirmed. */
+        if (out_worker_started)
+            *out_worker_started = true;
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -888,6 +908,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return err;
     }
+    if (out_worker_started)
+        *out_worker_started = true;
     get_task_struct(task);
     mutex_lock(&runtime_owner_lock);
     WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
@@ -909,6 +931,11 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     nv_rs_pci_power_put(pci);
     nv_rs_pci_put(pci);
     return err;
+}
+
+int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_gpu_owner_runtime_start_tracked(owner, NULL);
 }
 
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)

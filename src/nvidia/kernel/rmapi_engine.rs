@@ -655,10 +655,17 @@ pub struct LiveEngine {
     /// scatter maps never leak linked tables.
     pub prepared_map_pdb: u64,
     pub prepared_map_links: KernelVec<CreatedPtLink>,
+    /// True when `unmap_in_pdb_checked` mutated PTEs and failed to confirm the subsequent
+    /// bus flush or MMU TLB invalidation. Cleared once a later `unmap_in_pdb_checked` or
+    /// `deactivate()` confirms a checked bus flush + full (`ALL_VA | ALL_PDB`) TLB invalidation
+    /// (or after a verified hardware reset).
+    pub pending_unmap_invalidation: bool,
+    pub pending_unmap_invalidation_pdb: u64,
     /// True when `deactivate()` could not drain `unresolved_pt_detaches` (or left an active
-    /// prepared-map journal un-aborted). Retained across deactivation so the runtime owner can
-    /// inspect teardown status and so subsequent `activate()` / `activate_legacy()` refuses to
-    /// reset and reuse the VRAM allocation window until quiescence is explicitly confirmed via
+    /// prepared-map journal un-aborted or an unconfirmed explicit-PDB unmap invalidation).
+    /// Retained across deactivation so the runtime owner can inspect teardown status and so
+    /// subsequent `activate()` / `activate_legacy()` refuses to reset and reuse the VRAM
+    /// allocation window until quiescence is explicitly confirmed via
     /// [`Self::confirm_pt_quiescence_after_reset`].
     pub pt_quiescence_unconfirmed: bool,
 }
@@ -741,6 +748,8 @@ impl LiveEngine {
             unresolved_pt_detaches: KernelVec::new(),
             prepared_map_pdb: 0,
             prepared_map_links: KernelVec::new(),
+            pending_unmap_invalidation: false,
+            pending_unmap_invalidation_pdb: 0,
             pt_quiescence_unconfirmed: false,
         }
     }
@@ -795,6 +804,8 @@ impl LiveEngine {
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
         self.pt_quiescence_unconfirmed = false;
         if self.pascal_userd_bar1.is_some() {
             if pci.is_null() {
@@ -830,6 +841,8 @@ impl LiveEngine {
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -2650,6 +2663,7 @@ impl LiveEngine {
             0
         };
         let mut empty_tables = AutoKernelVec::<(u64, u64)>::new();
+        let mut mutated_pte = false;
         if restore_sparse {
             for entry in self.unresolved_pt_detaches.as_mut_slice() {
                 entry.sparse_adopt_pending = false;
@@ -2668,24 +2682,38 @@ impl LiveEngine {
                             entry.sparse_adopt_pending = false;
                         }
                     }
-                    let _ = self.flush_bus_checked();
-                    let _ = self.flush_tlb_checked(pde3);
+                    let flush_ok =
+                        self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
+                    if mutated_pte && !flush_ok {
+                        self.pending_unmap_invalidation = true;
+                        self.pending_unmap_invalidation_pdb = pde3;
+                    }
                     return st;
                 }
             };
             if let Some((pde0_slot, pte4k)) = slot_and_pte4k {
                 for i in 0..chunk {
-                    if let Err((st, _)) =
-                        self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte)
-                    {
-                        if restore_sparse {
-                            for entry in self.unresolved_pt_detaches.as_mut_slice() {
-                                entry.sparse_adopt_pending = false;
-                            }
+                    match self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte) {
+                        Ok(()) => {
+                            mutated_pte = true;
                         }
-                        let _ = self.flush_bus_checked();
-                        let _ = self.flush_tlb_checked(pde3);
-                        return st;
+                        Err((st, may_have_stored)) => {
+                            if may_have_stored {
+                                mutated_pte = true;
+                            }
+                            if restore_sparse {
+                                for entry in self.unresolved_pt_detaches.as_mut_slice() {
+                                    entry.sparse_adopt_pending = false;
+                                }
+                            }
+                            let flush_ok = self.flush_bus_checked().is_ok()
+                                && self.flush_tlb_checked(pde3).is_ok();
+                            if mutated_pte && !flush_ok {
+                                self.pending_unmap_invalidation = true;
+                                self.pending_unmap_invalidation_pdb = pde3;
+                            }
+                            return st;
+                        }
                     }
                 }
                 if restore_sparse {
@@ -2714,6 +2742,10 @@ impl LiveEngine {
                     entry.sparse_adopt_pending = false;
                 }
             }
+            if mutated_pte {
+                self.pending_unmap_invalidation = true;
+                self.pending_unmap_invalidation_pdb = pde3;
+            }
             return st;
         }
         if let Err(st) = self.flush_tlb_checked(pde3) {
@@ -2722,8 +2754,15 @@ impl LiveEngine {
                     entry.sparse_adopt_pending = false;
                 }
             }
+            if mutated_pte {
+                self.pending_unmap_invalidation = true;
+                self.pending_unmap_invalidation_pdb = pde3;
+            }
             return st;
         }
+        // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
+        self.pending_unmap_invalidation = false;
+        self.pending_unmap_invalidation_pdb = 0;
         // Only mark sparse-adopted quarantined leaves AFTER both bus flush and TLB invalidation
         // succeeded, so teardown can safely verify zero/SPARSE_PTE-only contents and reclaim them.
         if restore_sparse {
@@ -4878,8 +4917,22 @@ impl LiveEngine {
                 self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, true);
             }
         }
+        if self.active && !self.pci.is_null() && self.pending_unmap_invalidation {
+            let pdb = if self.pending_unmap_invalidation_pdb != 0 {
+                self.pending_unmap_invalidation_pdb
+            } else if self.rm_default_pdb != 0 {
+                self.rm_default_pdb
+            } else {
+                self.vram_floor
+            };
+            if pdb != 0 && self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                self.pending_unmap_invalidation = false;
+                self.pending_unmap_invalidation_pdb = 0;
+            }
+        }
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
+            && !self.pending_unmap_invalidation
             && !self.pt_quiescence_unconfirmed;
         if !pt_clean {
             self.pt_quiescence_unconfirmed = true;
@@ -4887,7 +4940,9 @@ impl LiveEngine {
                 let pending = self
                     .unresolved_pt_detaches
                     .len()
-                    .saturating_add(self.prepared_map_links.len()) as u32;
+                    .saturating_add(self.prepared_map_links.len())
+                    .saturating_add(usize::from(self.pending_unmap_invalidation))
+                    as u32;
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
                 }
@@ -8895,10 +8950,12 @@ mod tests {
         fail_pramin_win_read_after_write_fail: bool,
         fail_pramin_win_read_armed: bool,
         fecs_golden_ok: bool,
+        fecs_fail_bind: bool,
         fecs_fail_golden_save: bool,
         fecs_fail_unload_save: bool,
         fecs_unload_count: usize,
         fecs_last_method: u32,
+        fecs_cur_ctx: u32,
         bar1_block: u32,
         bar1_userd_base: u32,
         fail_bar1_write: bool,
@@ -8925,10 +8982,12 @@ mod tests {
                 fail_pramin_win_read_after_write_fail: false,
                 fail_pramin_win_read_armed: false,
                 fecs_golden_ok: false,
+                fecs_fail_bind: false,
                 fecs_fail_golden_save: false,
                 fecs_fail_unload_save: false,
                 fecs_unload_count: 0,
                 fecs_last_method: 0,
+                fecs_cur_ctx: 0x807f_db90,
                 bar1_block: 0,
                 bar1_userd_base: 0,
                 fail_bar1_write: false,
@@ -8995,13 +9054,19 @@ mod tests {
             if self.fecs_golden_ok {
                 use nv_rs_core::gpu::gr_golden as gg;
                 match offset as u32 {
-                    gg::GR_CUR_CTX => return Ok(0x807f_db90),
+                    gg::GR_CUR_CTX => return Ok(self.fecs_cur_ctx),
                     gg::PMC_ENABLE => return Ok(gg::PMC_ENABLE_GR),
                     gg::FE_CTXSW_HALT_REG => return Ok(0x1800),
                     gg::GR_CLK_GATE_CTRL => return Ok(0xfe07_bfe7),
                     gg::FECS_MAILBOX0 => {
                         return Ok(match self.fecs_last_method {
-                            gg::FECS_METHOD_BIND => 0x10,
+                            gg::FECS_METHOD_BIND => {
+                                if self.fecs_fail_bind {
+                                    0x21
+                                } else {
+                                    0x10
+                                }
+                            }
                             gg::FECS_METHOD_GOLDEN_SAVE => {
                                 if self.fecs_fail_golden_save {
                                     0x02
@@ -9026,13 +9091,21 @@ mod tests {
         }
 
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
-            if self.fecs_golden_ok && offset as u32 == nv_rs_core::gpu::gr_golden::FECS_METHOD_PUSH
-            {
-                self.fecs_last_method = val;
-                if val == nv_rs_core::gpu::gr_golden::FECS_METHOD_SAVE {
-                    self.fecs_unload_count += 1;
+            if self.fecs_golden_ok {
+                use nv_rs_core::gpu::gr_golden as gg;
+                if offset as u32 == gg::FECS_METHOD_PUSH {
+                    self.fecs_last_method = val;
+                    if val == gg::FECS_METHOD_BIND {
+                        self.fecs_cur_ctx = 0x807f_db90;
+                    } else if val == gg::FECS_METHOD_SAVE {
+                        self.fecs_unload_count += 1;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                if offset as u32 == gg::GR_CUR_CTX {
+                    self.fecs_cur_ctx = val;
+                    return Ok(());
+                }
             }
             if offset == PRAMIN_WIN_REG {
                 self.win = val;
@@ -11599,7 +11672,13 @@ mod tests {
         }
 
         let mock = MockPraminGuard::install();
-        // `fecs_golden_ok` defaults to `false`, causing `create_golden_diag` to fail.
+        // Explicit FECS bind rejection (mailbox `0x21` -> `GENERIC`) confirms the scratch
+        // context was never bound, so `activate()` safely rewinds `vram_cursor` and releases
+        // the slot without latching `pt_quiescence_unconfirmed`.
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.fecs_fail_bind = true;
+        });
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let runlists = DummyRunlists;
         let (expected_cursor, expected_floor, _) = gv100_vram_window(0x4_0000_0000);
@@ -11612,6 +11691,7 @@ mod tests {
         assert!(!eng.active);
         assert!(eng.pci.is_null());
         assert_eq!(eng.gpu_id, 0);
+        assert!(!eng.pt_quiescence_unconfirmed());
         assert_eq!(eng.vram_cursor, expected_cursor);
         assert_eq!(eng.vram_floor, expected_floor);
         assert_eq!(eng.dummy_page, 0);
@@ -11630,7 +11710,7 @@ mod tests {
         );
         assert!(pool.by_gpu(9).is_none());
 
-        mock.with(|m| m.fecs_golden_ok = true);
+        mock.with(|m| m.fecs_fail_bind = false);
         assert_eq!(
             pool.activate(9, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
             Ok(())
@@ -11638,6 +11718,35 @@ mod tests {
         assert!(pool.by_gpu(9).is_some());
         assert!(pool.deactivate_gpu(9));
         pool.clear_and_free();
+
+        // Conversely, a timed-out `fecs_bind` (`fecs_golden_ok = false`, mailbox reads 0 ->
+        // `TIMEOUT`) cannot confirm FECS rejected the bind, so `activate()` keeps `vram_cursor`
+        // advanced and latches `pt_quiescence_unconfirmed` until a verified hardware reset.
+        mock.with(|m| m.fecs_golden_ok = false);
+        let mut eng_timeout = LiveEngine::new();
+        assert_eq!(
+            eng_timeout.activate(
+                9,
+                mock.pci(),
+                0x1000,
+                0x2000_0000,
+                0x4_0000_0000,
+                &golden,
+                &runlists
+            ),
+            Err(-5)
+        );
+        assert!(!eng_timeout.active);
+        assert!(eng_timeout.pt_quiescence_unconfirmed());
+        assert_eq!(eng_timeout.gpu_id, 9);
+        assert!(eng_timeout.vram_cursor < expected_cursor);
+        assert_eq!(
+            eng_timeout.confirm_pt_quiescence_after_reset(mock.pci(), true),
+            Ok(())
+        );
+        assert!(!eng_timeout.pt_quiescence_unconfirmed());
+        assert_eq!(eng_timeout.gpu_id, 0);
+        eng_timeout.clear_and_free();
     }
 
     #[test]
@@ -11907,7 +12016,10 @@ mod tests {
 
         // Confirmed sparse unmap certifies entry at index 65 in-place without heap allocation.
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, true), status::OK);
+        }
         assert!(eng.unresolved_pt_detaches.as_slice()[65].sparse_adopted);
         assert!(!eng.unresolved_pt_detaches.as_slice()[65].sparse_adopt_pending);
 
@@ -12008,5 +12120,84 @@ mod tests {
         );
         assert!(pool.deactivate_gpu(9));
         pool.clear_and_free();
+    }
+
+    #[test]
+    fn pending_unmap_invalidation_enforced_during_deactivate() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) `unmap_in_pdb_checked` mutates PTEs and fails TLB invalidation with no quarantine
+        // records; if `deactivate()` also cannot confirm bus flush + TLB invalidation, teardown
+        // fails and latches `pt_quiescence_unconfirmed` until a verified hardware reset.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 11;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
+
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert!(eng.pending_unmap_invalidation);
+        assert_eq!(eng.gpu_id, 11);
+
+        // Verified hardware reset clears both `pt_quiescence_unconfirmed` and pending invalidation.
+        assert_eq!(
+            eng.confirm_pt_quiescence_after_reset(mock.pci(), false),
+            Err(-16)
+        );
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(
+            eng.confirm_pt_quiescence_after_reset(mock.pci(), true),
+            Ok(())
+        );
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert!(!eng.pending_unmap_invalidation);
+        assert_eq!(eng.gpu_id, 0);
+        eng.clear_and_free();
+
+        // (b) If bus flush + TLB invalidation recovers before `deactivate()`, `deactivate()`
+        // executes the checked invalidation and reports clean teardown.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 12;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        let pde3_2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(
+            eng2.map_vram_in_pdb_full(pde3_2, va, 0x50_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, false),
+            status::OK
+        );
+        assert!(eng2.pending_unmap_invalidation);
+        let flushes_before = mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.tlb_flushes
+        });
+        assert!(eng2.deactivate());
+        assert!(!eng2.pt_quiescence_unconfirmed());
+        assert!(!eng2.pending_unmap_invalidation);
+        assert!(mock.with(|m| m.tlb_flushes) > flushes_before);
+        eng2.clear_and_free();
     }
 }
