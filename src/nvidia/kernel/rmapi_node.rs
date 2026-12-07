@@ -1985,10 +1985,10 @@ pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(
             fn nv_rs_rmapi_node_unlock();
         }
         nv_rs_rmapi_node_lock();
-        let res = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+        let mut res = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .confirm_pt_quiescence_after_reset(gpu_id, pci, true);
         if res.is_ok() {
-            crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, true);
+            res = crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, true);
         }
         nv_rs_rmapi_node_unlock();
         match res {

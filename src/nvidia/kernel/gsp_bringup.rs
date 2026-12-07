@@ -68,6 +68,10 @@ const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
 const MAX_GSP_SESSIONS: usize = 8;
+/// Covers every PCI location `gpu_registry` can admit (`MAX_GPUS = 32`) plus room for all
+/// active sessions so an unresolved GSP stop never silently loses its per-GPU latch or DMA
+/// quarantine slot.
+const MAX_GSP_QUARANTINE: usize = crate::gpu_registry::MAX_GPUS + MAX_GSP_SESSIONS;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
 const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
@@ -488,7 +492,10 @@ pub(crate) struct GspWorkspace {
     msgq: [u8; GSP_RING_BYTES],
     scratch: [u8; GSP_SCRATCH_BYTES],
     payload_page: [u8; 0x1000],
-    // Boot payload buffers live on the heap so `boot_gsp_rm`'s frame stays under 1 KiB.
+    // Boot payload & queue buffers live on the heap so `boot_gsp_rm`'s frame stays well under 1 KiB.
+    wpr_dma: Option<DmaBuffer>,
+    cmdq_dma: Option<DmaBuffer>,
+    msgq_dma: Option<DmaBuffer>,
     /// Page tables only; the firmware data pages are the chunks below.
     radix3_dma: Option<DmaBuffer>,
     /// `.fwimage` data pages, allocated as [`GSP_RADIX3_CHUNK_BYTES`] runs.
@@ -1785,14 +1792,10 @@ impl GspRpcEngine {
     }
 }
 
-/// Persistent live GSP-RM RPC session for one Turing–Blackwell GPU.
-struct LiveGspSession {
-    active: bool,
-    gpu_id: u32,
-    pci: *mut c_void,
-    family: ArchFamily,
-    engine: GspRpcEngine,
-    workspace: *mut GspWorkspace,
+/// Complete DMA context and buffer ownership for one GSP boot attempt or live session.
+/// Manipulated strictly in-place via `#[inline(never)]` methods to stay within the kernel
+/// 1 KiB stack budget and avoid implicit `memcpy` calls.
+struct GspDmaBundle {
     dma: Option<LinuxDma>,
     wpr_dma: Option<DmaBuffer>,
     cmdq_dma: Option<DmaBuffer>,
@@ -1806,6 +1809,170 @@ struct LiveGspSession {
     /// CrashCat sysmem queue handed to GSP-RM as `sysmemAddrOfCrashReportQueue`.
     crash_report_dma: Option<DmaBuffer>,
     bootloader_dma: Option<DmaBuffer>,
+}
+
+impl GspDmaBundle {
+    const fn empty() -> Self {
+        Self {
+            dma: None,
+            wpr_dma: None,
+            cmdq_dma: None,
+            msgq_dma: None,
+            radix3_dma: None,
+            radix3_data: [const { None }; GSP_RADIX3_MAX_CHUNKS],
+            signature_dma: None,
+            crash_report_dma: None,
+            bootloader_dma: None,
+        }
+    }
+
+    fn queue_dma(&mut self) -> Option<GspQueueDma<'_>> {
+        match (
+            self.dma.as_mut(),
+            self.cmdq_dma.as_ref(),
+            self.msgq_dma.as_ref(),
+        ) {
+            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn has_resources(&self) -> bool {
+        self.dma.is_some()
+            || self.wpr_dma.is_some()
+            || self.cmdq_dma.is_some()
+            || self.msgq_dma.is_some()
+            || self.radix3_dma.is_some()
+            || self.signature_dma.is_some()
+            || self.crash_report_dma.is_some()
+            || self.bootloader_dma.is_some()
+            || self.radix3_data.iter().any(Option::is_some)
+    }
+
+    #[inline(never)]
+    fn move_from(&mut self, src: &mut GspDmaBundle) {
+        self.dma = src.dma.take();
+        self.wpr_dma = src.wpr_dma.take();
+        self.cmdq_dma = src.cmdq_dma.take();
+        self.msgq_dma = src.msgq_dma.take();
+        self.radix3_dma = src.radix3_dma.take();
+        for (dst, s) in self.radix3_data.iter_mut().zip(src.radix3_data.iter_mut()) {
+            *dst = s.take();
+        }
+        self.signature_dma = src.signature_dma.take();
+        self.crash_report_dma = src.crash_report_dma.take();
+        self.bootloader_dma = src.bootloader_dma.take();
+    }
+
+    #[inline(never)]
+    fn move_from_boot(&mut self, dma: LinuxDma, state: &mut GspWorkspace) {
+        self.radix3_dma = state.radix3_dma.take();
+        for (dst, src) in self
+            .radix3_data
+            .iter_mut()
+            .zip(state.radix3_data.iter_mut())
+        {
+            *dst = src.take();
+        }
+        self.signature_dma = state.signature_dma.take();
+        self.crash_report_dma = state.crash_report_dma.take();
+        self.bootloader_dma = state.bootloader_dma.take();
+        self.dma = Some(dma);
+        self.wpr_dma = state.wpr_dma.take();
+        self.cmdq_dma = state.cmdq_dma.take();
+        self.msgq_dma = state.msgq_dma.take();
+    }
+
+    /// Releases every DMA buffer and closes the owning [`LinuxDma`] context.
+    /// Returns `true` when all DMA resources were cleanly released (or none were held).
+    #[inline(never)]
+    fn release_all(&mut self) -> bool {
+        if let Some(mut dma) = self.dma.take() {
+            if let Some(b) = self.bootloader_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.crash_report_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.signature_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.radix3_dma.take() {
+                b.release(&mut dma);
+            }
+            release_radix3_data(&mut self.radix3_data, &mut dma);
+            if let Some(b) = self.msgq_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.cmdq_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.wpr_dma.take() {
+                b.release(&mut dma);
+            }
+            match dma.close_in_place() {
+                Ok(()) => true,
+                Err(_) => {
+                    self.dma = Some(dma);
+                    false
+                }
+            }
+        } else {
+            self.bootloader_dma = None;
+            self.crash_report_dma = None;
+            self.signature_dma = None;
+            self.radix3_dma = None;
+            for chunk in self.radix3_data.iter_mut() {
+                *chunk = None;
+            }
+            self.msgq_dma = None;
+            self.cmdq_dma = None;
+            self.wpr_dma = None;
+            true
+        }
+    }
+}
+
+#[inline(never)]
+fn release_boot_dma(mut dma: LinuxDma, state: &mut GspWorkspace) {
+    if let Some(b) = state.bootloader_dma.take() {
+        b.release(&mut dma);
+    }
+    if let Some(b) = state.crash_report_dma.take() {
+        b.release(&mut dma);
+    }
+    if let Some(b) = state.signature_dma.take() {
+        b.release(&mut dma);
+    }
+    if let Some(b) = state.radix3_dma.take() {
+        b.release(&mut dma);
+    }
+    release_radix3_data(&mut state.radix3_data, &mut dma);
+    if let Some(b) = state.msgq_dma.take() {
+        b.release(&mut dma);
+    }
+    if let Some(b) = state.cmdq_dma.take() {
+        b.release(&mut dma);
+    }
+    if let Some(b) = state.wpr_dma.take() {
+        b.release(&mut dma);
+    }
+    let _ = dma.close_in_place();
+}
+
+/// Persistent live GSP-RM RPC session for one Turing–Blackwell GPU.
+struct LiveGspSession {
+    active: bool,
+    /// Set if teardown failed and no quarantine slot was free (or DMA close failed), keeping
+    /// this slot reserved so a later `install()` cannot overwrite unreleased DMA ownership.
+    quarantined_in_slot: bool,
+    gpu_id: u32,
+    pci: *mut c_void,
+    family: ArchFamily,
+    engine: GspRpcEngine,
+    workspace: *mut GspWorkspace,
+    dma_bundle: GspDmaBundle,
     /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
     #[cfg(not(nv_rs_edu_guest))]
     subdevices: [(u32, u32); 32],
@@ -1819,20 +1986,13 @@ impl LiveGspSession {
     const fn empty() -> Self {
         Self {
             active: false,
+            quarantined_in_slot: false,
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Turing,
             engine: GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), GSP_RPC_POLL_ITERS),
             workspace: ptr::null_mut(),
-            dma: None,
-            wpr_dma: None,
-            cmdq_dma: None,
-            msgq_dma: None,
-            radix3_dma: None,
-            radix3_data: [const { None }; GSP_RADIX3_MAX_CHUNKS],
-            signature_dma: None,
-            crash_report_dma: None,
-            bootloader_dma: None,
+            dma_bundle: GspDmaBundle::empty(),
             #[cfg(not(nv_rs_edu_guest))]
             subdevices: [(0, 0); 32],
             #[cfg(not(nv_rs_edu_guest))]
@@ -1927,14 +2087,7 @@ impl LiveGspSession {
             return true;
         }
         if !self.pci.is_null() && !self.workspace.is_null() {
-            let queue = match (
-                self.dma.as_mut(),
-                self.cmdq_dma.as_ref(),
-                self.msgq_dma.as_ref(),
-            ) {
-                (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-                _ => None,
-            };
+            let queue = self.dma_bundle.queue_dma();
             let mut host = GspPciHost {
                 pci: self.pci,
                 reg_save_area: [0; 8],
@@ -1977,35 +2130,13 @@ impl LiveGspSession {
 
     #[inline(never)]
     fn finish_teardown(&mut self, engine_stopped: bool) -> bool {
-        if let Some(mut dma) = self.dma.take() {
-            if engine_stopped {
-                if let Some(b) = self.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut self.radix3_data, &mut dma);
-                if let Some(b) = self.msgq_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.cmdq_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.wpr_dma.take() {
-                    b.release(&mut dma);
-                }
-                let _ = dma.close_in_place();
-            }
-            // If the engine could not be stopped, everything it can address stays
-            // allocated: only the host-side descriptors are dropped.
-        }
+        let dma_clean = if engine_stopped {
+            self.dma_bundle.release_all()
+        } else {
+            // Keep the LinuxDma owner and all buffer descriptors intact so the pool can
+            // retain them in quarantine until a verified GPU hardware reset releases them.
+            false
+        };
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2019,63 +2150,238 @@ impl LiveGspSession {
             self.clear_subdevices();
         }
         self.active = false;
-        self.gpu_id = 0;
         self.pci = ptr::null_mut();
-        engine_stopped
+        if engine_stopped && dma_clean {
+            self.quarantined_in_slot = false;
+            self.gpu_id = 0;
+            true
+        } else {
+            // Keep `gpu_id` and `dma_bundle` owned until transferred to `GspSessionPool::quarantine`
+            // or released after verified reset.
+            self.quarantined_in_slot = true;
+            false
+        }
+    }
+}
+
+/// Quarantined GSP DMA ownership retained when Falcon retirement fails so pages stay mapped
+/// while GSP may still run and are cleanly released once a verified hardware reset occurs.
+struct QuarantinedGspDma {
+    occupied: bool,
+    gpu_id: u32,
+    dma_bundle: GspDmaBundle,
+}
+
+impl QuarantinedGspDma {
+    const fn empty() -> Self {
+        Self {
+            occupied: false,
+            gpu_id: 0,
+            dma_bundle: GspDmaBundle::empty(),
+        }
     }
 }
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
-    /// Per-GPU failure latches recorded when GSP Falcon reset fails during teardown
-    /// (keeping DMA allocated while GSP may still run). Cleared only once a verified
-    /// external GPU hardware reset calls [`Self::confirm_teardown_after_reset`].
-    teardown_unconfirmed: [Option<u32>; MAX_GSP_SESSIONS],
+    /// Per-GPU failure latches and retained DMA bundles recorded when GSP Falcon reset fails
+    /// during teardown or boot unwind. Released and cleared only once a verified external GPU
+    /// hardware reset calls [`Self::confirm_teardown_after_reset`].
+    quarantine: [QuarantinedGspDma; MAX_GSP_QUARANTINE],
+    /// Fail-closed overflow latch if all [`MAX_GSP_QUARANTINE`] slots are ever exhausted.
+    teardown_overflow: bool,
 }
 
 impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
-            teardown_unconfirmed: [None; MAX_GSP_SESSIONS],
+            quarantine: [const { QuarantinedGspDma::empty() }; MAX_GSP_QUARANTINE],
+            teardown_overflow: false,
         }
     }
 
-    fn record_teardown_unconfirmed(&mut self, gpu_id: u32) {
-        if self.teardown_unconfirmed.iter().any(|&slot| slot == Some(gpu_id)) {
-            return;
+    #[cfg(test)]
+    fn record_teardown_unconfirmed(&mut self, gpu_id: u32) -> bool {
+        if self
+            .quarantine
+            .iter()
+            .any(|q| q.occupied && q.gpu_id == gpu_id)
+        {
+            return true;
         }
-        for slot in self.teardown_unconfirmed.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(gpu_id);
-                return;
+        for q in self.quarantine.iter_mut() {
+            if !q.occupied {
+                q.occupied = true;
+                q.gpu_id = gpu_id;
+                return true;
             }
         }
+        self.teardown_overflow = true;
+        false
+    }
+
+    #[inline(never)]
+    fn quarantine_bundle_into(
+        quarantine: &mut [QuarantinedGspDma; MAX_GSP_QUARANTINE],
+        overflow: &mut bool,
+        gpu_id: u32,
+        src: &mut GspDmaBundle,
+    ) -> bool {
+        if !src.has_resources() {
+            if quarantine.iter().any(|q| q.occupied && q.gpu_id == gpu_id) {
+                return true;
+            }
+            for q in quarantine.iter_mut() {
+                if !q.occupied {
+                    q.occupied = true;
+                    q.gpu_id = gpu_id;
+                    return true;
+                }
+            }
+            *overflow = true;
+            return false;
+        }
+        // Reuse an existing bare latch slot (no DMA attached) for the same GPU if present.
+        for q in quarantine.iter_mut() {
+            if q.occupied && q.gpu_id == gpu_id && !q.dma_bundle.has_resources() {
+                q.dma_bundle.move_from(src);
+                return true;
+            }
+        }
+        for q in quarantine.iter_mut() {
+            if !q.occupied {
+                q.occupied = true;
+                q.gpu_id = gpu_id;
+                q.dma_bundle.move_from(src);
+                return true;
+            }
+        }
+        *overflow = true;
+        false
+    }
+
+    #[inline(never)]
+    fn quarantine_boot_dma(
+        &mut self,
+        gpu_id: u32,
+        dma: LinuxDma,
+        state: &mut GspWorkspace,
+    ) -> bool {
+        for q in self.quarantine.iter_mut() {
+            if q.occupied && q.gpu_id == gpu_id && !q.dma_bundle.has_resources() {
+                q.dma_bundle.move_from_boot(dma, state);
+                return true;
+            }
+        }
+        for q in self.quarantine.iter_mut() {
+            if !q.occupied {
+                q.occupied = true;
+                q.gpu_id = gpu_id;
+                q.dma_bundle.move_from_boot(dma, state);
+                return true;
+            }
+        }
+        // All quarantine slots full: latch fail-closed overflow; dropping `dma` invokes
+        // `nv_rs_dma_context_leaked` so device-visible pages remain pinned rather than freed.
+        self.teardown_overflow = true;
+        false
     }
 
     fn has_teardown_unconfirmed(&self, gpu_id: u32) -> bool {
-        self.teardown_unconfirmed
-            .iter()
-            .any(|&slot| slot == Some(gpu_id))
+        self.teardown_overflow
+            || self
+                .quarantine
+                .iter()
+                .any(|q| q.occupied && q.gpu_id == gpu_id)
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.quarantined_in_slot && s.gpu_id == gpu_id)
     }
 
-    fn confirm_teardown_after_reset(&mut self, gpu_id: u32, hw_reset_verified: bool) {
-        if !hw_reset_verified {
-            return;
+    /// Returns `true` when enough quarantine capacity remains to cover every currently active
+    /// session plus one new boot/install without risking latch exhaustion.
+    fn can_admit_boot(&self) -> bool {
+        if self.teardown_overflow {
+            return false;
         }
-        for slot in self.teardown_unconfirmed.iter_mut() {
-            if *slot == Some(gpu_id) {
-                *slot = None;
+        let used_q = self.quarantine.iter().filter(|q| q.occupied).count();
+        let active_s = self.sessions.iter().filter(|s| s.active).count();
+        used_q.saturating_add(active_s) < MAX_GSP_QUARANTINE
+    }
+
+    #[inline(never)]
+    fn confirm_teardown_after_reset(
+        &mut self,
+        gpu_id: u32,
+        hw_reset_verified: bool,
+    ) -> Result<(), i32> {
+        if !hw_reset_verified {
+            return Err(-16);
+        }
+        let mut retire_err: Option<i32> = None;
+        // Retire any matching pre-reset active or in-slot-quarantined session for `gpu_id`
+        // and release its DMA resources WITHOUT sending an unload RPC to reset firmware.
+        for session in self.sessions.iter_mut() {
+            if (session.active || session.quarantined_in_slot) && session.gpu_id == gpu_id {
+                if !session.finish_teardown(true) && retire_err.is_none() {
+                    retire_err = Some(-5);
+                }
             }
         }
+        // Release every quarantined DMA bundle for `gpu_id` before clearing its latch.
+        for q in self.quarantine.iter_mut() {
+            if q.occupied && q.gpu_id == gpu_id {
+                if q.dma_bundle.release_all() {
+                    q.occupied = false;
+                    q.gpu_id = 0;
+                } else if retire_err.is_none() {
+                    retire_err = Some(-5);
+                }
+            }
+        }
+        if self.teardown_overflow {
+            return Err(-16);
+        }
+        match retire_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn teardown_session_at(&mut self, idx: usize) -> bool {
+        if !self.sessions[idx].active {
+            return true;
+        }
+        let gpu_id = self.sessions[idx].gpu_id;
+        let clean = self.sessions[idx].teardown();
+        if !clean {
+            if Self::quarantine_bundle_into(
+                &mut self.quarantine,
+                &mut self.teardown_overflow,
+                gpu_id,
+                &mut self.sessions[idx].dma_bundle,
+            ) {
+                self.sessions[idx].quarantined_in_slot = false;
+                self.sessions[idx].gpu_id = 0;
+            } else {
+                self.sessions[idx].quarantined_in_slot = true;
+            }
+        }
+        clean
     }
 
     #[inline(never)]
     fn teardown_gpu(&mut self, gpu_id: u32) -> bool {
         let mut clean = true;
-        if let Some(session) = self.by_gpu_mut(gpu_id) {
-            if !session.teardown() {
-                self.record_teardown_unconfirmed(gpu_id);
+        if let Some(idx) = self
+            .sessions
+            .iter()
+            .position(|s| s.active && s.gpu_id == gpu_id)
+        {
+            if !self.teardown_session_at(idx) {
                 clean = false;
             }
         }
@@ -2103,69 +2409,82 @@ impl GspSessionPool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
 
+    /// Stops a newly booted engine whose session cannot be published and either releases its
+    /// DMA buffers (when Falcon retirement is confirmed) or quarantines them under `gpu_id`.
+    #[inline(never)]
+    fn stop_and_cleanup_incoming(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        family: ArchFamily,
+        dma: LinuxDma,
+        mut workspace: HeapWorkspace,
+    ) {
+        let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
+            false
+        } else {
+            let mut host = GspPciHost {
+                pci,
+                reg_save_area: [0; 8],
+                queue: None,
+            };
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, family).is_ok()
+        };
+        if engine_stopped {
+            release_boot_dma(dma, workspace.as_mut());
+        } else {
+            self.quarantine_boot_dma(gpu_id, dma, workspace.as_mut());
+        }
+    }
+
+    /// Pre-publication check for [`Self::install`]: refuses publication when `gpu_id` is
+    /// already latched, when retiring an existing active session for `gpu_id` is unconfirmed,
+    /// when quarantine capacity cannot cover another session, or when no session slot is free.
+    #[inline(never)]
+    fn check_and_retire_existing_for_install(&mut self, gpu_id: u32) -> Result<usize, i32> {
+        if self.has_teardown_unconfirmed(gpu_id) {
+            return Err(-16);
+        }
+        if let Some(existing_idx) = self
+            .sessions
+            .iter()
+            .position(|s| s.active && s.gpu_id == gpu_id)
+        {
+            if !self.teardown_session_at(existing_idx) {
+                return Err(-16);
+            }
+        }
+        if !self.can_admit_boot() {
+            return Err(-12);
+        }
+        self.sessions
+            .iter()
+            .position(|s| !s.active && !s.quarantined_in_slot)
+            .ok_or(-12)
+    }
+
     /// Caller must hold `nv_rs_rmapi_node_lock`.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn install(
         &mut self,
         gpu_id: u32,
         pci: *mut c_void,
         family: ArchFamily,
         indices: RingIndices,
-        mut dma: LinuxDma,
-        wpr_dma: DmaBuffer,
-        cmdq_dma: DmaBuffer,
-        msgq_dma: DmaBuffer,
+        dma: LinuxDma,
         mut workspace: HeapWorkspace,
     ) -> Result<(), i32> {
-        if let Some(existing) = self
-            .sessions
-            .iter_mut()
-            .find(|s| s.active && s.gpu_id == gpu_id)
-        {
-            if !existing.teardown() {
-                self.record_teardown_unconfirmed(gpu_id);
+        let slot_idx = match self.check_and_retire_existing_for_install(gpu_id) {
+            Ok(idx) => idx,
+            Err(err) => {
+                // Existing session failed to retire (or no slot / latch capacity): do NOT
+                // publish the new session. Stop the newly booted engine and release or
+                // quarantine its DMA buffers before returning the error.
+                self.stop_and_cleanup_incoming(gpu_id, pci, family, dma, workspace);
+                return Err(err);
             }
-        }
-        let Some(slot) = self.sessions.iter_mut().find(|s| !s.active) else {
-            // No slot will take these buffers. The GPU has already booted, so its GSP is
-            // running with these addresses: stop it first, exactly as the non-install path
-            // does. `DmaBuffer` has no `Drop`, so whatever cannot be released safely is
-            // leaked deliberately rather than freed under a live engine.
-            let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
-                false
-            } else {
-                let mut host = GspPciHost {
-                    pci,
-                    reg_save_area: [0; 8],
-                    queue: None,
-                };
-                nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, family).is_ok()
-            };
-            if engine_stopped {
-                let state = workspace.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
-            } else {
-                self.record_teardown_unconfirmed(gpu_id);
-            }
-            return Err(-12);
         };
+        let slot = &mut self.sessions[slot_idx];
         slot.gpu_id = gpu_id;
         slot.pci = pci;
         slot.family = family;
@@ -2176,23 +2495,10 @@ impl GspSessionPool {
             let state = workspace.as_mut();
             #[cfg(not(nv_rs_edu_guest))]
             state.legacy_objects.clear();
-            slot.radix3_dma = state.radix3_dma.take();
-            for (dst, src) in slot
-                .radix3_data
-                .iter_mut()
-                .zip(state.radix3_data.iter_mut())
-            {
-                *dst = src.take();
-            }
-            slot.signature_dma = state.signature_dma.take();
-            slot.crash_report_dma = state.crash_report_dma.take();
-            slot.bootloader_dma = state.bootloader_dma.take();
+            slot.dma_bundle.move_from_boot(dma, state);
         }
         slot.workspace = workspace.into_raw();
-        slot.dma = Some(dma);
-        slot.wpr_dma = Some(wpr_dma);
-        slot.cmdq_dma = Some(cmdq_dma);
-        slot.msgq_dma = Some(msgq_dma);
+        slot.quarantined_in_slot = false;
         slot.active = true;
         Ok(())
     }
@@ -2304,14 +2610,7 @@ pub(crate) fn access_bits_buf_alloc(
     let Some(owner_slot) = session.access_bits_owners.iter().position(|&(h, _)| h == 0) else {
         return Err(NvStatus(0x1a));
     };
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
+    let queue = session.dma_bundle.queue_dma();
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
@@ -2438,14 +2737,7 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
         return NvStatus::OK;
     };
     let client = session.access_bits_owners[idx].1;
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
+    let queue = session.dma_bundle.queue_dma();
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
@@ -2506,14 +2798,7 @@ pub(crate) fn access_bits_buf_dump(
     else {
         return Err(NvStatus(0x3a)); // NV_ERR_INVALID_OBJECT_HANDLE
     };
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
+    let queue = session.dma_bundle.queue_dma();
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
@@ -2675,11 +2960,12 @@ pub fn has_teardown_unconfirmed(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_teardown_unconfirmed(gpu_id) }
 }
 
-/// Clears a latched GSP teardown failure for `gpu_id` only after a verified hardware GPU reset.
-pub fn confirm_teardown_after_reset(gpu_id: u32, hw_reset_verified: bool) {
+/// Retires any matching pre-reset GSP session, releases quarantined DMA buffers, and clears
+/// the teardown failure latch for `gpu_id` only after a verified hardware GPU reset.
+pub fn confirm_teardown_after_reset(gpu_id: u32, hw_reset_verified: bool) -> Result<(), i32> {
     unsafe {
         (*ptr::addr_of_mut!(GSP_SESSIONS))
-            .confirm_teardown_after_reset(gpu_id, hw_reset_verified);
+            .confirm_teardown_after_reset(gpu_id, hw_reset_verified)
     }
 }
 
@@ -2699,15 +2985,14 @@ pub fn teardown_all_gsp_sessions() -> bool {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let mut all_clean = true;
     for idx in 0..MAX_GSP_SESSIONS {
-        if pool.sessions[idx].active {
-            let gpu_id = pool.sessions[idx].gpu_id;
-            if !pool.sessions[idx].teardown() {
-                pool.record_teardown_unconfirmed(gpu_id);
-                all_clean = false;
-            }
+        if pool.sessions[idx].active && !pool.teardown_session_at(idx) {
+            all_clean = false;
         }
     }
-    all_clean && pool.teardown_unconfirmed.iter().all(Option::is_none)
+    all_clean
+        && !pool.teardown_overflow
+        && pool.quarantine.iter().all(|q| !q.occupied)
+        && pool.sessions.iter().all(|s| !s.quarantined_in_slot)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3131,14 +3416,7 @@ pub(crate) fn apply_gpu_nice_sync(
             false,
         );
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
+    let queue = session.dma_bundle.queue_dma();
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
@@ -3317,14 +3595,7 @@ pub fn forward_escape(
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
+    let queue = session.dma_bundle.queue_dma();
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
@@ -3945,20 +4216,24 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // `GspSessionPool::install` would then tear down (reset included) the session it had
     // just created, publishing a session whose engine is stopped.
     #[cfg(not(test))]
-    let (already_live, teardown_unconfirmed) = {
+    let (already_live, teardown_unconfirmed, can_admit) = {
         let _node_guard = NodeLockGuard::acquire();
         let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
         (
-            level >= 9 && has_session_for(gpu_id),
-            has_teardown_unconfirmed(gpu_id),
+            level >= 9 && pool.has_session(gpu_id),
+            pool.has_teardown_unconfirmed(gpu_id),
+            pool.can_admit_boot(),
         )
     };
     #[cfg(test)]
-    let (already_live, teardown_unconfirmed) = {
+    let (already_live, teardown_unconfirmed, can_admit) = {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
         (
-            level >= 9 && has_session_for(gpu_id),
-            has_teardown_unconfirmed(gpu_id),
+            level >= 9 && pool.has_session(gpu_id),
+            pool.has_teardown_unconfirmed(gpu_id),
+            pool.can_admit_boot(),
         )
     };
     if teardown_unconfirmed {
@@ -3966,6 +4241,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     }
     if already_live {
         return Ok(());
+    }
+    if !can_admit {
+        return Err(-16);
     }
 
     // Request firmware in sleepable process context before locking registers.
@@ -3998,24 +4276,24 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
-    let wpr_dma = DmaBuffer::allocate(&mut dma, GSP_WPR_META_DMA_BYTES)?;
-    let cmdq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
-        Ok(b) => b,
-        Err(e) => {
-            wpr_dma.release(&mut dma);
-            let _ = dma.close_in_place();
-            return Err(e);
-        }
-    };
-    let msgq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
-        Ok(b) => b,
-        Err(e) => {
-            cmdq_dma.release(&mut dma);
-            wpr_dma.release(&mut dma);
-            let _ = dma.close_in_place();
-            return Err(e);
-        }
-    };
+    {
+        let state = ws.as_mut();
+        state.wpr_dma = Some(DmaBuffer::allocate(&mut dma, GSP_WPR_META_DMA_BYTES)?);
+        state.cmdq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                release_boot_dma(dma, state);
+                return Err(e);
+            }
+        };
+        state.msgq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                release_boot_dma(dma, state);
+                return Err(e);
+            }
+        };
+    }
 
     // `kgspCreateRadix3` / `_kgspCreateSignatureMemdesc` / CrashCat each get their own
     // sysmem buffer; none of them may alias the command or message queue. The buffers are
@@ -4027,10 +4305,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         boot_id,
         loaded_bl.as_ref().map(|b| b.bytes()),
     ) {
-        msgq_dma.release(&mut dma);
-        cmdq_dma.release(&mut dma);
-        wpr_dma.release(&mut dma);
-        let _ = dma.close_in_place();
+        release_boot_dma(dma, ws.as_mut());
         return Err(e);
     }
 
@@ -4106,11 +4381,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             })
             .unwrap_or(GSP_DEFAULT_FB_SIZE);
         let state = ws.as_mut();
+        let wpr_meta_dma = state.wpr_dma.as_ref().ok_or(-12)?.mapping.address;
         let payload = payload_boot_dma(state)?;
         let cfg = GspBootConfig {
             boot_id,
             fb_size,
-            wpr_meta_dma: wpr_dma.mapping.address,
+            wpr_meta_dma,
             radix3_elf_dma: payload.0,
             // Always the bundled ucode image: `prepare_boot_payload_dma` refuses a family
             // that has none, so this never aliases the command or message queue.
@@ -4123,7 +4399,6 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             max_poll_iters: GSP_BOOT_POLL_ITERS,
             confidential_compute: false,
         };
-        let state = ws.as_mut();
         let plan =
             gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, gsp_abi())
                 .map_err(status_errno)?;
@@ -4131,29 +4406,29 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             .wpr_meta
             .write_le_bytes(&mut state.wpr_bytes)
             .ok_or(-22)?;
-        unsafe {
-            dma.write_backing(&wpr_dma.backing, 0, &state.wpr_bytes)
-                .map_err(|e| e.0)?;
+        {
+            let wpr_dma = state.wpr_dma.as_ref().ok_or(-12)?;
+            unsafe {
+                dma.write_backing(&wpr_dma.backing, 0, &state.wpr_bytes)
+                    .map_err(|e| e.0)?;
+            }
+            dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
         }
-        dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
         // Run SEC2 HS Booter Load on Turing (TU10x/TU11x), GA100, GA10x, and AD10x when
         // booter_load firmware is present so SEC2 establishes WPR2 before GSP boots (#74).
         if let Some(ref booter_fw) = loaded_booter {
-            run_sec2_booter_load(
-                &mut guard,
-                &mut dma,
-                booter_fw.bytes(),
-                wpr_dma.mapping.address,
-            );
+            run_sec2_booter_load(&mut guard, &mut dma, booter_fw.bytes(), wpr_meta_dma);
         }
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2) };
 
+        let cmdq_dma = state.cmdq_dma.as_ref().ok_or(-12)?;
+        let msgq_dma = state.msgq_dma.as_ref().ok_or(-12)?;
         let mut host = KernelSequencerHost {
             regs: &mut guard,
             reg_save_area: [0; 8],
             dma: &mut dma,
-            cmdq_dma: &cmdq_dma,
-            msgq_dma: &msgq_dma,
+            cmdq_dma,
+            msgq_dma,
         };
         let outcome = gsp_transport::execute_gsp_boot_with_abi(
             &mut host,
@@ -4179,17 +4454,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             #[cfg(not(test))]
             let _node_guard = NodeLockGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-            if let Err(e) = pool.install(
-                gpu_id,
-                pci,
-                family,
-                outcome.indices,
-                dma,
-                wpr_dma,
-                cmdq_dma,
-                msgq_dma,
-                ws,
-            ) {
+            if let Err(e) = pool.install(gpu_id, pci, family, outcome.indices, dma, ws) {
                 return Err(e);
             }
             // Push Dynamic BAR1 P2P + unprivileged profiling + optional ECC disable registry table.
@@ -4209,16 +4474,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     if let Ok(reg_len) =
                         nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(reg_cfg, &mut ws.tx_payload)
                     {
-                        let queue = match (
-                            session.dma.as_mut(),
-                            session.cmdq_dma.as_ref(),
-                            session.msgq_dma.as_ref(),
-                        ) {
-                            (Some(dma), Some(cmdq), Some(msgq)) => {
-                                Some(GspQueueDma { dma, cmdq, msgq })
-                            }
-                            _ => None,
-                        };
+                        let queue = session.dma_bundle.queue_dma();
                         let mut host = GspPciHost {
                             pci: session.pci,
                             reg_save_area: [0; 8],
@@ -4239,38 +4495,46 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
             Ok(())
         }
-        res => {
-            // A GSP that failed to boot, or booted but will not be kept, may still be
-            // running with the CrashCat/radix3/signature addresses in its registers.
-            // Stop it before handing those pages back to the allocator, or the device
-            // can write into memory the kernel has already reused. A failure before Bus
-            // Master enablement (register-lock or Bus Master refusal) cannot have handed
-            // GSP any payload address, so it releases without a reset instead of leaking.
-            if !bootstrap_begun || stop_gsp_engine(lease, family) {
-                let state = ws.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
-            }
-            // With no confirmation that the engine stopped, every payload buffer stays
-            // allocated: leaking them is preferable to a device writing into pages the
-            // kernel has already reused.
-            res.map(|_| ())
-        }
+        res => unwind_boot_dma(lease, pci, family, bootstrap_begun, dma, ws, res.map(|_| ())),
+    }
+}
+
+/// Maps a boot-unwind outcome when Falcon retirement could not be confirmed: preserves the
+/// original boot error, and turns a successful diagnostic boot whose required stop failed
+/// into `-EIO` (`-5`).
+#[inline]
+const fn unconfirmed_boot_unwind_status(res: Result<(), i32>) -> Result<(), i32> {
+    match res {
+        Err(e) => Err(e),
+        Ok(()) => Err(-5),
+    }
+}
+
+/// Unwinds a GSP boot attempt that failed or ran diagnostically (`level < 9`).
+/// Releases DMA immediately when payload addresses were never published (`!bootstrap_begun`)
+/// or Falcon retirement is confirmed; otherwise quarantines the DMA owner and buffers under
+/// `gpu_id` and latches unconfirmed teardown until a verified reset, preserving the original
+/// boot error (or returning `-EIO` if a diagnostic boot succeeded but its stop failed).
+#[inline(never)]
+fn unwind_boot_dma(
+    lease: &GpuLease,
+    pci: *mut c_void,
+    family: ArchFamily,
+    bootstrap_begun: bool,
+    dma: LinuxDma,
+    mut ws: HeapWorkspace,
+    res: Result<(), i32>,
+) -> Result<(), i32> {
+    if !bootstrap_begun || stop_gsp_engine(lease, family) {
+        release_boot_dma(dma, ws.as_mut());
+        res
+    } else {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+        #[cfg(not(test))]
+        let _node_guard = NodeLockGuard::acquire();
+        let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+        pool.quarantine_boot_dma(gpu_id, dma, ws.as_mut());
+        unconfirmed_boot_unwind_status(res)
     }
 }
 
@@ -5365,6 +5629,23 @@ mod tests {
         assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
     }
 
+    fn dummy_dma_buf(addr: u64) -> DmaBuffer {
+        DmaBuffer {
+            backing: Backing {
+                token: addr,
+                cpu_token: addr,
+                bytes: 0x1000,
+                alignment: 0x1000,
+                coherent: true,
+            },
+            mapping: DeviceMapping {
+                token: addr,
+                address: addr,
+                bytes: 0x1000,
+            },
+        }
+    }
+
     #[test]
     fn gsp_teardown_failure_latches_per_gpu_until_verified_reset() {
         let mut pool = GspSessionPool::new();
@@ -5373,32 +5654,153 @@ mod tests {
         assert!(pool.teardown_gpu(gpu_id));
         assert!(!pool.has_teardown_unconfirmed(gpu_id));
 
-        // Active session with null PCI (Falcon reset fails) -> returns false and latches gpu_id.
+        // Active session with null PCI (Falcon reset fails) -> returns false, latches gpu_id,
+        // and moves its DMA descriptors into quarantine instead of dropping them.
         pool.sessions[0].active = true;
         pool.sessions[0].gpu_id = gpu_id;
         pool.sessions[0].pci = ptr::null_mut();
         pool.sessions[0].family = ArchFamily::Ampere;
+        pool.sessions[0].dma_bundle.wpr_dma = Some(dummy_dma_buf(0x1000_0000));
+        pool.sessions[0].dma_bundle.cmdq_dma = Some(dummy_dma_buf(0x1000_1000));
+        pool.sessions[0].dma_bundle.radix3_data[0] = Some(dummy_dma_buf(0x1000_2000));
         assert!(!pool.teardown_gpu(gpu_id));
         assert!(!pool.has_session(gpu_id));
         assert!(pool.has_teardown_unconfirmed(gpu_id));
+        assert!(!pool.sessions[0].dma_bundle.has_resources());
+        assert!(pool
+            .quarantine
+            .iter()
+            .any(|q| q.occupied && q.gpu_id == gpu_id && q.dma_bundle.has_resources()));
         // Retry after session was cleared still reports failure until verified reset.
         assert!(!pool.teardown_gpu(gpu_id));
 
-        // Unverified reset does not clear latch; verified reset does.
-        pool.confirm_teardown_after_reset(gpu_id, false);
+        // Unverified reset does not clear latch or release quarantined DMA; verified reset does.
+        assert_eq!(pool.confirm_teardown_after_reset(gpu_id, false), Err(-16));
         assert!(pool.has_teardown_unconfirmed(gpu_id));
+        assert!(pool
+            .quarantine
+            .iter()
+            .any(|q| q.occupied && q.gpu_id == gpu_id && q.dma_bundle.has_resources()));
         assert!(!pool.teardown_gpu(gpu_id));
 
-        pool.confirm_teardown_after_reset(gpu_id, true);
+        assert_eq!(pool.confirm_teardown_after_reset(gpu_id, true), Ok(()));
         assert!(!pool.has_teardown_unconfirmed(gpu_id));
+        assert!(pool
+            .quarantine
+            .iter()
+            .all(|q| !q.occupied && !q.dma_bundle.has_resources()));
         assert!(pool.teardown_gpu(gpu_id));
 
-        // Clean Falcon retirement (`engine_stopped = true`) does not latch failure.
+        // Clean Falcon retirement (`engine_stopped = true`) releases immediately and does not latch.
         pool.sessions[0].active = true;
         pool.sessions[0].gpu_id = gpu_id;
+        pool.sessions[0].dma_bundle.wpr_dma = Some(dummy_dma_buf(0x2000_0000));
         assert!(pool.sessions[0].finish_teardown(true));
+        assert!(!pool.sessions[0].dma_bundle.has_resources());
         assert!(!pool.has_session(gpu_id));
         assert!(!pool.has_teardown_unconfirmed(gpu_id));
         assert!(pool.teardown_gpu(gpu_id));
+    }
+
+    #[test]
+    fn gsp_quarantine_preserves_ninth_through_max_gpus_and_overflow_fails_closed() {
+        let mut pool = GspSessionPool::new();
+        // Fail stops on every PCI location the 32-GPU registry can admit (well past the 9th GPU),
+        // reusing session slot 0 each time.
+        for i in 0..crate::gpu_registry::MAX_GPUS {
+            let gpu_id = 0x0001_0000 + (i as u32) * 0x100;
+            pool.sessions[0].active = true;
+            pool.sessions[0].gpu_id = gpu_id;
+            pool.sessions[0].pci = ptr::null_mut();
+            pool.sessions[0].family = ArchFamily::Ampere;
+            pool.sessions[0].dma_bundle.wpr_dma =
+                Some(dummy_dma_buf(0x3000_0000 + (i as u64) * 0x1000));
+            assert!(!pool.teardown_gpu(gpu_id));
+        }
+        // Every distinct GPU ID (including #9 and #32) must still be latched with its DMA retained.
+        for i in 0..crate::gpu_registry::MAX_GPUS {
+            let gpu_id = 0x0001_0000 + (i as u32) * 0x100;
+            assert!(
+                pool.has_teardown_unconfirmed(gpu_id),
+                "GPU #{i} must stay latched until verified reset"
+            );
+            assert!(pool
+                .quarantine
+                .iter()
+                .any(|q| q.occupied && q.gpu_id == gpu_id && q.dma_bundle.has_resources()));
+        }
+        // Duplicate latch for an already-latched GPU is idempotent and consumes no extra slot.
+        let occupied_before = pool.quarantine.iter().filter(|q| q.occupied).count();
+        assert!(pool.record_teardown_unconfirmed(0x0001_0800));
+        assert_eq!(
+            pool.quarantine.iter().filter(|q| q.occupied).count(),
+            occupied_before
+        );
+        // Verified reset of the 9th GPU releases its DMA and clears only its latch.
+        let ninth_gpu = 0x0001_0800;
+        assert_eq!(pool.confirm_teardown_after_reset(ninth_gpu, true), Ok(()));
+        assert!(!pool.has_teardown_unconfirmed(ninth_gpu));
+        assert!(pool.has_teardown_unconfirmed(0x0001_0000));
+        assert!(pool.has_teardown_unconfirmed(0x0001_1f00));
+
+        // Exhaust all remaining quarantine slots -> `can_admit_boot()` refuses admission, and any
+        // extra distinct GPU latches fail-closed overflow instead of silently dropping the ID.
+        for j in 0..MAX_GSP_QUARANTINE {
+            let gpu_id = 0x0002_0000 + (j as u32) * 0x100;
+            let _ = pool.record_teardown_unconfirmed(gpu_id);
+        }
+        assert!(!pool.can_admit_boot());
+        let overflow_gpu = 0x0009_0000;
+        assert!(!pool.record_teardown_unconfirmed(overflow_gpu));
+        assert!(pool.has_teardown_unconfirmed(overflow_gpu));
+    }
+
+    #[test]
+    fn gsp_install_refuses_publish_on_unconfirmed_teardown_and_reset_retires_active_session() {
+        let mut pool = GspSessionPool::new();
+        let gpu_id = 0x0000_c400;
+
+        // 1. Existing active session fails teardown during install pre-check -> install refuses
+        //    to publish (`Err(-16)`), keeps no active session, and retains quarantined DMA + latch.
+        pool.sessions[0].active = true;
+        pool.sessions[0].gpu_id = gpu_id;
+        pool.sessions[0].pci = ptr::null_mut();
+        pool.sessions[0].family = ArchFamily::Ampere;
+        pool.sessions[0].dma_bundle.wpr_dma = Some(dummy_dma_buf(0x4000_0000));
+        assert_eq!(pool.check_and_retire_existing_for_install(gpu_id), Err(-16));
+        assert!(!pool.has_session(gpu_id));
+        assert!(pool.has_teardown_unconfirmed(gpu_id));
+        assert!(pool
+            .quarantine
+            .iter()
+            .any(|q| q.occupied && q.gpu_id == gpu_id && q.dma_bundle.has_resources()));
+        // Subsequent install attempts stay refused until verified reset.
+        assert_eq!(pool.check_and_retire_existing_for_install(gpu_id), Err(-16));
+        assert_eq!(pool.confirm_teardown_after_reset(gpu_id, true), Ok(()));
+        assert!(!pool.has_teardown_unconfirmed(gpu_id));
+
+        // 2. Active pre-reset session (e.g. cold open with `ga10x_gsp=0`): verified reset retires
+        //    the session and releases its DMA WITHOUT sending an unload RPC (null pci safe),
+        //    and leaves no active session or latch so AER resume can reopen admission.
+        pool.sessions[0].active = true;
+        pool.sessions[0].gpu_id = gpu_id;
+        pool.sessions[0].pci = ptr::null_mut();
+        pool.sessions[0].family = ArchFamily::Ampere;
+        pool.sessions[0].dma_bundle.wpr_dma = Some(dummy_dma_buf(0x5000_0000));
+        pool.sessions[0].dma_bundle.msgq_dma = Some(dummy_dma_buf(0x5000_1000));
+        assert!(pool.has_session(gpu_id));
+        assert_eq!(pool.confirm_teardown_after_reset(gpu_id, false), Err(-16));
+        assert!(pool.has_session(gpu_id));
+        assert_eq!(pool.confirm_teardown_after_reset(gpu_id, true), Ok(()));
+        assert!(!pool.has_session(gpu_id));
+        assert!(!pool.has_teardown_unconfirmed(gpu_id));
+        assert!(!pool.sessions[0].dma_bundle.has_resources());
+        // No-session verified reset also succeeds cleanly.
+        assert_eq!(pool.confirm_teardown_after_reset(0x0000_d500, true), Ok(()));
+
+        // 3. Boot-unwind unconfirmed stop status mapping: preserves original boot error, and
+        //    turns a successful diagnostic boot whose required stop failed into `-EIO` (`-5`).
+        assert_eq!(unconfirmed_boot_unwind_status(Err(-110)), Err(-110));
+        assert_eq!(unconfirmed_boot_unwind_status(Ok(())), Err(-5));
     }
 }

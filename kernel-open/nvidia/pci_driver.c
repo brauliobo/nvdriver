@@ -710,9 +710,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
             dev_warn(dev,
                      "nvidia_rs: PCIe AER recovery became active during RTD3 runtime resume; keeping Bus Master disabled\n");
-            nv_rs_gpu_pm_runtime_resume_abort(gpu);
-            pci_clear_master(pdev);
-            return -EBUSY;
+            goto aer_defer;
         }
         {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
@@ -732,9 +730,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                     !nv_rs_gpu_pm_is_reset_required(gpu)) {
                     dev_warn(dev,
                              "nvidia_rs: PCIe AER recovery blocked Bus Master during RTD3 runtime resume; keeping Bus Master disabled\n");
-                    nv_rs_gpu_pm_runtime_resume_abort(gpu);
-                    pci_clear_master(pdev);
-                    return -EBUSY;
+                    goto aer_defer;
                 }
                 dev_err(dev,
                         "failed to enable Bus Master on RTD3 runtime resume (%d); clearing Bus Master and marking GPU reset-required\n",
@@ -769,11 +765,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                     nv_rs_pci_contain_reset_required(pdev, owner, gpu);
                     return -EIO;
                 }
-                if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
-                    nv_rs_gpu_pm_runtime_resume_abort(gpu);
-                    pci_clear_master(pdev);
-                    return -EBUSY;
-                }
+                if (nv_rs_gpu_owner_is_aer_recovering(owner))
+                    goto aer_defer;
                 /* PCI is back in D0, BAR0 is alive, and no runtime worker touched
                  * hardware. Commit runtime resume and return 0 so Linux runtime PM
                  * does not latch dev->power.runtime_error = -EIO (which would fail
@@ -787,14 +780,20 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 return 0;
             }
         }
-        if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
-            nv_rs_gpu_pm_runtime_resume_abort(gpu);
-            pci_clear_master(pdev);
-            return -EBUSY;
-        }
+        if (nv_rs_gpu_owner_is_aer_recovering(owner))
+            goto aer_defer;
         nv_rs_gpu_pm_runtime_resume_finish(gpu);
     }
     return 0;
+
+aer_defer:
+    /* Balance the pci_enable_device_mem() reference acquired above before
+     * returning -EBUSY with PM_FLAG_RUNTIME_SUSPENDED still set, so a
+     * post-AER replay of RTD3 runtime resume starts with enable_cnt == 0. */
+    nv_rs_gpu_pm_runtime_resume_abort(gpu);
+    pci_clear_master(pdev);
+    pci_disable_device(pdev);
+    return -EBUSY;
 }
 
 static const struct dev_pm_ops nv_rs_pm_ops = {
@@ -836,10 +835,15 @@ static inline void nv_rs_pci_rpm_aer_unlock(struct pci_dev *pdev)
  * nv_rs_gpu_pm_runtime_resume()), set RPM_SUSPENDED so the next power_get
  * invokes nv_rs_pmops_runtime_resume() to transition Rust PmState cleanly.
  * Returns 0 on success or the negative errno from pm_runtime_set_*(). */
+static inline bool nv_rs_pci_is_rust_runtime_suspended(const void *gpu)
+{
+    return gpu && nv_rs_gpu_pm_is_runtime_suspended(gpu);
+}
+
 static int nv_rs_pci_reconcile_runtime_pm_locked(struct pci_dev *pdev,
                                                  const void *gpu)
 {
-    bool rust_runtime_suspended = gpu && nv_rs_gpu_pm_is_runtime_suspended(gpu);
+    bool rust_runtime_suspended = nv_rs_pci_is_rust_runtime_suspended(gpu);
     int rpm_err;
 
     if (pdev->current_state != PCI_D0 || rust_runtime_suspended)
@@ -861,6 +865,12 @@ static inline void nv_rs_pci_rpm_aer_lock(struct pci_dev *pdev)
 static inline void nv_rs_pci_rpm_aer_unlock(struct pci_dev *pdev)
 {
     (void)pdev;
+}
+
+static inline bool nv_rs_pci_is_rust_runtime_suspended(const void *gpu)
+{
+    (void)gpu;
+    return false;
 }
 
 static inline int nv_rs_pci_reconcile_runtime_pm_locked(struct pci_dev *pdev,
@@ -928,6 +938,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     struct nv_rs_pci *lease = NULL;
     void *gpu = NULL;
+    bool was_enabled;
 
     /* Drain any pre-AER in-flight RTD3 runtime PM callback and block new
      * runtime PM callbacks across PCI restore, quiescence/reset-required
@@ -937,6 +948,13 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
      * PM_FLAG_RESET_REQUIRED or clearing Bus Master after authorization, and
      * guarantees nv_rs_gpu_pm_is_runtime_suspended() is read post-drain. */
     nv_rs_pci_rpm_aer_lock(pdev);
+    was_enabled = pci_is_enabled(pdev);
+    /* Balance Linux's PCI enable_cnt before re-enabling memory space after a
+     * slot reset: if the device was already enabled (enable_cnt == 1), drop
+     * it to 0 first so pci_enable_device_mem() actually re-enables hardware
+     * without leaking an extra enable reference. */
+    if (was_enabled)
+        pci_disable_device(pdev);
     if (pci_enable_device_mem(pdev)) {
         nv_rs_pci_contain_aer_dma(pdev, owner, true);
         nv_rs_pci_rpm_aer_unlock(pdev);
@@ -1022,7 +1040,16 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     if (nv_rs_pci_reconcile_runtime_pm_locked(pdev, gpu) != 0)
         goto disconnect;
     nv_rs_pci_save_state_no_master(pdev);
-    pci_set_master(pdev);
+    if (nv_rs_pci_is_rust_runtime_suspended(gpu)) {
+        /* GPU remains RTD3-suspended (Linux RPM_SUSPENDED + Rust
+         * PM_FLAG_RUNTIME_SUSPENDED): balance the temporary slot-reset
+         * pci_enable_device_mem() reference and return to D3hot so the next
+         * RTD3 runtime resume enters cleanly with enable_cnt == 0. */
+        pci_disable_device(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+    } else {
+        pci_set_master(pdev);
+    }
     nv_rs_pci_rpm_aer_unlock(pdev);
     return PCI_ERS_RESULT_RECOVERED;
 
@@ -1033,6 +1060,8 @@ disconnect:
     } else {
         nv_rs_pci_contain_aer_dma(pdev, owner, true);
     }
+    if (!was_enabled && pci_is_enabled(pdev))
+        pci_disable_device(pdev);
     nv_rs_pci_rpm_aer_unlock(pdev);
     return PCI_ERS_RESULT_DISCONNECT;
 }

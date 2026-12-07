@@ -2318,17 +2318,26 @@ impl LiveEngine {
         }
         self.last_map_touched_ptes = true;
         let mut restore_ok = true;
+        let mut last_sparse_leaf = 0u64;
         while let Some(entry) = old_ptes.pop() {
             let restore_val = if restore_sparse && entry.prev == 0 {
                 nv_rs_core::mmu::bar2_setup::SPARSE_PTE
             } else {
                 entry.prev
             };
-            if self
-                .pramin_write64_checked(entry.pte_addr, restore_val)
-                .is_err()
-            {
-                restore_ok = false;
+            let wrote_or_may = match self.pramin_write64_checked(entry.pte_addr, restore_val) {
+                Ok(()) => true,
+                Err((_, may_have_stored)) => {
+                    restore_ok = false;
+                    may_have_stored
+                }
+            };
+            if wrote_or_may && restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
+                let leaf_phys = entry.pte_addr & !0xfff;
+                if leaf_phys != last_sparse_leaf {
+                    self.mark_sparse_adopt_pending_by_leaf(pde3, leaf_phys);
+                    last_sparse_leaf = leaf_phys;
+                }
             }
         }
         let inv_ok = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
@@ -2796,6 +2805,32 @@ impl LiveEngine {
         }
     }
 
+    #[inline(never)]
+    fn mark_sparse_adopt_pending_by_leaf(&mut self, pde3: u64, leaf_phys: u64) {
+        for entry in self.unresolved_pt_detaches.as_mut_slice() {
+            if entry.pde3 == pde3
+                && entry.child_phys == leaf_phys
+                && entry.child_bytes == 0x1000
+                && !entry.parent_cleared
+                && !entry.sparse_adopted
+            {
+                entry.sparse_adopt_pending = true;
+            }
+        }
+        if self.prepared_map_pdb == pde3 {
+            for link in self.prepared_map_links.as_mut_slice() {
+                if link.is_leaf
+                    && link.child_phys == leaf_phys
+                    && link.child_bytes == 0x1000
+                    && !link.parent_cleared
+                    && !link.sparse_adopted
+                {
+                    link.sparse_adopt_pending = true;
+                }
+            }
+        }
+    }
+
     /// Clears 4 KiB PTEs covering `[va_base, va_base + ceil_4k(size))` in `pde3`
     /// (or restores `SPARSE_PTE` when `restore_sparse` is true) and invalidates the MMU TLB,
     /// reclaiming any empty engine-owned 4 KiB leaf page tables when `!restore_sparse`.
@@ -3199,6 +3234,7 @@ impl LiveEngine {
                         );
                     }
                 }
+                let _ = self.on_full_invalidation_confirmed();
                 return;
             }
         }
@@ -3218,6 +3254,9 @@ impl LiveEngine {
                 link.sparse_adopted,
                 link.sparse_adopt_pending,
             );
+        }
+        if retired {
+            let _ = self.on_full_invalidation_confirmed();
         }
     }
 
@@ -4939,42 +4978,68 @@ impl LiveEngine {
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                if sched != u32::MAX {
-                    self.wr32(SCHED_DISABLE_REG, sched | self.used_runlists);
-                    for rl in 0..MAX_RUNLISTS {
-                        if (self.used_runlists >> rl) & 1 != 0 {
-                            let idx = usize::from(self.runlist_flip[rl]);
-                            let buf = self.runlist_bufs[rl][idx];
-                            self.flush_bus();
-                            self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-                            self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
-                            self.runlist_flip[rl] ^= 1;
+                match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                    Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => {
+                        let mut submit_ok = self
+                            .pci_write32_checked(SCHED_DISABLE_REG, sched | self.used_runlists)
+                            .is_ok();
+                        for rl in 0..MAX_RUNLISTS {
+                            if (self.used_runlists >> rl) & 1 != 0 {
+                                let idx = usize::from(self.runlist_flip[rl]);
+                                let buf = self.runlist_bufs[rl][idx];
+                                if self.flush_bus_checked().is_err()
+                                    || self
+                                        .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
+                                        .is_err()
+                                    || self
+                                        .pci_write32_checked(
+                                            RUNLIST_SUBMIT_REG,
+                                            (rl as u32) << 20,
+                                        )
+                                        .is_err()
+                                {
+                                    submit_ok = false;
+                                }
+                                self.runlist_flip[rl] ^= 1;
+                            }
+                        }
+                        if submit_ok
+                            && self
+                                .pci_write32_checked(RUNLIST_PREEMPT_REG, self.used_runlists)
+                                .is_ok()
+                        {
+                            runlist_preempt_issued = true;
+                            let mut rl_drained = false;
+                            for _ in 0..50_000 {
+                                match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                                    Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                                        if v & self.used_runlists == 0 {
+                                            rl_drained = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                                unsafe { nv_rs_os_busy_us(1) };
+                            }
+                            if !rl_drained {
+                                runlist_clean = false;
+                            }
+                        } else {
+                            runlist_clean = false;
+                        }
+                        if let Ok(sched) = self.pci_read32_checked(SCHED_DISABLE_REG) {
+                            if sched != u32::MAX && (sched >> 20) != 0xbad {
+                                let _ = self.pci_write32_checked(
+                                    SCHED_DISABLE_REG,
+                                    sched & !self.used_runlists,
+                                );
+                            }
                         }
                     }
-                    self.wr32(RUNLIST_PREEMPT_REG, self.used_runlists);
-                    runlist_preempt_issued = true;
-                    let mut rl_drained = false;
-                    for _ in 0..50_000 {
-                        let v = self.rd32(RUNLIST_PREEMPT_REG);
-                        if v == u32::MAX {
-                            break;
-                        }
-                        if v & self.used_runlists == 0 {
-                            rl_drained = true;
-                            break;
-                        }
-                        unsafe { nv_rs_os_busy_us(1) };
-                    }
-                    if !rl_drained {
+                    _ => {
                         runlist_clean = false;
                     }
-                    let sched = self.rd32(SCHED_DISABLE_REG);
-                    if sched != u32::MAX {
-                        self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
-                    }
-                } else {
-                    runlist_clean = false;
                 }
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
@@ -5038,13 +5103,14 @@ impl LiveEngine {
             // `wait_gr_idle()` as CE runlist retirement confirmation.
             if !runlist_clean && runlist_preempt_issued && recovery_ran {
                 for _ in 0..1_000 {
-                    let v = self.rd32(RUNLIST_PREEMPT_REG);
-                    if v == u32::MAX {
-                        break;
-                    }
-                    if v & self.used_runlists == 0 {
-                        runlist_clean = true;
-                        break;
+                    match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                        Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                            if v & self.used_runlists == 0 {
+                                runlist_clean = true;
+                                break;
+                            }
+                        }
+                        _ => break,
                     }
                     unsafe { nv_rs_os_busy_us(1) };
                 }
@@ -6343,7 +6409,8 @@ impl LiveEngine {
 
 impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     fn read32(&mut self, offset: u32) -> u32 {
-        self.rd32(u64::from(offset))
+        self.pci_read32_checked(u64::from(offset))
+            .unwrap_or(u32::MAX)
     }
     fn write32(&mut self, offset: u32, value: u32) {
         self.wr32(u64::from(offset), value);
@@ -9214,9 +9281,11 @@ mod tests {
         bar1_userd_base: u32,
         fail_bar1_write: bool,
         runlist_preempt_val: u32,
+        fail_runlist_preempt_write: bool,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
         gr_busy_forever: bool,
+        fail_gr_cur_ctx_read: bool,
     }
 
     impl MockPramin {
@@ -9252,9 +9321,11 @@ mod tests {
                 bar1_userd_base: 0,
                 fail_bar1_write: false,
                 runlist_preempt_val: 0,
+                fail_runlist_preempt_write: false,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
                 gr_busy_forever: false,
+                fail_gr_cur_ctx_read: false,
             }
         }
 
@@ -9288,6 +9359,11 @@ mod tests {
             }
             if offset == 0x10_0e60 {
                 return Ok(self.hub_fault_status);
+            }
+            if self.fail_gr_cur_ctx_read
+                && offset as u32 == nv_rs_core::gpu::gr_golden::GR_CUR_CTX
+            {
+                return Err(status::INVALID_STATE);
             }
             if self.gr_busy_forever {
                 use nv_rs_core::gpu::gr_golden as gg;
@@ -9408,6 +9484,9 @@ mod tests {
             if offset == 0x200 && self.clear_runlist_preempt_on_ce_reset {
                 self.runlist_preempt_val = 0;
                 return Ok(());
+            }
+            if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
+                return Err(status::INVALID_STATE);
             }
             if offset == BUS_FLUSH_REG {
                 if self
@@ -13687,5 +13766,245 @@ mod tests {
         assert_eq!(eng3.gr_ctx_vram, 0);
         assert_eq!(eng3.bundle_cb_phys, 0);
         mock.with(|m| m.gr_busy_forever = false);
+    }
+
+    #[test]
+    fn failed_first_scatter_extent_sparse_rollback_tracks_sparse_across_abort_read_error() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 51;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x1000_0000u64;
+        // Prepare a 2-page scatter map, then fail the first extent on page 2 after writing page 1
+        // so `rollback_old_ptes` restores `SPARSE_PTE` on page 1 and confirms invalidation.
+        assert_eq!(eng.begin_prepared_v2_tables(pde3, va, 0x2000), status::OK);
+        let (pde0_slot, pte4k) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va)
+            .unwrap()
+            .unwrap();
+        let page1_pte = pte4k + (((va + 0x1000) >> 12) & 0x1ff) * 8;
+        mock.with(|m| {
+            m.fail_write_phys = Some(page1_pte);
+            m.skip_fail_write_hits = 0;
+        });
+        assert_ne!(
+            eng.map_vram_in_pdb_full(pde3, va, 0x20_0000, 0x2000, 0, false, false, true),
+            status::OK
+        );
+        mock.with(|m| m.fail_write_phys = None);
+        // The prepared leaf must already have been promoted to `sparse_adopted` by rollback's
+        // confirmed bus+TLB invalidation.
+        assert!(
+            eng.prepared_map_links
+                .as_slice()
+                .iter()
+                .any(|l| l.is_leaf && l.child_phys == pte4k && l.sparse_adopted),
+            "rollback restoring SPARSE_PTE + confirming invalidation must promote prepared leaf to sparse_adopted"
+        );
+        // Transient parent-slot read failure during scatter abort must queue the leaf WITH
+        // `sparse_adopted == true`, keep it linked during runtime, and reclaim cleanly on deactivate.
+        mock.with(|m| {
+            m.fail_read_phys = Some(pde0_slot);
+            m.fail_read_remaining = 2;
+        });
+        eng.abort_prepared_map_links();
+        mock.with(|m| {
+            m.fail_read_phys = None;
+            m.fail_read_remaining = 0;
+        });
+        assert!(eng
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(|e| e.child_phys == pte4k && e.sparse_adopted));
+        // Runtime retry keeps sparse leaf linked.
+        eng.retry_unresolved_pt_detaches_for_pdb(pde3);
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot)),
+            ((pte4k >> 12) << 8) | 2,
+            "sparse leaf must remain linked during runtime"
+        );
+        // Teardown freshly verifies only 0/SPARSE_PTE, detaches, invalidates, and succeeds cleanly.
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+    }
+
+    #[test]
+    fn scatter_abort_confirmed_invalidation_clears_pending_unmap_invalidation_debt() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 52;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va0 = 0x2000_0000u64;
+        // Prepare two distinct 2 MiB leaves (va0 and va0 + 2 MiB) in one scatter transaction.
+        assert_eq!(
+            eng.begin_prepared_v2_tables(pde3, va0, 0x40_0000),
+            status::OK
+        );
+        let (pde0_slot0, pte4k0) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va0)
+            .unwrap()
+            .unwrap();
+        let (pde0_slot1, _pte4k1) = eng
+            .walk_v2_pte4k_with_slot_checked(pde3, va0 + 0x20_0000)
+            .unwrap()
+            .unwrap();
+        // Map leaf 0, then sparse-unmap leaf 0 with TLB flush failing so `pending_unmap_invalidation`
+        // is set and leaf 0 has `sparse_adopt_pending`.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pde3, va0, 0x30_0000, 0x1000, 0, false, false, true),
+            status::OK
+        );
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_ne!(
+            eng.unmap_in_pdb_checked(pde3, va0, 0x1000, true),
+            status::OK
+        );
+        assert!(eng.pending_unmap_invalidation);
+        // TLB flush recovers before scatter abort: abort retains sparse leaf 0, detaches untouched
+        // sibling leaf 1, and confirms both bus + TLB flushes -> must clear `pending_unmap_invalidation`.
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.abort_prepared_map_links();
+        assert!(
+            !eng.pending_unmap_invalidation,
+            "scatter abort confirming bus + ALL_VA|ALL_PDB TLB flush must clear pending_unmap_invalidation"
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot0)),
+            ((pte4k0 >> 12) << 8) | 2,
+            "sparse leaf 0 must stay linked during runtime"
+        );
+        assert_eq!(
+            mock.with(|m| m.read64(pde0_slot1)),
+            0,
+            "untouched sibling leaf 1 must be detached"
+        );
+        // Even if TLB flush later fails during deactivate, no stale invalidation debt remains.
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.deactivate());
+        assert!(!eng.pt_quiescence_unconfirmed());
+        mock.with(|m| m.fail_tlb_flush = false);
+    }
+
+    #[test]
+    fn deactivate_rejects_failed_preempt_write_pri_error_readbacks_and_failed_gr_read() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+
+        // (a) Failed RUNLIST_PREEMPT_REG write with clear status readback (`0`) must NOT report clean.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 53;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = true;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0x8000_0000; // even if recovery runs, preempt was never issued
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = false;
+        });
+        assert!(
+            !eng.deactivate(),
+            "failed RUNLIST_PREEMPT_REG write must keep teardown unconfirmed even if register reads 0"
+        );
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 3);
+
+        // (b) PRI error readback `0xbadf_0000` (bit 7 is 0!) on `used_runlists = 1 << 7` must be
+        //     rejected by BOTH initial and post-recovery runlist-drain polls.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 54;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.used_runlists = 1 << 7;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0xbadf_0000;
+            m.fail_runlist_preempt_write = false;
+            m.clear_runlist_preempt_on_ce_reset = false;
+            m.hub_fault_status = 0x8000_0000; // triggers recovery + second poll
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = false;
+        });
+        assert!(
+            !eng2.deactivate(),
+            "PRI error readback 0xbadf_0000 must never be accepted as drained runlist"
+        );
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 1 << 7);
+
+        // (c) Failed PCI MMIO read of `GR_CUR_CTX` must never be treated as idle (`0`).
+        let mut eng3 = LiveEngine::new();
+        eng3.active = true;
+        eng3.gpu_id = 55;
+        eng3.pci = mock.pci();
+        eng3.arch_mode = EngineArchMode::VoltaGv100;
+        eng3.vram_floor = floor;
+        eng3.vram_cursor = cursor;
+        eng3.used_runlists = 1 << 7;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = true;
+        });
+        assert_eq!(
+            nv_rs_core::gpu::gr_golden::Io::read32(
+                &mut eng3,
+                nv_rs_core::gpu::gr_golden::GR_CUR_CTX
+            ),
+            u32::MAX,
+            "failed GR_CUR_CTX PCI read must return failure sentinel u32::MAX, not 0"
+        );
+        assert!(
+            !eng3.deactivate(),
+            "failed GR_CUR_CTX read must fail deactivate instead of reporting clean stop"
+        );
+        assert!(eng3.pt_quiescence_unconfirmed());
+
+        // (d) Genuine read of 0 on both RUNLIST_PREEMPT_REG and GR_CUR_CTX still reports clean stop.
+        let mut eng4 = LiveEngine::new();
+        eng4.active = true;
+        eng4.gpu_id = 56;
+        eng4.pci = mock.pci();
+        eng4.arch_mode = EngineArchMode::VoltaGv100;
+        eng4.vram_floor = floor;
+        eng4.vram_cursor = cursor;
+        eng4.used_runlists = 1 << 7;
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = false;
+            m.hub_fault_status = 0;
+            m.gr_busy_forever = false;
+            m.fail_gr_cur_ctx_read = false;
+        });
+        assert!(
+            eng4.deactivate(),
+            "successful preempt write + genuine 0 readback must report clean stop"
+        );
+        assert!(!eng4.pt_quiescence_unconfirmed());
+        assert_eq!(eng4.used_runlists, 0);
     }
 }
