@@ -2525,6 +2525,38 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct RmapiNodeLockGuard;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RmapiNodeLockGuard {
+    #[inline(always)]
+    unsafe fn acquire() -> Self {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+        }
+        unsafe {
+            nv_rs_rmapi_node_lock();
+            Self
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for RmapiNodeLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
+/// Migrates a UVM VA space's top-level PDE3 on `gpu_id`.
+///
+/// Acquires `nv_rs_rmapi_node_lock` (respecting the strict `nv_rs_rm_api_lock` ->
+/// `nv_rs_rmapi_node_lock` ordering) so migration cannot race with `deactivate_runtime`.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
     va_space: u64,
@@ -2534,6 +2566,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => {
                 eng.uvm_set_page_directory(va_space, old_pde3, new_pde3, vidmem, channel_insts)
@@ -2555,17 +2588,27 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Retires abandoned unresolved PD migration records for `va_space` on `gpu_id`.
+///
+/// Acquires `nv_rs_rmapi_node_lock` (respecting `nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`)
+/// so retirement cannot race with `deactivate_runtime`. On an active engine, marks matching
+/// records `abandoned` and attempts checked flushes (leaving `abandoned` records retryable on
+/// subsequent confirmed invalidations or `deactivate()` if flushes fail transiently). When no
+/// active engine exists for `gpu_id`, scopes refusal to retained recovery matching `va_space` or
+/// `old_pde3`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
     gpu_id: u32,
     va_space: u64,
+    old_pde3: u64,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         if let Some(eng) = engines.by_gpu_mut(gpu_id) {
             return eng.uvm_retire_abandoned_pd_migrations(va_space);
         }
-        if engines.has_retained_recovery(gpu_id) {
+        if engines.mark_inactive_abandoned_and_check_recovery_for_vas(gpu_id, va_space, old_pde3) {
             nv_rs_core::rmapi::status::INVALID_STATE
         } else {
             nv_rs_core::rmapi::status::OK
@@ -2577,6 +2620,7 @@ pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
 pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
     _gpu_id: u32,
     _va_space: u64,
+    _old_pde3: u64,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
 }

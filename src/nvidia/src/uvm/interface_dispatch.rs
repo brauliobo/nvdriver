@@ -2027,6 +2027,39 @@ impl UvmInterfaceRegistry {
         n
     }
 
+    /// Collects `(gpu_id, va_space_handle, hw_pde3)` for all address spaces belonging to `device`.
+    pub fn collect_vas_for_device(&self, device: u64, out: &mut [(u32, u64, u64)]) -> usize {
+        let mut n = 0usize;
+        for vas in self.address_spaces.iter().flatten() {
+            if vas.device_handle == device && n < out.len() {
+                if let Some((gpu_id, _)) = self.device_hw_ids(vas.device_handle) {
+                    out[n] = (gpu_id, vas.handle, vas.hw_pde3);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Collects `(gpu_id, va_space_handle, hw_pde3)` for all address spaces belonging to `session`.
+    pub fn collect_vas_for_session(&self, session: u64, out: &mut [(u32, u64, u64)]) -> usize {
+        let mut n = 0usize;
+        for vas in self.address_spaces.iter().flatten() {
+            let in_session = self
+                .devices
+                .iter()
+                .flatten()
+                .any(|d| d.handle == vas.device_handle && d.session_handle == session);
+            if in_session && n < out.len() {
+                if let Some((gpu_id, _)) = self.device_hw_ids(vas.device_handle) {
+                    out[n] = (gpu_id, vas.handle, vas.hw_pde3);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Updates only `hw_pde3` on a VA space after `nvUvmInterfaceSetPageDirectory`.
     pub fn set_vas_hw_pde3(&mut self, va_space: u64, new_pde3: u64) {
         for slot in self.address_spaces.iter_mut().flatten() {

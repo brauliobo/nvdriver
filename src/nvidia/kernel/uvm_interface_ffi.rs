@@ -34,6 +34,26 @@ unsafe extern "C" {
 
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
 static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
+static mut UVM_INST_SCRATCH: [u64; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS] =
+    [0; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS];
+static mut UVM_VAS_SCRATCH: [(u32, u64, u64); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES] =
+    [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES];
+
+/// Collects all hardware channel instance-block physical addresses belonging to `va_space` into
+/// the production `UVM_INST_SCRATCH` buffer (sized to `MAX_UVM_CHANNELS`).
+///
+/// # Safety
+/// Caller must hold `nv_rs_rm_api_lock` (or run single-threaded in unit tests).
+pub(crate) unsafe fn collect_vas_channel_insts_into_scratch(
+    iface: &UvmInterfaceRegistry,
+    va_space: u64,
+) -> &'static [u64] {
+    unsafe {
+        let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+        let n = iface.collect_vas_channel_insts(va_space, scratch);
+        &scratch[..n]
+    }
+}
 
 struct LockGuard;
 
@@ -208,6 +228,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
                     return st;
                 }
             }
+            let vas_scratch = &mut *ptr::addr_of_mut!(UVM_VAS_SCRATCH);
+            let vas_n = iface.collect_vas_for_session(session, vas_scratch);
+            for &(gpu_id, vas_h, old_pde3) in &vas_scratch[..vas_n] {
+                if gpu_id != 0 {
+                    let _ = crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(
+                        gpu_id, vas_h, old_pde3,
+                    );
+                }
+            }
             while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
                 teardown_p2p_devices(iface, dev1, dev2);
             }
@@ -258,6 +287,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
             while let Some(ch) = iface.next_channel_in_device(device) {
                 if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
                     return;
+                }
+            }
+            let vas_scratch = &mut *ptr::addr_of_mut!(UVM_VAS_SCRATCH);
+            let vas_n = iface.collect_vas_for_device(device, vas_scratch);
+            for &(gpu_id, vas_h, old_pde3) in &vas_scratch[..vas_n] {
+                if gpu_id != 0 {
+                    let _ = crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(
+                        gpu_id, vas_h, old_pde3,
+                    );
                 }
             }
             while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
@@ -542,23 +580,32 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let vas_gpu = iface.vas_hw_info(va_space).map(|(gpu_id, _, _, _)| gpu_id);
+        let vas_hw = iface
+            .vas_hw_info(va_space)
+            .map(|(gpu_id, _, old_pde3, _)| (gpu_id, old_pde3));
         while let Some(ch) = iface.next_channel_in_va_space(va_space) {
             let st = destroy_channel_hw(iface, ch);
             if st != NvStatus::OK.0 {
                 return st;
             }
         }
-        if let Some(gpu_id) = vas_gpu {
+        let mut retire_st = nv_rs_core::rmapi::status::OK;
+        if let Some((gpu_id, old_pde3)) = vas_hw {
             if gpu_id != 0 {
-                let st =
-                    crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(gpu_id, va_space);
-                if st != nv_rs_core::rmapi::status::OK {
-                    return st.0;
-                }
+                retire_st = crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(
+                    gpu_id, va_space, old_pde3,
+                );
             }
         }
-        iface.address_space_destroy(va_space).0
+        // `uvm_hw_retire_abandoned_pd_migrations` has already transferred ownership of any
+        // matching migration records to `LiveEngine` (`abandoned = true`) so subsequent confirmed
+        // invalidations or `deactivate()` will retry them even though `nvUvmInterfaceAddressSpaceDestroy`
+        // is `void`. Always destroy the registry entry to avoid leaking one of the 64 VA-space slots.
+        let destroy_st = iface.address_space_destroy(va_space).0;
+        if retire_st != nv_rs_core::rmapi::status::OK {
+            return retire_st.0;
+        }
+        destroy_st
     }
 }
 
@@ -573,8 +620,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
     dma_addr_out: *mut u64,
 ) -> u32 {
     unsafe {
-        static mut UVM_INST_SCRATCH: [u64; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS] =
-            [0; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS];
         if dma_addr_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
@@ -588,15 +633,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             }
             if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
                 if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
-                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                    let n = iface.collect_vas_channel_insts(va_space, scratch);
+                    let insts = collect_vas_channel_insts_into_scratch(iface, va_space);
                     let st = crate::rmapi_node::uvm_hw_set_page_directory(
                         gpu_id,
                         va_space,
                         old_pde3,
                         phys_address,
                         vidmem_aperture,
-                        &scratch[..n],
+                        insts,
                     );
                     if st != nv_rs_core::rmapi::status::OK {
                         return st.0;
