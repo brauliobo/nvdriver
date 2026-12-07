@@ -47,6 +47,7 @@ unsafe extern "C" {
 }
 
 const CLASS_ROOT: u32 = 0;
+const ST_BUSY_RETRY: u32 = 0x03;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
@@ -3242,11 +3243,15 @@ fn map_dma_ga10x_no_flush(
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
-                if unsafe {
+                let dma_rc = unsafe {
                     nv_rs_rmapi_os_page_dma_batch(map_gpu, pages, start_pg + mapped_pages, n, ptr)
-                } != 0
-                {
-                    r = Err(ST_INVALID_STATE);
+                };
+                if dma_rc != 0 {
+                    r = Err(if dma_rc == ST_BUSY_RETRY {
+                        ST_BUSY_RETRY
+                    } else {
+                        ST_INVALID_STATE
+                    });
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
@@ -3285,11 +3290,15 @@ fn map_dma_ga10x_no_flush(
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
-                if unsafe {
+                let dma_rc = unsafe {
                     nv_rs_rmapi_os_page_dma_batch(map_gpu, pages, start_pg + mapped_pages, n, ptr)
-                } != 0
-                {
-                    r = Err(ST_INVALID_STATE);
+                };
+                if dma_rc != 0 {
+                    r = Err(if dma_rc == ST_BUSY_RETRY {
+                        ST_BUSY_RETRY
+                    } else {
+                        ST_INVALID_STATE
+                    });
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
@@ -3859,7 +3868,13 @@ fn exec_mm_op(
                     Ok(true)
                 }
                 Ok(None) => Ok(true),
-                Err((st, _, _, _)) => Err(st),
+                Err((st, _, _, rollback_confirmed)) => {
+                    if st == ST_BUSY_RETRY && !rollback_confirmed {
+                        Err(ST_INVALID_STATE)
+                    } else {
+                        Err(st)
+                    }
+                }
             }
         }
         // 2: UNMAP
@@ -3927,10 +3942,18 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let mut cur = node
-                .classes
-                .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
-                .unwrap_or(0);
+            let mut cur = match node.classes.read_semsurf_value(
+                &rec,
+                sem_idx,
+                &mut crate::rmapi_node::memory_os::KernelOs,
+            ) {
+                Ok(v) => v,
+                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    crate::ga10x_events::arm(g);
+                    return Ok(false);
+                }
+                Err(_) => 0,
+            };
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
                 // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
@@ -3941,10 +3964,18 @@ fn exec_mm_op(
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 );
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                cur = node
-                    .classes
-                    .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
-                    .unwrap_or(0);
+                cur = match node.classes.read_semsurf_value(
+                    &rec,
+                    sem_idx,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                ) {
+                    Ok(v) => v,
+                    Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                        crate::ga10x_events::arm(g);
+                        return Ok(false);
+                    }
+                    Err(_) => 0,
+                };
             }
             if cur >= wait_val {
                 node.classes.update_semsurf_threshold(
@@ -3969,13 +4000,17 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            if !node.classes.write_semsurf_value(
+            if let Err(st) = node.classes.write_semsurf_value(
                 &rec,
                 sem_idx,
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
-                return Err(ST_INVALID_STATE);
+                return Err(if st == nv_rs_core::rmapi::status::BUSY_RETRY {
+                    ST_BUSY_RETRY
+                } else {
+                    ST_INVALID_STATE
+                });
             }
             crate::ga10x_events::arm(g);
             *signaled = true;
@@ -4004,7 +4039,9 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
             Ok(true) => {
                 let _ = mm_pop(idx);
             }
-            Ok(false) => {
+            Ok(false) | Err(ST_BUSY_RETRY) => {
+                // Unsatisfied SEMAPHORE_WAIT or transient pending-DMA-unmap BUSY_RETRY:
+                // keep the operation queued for retry without latching a terminal failure.
                 break;
             }
             Err(st) => {
@@ -4121,6 +4158,16 @@ fn handle_mem_mapper_ctrl(
                 // completion without blocking `nv_rs_rmapi_lock` (matches 580.196.07).
                 if !mm_push(idx, op) {
                     ret_st = ST_NO_MEMORY;
+                    break;
+                }
+                queueing = true;
+                processed += 1;
+            }
+            Err(ST_BUSY_RETRY) => {
+                // Transient pending-DMA-unmap refusal: queue this and subsequent ops for
+                // async retry when space permits, or propagate `ST_BUSY_RETRY` if full.
+                if !mm_push(idx, op) {
+                    ret_st = ST_BUSY_RETRY;
                     break;
                 }
                 queueing = true;
@@ -6201,7 +6248,13 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
             return 0;
         }
         let node = &mut *(node as *mut Node);
-        let _ = poll_semsurf_waiters_and_queue(node, Some(gpu));
+        let (_, still_waiting) = poll_semsurf_waiters_and_queue(node, Some(gpu));
+        if still_waiting {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_engine_events_later();
+            }
+            nv_rs_rmapi_engine_events_later();
+        }
         let events = &node.classes.events;
         let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {

@@ -2757,6 +2757,18 @@ mod tests {
         assert_eq!(rem_a.dm_ptr, 0xa1);
         assert!(!rem_a.needs_sync);
         assert!(!DmaMapLedger::has_any_needs_sync(&slots));
+
+        // Exercise `pop_for_alloc_record` on a sync-required record and verify it preserves
+        // `needs_sync == true` while clearing `has_any_needs_sync`.
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_b, 3, 0xd3, 0xb4, true),
+            Ok(())
+        );
+        assert!(DmaMapLedger::has_any_needs_sync(&slots));
+        let rem_b_sync = DmaMapLedger::pop_for_alloc_record(&mut slots, alloc_b).unwrap();
+        assert_eq!(rem_b_sync.dm_ptr, 0xb4);
+        assert!(rem_b_sync.needs_sync);
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
     }
 }
 

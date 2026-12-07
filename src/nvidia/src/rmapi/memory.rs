@@ -2233,14 +2233,21 @@ pub trait OsMemory {
     /// Validates atomic CAS support on `[offset, offset + len)` of `pages` and pins the
     /// allocation against later bounced / non-coherent DMA mappings until a matching
     /// [`Self::unpin_atomic_backing`] call.
+    ///
+    /// Defaults to `Err(status::NOT_SUPPORTED)` so providers overriding
+    /// [`Self::check_atomic_backing`] do not silently report a successful pin without blocking
+    /// later incompatible DMA mappings. Providers with immutable backing may explicitly implement
+    /// pinning by delegating to `check_atomic_backing`; providers with mutable DMA admission
+    /// state (such as `KernelOs`) must implement matching `pin_atomic_backing` and
+    /// `unpin_atomic_backing` methods.
     fn pin_atomic_backing(
         &mut self,
-        gpu: u32,
-        pages: OsToken,
-        offset: u64,
-        len: u64,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
     ) -> Result<(), NvStatus> {
-        self.check_atomic_backing(gpu, pages, offset, len)
+        Err(status::NOT_SUPPORTED)
     }
     /// Releases one atomic-CAS pin acquired via [`Self::pin_atomic_backing`].
     fn unpin_atomic_backing(&mut self, _gpu: u32, _pages: OsToken) {}
@@ -2307,38 +2314,25 @@ pub trait OsMemory {
     /// Reads an 8-byte little-endian value from an 8-byte aligned `offset` of `pages` using a
     /// single aligned volatile 64-bit load, preserving exact [`NvStatus`] error reporting (such as
     /// `NO_MEMORY` on lazy `vmap` failure, `BUSY_RETRY`, `INVALID_ARGUMENT`, `OBJECT_NOT_FOUND`).
+    /// Providers must implement this method explicitly; the default returns `Err(status::NOT_SUPPORTED)`.
     fn kernel_read_u64_status(
         &mut self,
         _gpu: u32,
-        pages: OsToken,
-        offset: u64,
+        _pages: OsToken,
+        _offset: u64,
     ) -> Result<u64, NvStatus> {
-        if (offset & 7) != 0 {
-            return Err(status::INVALID_ARGUMENT);
-        }
-        self.kernel_read_u64(pages, offset)
-            .ok_or(status::NOT_SUPPORTED)
+        Err(status::NOT_SUPPORTED)
     }
     /// Reads a 4-byte little-endian value from a 4-byte aligned `offset` of `pages` using a
     /// single aligned volatile 32-bit load, preserving exact [`NvStatus`] error reporting.
+    /// Providers must implement this method explicitly; the default returns `Err(status::NOT_SUPPORTED)`.
     fn kernel_read_u32_status(
         &mut self,
         _gpu: u32,
-        pages: OsToken,
-        offset: u64,
+        _pages: OsToken,
+        _offset: u64,
     ) -> Result<u32, NvStatus> {
-        if (offset & 3) != 0 {
-            return Err(status::INVALID_ARGUMENT);
-        }
-        self.kernel_read_u64(pages, offset & !7)
-            .map(|v| {
-                if (offset & 4) == 0 {
-                    v as u32
-                } else {
-                    (v >> 32) as u32
-                }
-            })
-            .ok_or(status::NOT_SUPPORTED)
+        Err(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
     fn kernel_map_register(

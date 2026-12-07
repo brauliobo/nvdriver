@@ -5315,14 +5315,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     /// Reads slot `index` of `rec` using the exact 580.178.04 `_semsurfGetValue` (`0x269700`)
     /// algorithm: 64-bit load in 64-bit mode (`is_64bit || no maxSubmitted`), or 32-bit semaphore
-    /// combined with 64-bit `maxSubmitted` at `+0x18` in 32-bit mode.
+    /// combined with 64-bit `maxSubmitted` at `+0x18` in 32-bit mode. Preserves `BUSY_RETRY` on
+    /// transient pending-DMA-unmap refusal and maps invalid backing/other read failures to
+    /// `INVALID_STATE`.
     #[inline(never)]
     pub fn read_semsurf_value(
         &self,
         rec: &SemSurfEntry,
         index: u64,
-        os: &dyn OsMemory,
-    ) -> Option<u64> {
+        os: &mut dyn OsMemory,
+    ) -> Result<u64, NvStatus> {
         Self::read_semsurf_value_in(&self.memory, rec, index, os)
     }
 
@@ -5331,45 +5333,69 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         memory: &memory::Table<A>,
         rec: &SemSurfEntry,
         index: u64,
-        os: &dyn OsMemory,
-    ) -> Option<u64> {
-        let off = index.checked_mul(SEMSURF_STRIDE)?;
-        let sem_mem = memory.find(0, rec.sem_pin)?;
+        os: &mut dyn OsMemory,
+    ) -> Result<u64, NvStatus> {
+        let map_read_err = |st: NvStatus| {
+            if st == status::BUSY_RETRY {
+                status::BUSY_RETRY
+            } else {
+                status::INVALID_STATE
+            }
+        };
+        let off = index
+            .checked_mul(SEMSURF_STRIDE)
+            .ok_or(status::INVALID_STATE)?;
+        let sem_mem = memory.find(0, rec.sem_pin).ok_or(status::INVALID_STATE)?;
         let memory::Backing::System {
             pages: sem_pages, ..
         } = sem_mem.backing
         else {
-            return None;
+            return Err(status::INVALID_STATE);
         };
-        if off.checked_add(SEMSURF_STRIDE)? > sem_mem.size {
-            return None;
+        if off
+            .checked_add(SEMSURF_STRIDE)
+            .is_none_or(|end| end > sem_mem.size)
+        {
+            return Err(status::INVALID_STATE);
         }
         if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
-            return os.kernel_read_u64(sem_pages, off);
+            return os
+                .kernel_read_u64_status(sem_mem.gpu, sem_pages, off)
+                .map_err(map_read_err);
         }
-        let sem32 = os.kernel_read_u64(sem_pages, off)? & 0xffff_ffff;
-        let max_pages = if rec.same_as_sem {
-            sem_pages
+        let sem32 = u64::from(
+            os.kernel_read_u32_status(sem_mem.gpu, sem_pages, off)
+                .map_err(map_read_err)?,
+        );
+        let (max_gpu, max_pages) = if rec.same_as_sem {
+            (sem_mem.gpu, sem_pages)
         } else {
-            let max_mem = memory.find(0, rec.max_pin)?;
+            let max_mem = memory.find(0, rec.max_pin).ok_or(status::INVALID_STATE)?;
             let memory::Backing::System { pages, .. } = max_mem.backing else {
-                return None;
+                return Err(status::INVALID_STATE);
             };
-            if off.checked_add(SEMSURF_STRIDE)? > max_mem.size {
-                return None;
+            if off
+                .checked_add(SEMSURF_STRIDE)
+                .is_none_or(|end| end > max_mem.size)
+            {
+                return Err(status::INVALID_STATE);
             }
-            pages
+            (max_mem.gpu, pages)
         };
-        let mut max_sub = os.kernel_read_u64(max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)?;
+        let mut max_sub = os
+            .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
+            .map_err(map_read_err)?;
         if (max_sub & 0xffff_ffff) < sem32 {
             max_sub = max_sub.wrapping_sub(0x1_0000_0000);
         }
-        Some((max_sub & 0xffff_ffff_0000_0000) | sem32)
+        Ok((max_sub & 0xffff_ffff_0000_0000) | sem32)
     }
 
     /// Writes `val` to slot `index` of `rec` using the exact 580.178.04 `_semsurfSetValue`
     /// (`0x2697e0`) algorithm: 64-bit store in 64-bit mode, or updating `maxSubmitted` at `+0x18`
     /// (`if val > max_sub`) before writing the 32-bit payload at `+0x00` in 32-bit mode.
+    /// Preserves `BUSY_RETRY` on transient pending-DMA-unmap refusal and maps invalid backing or
+    /// permanent I/O errors to `INVALID_STATE`.
     #[inline(never)]
     pub fn write_semsurf_value(
         &self,
@@ -5377,7 +5403,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         val: u64,
         os: &mut dyn OsMemory,
-    ) -> bool {
+    ) -> Result<(), NvStatus> {
         Self::write_semsurf_value_in(&self.memory, rec, index, val, os)
     }
 
@@ -5388,60 +5414,70 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         val: u64,
         os: &mut dyn OsMemory,
-    ) -> bool {
-        let Some(off) = index.checked_mul(SEMSURF_STRIDE) else {
-            return false;
+    ) -> Result<(), NvStatus> {
+        let map_err = |st: NvStatus| {
+            if st == status::BUSY_RETRY {
+                status::BUSY_RETRY
+            } else {
+                status::INVALID_STATE
+            }
         };
-        let Some(sem_mem) = memory.find(0, rec.sem_pin) else {
-            return false;
-        };
+        let off = index
+            .checked_mul(SEMSURF_STRIDE)
+            .ok_or(status::INVALID_STATE)?;
+        let sem_mem = memory.find(0, rec.sem_pin).ok_or(status::INVALID_STATE)?;
         let memory::Backing::System {
             pages: sem_pages, ..
         } = sem_mem.backing
         else {
-            return false;
+            return Err(status::INVALID_STATE);
         };
         if off
             .checked_add(SEMSURF_STRIDE)
             .is_none_or(|end| end > sem_mem.size)
         {
-            return false;
+            return Err(status::INVALID_STATE);
         }
         if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
-            return os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes()) == status::OK;
+            let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes());
+            return if st == status::OK {
+                Ok(())
+            } else {
+                Err(map_err(st))
+            };
         }
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
         } else {
-            let Some(max_mem) = memory.find(0, rec.max_pin) else {
-                return false;
-            };
+            let max_mem = memory.find(0, rec.max_pin).ok_or(status::INVALID_STATE)?;
             let memory::Backing::System { pages, .. } = max_mem.backing else {
-                return false;
+                return Err(status::INVALID_STATE);
             };
             if off
                 .checked_add(SEMSURF_STRIDE)
                 .is_none_or(|end| end > max_mem.size)
             {
-                return false;
+                return Err(status::INVALID_STATE);
             }
             (max_mem.gpu, pages)
         };
-        let Some(max_sub) = os.kernel_read_u64(max_pages, off + SEMSURF_MAX_SUBMITTED_OFF) else {
-            return false;
-        };
+        let max_sub = os
+            .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
+            .map_err(map_err)?;
         let updated_max = val > max_sub;
-        if updated_max
-            && os.kernel_write(
+        if updated_max {
+            let st = os.kernel_write(
                 max_gpu,
                 max_pages,
                 off + SEMSURF_MAX_SUBMITTED_OFF,
                 &val.to_le_bytes(),
-            ) != status::OK
-        {
-            return false;
+            );
+            if st != status::OK {
+                return Err(map_err(st));
+            }
         }
-        if os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes()) != status::OK {
+        let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes());
+        if st != status::OK {
             if updated_max {
                 let _ = os.kernel_write(
                     max_gpu,
@@ -5450,9 +5486,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     &max_sub.to_le_bytes(),
                 );
             }
-            return false;
+            return Err(map_err(st));
         }
-        true
+        Ok(())
     }
 
     /// Updates `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to the minimum pending `wait_val`
@@ -5522,7 +5558,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
             return;
         }
-        let cur_thresh = os.kernel_read_u64(sem_pages, off).unwrap_or(u64::MAX);
+        let cur_thresh = os
+            .kernel_read_u64_status(sem_mem.gpu, sem_pages, off)
+            .unwrap_or(u64::MAX);
         if wait_val < cur_thresh {
             let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &wait_val.to_le_bytes());
         }
@@ -5533,7 +5571,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
     /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
     /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
-    /// same slot.
+    /// same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
+    /// subsequent retry pass.
     #[inline(never)]
     pub fn poll_semsurf_waiters(
         &mut self,
@@ -5568,7 +5607,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     *slot = None;
                     continue;
                 };
-                let Some(cur) = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os) else {
+                let Ok(cur) = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os) else {
                     continue;
                 };
                 if cur < w.wait_val {
@@ -5581,7 +5620,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     break;
                 }
                 if w.new_val != 0 && w.new_val > cur {
-                    if !Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os) {
+                    if Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os)
+                        .is_err()
+                    {
                         continue;
                     }
                     wrote_new = true;

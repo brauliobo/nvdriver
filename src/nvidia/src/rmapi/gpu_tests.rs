@@ -6699,6 +6699,36 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 None
             }
         }
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.sem_buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             let off = offset as usize;
             if off + bytes.len() <= self.sem_buf.len() {
@@ -7600,6 +7630,36 @@ fn semsurf_32bit_max_submitted_stride() {
                 self.buf.get(off..off + 8)?.try_into().ok()?,
             ))
         }
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             let off = offset as usize;
             if off + bytes.len() <= self.buf.len() {
@@ -7785,6 +7845,336 @@ fn semsurf_32bit_max_submitted_stride() {
         0xdead_beef
     );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0009));
+}
+
+#[test]
+fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::gpu::FiredSemWaiter;
+    use crate::rmapi::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    // Default `OsMemory` pinning and status-preserving read hooks must fail closed with
+    // `NOT_SUPPORTED` instead of delegating to unchecked/wider legacy paths.
+    let mut no_os = NoOs;
+    assert_eq!(
+        no_os.pin_atomic_backing(0, 1, 0, 8),
+        Err(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        no_os.kernel_read_u64_status(0, 1, 0),
+        Err(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        no_os.kernel_read_u32_status(0, 1, 4),
+        Err(status::NOT_SUPPORTED)
+    );
+
+    struct BusyOs {
+        next_tok: u64,
+        buf: [u8; 4096],
+        busy_read: bool,
+        busy_write: bool,
+    }
+    impl OsMemory for BusyOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            self.next_tok += 1;
+            Ok(self.next_tok)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u64, NvStatus> {
+            if self.busy_read {
+                return Err(status::BUSY_RETRY);
+            }
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+        ) -> Result<u32, NvStatus> {
+            if self.busy_read {
+                return Err(status::BUSY_RETRY);
+            }
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let off = offset as usize;
+            self.buf
+                .get(off..off + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(status::INVALID_ARGUMENT)
+        }
+        fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            if self.busy_write {
+                return status::BUSY_RETRY;
+            }
+            let off = offset as usize;
+            if off + bytes.len() <= self.buf.len() {
+                self.buf[off..off + bytes.len()].copy_from_slice(bytes);
+                status::OK
+            } else {
+                status::INVALID_ARGUMENT
+            }
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = BusyOs {
+        next_tok: 0,
+        buf: [0u8; 4096],
+        busy_read: false,
+        busy_write: false,
+    };
+    let mut engine = NoEngine;
+    let mut writes = UserWrites::default();
+    let user = caller(11, true, 1);
+    let client = root(&mut node, &user);
+    let exec = |n: &mut Node,
+                o: &mut BusyOs,
+                e: &mut NoEngine,
+                esc: u32,
+                top: &mut [u8],
+                p: &mut [u8],
+                w: &mut UserWrites| {
+        let call = Call {
+            caller: user,
+            escape: esc,
+            control_node: true,
+        };
+        assert_eq!(n.execute_full(o, e, &call, top, p, &mut [], w), 0);
+    };
+    let mut dev_p = device_block(client);
+    let mut top = [0u8; 48];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    top[24..28].copy_from_slice(&(dev_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut dev_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut sub_p = [0u8; 4];
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    top[24..28].copy_from_slice(&4u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut sub_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut mem_p = [0u8; crate::rmapi::memory::PARAMS];
+    mem_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+    mem_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+    mem_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+    top[12..16].copy_from_slice(&crate::rmapi::memory::CLASS_SYSTEM.to_le_bytes());
+    top[24..28].copy_from_slice(&(mem_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut mem_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    // 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted).
+    let mut ss_p = [0u8; 16];
+    ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
+    ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    top[4..8].copy_from_slice(&0x102u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x104u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_SEMAPHORE_SURFACE.to_le_bytes());
+    top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut ss_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    let rec = node
+        .classes
+        .find_semsurf(node.classes.find(client, 0x104).unwrap().instance)
+        .unwrap();
+
+    // Register a waiter for value 5 before inducing BUSY_RETRY.
+    let mut ctop = [0u8; 32];
+    ctop[0..4].copy_from_slice(&client.to_le_bytes());
+    ctop[4..8].copy_from_slice(&0x104u32.to_le_bytes());
+    ctop[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    ctop[16..24].copy_from_slice(&1u64.to_le_bytes());
+    ctop[24..28].copy_from_slice(&32u32.to_le_bytes());
+    let mut rwp = [0u8; 32];
+    rwp[8..16].copy_from_slice(&5u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_CONTROL,
+        &mut ctop,
+        &mut rwp,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
+    assert!(node.classes.has_semsurf_waiters());
+
+    // Busy read on 32-bit `maxSubmitted` preserves `BUSY_RETRY` in `write_semsurf_value`,
+    // `read_semsurf_value`, and RM control `0x00da_0004` (not flattened to `INVALID_STATE`).
+    os.busy_read = true;
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
+        Err(status::BUSY_RETRY)
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Err(status::BUSY_RETRY)
+    );
+    ctop[8..12].copy_from_slice(&0x00da_0004u32.to_le_bytes());
+    ctop[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let mut svp = [0u8; 16];
+    svp[8..16].copy_from_slice(&5u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_CONTROL,
+        &mut ctop,
+        &mut svp,
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(ctop[28..32].try_into().unwrap()),
+        status::BUSY_RETRY.0
+    );
+    // Polling waiters during `BUSY_RETRY` keeps the waiter pending without dropping it.
+    let mut fired = [FiredSemWaiter::default(); 4];
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        0
+    );
+    assert!(node.classes.has_semsurf_waiters());
+
+    // Busy write also preserves `BUSY_RETRY`.
+    os.busy_read = false;
+    os.busy_write = true;
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
+        Err(status::BUSY_RETRY)
+    );
+
+    // Invalid slot / unsupported provider still reports `INVALID_STATE`.
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 9999, 5, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut no_os),
+        Err(status::INVALID_STATE)
+    );
+
+    // Once `BUSY_RETRY` clears, signaling and polling complete the pending waiter cleanly.
+    os.busy_write = false;
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
+        Ok(())
+    );
+    assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
+    let _ = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
+    assert!(!node.classes.has_semsurf_waiters());
 }
 
 #[test]
