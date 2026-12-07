@@ -571,6 +571,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let iface = iface_mut();
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
+        if user_vas.is_none() {
+            if num_entries == 0 || (phys_address & 0xfff) != 0 {
+                return NvStatus::INVALID_ARGUMENT.0;
+            }
+            if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
+                if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
+                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                    let n = iface.collect_vas_channel_insts(va_space, scratch);
+                    let st = crate::rmapi_node::uvm_hw_set_page_directory(
+                        gpu_id,
+                        old_pde3,
+                        phys_address,
+                        vidmem_aperture,
+                        &scratch[..n],
+                    );
+                    if st != nv_rs_core::rmapi::status::OK {
+                        return st.0;
+                    }
+                }
+            }
+        }
         match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
         {
             Ok(addr) => {
@@ -592,23 +613,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
-                    if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
-                        let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                        let n = iface.collect_vas_channel_insts(va_space, scratch);
-                        let st = crate::rmapi_node::uvm_hw_set_page_directory(
-                            gpu_id,
-                            old_pde3,
-                            phys_address,
-                            vidmem_aperture,
-                            &scratch[..n],
-                        );
-                        if st != nv_rs_core::rmapi::status::OK {
-                            let _ = iface.unset_page_directory(va_space);
-                            return st.0;
-                        }
-                        if vidmem_aperture {
-                            iface.set_vas_hw_pde3(va_space, phys_address);
-                        }
+                    if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 && vidmem_aperture {
+                        iface.set_vas_hw_pde3(va_space, phys_address);
                     }
                 }
                 *dma_addr_out = addr;
