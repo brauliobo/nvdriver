@@ -706,6 +706,8 @@ pub struct LiveEngine {
     /// `deactivate()` confirms a checked bus flush + full (`ALL_VA | ALL_PDB`) TLB invalidation.
     pub pending_unmap_invalidation: bool,
     pub pending_unmap_invalidation_pdb: u64,
+    pending_unmap_invalidation_pdbs: KernelVec<u64>,
+    pending_unmap_invalidation_overflow: bool,
     failed_pte_restores: KernelVec<FailedPteRestore>,
     unresolved_pd_migrations: KernelVec<UnresolvedPdMigration>,
     /// True when `deactivate()` could not drain `unresolved_pt_detaches` (or left an active
@@ -797,6 +799,8 @@ impl LiveEngine {
             prepared_map_links: KernelVec::new(),
             pending_unmap_invalidation: false,
             pending_unmap_invalidation_pdb: 0,
+            pending_unmap_invalidation_pdbs: KernelVec::new(),
+            pending_unmap_invalidation_overflow: false,
             failed_pte_restores: KernelVec::new(),
             unresolved_pd_migrations: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
@@ -853,6 +857,8 @@ impl LiveEngine {
         self.prepared_map_pdb = 0;
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
+        self.pending_unmap_invalidation_pdbs.clear_and_free();
+        self.pending_unmap_invalidation_overflow = false;
         self.failed_pte_restores.clear_and_free();
         self.unresolved_pd_migrations.clear_and_free();
     }
@@ -2413,8 +2419,7 @@ impl LiveEngine {
             // Keep failed rollback invalidation as persistent teardown debt even when no
             // new intermediate tables were allocated, so `deactivate()` retries it and fails
             // closed if it cannot confirm invalidation.
-            self.pending_unmap_invalidation = true;
-            self.pending_unmap_invalidation_pdb = pde3;
+            self.record_pending_unmap_invalidation(pde3);
         } else {
             // Bus flush + ALL_VA | ALL_PDB TLB invalidation succeeded: clear prior invalidation
             // debt without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
@@ -2802,10 +2807,30 @@ impl LiveEngine {
     ///    that table, keeping records whose parent clear is unconfirmed (`!parent_cleared`) or
     ///    whose free-pool return fails under memory pressure.
     /// Returns the number of quarantined leaves promoted from `sparse_adopt_pending`.
+    fn record_pending_unmap_invalidation(&mut self, pde3: u64) {
+        self.pending_unmap_invalidation = true;
+        self.pending_unmap_invalidation_pdb = pde3;
+        if pde3 != 0 && !self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3) {
+            if self.pending_unmap_invalidation_pdbs.push(pde3).is_none() {
+                self.pending_unmap_invalidation_overflow = true;
+            }
+        }
+    }
+
+    fn has_pending_unmap_invalidation_for(&self, pde3: u64) -> bool {
+        self.pending_unmap_invalidation
+            && pde3 != 0
+            && (self.pending_unmap_invalidation_overflow
+                || self.pending_unmap_invalidation_pdb == pde3
+                || self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3))
+    }
+
     #[inline(never)]
     fn on_full_invalidation_confirmed(&mut self) -> usize {
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
+        self.pending_unmap_invalidation_pdbs.clear_len();
+        self.pending_unmap_invalidation_overflow = false;
         // Any abandoned PD migration already had all its VA-space channels retired; a confirmed
         // checked bus flush + `ALL_VA | ALL_PDB` TLB invalidation retires it cleanly.
         self.unresolved_pd_migrations
@@ -2981,8 +3006,7 @@ impl LiveEngine {
                     if flush_ok {
                         self.on_full_invalidation_confirmed();
                     } else if mutated_pte {
-                        self.pending_unmap_invalidation = true;
-                        self.pending_unmap_invalidation_pdb = pde3;
+                        self.record_pending_unmap_invalidation(pde3);
                     }
                     return st;
                 }
@@ -3012,8 +3036,7 @@ impl LiveEngine {
                             if flush_ok {
                                 self.on_full_invalidation_confirmed();
                             } else if mutated_pte {
-                                self.pending_unmap_invalidation = true;
-                                self.pending_unmap_invalidation_pdb = pde3;
+                                self.record_pending_unmap_invalidation(pde3);
                             }
                             return st;
                         }
@@ -3038,15 +3061,13 @@ impl LiveEngine {
         }
         if let Err(st) = self.flush_bus_checked() {
             if mutated_pte {
-                self.pending_unmap_invalidation = true;
-                self.pending_unmap_invalidation_pdb = pde3;
+                self.record_pending_unmap_invalidation(pde3);
             }
             return st;
         }
         if let Err(st) = self.flush_tlb_checked(pde3) {
             if mutated_pte {
-                self.pending_unmap_invalidation = true;
-                self.pending_unmap_invalidation_pdb = pde3;
+                self.record_pending_unmap_invalidation(pde3);
             }
             return st;
         }
@@ -3949,40 +3970,56 @@ impl LiveEngine {
         });
     }
 
-    /// Retries bus and TLB invalidation for all abandoned unresolved PD migration records whose
-    /// VA-space channels are already retired. Retires them only after all flushes succeed.
+    /// Retries bus and `ALL_VA | ALL_PDB` TLB invalidation for abandoned unresolved PD migration
+    /// records whose VA-space channels are already retired. Retires them after one confirmed bus
+    /// flush and one checked full invalidation succeed.
     #[inline(never)]
     fn retry_abandoned_pd_migrations(&mut self) -> NvStatus {
-        if !self
+        let Some(pdb) = self
             .unresolved_pd_migrations
             .as_slice()
             .iter()
-            .any(|m| m.abandoned)
-        {
+            .find(|m| m.abandoned)
+            .map(|m| m.old_pde3)
+        else {
             return status::OK;
-        }
+        };
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
         if let Err(st) = self.flush_bus_checked() {
             return st;
         }
-        for i in 0..self.unresolved_pd_migrations.len() {
-            let m = self.unresolved_pd_migrations.as_slice()[i];
-            if !m.abandoned {
-                continue;
-            }
-            if let Err(st) = self.flush_tlb_checked(m.old_pde3) {
-                return st;
-            }
-            if m.vidmem {
-                if let Err(st) = self.flush_tlb_checked(m.new_pde3) {
-                    return st;
-                }
-            }
+        if let Err(st) = self.flush_tlb_checked(pdb) {
+            return st;
         }
-        self.unresolved_pd_migrations
-            .retain_unordered(|m| !m.abandoned);
+        let _ = self.on_full_invalidation_confirmed();
+        status::OK
+    }
+
+    /// Retires all remaining unresolved PD migration records during `deactivate()` once every
+    /// runlist, scheduler, and GR context has been confirmed stopped and idle, using a single
+    /// checked bus flush + `ALL_VA | ALL_PDB` TLB invalidation before the PCI lease is dropped.
+    #[inline(never)]
+    fn retire_pd_migrations_for_quiesced_teardown(&mut self) -> NvStatus {
+        let Some(pdb) = self
+            .unresolved_pd_migrations
+            .as_slice()
+            .first()
+            .map(|m| m.old_pde3)
+        else {
+            return status::OK;
+        };
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            return st;
+        }
+        if let Err(st) = self.flush_tlb_checked(pdb) {
+            return st;
+        }
+        self.unresolved_pd_migrations.clear_len();
         let _ = self.on_full_invalidation_confirmed();
         status::OK
     }
@@ -5571,7 +5608,11 @@ impl LiveEngine {
             }
         }
         if self.active && !self.pci.is_null() {
-            let _ = self.retry_abandoned_pd_migrations();
+            if runlist_clean && scheduler_clean && gr_idle_clean {
+                let _ = self.retire_pd_migrations_for_quiesced_teardown();
+            } else {
+                let _ = self.retry_abandoned_pd_migrations();
+            }
         }
         if self.active && !self.pci.is_null() && !self.unresolved_pt_detaches.is_empty() {
             let mut pdbs = AutoKernelVec::<u64>::new();
@@ -8078,7 +8119,8 @@ impl LiveEnginePool {
                     || e.failed_pte_restores
                         .as_slice()
                         .iter()
-                        .any(|r| r.pdb == old_pde3))
+                        .any(|r| r.pdb == old_pde3)
+                    || e.has_pending_unmap_invalidation_for(old_pde3))
             {
                 has_matching_recovery = true;
             }
@@ -14161,29 +14203,63 @@ mod tests {
         );
         assert_eq!(eng2.unresolved_pd_migrations.len(), 1);
         assert!(eng2.unresolved_pd_migrations.as_slice()[0].abandoned);
-        // Once MMIO recovers, `deactivate_gpu` retries the abandoned record automatically without
-        // needing another call from the void UVM destroy caller.
-        mock.with(|m| m.fail_tlb_flush = false);
+        // Once MMIO recovers for a single checked full invalidation (`fail_tlb_after` allows
+        // exactly 1 TLB flush), `deactivate_gpu` retires the abandoned record cleanly.
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.fail_tlb_after = Some(m.tlb_flushes + 1);
+        });
         assert!(pool2.deactivate_gpu(10));
         assert!(!pool2.has_retained_recovery(10));
         assert!(pool2.engines[0].unresolved_pd_migrations.is_empty());
+        mock.with(|m| m.fail_tlb_after = None);
 
-        // Re-create unconfirmed debt and verify `shutdown_quiesced()` preserves it, while
-        // inactive-engine VAS recovery check refuses `VAS_2` without blocking `VAS_UNRELATED`.
+        // 6. Non-abandoned migration on a channel-free VA space: when hardware is quiesced and
+        //    MMIO has recovered, `deactivate_gpu` retires it before releasing the PCI lease.
         let eng2 = &mut pool2.engines[0];
         eng2.active = true;
         eng2.gpu_id = 10;
         eng2.pci = mock.pci();
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
+            eng2.uvm_set_page_directory(VAS_2, old2, new2, true, &[]),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng2.unresolved_pd_migrations.len(), 1);
+        assert!(!eng2.unresolved_pd_migrations.as_slice()[0].abandoned);
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert!(pool2.deactivate_gpu(10));
+        assert!(!pool2.has_retained_recovery(10));
+        assert!(pool2.engines[0].unresolved_pd_migrations.is_empty());
+
+        // 7. When TLB invalidation STILL fails at `shutdown_quiesced()`, recovery debt is preserved
+        //    (including multiple PDBs with pending unmap invalidation), and inactive-engine VAS
+        //    recovery check refuses each affected PDB without blocking unrelated VA spaces.
+        let eng2 = &mut pool2.engines[0];
+        eng2.active = true;
+        eng2.gpu_id = 10;
+        eng2.pci = mock.pci();
+        let pdb_a = 0x2000_0000u64;
+        let pdb_b = 0x2000_1000u64;
+        let pdb_unrelated = 0x2000_2000u64;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_eq!(
             eng2.uvm_set_page_directory(VAS_2, old2, new2, true, &[inst2]),
             status::INVALID_STATE
         );
-        mock.with(|m| m.fail_tlb_flush = false);
+        eng2.record_pending_unmap_invalidation(pdb_a);
+        eng2.record_pending_unmap_invalidation(pdb_b);
         pool2.shutdown_quiesced();
+        mock.with(|m| m.fail_tlb_flush = false);
         assert!(pool2.has_retained_recovery(10));
         assert_eq!(pool2.engines[0].unresolved_pd_migrations.len(), 1);
-        assert!(!pool2.mark_inactive_abandoned_and_check_recovery_for_vas(10, VAS_UNRELATED, 0));
+        assert!(!pool2.mark_inactive_abandoned_and_check_recovery_for_vas(
+            10,
+            VAS_UNRELATED,
+            pdb_unrelated
+        ));
+        assert!(pool2.mark_inactive_abandoned_and_check_recovery_for_vas(10, VAS_UNRELATED, pdb_a));
+        assert!(pool2.mark_inactive_abandoned_and_check_recovery_for_vas(10, VAS_UNRELATED, pdb_b));
         assert!(pool2.mark_inactive_abandoned_and_check_recovery_for_vas(10, VAS_2, old2));
         assert!(pool2.engines[0].unresolved_pd_migrations.as_slice()[0].abandoned);
         pool2.engines[0].clear_and_free();
@@ -14235,11 +14311,14 @@ mod tests {
             let ch = reg.channel_allocate(tsg, ch_params).unwrap();
             reg.channel_set_hw(ch, 1, 0, 1, inst, 0x2000).unwrap();
         }
-        // Exercise the production `UVM_INST_SCRATCH` collector directly so shrinking its capacity
-        // below 40 fails this test.
-        let collected = unsafe {
-            crate::uvm_interface_ffi::collect_vas_channel_insts_into_scratch(&reg, vas)
-        };
+        // Exercise the production `UVM_INST_SCRATCH_LEN` collector directly so shrinking its
+        // capacity below 40 fails this test.
+        let mut scratch = [0u64; crate::uvm_interface_ffi::UVM_INST_SCRATCH_LEN];
+        let collected = crate::uvm_interface_ffi::collect_vas_channel_insts_into_scratch(
+            &reg,
+            vas,
+            &mut scratch,
+        );
         assert_eq!(collected.len(), COUNT);
 
         assert_eq!(

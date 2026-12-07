@@ -2464,6 +2464,7 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     entries: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
@@ -2487,6 +2488,7 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
@@ -2509,6 +2511,7 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => eng.uvm_finish_unbind_ce_channel(hw_chid),
             None => nv_rs_core::rmapi::status::INVALID_STATE,

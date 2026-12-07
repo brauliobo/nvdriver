@@ -32,27 +32,23 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
+pub(crate) const UVM_INST_SCRATCH_LEN: usize =
+    nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
 static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
-static mut UVM_INST_SCRATCH: [u64; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS] =
-    [0; nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS];
+static mut UVM_INST_SCRATCH: [u64; UVM_INST_SCRATCH_LEN] = [0; UVM_INST_SCRATCH_LEN];
 static mut UVM_VAS_SCRATCH: [(u32, u64, u64); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES] =
     [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES];
 
 /// Collects all hardware channel instance-block physical addresses belonging to `va_space` into
-/// the production `UVM_INST_SCRATCH` buffer (sized to `MAX_UVM_CHANNELS`).
-///
-/// # Safety
-/// Caller must hold `nv_rs_rm_api_lock` (or run single-threaded in unit tests).
-pub(crate) unsafe fn collect_vas_channel_insts_into_scratch(
+/// `scratch`, returning a slice tied to the lifetime of that mutable borrow.
+pub(crate) fn collect_vas_channel_insts_into_scratch<'a>(
     iface: &UvmInterfaceRegistry,
     va_space: u64,
-) -> &'static [u64] {
-    unsafe {
-        let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-        let n = iface.collect_vas_channel_insts(va_space, scratch);
-        &scratch[..n]
-    }
+    scratch: &'a mut [u64; UVM_INST_SCRATCH_LEN],
+) -> &'a [u64] {
+    let n = iface.collect_vas_channel_insts(va_space, scratch);
+    &scratch[..n]
 }
 
 struct LockGuard;
@@ -633,7 +629,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             }
             if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
                 if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
-                    let insts = collect_vas_channel_insts_into_scratch(iface, va_space);
+                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                    let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
                     let st = crate::rmapi_node::uvm_hw_set_page_directory(
                         gpu_id,
                         va_space,
