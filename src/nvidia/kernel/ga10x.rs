@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_runtime_park(pci: *mut c_void);
     fn nv_rs_is_runtime_kthread() -> bool;
@@ -1573,7 +1574,77 @@ pub(crate) fn has_dma_quarantined_slot_for(gpu_id: u32) -> bool {
     slot_slice_has_dma_quarantined_gpu(&SLOTS, gpu_id)
 }
 
-fn mark_slots_suspend_teardown_skipped(slots: &[Slot], gpu_id: u32) {
+fn slot_slice_has_live_booting_gpu(slots: &[Slot], gpu_id: u32) -> bool {
+    let target = pack_slot_state(BOOTING, gpu_id);
+    slots
+        .iter()
+        .any(|s| s.state_gpu.load(Ordering::Acquire) == target)
+}
+
+/// Returns `true` when `gpu_id` currently owns an uncancelled `BOOTING` GA10x slot (not
+/// `BOOTING_LOST`) and is not marked suspend-lost.
+#[inline(never)]
+pub(crate) fn is_boot_slot_live(gpu_id: u32) -> bool {
+    !crate::gsp_bringup::is_gpu_suspend_lost(gpu_id)
+        && slot_slice_has_live_booting_gpu(&SLOTS, gpu_id)
+}
+
+/// Verifies that `gpu_id` still owns an uncancelled `BOOTING` slot (not `BOOTING_LOST`) and is
+/// not cancelled/revoked before enabling PCI Bus Master, and re-verifies immediately afterward
+/// so a concurrent lost-device suspend cannot let firmware launch proceed.
+///
+/// Returns `Ok(())` when Bus Master is enabled and the slot remains live `BOOTING`.
+/// Returns `Err((errno, bus_master_enabled))`:
+/// - `bus_master_enabled == false`: refused before or by `enable_bus_master` (Bus Master untouched).
+/// - `bus_master_enabled == true`: `enable_bus_master` returned `0` but cancellation raced right
+///   after; caller must record `bus_master = true` and run `fini()` before aborting firmware launch.
+fn verify_and_enable_slot_bus_master<F, G>(
+    slots: &[Slot],
+    gpu_id: u32,
+    is_cancelled: F,
+    enable_bus_master: G,
+) -> Result<(), (i32, bool)>
+where
+    F: Fn() -> bool,
+    G: FnOnce() -> i32,
+{
+    if is_cancelled() || !slot_slice_has_live_booting_gpu(slots, gpu_id) {
+        return Err((EIO, false));
+    }
+    let rc = enable_bus_master();
+    if rc != 0 {
+        return Err((rc, false));
+    }
+    if is_cancelled() || !slot_slice_has_live_booting_gpu(slots, gpu_id) {
+        return Err((EIO, true));
+    }
+    Ok(())
+}
+
+/// Production wrapper around [`verify_and_enable_slot_bus_master`] checking `SLOTS`, the
+/// persistent per-GPU suspend-lost table, and `nv_rs_pci_is_suspend_dma_revoked(pci)`.
+#[inline(never)]
+pub(crate) fn verify_and_enable_boot_bus_master(
+    pci: *mut c_void,
+    gpu_id: u32,
+    enable_bus_master: impl FnOnce() -> i32,
+) -> Result<(), (i32, bool)> {
+    verify_and_enable_slot_bus_master(
+        &SLOTS,
+        gpu_id,
+        || {
+            crate::gsp_bringup::is_gpu_suspend_lost(gpu_id)
+                || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
+        },
+        enable_bus_master,
+    )
+}
+
+fn mark_slots_suspend_teardown_skipped_with(
+    slots: &[Slot],
+    gpu_id: u32,
+    mut before_cas: impl FnMut(&Slot),
+) {
     let perm_val = pack_slot_state(QUARANTINED_PERMANENT, gpu_id);
     let booting_lost_val = pack_slot_state(BOOTING_LOST, gpu_id);
     let ending_lost_val = pack_slot_state(ENDING_LOST, gpu_id);
@@ -1594,9 +1665,7 @@ fn mark_slots_suspend_teardown_skipped(slots: &[Slot], gpu_id: u32) {
                 }
                 _ => break,
             };
-            // Publish `dma_leaked = true` before the CAS so concurrent readers that observe
-            // the permanent/lost state also observe `dma_leaked == true`.
-            s.dma_leaked.store(true, Ordering::Release);
+            before_cas(s);
             match s.state_gpu.compare_exchange(
                 cur,
                 next,
@@ -1604,6 +1673,9 @@ fn mark_slots_suspend_teardown_skipped(slots: &[Slot], gpu_id: u32) {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    // Set `dma_leaked` only after the owner-checked CAS succeeds so a failed
+                    // CAS cannot pollute a slot freed and re-claimed by another GPU.
+                    s.dma_leaked.store(true, Ordering::Release);
                     if st == ACTIVE {
                         s.pci_token.store(0, Ordering::Relaxed);
                     }
@@ -1615,6 +1687,10 @@ fn mark_slots_suspend_teardown_skipped(slots: &[Slot], gpu_id: u32) {
             }
         }
     }
+}
+
+fn mark_slots_suspend_teardown_skipped(slots: &[Slot], gpu_id: u32) {
+    mark_slots_suspend_teardown_skipped_with(slots, gpu_id, |_| {});
 }
 
 /// Permanently DMA-quarantines any occupied (`ACTIVE`, `BOOTING`, `ENDING`, or HBM-only
@@ -1930,6 +2006,11 @@ fn try_begin_active_end(slot: &Slot, gpu_id: u32, expected_gen: Option<u64>) -> 
 
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
+    if crate::gsp_bringup::is_gpu_suspend_lost(gpu_id)
+        || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
+    {
+        return Err(EIO);
+    }
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
     // Check any quarantined slot for this `gpu_id`:
     // - If DMA/falcons were not confirmed stopped (`QUARANTINED_PERMANENT`, `BOOTING_LOST`,
@@ -1993,6 +2074,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     }
     let slot_gen = alloc_slot_generation();
     slot.generation.store(slot_gen, Ordering::Relaxed);
+    if !is_boot_slot_live(gpu_id) || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) } {
+        finish_boot_failure(slot, gpu_id, pci as usize, cur_dsn, false, 0);
+        return Err(EIO);
+    }
     let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
         let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
@@ -2003,7 +2088,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));
         }
-        g.gsp = ga10x_gsp::boot(pci)
+        g.gsp = ga10x_gsp::boot(pci, gpu_id)
             .inspect_err(|_| ga10x_gsp::free(g.scratch))?
             .into_raw();
         if let Err(e) = g.boot_rm() {
@@ -2766,5 +2851,123 @@ mod tests {
         );
         assert_eq!(slots_ok[0].gpu.load(Ordering::Acquire), fake_gpu);
         assert!(!slot_slice_has_dma_quarantined_gpu(&slots_ok, GPU_A));
+    }
+
+    #[test]
+    fn mark_suspend_teardown_skipped_failed_cas_does_not_pollute_reclaimed_slot() {
+        const GPU_A: u32 = 0x0010_0000;
+        const GPU_B: u32 = 0x0011_0000;
+
+        let slots = [EMPTY];
+        slots[0].dma_leaked.store(false, Ordering::Relaxed);
+        slots[0]
+            .state_gpu
+            .store(pack_slot_state(ENDING, GPU_A), Ordering::Release);
+
+        // Simulate a concurrent teardown completing `ENDING -> SLOT_FREE` and another GPU
+        // (`GPU_B`) claiming the slot as HBM-only `QUARANTINED` (`dma_leaked == false`)
+        // right before `mark_slots_suspend_teardown_skipped_with`'s CAS executes.
+        mark_slots_suspend_teardown_skipped_with(&slots, GPU_A, |s| {
+            s.state_gpu
+                .store(pack_slot_state(QUARANTINED, GPU_B), Ordering::Release);
+            s.pending_hbm_baseline.store(0x4321, Ordering::Relaxed);
+            s.dma_leaked.store(false, Ordering::Release);
+        });
+
+        assert_eq!(
+            slots[0].state_gpu.load(Ordering::Acquire),
+            pack_slot_state(QUARANTINED, GPU_B)
+        );
+        assert!(!slots[0].dma_leaked.load(Ordering::Acquire));
+        assert!(!slot_slice_has_dma_quarantined_gpu(&slots, GPU_B));
+        assert!(!slot_slice_has_dma_quarantined_gpu(&slots, GPU_A));
+    }
+
+    #[test]
+    fn booting_slot_marked_lost_refuses_bus_master_and_firmware_launch() {
+        const GPU_A: u32 = 0x0012_0000;
+
+        // 1. Slot transitions `BOOTING -> BOOTING_LOST` before Bus Master enable:
+        //    `verify_and_enable_slot_bus_master` rejects with `Err((EIO, false))` without
+        //    invoking `enable_bus_master`.
+        let slots = [EMPTY];
+        slots[0]
+            .state_gpu
+            .store(pack_slot_state(BOOTING, GPU_A), Ordering::Release);
+        mark_slots_suspend_teardown_skipped(&slots, GPU_A);
+        let mut bm_called = false;
+        let res = verify_and_enable_slot_bus_master(
+            &slots,
+            GPU_A,
+            || false,
+            || {
+                bm_called = true;
+                0
+            },
+        );
+        assert_eq!(res, Err((EIO, false)));
+        assert!(!bm_called);
+
+        // 2. PCI Bus Master revoked (or GPU marked suspend-lost) before Bus Master enable:
+        //    refused with `Err((EIO, false))` without invoking `enable_bus_master`.
+        let slots_revoked = [EMPTY];
+        slots_revoked[0]
+            .state_gpu
+            .store(pack_slot_state(BOOTING, GPU_A), Ordering::Release);
+        bm_called = false;
+        let res_revoked = verify_and_enable_slot_bus_master(
+            &slots_revoked,
+            GPU_A,
+            || true,
+            || {
+                bm_called = true;
+                0
+            },
+        );
+        assert_eq!(res_revoked, Err((EIO, false)));
+        assert!(!bm_called);
+
+        // 3. `enable_bus_master` itself refuses (`-EIO` under `nv_rs_pci->access` mutex):
+        //    propagates `Err((EIO, false))` so firmware launch never starts and `bus_master`
+        //    stays `false`.
+        let res_bm_err =
+            verify_and_enable_slot_bus_master(&slots_revoked, GPU_A, || false, || EIO);
+        assert_eq!(res_bm_err, Err((EIO, false)));
+
+        // 4. Lost-device suspend races right after `enable_bus_master` returns `0`:
+        //    post-check catches `BOOTING_LOST` and returns `Err((EIO, true))` so caller runs
+        //    `fini()` and aborts BEFORE firmware launch.
+        let slots_race = [EMPTY];
+        slots_race[0]
+            .state_gpu
+            .store(pack_slot_state(BOOTING, GPU_A), Ordering::Release);
+        let res_race = verify_and_enable_slot_bus_master(
+            &slots_race,
+            GPU_A,
+            || false,
+            || {
+                mark_slots_suspend_teardown_skipped(&slots_race, GPU_A);
+                0
+            },
+        );
+        assert_eq!(res_race, Err((EIO, true)));
+
+        // 5. Control: uncancelled `BOOTING` slot succeeds cleanly.
+        let slots_ok = [EMPTY];
+        slots_ok[0]
+            .state_gpu
+            .store(pack_slot_state(BOOTING, GPU_A), Ordering::Release);
+        let mut ok_calls = 0u32;
+        let res_ok = verify_and_enable_slot_bus_master(
+            &slots_ok,
+            GPU_A,
+            || false,
+            || {
+                ok_calls += 1;
+                0
+            },
+        );
+        assert_eq!(res_ok, Ok(()));
+        assert_eq!(ok_calls, 1);
     }
 }

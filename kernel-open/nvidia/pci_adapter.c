@@ -144,6 +144,7 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    bool suspend_dma_revoked;
     struct nv_rs_pci *next_retained;
     bool devinit_dma_retained;
     bool devinit_dma_drained;
@@ -961,6 +962,28 @@ void nv_rs_pci_dma_release(struct nv_rs_pci *p)
     if (!WARN_ON_ONCE(!p->dma_users)) p->dma_users--;
     mutex_unlock(&p->access);
 }
+void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->suspend_dma_revoked, true);
+    if (!READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+    mutex_unlock(&p->access);
+}
+void nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->suspend_dma_revoked, false);
+    mutex_unlock(&p->access);
+}
+bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->suspend_dma_revoked);
+}
 int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
 {
     int error = 0;
@@ -968,6 +991,8 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
+    } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
+        error = -EIO;
     } else if (enable) {
         pci_set_master(p->pdev);
     } else {

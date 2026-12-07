@@ -77,6 +77,16 @@ int main(void){
  CHECK(dev_warns==1&&dev_infos==1&&p.dev.stream==((1ULL<<47)-1));
  nv_rs_pci_dma_release(lease);nv_rs_pci_dma_release(lease);
  p.pcie = true;
+ CHECK(!nv_rs_pci_is_suspend_dma_revoked(NULL));
+ nv_rs_pci_revoke_bus_master_for_suspend(NULL);
+ CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
+ CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+ nv_rs_pci_revoke_bus_master_for_suspend(lease);
+ CHECK(nv_rs_pci_is_suspend_dma_revoked(lease) && !p.master);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
+ CHECK(!nv_rs_pci_bus_master(lease, false) && !p.master);
+ nv_rs_pci_clear_suspend_dma_revoked(lease);
+ CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  CHECK(!nv_rs_pci_quiesce_dma(lease) && !p.master);
  p.command_read_error = -EIO;

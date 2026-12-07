@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -451,6 +452,7 @@ const POSTED_EVENT_RING: usize = 256;
 /// One GA10x GPU's GSP-RM: boot state, system memory, queues.
 pub(crate) struct Ga10xGsp {
     pub pci: *mut c_void,
+    pub gpu_id: u32,
     pub regs: Regs,
     /// The GSP-RM release booted: the firmware file, its `.fwversion` and the Booters (all-zero = 580.178.04).
     release: nv_rs_core::gpu::gsp_image::GspFwRelease,
@@ -523,9 +525,16 @@ pub(crate) struct Ga10xGsp {
 }
 
 impl Ga10xGsp {
-    fn new_into(g: &mut Self, pci: *mut c_void) {
+    fn new_into(g: &mut Self, pci: *mut c_void, gpu_id: u32) {
         g.pci = pci;
+        g.gpu_id = gpu_id;
         g.regs = Regs(pci);
+    }
+
+    #[inline(never)]
+    fn is_boot_cancelled(&self) -> bool {
+        !crate::ga10x::is_boot_slot_live(self.gpu_id)
+            || unsafe { nv_rs_pci_is_suspend_dma_revoked(self.pci) }
     }
 
     fn note(&self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
@@ -2283,8 +2292,21 @@ impl Ga10xGsp {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
         if !self.bus_master {
-            unsafe { nv_rs_pci_bus_master(self.pci, true) };
-            self.bus_master = true;
+            match crate::ga10x::verify_and_enable_boot_bus_master(
+                self.pci,
+                self.gpu_id,
+                || unsafe { nv_rs_pci_bus_master(self.pci, true) },
+            ) {
+                Ok(()) => {
+                    self.bus_master = true;
+                }
+                Err((rc, enabled)) => {
+                    self.bus_master = enabled;
+                    return Err(rc);
+                }
+            }
+        } else if self.is_boot_cancelled() {
+            return Err(EIO);
         }
         self.frts_started = true;
         let r = (|| -> Result<(), i32> {
@@ -2929,6 +2951,9 @@ impl Ga10xGsp {
                 );
             }
         }
+        if self.is_boot_cancelled() {
+            return Err(EIO);
+        }
         if fsp::boots_through_fsp(self.fw_family) {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
@@ -2982,6 +3007,9 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+            if self.is_boot_cancelled() {
+                return Err(EIO);
+            }
             let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
             if m0 != 0 {
                 self.error(
@@ -3441,11 +3469,16 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 /// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
 /// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
 /// remains unrestored.
-pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
+pub(crate) fn boot(pci: *mut c_void, gpu_id: u32) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
+    if !crate::ga10x::is_boot_slot_live(gpu_id)
+        || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) }
+    {
+        return Err((EIO, false, 0));
+    }
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0))?;
     let g = h.get();
-    Ga10xGsp::new_into(g, pci);
+    Ga10xGsp::new_into(g, pci, gpu_id);
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
     // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
     // checked) and speaks that ABI whatever `gsp_abi` says, so userspace must match driver_version
@@ -3484,12 +3517,44 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
         (e.0, false, 0)
     })?;
     g.dma_open = true;
+    if g.is_boot_cancelled() {
+        let _ = g.dma.close_in_place();
+        g.dma_open = false;
+        return Err((EIO, false, 0));
+    }
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
     if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
-        unsafe { nv_rs_pci_bus_master(pci, true) };
-        g.bus_master = true;
+        match crate::ga10x::verify_and_enable_boot_bus_master(pci, gpu_id, || unsafe {
+            nv_rs_pci_bus_master(pci, true)
+        }) {
+            Ok(()) => {
+                g.bus_master = true;
+            }
+            Err((rc, enabled)) => {
+                error(
+                    pci,
+                    b"bus master enable refused (error)\0",
+                    rc as u64,
+                    0,
+                    0,
+                    0,
+                );
+                if enabled {
+                    g.bus_master = true;
+                    let fini = g.fini();
+                    let dma_leaked = !fini.dma_closed;
+                    if dma_leaked {
+                        let _ = h.into_raw();
+                    }
+                    return Err((rc, dma_leaked, fini.pending_hbm_baseline));
+                }
+                let _ = g.dma.close_in_place();
+                g.dma_open = false;
+                return Err((rc, false, 0));
+            }
+        }
     }
     let r = g.init().and_then(|()| g.boot());
     if let Err(e) = r {

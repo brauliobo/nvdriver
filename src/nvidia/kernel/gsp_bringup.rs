@@ -96,6 +96,8 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    #[cfg(not(test))]
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_admin() -> bool;
@@ -2240,8 +2242,19 @@ impl Ga10xOwnershipRecord {
     }
 }
 
+/// Capacity of the per-GPU lost-device suspend table (matches the 32-GPU registry).
+const MAX_SUSPEND_LOST_GPUS: usize = 32;
+
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
+    /// Per-GPU lost-device suspend marks persisted even when no session slot exists yet
+    /// (e.g., an in-flight first-open that passed precheck and is still loading firmware),
+    /// blocking new boot claims / Bus Master enable until PM resume verifies hardware
+    /// recovery and clears the lost state.
+    suspend_lost_gpus: [Option<u32>; MAX_SUSPEND_LOST_GPUS],
+    /// Fail-closed latch if more than `MAX_SUSPEND_LOST_GPUS` distinct GPUs are marked lost
+    /// simultaneously.
+    suspend_lost_overflow: bool,
     #[cfg(not(nv_rs_edu_guest))]
     ga10x_claims: [Ga10xOwnershipRecord; MAX_GA10X_OWNERSHIP_RECORDS],
     #[cfg(not(nv_rs_edu_guest))]
@@ -2252,10 +2265,40 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
+            suspend_lost_gpus: [None; MAX_SUSPEND_LOST_GPUS],
+            suspend_lost_overflow: false,
             #[cfg(not(nv_rs_edu_guest))]
             ga10x_claims: [Ga10xOwnershipRecord::empty(); MAX_GA10X_OWNERSHIP_RECORDS],
             #[cfg(not(nv_rs_edu_guest))]
             next_claim_gen: 1,
+        }
+    }
+
+    fn is_gpu_suspend_lost(&self, gpu_id: u32) -> bool {
+        self.suspend_lost_overflow || self.suspend_lost_gpus.iter().any(|e| *e == Some(gpu_id))
+    }
+
+    fn record_gpu_suspend_lost(&mut self, gpu_id: u32) {
+        if self.suspend_lost_gpus.iter().any(|e| *e == Some(gpu_id)) {
+            return;
+        }
+        for slot in self.suspend_lost_gpus.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(gpu_id);
+                return;
+            }
+        }
+        self.suspend_lost_overflow = true;
+    }
+
+    fn clear_gpu_suspend_lost(&mut self, gpu_id: u32) {
+        for slot in self.suspend_lost_gpus.iter_mut() {
+            if *slot == Some(gpu_id) {
+                *slot = None;
+            }
+        }
+        if self.suspend_lost_gpus.iter().all(Option::is_none) {
+            self.suspend_lost_overflow = false;
         }
     }
 
@@ -2316,6 +2359,10 @@ impl GspSessionPool {
     where
         F: FnMut(*mut c_void) -> i32,
     {
+        // Persist lost-device state for `gpu_id` even when no slot exists yet so an in-flight
+        // first-open that passed precheck and is still loading firmware cannot claim a slot or
+        // enable Bus Master until PM resume verifies hardware recovery and clears this mark.
+        self.record_gpu_suspend_lost(gpu_id);
         let mut marked = false;
         for s in self.sessions.iter_mut() {
             if s.gpu_id == gpu_id && s.is_occupied() {
@@ -2356,6 +2403,9 @@ impl GspSessionPool {
     where
         F: FnOnce(*mut c_void) -> i32,
     {
+        if self.is_gpu_suspend_lost(gpu_id) {
+            return Err(-5);
+        }
         let Some(s) = self.sessions.get_mut(slot) else {
             return Err(-22);
         };
@@ -2379,13 +2429,14 @@ impl GspSessionPool {
     /// Re-verifies under `GspSessionsGuard` that an in-flight native boot reservation has
     /// not been cancelled/quarantined before installing DMA objects and launching firmware.
     fn is_boot_claim_active(&self, slot: usize, gpu_id: u32) -> bool {
-        self.sessions.get(slot).is_some_and(|s| {
-            s.gpu_id == gpu_id
-                && s.booting
-                && !s.boot_cancelled
-                && !s.hs_unquiesced
-                && !s.dma_retained
-        })
+        !self.is_gpu_suspend_lost(gpu_id)
+            && self.sessions.get(slot).is_some_and(|s| {
+                s.gpu_id == gpu_id
+                    && s.booting
+                    && !s.boot_cancelled
+                    && !s.hs_unquiesced
+                    && !s.dma_retained
+            })
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2446,6 +2497,9 @@ impl GspSessionPool {
     ///   and GA10x fallbacks observe the reservation immediately.
     #[inline(never)]
     fn claim_boot_slot(&mut self, gpu_id: u32) -> Result<usize, i32> {
+        if self.is_gpu_suspend_lost(gpu_id) {
+            return Err(-5);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         if self.ga10x_record_for(gpu_id).is_some() {
             return Err(-16);
@@ -2512,6 +2566,9 @@ impl GspSessionPool {
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     fn claim_ga10x_fallback_slot(&mut self, gpu_id: u32) -> Result<u64, i32> {
+        if self.is_gpu_suspend_lost(gpu_id) {
+            return Err(-5);
+        }
         for s in self.sessions.iter_mut() {
             if s.is_occupied() && s.gpu_id == gpu_id {
                 if s.active || s.booting || s.hs_unquiesced {
@@ -2605,6 +2662,9 @@ impl GspSessionPool {
         ExistingSessionAction,
         Option<(u64, u64, u64, Option<nv_rs_core::rmapi::gpu::FbTopology>)>,
     ) {
+        if self.is_gpu_suspend_lost(gpu_id) {
+            return (ExistingSessionAction::Busy, None);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(rec) = self.ga10x_record_for(gpu_id) {
             if rec.booting {
@@ -3045,6 +3105,37 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     }
     #[cfg(not(nv_rs_edu_guest))]
     crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+}
+
+/// Returns `true` while `gpu_id` carries a persistent lost-device suspend mark.
+#[inline(never)]
+pub(crate) fn is_gpu_suspend_lost(gpu_id: u32) -> bool {
+    let _guard = GspSessionsGuard::acquire();
+    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).is_gpu_suspend_lost(gpu_id) }
+}
+
+/// C FFI query for whether `gpu_id` carries a persistent lost-device suspend mark.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_is_suspend_lost(gpu_id: u32) -> bool {
+    is_gpu_suspend_lost(gpu_id)
+}
+
+/// Clears the persistent lost-device suspend mark for `gpu_id` after PM resume (or AER/PCI
+/// remove) confirms hardware recovery and NO permanent DMA quarantine exists for `gpu_id`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_clear_suspend_lost(gpu_id: u32) {
+    let _guard = GspSessionsGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let (native_permanent, _) = pool.native_quarantine_flags(gpu_id);
+    #[cfg(not(nv_rs_edu_guest))]
+    let ga10x_dma_leaked = crate::ga10x::has_dma_quarantined_slot_for(gpu_id);
+    #[cfg(nv_rs_edu_guest)]
+    let ga10x_dma_leaked = false;
+    if !native_permanent && !ga10x_dma_leaked {
+        pool.clear_gpu_suspend_lost(gpu_id);
+    }
 }
 
 #[inline(never)]
@@ -5780,6 +5871,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // session guard for DMA setup and PCI bus-master enable, so concurrent boots (from
     // device open or runtime start) observe the reservation and return `-EBUSY` (-16)
     // without tearing down an active/in-progress session or disabling its bus mastering.
+    #[cfg(not(test))]
+    if unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) } {
+        return Err(-5);
+    }
     let mut boot_claim = BootSlotClaim::acquire(gpu_id)?;
 
     let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 40) } {
@@ -5796,6 +5891,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let res = pool.verify_and_enable_boot_bus_master(boot_claim.slot, gpu_id, pci, |p| unsafe {
+            #[cfg(not(test))]
+            if nv_rs_pci_is_suspend_dma_revoked(p) {
+                return -5;
+            }
             nv_rs_pci_bus_master(p, true)
         });
         if res.is_err() {
@@ -5901,7 +6000,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let keep_window = {
         let _sessions_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-        if !pool.is_boot_claim_active(boot_claim.slot, gpu_id) {
+        #[cfg(not(test))]
+        let pci_revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
+        #[cfg(test)]
+        let pci_revoked = false;
+        if pci_revoked || !pool.is_boot_claim_active(boot_claim.slot, gpu_id) {
             // Lost-device suspend cancelled this boot reservation while DMA tables were
             // being allocated. Retain every allocated DMA object fail-closed in the
             // quarantined slot, keep Bus Master cleared, and abort before starting firmware.
@@ -6129,6 +6232,8 @@ pub(crate) fn test_clear_sessions() {
     for s in pool.sessions.iter_mut() {
         *s = LiveGspSession::empty();
     }
+    pool.suspend_lost_gpus = [None; MAX_SUSPEND_LOST_GPUS];
+    pool.suspend_lost_overflow = false;
     #[cfg(not(nv_rs_edu_guest))]
     {
         for r in pool.ga10x_claims.iter_mut() {
@@ -11222,6 +11327,88 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(GPU_A),
             PmQuarantineState::None as u32
         );
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn lost_device_suspend_without_existing_slot_blocks_late_boot_claim_until_resume_clears() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::test_clear_slots();
+        const GPU_A: u32 = 0x002e_0000;
+        const GPU_B: u32 = 0x002f_0000;
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_2000);
+
+        // 1. Mark `GPU_A` lost during PM suspend when NO slot exists yet (simulating a
+        //    first-open that passed precheck and is still loading firmware from disk).
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
+        assert!(nv_rs_gpu_pm_is_suspend_lost(GPU_A));
+        assert!(!nv_rs_gpu_pm_is_suspend_lost(GPU_B));
+        // No DMA was leaked because no slot existed yet.
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state(GPU_A),
+            PmQuarantineState::None as u32
+        );
+
+        // 2. Late native and GA10x boot claims for `GPU_A` MUST fail closed with `-EIO`
+        //    without claiming a slot, enabling Bus Master, or starting firmware.
+        assert!(BootSlotClaim::acquire(GPU_A).is_err_and(|e| e == -5));
+        #[cfg(not(nv_rs_edu_guest))]
+        assert!(Ga10xFallbackClaim::acquire(GPU_A).is_err_and(|e| e == -5));
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert!(!pool.has_occupied_slot(GPU_A));
+            assert_eq!(
+                pool.classify_gpu_for_boot(GPU_A, 9, true, true).0,
+                ExistingSessionAction::Busy
+            );
+        }
+
+        // Unrelated `GPU_B` is unaffected and can still claim a boot slot.
+        {
+            let claim_b = BootSlotClaim::acquire(GPU_B).expect("unrelated GPU claim succeeds");
+            drop(claim_b);
+        }
+
+        // 3. Verified PM resume clears the lost-device mark (since no permanent DMA
+        //    quarantine exists), re-enabling clean boot claims for `GPU_A`.
+        nv_rs_gpu_pm_clear_suspend_lost(GPU_A);
+        assert!(!nv_rs_gpu_pm_is_suspend_lost(GPU_A));
+        {
+            let claim_a = BootSlotClaim::acquire(GPU_A).expect("claim succeeds after resume clear");
+            let mut bm_calls = 0u32;
+            {
+                let _guard = GspSessionsGuard::acquire();
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                assert_eq!(
+                    pool.verify_and_enable_boot_bus_master(claim_a.slot, GPU_A, fake_pci, |_| {
+                        bm_calls += 1;
+                        0
+                    }),
+                    Ok(())
+                );
+                assert!(pool.is_boot_claim_active(claim_a.slot, GPU_A));
+            }
+            assert_eq!(bm_calls, 1);
+            drop(claim_a);
+        }
+
+        // 4. When a slot IS occupied during lost-device suspend (permanent DMA quarantine),
+        //    `nv_rs_gpu_pm_clear_suspend_lost` refuses to clear the lost mark.
+        {
+            let claim_q = BootSlotClaim::acquire(GPU_A).expect("claim before lost suspend");
+            nv_rs_gpu_pm_mark_suspend_teardown_skipped(GPU_A);
+            nv_rs_gpu_pm_clear_suspend_lost(GPU_A);
+            assert!(nv_rs_gpu_pm_is_suspend_lost(GPU_A));
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state(GPU_A),
+                PmQuarantineState::PermanentDmaQuarantined as u32
+            );
+            drop(claim_q);
+        }
+
         test_clear_sessions();
     }
 }
