@@ -2226,6 +2226,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
             }
+            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
+                facts.gp100_pdi = try_rd(0x2_1344)
+                    .zip(try_rd(0x2_1358))
+                    .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
+            }
             refresh_live_fb_geometry(facts, &rd);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
@@ -4674,10 +4680,10 @@ fn auto_default_version_for_abi() -> &'static [u8] {
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
-        match crate::gsp_bringup::gsp_abi() {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
-        }
+        nv_rs_core::rmapi::client::default_auto_driver_version(
+            crate::ga10x::gsp_enabled(),
+            crate::gsp_bringup::gsp_abi(),
+        )
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -4770,6 +4776,11 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
         match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
             Some(abi) => {
                 crate::gsp_bringup::set_gsp_abi(abi);
+                let _ver_guard = VersionLockGuard::acquire();
+                if nv_rs_core::rmapi::client::is_auto_driver_version() {
+                    let default_ver = auto_default_version_for_abi();
+                    nv_rs_core::rmapi::client::sync_auto_booted_driver_version(default_ver);
+                }
                 true
             }
             None => false,
