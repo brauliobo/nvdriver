@@ -4952,12 +4952,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_arg,
                     os_record,
                     order: 0,
+                    threshold_pending: false,
                 };
-                if !self.classes.add_semsurf_waiter(waiter) {
-                    return status::NO_MEMORY;
-                }
-                self.classes.update_semsurf_threshold(&rec, index, os);
-                status::OK
+                self.classes.register_semsurf_waiter(&rec, waiter, os)
             }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (16 B):
             // +0x00 index (u64), +0x08 newValue (u64).

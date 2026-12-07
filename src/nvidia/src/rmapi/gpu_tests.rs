@@ -7849,6 +7849,15 @@ fn semsurf_32bit_max_submitted_stride() {
 
 #[test]
 fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
+    check_semsurf_busy_retry(false);
+}
+
+#[test]
+fn semsurf_threshold_lowering_retries_after_dma_unmap() {
+    check_semsurf_busy_retry(true);
+}
+
+fn check_semsurf_busy_retry(monitored: bool) {
     use crate::rmapi::channel::NoEngine;
     use crate::rmapi::gpu::FiredSemWaiter;
     use crate::rmapi::memory::{MappingContext, NoOs, OsMemory, OsToken};
@@ -7988,7 +7997,11 @@ fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
     }
 
     let mut node = Box::new(Node::new());
-    node.gpus.add(v100(0)).unwrap();
+    let mut gpu = v100(0);
+    if monitored {
+        gpu.facts = Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1));
+    }
+    node.gpus.add(gpu).unwrap();
     node.gpu_open(0).unwrap();
     let mut os = BusyOs {
         next_tok: 0,
@@ -8091,7 +8104,9 @@ fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
         .find_semsurf(node.classes.find(client, 0x104).unwrap().instance)
         .unwrap();
 
-    // Register a waiter for value 5 before inducing BUSY_RETRY.
+    assert_eq!(rec.monitored_fence, monitored);
+    os.busy_write = monitored;
+
     let mut ctop = [0u8; 32];
     ctop[0..4].copy_from_slice(&client.to_le_bytes());
     ctop[4..8].copy_from_slice(&0x104u32.to_le_bytes());
@@ -8111,6 +8126,30 @@ fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
     );
     assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
     assert!(node.classes.has_semsurf_waiters());
+
+    if monitored {
+        let threshold = |os: &mut BusyOs| os.kernel_read_u64_status(rec.gpu, 1, 0x10).unwrap();
+        let mut fired = [FiredSemWaiter::default(); 4];
+        assert_eq!(threshold(&mut os), u64::MAX);
+        assert_eq!(
+            node.classes.lower_semsurf_threshold(&rec, 0, 5, &mut os),
+            status::BUSY_RETRY
+        );
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert_eq!(threshold(&mut os), u64::MAX);
+        assert!(node.classes.has_semsurf_waiters());
+        os.busy_write = false;
+        assert_eq!(
+            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            0
+        );
+        assert_eq!(threshold(&mut os), 5);
+        assert!(node.classes.has_semsurf_waiters());
+        return;
+    }
 
     // Busy read on 32-bit `maxSubmitted` preserves `BUSY_RETRY` in `write_semsurf_value`,
     // `read_semsurf_value`, and RM control `0x00da_0004` (not flattened to `INVALID_STATE`).

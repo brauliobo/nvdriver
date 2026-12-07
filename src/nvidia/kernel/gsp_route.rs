@@ -3957,12 +3957,15 @@ fn exec_mm_op(
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
                 // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
-                node.classes.lower_semsurf_threshold(
+                let st = node.classes.lower_semsurf_threshold(
                     &rec,
                     sem_idx,
                     wait_val,
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 );
+                if st != nv_rs_core::rmapi::status::OK {
+                    return Err(st.0);
+                }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 cur = match node.classes.read_semsurf_value(
                     &rec,
@@ -4047,14 +4050,18 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
             Err(st) => {
                 // Latch the failure and abort remaining queued ops (including any following
                 // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
-                mem_mappers()[idx].failed_status = st;
-                while mm_pop(idx).is_some() {}
+                fail_mem_mapper(idx, st);
                 break;
             }
         }
     }
     flush_dirty_vas(g, &mut dirty_root);
     (signaled, mem_mappers()[idx].q_head != 0)
+}
+
+fn fail_mem_mapper(idx: usize, status: u32) {
+    mem_mappers()[idx].failed_status = status;
+    while mm_pop(idx).is_some() {}
 }
 
 /// Pumps all `NV_MEMORY_MAPPER` instances with queued operations. Returns `(signaled_any, any_pending)`.
@@ -6139,30 +6146,41 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
             break;
         }
     }
-    // Re-apply monitoredFenceThreshold for any pending MemMapper SEMAPHORE_WAIT in case
-    // `poll_semsurf_waiters` raised the slot's threshold after another waiter completed.
     if mm_pending {
-        for i in 0..MAX_MEM_MAPPERS {
-            let mm = mem_mappers()[i];
-            if mm.used && mm.q_head != 0 {
-                let op = mm_pool()[(mm.q_head - 1) as usize];
-                if op.op_type == 3 {
-                    if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
-                        let sem_idx = u64::from(op.h_virt);
-                        if sem_idx < slots {
-                            node.classes.lower_semsurf_threshold(
-                                &rec,
-                                sem_idx,
-                                op.virt_off,
-                                &mut crate::rmapi_node::memory_os::KernelOs,
-                            );
-                        }
+        mm_pending = rearm_mem_mapper_thresholds(node);
+    }
+    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+}
+
+#[inline(never)]
+fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
+    let mut pending = false;
+    for i in 0..MAX_MEM_MAPPERS {
+        let mm = mem_mappers()[i];
+        if !mm.used || mm.q_head == 0 {
+            continue;
+        }
+        let op = mm_pool()[(mm.q_head - 1) as usize];
+        if op.op_type == 3 {
+            if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
+                let sem_idx = u64::from(op.h_virt);
+                if sem_idx < slots {
+                    let st = node.classes.lower_semsurf_threshold(
+                        &rec,
+                        sem_idx,
+                        op.virt_off,
+                        &mut crate::rmapi_node::memory_os::KernelOs,
+                    );
+                    if st != nv_rs_core::rmapi::status::OK && st.0 != ST_BUSY_RETRY {
+                        fail_mem_mapper(i, st.0);
+                        continue;
                     }
                 }
             }
         }
+        pending = true;
     }
-    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+    pending
 }
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
@@ -6180,8 +6198,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         &mut []
     };
     let still_waiting = if !node.is_null() {
-        let (_, waiting) =
-            poll_semsurf_waiters_and_queue(unsafe { &mut *(node as *mut Node) }, None);
+        let node = unsafe { &mut *(node as *mut Node) };
+        node.classes.channels.retry_xid_notifications(&mut crate::rmapi_node::memory_os::KernelOs);
+        let (_, waiting) = poll_semsurf_waiters_and_queue(node, None);
         waiting
     } else {
         false

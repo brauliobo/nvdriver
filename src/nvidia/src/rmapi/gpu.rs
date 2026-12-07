@@ -4939,6 +4939,7 @@ pub struct SemSurfWaiter {
     pub os_record: u64,
     /// Set by [`GpuClasses::add_semsurf_waiter`]: higher in a waiter that was registered later.
     pub order: u64,
+    pub threshold_pending: bool,
 }
 
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
@@ -5088,10 +5089,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> bool {
+    fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
-        self.semsurf_waiters.insert(waiter).is_some()
+        self.semsurf_waiters.insert(waiter)
+    }
+
+    pub fn register_semsurf_waiter(
+        &mut self,
+        rec: &SemSurfEntry,
+        waiter: SemSurfWaiter,
+        os: &mut dyn OsMemory,
+    ) -> NvStatus {
+        let Some(slot) = self.add_semsurf_waiter(waiter) else {
+            return status::NO_MEMORY;
+        };
+        let st = self.update_semsurf_threshold(rec, waiter.index, os);
+        if st == status::BUSY_RETRY {
+            self.semsurf_waiters[slot]
+                .as_mut()
+                .unwrap()
+                .threshold_pending = true;
+        } else if st != status::OK {
+            self.semsurf_waiters[slot] = None;
+            return st;
+        }
+        status::OK
     }
 
     /// Removes the waiter. Of several that match, the one registered first.
@@ -5491,44 +5514,51 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Ok(())
     }
 
-    /// Updates `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to the minimum pending `wait_val`
-    /// for `(rec.id, index)` (or `u64::MAX` when no waiters remain), matching 580.178.04
-    /// `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26bf96`) & `_semsurfEventCallback` (`0x269f4f`).
-    #[inline(never)]
-    pub fn update_semsurf_threshold(&self, rec: &SemSurfEntry, index: u64, os: &mut dyn OsMemory) {
-        if !rec.monitored_fence {
-            return;
-        }
-        let Some(off) = index
-            .checked_mul(SEMSURF_STRIDE)
-            .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
-        else {
-            return;
+    fn semsurf_threshold_backing(
+        mem: &memory::Table<A>,
+        rec: &SemSurfEntry,
+        index: u64,
+    ) -> Option<(u32, memory::OsToken, u64)> {
+        let off = index
+            .checked_mul(SEMSURF_STRIDE)?
+            .checked_add(SEMSURF_MONITORED_FENCE_OFF)?;
+        let sem_mem = mem.find(0, rec.sem_pin)?;
+        let memory::Backing::System { pages, .. } = sem_mem.backing else {
+            return None;
         };
-        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
-            return;
-        };
-        let memory::Backing::System {
-            pages: sem_pages, ..
-        } = sem_mem.backing
-        else {
-            return;
-        };
-        if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
-            return;
+        if off.checked_add(8)? > sem_mem.size {
+            return None;
         }
-        let mut min_wait = u64::MAX;
-        for w in self.semsurf_waiters.iter().flatten() {
-            if w.semsurf_id == rec.id && w.index == index && w.wait_val < min_wait {
-                min_wait = w.wait_val;
-            }
-        }
-        let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &min_wait.to_le_bytes());
+        Some((sem_mem.gpu, pages, off))
     }
 
-    /// Lowers `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to at most `wait_val` so
-    /// Ampere+ GPU semaphore releases reaching `wait_val` immediately fire a non-stall
-    /// interrupt (matching 580.196.07 `memoryMapperWorker` -> `semsurfCtrlCmdRegisterWaiter_IMPL`).
+    /// Updates `monitoredFenceThreshold` to the minimum pending wait for the slot.
+    #[inline(never)]
+    pub fn update_semsurf_threshold(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> NvStatus {
+        if !rec.monitored_fence {
+            return status::OK;
+        }
+        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
+        else {
+            return status::INVALID_STATE;
+        };
+        let min_wait = self
+            .semsurf_waiters
+            .iter()
+            .flatten()
+            .filter(|w| w.semsurf_id == rec.id && w.index == index)
+            .map(|w| w.wait_val)
+            .min()
+            .unwrap_or(u64::MAX);
+        os.kernel_write(gpu, pages, off, &min_wait.to_le_bytes())
+    }
+
+    /// Arms the non-stall interrupt for a monitored-fence wait on Ampere+.
     #[inline(never)]
     pub fn lower_semsurf_threshold(
         &self,
@@ -5536,33 +5566,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         wait_val: u64,
         os: &mut dyn OsMemory,
-    ) {
+    ) -> NvStatus {
+        Self::lower_semsurf_threshold_in(&self.memory, rec, index, wait_val, os)
+    }
+
+    fn lower_semsurf_threshold_in(
+        mem: &memory::Table<A>,
+        rec: &SemSurfEntry,
+        index: u64,
+        wait_val: u64,
+        os: &mut dyn OsMemory,
+    ) -> NvStatus {
         if !rec.monitored_fence {
-            return;
+            return status::OK;
         }
-        let Some(off) = index
-            .checked_mul(SEMSURF_STRIDE)
-            .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
-        else {
-            return;
+        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(mem, rec, index) else {
+            return status::INVALID_STATE;
         };
-        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
-            return;
-        };
-        let memory::Backing::System {
-            pages: sem_pages, ..
-        } = sem_mem.backing
-        else {
-            return;
-        };
-        if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
-            return;
-        }
-        let cur_thresh = os
-            .kernel_read_u64_status(sem_mem.gpu, sem_pages, off)
-            .unwrap_or(u64::MAX);
-        if wait_val < cur_thresh {
-            let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &wait_val.to_le_bytes());
+        match os.kernel_read_u64_status(gpu, pages, off) {
+            Ok(cur) if wait_val < cur => os.kernel_write(gpu, pages, off, &wait_val.to_le_bytes()),
+            Ok(_) => status::OK,
+            Err(st) => st,
         }
     }
 
@@ -5611,6 +5635,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 };
                 if cur < w.wait_val {
+                    if w.threshold_pending
+                        && Self::lower_semsurf_threshold_in(
+                            &self.memory,
+                            &rec,
+                            w.index,
+                            w.wait_val,
+                            os,
+                        ) == status::OK
+                    {
+                        slot.as_mut().unwrap().threshold_pending = false;
+                    }
                     continue;
                 }
                 let key = (rec.id, w.index);
@@ -11850,14 +11885,15 @@ mod waiter_tests {
             callback_arg: 0,
             os_record: 0,
             order: 0,
+            threshold_pending: false,
         };
         let mut classes: GpuClasses<0> = GpuClasses::new();
-        assert!(classes.add_semsurf_waiter(waiter(7, 8)));
-        assert!(classes.add_semsurf_waiter(waiter(10, 11)));
+        assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_some());
+        assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_some());
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0));
-        assert!(classes.add_semsurf_waiter(waiter(20, 21)));
+        assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_some());
         // Takes the slot before the other one with the same key.
-        assert!(classes.add_semsurf_waiter(waiter(10, 12)));
+        assert!(classes.add_semsurf_waiter(waiter(10, 12)).is_some());
         assert_eq!(classes.semsurf_waiters[0].map(|w| w.new_val), Some(12));
 
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 10, 0));

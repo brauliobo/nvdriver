@@ -381,6 +381,7 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    pub busy_write: bool,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
     pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
@@ -483,6 +484,9 @@ impl OsMemory for TestOs {
             .ok_or(status::NOT_SUPPORTED)
     }
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+        if self.busy_write {
+            return status::BUSY_RETRY;
+        }
         self.stored.insert((pages, offset), bytes.to_vec());
         status::OK
     }
