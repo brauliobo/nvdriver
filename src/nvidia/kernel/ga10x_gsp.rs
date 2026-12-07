@@ -3918,6 +3918,20 @@ impl Ga10xGsp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn init_reset_test_dma(&mut self, pci: *mut c_void) {
+        self.pci = pci;
+        self.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.unwrap();
+        self.shm.alloc_into(&mut self.dma, GSP_PAGE).unwrap();
+        self.dma_open = true;
+        self.running = true;
+    }
+
+    pub(crate) fn detach_after_reset(&mut self) -> (*mut c_void, u32) {
+        self.release_os();
+        (self.quarantine_dma(), self.ga100_hbm_baseline)
+    }
+
     pub(crate) fn quarantine_dma(&mut self) -> *mut c_void {
         self.dma_open = false;
         self.dma.quarantine()

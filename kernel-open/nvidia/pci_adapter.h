@@ -32,6 +32,7 @@ int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 void nv_rs_pci_set_aer_dma_blocked(struct nv_rs_pci *pci, bool blocked);
+int nv_rs_pci_finish_aer_dma_recovery(struct nv_rs_pci *pci, bool enable_master);
 bool nv_rs_pci_is_aer_dma_blocked(struct nv_rs_pci *pci);
 void nv_rs_pci_set_reset_dma_blocked(struct nv_rs_pci *pci, bool blocked);
 bool nv_rs_pci_is_reset_dma_blocked(struct nv_rs_pci *pci);

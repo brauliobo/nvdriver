@@ -878,12 +878,12 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu) {
+pub(crate) fn stop(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
     e.pending.store(0, Ordering::Release);
-    let mut closed = true;
+    let mut result = Ok(());
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
         let close_rc = unsafe { nv_rs_irq_close(irq) };
@@ -891,7 +891,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
             // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
             // a registered IRQ owner.
             e.irq.store(irq, Ordering::Release);
-            closed = false;
+            result = Err(close_rc);
             ga10x_gsp::note(
                 g.pci,
                 b"events: irq close failed (rc, GPU)\0",
@@ -926,9 +926,10 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
     while e.kcb_draining.load(Ordering::Acquire) || e.kcb_exec_active.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    if closed {
+    if result.is_ok() {
         e.armed.store(false, Ordering::Release);
     }
+    result
 }
 
 /// Enables or disables hardware head VBLANK timing interrupts (`NV_PDISP_FE_EVT_EN_HEAD_TIMING`,

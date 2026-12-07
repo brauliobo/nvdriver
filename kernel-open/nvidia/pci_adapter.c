@@ -817,6 +817,30 @@ void nv_rs_pci_set_aer_dma_blocked(struct nv_rs_pci *p, bool blocked)
     mutex_unlock(&p->access);
 }
 
+int nv_rs_pci_finish_aer_dma_recovery(struct nv_rs_pci *p, bool enable_master)
+{
+    int error = 0;
+    u16 command;
+
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) {
+        error = -ENODEV;
+    } else if (p->reset_dma_blocked) {
+        error = -EIO;
+    } else if (enable_master) {
+        pci_set_master(p->pdev);
+        if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+            command == U16_MAX || !(command & PCI_COMMAND_MASTER)) {
+            pci_clear_master(p->pdev);
+            error = -EIO;
+        }
+    }
+    if (!error)
+        p->aer_dma_blocked = false;
+    mutex_unlock(&p->access);
+    return error;
+}
+
 bool nv_rs_pci_is_aer_dma_blocked(struct nv_rs_pci *p)
 {
     bool blocked;

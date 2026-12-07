@@ -4,6 +4,12 @@
 //! address.
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_core::dma::{Backend, BackendError, Backing, DeviceMapping};
+#[cfg(test)]
+pub(crate) mod pci_fixture {
+    extern crate std;
+
+    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RawBacking {
@@ -315,10 +321,18 @@ impl LinuxDma {
     }
 
     /// # Safety
-    /// `context` must be an exclusively owned handle returned by `quarantine`.
+    /// `context` must be an exclusively owned, open DMA context handle.
     /// `pci` must be a live lease for a device that completed a verified hardware reset.
     pub unsafe fn retire_quarantine(context: *mut c_void, pci: *mut c_void) -> Result<(), i32> {
         status(unsafe { nv_rs_dma_context_retire_after_reset(context, pci) }).map_err(|e| e.0)
+    }
+
+    /// # Safety
+    /// `pci` must be a live lease for a device that completed a verified hardware reset.
+    pub unsafe fn retire_after_reset(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        unsafe { Self::retire_quarantine(self.context().map_err(|e| e.0)?, pci) }?;
+        self.context = None;
+        Ok(())
     }
 
     /// Frees every allocation the context still holds and closes it; returns

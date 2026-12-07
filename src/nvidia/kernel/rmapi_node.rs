@@ -2001,7 +2001,7 @@ pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(
         nv_rs_rmapi_node_lock();
         let mut res = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .confirm_pt_quiescence_after_reset(gpu_id, pci, true);
-        let gsp_res = crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, true);
+        let gsp_res = crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, pci);
         res = res.and(gsp_res);
         if res.is_ok() {
             res = crate::ga10x::confirm_teardown_after_reset(gpu_id, pci);
