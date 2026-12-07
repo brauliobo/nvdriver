@@ -6670,8 +6670,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             (max_mem.gpu, pages)
         };
         recover_pending_split_rollback(failures, in_flight, os, max_gpu, max_pages, off)?;
-        let max_sub =
-            Self::os_read_u64_mut(os, max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
+        let max_off = off + SEMSURF_MAX_SUBMITTED_OFF;
+        let max_sub = Self::os_read_u64_mut(os, max_gpu, max_pages, max_off).map_err(|st| {
+            if is_transient_semsurf_status(st) {
+                st
+            } else {
+                status::INVALID_STATE
+            }
+        })?;
+        let updated_max = val > max_sub;
+        if updated_max {
+            let sem_lo = os
+                .kernel_read_u32_status(sem_mem.gpu, sem_pages, off)
                 .map_err(|st| {
                     if is_transient_semsurf_status(st) {
                         st
@@ -6679,14 +6689,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         status::INVALID_STATE
                     }
                 })?;
-        let updated_max = val > max_sub;
-        if updated_max {
-            let st = os.kernel_write(
-                max_gpu,
+            let prior_value = reconstruct_split_64(max_sub, sem_lo);
+            let failure_slot =
+                try_reserve_split_failure(failures, in_flight, os, max_gpu, max_pages, off)?;
+            let mut guard = in_flight.begin(
+                sem_pages,
                 max_pages,
-                off + SEMSURF_MAX_SUBMITTED_OFF,
-                &val.to_le_bytes(),
+                off,
+                prior_value,
+                failures,
+                Some(failure_slot),
             );
+            let st = os.kernel_write(max_gpu, max_pages, max_off, &val.to_le_bytes());
             if st != status::OK {
                 return Err(if is_transient_semsurf_status(st) {
                     st
@@ -6694,20 +6708,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     status::INVALID_STATE
                 });
             }
+            let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes());
+            if st != status::OK {
+                // Roll back the provisional `maxSubmitted` via CAS and track any failed rollback
+                // as `PendingRollback` (transient) or `Poisoned` (permanent) before `guard` drops
+                // so no subsequent reader can observe the uncommitted `maxSubmitted`.
+                let _ = rollback_split_max(os, &mut guard, max_gpu, max_pages, off, max_sub, val);
+                return Err(status::INVALID_STATE);
+            }
+            return Ok(());
         }
         let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes());
         if st != status::OK {
-            if updated_max {
-                let _ = os.kernel_write(
-                    max_gpu,
-                    max_pages,
-                    off + SEMSURF_MAX_SUBMITTED_OFF,
-                    &max_sub.to_le_bytes(),
-                );
-                // `maxSubmitted` was already written; never return a retryable status without a
-                // confirmed CAS rollback or tracked `PendingRollback` entry.
-                return Err(status::INVALID_STATE);
-            }
             return Err(if is_transient_semsurf_status(st) {
                 st
             } else {

@@ -1112,14 +1112,33 @@ fn dma_map_grow(slots: &mut KernelVec<Option<DmaMapRecord>>) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_can_admit(
+    alloc_ptr: *mut c_void,
+    exclude_dm: *mut c_void,
+    needs_sync: bool,
+) -> bool {
+    let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
+    DmaMapLedger::can_admit(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        exclude_dm as usize,
+        needs_sync,
+    )
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     alloc_ptr: *mut c_void,
     gpu_id: u32,
     dev_ptr: *mut c_void,
     dm_ptr: *mut c_void,
-) -> bool {
+    needs_sync: bool,
+) -> u32 {
+    use nv_rs_core::rmapi::alloc_registry::DmaMapInsertError;
+    use nv_rs_core::rmapi::status;
+
     if alloc_ptr.is_null() || dev_ptr.is_null() || dm_ptr.is_null() {
-        return false;
+        return status::NO_MEMORY.0;
     }
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     let count = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_COUNT) };
@@ -1127,15 +1146,38 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     if (*count + 1) * 2 > slots.len() {
         let _ = dma_map_grow(slots);
     }
-    let inserted = DmaMapLedger::insert(
+    match DmaMapLedger::insert_with_sync(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
         dm_ptr as usize,
-    );
-    *count += usize::from(inserted);
-    inserted
+        needs_sync,
+    ) {
+        Ok(()) => {
+            *count += 1;
+            0
+        }
+        Err(DmaMapInsertError::Conflict) => status::NOT_SUPPORTED.0,
+        Err(
+            DmaMapInsertError::Invalid | DmaMapInsertError::Duplicate | DmaMapInsertError::Full,
+        ) => status::NO_MEMORY.0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_mark_needs_sync(
+    alloc_ptr: *mut c_void,
+    gpu_id: u32,
+    dev_ptr: *mut c_void,
+) -> bool {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::mark_needs_sync(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    )
 }
 
 /// Removes the map registered for `(alloc_ptr, gpu_id, dev_ptr)`, for a map this call created and mapped no page.
@@ -1146,12 +1188,14 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    DmaMapLedger::remove(
+    let dm = DmaMapLedger::remove(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
-    ) as *mut c_void
+    );
+    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
+    dm as *mut c_void
 }
 
 #[unsafe(no_mangle)]

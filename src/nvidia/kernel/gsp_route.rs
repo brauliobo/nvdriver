@@ -313,6 +313,8 @@ fn wr(b: &mut [u8], off: usize, v: u32) {
 /// Operations blocked on an unsatisfied `SEMAPHORE_WAIT` (`type == 3`) are queued in a `.bss`
 /// FIFO pool and pumped asynchronously from GPU interrupts, `0x00da_0004` signals, and event
 /// retries — never sleeping while holding `nv_rs_rmapi_lock`.
+use nv_rs_core::rmapi::mem_mapper::{classify_mm_signal_result, MemMapperNode, MemMapperQueue};
+
 #[derive(Clone, Copy)]
 struct MemMapper {
     used: bool,
@@ -323,28 +325,7 @@ struct MemMapper {
     object: u32,
     h_device: u32,
     h_semsurf: u32,
-    max_queue_size: u32,
-    /// Number of currently queued pending operations for this mapper.
-    q_len: u32,
-    /// Latched asynchronous failure status from a queued operation (0 = ok).
-    failed_status: u32,
-    /// Pending FIFO queue head/tail (`0` = empty, else `pool_index + 1`).
-    q_head: u16,
-    q_tail: u16,
-}
-
-#[derive(Clone, Copy)]
-struct MemMapperNode {
-    used: bool,
-    op_type: u8,
-    next: u16,
-    h_virt: u32,
-    h_phys: u32,
-    dma_flags: u32,
-    kind_override: u32,
-    virt_off: u64,
-    phys_off: u64,
-    size: u64,
+    q: MemMapperQueue,
 }
 
 const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
@@ -356,28 +337,12 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     object: 0,
     h_device: 0,
     h_semsurf: 0,
-    max_queue_size: 0,
-    q_len: 0,
-    failed_status: 0,
-    q_head: 0,
-    q_tail: 0,
-};
-const EMPTY_MM_NODE: MemMapperNode = MemMapperNode {
-    used: false,
-    op_type: 0,
-    next: 0,
-    h_virt: 0,
-    h_phys: 0,
-    dma_flags: 0,
-    kind_override: 0,
-    virt_off: 0,
-    phys_off: 0,
-    size: 0,
+    q: MemMapperQueue::EMPTY,
 };
 const MAX_MEM_MAPPERS: usize = 128;
 const MAX_MM_PENDING: usize = 4096;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
-static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [EMPTY_MM_NODE; MAX_MM_PENDING];
+static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 static mut MM_PENDING_COUNT: u32 = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
@@ -393,58 +358,20 @@ fn mm_pending_count() -> u32 {
     unsafe { core::ptr::read(core::ptr::addr_of!(MM_PENDING_COUNT)) }
 }
 
-fn mm_push(idx: usize, node: MemMapperNode) -> bool {
-    if mem_mappers()[idx].q_len >= mem_mappers()[idx].max_queue_size {
-        return false;
-    }
-    let pool = mm_pool();
-    let Some(pi) = pool.iter().position(|n| !n.used) else {
-        return false;
-    };
-    pool[pi] = MemMapperNode {
-        used: true,
-        next: 0,
-        ..node
-    };
-    let handle = (pi + 1) as u16;
-    let mm = &mut mem_mappers()[idx];
-    if mm.q_tail != 0 {
-        pool[(mm.q_tail - 1) as usize].next = handle;
-    } else {
-        mm.q_head = handle;
-    }
-    mm.q_tail = handle;
-    mm.q_len = mm.q_len.saturating_add(1);
-    unsafe {
-        let p = core::ptr::addr_of_mut!(MM_PENDING_COUNT);
-        *p = (*p).saturating_add(1);
-    }
-    true
+fn mm_pending_count_mut() -> &'static mut u32 {
+    unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
 }
 
-fn mm_pop(idx: usize) -> Option<MemMapperNode> {
-    let mm = &mut mem_mappers()[idx];
-    if mm.q_head == 0 {
-        return None;
-    }
-    let pi = (mm.q_head - 1) as usize;
-    let pool = mm_pool();
-    let n = pool[pi];
-    mm.q_head = n.next;
-    if mm.q_head == 0 {
-        mm.q_tail = 0;
-    }
-    mm.q_len = mm.q_len.saturating_sub(1);
-    pool[pi] = EMPTY_MM_NODE;
-    unsafe {
-        let p = core::ptr::addr_of_mut!(MM_PENDING_COUNT);
-        *p = (*p).saturating_sub(1);
-    }
-    Some(n)
+fn mm_push(idx: usize, node: MemMapperNode) -> bool {
+    mem_mappers()[idx]
+        .q
+        .push(mm_pool(), mm_pending_count_mut(), node)
 }
 
 fn mm_clear_queue(idx: usize) {
-    while mm_pop(idx).is_some() {}
+    mem_mappers()[idx]
+        .q
+        .clear(mm_pool(), mm_pending_count_mut());
 }
 
 fn drop_mem_mapper(client: u32, object: u32) {
@@ -3409,11 +3336,7 @@ fn post_alloc_mem_mapper(
         object,
         h_device,
         h_semsurf,
-        max_queue_size,
-        q_len: 0,
-        failed_status: 0,
-        q_head: 0,
-        q_tail: 0,
+        q: MemMapperQueue::with_max_size(max_queue_size),
     };
     trace(
         b"alloc mem_mapper 0x00fe (client, obj, semsurf, qsz)\0",
@@ -3489,7 +3412,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             phys_off: 0,
             size: 0,
         },
-        _ => EMPTY_MM_NODE,
+        _ => MemMapperNode::EMPTY,
     }
 }
 
@@ -3514,10 +3437,9 @@ fn reconcile_mem_mapper_semsurf_threshold(
             continue;
         }
         let other = mem_mappers()[j];
-        if !other.used || other.q_head == 0 {
+        let Some(&other_op) = other.used.then(|| other.q.peek(mm_pool())).flatten() else {
             continue;
-        }
-        let other_op = mm_pool()[(other.q_head - 1) as usize];
+        };
         if other_op.op_type != 3 {
             continue;
         }
@@ -3788,49 +3710,19 @@ fn exec_mm_op(
     }
 }
 
-/// Classifies a `SEMAPHORE_SIGNAL` (`write_semsurf_value`) outcome for `exec_mm_op`:
-/// - `Ok(())` -> `Ok(true)` (signal completed, advance FIFO)
-/// - `Err(BUSY_RETRY | NO_MEMORY)` -> `Ok(false)` (pre-write or tracked `PendingRollback`
-///   transient failure; keep queued and retry)
-/// - any other error -> `Err(ST_INVALID_STATE)` (terminal; latch failure and abort FIFO)
-#[inline]
-fn classify_mm_signal_result(res: Result<(), nv_rs_abi::NvStatus>) -> Result<bool, u32> {
-    match res {
-        Ok(()) => Ok(true),
-        Err(st)
-            if st == nv_rs_core::rmapi::status::BUSY_RETRY
-                || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-        {
-            Ok(false)
-        }
-        Err(_) => Err(ST_INVALID_STATE),
-    }
-}
-
 /// Applies one `exec_mm_op` outcome to `MEM_MAPPERS[idx]`. Returns `true` to continue pumping.
 #[inline]
 fn apply_mm_op_outcome(idx: usize, outcome: Result<bool, u32>) -> bool {
-    match outcome {
-        Ok(true) => {
-            let _ = mm_pop(idx);
-            true
-        }
-        Ok(false) => false,
-        Err(st) => {
-            // Latch the failure and abort remaining queued ops (including any following
-            // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
-            mem_mappers()[idx].failed_status = st;
-            while mm_pop(idx).is_some() {}
-            false
-        }
-    }
+    mem_mappers()[idx]
+        .q
+        .apply_op_outcome(mm_pool(), mm_pending_count_mut(), outcome)
 }
 
 /// Drains ready queued operations on `MEM_MAPPERS[idx]`. Returns `(signaled_any, still_pending)`.
 #[inline(never)]
 fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     let mm = mem_mappers()[idx];
-    if !mm.used || mm.q_head == 0 {
+    if !mm.used || mm.q.q_head == 0 {
         return (false, false);
     }
     let Some(g) = ga10x::get(mm.gpu) else {
@@ -3838,16 +3730,14 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     };
     let mut dirty_root: Option<u64> = None;
     let mut signaled = false;
-    while mem_mappers()[idx].q_head != 0 {
-        let head_i = (mem_mappers()[idx].q_head - 1) as usize;
-        let op = mm_pool()[head_i];
+    while let Some(&op) = mem_mappers()[idx].q.peek(mm_pool()) {
         let outcome = exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled);
         if !apply_mm_op_outcome(idx, outcome) {
             break;
         }
     }
     flush_dirty_vas(g, &mut dirty_root);
-    (signaled, mem_mappers()[idx].q_head != 0)
+    (signaled, mem_mappers()[idx].q.q_head != 0)
 }
 
 /// Pumps all `NV_MEMORY_MAPPER` instances with queued operations. Returns `(signaled_any, any_pending)`.
@@ -3860,7 +3750,7 @@ fn pump_all_mem_mappers(node: &mut Node, gpu_filter: Option<u32>) -> (bool, bool
     let mut any_pending = false;
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
-        if !mm.used || mm.q_head == 0 {
+        if !mm.used || mm.q.q_head == 0 {
             continue;
         }
         if gpu_filter.is_some_and(|id| id != mm.gpu) {
@@ -3901,7 +3791,7 @@ fn handle_mem_mapper_ctrl(
         if new_sz == 0 {
             return Some(ST_INVALID_ARGUMENT);
         }
-        mem_mappers()[idx].max_queue_size = new_sz;
+        mem_mappers()[idx].q.max_queue_size = new_sz;
         return Some(0);
     }
     // 0x00fe_0101: NV00FE_CTRL_CMD_SUBMIT_OPERATIONS
@@ -3918,9 +3808,9 @@ fn handle_mem_mapper_ctrl(
     let g = ga10x::get(mm.gpu)?;
     // Drain any previously queued ops that are now ready before processing this batch.
     let (mut signaled_any, mut queueing) = pump_mem_mapper(node, idx);
-    if mem_mappers()[idx].failed_status != 0 {
-        let st = mem_mappers()[idx].failed_status;
-        mem_mappers()[idx].failed_status = 0;
+    if mem_mappers()[idx].q.failed_status != 0 {
+        let st = mem_mappers()[idx].q.failed_status;
+        mem_mappers()[idx].q.failed_status = 0;
         wr(params, 0x3_8008, 0);
         return Some(st);
     }
@@ -5890,8 +5780,7 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
     if mm_pending {
         for i in 0..MAX_MEM_MAPPERS {
             let mm = mem_mappers()[i];
-            if mm.used && mm.q_head != 0 {
-                let op = mm_pool()[(mm.q_head - 1) as usize];
+            if let Some(&op) = mm.used.then(|| mm.q.peek(mm_pool())).flatten() {
                 if op.op_type == 3 {
                     if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
                         let sem_idx = u64::from(op.h_virt);
@@ -7168,74 +7057,5 @@ mod tests {
             classify_ga10x_interleave_result(Err((ETIMEDOUT, true))),
             (SchedSyncOutcome::PartialUnknown, true)
         );
-    }
-
-    #[test]
-    fn mem_mapper_signal_retries_transient_no_memory_without_latching_error() {
-        use nv_rs_core::rmapi::status;
-
-        assert_eq!(classify_mm_signal_result(Ok(())), Ok(true));
-        assert_eq!(
-            classify_mm_signal_result(Err(status::BUSY_RETRY)),
-            Ok(false)
-        );
-        assert_eq!(classify_mm_signal_result(Err(status::NO_MEMORY)), Ok(false));
-        assert_eq!(
-            classify_mm_signal_result(Err(status::INVALID_STATE)),
-            Err(ST_INVALID_STATE)
-        );
-        assert_eq!(
-            classify_mm_signal_result(Err(status::OBJECT_NOT_FOUND)),
-            Err(ST_INVALID_STATE)
-        );
-
-        let idx = 0usize;
-        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
-        mem_mappers()[idx].used = true;
-        mem_mappers()[idx].max_queue_size = 8;
-
-        let sig_op = MemMapperNode {
-            op_type: 4,
-            h_virt: 0,
-            virt_off: 42,
-            ..EMPTY_MM_NODE
-        };
-        let follow_op = MemMapperNode {
-            op_type: 4,
-            h_virt: 1,
-            virt_off: 99,
-            ..EMPTY_MM_NODE
-        };
-        assert!(mm_push(idx, sig_op));
-        assert!(mm_push(idx, follow_op));
-        assert_eq!(mem_mappers()[idx].q_len, 2);
-
-        // Transient NO_MEMORY before write keeps both the signal and following FIFO op queued
-        // without latching `failed_status`.
-        assert!(!apply_mm_op_outcome(
-            idx,
-            classify_mm_signal_result(Err(status::NO_MEMORY))
-        ));
-        assert_eq!(mem_mappers()[idx].failed_status, 0);
-        assert_eq!(mem_mappers()[idx].q_len, 2);
-
-        // Once memory pressure clears, both queued ops drain cleanly in order.
-        assert!(apply_mm_op_outcome(idx, classify_mm_signal_result(Ok(()))));
-        assert_eq!(mem_mappers()[idx].q_len, 1);
-        assert!(apply_mm_op_outcome(idx, classify_mm_signal_result(Ok(()))));
-        assert_eq!(mem_mappers()[idx].q_len, 0);
-        assert_eq!(mem_mappers()[idx].failed_status, 0);
-
-        // A terminal error (e.g. INVALID_STATE) still latches ST_INVALID_STATE and drops later ops.
-        assert!(mm_push(idx, sig_op));
-        assert!(mm_push(idx, follow_op));
-        assert!(!apply_mm_op_outcome(
-            idx,
-            classify_mm_signal_result(Err(status::INVALID_STATE))
-        ));
-        assert_eq!(mem_mappers()[idx].failed_status, ST_INVALID_STATE);
-        assert_eq!(mem_mappers()[idx].q_len, 0);
-
-        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
     }
 }

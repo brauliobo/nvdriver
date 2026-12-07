@@ -768,6 +768,24 @@ pub struct DmaMapRecord {
     pub gpu_id: u32,
     pub dev_ptr: usize,
     pub dm_ptr: usize,
+    /// `true` when this mapping requires explicit DMA sync or SWIOTLB bounce buffering.
+    ///
+    /// Exclusivity invariant: a mapping with `needs_sync == true` must be the sole DMA
+    /// mapping on its `alloc_ptr` (never coexisting with a coherent/direct mapping or a
+    /// second bounced mapping), so CPU sync on reads cannot copy a stale bounce buffer
+    /// over newer writes from another GPU.
+    pub needs_sync: bool,
+}
+
+/// Failure reason returned by [`DmaMapLedger::insert_with_sync`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaMapInsertError {
+    Invalid,
+    Duplicate,
+    /// Rejected because admitting the mapping would mix coherent and non-coherent/bounced
+    /// mappings or attach multiple non-coherent/bounced mappings to the same allocation.
+    Conflict,
+    Full,
 }
 
 /// Pure slice-backed DMA-map registry keyed by `(alloc_ptr, gpu_id, dev_ptr)`.
@@ -843,15 +861,44 @@ impl DmaMapLedger {
         0
     }
 
-    pub fn insert(
+    /// Returns `true` if `alloc_ptr` may admit a mapping with `needs_sync` without violating
+    /// non-coherent/bounced exclusivity.
+    ///
+    /// When `exclude_dm_ptr != 0`, that existing record is ignored (used when checking whether
+    /// an already-registered mapping may transition to `needs_sync = true`).
+    pub fn can_admit(
+        slots: &[Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        exclude_dm_ptr: usize,
+        needs_sync: bool,
+    ) -> bool {
+        if alloc_ptr == 0 {
+            return false;
+        }
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            let Some(rec) = slots[i] else {
+                return true;
+            };
+            if rec.alloc_ptr == alloc_ptr
+                && rec.dm_ptr != exclude_dm_ptr
+                && (needs_sync || rec.needs_sync)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn insert_with_sync(
         slots: &mut [Option<DmaMapRecord>],
         alloc_ptr: usize,
         gpu_id: u32,
         dev_ptr: usize,
         dm_ptr: usize,
-    ) -> bool {
+        needs_sync: bool,
+    ) -> Result<(), DmaMapInsertError> {
         if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
-            return false;
+            return Err(DmaMapInsertError::Invalid);
         }
         for i in Self::probe(slots.len(), alloc_ptr) {
             match slots[i] {
@@ -861,27 +908,81 @@ impl DmaMapLedger {
                         gpu_id,
                         dev_ptr,
                         dm_ptr,
+                        needs_sync,
                     });
-                    return true;
+                    return Ok(());
                 }
-                Some(rec)
-                    if rec.alloc_ptr == alloc_ptr
-                        && rec.gpu_id == gpu_id
-                        && rec.dev_ptr == dev_ptr =>
-                {
-                    return false;
+                Some(rec) if rec.alloc_ptr == alloc_ptr => {
+                    if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                        return Err(DmaMapInsertError::Duplicate);
+                    }
+                    if needs_sync || rec.needs_sync {
+                        return Err(DmaMapInsertError::Conflict);
+                    }
                 }
                 Some(_) => {}
+            }
+        }
+        Err(DmaMapInsertError::Full)
+    }
+
+    /// Marks an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)` as `needs_sync = true`,
+    /// returning `false` if any other DMA mapping is registered on `alloc_ptr` (leaving the
+    /// record unchanged).
+    pub fn mark_needs_sync(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+    ) -> bool {
+        if alloc_ptr == 0 || dev_ptr == 0 {
+            return false;
+        }
+        let mut target: Option<usize> = None;
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            let Some(rec) = slots[i] else {
+                break;
+            };
+            if rec.alloc_ptr == alloc_ptr {
+                if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                    target = Some(i);
+                } else {
+                    return false;
+                }
+            }
+        }
+        if let Some(idx) = target {
+            if let Some(rec) = slots[idx].as_mut() {
+                rec.needs_sync = true;
+                return true;
             }
         }
         false
     }
 
+    pub fn insert(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+        dm_ptr: usize,
+    ) -> bool {
+        Self::insert_with_sync(slots, alloc_ptr, gpu_id, dev_ptr, dm_ptr, false).is_ok()
+    }
+
     /// Moves every record of `old` into the empty table `new`. `false` if `new` is too small.
     pub fn rehash(old: &[Option<DmaMapRecord>], new: &mut [Option<DmaMapRecord>]) -> bool {
-        old.iter()
-            .flatten()
-            .all(|r| Self::insert(new, r.alloc_ptr, r.gpu_id, r.dev_ptr, r.dm_ptr))
+        old.iter().flatten().all(|r| {
+            Self::insert_with_sync(
+                new,
+                r.alloc_ptr,
+                r.gpu_id,
+                r.dev_ptr,
+                r.dm_ptr,
+                r.needs_sync,
+            )
+            .is_ok()
+        })
     }
 
     /// Empties slot `hole` and moves later records of its probe run back, so every record stays
@@ -2385,6 +2486,83 @@ mod tests {
         );
         std::println!("1,000 -> 10,000 records: insert x{ri:.2} ({small_insert:?} -> {large_insert:?}), find x{rf:.2} ({small_find:?} -> {large_find:?})");
         assert!(ri < 4.0 && rf < 4.0, "insert x{ri:.2}, find x{rf:.2}");
+    }
+
+    #[test]
+    fn dma_map_ledger_enforces_non_coherent_bounced_exclusivity() {
+        let mut slots = [None; 16];
+        let alloc_a = 0x1000usize;
+        let alloc_b = 0x2000usize;
+
+        // Multi-GPU coherent/direct mappings (`needs_sync = false`) share freely.
+        assert!(DmaMapLedger::can_admit(&slots, alloc_a, 0, false));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_a, 1, 0xd1, 0xa1, false),
+            Ok(())
+        );
+        assert!(DmaMapLedger::can_admit(&slots, alloc_a, 0, false));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_a, 2, 0xd2, 0xa2, false),
+            Ok(())
+        );
+
+        // With coherent mappings present, a non-coherent/bounced mapping is rejected.
+        assert!(!DmaMapLedger::can_admit(&slots, alloc_a, 0, true));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_a, 3, 0xd3, 0xa3, true),
+            Err(DmaMapInsertError::Conflict)
+        );
+        // Upgrading an existing mapping to `needs_sync` also fails while another GPU is mapped.
+        assert!(!DmaMapLedger::can_admit(&slots, alloc_a, 0xa1, true));
+        assert!(!DmaMapLedger::mark_needs_sync(&mut slots, alloc_a, 1, 0xd1));
+
+        // Removing the second GPU leaves a single mapping, which can now transition to bounced.
+        assert_eq!(DmaMapLedger::remove(&mut slots, alloc_a, 2, 0xd2), 0xa2);
+        assert!(DmaMapLedger::can_admit(&slots, alloc_a, 0xa1, true));
+        assert!(DmaMapLedger::mark_needs_sync(&mut slots, alloc_a, 1, 0xd1));
+
+        // Once a bounced mapping is active, neither coherent nor bounced peers may join.
+        assert!(!DmaMapLedger::can_admit(&slots, alloc_a, 0, false));
+        assert!(!DmaMapLedger::can_admit(&slots, alloc_a, 0, true));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_a, 2, 0xd2, 0xa2, false),
+            Err(DmaMapInsertError::Conflict)
+        );
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_a, 3, 0xd3, 0xa3, true),
+            Err(DmaMapInsertError::Conflict)
+        );
+        // The same sole bounced mapping may re-confirm `mark_needs_sync` for additional pages.
+        assert!(DmaMapLedger::mark_needs_sync(&mut slots, alloc_a, 1, 0xd1));
+
+        // An unrelated allocation is unaffected and can admit its own bounced mapping.
+        assert!(DmaMapLedger::can_admit(&slots, alloc_b, 0, true));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut slots, alloc_b, 2, 0xd2, 0xb2, true),
+            Ok(())
+        );
+
+        // Rehash preserves `needs_sync`, so exclusivity holds after growth.
+        let mut grown = [None; 32];
+        assert!(DmaMapLedger::rehash(&slots, &mut grown));
+        assert!(!DmaMapLedger::can_admit(&grown, alloc_a, 0, false));
+        assert!(!DmaMapLedger::can_admit(&grown, alloc_b, 0, false));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut grown, alloc_b, 1, 0xd1, 0xb1, false),
+            Err(DmaMapInsertError::Conflict)
+        );
+
+        // Removing the bounced mapping restores multi-GPU coherent admissibility.
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut grown, 0xd1), 0xa1);
+        assert!(DmaMapLedger::can_admit(&grown, alloc_a, 0, false));
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut grown, alloc_a, 2, 0xd2, 0xa2, false),
+            Ok(())
+        );
+        assert_eq!(
+            DmaMapLedger::insert_with_sync(&mut grown, alloc_a, 3, 0xd3, 0xa3, false),
+            Ok(())
+        );
     }
 }
 

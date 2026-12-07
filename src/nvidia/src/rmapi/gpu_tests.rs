@@ -23908,9 +23908,34 @@ mod pr11_sem_surf_tests {
             os.read_u64(tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF),
             0x1_0000_0030
         );
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max,
+                    slot2_off,
+                ),
+                Some(super::super::gpu::SplitSlotFailureKind::PendingRollback {
+                    orig_max: 10,
+                    provisional_max: 0x1_0000_0030,
+                }),
+                "NO_MEMORY rollback failure must record PendingRollback with original and provisional maxSubmitted"
+            );
+        });
         // Clear `NO_MEMORY`: recovery completes the waiter exactly once!
         node.classes
             .service_user_semsurf_waiters(Some(rec_split.id), Some(2), None, &mut os);
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max,
+                    slot2_off,
+                ),
+                None,
+                "PendingRollback must be cleared after recovery completes"
+            );
+        });
         assert!(!node.classes.has_semsurf_waiters());
         assert_eq!(os.posted_event_files, vec![who.owner]);
         assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
@@ -24412,6 +24437,9 @@ mod pr11_sem_surf_tests {
             inner: &'a mut TestOs,
             read_status_override: Option<nv_rs_abi::NvStatus>,
             fail_write_tok: Option<(OsToken, nv_rs_abi::NvStatus)>,
+            observe_max_on_fail: Option<(OsToken, u64)>,
+            observed_max_at_fail: Option<u64>,
+            cmpxchg_u64_override: Option<nv_rs_abi::NvStatus>,
             u64_reads: usize,
             u32_reads: usize,
         }
@@ -24537,6 +24565,29 @@ mod pr11_sem_surf_tests {
                 }
                 self.inner.kernel_read_u32_status(g, p, o)
             }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                expected: u64,
+                desired: u64,
+            ) -> Result<u64, nv_rs_abi::NvStatus> {
+                if let Some(st) = self.cmpxchg_u64_override {
+                    return Err(st);
+                }
+                self.inner.kernel_cmpxchg_u64(g, p, o, expected, desired)
+            }
+            fn kernel_cmpxchg_u32(
+                &mut self,
+                g: u32,
+                p: OsToken,
+                o: u64,
+                expected: u32,
+                desired: u32,
+            ) -> Result<u32, nv_rs_abi::NvStatus> {
+                self.inner.kernel_cmpxchg_u32(g, p, o, expected, desired)
+            }
             fn kernel_write(
                 &mut self,
                 g: u32,
@@ -24546,6 +24597,9 @@ mod pr11_sem_surf_tests {
             ) -> nv_rs_abi::NvStatus {
                 if let Some((tok, st)) = self.fail_write_tok {
                     if tok == p {
+                        if let Some((max_tok, max_off)) = self.observe_max_on_fail {
+                            self.observed_max_at_fail = Some(self.inner.read_u64(max_tok, max_off));
+                        }
                         return st;
                     }
                 }
@@ -24574,6 +24628,9 @@ mod pr11_sem_surf_tests {
                 inner: &mut os,
                 read_status_override: None,
                 fail_write_tok: None,
+                observe_max_on_fail: None,
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
             };
@@ -24594,11 +24651,15 @@ mod pr11_sem_surf_tests {
 
         // 2) Mapper signal (`write_semsurf_value`) retries on transient `NO_MEMORY` when reading
         //    `maxSubmitted` fails before either word is written, without modifying memory.
+        let writes_before = os.write_calls;
         {
             let mut to = TypedOnlyOs {
                 inner: &mut os,
                 read_status_override: Some(status::NO_MEMORY),
                 fail_write_tok: None,
+                observe_max_on_fail: None,
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
             };
@@ -24608,6 +24669,10 @@ mod pr11_sem_surf_tests {
                 Err(status::NO_MEMORY)
             );
         }
+        assert_eq!(
+            os.write_calls, writes_before,
+            "pre-write NO_MEMORY failure must perform zero backing writes"
+        );
         assert_eq!(os.read_u64(tok_sem, 0), 10);
         assert_eq!(os.read_u64(tok_max, SEMSURF_MAX_SUBMITTED_OFF), 10);
 
@@ -24624,7 +24689,7 @@ mod pr11_sem_surf_tests {
 
         // 3) If `maxSubmitted` was already written and the subsequent payload write fails with
         //    `NO_MEMORY`, `write_semsurf_value` must return terminal `INVALID_STATE` (NOT
-        //    retryable `NO_MEMORY`) and best-effort restore `maxSubmitted`.
+        //    retryable `NO_MEMORY`) and CAS-restore `maxSubmitted`.
         let slot1_off = SEMSURF_STRIDE;
         os.write_u64(tok_sem, slot1_off, 10);
         os.write_u64(tok_max, slot1_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
@@ -24633,6 +24698,9 @@ mod pr11_sem_surf_tests {
                 inner: &mut os,
                 read_status_override: None,
                 fail_write_tok: Some((tok_sem, status::NO_MEMORY)),
+                observe_max_on_fail: Some((tok_max, slot1_off + SEMSURF_MAX_SUBMITTED_OFF)),
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
             };
@@ -24641,11 +24709,137 @@ mod pr11_sem_surf_tests {
                     .write_semsurf_value(&rec_split, 1, 0x1_0000_0099, &mut to),
                 Err(status::INVALID_STATE)
             );
+            assert_eq!(
+                to.observed_max_at_fail,
+                Some(0x1_0000_0099),
+                "maxSubmitted must have advanced provisionally before the payload write failed"
+            );
         }
         assert_eq!(os.read_u64(tok_sem, slot1_off), 10);
         assert_eq!(
             os.read_u64(tok_max, slot1_off + SEMSURF_MAX_SUBMITTED_OFF),
             10
+        );
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max,
+                    slot1_off,
+                ),
+                None,
+                "successful CAS rollback must leave no failure entry"
+            );
+        });
+
+        // 4) If both payload write AND rollback CAS fail transiently (`BUSY_RETRY`/`NO_MEMORY`),
+        //    `write_semsurf_value` must record `PendingRollback` so readers NEVER observe the
+        //    uncommitted provisional `maxSubmitted`, and recovery completes rollback once clear.
+        let slot2_off = 2 * SEMSURF_STRIDE;
+        os.write_u64(tok_sem, slot2_off, 10);
+        os.write_u64(tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+        {
+            let mut to = TypedOnlyOs {
+                inner: &mut os,
+                read_status_override: None,
+                fail_write_tok: Some((tok_sem, status::NO_MEMORY)),
+                observe_max_on_fail: Some((tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF)),
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: Some(status::BUSY_RETRY),
+                u64_reads: 0,
+                u32_reads: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .write_semsurf_value(&rec_split, 2, 0x1_0000_0077, &mut to),
+                Err(status::INVALID_STATE)
+            );
+            assert_eq!(to.observed_max_at_fail, Some(0x1_0000_0077));
+            assert_eq!(
+                node.classes.read_semsurf_value_mut(&rec_split, 2, &mut to),
+                Err(status::BUSY_RETRY),
+                "reader must not observe uncommitted provisional maxSubmitted while rollback is pending"
+            );
+        }
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max,
+                    slot2_off,
+                ),
+                Some(super::super::gpu::SplitSlotFailureKind::PendingRollback {
+                    orig_max: 10,
+                    provisional_max: 0x1_0000_0077,
+                }),
+                "transient rollback failure in write_semsurf_value must record PendingRollback"
+            );
+        });
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec_split, 2, &os),
+            Err(status::BUSY_RETRY)
+        );
+        // Once the transient fault clears, `read_semsurf_value_mut` completes rollback to 10.
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_split, 2, &mut os),
+            Ok(10)
+        );
+        assert_eq!(
+            os.read_u64(tok_max, slot2_off + SEMSURF_MAX_SUBMITTED_OFF),
+            10
+        );
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max,
+                    slot2_off,
+                ),
+                None
+            );
+        });
+
+        // 5) If both payload write AND rollback CAS fail permanently (e.g. `NOT_SUPPORTED`),
+        //    `write_semsurf_value` must poison the slot so subsequent reads fail closed.
+        let slot3_off = 3 * SEMSURF_STRIDE;
+        os.write_u64(tok_sem, slot3_off, 10);
+        os.write_u64(tok_max, slot3_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+        {
+            let mut to = TypedOnlyOs {
+                inner: &mut os,
+                read_status_override: None,
+                fail_write_tok: Some((tok_sem, status::NO_MEMORY)),
+                observe_max_on_fail: Some((tok_max, slot3_off + SEMSURF_MAX_SUBMITTED_OFF)),
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: Some(status::NOT_SUPPORTED),
+                u64_reads: 0,
+                u32_reads: 0,
+            };
+            assert_eq!(
+                node.classes
+                    .write_semsurf_value(&rec_split, 3, 0x1_0000_0088, &mut to),
+                Err(status::INVALID_STATE)
+            );
+            assert_eq!(to.observed_max_at_fail, Some(0x1_0000_0088));
+        }
+        node.classes.test_with_split_parts(|_, _, failures| {
+            assert_eq!(
+                super::super::gpu::GpuClasses::<64>::test_find_split_failure(
+                    failures.as_slice(),
+                    tok_max,
+                    slot3_off,
+                ),
+                Some(super::super::gpu::SplitSlotFailureKind::Poisoned),
+                "permanent rollback failure in write_semsurf_value must record Poisoned"
+            );
+        });
+        assert_eq!(
+            node.classes.read_semsurf_value(&rec_split, 3, &os),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            node.classes.read_semsurf_value_mut(&rec_split, 3, &mut os),
+            Err(status::INVALID_STATE)
         );
     }
 }
