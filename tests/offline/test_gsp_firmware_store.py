@@ -102,6 +102,8 @@ class FirmwareStoreTests(unittest.TestCase):
         ], check=True)
 
     def setUp(self):
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
