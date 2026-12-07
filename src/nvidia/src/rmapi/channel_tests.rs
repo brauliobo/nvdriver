@@ -2747,6 +2747,62 @@ fn runlist_interleave_preserves_default_order_and_applies_weighted_frequency() {
 }
 
 #[test]
+fn rc_retry_delivers_the_latest_recovery_record() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let pages = channel.notifier.unwrap().pages;
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    let channels = &mut world.node.classes.channels;
+
+    world.os.busy_write = true;
+    let time = 0x8877_6655_4433_2211_u64;
+    for (code, engine_type, timestamp) in [(31, 1, 1), (43, 2, time)] {
+        world.engine.time = timestamp;
+        assert_eq!(
+            channels.rc_recover_by_instance(
+                &mut world.engine,
+                &mut world.os,
+                channel.gpu,
+                channel.instance.address,
+                code,
+                engine_type,
+            ),
+            Some((channel.id, group.id, channel.runlist, 0))
+        );
+    }
+    assert!(!world.os.stored.contains_key(&(pages, 8)));
+
+    world.os.busy_write = false;
+    world.engine.time = 3;
+    channels.retry_xid_notifications(&mut world.os);
+    assert_eq!(
+        world.os.stored[&(pages, 0)],
+        ((time >> 32) as u32).to_le_bytes()
+    );
+    assert_eq!(world.os.stored[&(pages, 4)], (time as u32).to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 8)], 43u32.to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 12)], 2u16.to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+}
+
+#[test]
 fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
     let mut world = World::new();
     world.compute_group(TSG, SHARE);

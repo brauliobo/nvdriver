@@ -7849,6 +7849,95 @@ fn semsurf_32bit_max_submitted_stride() {
 
 #[test]
 fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
+    use crate::rmapi::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    struct LegacyOs;
+    impl OsMemory for LegacyOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn check_atomic_backing(&self, _: u32, _: OsToken, _: u64, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_read_u64(&self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0x1122_3344_5566_7788)
+        }
+    }
+
+    let mut legacy = LegacyOs;
+    assert_eq!(legacy.check_atomic_backing(0, 1, 0, 8), Ok(()));
+    assert_eq!(legacy.kernel_read_u64(1, 0), Some(0x1122_3344_5566_7788));
+    for os in [&mut NoOs as &mut dyn OsMemory, &mut legacy] {
+        assert_eq!(
+            os.pin_atomic_backing(0, 1, 0, 8),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            os.kernel_read_u64_status(0, 1, 0),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            os.kernel_read_u32_status(0, 1, 4),
+            Err(status::NOT_SUPPORTED)
+        );
+    }
     check_semsurf_busy_retry(false);
 }
 
@@ -7860,25 +7949,9 @@ fn semsurf_threshold_lowering_retries_after_dma_unmap() {
 fn check_semsurf_busy_retry(monitored: bool) {
     use crate::rmapi::channel::NoEngine;
     use crate::rmapi::gpu::FiredSemWaiter;
-    use crate::rmapi::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
     use nv_rs_abi::NvStatus;
-
-    // Default `OsMemory` pinning and status-preserving read hooks must fail closed with
-    // `NOT_SUPPORTED` instead of delegating to unchecked/wider legacy paths.
-    let mut no_os = NoOs;
-    assert_eq!(
-        no_os.pin_atomic_backing(0, 1, 0, 8),
-        Err(status::NOT_SUPPORTED)
-    );
-    assert_eq!(
-        no_os.kernel_read_u64_status(0, 1, 0),
-        Err(status::NOT_SUPPORTED)
-    );
-    assert_eq!(
-        no_os.kernel_read_u32_status(0, 1, 4),
-        Err(status::NOT_SUPPORTED)
-    );
 
     struct BusyOs {
         next_tok: u64,
@@ -8201,7 +8274,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
         Err(status::INVALID_STATE)
     );
     assert_eq!(
-        node.classes.write_semsurf_value(&rec, 0, 5, &mut no_os),
+        node.classes
+            .write_semsurf_value(&rec, 0, 5, &mut crate::rmapi::memory::NoOs),
         Err(status::INVALID_STATE)
     );
 

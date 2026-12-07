@@ -3874,11 +3874,8 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
             } else {
-                let record = *ch.pending_xid.get_or_insert(xid);
-                let st = record.write(os, gpu, notifier);
-                if st != status::BUSY_RETRY {
-                    ch.pending_xid = None;
-                }
+                let st = xid.write(os, gpu, notifier);
+                ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
                 if st == status::OK {
                     notified = notified.saturating_add(1);
                 }
