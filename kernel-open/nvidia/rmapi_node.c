@@ -2087,6 +2087,30 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     }
 }
 
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_pci *pci = NULL;
+    bool revoked = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            if (nv_rs_rmapi_gpu_nodes[i].owner)
+                pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (pci) {
+        revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
+        nv_rs_pci_put(pci);
+    }
+    return revoked;
+}
+
 /* The pages the encoded addresses of a per-device DMA map occupy: one 8-byte address per page, so one page of the
  * budget per 512 pages of range, plus the fixed `struct nv_rs_rmapi_dma_map` header every map carries - the charge
  * must cover what `struct_size(dm, encoded, count)` actually allocates, or a map whose encoded array sits just under

@@ -93,7 +93,9 @@ int main(void){
  unsigned int ready_calls = 0;
  CHECK(nv_rs_pci_call_unless_suspend_revoked(NULL, record_call_unless_revoked, &ready_calls) == -EINVAL && ready_calls == 0);
  CHECK(nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) == -EIO && ready_calls == 0);
- nv_rs_pci_clear_suspend_dma_revoked(lease);
+ CHECK(!nv_rs_pci_clear_suspend_dma_revoked(NULL));
+ CHECK(nv_rs_pci_clear_suspend_dma_revoked(lease));
+ CHECK(!nv_rs_pci_clear_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) && ready_calls == 1);
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, NULL, NULL));

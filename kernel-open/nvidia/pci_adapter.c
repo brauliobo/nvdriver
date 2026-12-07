@@ -1006,13 +1006,16 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
         pci_clear_master(p->pdev);
     mutex_unlock(&p->access);
 }
-void nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
+bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
 {
+    bool was_revoked;
     if (!p)
-        return;
+        return false;
     mutex_lock(&p->access);
+    was_revoked = p->suspend_dma_revoked;
     WRITE_ONCE(p->suspend_dma_revoked, false);
     mutex_unlock(&p->access);
+    return was_revoked;
 }
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 {

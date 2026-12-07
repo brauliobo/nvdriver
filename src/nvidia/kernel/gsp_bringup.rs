@@ -2375,6 +2375,17 @@ impl GspSessionPool {
         (permanent, retryable_retained)
     }
 
+    /// Returns `true` when any occupied native session slot for `gpu_id` is bound to a
+    /// suspend-DMA-revoked PCI lease.
+    fn has_revoked_session(&self, gpu_id: u32) -> bool {
+        self.sessions.iter().any(|s| {
+            s.is_occupied()
+                && s.gpu_id == gpu_id
+                && !s.pci.is_null()
+                && pci_is_suspend_dma_revoked(s.pci)
+        })
+    }
+
     /// Permanently quarantines every occupied native session slot for `gpu_id` when
     /// PM suspend skips engine teardown because the GPU appeared lost.
     ///
@@ -3123,6 +3134,38 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_has_quarantined_session(gpu_id: u32) -> bool {
     pm_quarantine_state(gpu_id) != PmQuarantineState::None
+}
+
+/// Returns `true` when `gpu_id` is currently DMA-quarantined (native or GA10x) or its
+/// native session / PCI lease reports suspend DMA revocation.
+///
+/// Used by `CMD_GPU_QUERY_STATE_01B2` (`Engine::gpu_is_lost`) so a revoked or quarantined GPU
+/// reports `GPU_IS_LOST` (`0xf`) instead of `RECOVERY_ACTION_NONE` even when `gpu_initialized`
+/// remains set from an earlier publish.
+#[cfg(any(not(nv_rs_edu_guest), test))]
+#[inline(never)]
+pub(crate) fn gpu_is_revoked_or_quarantined(gpu_id: u32) -> bool {
+    if pm_quarantine_state(gpu_id) != PmQuarantineState::None {
+        return true;
+    }
+    let session_revoked = {
+        let _guard = GspSessionsGuard::acquire();
+        unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_revoked_session(gpu_id) }
+    };
+    if session_revoked {
+        return true;
+    }
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_gpu_is_suspend_dma_revoked(gpu_id: u32) -> bool;
+        }
+        unsafe { nv_rs_rmapi_gpu_is_suspend_dma_revoked(gpu_id) }
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        false
+    }
 }
 
 /// Permanently DMA-quarantines any occupied native or GA10x GSP-RM session for `gpu_id`
@@ -5152,6 +5195,17 @@ pub fn forward_escape(
         if !session.active || session.pci.is_null() || session.workspace.is_null() {
             return None;
         }
+        if escape == 0x2a
+            && top.len() >= 0x20
+            && rd_u32_le(top, 8) == nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_STATE_01B2
+            && (session.hs_unquiesced
+                || session.dma_retained
+                || pci_is_suspend_dma_revoked(session.pci))
+        {
+            let st = NvStatus(0xf); // NV_ERR_GPU_IS_LOST
+            wr_u32_le(top, 28, st.0);
+            return Some(st);
+        }
         if session.hs_unquiesced {
             let st = NvStatus(0x40); // NV_ERR_INVALID_STATE
             let status_off = match escape {
@@ -5570,6 +5624,62 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
     }
 }
 
+/// Shared GSP session fact publisher used by both production (`publish_gsp_session_facts_locked`)
+/// and unit tests so rollback tests assert against the exact snapshot + publish sequence
+/// production executes.
+///
+/// Looks up the active, quiesced native session for `gpu_id`, borrows its static identity
+/// metadata (if present), and invokes `publish_node` to snapshot prior `Node` facts into
+/// `out_snapshot` and publish the new VRAM window, static/extended info, and FB topology
+/// (`None` clears any stale override so RMAPI uses the GA10x fallback).
+#[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn publish_gsp_session_facts_with<F>(
+    pool: &GspSessionPool,
+    gpu_id: u32,
+    usable_base: u64,
+    client_end: u64,
+    vram_total_bytes: u64,
+    fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
+    out_snapshot: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
+    publish_node: F,
+) -> bool
+where
+    F: FnOnce(
+        u32,
+        u64,
+        u64,
+        u64,
+        Option<(&[u8; 16], &[u8; 64], &[u8; 64], u8)>,
+        Option<nv_rs_core::rmapi::gpu::FbTopology>,
+        &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
+    ) -> bool,
+{
+    let Some(s) = pool
+        .sessions
+        .iter()
+        .find(|s| s.active && !s.hs_unquiesced && !s.dma_retained && s.gpu_id == gpu_id)
+    else {
+        return false;
+    };
+    let static_info = s.has_static_info.then_some((
+        &s.static_info.gpu_uuid,
+        &s.static_info.gpu_name,
+        &s.static_info.gpu_short_name,
+        s.static_info.chip_sub_rev,
+    ));
+    publish_node(
+        gpu_id,
+        usable_base,
+        client_end,
+        vram_total_bytes,
+        static_info,
+        fb_topology,
+        out_snapshot,
+    )
+}
+
 /// Publishes GSP session VRAM window, static info, and FB topology to `ControlNode` after
 /// capturing the GPU's prior `Node` facts into `out_snapshot` (returning `true` when captured).
 ///
@@ -5590,43 +5700,20 @@ fn publish_gsp_session_facts_locked(
     fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
     out_snapshot: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
 ) -> bool {
-    let snap = pool
-        .sessions
-        .iter()
-        .find(|s| s.active && !s.hs_unquiesced && !s.dma_retained && s.gpu_id == gpu_id)
-        .map(|s| {
-            (
-                s.has_static_info,
-                s.static_info.gpu_uuid,
-                s.static_info.gpu_name,
-                s.static_info.gpu_short_name,
-                s.static_info.chip_sub_rev,
+    publish_gsp_session_facts_with(
+        pool,
+        gpu_id,
+        usable_base,
+        client_end,
+        vram_total_bytes,
+        fb_topology,
+        out_snapshot,
+        |id, base, end, total, info, topo, out| unsafe {
+            crate::rmapi_node::snapshot_and_publish_gsp_session_facts(
+                id, base, end, total, info, topo, out,
             )
-        });
-    if let Some((has_static, uuid, name, short_name, sub_rev)) = snap {
-        unsafe {
-            let captured = crate::rmapi_node::snapshot_gsp_gpu_facts_into(gpu_id, out_snapshot);
-            if usable_base
-                .checked_add(0x20_0000)
-                .is_some_and(|min_end| client_end > min_end)
-            {
-                crate::rmapi_node::set_gsp_video_region(
-                    gpu_id,
-                    usable_base,
-                    client_end - 1,
-                    vram_total_bytes,
-                );
-            }
-            if has_static {
-                crate::rmapi_node::set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
-                crate::rmapi_node::set_gpu_gsp_extended_info_by_id(gpu_id, short_name, sub_rev);
-            }
-            crate::rmapi_node::set_gpu_gsp_fb_topology_by_id(gpu_id, fb_topology);
-            captured
-        }
-    } else {
-        false
-    }
+        },
+    )
 }
 
 /// Verifies under `NodeLockGuard` then `GspSessionsGuard` that `gpu_id` still holds an active,
@@ -12152,10 +12239,23 @@ mod tests {
             captured: bool,
         }
 
-        // 1. First open where park fails (-EIO): snapshot taken before publish is restored
-        //    under NodeLockGuard, clearing VRAM window, topology, static info, and
+        let set_session_static = |uuid: [u8; 16], name: [u8; 64], short: [u8; 64], sub_rev: u8| {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            s.has_static_info = true;
+            s.static_info.gpu_uuid = uuid;
+            s.static_info.gpu_name = name;
+            s.static_info.gpu_short_name = short;
+            s.static_info.chip_sub_rev = sub_rev;
+        };
+
+        // 1. First open where park fails (-EIO): snapshot taken by the shared production
+        //    publisher (`publish_gsp_session_facts_with` -> `snapshot_and_publish_gsp_session_facts`)
+        //    is restored under NodeLockGuard, clearing VRAM window, topology, static info, and
         //    gpu_initialized back to pre-open state while preserving DMA quarantine.
         test_set_session(0, GPU_A, true, false);
+        set_session_static(uuid1, name1, short1, 2);
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12167,17 +12267,22 @@ mod tests {
                     GPU_A,
                     true,
                     &mut ctx,
-                    |c, _| {
-                        c.captured = c.node.snapshot_gsp_gpu_facts_into(GPU_A, &mut c.snap);
-                        assert!(c.captured);
-                        c.node.publish_gsp_session_facts(
+                    |c, pool| {
+                        c.captured = publish_gsp_session_facts_with(
+                            pool,
                             GPU_A,
                             0x20_0000,
                             0x2_0000_0000,
                             0x3_0000_0000,
-                            Some((&uuid1, &name1, &short1, 2)),
                             Some(topo1),
+                            &mut c.snap,
+                            |id, base, end, total, info, topo, out| {
+                                c.node.snapshot_and_publish_gsp_session_facts(
+                                    id, base, end, total, info, topo, out,
+                                )
+                            },
                         );
+                        assert!(c.captured);
                         // Verify facts really were written during publish before park failed.
                         let f = c.node.gpus.facts(GPU_A).unwrap();
                         assert!(f.gpu_initialized);
@@ -12216,6 +12321,7 @@ mod tests {
 
         // 2. Successful start with `TopologyProbeOutcome::Probed(topo1)`: facts stay published.
         test_set_session(0, GPU_A, true, false);
+        set_session_static(uuid1, name1, short1, 2);
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12227,16 +12333,22 @@ mod tests {
                     GPU_A,
                     true,
                     &mut ctx,
-                    |c, _| {
-                        c.captured = c.node.snapshot_gsp_gpu_facts_into(GPU_A, &mut c.snap);
-                        c.node.publish_gsp_session_facts(
+                    |c, pool| {
+                        c.captured = publish_gsp_session_facts_with(
+                            pool,
                             GPU_A,
                             0x20_0000,
                             0x2_0000_0000,
                             0x3_0000_0000,
-                            Some((&uuid1, &name1, &short1, 2)),
                             Some(topo1),
+                            &mut c.snap,
+                            |id, base, end, total, info, topo, out| {
+                                c.node.snapshot_and_publish_gsp_session_facts(
+                                    id, base, end, total, info, topo, out,
+                                )
+                            },
                         );
+                        assert!(c.captured);
                     },
                     |_| unreachable!("restore must not run when park succeeds"),
                     || Ok(()),
@@ -12265,6 +12377,7 @@ mod tests {
         // 3. Clean restart publishing `TopologyProbeOutcome::Fallback` (`fb_topology = None`)
         //    clears the stale `Some(topo1)` override so RMAPI uses the GA10x fallback.
         test_set_session(0, GPU_A, true, false);
+        set_session_static(uuid1, name1, short1, 2);
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12276,16 +12389,22 @@ mod tests {
                     GPU_A,
                     true,
                     &mut ctx,
-                    |c, _| {
-                        c.captured = c.node.snapshot_gsp_gpu_facts_into(GPU_A, &mut c.snap);
-                        c.node.publish_gsp_session_facts(
+                    |c, pool| {
+                        c.captured = publish_gsp_session_facts_with(
+                            pool,
                             GPU_A,
                             0x40_0000,
                             0x2_4000_0000,
                             0x3_0000_0000,
-                            Some((&uuid1, &name1, &short1, 2)),
                             None,
+                            &mut c.snap,
+                            |id, base, end, total, info, topo, out| {
+                                c.node.snapshot_and_publish_gsp_session_facts(
+                                    id, base, end, total, info, topo, out,
+                                )
+                            },
                         );
+                        assert!(c.captured);
                     },
                     |_| unreachable!("restore must not run when park succeeds"),
                     || Ok(()),
@@ -12309,6 +12428,7 @@ mod tests {
         // 4. Subsequent restart whose park fails restores the exact prior session's snapshot
         //    (keeping `0x40_0000..=0x2_3fff_ffff` and `fb_topology = None`, retracting `topo2`).
         test_set_session(0, GPU_A, true, false);
+        set_session_static([0x22u8; 16], name1, short1, 5);
         {
             let mut ctx = NodeCtx {
                 node: node.as_mut(),
@@ -12320,16 +12440,22 @@ mod tests {
                     GPU_A,
                     true,
                     &mut ctx,
-                    |c, _| {
-                        c.captured = c.node.snapshot_gsp_gpu_facts_into(GPU_A, &mut c.snap);
-                        c.node.publish_gsp_session_facts(
+                    |c, pool| {
+                        c.captured = publish_gsp_session_facts_with(
+                            pool,
                             GPU_A,
                             0x80_0000,
                             0x4_0000_0000,
                             0x6_0000_0000,
-                            Some((&[0x22u8; 16], &name1, &short1, 5)),
                             Some(topo2),
+                            &mut c.snap,
+                            |id, base, end, total, info, topo, out| {
+                                c.node.snapshot_and_publish_gsp_session_facts(
+                                    id, base, end, total, info, topo, out,
+                                )
+                            },
                         );
+                        assert!(c.captured);
                     },
                     |c| {
                         if c.captured {
@@ -12356,6 +12482,377 @@ mod tests {
             assert_eq!(f.uuid, uuid1);
             assert_eq!(f.props.subrevision, 2);
         }
+
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn query_state_01b2_returns_gpu_is_lost_when_revoked_or_quarantined_preserving_facts() {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::rmapi::channel::{
+            ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, RamfcPolicy, RUNQUEUES,
+        };
+        use nv_rs_core::rmapi::gpu::{
+            FbTopology, GpuFacts, CLASS_DEVICE, CLASS_SUBDEVICE, CMD_GPU_QUERY_STATE_01B2,
+        };
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
+        use nv_rs_core::rmapi::system::Gpu;
+        use nv_rs_core::rmapi::{escape, status};
+
+        struct VecSlots<T>(std::vec::Vec<Option<T>>);
+        impl<T> SlotStorage<T> for VecSlots<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] { &self.0 }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] { &mut self.0 }
+            fn push_none(&mut self) -> Option<usize> {
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+        struct VecBuf<T>(std::vec::Vec<T>);
+        impl<T> VecStorage<T> for VecBuf<T> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[T] { &self.0 }
+            fn as_mut_slice(&mut self) -> &mut [T] { &mut self.0 }
+            fn clear(&mut self) { self.0.clear(); }
+            fn try_push(&mut self, value: T) -> bool { self.0.push(value); true }
+        }
+        struct TestHostAlloc;
+        impl RmAlloc for TestHostAlloc {
+            type Slots<T> = VecSlots<T>;
+            type Vec<T> = VecBuf<T>;
+        }
+
+        struct SessionStateEngine;
+        impl Engine for SessionStateEngine {
+            fn present(&self, _: u32) -> bool { false }
+            fn kernel_ids(&mut self, _: u32) -> KernelIds {
+                KernelIds { channel_blocks: 0, groups: 0, channels: 0 }
+            }
+            fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> { None }
+            fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
+                RamfcPolicy { flag_3f9: false, engine_mode_84c: None, subdevice: 0 }
+            }
+            fn timestamp(&mut self, _: u32) -> [u32; 2] { [0, 0] }
+            fn dummy_page(&mut self, _: u32) -> Option<u64> { None }
+            fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn method_buffers_free(&mut self, _: u32, _: u32) {}
+            fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+            fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+            fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn instance_flush(&mut self, _: u32, _: Instance) {}
+            fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn enable(&mut self, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn disable(&mut self, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn channel_idle(&mut self, _: u32, _: u32) {}
+            fn unbind(&mut self, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn channel_status(&mut self, _: u32, _: u32) -> u32 { 0 }
+            fn bus_flush(&mut self, _: u32) {}
+            fn runlist_flush(&mut self, _: u32) {}
+            fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn runlist_wait(&mut self, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus { status::NOT_SUPPORTED }
+            fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus { status::NOT_SUPPORTED }
+            fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus { status::NOT_SUPPORTED }
+            fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn video_notify_begin(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn video_notify_write(&mut self, _: u32, _: u64, _: u64, _: &[u8]) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn video_notify_end(&mut self, _: u32, _: u64) {}
+            fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+            fn gr_context_buffers(
+                &mut self,
+                _: u32,
+                _: u32,
+                _: &mut [ContextBuffer; 16],
+            ) -> Result<usize, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn gpu_is_lost(&self, gpu: u32) -> bool {
+                gpu_is_revoked_or_quarantined(gpu)
+            }
+        }
+
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0000_0700;
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_a000);
+
+        let mut node = std::boxed::Box::new(ControlNode::<4, 16, TestHostAlloc>::new());
+        let facts = GpuFacts::new(0x1760_00a1, 0x2504_10de, 0x10de_1537, 0xa1);
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus: 7,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2504,
+                    },
+                    gpu_id: GPU_A,
+                    interrupt_line: 0,
+                    reg_address: 0xde00_0000,
+                    reg_size: 0x100_0000,
+                    fb_address: 0x40_0000_0000,
+                    fb_size: 0x3_0000_0000,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+
+        let topo = FbTopology {
+            bus_width: 192,
+            ram_type: 15,
+            fbp_count: 3,
+            fbp_mask: 0x7,
+            ltc_count: 6,
+            ltc_mask: 0x3f,
+            lts_count: 24,
+            l2_size: 3072,
+            bank_swizzle_alignment: Some(0x1000),
+        };
+        let uuid = [0x33u8; 16];
+        let mut name = [0u8; 64];
+        name[..7].copy_from_slice(b"RTX3060");
+        let mut short_name = [0u8; 64];
+        short_name[..5].copy_from_slice(b"GA106");
+        node.gpu_open(0).unwrap();
+        node.publish_gsp_session_facts(
+            GPU_A,
+            0x20_0000,
+            0x2_0000_0000,
+            0x3_0000_0000,
+            Some((&uuid, &name, &short_name, 3)),
+            Some(topo),
+        );
+        assert!(node.gpus.facts(GPU_A).unwrap().gpu_initialized);
+
+        let caller = Caller {
+            owner: 1,
+            pid: 42,
+            admin: true,
+            gpu_access: !0u32,
+            pinned: false,
+        };
+        let mut os = NoOs;
+        let mut engine = SessionStateEngine;
+
+        let run_call = |node: &mut ControlNode<4, 16, TestHostAlloc>,
+                        os: &mut NoOs,
+                        engine: &mut SessionStateEngine,
+                        call: &Call,
+                        top: &mut [u8],
+                        params: &mut [u8]|
+         -> i32 {
+            let mut writes = UserWrites::default();
+            match node.prepare(call, top) {
+                Step::Finish(rc) => rc,
+                Step::Copy { len, .. } => node.execute_full(
+                    os,
+                    engine,
+                    call,
+                    top,
+                    &mut params[..len],
+                    &mut [],
+                    &mut writes,
+                ),
+            }
+        };
+
+        // Allocate root client, device, and subdevice handles (`NVOS64_PARAMETERS`, 0x30 B).
+        let mut alloc_root = [0u8; 0x30];
+        assert_eq!(
+            run_call(
+                node.as_mut(),
+                &mut os,
+                &mut engine,
+                &Call { caller, escape: escape::RM_ALLOC, control_node: true },
+                &mut alloc_root,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(rd_u32_le(&alloc_root, 40), 0);
+        let h_client = rd_u32_le(&alloc_root, 8);
+
+        let mut dev_params = [0u8; 56];
+        wr_u32_le(&mut dev_params, 4, h_client);
+        dev_params[48] = 2;
+        let mut alloc_dev = [0u8; 0x30];
+        wr_u32_le(&mut alloc_dev, 0, h_client);
+        wr_u32_le(&mut alloc_dev, 4, h_client);
+        wr_u32_le(&mut alloc_dev, 12, CLASS_DEVICE);
+        wr_u32_le(&mut alloc_dev, 16, 0x1000);
+        assert_eq!(
+            run_call(
+                node.as_mut(),
+                &mut os,
+                &mut engine,
+                &Call { caller, escape: escape::RM_ALLOC, control_node: true },
+                &mut alloc_dev,
+                &mut dev_params,
+            ),
+            0
+        );
+        assert_eq!(rd_u32_le(&alloc_dev, 40), 0);
+        let h_dev = rd_u32_le(&alloc_dev, 8);
+
+        let mut sub_params = [0u8; 4];
+        let mut alloc_sub = [0u8; 0x30];
+        wr_u32_le(&mut alloc_sub, 0, h_client);
+        wr_u32_le(&mut alloc_sub, 4, h_dev);
+        wr_u32_le(&mut alloc_sub, 12, CLASS_SUBDEVICE);
+        wr_u32_le(&mut alloc_sub, 16, 0x1000);
+        assert_eq!(
+            run_call(
+                node.as_mut(),
+                &mut os,
+                &mut engine,
+                &Call { caller, escape: escape::RM_ALLOC, control_node: true },
+                &mut alloc_sub,
+                &mut sub_params,
+            ),
+            0
+        );
+        assert_eq!(rd_u32_le(&alloc_sub, 40), 0);
+        let h_sub = rd_u32_le(&alloc_sub, 8);
+
+        let query_01b2 = |node: &mut ControlNode<4, 16, TestHostAlloc>,
+                          os: &mut NoOs,
+                          engine: &mut SessionStateEngine|
+         -> (u32, [u8; 4]) {
+            let mut top = [0u8; 0x20];
+            wr_u32_le(&mut top, 0, h_client);
+            wr_u32_le(&mut top, 4, h_sub);
+            wr_u32_le(&mut top, 8, CMD_GPU_QUERY_STATE_01B2);
+            wr_u32_le(&mut top, 16, 0x1000);
+            wr_u32_le(&mut top, 24, 4);
+            let mut params = [0xa5u8; 4];
+            assert_eq!(
+                run_call(
+                    node,
+                    os,
+                    engine,
+                    &Call { caller, escape: escape::RM_CONTROL, control_node: true },
+                    &mut top,
+                    &mut params,
+                ),
+                0
+            );
+            (rd_u32_le(&top, 28), params)
+        };
+
+        // 1. Live active unrevoked native session -> OK + RECOVERY_ACTION_NONE (0).
+        test_set_session(0, GPU_A, true, false);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            unsafe {
+                (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0].pci = fake_pci;
+            }
+        }
+        assert_eq!(query_01b2(node.as_mut(), &mut os, &mut engine), (0, [0; 4]));
+
+        // 2. Suspend DMA revocation on native session -> GPU_IS_LOST (0xf) even though
+        //    gpu_initialized == true, while identity and topology stay untouched.
+        test_revoke_pci_for_suspend(fake_pci);
+        let (st, params) = query_01b2(node.as_mut(), &mut os, &mut engine);
+        assert_eq!(st, 0xf);
+        assert_eq!(params, [0xa5u8; 4]);
+        {
+            let f = node.gpus.facts(GPU_A).unwrap();
+            assert!(f.gpu_initialized);
+            assert_eq!(f.uuid, uuid);
+            assert_eq!(f.gpu_name, name);
+            assert_eq!(f.props.subrevision, 3);
+            assert_eq!(f.fb_topology, Some(topo));
+            assert_eq!(node.gpus.gpu_short_name(GPU_A), short_name);
+        }
+
+        // 3. Clearing revocation restores OK + RECOVERY_ACTION_NONE (0).
+        test_clear_pci_suspend_revoked(fake_pci);
+        assert_eq!(query_01b2(node.as_mut(), &mut os, &mut engine), (0, [0; 4]));
+
+        // 4. Permanent quarantine after failed park (active == false, hs_unquiesced == true,
+        //    dma_retained == true) with stale gpu_initialized == true -> GPU_IS_LOST (0xf),
+        //    preserving restored identity and topology.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let s = unsafe { &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0] };
+            s.active = false;
+            s.hs_unquiesced = true;
+            s.dma_retained = true;
+        }
+        let (st, _) = query_01b2(node.as_mut(), &mut os, &mut engine);
+        assert_eq!(st, 0xf);
+        {
+            let f = node.gpus.facts(GPU_A).unwrap();
+            assert_eq!(f.uuid, uuid);
+            assert_eq!(f.gpu_name, name);
+            assert_eq!(f.props.subrevision, 3);
+            assert_eq!(f.fb_topology, Some(topo));
+            assert_eq!(node.gpus.gpu_short_name(GPU_A), short_name);
+        }
+
+        // 5. Retryable retained native session (dma_retained == true, hs_unquiesced == false)
+        //    -> GPU_IS_LOST (0xf).
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let s = unsafe { &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0] };
+            s.hs_unquiesced = false;
+            s.dma_retained = true;
+        }
+        let (st, _) = query_01b2(node.as_mut(), &mut os, &mut engine);
+        assert_eq!(st, 0xf);
 
         test_clear_sessions();
     }

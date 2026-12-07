@@ -1728,22 +1728,52 @@ impl Ga10xGsp {
         self.shm.read(&mut self.dma, off, dst)
     }
 
+    #[inline]
+    fn push_commit_with<FWritePtr, FDoorbell>(
+        write_ptr: FWritePtr,
+        ring_doorbell: FDoorbell,
+    ) -> Result<(), (i32, bool)>
+    where
+        FWritePtr: FnOnce() -> Result<(), i32>,
+        FDoorbell: FnOnce() -> Result<(), i32>,
+    {
+        write_ptr().map_err(|e| (e, false))?;
+        ring_doorbell().map_err(|e| (e, true))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn finish_staged_push(
+        &mut self,
+        function: u32,
+        seq: u32,
+        res: Result<(), (i32, bool)>,
+    ) -> Result<(), (i32, bool)> {
+        if let Err((e, published)) = res {
+            if published {
+                self.mark_stale(function, seq);
+            }
+            return Err((e, published));
+        }
+        Ok(())
+    }
+
     #[inline(never)]
-    fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
+    fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), (i32, bool)> {
         // This path boots 580 firmware, which only accepts the legacy element header.
         let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
-            return Err(E2BIG);
+            return Err((E2BIG, false));
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
-            .map_err(fw_errno)?;
+            .map_err(|e| (fw_errno(e), false))?;
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
         let q = self.queues;
         let cnt = q.count;
         let mut wptr = self.shm_rd32(q.cmdq_write_ptr());
         if wptr >= cnt {
-            return Err(EIO);
+            return Err((EIO, false));
         }
         let (mut off, mut left) = (0usize, len);
         while left > 0 {
@@ -1758,14 +1788,15 @@ impl Ga10xGsp {
                     break free;
                 }
                 if now_ns() > end {
-                    return Err(ETIMEDOUT);
+                    return Err((ETIMEDOUT, false));
                 }
                 sleep_us(10);
             };
             let step = free.min(cnt - wptr);
             let size = left.min(step as usize * GSP_PAGE as usize);
             let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
-            self.shm_write(q.cmdq_entry(wptr), &elem[off..off + size])?;
+            self.shm_write(q.cmdq_entry(wptr), &elem[off..off + size])
+                .map_err(|e| (e, false))?;
             wptr += (size as u64).div_ceil(GSP_PAGE) as u32;
             if wptr == cnt {
                 wptr = 0;
@@ -1773,9 +1804,12 @@ impl Ga10xGsp {
             off += size;
             left -= size;
         }
-        self.shm_wr32(q.cmdq_write_ptr(), wptr)?;
-        self.regs.wr_unless_revoked(GSP + 0xc00, 0)?; // NV_PGSP_QUEUE_HEAD(0): the doorbell
-        Ok(())
+        let wptr_off = q.cmdq_write_ptr();
+        let regs = self.regs;
+        Self::push_commit_with(
+            || self.shm_wr32(wptr_off, wptr),
+            || regs.wr_unless_revoked(GSP + 0xc00, 0), // NV_PGSP_QUEUE_HEAD(0): the doorbell
+        )
     }
 
     fn msgq_used(&self) -> u32 {
@@ -2143,9 +2177,12 @@ impl Ga10xGsp {
         self.posted_count > 0
     }
 
-    /// True if the GSP-RM message queue currently has unread pages.
+    /// True if the GSP-RM message queue currently has unread pages and the PCI lease is not
+    /// suspend-DMA-revoked.
     pub(crate) fn has_pending_msgq(&self) -> bool {
-        self.running && self.msgq_used() >= 1
+        self.running
+            && !crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci)
+            && self.msgq_used() >= 1
     }
 
     /// Pops the next queued `EVENT_POST_EVENT` (`0x1003`) record, if any.
@@ -2157,7 +2194,7 @@ impl Ga10xGsp {
         let ev = self.posted_events[usize::from(self.posted_head)];
         self.posted_head = ((usize::from(self.posted_head) + 1) % cap) as u16;
         self.posted_count -= 1;
-        if self.running && self.msgq_used() >= 1 && (self.posted_count as usize) < cap {
+        if self.has_pending_msgq() && (self.posted_count as usize) < cap {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         Some(ev)
@@ -2166,10 +2203,12 @@ impl Ga10xGsp {
     /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
     /// (called under `nv_rs_rmapi_lock` when the GSP stall interrupt fires).
     /// Stops before `posted_events` fills so distinct completions are never dropped.
+    /// Does not drain or re-arm while the PCI lease is suspend-DMA-revoked; recovery
+    /// re-arms the deferred worker once after clearing revocation.
     /// Returns the number of events processed.
     #[inline(never)]
-    pub(crate) fn drain_events(&mut self) -> usize {
-        if !self.running {
+    fn drain_events_with(&mut self, rearm: impl FnOnce()) -> usize {
+        if !self.running || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
             return 0;
         }
         let mut drained = 0usize;
@@ -2189,10 +2228,19 @@ impl Ga10xGsp {
                 drained += 1;
             }
         }
-        if self.running && self.msgq_used() >= 1 {
-            unsafe { nv_rs_rmapi_engine_events_later() };
+        if self.has_pending_msgq() {
+            rearm();
         }
         drained
+    }
+
+    /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
+    /// (called under `nv_rs_rmapi_lock` when the GSP stall interrupt fires).
+    /// Stops before `posted_events` fills so distinct completions are never dropped.
+    /// Returns the number of events processed.
+    #[inline(never)]
+    pub(crate) fn drain_events(&mut self) -> usize {
+        self.drain_events_with(|| unsafe { nv_rs_rmapi_engine_events_later() })
     }
 
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
@@ -2203,7 +2251,9 @@ impl Ga10xGsp {
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, tx, seq)?;
+        let pushed = self.push(function, tx, seq);
+        self.finish_staged_push(function, seq, pushed)
+            .map_err(|(e, _)| e)?;
         self.wait(function, seq, rx, RPC_TIMEOUT_MS)
     }
 
@@ -2221,8 +2271,9 @@ impl Ga10xGsp {
     }
 
     /// One RPC with the request in `buf[..tx_len]`, carrying `Err((errno, published))` so callers
-    /// distinguish pre-publication rejections (e.g. transport already stopped) from post-publication
-    /// receive/reply failures (including `ENODEV` if a malformed reply stops the transport).
+    /// distinguish pre-publication rejections (e.g. transport already stopped or failed before
+    /// advancing the shared command-queue write pointer) from post-publication failures (including
+    /// doorbell-write failures after the write pointer advanced and receive/reply failures).
     #[inline(never)]
     pub fn rpc_inplace_staged(
         &mut self,
@@ -2236,8 +2287,8 @@ impl Ga10xGsp {
         let tx_len = tx_len.min(buf.len());
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)
-            .map_err(|e| (e, false))?;
+        let pushed = self.push(function, &buf[..tx_len], seq);
+        self.finish_staged_push(function, seq, pushed)?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
             .map_err(|e| (e, true))
     }
@@ -2253,7 +2304,9 @@ impl Ga10xGsp {
     fn send(&mut self, function: u32, tx: &[u8]) -> Result<(), i32> {
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, tx, seq)?;
+        let pushed = self.push(function, tx, seq);
+        self.finish_staged_push(function, seq, pushed)
+            .map_err(|(e, _)| e)?;
         self.mark_stale(function, seq);
         Ok(())
     }
@@ -3915,5 +3968,105 @@ mod tests {
             Ok(true)
         );
         assert_eq!((last, writes), ((0x11_0624, 0xab00_00f5), 2));
+    }
+
+    #[test]
+    fn push_commit_and_stale_tracking_distinguishes_pre_store_and_post_store_doorbell_failure() {
+        let mut gsp = unsafe {
+            let mut b = std::boxed::Box::<Ga10xGsp>::new_uninit();
+            core::ptr::write_bytes(b.as_mut_ptr(), 0, 1);
+            b.assume_init()
+        };
+
+        // 1. Pre-store failure (shared queue write-pointer store fails): doorbell is not rung,
+        //    published == false, and the sequence is NOT recorded as stale.
+        let mut doorbell_called = false;
+        let pre_err = Ga10xGsp::push_commit_with(
+            || Err(EIO),
+            || {
+                doorbell_called = true;
+                Ok(())
+            },
+        );
+        assert!(!doorbell_called);
+        assert_eq!(pre_err, Err((EIO, false)));
+        assert_eq!(gsp.finish_staged_push(0x49, 101, pre_err), Err((EIO, false)));
+        assert!(!gsp.take_stale(0x49, 101));
+
+        // 2. Post-store doorbell failure (write pointer already advanced): published == true,
+        //    and finish_staged_push records the sequence as stale so late replies stay tracked
+        //    and staged callers invalidate cached policy.
+        let mut wptr_written = false;
+        let post_err = Ga10xGsp::push_commit_with(
+            || {
+                wptr_written = true;
+                Ok(())
+            },
+            || Err(EIO),
+        );
+        assert!(wptr_written);
+        assert_eq!(post_err, Err((EIO, true)));
+        assert_eq!(gsp.finish_staged_push(0x49, 102, post_err), Err((EIO, true)));
+        assert!(gsp.take_stale(0x49, 102));
+        assert!(!gsp.take_stale(0x49, 102));
+
+        // 3. Clean commit succeeds without marking stale.
+        let ok = Ga10xGsp::push_commit_with(|| Ok(()), || Ok(()));
+        assert_eq!(gsp.finish_staged_push(0x49, 103, ok), Ok(()));
+        assert!(!gsp.take_stale(0x49, 103));
+    }
+
+    #[test]
+    fn revoked_lease_suppresses_pending_msgq_and_drain_rearm_until_recovery() {
+        let _serial = crate::gsp_bringup::TEST_SESSIONS_SERIAL.lock().unwrap();
+        crate::gsp_bringup::test_clear_sessions();
+
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_9000);
+        let q = fw::Queues::new(QUEUE_BYTES);
+        let shm_len = (QUEUE_BYTES as usize) * 2;
+        let mut shm = std::vec![0u8; shm_len];
+        let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+
+        // Put one unread page in MSGQ (write_ptr = 1, read_ptr = 0).
+        let wptr_off = q.msgq_write_ptr() as usize;
+        shm[wptr_off..wptr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut gsp = unsafe {
+            let mut b = std::boxed::Box::<Ga10xGsp>::new_uninit();
+            core::ptr::write_bytes(b.as_mut_ptr(), 0, 1);
+            b.assume_init()
+        };
+        gsp.pci = fake_pci;
+        gsp.queues = q;
+        gsp.shm_cpu = shm.as_mut_ptr();
+        gsp.shm_bytes = shm.len();
+        gsp.elem = elem.as_mut_ptr();
+        gsp.running = true;
+
+        // 1. Live lease with unread MSGQ page: pending check is true.
+        assert!(gsp.has_pending_msgq());
+
+        // 2. Revoked lease: pending check returns false and drain_events_with neither drains
+        //    nor re-arms the deferred worker (preventing the 1 ms spin loop).
+        crate::gsp_bringup::test_revoke_pci_for_suspend(fake_pci);
+        assert!(!gsp.has_pending_msgq());
+        let mut rearms = 0u32;
+        let drained = gsp.drain_events_with(|| rearms += 1);
+        assert_eq!(drained, 0);
+        assert_eq!(rearms, 0);
+
+        // 3. Recovery clears revocation: pending check becomes true again so the one-shot
+        //    post-recovery re-arm sees the unread MSGQ page immediately.
+        crate::gsp_bringup::test_clear_pci_suspend_revoked(fake_pci);
+        assert!(gsp.has_pending_msgq());
+
+        // 4. With posted_events full on a live lease, drain_events_with exits loop without
+        //    consuming MSGQ and re-arms once so unread pages are drained after consumers free space.
+        gsp.posted_count = POSTED_EVENT_RING as u16;
+        let drained = gsp.drain_events_with(|| rearms += 1);
+        assert_eq!(drained, 0);
+        assert_eq!(rearms, 1);
+
+        crate::gsp_bringup::test_clear_sessions();
     }
 }

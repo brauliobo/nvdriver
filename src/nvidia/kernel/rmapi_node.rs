@@ -2258,58 +2258,34 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
-/// Exposes the usable VRAM range below WPR2 (and effective total VRAM after `vram_limit_mb`
-/// clamping) to `ControlNode` after GSP-RM boot.
+/// Captures a GPU's pre-publish `ControlNode` facts into `out_snapshot` and publishes the
+/// GSP-RM session VRAM window, optional static/extended identity, and framebuffer topology
+/// (`None` clears any stale override) under `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn set_gsp_video_region(
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn snapshot_and_publish_gsp_session_facts(
     gpu_id: u32,
-    base: u64,
-    last: u64,
+    usable_base: u64,
+    client_end: u64,
     vram_total_bytes: u64,
-) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() || last <= base {
-            return;
-        }
-        let node = &mut *node_ptr;
-        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
-            if vram_total_bytes != 0 {
-                facts.vram_total_bytes = vram_total_bytes;
-            }
-        }
-    }
-}
-
-/// Sets or clears a GPU's board-specific FB topology in `ControlNode` after GSP-RM boot.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn set_gpu_gsp_fb_topology_by_id(
-    gpu_id: u32,
-    topo: Option<nv_rs_core::rmapi::gpu::FbTopology>,
-) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        (&mut *node_ptr).set_gpu_gsp_fb_topology_by_id(gpu_id, topo);
-    }
-}
-
-/// Snapshots a GPU's GSP-published `ControlNode` facts before updating them so a failed
-/// runtime-worker park can restore the exact prior `Node` state under `nv_rs_rmapi_node_lock`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn snapshot_gsp_gpu_facts_into(
-    gpu_id: u32,
-    out: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
+    static_info: Option<(&[u8; 16], &[u8; 64], &[u8; 64], u8)>,
+    fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
+    out_snapshot: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
 ) -> bool {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return false;
         }
-        (&*node_ptr).snapshot_gsp_gpu_facts_into(gpu_id, out)
+        (&mut *node_ptr).snapshot_and_publish_gsp_session_facts(
+            gpu_id,
+            usable_base,
+            client_end,
+            vram_total_bytes,
+            static_info,
+            fb_topology,
+            out_snapshot,
+        )
     }
 }
 
@@ -2326,34 +2302,6 @@ pub(crate) unsafe fn restore_gsp_gpu_facts(
             return;
         }
         (&mut *node_ptr).restore_gsp_gpu_facts(gpu_id, snap);
-    }
-}
-
-/// Populates a GPU's UUID and marketing name in `ControlNode` after GSP-RM static config arrives.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn set_gpu_gsp_static_info_by_id(gpu_id: u32, uuid: [u8; 16], name: [u8; 64]) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        (&mut *node_ptr).set_gpu_gsp_static_info_by_id(gpu_id, uuid, name);
-    }
-}
-
-/// Populates a GPU's short name and chip subrevision in `ControlNode` after GSP-RM static config arrives.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn set_gpu_gsp_extended_info_by_id(
-    gpu_id: u32,
-    short_name: [u8; 64],
-    subrevision: u8,
-) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        (&mut *node_ptr).set_gpu_gsp_extended_info_by_id(gpu_id, short_name, subrevision);
     }
 }
 

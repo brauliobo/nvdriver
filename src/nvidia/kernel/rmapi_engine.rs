@@ -6718,6 +6718,18 @@ impl Engine for LiveEnginePool {
             .any(|e| e.active && e.last_map_unconfirmed())
     }
 
+    fn gpu_is_lost(&self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_bringup::gpu_is_revoked_or_quarantined(gpu)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            false
+        }
+    }
+
     fn address_space_active(&self, gpu: u32) -> bool {
         if self.by_gpu(gpu).is_some() {
             return true;

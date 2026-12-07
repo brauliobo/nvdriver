@@ -6082,6 +6082,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Captures `gpu_id`'s pre-publish `Node` facts into `out_snapshot` (returning `true` when
+    /// `gpu_id` exists in `self.gpus`) and publishes GSP-RM session VRAM window, optional
+    /// static/extended identity, and framebuffer topology (`None` clears any prior override so
+    /// RMAPI uses the GA10x fallback) into `Node`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_and_publish_gsp_session_facts(
+        &mut self,
+        gpu_id: u32,
+        usable_base: u64,
+        client_end: u64,
+        vram_total_bytes: u64,
+        static_info: Option<(&[u8; 16], &[u8; 64], &[u8; 64], u8)>,
+        fb_topology: Option<crate::rmapi::gpu::FbTopology>,
+        out_snapshot: &mut GspGpuFactsSnapshot,
+    ) -> bool {
+        let captured = self.snapshot_gsp_gpu_facts_into(gpu_id, out_snapshot);
+        self.publish_gsp_session_facts(
+            gpu_id,
+            usable_base,
+            client_end,
+            vram_total_bytes,
+            static_info,
+            fb_topology,
+        );
+        captured
+    }
+
     /// Publishes GSP-RM session VRAM window, optional static/extended identity, and framebuffer
     /// topology (`None` clears any prior override so RMAPI uses the GA10x fallback) into `Node`.
     #[inline(never)]

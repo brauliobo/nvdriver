@@ -857,6 +857,13 @@ pub trait Engine {
     fn has_engine(&self) -> bool {
         true
     }
+
+    /// Returns `true` when `gpu` is known to be lost, suspend-DMA-revoked, or DMA-quarantined
+    /// by a live/retained session, so recovery-action queries (`CMD_GPU_QUERY_STATE_01B2`) must
+    /// report `GPU_IS_LOST` (`0xf`) even if cached `gpu_initialized` metadata is still set.
+    fn gpu_is_lost(&self, _gpu: u32) -> bool {
+        false
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into

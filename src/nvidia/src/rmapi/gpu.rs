@@ -11360,9 +11360,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_NOOP_0167 => status::OK,
             // `_nv057839rm` (`0x208001b2`, 4 bytes): if `gpu+0x915 != 0` (initialized live GPU),
             // calls `_nv030684rm` -> `*params = *(gpu+0x9c8)` (0 = RECOVERY_ACTION_NONE), returns OK;
-            // otherwise returns `0xf` (`GPU_IS_LOST`).
+            // otherwise (or when the GPU's native session / PCI lease reports revocation or
+            // quarantine) returns `0xf` (`GPU_IS_LOST`).
             CMD_GPU_QUERY_STATE_01B2 => {
-                if !gpu.gpu_initialized {
+                if self.engine.gpu_is_lost(entry.gpu_id) || !gpu.gpu_initialized {
                     return NvStatus(0xf);
                 }
                 if params.len() < 4 {
