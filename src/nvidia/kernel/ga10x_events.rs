@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
@@ -878,7 +879,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu) {
+pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
@@ -886,7 +887,13 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
     let mut closed = true;
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
-        let close_rc = unsafe { nv_rs_irq_close(irq) };
+        let close_rc = unsafe {
+            if hardware_live {
+                nv_rs_irq_close(irq)
+            } else {
+                nv_rs_irq_close_lost(irq)
+            }
+        };
         if close_rc != 0 {
             // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
             // a registered IRQ owner.

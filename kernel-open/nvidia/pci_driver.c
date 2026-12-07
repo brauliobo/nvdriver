@@ -35,7 +35,7 @@ extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
-extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id);
+extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
@@ -335,7 +335,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev));
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev), true);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
@@ -522,7 +522,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
          * entering D3hot with a live worker is unsafe and mid-teardown cannot
          * be rolled back without first retiring the worker. */
         stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id);
+        clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
         if (stop_err)
             dev_warn(dev, "runtime worker teardown reported error during PM suspend (%d)\n",
                      stop_err);
@@ -682,6 +682,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
+        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
         nv_rs_gpu_pm_resume_fail(gpu);
         dev_err(dev,
@@ -709,6 +710,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
             }
             quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
+                nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
                 nv_rs_gpu_pm_resume_fail(gpu);
                 dev_err(dev,
@@ -851,7 +853,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id);
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
         if (stop_err)
             dev_warn(dev, "runtime worker teardown reported error during runtime suspend (%d)\n",
                      stop_err);
@@ -882,6 +884,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     gpu_id = nv_rs_pdev_gpu_id(pdev);
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
+        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
         dev_err(dev,
                 "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
@@ -904,6 +907,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
             }
             quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
+                nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
                 dev_err(dev,
                         "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
@@ -1022,6 +1026,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         pci_clear_master(pdev);
+        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         dev_err(&pdev->dev,
                 "nvidia_rs: refusing AER slot_reset for permanently DMA-quarantined GSP session (gpu_id=0x%08x); disconnecting device\n",
                 gpu_id);

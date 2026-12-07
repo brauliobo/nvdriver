@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -3863,7 +3864,7 @@ impl Ga10xGsp {
         }
     }
 
-    fn release_os(&mut self) {
+    pub(crate) fn release_os(&mut self) {
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
             self.vbios = ptr::null_mut();
@@ -4907,17 +4908,17 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
     unsafe { Heap::<Ga10xGsp>::zeroed() }
 }
 
-/// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
-/// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
-/// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
-/// remains unrestored. `h` is the zeroed state from [`alloc_state`], allocated by the caller before the boot starts,
-/// so a failed allocation is told apart from a boot that touched the GPU.
-/// The error is `(errno, dma_leaked, pending_hbm_baseline, launch_reached)`: `launch_reached` false means the boot
-/// failed before its first step that can start firmware on a falcon, with nothing started there.
-pub(crate) fn boot(
-    mut h: Heap<Ga10xGsp>,
-    pci: *mut c_void,
-) -> Result<Heap<Ga10xGsp>, (i32, bool, u32, bool)> {
+pub(crate) struct BootFailure {
+    pub error: i32,
+    pub dma_leaked: bool,
+    pub pending_hbm: u32,
+    pub launch_reached: bool,
+    pub retained: Option<Heap<Ga10xGsp>>,
+}
+
+/// Boots GSP-RM using the zeroed state from [`alloc_state`]. On failure the caller
+/// retains any DMA owner still holding the PCI lease and any unrestored GA100 HBM baseline.
+pub(crate) fn boot(mut h: Heap<Ga10xGsp>, pci: *mut c_void) -> Result<Heap<Ga10xGsp>, BootFailure> {
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     g.gmc = gmc_active();
@@ -4966,7 +4967,13 @@ pub(crate) fn boot(
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        (e.0, false, 0, false)
+        BootFailure {
+            error: e.0,
+            dma_leaked: false,
+            pending_hbm: 0,
+            launch_reached: false,
+            retained: None,
+        }
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
@@ -4986,15 +4993,26 @@ pub(crate) fn boot(
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;
-        let fini = g.fini();
+        #[cfg(not(test))]
+        let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let fini = if unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) } {
+            g.release_os();
+            FiniStatus {
+                dma_closed: false,
+                pending_hbm_baseline: g.ga100_hbm_baseline,
+            }
+        } else {
+            g.fini()
+        };
         let dma_leaked = !fini.dma_closed;
-        if dma_leaked {
-            // System memory kept on purpose (falcons were not confirmed stopped),
-            // but release the PCI lease so unbind/rmmod frees BAR0 (#739).
-            g.abandon_dma_pci();
-            let _ = h.into_raw();
-        }
-        return Err((e, dma_leaked, fini.pending_hbm_baseline, launch_reached));
+        let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);
+        return Err(BootFailure {
+            error: e,
+            dma_leaked,
+            pending_hbm: fini.pending_hbm_baseline,
+            launch_reached,
+            retained,
+        });
     }
     Ok(h)
 }

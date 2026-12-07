@@ -1118,6 +1118,10 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
         return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
+void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
+{
+    dev_err(nv_rs_pci_device(pci), "GSP Falcon stop failed (NvStatus 0x%08x)\n", status);
+}
 void nv_rs_open_trace(const char *where)
 {
     if (!READ_ONCE(open_trace))

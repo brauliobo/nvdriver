@@ -1031,7 +1031,11 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
         error = -EIO;
     } else if (enable) {
+        u16 cmd;
         pci_set_master(p->pdev);
+        if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
+            cmd == U16_MAX || !(cmd & PCI_COMMAND_MASTER))
+            error = -EIO;
     } else {
         pci_clear_master(p->pdev);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -1089,7 +1093,10 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
-    error = nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_pci_quiesce_dma_locked(p);
+    if (pci_dev_is_disconnected(p->pdev))
+        error = 0;
+    else
+        error = p->removed ? -ENODEV : nv_rs_pci_quiesce_dma_locked(p);
     mutex_unlock(&p->access);
     return error;
 }

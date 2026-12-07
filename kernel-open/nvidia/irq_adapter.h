@@ -48,6 +48,7 @@ int nv_rs_irq_arm(struct nv_rs_irq *irq);
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
 /* Failed mask retains every handler/vector/PCI/module lease for retry. */
 int nv_rs_irq_close(struct nv_rs_irq *irq);
+int nv_rs_irq_close_lost(struct nv_rs_irq *irq);
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *irq);
 unsigned int nv_rs_irq_mode(const struct nv_rs_irq *irq);
 #endif

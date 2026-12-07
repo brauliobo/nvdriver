@@ -128,6 +128,9 @@ const EIO: i32 = -5;
 pub struct LinuxDma {
     context: Option<NonNull<c_void>>,
 }
+
+// The unique owner can move between threads; the C context synchronizes access.
+unsafe impl Send for LinuxDma {}
 impl Drop for LinuxDma {
     fn drop(&mut self) {
         if let Some(context) = self.context.take() {

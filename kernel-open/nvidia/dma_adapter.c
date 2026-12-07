@@ -209,7 +209,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
      * verified, fail closed and keep the PCI lease so BAR0 cannot pass to a
      * new owner while the device may still be mastering DMA. */
     quiesce_err = nv_rs_pci_quiesce_dma(pci);
-    if (quiesce_err != 0 && quiesce_err != -ENODEV) {
+    if (quiesce_err) {
         mutex_unlock(&ctx->lock);
         dev_warn(ctx->device,
                  "nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n",
