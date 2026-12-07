@@ -1210,6 +1210,30 @@ pub unsafe extern "C" fn nv_rs_dma_reg_mark_needs_sync(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_clear_needs_sync(
+    alloc_ptr: *mut c_void,
+    gpu_id: u32,
+    dev_ptr: *mut c_void,
+) -> bool {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    match DmaMapLedger::clear_needs_sync_checked(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) {
+        Some(true) => {
+            unsafe {
+                DMA_MAP_NEEDS_SYNC_COUNT = DMA_MAP_NEEDS_SYNC_COUNT.saturating_sub(1);
+            }
+            true
+        }
+        Some(false) => true,
+        None => false,
+    }
+}
+
 /// O(1) check for whether any active DMA mapping in the registry requires explicit
 /// synchronization (`needs_sync == true`). Used by `rmapi_node.c` to keep coherent
 /// multi-GPU sharing O(1) while enforcing bounced exclusivity across physical-page aliases.

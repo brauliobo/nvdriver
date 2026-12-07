@@ -740,6 +740,7 @@ bool nv_rs_dma_reg_can_admit(void *alloc_ptr, void *exclude_dm, bool needs_sync)
 u32 nv_rs_dma_reg_insert(void *alloc_ptr, u32 gpu_id, void *dev_ptr, void *dm_ptr,
                          bool needs_sync);
 bool nv_rs_dma_reg_mark_needs_sync(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
+bool nv_rs_dma_reg_clear_needs_sync(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 bool nv_rs_dma_reg_has_any_needs_sync(void);
 size_t nv_rs_dma_reg_slot_len(void);
 bool nv_rs_dma_reg_entry_at(size_t idx, void **out_alloc_ptr, void **out_dev_ptr,
@@ -5592,6 +5593,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     struct nv_rs_rmapi_dma_map *dm = NULL;
     struct device *dev;
     u64 i, map_pages, reserved;
+    unsigned long inline_bits[4] = { 0 };
+    unsigned long *newly_mapped_bits = NULL;
+    u64 newly_mapped_count = 0;
+    bool prev_needs_sync = false;
+    unsigned long prev_min_pfn = 0, prev_max_pfn = 0;
+    u64 prev_mapped_pages_count = 0;
     bool user_pinned, created = false;
     u32 rc = 0;
 
@@ -5814,6 +5821,32 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
                 }
             }
         }
+        if (rc == 0 && !created) {
+            bool any_unmapped = false;
+
+            for (i = 0; i < count; i++) {
+                if (!dm->encoded[start_page + i]) {
+                    any_unmapped = true;
+                    break;
+                }
+            }
+            if (any_unmapped) {
+                prev_needs_sync = dm->needs_sync;
+                prev_min_pfn = dm->mapped_min_pfn;
+                prev_max_pfn = dm->mapped_max_pfn;
+                prev_mapped_pages_count = dm->mapped_pages_count;
+                if (count <= ARRAY_SIZE(inline_bits) * BITS_PER_LONG) {
+                    newly_mapped_bits = inline_bits;
+                } else if (count > (u64)(SIZE_MAX - BITS_PER_LONG)) {
+                    rc = NV_RS_STATUS_NO_MEMORY;
+                } else {
+                    newly_mapped_bits = kvcalloc(BITS_TO_LONGS((size_t)count),
+                                                 sizeof(unsigned long), GFP_KERNEL);
+                    if (!newly_mapped_bits)
+                        rc = NV_RS_STATUS_NO_MEMORY;
+                }
+            }
+        }
         for (i = 0; rc == 0 && i < count; i++) {
             u64 pg = start_page + i;
             if (!dm->encoded[pg]) {
@@ -5850,10 +5883,44 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
                 }
                 dm->encoded[pg] = (u64)dma + 1;
                 nv_rs_rmapi_dma_map_note_page_mapped(dm, alloc->pages[pg]);
+                if (!created && newly_mapped_bits) {
+                    __set_bit((unsigned long)i, newly_mapped_bits);
+                    newly_mapped_count++;
+                }
             }
             dmas_out[i] = dm->encoded[pg] - 1;
         }
     }
+    if (rc && !created && newly_mapped_count > 0 && newly_mapped_bits) {
+        /* Unwind every prefix page newly mapped by this failed batch on a pre-existing DMA
+         * record while still holding `nv_rs_rmapi_alloc_lock`, so no concurrent caller ever
+         * observes unpublished prefix mappings or a transient `needs_sync` promotion. */
+        for (i = 0; i < count; i++) {
+            if (test_bit((unsigned long)i, newly_mapped_bits)) {
+                u64 pg = start_page + i;
+                dma_addr_t dma = (dma_addr_t)(dm->encoded[pg] - 1);
+
+                dm->encoded[pg] = 0;
+                dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
+                                     DMA_ATTR_SKIP_CPU_SYNC);
+            }
+        }
+        dm->mapped_min_pfn = prev_min_pfn;
+        dm->mapped_max_pfn = prev_max_pfn;
+        dm->mapped_pages_count = prev_mapped_pages_count;
+        dm->mapped_pfn_gen++;
+        if (dm->mapped_pages_count == 0) {
+            kvfree(dm->sorted_mapped_pfns);
+            dm->sorted_mapped_pfns = NULL;
+            dm->sorted_mapped_count = 0;
+        }
+        if (!prev_needs_sync && dm->needs_sync) {
+            nv_rs_dma_reg_clear_needs_sync(alloc, gpu_id, dm->dev);
+            dm->needs_sync = false;
+        }
+    }
+    if (newly_mapped_bits && newly_mapped_bits != inline_bits)
+        kvfree(newly_mapped_bits);
     if (rc && created) {
         /* This call created the map and failed (either before mapping anything or mid-batch
          * after mapping earlier pages): detach it from the registry and unmap any mapped pages

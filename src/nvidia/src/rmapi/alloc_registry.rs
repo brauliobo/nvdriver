@@ -985,6 +985,32 @@ impl DmaMapLedger {
         Self::mark_needs_sync_checked(slots, alloc_ptr, gpu_id, dev_ptr).is_some()
     }
 
+    /// Clears `needs_sync` on an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)`,
+    /// returning `Some(true)` if transitioned `true -> false`, `Some(false)` if already
+    /// `needs_sync == false`, or `None` if absent. Used to unwind a failed batch that promoted
+    /// a pre-existing DMA record before failing on a later page.
+    pub fn clear_needs_sync_checked(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+    ) -> Option<bool> {
+        if alloc_ptr == 0 || dev_ptr == 0 {
+            return None;
+        }
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            let Some(rec) = slots[i].as_mut() else {
+                break;
+            };
+            if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                let transitioned = rec.needs_sync;
+                rec.needs_sync = false;
+                return Some(transitioned);
+            }
+        }
+        None
+    }
+
     /// Returns `true` if any active DMA mapping in `slots` requires synchronization
     /// (`needs_sync == true`).
     pub fn has_any_needs_sync(slots: &[Option<DmaMapRecord>]) -> bool {
@@ -2664,6 +2690,29 @@ mod tests {
             DmaMapLedger::mark_needs_sync_checked(&mut slots, alloc_b, 2, 0xd2),
             Some(false)
         );
+
+        // Unwinding `needs_sync` transitions `true -> false` once, restores coherent sharing,
+        // and is idempotent (`Some(false)`) when already false (`None` when absent).
+        assert_eq!(
+            DmaMapLedger::clear_needs_sync_checked(&mut slots, alloc_b, 2, 0xd2),
+            Some(true)
+        );
+        assert!(!DmaMapLedger::has_any_needs_sync(&slots));
+        assert_eq!(
+            DmaMapLedger::clear_needs_sync_checked(&mut slots, alloc_b, 2, 0xd2),
+            Some(false)
+        );
+        assert_eq!(
+            DmaMapLedger::clear_needs_sync_checked(&mut slots, alloc_b, 99, 0xd9),
+            None
+        );
+        assert!(DmaMapLedger::can_admit(&slots, alloc_b, 0, false));
+        // Re-mark `needs_sync` to continue testing removal of a bounced record below.
+        assert_eq!(
+            DmaMapLedger::mark_needs_sync_checked(&mut slots, alloc_b, 2, 0xd2),
+            Some(true)
+        );
+        assert!(DmaMapLedger::has_any_needs_sync(&slots));
 
         // Removing the bounced record via `pop_for_dev_record` reports `needs_sync == true`
         // and clears `has_any_needs_sync`.
