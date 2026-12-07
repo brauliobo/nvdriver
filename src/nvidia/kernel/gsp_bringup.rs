@@ -19,11 +19,13 @@ use gsp_boot_ga102::{
     clear_sysmem_flush_regs, gsp_log, gsp_queue_sync_page, gsp_queue_sync_read,
     gsp_queue_sync_write, query_ga10x_extra_pci_info, query_gsp_pci_info, resolved_abi_tag,
     run_fwsec_sb_ga102, run_ga102_boot_sequence, sysmem_rpc_call, sysmem_rpc_call_tracked,
-    DmaBuffer, Ga10xExtraPciInfo, GspPciHost, LoadedFirmware, NvRsGspPciInfo, Radix3Owned,
-    SharedQueueOwned,
+    DmaBuffer, Ga10xExtraPciInfo, GspPciHost, LoadedFirmware, NvRsGspPciInfo, PciTokenBus,
+    Radix3Owned, RevocationCheckedRegisters, SharedQueueOwned,
 };
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 use gsp_boot_ga102::probe_gsp_fb_topology;
+#[cfg(not(nv_rs_edu_guest))]
+use gsp_boot_ga102::TopologyProbeOutcome;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     chip_arch::{ArchFamily, BootId},
@@ -104,7 +106,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
     fn nv_rs_is_runtime_kthread() -> bool;
     #[cfg(not(test))]
@@ -1229,21 +1231,30 @@ impl LiveGspSession {
 
     /// Finalizes a `level >= 9` boot after the optional boot-time FB topology probe.
     ///
-    /// Ordinary non-unquiesced topology probe failures (`fb_topology == None` with
-    /// `!self.hs_unquiesced`) keep the session active so callers use fallback topology.
-    /// If the probe latched `hs_unquiesced`, fail closed: deactivate the session, keep
-    /// `hs_unquiesced` and `dma_retained` quarantined in the slot, clear published facts,
-    /// and return `Err(-5)` (`-EIO`) so callers never receive a ready signal for a
-    /// quarantined GPU session.
+    /// Ordinary non-unquiesced topology probe failures (`TopologyProbeOutcome::Fallback`
+    /// with `!self.hs_unquiesced` and a live PCI lease) keep the session active so callers
+    /// use fallback topology. If the probe returned `TopologyProbeOutcome::Cancelled`,
+    /// latched `hs_unquiesced`, or suspend DMA revocation is observed, fail closed:
+    /// deactivate the session, keep `hs_unquiesced` and `dma_retained` quarantined in the
+    /// slot, clear published facts, and return `Err(-5)` (`-EIO`) so callers never receive
+    /// a ready signal for a quarantined GPU session.
     fn finalize_level9_after_topology_probe(
         &mut self,
         usable_base: u64,
         client_end: u64,
         effective_total: u64,
-        #[cfg(not(nv_rs_edu_guest))] fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
+        #[cfg(not(nv_rs_edu_guest))] probe_outcome: TopologyProbeOutcome,
     ) -> Result<(), i32> {
-        if self.hs_unquiesced {
+        #[cfg(not(nv_rs_edu_guest))]
+        let probe_cancelled = probe_outcome == TopologyProbeOutcome::Cancelled;
+        #[cfg(nv_rs_edu_guest)]
+        let probe_cancelled = false;
+        let revoked = pci_is_suspend_dma_revoked(self.pci);
+        if self.hs_unquiesced || probe_cancelled || revoked {
             self.latch_unquiesced();
+            if revoked || probe_cancelled {
+                self.boot_cancelled = true;
+            }
             self.active = false;
             self.booting = false;
             self.worker_owned = false;
@@ -1263,7 +1274,10 @@ impl LiveGspSession {
         self.published_vram_total_bytes = effective_total;
         #[cfg(not(nv_rs_edu_guest))]
         {
-            self.published_fb_topology = fb_topology;
+            self.published_fb_topology = match probe_outcome {
+                TopologyProbeOutcome::Probed(topo) => Some(topo),
+                TopologyProbeOutcome::Fallback | TopologyProbeOutcome::Cancelled => None,
+            };
         }
         Ok(())
     }
@@ -1879,7 +1893,7 @@ impl LiveGspSession {
         let mut active_sec2_teardown_ok = false;
         if self.active && !self.pci.is_null() && !self.workspace.is_null() && !self.hs_unquiesced {
             let ws = unsafe { &mut *self.workspace };
-            let mut host = GspPciHost::with_ws(self.pci, ws);
+            let mut host = GspPciHost::with_ws_revocation_checked(self.pci, ws);
             let note_val = match self.abi {
                 GspAbiVersion::R620 => {
                     // Exact 620.73.04 `kgspUnloadRm_IMPL`: fire-and-forget `GMCAPI_CMD_GSP_SUSPEND`
@@ -1928,7 +1942,7 @@ impl LiveGspSession {
                     }
                 }
             };
-            if host.unquiesced {
+            if host.unquiesced || host.revoked || pci_is_suspend_dma_revoked(self.pci) {
                 self.hs_unquiesced = true;
             }
             unsafe {
@@ -1937,38 +1951,48 @@ impl LiveGspSession {
             }
 
             // Wait for `NV_PGSP_FALCON_MAILBOX0 & 0x8000_0000 != 0` (`_kgspIsProcessorSuspended`),
-            // draining any pending status queue events.
-            let q_handle = self.shared.handle;
-            for _ in 0..200_000u32 {
-                if self.abi == GspAbiVersion::R620 {
-                    let _ = self.queue.recv_one_620(
-                        self.shared.as_mut_slice(),
-                        &mut ws.scratch,
-                        &mut host,
-                        || unsafe { gsp_queue_sync_read(q_handle) },
-                        |off| unsafe { gsp_queue_sync_page(q_handle, off) },
-                    );
+            // draining any pending status queue events unless suspend DMA revocation already fired.
+            if !self.hs_unquiesced {
+                let q_handle = self.shared.handle;
+                for _ in 0..200_000u32 {
+                    if host.revoked || pci_is_suspend_dma_revoked(self.pci) {
+                        self.hs_unquiesced = true;
+                        break;
+                    }
+                    if self.abi == GspAbiVersion::R620 {
+                        let _ = self.queue.recv_one_620(
+                            self.shared.as_mut_slice(),
+                            &mut ws.scratch,
+                            &mut host,
+                            || unsafe { gsp_queue_sync_read(q_handle) },
+                            |off| unsafe { gsp_queue_sync_page(q_handle, off) },
+                        );
+                    }
+                    let mb0 = host
+                        .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)
+                        .unwrap_or(0);
+                    if (mb0 & 0x8000_0000) != 0
+                        || !is_riscv_active_ga102(&mut host, FalconRegs::GA102_GSP).unwrap_or(false)
+                    {
+                        break;
+                    }
+                    unsafe { nv_rs_os_busy_us(10) };
                 }
-                let mb0 = host
-                    .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)
-                    .unwrap_or(0);
-                if (mb0 & 0x8000_0000) != 0
-                    || !is_riscv_active_ga102(&mut host, FalconRegs::GA102_GSP).unwrap_or(false)
-                {
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(10) };
             }
 
             // Exact `kgspTeardown_TU102`: `reset_falcon(GSP)` -> `FWSEC-SB` (`0x19`) ->
             // SEC2 `BooterUnload` (`0xff/0xff`) -> verify `WPR2_ADDR_HI[31:4] == 0`.
+            // Route every Falcon reset and HS launch write through `RevocationCheckedRegisters`
+            // (`nv_rs_pci_write32_unless_suspend_revoked` under `p->access`), matching native boot.
             if !self.hs_unquiesced {
                 if let Some(params) = self.booter_unload_params {
                     active_sec2_teardown_attempted = true;
                     let pci = self.pci;
                     let mut dma_opt = self.dma.as_mut();
+                    let mut teardown_bus = PciTokenBus::new(pci);
+                    let mut teardown_regs = RevocationCheckedRegisters::new(&mut teardown_bus);
                     let outcome = Self::run_active_sec2_teardown(
-                        &mut host,
+                        &mut teardown_regs,
                         &params,
                         |h| {
                             if let Some(dma) = dma_opt.as_deref_mut() {
@@ -1981,7 +2005,7 @@ impl LiveGspSession {
                             nv_rs_os_busy_us(us);
                         },
                     );
-                    if outcome.hs_unquiesced {
+                    if outcome.hs_unquiesced || teardown_regs.revoked {
                         self.hs_unquiesced = true;
                     }
                     self.wpr2_active = outcome.wpr2_active;
@@ -2012,10 +2036,11 @@ impl LiveGspSession {
             |this| {
                 let pci = this.pci;
                 let unload_params = this.booter_unload_params;
-                let mut host = GspPciHost::new(pci);
+                let mut teardown_bus = PciTokenBus::new(pci);
+                let mut teardown_regs = RevocationCheckedRegisters::new(&mut teardown_bus);
                 let mut dma_opt = this.dma.as_mut();
                 let outcome = Self::run_fallback_engine_teardown(
-                    &mut host,
+                    &mut teardown_regs,
                     unload_params.as_ref(),
                     || {
                         allow_bus_master_for_fallback
@@ -2032,7 +2057,7 @@ impl LiveGspSession {
                         nv_rs_os_busy_us(us);
                     },
                 );
-                if outcome.hs_unquiesced {
+                if outcome.hs_unquiesced || teardown_regs.revoked {
                     this.hs_unquiesced = true;
                 }
                 this.wpr2_active = outcome.wpr2_active;
@@ -5617,7 +5642,7 @@ fn run_verified_publish_and_park_inner<FPub, FBetween, FPark>(
 where
     FPub: FnOnce(&GspSessionPool),
     FBetween: FnOnce(),
-    FPark: FnOnce(),
+    FPark: FnOnce() -> Result<(), i32>,
 {
     {
         let _node_guard = NodeLockGuard::acquire();
@@ -5643,7 +5668,7 @@ where
         publish_locked(pool);
     }
     between_publish_and_park();
-    {
+    let park_err = {
         let _park_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         if let Err(err) = pool.verify_adoptable_active_session(gpu_id) {
@@ -5663,7 +5688,46 @@ where
                 s.worker_owned = true;
             }
         }
-        park_locked();
+        match park_locked() {
+            Ok(()) => None,
+            Err(err) => {
+                // `nv_rs_runtime_park` refused to publish readiness because lost-device
+                // suspend revocation (or device removal) completed under `p->access`.
+                // Quarantine the slot fail-closed before dropping `GspSessionsGuard` so
+                // no caller can observe an active session or a successful start.
+                if let Some(s) = pool
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.is_occupied() && s.gpu_id == gpu_id)
+                {
+                    s.worker_owned = false;
+                    s.active = false;
+                    s.booting = false;
+                    s.latch_unquiesced();
+                    s.boot_cancelled = true;
+                    s.has_static_info = false;
+                    s.published_usable_base = 0;
+                    s.published_client_end = 0;
+                    s.published_vram_total_bytes = 0;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        s.published_fb_topology = None;
+                    }
+                }
+                Some(err)
+            }
+        }
+    };
+    if let Some(err) = park_err {
+        #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+        {
+            // Clear any `Node` facts published in the first block and ensure Bus Master
+            // disable/DMA retention completes under the canonical `NodeLockGuard` ->
+            // `GspSessionsGuard` order without touching hardware (`hs_unquiesced == true`).
+            let _node_guard = NodeLockGuard::acquire();
+            let _ = teardown_gsp_rm_checked(gpu_id);
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -5677,7 +5741,7 @@ fn run_verified_publish_and_park<FPub, FPark>(
 ) -> Result<(), i32>
 where
     FPub: FnOnce(&GspSessionPool),
-    FPark: FnOnce(),
+    FPark: FnOnce() -> Result<(), i32>,
 {
     run_verified_publish_and_park_inner(
         gpu_id,
@@ -5777,7 +5841,14 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                                 fb_topology,
                             );
                         },
-                        || unsafe { nv_rs_runtime_park(pci) },
+                        || {
+                            let rc = unsafe { nv_rs_runtime_park(pci) };
+                            if rc == 0 {
+                                Ok(())
+                            } else {
+                                Err(rc)
+                            }
+                        },
                     )?;
                     let _node_guard = NodeLockGuard::acquire();
                     teardown_gsp_rm_checked(gpu_id)?;
@@ -6139,15 +6210,22 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 if level >= 9 {
                     session.active = true;
                     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-                    let fb_topology = probe_gsp_fb_topology(session, ws.as_mut());
-                    #[cfg(any(nv_rs_edu_guest, test))]
+                    let probe_outcome = probe_gsp_fb_topology(session, ws.as_mut());
+                    #[cfg(all(not(nv_rs_edu_guest), test))]
+                    let probe_outcome = TopologyProbeOutcome::Fallback;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let fb_topology = match probe_outcome {
+                        TopologyProbeOutcome::Probed(topo) => Some(topo),
+                        TopologyProbeOutcome::Fallback | TopologyProbeOutcome::Cancelled => None,
+                    };
+                    #[cfg(nv_rs_edu_guest)]
                     let fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology> = None;
                     if let Err(err) = session.finalize_level9_after_topology_probe(
                         usable_base,
                         client_end,
                         effective_total,
                         #[cfg(not(nv_rs_edu_guest))]
-                        fb_topology,
+                        probe_outcome,
                     ) {
                         drop(ws);
                         session.teardown_inner(false);
@@ -6191,7 +6269,14 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                         fb_topology,
                     );
                 },
-                || unsafe { nv_rs_runtime_park(pci) },
+                || {
+                    let rc = unsafe { nv_rs_runtime_park(pci) };
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(rc)
+                    }
+                },
             )?;
             // Only the dedicated runtime kthread tears down the session on stop-request exit;
             // a direct diagnostic VFS open returns immediately from `nv_rs_runtime_park` and
@@ -8681,6 +8766,7 @@ mod tests {
                     assert!(!TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
                     assert!(TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
                     parked = true;
+                    Ok(())
                 },
             ),
             Ok(())
@@ -8703,7 +8789,10 @@ mod tests {
                 GPU_A,
                 true,
                 |_| published = true,
-                || parked = true,
+                || {
+                    parked = true;
+                    Ok(())
+                },
             ),
             Err(-5)
         );
@@ -8733,7 +8822,10 @@ mod tests {
                     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
                     pool.sessions[0].hs_unquiesced = true;
                 },
-                || parked = true,
+                || {
+                    parked = true;
+                    Ok(())
+                },
             ),
             Err(-5)
         );
@@ -8755,7 +8847,10 @@ mod tests {
                     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
                     pool.sessions[0].active = false;
                 },
-                || parked = true,
+                || {
+                    parked = true;
+                    Ok(())
+                },
             ),
             Err(-16)
         );
@@ -8771,12 +8866,36 @@ mod tests {
                 GPU_A,
                 true,
                 |_| published = true,
-                || parked = true,
+                || {
+                    parked = true;
+                    Ok(())
+                },
             ),
             Err(-16)
         );
         assert!(!published);
         assert!(!parked);
+
+        // 6. Park itself fails with `-EIO` (lost-device suspend revocation raced under `p->access`
+        //    before `nv_rs_runtime_park` could publish `runtime_ready`) -> slot is deactivated and
+        //    quarantined fail-closed (`hs_unquiesced`, `dma_retained`, `boot_cancelled`,
+        //    `!worker_owned`) and `Err(-5)` is returned without signaling success.
+        test_set_session(0, GPU_A, true, false);
+        assert_eq!(
+            run_verified_publish_and_park(GPU_A, true, |_| {}, || Err(-5)),
+            Err(-5)
+        );
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            let s = &pool.sessions[0];
+            assert!(!s.active);
+            assert!(!s.worker_owned);
+            assert!(s.hs_unquiesced);
+            assert!(s.dma_retained);
+            assert!(s.boot_cancelled);
+            assert!(!s.has_static_info);
+        }
     }
 
     #[test]
@@ -8907,8 +9026,8 @@ mod tests {
         test_clear_sessions();
         const GPU_A: u32 = 0x0010_0000;
 
-        // 1. Ordinary non-unquiesced topology probe failure (`None` with `hs_unquiesced == false`)
-        //    leaves the session active and preserves the published VRAM window.
+        // 1. Ordinary non-unquiesced topology probe failure (`Fallback` with `hs_unquiesced == false`
+        //    and live lease) leaves the session active and preserves the published VRAM window.
         let mut clean = LiveGspSession::empty();
         clean.gpu_id = GPU_A;
         clean.active = true;
@@ -8919,7 +9038,7 @@ mod tests {
                 0x1_0000_0000,
                 0x2_0000_0000,
                 #[cfg(not(nv_rs_edu_guest))]
-                None,
+                TopologyProbeOutcome::Fallback,
             ),
             Ok(())
         );
@@ -8930,9 +9049,10 @@ mod tests {
         assert_eq!(clean.published_client_end, 0x1_0000_0000);
         assert_eq!(clean.published_vram_total_bytes, 0x2_0000_0000);
 
-        // 2. If `probe_gsp_fb_topology` latches `hs_unquiesced`, boot must fail closed:
-        //    deactivate the session, keep `hs_unquiesced` and `dma_retained` quarantined in the
-        //    slot, clear published facts, and return `-EIO` (-5) so callers never signal ready.
+        // 2. If `probe_gsp_fb_topology` latches `hs_unquiesced` or returns `Cancelled`, boot must
+        //    fail closed: deactivate the session, keep `hs_unquiesced` and `dma_retained`
+        //    quarantined in the slot, clear published facts, and return `-EIO` (-5) so callers
+        //    never signal ready.
         {
             let _guard = GspSessionsGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
@@ -8948,7 +9068,7 @@ mod tests {
                     0x1_0000_0000,
                     0x2_0000_0000,
                     #[cfg(not(nv_rs_edu_guest))]
-                    None,
+                    TopologyProbeOutcome::Cancelled,
                 ),
                 Err(-5)
             );
@@ -8956,6 +9076,7 @@ mod tests {
             assert!(!s.active);
             assert!(s.hs_unquiesced);
             assert!(s.dma_retained);
+            assert!(s.boot_cancelled);
             assert!(!s.has_static_info);
             assert_eq!(s.gpu_id, GPU_A);
             assert_eq!(s.published_usable_base, 0);
@@ -10745,6 +10866,7 @@ mod tests {
                 || {
                     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
                     saw_worker_owned_while_parked = pool.sessions[0].worker_owned;
+                    Ok(())
                 },
             ),
             Ok(())
@@ -10775,7 +10897,7 @@ mod tests {
         // 2. Diagnostic session (`worker_owned == false`) IS torn down by `teardown_diagnostic_gsp_rm`.
         test_set_session(0, GPU_A, true, false);
         assert_eq!(
-            run_verified_publish_and_park(GPU_A, false, |_| {}, || {}),
+            run_verified_publish_and_park(GPU_A, false, |_| {}, || Ok(())),
             Ok(())
         );
         {
@@ -11588,6 +11710,226 @@ mod tests {
             assert_eq!(bus.cpuctl_start_writes, 1);
             drop(claim);
         }
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn topology_probe_distinguishes_suspend_revocation_cancellation_from_ordinary_fallback() {
+        use super::gsp_boot_ga102::{run_topology_probe_sequence, TopologyProbeOutcome};
+
+        let mut valid_main = [0u8; 4 + 8 * 8];
+        wr_u32_le(&mut valid_main, 8, 6); // fbp_count
+        wr_u32_le(&mut valid_main, 16, 384); // bus_width
+        wr_u32_le(&mut valid_main, 24, 15); // ram_type
+        wr_u32_le(&mut valid_main, 32, 0x3f); // fbp_mask
+        wr_u32_le(&mut valid_main, 40, 6144); // l2_size
+        wr_u32_le(&mut valid_main, 48, 12); // ltc_count
+        wr_u32_le(&mut valid_main, 56, 48); // lts_count
+        wr_u32_le(&mut valid_main, 64, 0xfff); // ltc_mask
+
+        // 1. Revoked before main RPC -> Cancelled immediately, neither RPC runs.
+        let mut main_ran = false;
+        let mut swizzle_ran = false;
+        let mut unit_ctx = ();
+        assert_eq!(
+            run_topology_probe_sequence(
+                &mut unit_ctx,
+                |_| true,
+                |_| {
+                    main_ran = true;
+                    Ok(valid_main)
+                },
+                |_| {
+                    swizzle_ran = true;
+                    Ok(Some(0x1000))
+                },
+            ),
+            TopologyProbeOutcome::Cancelled
+        );
+        assert!(!main_ran);
+        assert!(!swizzle_ran);
+
+        // 2. Ordinary main RPC failure while lease is live -> Fallback (preserves boot).
+        swizzle_ran = false;
+        assert_eq!(
+            run_topology_probe_sequence(
+                &mut unit_ctx,
+                |_| false,
+                |_| Err(false),
+                |_| {
+                    swizzle_ran = true;
+                    Ok(Some(0x1000))
+                },
+            ),
+            TopologyProbeOutcome::Fallback
+        );
+        assert!(!swizzle_ran);
+
+        // 3. Revocation during main RPC (e.g., queue-head doorbell rejected) -> Cancelled.
+        swizzle_ran = false;
+        assert_eq!(
+            run_topology_probe_sequence(
+                &mut unit_ctx,
+                |_| false,
+                |_| Err(true),
+                |_| {
+                    swizzle_ran = true;
+                    Ok(Some(0x1000))
+                },
+            ),
+            TopologyProbeOutcome::Cancelled
+        );
+        assert!(!swizzle_ran);
+
+        // 4. Revocation landing AFTER main RPC and BEFORE swizzle RPC -> Cancelled without
+        //    submitting the second RPC.
+        let mut revoked = false;
+        swizzle_ran = false;
+        assert_eq!(
+            run_topology_probe_sequence(
+                &mut revoked,
+                |rev| *rev,
+                |rev| {
+                    *rev = true;
+                    Ok(valid_main)
+                },
+                |_| {
+                    swizzle_ran = true;
+                    Ok(Some(0x1000))
+                },
+            ),
+            TopologyProbeOutcome::Cancelled
+        );
+        assert!(!swizzle_ran);
+
+        // 5. Revocation during swizzle RPC -> Cancelled (NOT treated as ordinary swizzle None).
+        assert_eq!(
+            run_topology_probe_sequence(&mut unit_ctx, |_| false, |_| Ok(valid_main), |_| Err(true)),
+            TopologyProbeOutcome::Cancelled
+        );
+
+        // 6. Ordinary swizzle RPC error while lease is live -> Probed with swizzle = None.
+        match run_topology_probe_sequence(
+            &mut unit_ctx,
+            |_| false,
+            |_| Ok(valid_main),
+            |_| Err(false),
+        ) {
+            TopologyProbeOutcome::Probed(t) => {
+                assert_eq!(t.bus_width, 384);
+                assert_eq!(t.bank_swizzle_alignment, None);
+            }
+            other => panic!("expected Probed with swizzle=None, got {other:?}"),
+        }
+
+        // 7. Full live probe succeeds with swizzle alignment.
+        match run_topology_probe_sequence(
+            &mut unit_ctx,
+            |_| false,
+            |_| Ok(valid_main),
+            |_| Ok(Some(0x2000)),
+        ) {
+            TopologyProbeOutcome::Probed(t) => {
+                assert_eq!(t.bus_width, 384);
+                assert_eq!(t.bank_swizzle_alignment, Some(0x2000));
+            }
+            other => panic!("expected Probed with swizzle=Some(0x2000), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn teardown_sec2_path_blocks_reset_and_launch_writes_after_suspend_revocation() {
+        use super::gsp_boot_ga102::{RevocationCheckedBus, RevocationCheckedRegisters};
+        use nv_rs_core::gpu::gsp_hs_falcon::{flcn_off, FalconRegs, HsFalconExecParams};
+
+        struct TeardownMockBus {
+            pci: *mut c_void,
+            revoke_on_reset: bool,
+            reset_writes: u32,
+            launch_writes: u32,
+        }
+
+        impl RevocationCheckedBus for TeardownMockBus {
+            fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+                if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::DMACTL
+                    || offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::DMACTL
+                {
+                    Ok(0)
+                } else {
+                    Ok(0)
+                }
+            }
+
+            fn write_reg_unless_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+                if self.revoke_on_reset
+                    && offset == FalconRegs::GA102_GSP.reg_base + flcn_off::ENGINE
+                {
+                    test_revoke_pci_for_suspend(self.pci);
+                }
+                if pci_is_suspend_dma_revoked(self.pci) {
+                    return Err(-5);
+                }
+                if offset == FalconRegs::GA102_GSP.reg_base + flcn_off::ENGINE
+                    || offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::ENGINE
+                {
+                    self.reset_writes += 1;
+                } else if offset == FalconRegs::GA102_SEC2.reg_base + flcn_off::CPUCTL
+                    && value == flcn_off::CPUCTL_STARTCPU
+                {
+                    self.launch_writes += 1;
+                }
+                Ok(())
+            }
+
+            fn is_suspend_revoked(&self) -> bool {
+                pci_is_suspend_dma_revoked(self.pci)
+            }
+        }
+
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_7000);
+        let params = HsFalconExecParams {
+            image_dma: 0x2000_0000,
+            imem_off: 0,
+            imem_size: 0x100,
+            imem_pa: 0,
+            imem_va: 0,
+            dmem_off: 0x100,
+            dmem_size: 0x100,
+            dmem_pa: 0,
+            dmem_va: u32::MAX,
+            pkc_data_offset: 0,
+            engine_id_mask: 1,
+            ucode_id: 1,
+            mailbox0_in: 0xff,
+            mailbox1_in: 0xff,
+            max_poll_iters: 16,
+        };
+        let mut bus = TeardownMockBus {
+            pci: fake_pci,
+            revoke_on_reset: true,
+            reset_writes: 0,
+            launch_writes: 0,
+        };
+        let mut checked = RevocationCheckedRegisters::new(&mut bus);
+        let mut fwsec_sb_called = false;
+        let outcome = LiveGspSession::run_active_sec2_teardown(
+            &mut checked,
+            &params,
+            |_| {
+                fwsec_sb_called = true;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(!outcome.confirmed);
+        assert!(outcome.hs_unquiesced);
+        assert!(checked.revoked);
+        assert!(!fwsec_sb_called);
+        assert_eq!(bus.reset_writes, 0);
+        assert_eq!(bus.launch_writes, 0);
+
         test_clear_sessions();
     }
 }

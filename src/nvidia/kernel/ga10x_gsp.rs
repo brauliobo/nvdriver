@@ -296,11 +296,47 @@ impl Regs {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
 
+    pub fn wr_unless_revoked(&self, a: u32, v: u32) -> Result<(), i32> {
+        let rc = unsafe { nv_rs_pci_write32_unless_suspend_revoked(self.0, u64::from(a), v) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
     pub fn mask(&self, a: u32, m: u32, v: u32) -> u32 {
         let o = self.rd(a);
         self.wr(a, (o & !m) | v);
         o
     }
+
+    pub fn mask_unless_revoked(&self, a: u32, m: u32, v: u32) -> Result<u32, i32> {
+        let o = self.rd(a);
+        self.wr_unless_revoked(a, (o & !m) | v)?;
+        Ok(o)
+    }
+}
+
+/// Issues a Falcon `CPUCTL`/`CPUCTL_ALIAS` start write through a revocation-checked
+/// writer so a cancelled fallback boot cannot launch firmware after lost-device suspend
+/// has revoked Bus Master authority under `nv_rs_pci->access`.
+fn start_falcon_cpu_with<FRd, FWr>(
+    base: u32,
+    use_alias_if_needed: bool,
+    mut rd: FRd,
+    mut wr_unless_revoked: FWr,
+) -> Result<(), i32>
+where
+    FRd: FnMut(u32) -> u32,
+    FWr: FnMut(u32, u32) -> Result<(), i32>,
+{
+    let reg = if use_alias_if_needed && (rd(base + 0x100) & 0x40 != 0) {
+        base + 0x130
+    } else {
+        base + 0x100
+    };
+    wr_unless_revoked(reg, 2)
 }
 
 // ---- heap ----
@@ -597,6 +633,10 @@ impl Ga10xGsp {
         self.regs.wr(b + o, v)
     }
 
+    fn fwr_unless_revoked(&self, b: u32, o: u32, v: u32) -> Result<(), i32> {
+        self.regs.wr_unless_revoked(b + o, v)
+    }
+
     fn frd(&self, b: u32, o: u32) -> u32 {
         self.regs.rd(b + o)
     }
@@ -605,11 +645,15 @@ impl Ga10xGsp {
         self.regs.mask(b + o, m, v);
     }
 
+    fn fmask_unless_revoked(&self, b: u32, o: u32, m: u32, v: u32) -> Result<u32, i32> {
+        self.regs.mask_unless_revoked(b + o, m, v)
+    }
+
     // ---- falcon (nouveau nvkm/falcon/{ga102,gm200}.c) ----
 
     fn flcn_select(&self, b: u32) -> Result<(), i32> {
         if self.frd(b, RV + 0x668) & 0x10 != 0 {
-            self.fwr(b, RV + 0x668, 0);
+            self.fwr_unless_revoked(b, RV + 0x668, 0)?;
             if !poll_busy(10_000, || self.frd(b, RV + 0x668) & 1 != 0) {
                 return Err(ETIMEDOUT);
             }
@@ -628,9 +672,9 @@ impl Ga10xGsp {
     fn flcn_reset_eng(&self, b: u32) -> Result<(), i32> {
         let _ = self.frd(b, 0x0f4);
         let _ = poll_busy(150, || self.frd(b, 0x0f4) & 0x8000_0000 != 0);
-        self.fmask(b, 0x3c0, 1, 1);
+        self.fmask_unless_revoked(b, 0x3c0, 1, 1)?;
         busy_us(10);
-        self.fmask(b, 0x3c0, 1, 0);
+        self.fmask_unless_revoked(b, 0x3c0, 1, 0)?;
         self.flcn_wait_scrub(b)
     }
     #[inline(never)]
@@ -681,7 +725,7 @@ impl Ga10xGsp {
         while left >= 256 {
             self.fwr(b, 0x114, dst);
             self.fwr(b, 0x11c, src - start);
-            self.fwr(b, 0x118, cmd);
+            self.fwr_unless_revoked(b, 0x118, cmd)?;
             if !poll_busy(10_000, || self.frd(b, 0x118) & 2 != 0) {
                 return Err(ETIMEDOUT);
             }
@@ -704,7 +748,7 @@ impl Ga10xGsp {
     #[inline(never)]
     fn tu_reset(&self, b: u32) -> Result<(), i32> {
         for v in [1, 0] {
-            self.fmask(b, 0x3c0, 1, v);
+            self.fmask_unless_revoked(b, 0x3c0, 1, v)?;
             for _ in 0..10 {
                 let _ = self.frd(b, 0x3c0);
             }
@@ -768,11 +812,12 @@ impl Ga10xGsp {
             self.fwr(b, 0x040, m0);
             self.fwr(b, 0x044, m1);
         }
-        if self.frd(b, 0x100) & 0x40 != 0 {
-            self.fwr(b, 0x130, 2);
-        } else {
-            self.fwr(b, 0x100, 2);
-        }
+        start_falcon_cpu_with(
+            b,
+            true,
+            |addr| self.rd(addr),
+            |addr, val| self.regs.wr_unless_revoked(addr, val),
+        )?;
         let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
@@ -964,7 +1009,12 @@ impl Ga10xGsp {
             self.fwr(b, 0x044, m1);
         }
         self.fwr(b, 0x104, u.boot_addr);
-        self.fwr(b, 0x100, 2);
+        start_falcon_cpu_with(
+            b,
+            false,
+            |addr| self.rd(addr),
+            |addr, val| self.regs.wr_unless_revoked(addr, val),
+        )?;
         let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
@@ -2168,7 +2218,7 @@ impl Ga10xGsp {
             return self.tu_reset(GSP);
         }
         self.flcn_reset_eng(GSP)?;
-        self.fmask(GSP, 0x1668, 0x111, 0x111);
+        self.fmask_unless_revoked(GSP, 0x1668, 0x111, 0x111)?;
         Ok(())
     }
     #[inline(never)]
@@ -2243,11 +2293,12 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreStart => {
-                    if self.frd(GSP, 0x100) & 0x40 != 0 {
-                        self.fwr(GSP, 0x130, 2);
-                    } else {
-                        self.fwr(GSP, 0x100, 2);
-                    }
+                    start_falcon_cpu_with(
+                        GSP,
+                        true,
+                        |addr| self.rd(addr),
+                        |addr, val| self.regs.wr_unless_revoked(addr, val),
+                    )?;
                     counts[3] += 1;
                 }
                 Command::CoreWaitForHalt => {
@@ -2260,11 +2311,12 @@ impl Ga10xGsp {
                     self.reset_riscv()?;
                     self.fwr(GSP, 0x040, self.libos.addr() as u32);
                     self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-                    if self.frd(SEC2, 0x100) & 0x40 != 0 {
-                        self.fwr(SEC2, 0x130, 2);
-                    } else {
-                        self.fwr(SEC2, 0x100, 2);
-                    }
+                    start_falcon_cpu_with(
+                        SEC2,
+                        true,
+                        |addr| self.rd(addr),
+                        |addr, val| self.regs.wr_unless_revoked(addr, val),
+                    )?;
                     if !poll_sleep(2_000_000, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
                         return Err(ETIMEDOUT);
                     }
@@ -2280,7 +2332,7 @@ impl Ga10xGsp {
                     }
                     // FALCON_OS: kgspExecuteSequencerCommand_GA102 only
                     if !self.turing() {
-                        self.fwr(GSP, 0x080, 0);
+                        self.fwr_unless_revoked(GSP, 0x080, 0)?;
                     }
                     if !self.riscv_active() {
                         return Err(EIO);
@@ -2790,7 +2842,7 @@ impl Ga10xGsp {
             );
             return Err(EIO);
         }
-        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+        self.fwr_unless_revoked(GSP, 0x080, 0)?; // the bootloader's appVersion
         if !self.riscv_active() {
             self.dump(b"RISC-V not active after the GSP-FMC\0");
             return Err(EIO);
@@ -3060,7 +3112,7 @@ impl Ga10xGsp {
             }
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            self.fwr(GSP, 0x080, 0);
+            self.fwr_unless_revoked(GSP, 0x080, 0)?;
         } else {
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
@@ -3085,7 +3137,7 @@ impl Ga10xGsp {
                 self.dump(b"booter-load failed\0");
                 return Err(EIO);
             }
-            self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+            self.fwr_unless_revoked(GSP, 0x080, 0)?; // the bootloader's appVersion
                                      // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED)
             if !self.riscv_active() && self.frd(GSP, 0x040) != 0x8000_0000 {
                 self.dump(b"RISC-V not active after booter-load\0");
@@ -3636,4 +3688,69 @@ pub(crate) fn boot(pci: *mut c_void, gpu_id: u32) -> Result<Heap<Ga10xGsp>, (i32
         return Err((e, dma_leaked, fini.pending_hbm_baseline));
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_falcon_start_interlock_rejects_launch_after_suspend_revocation() {
+        // Simulate suspend revoking DMA in the window AFTER `is_boot_cancelled()` returned false
+        // and immediately BEFORE the Falcon `CPUCTL` / `CPUCTL_ALIAS` start write.
+        let mut writes = 0u32;
+        let mut revoked = false;
+        let check_before_launch = !revoked;
+        assert!(check_before_launch);
+        revoked = true;
+        let rc = start_falcon_cpu_with(
+            SEC2,
+            false,
+            |_| 0,
+            |_reg, _val| {
+                if revoked {
+                    return Err(EIO);
+                }
+                writes += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(rc, Err(EIO));
+        assert_eq!(writes, 0);
+
+        // Control: live lease issues CPUCTL (non-alias) and CPUCTL_ALIAS (when bit 6 is set).
+        let mut last_reg = 0u32;
+        let mut last_val = 0u32;
+        assert_eq!(
+            start_falcon_cpu_with(
+                SEC2,
+                false,
+                |_| 0x40,
+                |reg, val| {
+                    last_reg = reg;
+                    last_val = val;
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((last_reg, last_val, writes), (SEC2 + 0x100, 2, 1));
+
+        assert_eq!(
+            start_falcon_cpu_with(
+                GSP,
+                true,
+                |_| 0x40,
+                |reg, val| {
+                    last_reg = reg;
+                    last_val = val;
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((last_reg, last_val, writes), (GSP + 0x130, 2, 2));
+    }
 }

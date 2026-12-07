@@ -26,7 +26,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
-    fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
@@ -2148,11 +2148,12 @@ pub(crate) fn open(pci: *mut c_void, level: u32, claim_gen: u64) -> Result<(), i
     publish_facts(gpu_id);
     if ga10x_open_lifecycle(level, is_runtime_worker) == Ga10xOpenLifecycle::ParkAndTeardownOwned {
         crate::gsp_bringup::on_ga10x_boot_complete(gpu_id, claim_gen);
-        unsafe {
+        let park_rc = unsafe {
             nv_rs_rm_api_lock();
-            nv_rs_runtime_park(pci);
+            let rc = nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
-        }
+            rc
+        };
         // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`, and
         // generation-scoped so a waking worker can never tear down a newer session.
         // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
@@ -2164,7 +2165,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32, claim_gen: u64) -> Result<(), i
             crate::gsp_route::forget_gpu(gpu_id, None);
         }
         unsafe { nv_rs_rmapi_node_unlock() };
-        return teardown_res;
+        return teardown_res.and_then(|()| if park_rc != 0 { Err(park_rc) } else { Ok(()) });
     }
     Ok(())
 }

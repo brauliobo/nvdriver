@@ -671,21 +671,41 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
     return owner;
 }
 
+static void nv_rs_runtime_publish_ready_cb(void *ctx)
+{
+    struct nv_rs_gpu_owner *owner = ctx;
+
+    owner->runtime_parked = true;
+    owner->runtime_error = 0;
+    complete(&owner->runtime_ready);
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
      * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
-     * must never sleep waiting on runtime_stop_req (#57). */
+     * must never sleep waiting on runtime_stop_req (#57). Still serialize
+     * against lost-device suspend revocation under p->access so a direct open
+     * cannot report success after DMA revocation. */
     if (!owner || READ_ONCE(owner->runtime_task) != current)
-        return 0;
+        return nv_rs_pci_call_unless_suspend_revoked(pci, NULL, NULL);
     if (!owner->runtime_parked) {
-        owner->runtime_parked = true;
-        owner->runtime_error = 0;
+        /* Publish readiness inside p->access (non-sleeping: complete() takes
+         * only the completion's internal wait-queue spinlock) so a successful
+         * runtime_ready signal is strictly ordered against
+         * nv_rs_pci_revoke_bus_master_for_suspend() and can never follow
+         * completed lost-device revocation. On revocation (-EIO/-ENODEV),
+         * keep rm_api held for the caller's guard, leave runtime_parked false,
+         * and let runtime_kthread_fn complete runtime_ready with the error
+         * once teardown finishes. */
+        int ready_rc = nv_rs_pci_call_unless_suspend_revoked(
+            pci, nv_rs_runtime_publish_ready_cb, owner);
+        if (ready_rc)
+            return ready_rc;
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
-        complete(&owner->runtime_ready);
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) so idle nvidia_rs_rtN
      * workers do not inflate system load average by +1 per GPU or appear as D-state
@@ -709,15 +729,16 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
-void nv_rs_runtime_park(struct nv_rs_pci *pci)
+int nv_rs_runtime_park(struct nv_rs_pci *pci)
 {
     int ev;
-    while ((ev = nv_rs_runtime_park_wait(pci)) != 0) {
+    while ((ev = nv_rs_runtime_park_wait(pci)) > 0) {
         if (ev == 1)
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
     }
+    return ev;
 }
 
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)

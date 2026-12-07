@@ -169,6 +169,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -690,6 +691,9 @@ pub(super) trait GspCallHost: SequencerHost {
     fn is_unquiesced(&self) -> bool {
         false
     }
+    fn is_suspend_revoked(&self) -> bool {
+        false
+    }
 }
 
 /// Low-level register bus abstracted so native boot's revocation-checked BAR0 wrapper
@@ -714,6 +718,54 @@ impl RevocationCheckedBus for LockedGpuRegisters {
     #[inline]
     fn is_suspend_revoked(&self) -> bool {
         super::pci_is_suspend_dma_revoked(self.pci_token())
+    }
+}
+
+/// Raw PCI-token [`RevocationCheckedBus`] adapter for teardown paths that hold
+/// `GspSessionsGuard` without an active `LockedGpuRegisters` guard.
+pub(super) struct PciTokenBus {
+    pci: *mut c_void,
+}
+
+impl PciTokenBus {
+    #[inline]
+    pub(super) fn new(pci: *mut c_void) -> Self {
+        Self { pci }
+    }
+}
+
+impl RevocationCheckedBus for PciTokenBus {
+    #[inline]
+    fn read_reg(&mut self, offset: u32) -> Result<u32, i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        let mut val = 0u32;
+        let rc = unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut val) };
+        if rc == 0 {
+            Ok(val)
+        } else {
+            Err(rc)
+        }
+    }
+
+    #[inline]
+    fn write_reg_unless_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        let rc =
+            unsafe { nv_rs_pci_write32_unless_suspend_revoked(self.pci, u64::from(offset), value) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
+    #[inline]
+    fn is_suspend_revoked(&self) -> bool {
+        super::pci_is_suspend_dma_revoked(self.pci)
     }
 }
 
@@ -821,6 +873,9 @@ impl GspCallHost for BootBar0Host<'_, '_> {
     fn is_unquiesced(&self) -> bool {
         self.unquiesced
     }
+    fn is_suspend_revoked(&self) -> bool {
+        self.regs.revoked || self.regs.bus.is_suspend_revoked()
+    }
 }
 
 /// Live PCI BAR0 + sequencer host used by `LiveGspSession` under `GspSessionsGuard`.
@@ -833,6 +888,8 @@ pub(super) struct GspPciHost {
     bl_img_ptr: *const u8,
     bl_img_len: usize,
     pub unquiesced: bool,
+    check_suspend_revoked: bool,
+    pub revoked: bool,
 }
 
 impl GspPciHost {
@@ -846,6 +903,8 @@ impl GspPciHost {
             bl_img_ptr: ptr::null(),
             bl_img_len: 0,
             unquiesced: false,
+            check_suspend_revoked: false,
+            revoked: false,
         }
     }
 
@@ -859,13 +918,30 @@ impl GspPciHost {
             bl_img_ptr: ws.bl_img.as_ptr(),
             bl_img_len: ws.bl_img_len,
             unquiesced: false,
+            check_suspend_revoked: false,
+            revoked: false,
         }
+    }
+
+    /// Creates a `GspPciHost` whose BAR0 writes serialize against suspend DMA
+    /// revocation via `nv_rs_pci_write32_unless_suspend_revoked` (under `p->access`)
+    /// and whose reads/polls abort immediately once `suspend_dma_revoked` is observed.
+    pub(super) fn with_ws_revocation_checked(pci: *mut c_void, ws: &GspWorkspace) -> Self {
+        let mut h = Self::with_ws(pci, ws);
+        h.check_suspend_revoked = true;
+        h.revoked = super::pci_is_suspend_dma_revoked(pci);
+        h
     }
 }
 
 impl RegisterIo for GspPciHost {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         if self.pci.is_null() {
+            return Err(NvStatus(0x40));
+        }
+        if self.check_suspend_revoked && (self.revoked || super::pci_is_suspend_dma_revoked(self.pci))
+        {
+            self.revoked = true;
             return Err(NvStatus(0x40));
         }
         let mut val = 0u32;
@@ -881,7 +957,20 @@ impl RegisterIo for GspPciHost {
         if self.pci.is_null() {
             return Err(NvStatus(0x40));
         }
-        let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) };
+        let rc = if self.check_suspend_revoked {
+            if self.revoked {
+                return Err(NvStatus(0x40));
+            }
+            let r = unsafe {
+                nv_rs_pci_write32_unless_suspend_revoked(self.pci, u64::from(offset), value)
+            };
+            if r == -5 || r == -19 || super::pci_is_suspend_dma_revoked(self.pci) {
+                self.revoked = true;
+            }
+            r
+        } else {
+            unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) }
+        };
         if rc == 0 {
             Ok(())
         } else {
@@ -909,7 +998,9 @@ impl SequencerHost for GspPciHost {
         let libos_args = self.libos_args_dma;
         let app_ver = self.boot_app_version;
         let mut raw_io = GspPciHost::new(pci);
-        execute_gsp_sequencer_core_op(&mut raw_io, op, libos_args, app_ver, |us| unsafe {
+        raw_io.check_suspend_revoked = self.check_suspend_revoked;
+        raw_io.revoked = self.revoked;
+        let res = execute_gsp_sequencer_core_op(&mut raw_io, op, libos_args, app_ver, |us| unsafe {
             nv_rs_os_busy_us(us)
         })
         .map_err(|err| {
@@ -917,7 +1008,11 @@ impl SequencerHost for GspPciHost {
                 self.unquiesced = true;
             }
             err.status()
-        })
+        });
+        if raw_io.revoked {
+            self.revoked = true;
+        }
+        res
     }
 }
 
@@ -930,6 +1025,10 @@ impl GspCallHost for GspPciHost {
 
     fn is_unquiesced(&self) -> bool {
         self.unquiesced
+    }
+
+    fn is_suspend_revoked(&self) -> bool {
+        self.check_suspend_revoked && (self.revoked || super::pci_is_suspend_dma_revoked(self.pci))
     }
 
     fn handle_gmcapi(&mut self, cid: u32, body: &[u8]) -> Result<(), NvStatus> {
@@ -946,7 +1045,9 @@ impl GspCallHost for GspPciHost {
                 let libos_args = self.libos_args_dma;
                 let app_ver = self.boot_app_version;
                 let mut raw_io = GspPciHost::new(pci);
-                handle_exec_generic_bootloader_ga102(
+                raw_io.check_suspend_revoked = self.check_suspend_revoked;
+                raw_io.revoked = self.revoked;
+                let res = handle_exec_generic_bootloader_ga102(
                     &mut raw_io,
                     &bl_params,
                     &bl_desc,
@@ -960,7 +1061,11 @@ impl GspCallHost for GspPciHost {
                         self.unquiesced = true;
                     }
                     err.status()
-                })
+                });
+                if raw_io.revoked {
+                    self.revoked = true;
+                }
+                res
             }
             gmcapi_cmd::EXEC_HS_BINARY => {
                 let hs_params = GspLoadExecHsBinaryParams::parse(body)?;
@@ -968,7 +1073,9 @@ impl GspCallHost for GspPciHost {
                 let libos_args = self.libos_args_dma;
                 let app_ver = self.boot_app_version;
                 let mut raw_io = GspPciHost::new(pci);
-                handle_exec_hs_binary_ga102(
+                raw_io.check_suspend_revoked = self.check_suspend_revoked;
+                raw_io.revoked = self.revoked;
+                let res = handle_exec_hs_binary_ga102(
                     &mut raw_io,
                     &hs_params,
                     libos_args,
@@ -980,7 +1087,11 @@ impl GspCallHost for GspPciHost {
                         self.unquiesced = true;
                     }
                     err.status()
-                })
+                });
+                if raw_io.revoked {
+                    self.revoked = true;
+                }
+                res
             }
             _ => Ok(()),
         }
@@ -1034,7 +1145,7 @@ pub(super) fn sysmem_rpc_call_tracked<H: GspCallHost>(
     expected_rx_len: usize,
     max_polls: u32,
 ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
-    if host.is_unquiesced() {
+    if host.is_unquiesced() || host.is_suspend_revoked() {
         return Err((NvStatus(0x40), false));
     }
     let q_handle = shared.handle;
@@ -1079,6 +1190,9 @@ pub(super) fn sysmem_rpc_call_tracked<H: GspCallHost>(
     let mut delay_polls = 0u32;
     let mut occupied_msgs = 0u32;
     while delay_polls.saturating_add(occupied_msgs) < polls {
+        if host.is_suspend_revoked() {
+            return Err((NvStatus(0x40), true));
+        }
         let shared_mem = shared.as_mut_slice();
         match abi {
             GspAbiVersion::R620 => {
@@ -1556,12 +1670,13 @@ pub(super) fn ensure_wpr2_frts_ga102(
 }
 
 #[inline(never)]
-pub(super) fn run_fwsec_sb_ga102(
+pub(super) fn run_fwsec_sb_ga102<B: RevocationCheckedBus>(
     pci: *mut c_void,
     dma: &mut LinuxDma,
-    regs: &mut impl RegisterIo,
+    regs: &mut RevocationCheckedRegisters<'_, B>,
 ) -> Result<(), BootExecError> {
-    if super::pci_is_suspend_dma_revoked(pci) {
+    if regs.revoked || super::pci_is_suspend_dma_revoked(pci) {
+        regs.revoked = true;
         return Err(BootExecError {
             errno: -5,
             unquiesced: true,
@@ -1621,6 +1736,13 @@ pub(super) fn run_fwsec_sb_ga102(
     let _ = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
         nv_rs_os_busy_us(us);
     });
+    if regs.revoked {
+        fwsec_dma.release(dma);
+        return Err(BootExecError {
+            errno: -5,
+            unquiesced: true,
+        });
+    }
     let pre_gsp_dbg = regs.read32(0x0011_0094).unwrap_or(0);
     let pre_gsp_exci = regs.read32(0x0011_00d0).unwrap_or(0);
     let pre_gsp_sctl = regs.read32(0x0011_0240).unwrap_or(0);
@@ -1633,7 +1755,13 @@ pub(super) fn run_fwsec_sb_ga102(
         nv_rs_os_busy_us(us);
     });
     handle_fwsec_dma_after_exec(dma, fwsec_dma, &out);
-    let out = out.map_err(BootExecError::from_hs)?;
+    let out = out.map_err(|e| {
+        let mut be = BootExecError::from_hs(e);
+        if regs.revoked {
+            be.unquiesced = true;
+        }
+        be
+    })?;
     let s128 = regs.read32(0x0011_8128).unwrap_or(0);
     let s234 = regs.read32(0x0011_8234).unwrap_or(0);
     let s1454 = regs.read32(0x0000_1454).unwrap_or(0);
@@ -3018,12 +3146,83 @@ pub(super) fn decode_fb_topology_reply(
     })
 }
 
+/// Outcome of the boot-time GSP FB topology probe.
+///
+/// Separates ordinary probe failures on a live PCI lease (`Fallback`, preserving
+/// boot with static/default FB geometry) from suspend DMA revocation / unquiesced
+/// cancellation (`Cancelled`, which MUST abort boot and retain DMA fail-closed).
+#[cfg(any(not(nv_rs_edu_guest), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TopologyProbeOutcome {
+    Probed(nv_rs_core::rmapi::gpu::FbTopology),
+    Fallback,
+    Cancelled,
+}
+
+/// Core state machine for [`probe_gsp_fb_topology`], parameterized over a mutable context
+/// plus the main topology RPC and optional swizzle-query RPC so unit tests can verify
+/// distinct `Cancelled` vs `Fallback` handling across every revocation window.
+#[cfg(any(not(nv_rs_edu_guest), test))]
+pub(super) fn run_topology_probe_sequence<Ctx, FRevoked, FMain, FSwizzle>(
+    ctx: &mut Ctx,
+    mut is_revoked: FRevoked,
+    run_main: FMain,
+    run_swizzle: FSwizzle,
+) -> TopologyProbeOutcome
+where
+    FRevoked: FnMut(&Ctx) -> bool,
+    FMain: FnOnce(&mut Ctx) -> Result<[u8; 4 + FB_TOPOLOGY_INDICES.len() * 8], bool>,
+    FSwizzle: FnOnce(&mut Ctx) -> Result<Option<u32>, bool>,
+{
+    if is_revoked(ctx) {
+        return TopologyProbeOutcome::Cancelled;
+    }
+    let main_reply = match run_main(ctx) {
+        Ok(reply) => reply,
+        Err(cancelled) => {
+            return if cancelled || is_revoked(ctx) {
+                TopologyProbeOutcome::Cancelled
+            } else {
+                TopologyProbeOutcome::Fallback
+            };
+        }
+    };
+    if is_revoked(ctx) {
+        return TopologyProbeOutcome::Cancelled;
+    }
+    let bank_swizzle_alignment = match run_swizzle(ctx) {
+        Ok(swizzle) => {
+            if is_revoked(ctx) {
+                return TopologyProbeOutcome::Cancelled;
+            }
+            swizzle
+        }
+        Err(cancelled) => {
+            if cancelled || is_revoked(ctx) {
+                return TopologyProbeOutcome::Cancelled;
+            }
+            None
+        }
+    };
+    match decode_fb_topology_reply(&main_reply, bank_swizzle_alignment) {
+        Some(topo) => TopologyProbeOutcome::Probed(topo),
+        None => TopologyProbeOutcome::Fallback,
+    }
+}
+
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 #[inline(never)]
 pub(super) fn probe_gsp_fb_topology(
     session: &mut LiveGspSession,
     ws: &mut GspWorkspace,
-) -> Option<nv_rs_core::rmapi::gpu::FbTopology> {
+) -> TopologyProbeOutcome {
+    if session.hs_unquiesced || super::pci_is_suspend_dma_revoked(session.pci) {
+        session.latch_unquiesced();
+        if super::pci_is_suspend_dma_revoked(session.pci) {
+            session.boot_cancelled = true;
+        }
+        return TopologyProbeOutcome::Cancelled;
+    }
     let (ic, isub) = if session.abi == GspAbiVersion::R620 {
         (
             session.static_info_620.internal_client,
@@ -3035,71 +3234,101 @@ pub(super) fn probe_gsp_fb_topology(
             session.static_info.internal_subdevice,
         )
     };
-    if ic == 0 || isub == 0 || session.pci.is_null() || session.hs_unquiesced {
-        return None;
+    if ic == 0 || isub == 0 || session.pci.is_null() {
+        return TopologyProbeOutcome::Fallback;
     }
     let base = RM_CONTROL_HEADER_BYTES;
     if base + FB_TOPOLOGY_V2_BYTES > ws.tx_payload.len()
         || base + FB_TOPOLOGY_V2_BYTES > ws.rx_payload.len()
     {
-        return None;
+        return TopologyProbeOutcome::Fallback;
     }
     if !encode_fb_topology_query(&mut ws.tx_payload[base..base + FB_TOPOLOGY_V2_BYTES]) {
-        return None;
+        return TopologyProbeOutcome::Fallback;
     }
-    let mut host = GspPciHost::with_ws(session.pci, ws);
-    let res = super::send_gsp_rm_control_in_ws(
-        session,
-        &mut host,
-        ws,
-        ic,
-        isub,
-        0x2080_1303,
-        FB_TOPOLOGY_V2_BYTES,
-    );
-    if host.unquiesced {
-        session.hs_unquiesced = true;
-        session.dma_retained = true;
-    }
-    let Ok((NvStatus::OK, rx_len)) = res else {
-        return None;
-    };
-    if rx_len < base + 4 + FB_TOPOLOGY_INDICES.len() * 8 {
-        return None;
-    }
-    // Snapshot the 8-entry response before reusing `ws.rx_payload` for the optional swizzle query.
-    let mut main_reply = [0u8; 4 + FB_TOPOLOGY_INDICES.len() * 8];
-    let main_reply_len = main_reply.len();
-    copy_bytes_novec(&mut main_reply, &ws.rx_payload[base..base + main_reply_len]);
-
-    let bank_swizzle_alignment = if session.hs_unquiesced {
-        None
-    } else {
-        zero_bytes_novec(&mut ws.tx_payload[base..base + FB_TOPOLOGY_V2_BYTES]);
-        wr_u32_le(&mut ws.tx_payload, base, 1);
-        wr_u32_le(&mut ws.tx_payload, base + 4, 0x06); // BANK_SWIZZLE_ALIGNMENT
-        let mut host_sw = GspPciHost::with_ws(session.pci, ws);
-        let sw_res = super::send_gsp_rm_control_in_ws(
-            session,
-            &mut host_sw,
-            ws,
-            ic,
-            isub,
-            0x2080_1303,
-            FB_TOPOLOGY_V2_BYTES,
-        );
-        if host_sw.unquiesced {
-            session.hs_unquiesced = true;
-            session.dma_retained = true;
-        }
-        match sw_res {
-            Ok((NvStatus::OK, sw_len)) if sw_len >= base + 12 => {
-                Some(rd_u32_le(&ws.rx_payload, base + 8))
+    let pci = session.pci;
+    let mut ctx = (session, ws);
+    let outcome = run_topology_probe_sequence(
+        &mut ctx,
+        |_| super::pci_is_suspend_dma_revoked(pci),
+        |(session, ws)| {
+            let mut host = GspPciHost::with_ws_revocation_checked(pci, ws);
+            let res = super::send_gsp_rm_control_in_ws(
+                session,
+                &mut host,
+                ws,
+                ic,
+                isub,
+                0x2080_1303,
+                FB_TOPOLOGY_V2_BYTES,
+            );
+            let cancelled =
+                host.unquiesced || host.revoked || super::pci_is_suspend_dma_revoked(pci);
+            if cancelled {
+                session.latch_unquiesced();
+                if host.revoked || super::pci_is_suspend_dma_revoked(pci) {
+                    session.boot_cancelled = true;
+                }
+                return Err(true);
             }
-            _ => None,
+            let Ok((NvStatus::OK, rx_len)) = res else {
+                return Err(false);
+            };
+            if rx_len < base + 4 + FB_TOPOLOGY_INDICES.len() * 8 {
+                return Err(false);
+            }
+            // Snapshot the 8-entry response before reusing `ws.rx_payload` for the optional swizzle query.
+            let mut main_reply = [0u8; 4 + FB_TOPOLOGY_INDICES.len() * 8];
+            let main_reply_len = main_reply.len();
+            copy_bytes_novec(&mut main_reply, &ws.rx_payload[base..base + main_reply_len]);
+            Ok(main_reply)
+        },
+        |(session, ws)| {
+            if session.hs_unquiesced || super::pci_is_suspend_dma_revoked(pci) {
+                session.latch_unquiesced();
+                if super::pci_is_suspend_dma_revoked(pci) {
+                    session.boot_cancelled = true;
+                }
+                return Err(true);
+            }
+            zero_bytes_novec(&mut ws.tx_payload[base..base + FB_TOPOLOGY_V2_BYTES]);
+            wr_u32_le(&mut ws.tx_payload, base, 1);
+            wr_u32_le(&mut ws.tx_payload, base + 4, 0x06); // BANK_SWIZZLE_ALIGNMENT
+            let mut host_sw = GspPciHost::with_ws_revocation_checked(pci, ws);
+            let sw_res = super::send_gsp_rm_control_in_ws(
+                session,
+                &mut host_sw,
+                ws,
+                ic,
+                isub,
+                0x2080_1303,
+                FB_TOPOLOGY_V2_BYTES,
+            );
+            let cancelled =
+                host_sw.unquiesced || host_sw.revoked || super::pci_is_suspend_dma_revoked(pci);
+            if cancelled {
+                session.latch_unquiesced();
+                if host_sw.revoked || super::pci_is_suspend_dma_revoked(pci) {
+                    session.boot_cancelled = true;
+                }
+                return Err(true);
+            }
+            match sw_res {
+                Ok((NvStatus::OK, sw_len)) if sw_len >= base + 12 => {
+                    Ok(Some(rd_u32_le(&ws.rx_payload, base + 8)))
+                }
+                _ => Err(false),
+            }
+        },
+    );
+    let (session, _) = ctx;
+    if outcome == TopologyProbeOutcome::Cancelled {
+        session.latch_unquiesced();
+        if super::pci_is_suspend_dma_revoked(pci) {
+            session.boot_cancelled = true;
         }
-    };
-    decode_fb_topology_reply(&main_reply, bank_swizzle_alignment)
+    }
+    outcome
 }
 
 pub(super) const fn resolved_abi_tag(abi: GspAbiVersion) -> u32 {

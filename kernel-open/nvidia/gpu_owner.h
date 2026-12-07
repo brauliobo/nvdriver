@@ -75,7 +75,7 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
-void nv_rs_runtime_park(struct nv_rs_pci *pci);
+int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);

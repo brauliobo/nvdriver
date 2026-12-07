@@ -230,6 +230,25 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     *bytes=p->length;
     return 0;
 }
+#if defined(CONFIG_PM) || defined(NV_RS_PCI_HOST_FIXTURE)
+enum nv_rs_pm_disabled_action {
+    NV_RS_PM_DISABLED_NORESUME = 0,
+    NV_RS_PM_DISABLED_RETRY = 1,
+    NV_RS_PM_DISABLED_EAGAIN = -EAGAIN,
+    NV_RS_PM_DISABLED_ENODEV = -ENODEV,
+};
+
+static inline int nv_rs_pci_pm_runtime_disabled_action(bool recovery_in_flight,
+                                                       bool retried,
+                                                       bool stopping)
+{
+    if (recovery_in_flight)
+        return retried ? NV_RS_PM_DISABLED_EAGAIN : NV_RS_PM_DISABLED_RETRY;
+    if (stopping)
+        return NV_RS_PM_DISABLED_ENODEV;
+    return NV_RS_PM_DISABLED_NORESUME;
+}
+#endif
 #ifndef NV_RS_PCI_HOST_FIXTURE
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *p)
 {
@@ -392,9 +411,12 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
 retry_power_get:
         {
             int err_seq = atomic_read(&p->pm_runtime_err_seq);
+            int done_seq;
 
             if (nv_rs_pci_pm_runtime_err_pending(p))
                 flush_work(&p->pm_runtime_err_work);
+            done_seq = atomic_read(&p->pm_runtime_err_done_seq);
+            smp_rmb();
             if (pm_runtime_enabled(dev)) {
                 error = pm_runtime_resume_and_get(dev);
                 if (error) {
@@ -407,12 +429,24 @@ retry_power_get:
                     }
                     return error;
                 }
-            } else if (!retried &&
-                       (nv_rs_pci_pm_runtime_err_pending(p) ||
-                        atomic_read(&p->pm_runtime_err_seq) != err_seq)) {
-                retried = true;
-                goto retry_power_get;
             } else {
+                bool recovery_in_flight;
+                int action;
+
+                smp_rmb();
+                recovery_in_flight =
+                    nv_rs_pci_pm_runtime_err_pending(p) ||
+                    atomic_read(&p->pm_runtime_err_seq) != err_seq ||
+                    atomic_read(&p->pm_runtime_err_done_seq) != done_seq;
+                action = nv_rs_pci_pm_runtime_disabled_action(
+                    recovery_in_flight, retried,
+                    atomic_read(&p->pm_runtime_err_stopping) != 0);
+                if (action == NV_RS_PM_DISABLED_RETRY) {
+                    retried = true;
+                    goto retry_power_get;
+                }
+                if (action < 0)
+                    return action;
                 pm_runtime_get_noresume(dev);
             }
         }
@@ -1550,6 +1584,23 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
         error = -ERANGE;
     else
         writel(value, p->bar0 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
+                                          void (*fn)(void *),
+                                          void *ctx)
+{
+    int error = 0;
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->suspend_dma_revoked))
+        error = -EIO;
+    else if (fn)
+        fn(ctx);
     mutex_unlock(&p->access);
     return error;
 }
