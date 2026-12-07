@@ -6857,30 +6857,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn has_overlapping_pending_unmap_cleanup(
-        &self,
-        client: u32,
-        dma: u32,
-        gpu: u32,
-        space_pdb: u64,
-        space_id: u64,
-        va: u64,
-        size: u64,
-    ) -> bool {
-        size != 0
-            && self.has_overlapping_dma_map_in_space(
-                client,
-                dma,
-                gpu,
-                space_pdb,
-                space_id,
-                va,
-                va.saturating_add(size),
-                true,
-            )
-    }
-
     pub(super) fn reserve_unconfirmed_dma_map(&mut self, record: DmaMapRecord) -> Option<usize> {
         #[cfg(test)]
         if self.fail_dma_map_record {
@@ -8698,6 +8674,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 rec.size,
                 restore_sparse,
             );
+            // GA10x VA retirement also runs during bring-up without the node lock. It
+            // cannot notify RMAPI directly, and absence of a live root is insufficient
+            // to prove DMA quiescence. Memory Mapper pins require a checked unmap or the
+            // explicit session quiescence handoff.
             st == status::OK
                 || (!rec.mem_mapper_cleanup
                     && self.engine.has_engine()

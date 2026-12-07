@@ -1,5 +1,5 @@
 use super::*;
-use crate::rmapi::mem_mapper::{classify_mm_map_result, MemMapperNode};
+use crate::rmapi::mem_mapper::{classify_mm_map_result, MemMapperNode, MemMapperQueue};
 use crate::rmapi::node::MemMapperMapPin;
 use nv_rs_abi::NvStatus;
 
@@ -326,6 +326,52 @@ fn mem_mapper_map_pin_releases_backing_only_after_the_last_reference() {
 }
 
 #[test]
+fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() {
+    for rollback_confirmed in [true, false] {
+        let mut f = MapperFixture::new();
+        let pages = f.backing_pages();
+        let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
+        let mut queue = MemMapperQueue::with_max_size(2);
+        let mut pool = [MemMapperNode::EMPTY; 2];
+        let mut pending = 0;
+        for op_type in [1, 4] {
+            assert!(queue.push(&mut pool, &mut pending, MemMapperNode {
+                op_type,
+                ..MemMapperNode::EMPTY
+            }));
+        }
+        f.engine.fail_unmap = true;
+        f.free(f.device, PHYS);
+        assert!(f.os.freed_pages.is_empty());
+
+        let result = f.node.complete_mem_mapper_dma_map(
+            &mut f.os,
+            &mut f.engine,
+            pin,
+            false,
+            Err((status::TIMEOUT, 0x1000, rollback_confirmed)),
+        );
+
+        assert_eq!(result, Err(status::TIMEOUT.0));
+        assert!(!queue.apply_op_outcome(&mut pool, &mut pending, result));
+        assert_eq!(queue.failed_status, status::TIMEOUT.0);
+        assert!(queue.peek(&pool).is_none());
+        assert_eq!(pending, 0);
+        assert_eq!(f.node.classes.memory.export_pin_count(), usize::from(!rollback_confirmed));
+        assert_eq!(f.os.freed_pages.contains(&pages), rollback_confirmed);
+        assert!(f.engine.unmap_space_ids.is_empty());
+
+        if !rollback_confirmed {
+            f.engine.fail_unmap = false;
+            f.recover(GPU, false);
+            assert_eq!(f.engine.unmap_space_ids, [(GPU, PDB, SPACE, VA, 0x1000)]);
+            assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+            assert_eq!(f.os.freed_pages, [pages]);
+        }
+    }
+}
+
+#[test]
 fn untouched_mem_mapper_map_releases_the_last_backing_pin() {
     let mut f = MapperFixture::new();
     let pages = f.backing_pages();
@@ -375,6 +421,25 @@ fn mem_mapper_runtime_handoff_preserves_pins_when_quiescence_is_unconfirmed() {
     f.sysmem(PHYS);
     assert_eq!(f.admit(f.client, DMA, VA, PHYS), Err(status::BUSY_RETRY));
     assert_eq!(f.node.classes.memory.export_pin_count(), 1);
+}
+
+#[test]
+fn mem_mapper_retired_root_keeps_pin_until_session_quiescence() {
+    let mut f = MapperFixture::new();
+    let pages = f.backing_pages();
+    let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
+    f.record(pin, SPAN);
+    f.engine.retired_space_ids.push(SPACE);
+
+    f.free(f.device, PHYS);
+    f.recover(GPU, false);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 1);
+    assert!(f.os.freed_pages.is_empty());
+
+    f.recover(GPU, true);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+    assert_eq!(f.os.freed_pages, [pages]);
+    assert!(f.engine.unmap_space_ids.is_empty());
 }
 
 #[test]

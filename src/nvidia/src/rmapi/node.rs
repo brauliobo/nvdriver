@@ -2368,6 +2368,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         );
     }
 
+    /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
+    #[inline(never)]
+    pub fn complete_mem_mapper_dma_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        pin: MemMapperMapPin,
+        dma_sparse: bool,
+        outcome: Result<(), (NvStatus, u64, bool)>,
+    ) -> Result<bool, u32> {
+        if let Err((_, touched, false)) = outcome {
+            self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
+        } else {
+            self.release_mem_mapper_map_pin(os, engine, pin);
+        }
+        super::mem_mapper::classify_mm_map_result(
+            outcome.map_err(|(st, _, confirmed)| (st, confirmed)),
+        )
+    }
+
     /// Transfers the pre-acquired pin to the part of the reserved range touched by a failed MAP.
     #[inline(never)]
     pub fn record_unconfirmed_dma_map(

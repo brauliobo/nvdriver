@@ -280,7 +280,7 @@ pub fn verify_mm_op_identities(
     }
 }
 
-/// Classifies a `MAP` (`map_dma_ga10x_no_flush`) outcome for `exec_mm_op`:
+/// Classifies a checked `MAP` outcome for `exec_mm_op`:
 /// - `Ok(())` -> `Ok(true)` (map completed, advance FIFO)
 /// - `Err((BUSY_RETRY, true))` -> `Ok(false)` (transient DMA teardown guard with any partial
 ///   PTE writes confirmed rolled back; keep queued and retry)

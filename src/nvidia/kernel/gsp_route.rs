@@ -3170,10 +3170,10 @@ fn prepare_ga10x_dma_map(
     }))
 }
 
-/// Writes the prepared mapping's PTEs without flushing on success. On failure, reports
-/// the number of bytes touched and whether unmap, FB flush and TLB invalidation all succeeded.
+/// Publishes the prepared mapping only after FB flush and TLB invalidation. On failure,
+/// reports the touched prefix and whether its rollback was confirmed.
 #[inline(never)]
-fn map_dma_ga10x_no_flush(
+fn map_dma_ga10x(
     node: &Node,
     g: &mut Ga10xGpu,
     map: &Ga10xDmaMap,
@@ -3232,7 +3232,10 @@ fn map_dma_ga10x_no_flush(
                     .mem
                     .map4k_range_vram_flags_tracked(root, va, 0, pages_n, kind, read_only, volatile)
                 {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        written_pages = pages_n;
+                        Ok(())
+                    }
                     Err((_, partial)) => {
                         written_pages = partial;
                         Err(nv_rs_abi::NvStatus(ST_NO_MEMORY))
@@ -3375,18 +3378,11 @@ fn map_dma_ga10x_no_flush(
         }
         _ => return Ok(false),
     };
-    if let Err(st) = res {
-        let touched = written_pages != 0;
-        let rollback_confirmed = if touched {
-            let unmap_ok = g
-                .mem
-                .unmap4k_range_opt(root, va, written_pages, dma_sparse)
-                .is_ok();
-            let flush_ok = g.mem.fb_flush().is_ok();
-            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
-            unmap_ok && flush_ok && tlb_ok
-        } else {
-            true
+    if let Err(st) = res.and_then(|()| sync_dma_vas(g, root)) {
+        let rollback_confirmed = written_pages == 0 || {
+            let unmap = g.mem.unmap4k_range_opt(root, va, written_pages, dma_sparse);
+            let sync = sync_dma_vas(g, root);
+            unmap.is_ok() && sync.is_ok()
         };
         return Err((st, written_pages << 12, rollback_confirmed));
     }
@@ -3504,19 +3500,9 @@ fn post_map_memory_dma(
         }
     };
     let (root, space_id, _) = map.binding;
-    match map_dma_ga10x_no_flush(node, g, &map, h_mem, flags, kind_override) {
+    match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
             sync_dev_dir(node, client, map.binding);
-            if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
-                let retired_ok = g
-                    .mem
-                    .unmap4k_range_opt(root, map.va, map.span >> 12, map.dma_sparse)
-                    .is_ok()
-                    && g.mem.fb_flush().is_ok()
-                    && g.mem.tlb_invalidate(root).is_ok();
-                node.abort_pending_post_dma_map(os, engine, root, space_id, true, retired_ok);
-                return Some(ST_TIMEOUT);
-            }
             if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
                 Some(st.0)
             } else {
@@ -3800,11 +3786,11 @@ fn post_alloc_mem_mapper(
 }
 
 #[inline(never)]
-fn flush_dirty_vas(g: &mut Ga10xGpu, dirty_root: &mut Option<u64>) {
-    if let Some(root) = dirty_root.take() {
-        let _ = g.mem.fb_flush();
-        let _ = g.mem.tlb_invalidate(root);
-    }
+fn sync_dma_vas(g: &Ga10xGpu, root: u64) -> Result<(), u32> {
+    g.mem
+        .fb_flush()
+        .and_then(|()| g.mem.tlb_invalidate(root))
+        .map_err(|_| ST_TIMEOUT)
 }
 
 /// Resolves the `NV_SEMAPHORE_SURFACE` backing record and slot count for a `MemMapper`.
@@ -3887,7 +3873,6 @@ fn exec_mm_map(
     engine: &mut dyn Engine,
     mm: MemMapper,
     op: &MemMapperNode,
-    dirty_root: &mut Option<u64>,
 ) -> Result<bool, u32> {
     let Some(Backing::Virtual {
         range: Some(ext), ..
@@ -3955,20 +3940,6 @@ fn exec_mm_map(
     };
     let (root, space_id, _) = map.binding;
     sync_dev_dir(node, mm.client, map.binding);
-    if dirty_root.is_some()
-        && node.classes.has_overlapping_pending_unmap_cleanup(
-            mm.client,
-            op.h_virt,
-            mm.gpu,
-            root,
-            space_id,
-            map.va,
-            map.span,
-        )
-    {
-        flush_dirty_vas(g, dirty_root);
-    }
-
     let os = &mut crate::rmapi_node::memory_os::KernelOs;
     let pin = match node.admit_mem_mapper_dma_map(
         os,
@@ -3987,33 +3958,12 @@ fn exec_mm_map(
         Ok(pin) => pin,
         Err(st) => return classify_mm_map_result(Err((st, true))),
     };
-    let result = ga10x::get(mm.gpu)
+    let outcome = ga10x::get(mm.gpu)
         .ok_or((ST_INVALID_STATE, 0, true))
-        .and_then(|g| {
-            let result =
-                map_dma_ga10x_no_flush(node, g, &map, op.h_phys, op.dma_flags, op.kind_override);
-            if matches!(result, Ok(true)) {
-                if dirty_root.is_some_and(|r| r != root) {
-                    flush_dirty_vas(g, dirty_root);
-                }
-                *dirty_root = Some(root);
-            }
-            result
-        });
-    match result {
-        Ok(_) => {
-            node.release_mem_mapper_map_pin(os, engine, pin);
-            Ok(true)
-        }
-        Err((st, touched_bytes, rollback_confirmed)) => {
-            if rollback_confirmed {
-                node.release_mem_mapper_map_pin(os, engine, pin);
-            } else {
-                node.record_unconfirmed_dma_map(os, engine, pin, touched_bytes, map.dma_sparse);
-            }
-            classify_mm_map_result(Err((nv_rs_abi::NvStatus(st), rollback_confirmed)))
-        }
-    }
+        .and_then(|g| map_dma_ga10x(node, g, &map, op.h_phys, op.dma_flags, op.kind_override))
+        .map(|_| ())
+        .map_err(|(st, touched, confirmed)| (nv_rs_abi::NvStatus(st), touched, confirmed));
+    node.complete_mem_mapper_dma_map(os, engine, pin, map.dma_sparse, outcome)
 }
 
 /// Executes one decoded `MemMapperNode` without blocking the RM API node lock.
@@ -4023,12 +3973,11 @@ fn exec_mm_op(
     engine: &mut dyn Engine,
     mm: MemMapper,
     op: &MemMapperNode,
-    dirty_root: &mut Option<u64>,
     signaled: &mut bool,
 ) -> Result<bool, u32> {
     verify_mem_mapper_op(node, mm, op)?;
     if op.op_type == 1 {
-        let result = exec_mm_map(node, engine, mm, op, dirty_root);
+        let result = exec_mm_map(node, engine, mm, op);
         if matches!(result, Ok(false)) {
             if let Some(g) = ga10x::get(mm.gpu) {
                 crate::ga10x_events::arm(g);
@@ -4073,19 +4022,11 @@ fn exec_mm_op(
                 va,
                 op.size,
             ) {
-                Ok(Some(root)) => {
-                    if dirty_root.is_some_and(|r| r != root) {
-                        flush_dirty_vas(g, dirty_root);
-                    }
-                    *dirty_root = Some(root);
-                }
+                Ok(Some(root)) => sync_dma_vas(g, root)?,
                 Ok(None) => {}
-                Err((root_opt, _)) => {
-                    if let Some(root) = root_opt {
-                        if dirty_root.is_some_and(|r| r != root) {
-                            flush_dirty_vas(g, dirty_root);
-                        }
-                        *dirty_root = Some(root);
+                Err((root, _)) => {
+                    if let Some(root) = root {
+                        sync_dma_vas(g, root)?;
                     }
                     return Err(ST_NO_MEMORY);
                 }
@@ -4094,7 +4035,6 @@ fn exec_mm_op(
         }
         // 3: SEMAPHORE_WAIT (non-blocking check; lowers monitoredFenceThreshold on block)
         3 => {
-            flush_dirty_vas(g, dirty_root);
             let sem_idx = u64::from(op.h_virt);
             let wait_val = op.virt_off;
             let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) else {
@@ -4153,9 +4093,8 @@ fn exec_mm_op(
                 Ok(false)
             }
         }
-        // 4: SEMAPHORE_SIGNAL (flushes & invalidates TLB BEFORE writing signal value)
+        // 4: SEMAPHORE_SIGNAL
         4 => {
-            flush_dirty_vas(g, dirty_root);
             let sem_idx = u64::from(op.h_virt);
             let sig_val = op.virt_off;
             let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) else {
@@ -4197,14 +4136,8 @@ fn pump_mem_mapper(node: &mut Node, engine: &mut dyn Engine, idx: usize) -> (boo
     if ga10x::get(mm.gpu).is_none() {
         return (false, false);
     }
-    let mut dirty_root: Option<u64> = None;
     let mut signaled = false;
-    let pending = drain_mem_mapper(idx, |op| {
-        exec_mm_op(node, engine, mm, op, &mut dirty_root, &mut signaled)
-    });
-    if let Some(g) = ga10x::get(mm.gpu) {
-        flush_dirty_vas(g, &mut dirty_root);
-    }
+    let pending = drain_mem_mapper(idx, |op| exec_mm_op(node, engine, mm, op, &mut signaled));
     (signaled, publish_mem_mapper_failure(node, idx) || pending)
 }
 
@@ -4372,7 +4305,6 @@ fn handle_mem_mapper_ctrl(
         return Some(st);
     }
     ga10x::get(mm.gpu)?;
-    let mut dirty_root: Option<u64> = None;
     let mut processed: u32 = 0;
     let mut ret_st: u32 = 0;
     for i in 0..(ops_count as usize) {
@@ -4396,7 +4328,7 @@ fn handle_mem_mapper_ctrl(
             processed += 1;
             continue;
         }
-        match exec_mm_op(node, engine, mm, &op, &mut dirty_root, &mut signaled_any) {
+        match exec_mm_op(node, engine, mm, &op, &mut signaled_any) {
             Ok(true) => {
                 processed += 1;
             }
@@ -4413,9 +4345,6 @@ fn handle_mem_mapper_ctrl(
                 break;
             }
         }
-    }
-    if let Some(g) = ga10x::get(mm.gpu) {
-        flush_dirty_vas(g, &mut dirty_root);
     }
     wr(params, 0x3_8008, processed);
     if signaled_any || queueing {
