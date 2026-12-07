@@ -2293,7 +2293,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
+pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2313,7 +2313,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            let retired = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -2323,7 +2323,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            if !retired {
+                return Err(-5);
+            }
         }
+        Ok(())
     }
 }
 
@@ -2557,6 +2561,26 @@ impl Drop for RmapiNodeLockGuard {
     }
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod test_locks {
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_node_lock() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_node_unlock() {}
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_fb_backing_in_use(
+    gpu_id: u32,
+    phys: core::ops::Range<u64>,
+) -> bool {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        (&*ptr::addr_of!(LIVE_ENGINES)).uvm_fb_backing_in_use(gpu_id, phys)
+    }
+}
+
 /// Serializes the hardware root update against runtime deactivation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
@@ -2564,7 +2588,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     va_space: u64,
     old: UvmPageDirectoryRoot,
     new: UvmPageDirectoryRoot,
-    copy_pde3_src: Option<u64>,
+    default: UvmPageDirectoryRoot,
     recovery_pde3: u64,
     channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {
@@ -2572,7 +2596,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => {
-                eng.uvm_set_page_directory(va_space, old, new, copy_pde3_src, recovery_pde3, channel_insts)
+                eng.uvm_set_registered_page_directory(va_space, old, new, default, recovery_pde3, channel_insts)
             }
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
@@ -2585,7 +2609,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
     _va_space: u64,
     _old: UvmPageDirectoryRoot,
     _new: UvmPageDirectoryRoot,
-    _copy_pde3_src: Option<u64>,
+    _default: UvmPageDirectoryRoot,
     _recovery_pde3: u64,
     _channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {

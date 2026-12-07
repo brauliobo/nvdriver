@@ -2578,11 +2578,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
-            return match restore_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            let retired = crate::rmapi_node::deactivate_runtime(pci);
+            return restore_err.map_or(retired, Err);
         }
     }
 

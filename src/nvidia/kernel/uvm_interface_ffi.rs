@@ -80,6 +80,15 @@ pub(crate) unsafe fn test_iface_registry() -> &'static mut UvmInterfaceRegistry 
     unsafe { iface_mut() }
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod test_locks {
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rm_api_lock() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rm_api_unlock() {}
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
@@ -519,10 +528,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64) {
+pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64) -> bool {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().memory_free(va_space, gpu_va);
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((gpu_id, phys)) = iface.fb_memory_backing(va_space, gpu_va) {
+            if gpu_id != 0 && crate::rmapi_node::uvm_fb_backing_in_use(gpu_id, phys) {
+                return false;
+            }
+        }
+        iface.memory_free(va_space, gpu_va);
+        true
     }
 }
 
@@ -653,13 +670,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         } else if let Some((gpu_id, default, old)) = roots {
             if gpu_id != 0 && default.phys != 0 {
                 let new = UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture };
-                let copy_pde3_src =
-                    (new.vidmem && new != old && new != default).then_some(default.phys);
                 let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
                 let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
                 let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
                 let st = crate::rmapi_node::uvm_hw_set_page_directory(
-                    gpu_id, va_space, old, new, copy_pde3_src, recovery_pde3, insts,
+                    gpu_id, va_space, old, new, default, recovery_pde3, insts,
                 );
                 if st != NvStatus::OK {
                     return st.0;

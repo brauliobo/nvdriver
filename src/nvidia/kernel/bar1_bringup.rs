@@ -99,6 +99,8 @@ const NOTE_RESULT: u32 = 0x4231_000f;
 const NOTE_BLOCK_BEFORE: u32 = 0x4231_0010;
 /// The page the proof maps, in 4 KiB pages.
 const NOTE_DATA_PAGE: u32 = 0x4231_0011;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_RUNTIME_DEACTIVATE: u32 = 0x4231_0012;
 
 pub(crate) const STAGE_NOT_RUN: u32 = 0xffff_0000;
 const STAGE_INPUTS: u32 = 0x0001_0000;
@@ -793,7 +795,9 @@ pub(crate) fn run_runtime_hold(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
+            if let Err(err) = crate::rmapi_node::deactivate_runtime(pci) {
+                io.note(NOTE_RUNTIME_DEACTIVATE, err as u32);
+            }
         }
         mapped
     } else {
