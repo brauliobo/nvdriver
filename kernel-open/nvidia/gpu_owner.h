@@ -88,6 +88,8 @@ void nv_rs_gpu_owner_aer_arm_reset_canary(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_aer_consume_hw_reset_verified(struct nv_rs_gpu_owner *owner,
                                                    struct nv_rs_pci *lease);
 void nv_rs_gpu_owner_aer_restore_canary(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_aer_release_pm_gate(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_aer_finish_recovery(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);

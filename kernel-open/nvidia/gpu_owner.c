@@ -46,6 +46,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
+    bool aer_admission_blocked;
     bool aer_frozen;
     bool aer_stop_failed;
     bool aer_reset_canary_armed;
@@ -824,17 +825,28 @@ int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
      * between Linux PM runtime and runtime_lock). Inside a PM resume callback
-     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference. */
+     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference.
+     * Keep ordinary (non-PM-resume) starts closed while aer_admission_blocked
+     * is set so they cannot enter nv_rs_pci_power_get() before pm_runtime_enable()
+     * completes in nv_rs_aer_resume(). */
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    if (smp_load_acquire(&owner->aer_recovering) ||
+        (!nv_rs_pci_is_pm_resuming(pci) &&
+         smp_load_acquire(&owner->aer_admission_blocked))) {
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     err = nv_rs_pci_power_get(pci);
     if (err) {
         nv_rs_pci_put(pci);
         return err;
     }
     mutex_lock(&owner->runtime_lock);
-    if (smp_load_acquire(&owner->aer_recovering)) {
+    if (smp_load_acquire(&owner->aer_recovering) ||
+        (!nv_rs_pci_is_pm_resuming(pci) &&
+         smp_load_acquire(&owner->aer_admission_blocked))) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -1059,7 +1071,13 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 {
     if (!owner)
         return;
-    smp_store_release(&owner->aer_recovering, recovering);
+    if (recovering) {
+        smp_store_release(&owner->aer_admission_blocked, true);
+        smp_store_release(&owner->aer_recovering, true);
+    } else {
+        smp_store_release(&owner->aer_recovering, false);
+        smp_store_release(&owner->aer_admission_blocked, false);
+    }
 }
 
 bool nv_rs_gpu_owner_is_aer_recovering(struct nv_rs_gpu_owner *owner)
@@ -1074,6 +1092,7 @@ void nv_rs_gpu_owner_aer_begin_error(struct nv_rs_gpu_owner *owner, bool frozen)
 {
     if (!owner)
         return;
+    smp_store_release(&owner->aer_admission_blocked, true);
     smp_store_release(&owner->aer_recovering, true);
     WRITE_ONCE(owner->aer_frozen, frozen);
     WRITE_ONCE(owner->aer_stop_failed, false);
@@ -1188,13 +1207,26 @@ void nv_rs_gpu_owner_aer_restore_canary(struct nv_rs_gpu_owner *owner)
     }
 }
 
-void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
+void nv_rs_gpu_owner_aer_release_pm_gate(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
         return;
     nv_rs_gpu_owner_aer_restore_canary(owner);
     WRITE_ONCE(owner->aer_stop_failed, false);
     smp_store_release(&owner->aer_recovering, false);
+}
+
+void nv_rs_gpu_owner_aer_finish_recovery(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->aer_admission_blocked, false);
+}
+
+void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
+{
+    nv_rs_gpu_owner_aer_release_pm_gate(owner);
+    nv_rs_gpu_owner_aer_finish_recovery(owner);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
@@ -1385,17 +1417,20 @@ static int open_gpu(struct inode *inode, struct file *file)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
+        smp_load_acquire(&owner->aer_recovering) ||
+        smp_load_acquire(&owner->aer_admission_blocked))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
         if (smp_load_acquire(&owner->runtime_stopping) ||
-            smp_load_acquire(&owner->aer_recovering))
+            smp_load_acquire(&owner->aer_recovering) ||
+            smp_load_acquire(&owner->aer_admission_blocked))
             return -EBUSY;
         return 0;
     }
     if (READ_ONCE(owner->runtime_task) != NULL ||
         smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
+        smp_load_acquire(&owner->aer_recovering) ||
+        smp_load_acquire(&owner->aer_admission_blocked))
         return -EBUSY;
 
     /* misc_open holds its registration lock through this callback.

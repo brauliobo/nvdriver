@@ -232,6 +232,11 @@ void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
         atomic_dec(&p->pm_resuming);
 }
 
+bool nv_rs_pci_is_pm_resuming(struct nv_rs_pci *p)
+{
+    return p && atomic_read(&p->pm_resuming) > 0;
+}
+
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
  * may sleep, so it runs outside the BAR-access mutex. When called from the
@@ -271,6 +276,12 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
     /* A synchronous operation must not invoke an idle callback while it holds
      * the GPU operation mutex. The lifecycle owner controls idle scheduling. */
     pm_runtime_put_noidle(&p->pdev->dev);
+}
+#else
+bool nv_rs_pci_is_pm_resuming(struct nv_rs_pci *p)
+{
+    (void)p;
+    return false;
 }
 #endif
 

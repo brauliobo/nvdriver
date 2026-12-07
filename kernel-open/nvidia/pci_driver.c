@@ -920,11 +920,20 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         bool pm_reset_req;
 
         /* Hold pm_runtime_disable() across the final quiescence/reset-required
-         * checks, clearing aer_recovering, and runtime-PM reconciliation so
-         * any concurrent RTD3 callback drains first and no new callback can
-         * race between nv_rs_gpu_owner_aer_cleanup(), reading
-         * nv_rs_gpu_pm_is_runtime_suspended(), and setting RPM_ACTIVE /
-         * RPM_SUSPENDED. */
+         * checks, runtime-PM state reconciliation, and the two-phase recovery
+         * release:
+         * 1) Reconcile Linux RPM_ACTIVE / RPM_SUSPENDED while RTD3 callbacks are
+         *    drained and blocked, and while aer_recovering + aer_admission_blocked
+         *    are both set.
+         * 2) Clear aer_recovering (nv_rs_gpu_owner_aer_release_pm_gate) before
+         *    pm_runtime_enable() so any subsequent RTD3 runtime_resume never
+         *    bails out with -EBUSY / latches dev->power.runtime_error, while
+         *    keeping aer_admission_blocked set so ordinary runtime starts and
+         *    open_gpu() stay closed across the pm_runtime_disable() window.
+         * 3) Re-enable Linux runtime PM (nv_rs_pci_rpm_aer_unlock).
+         * 4) Clear aer_admission_blocked (nv_rs_gpu_owner_aer_finish_recovery)
+         *    so ordinary runtime starts and open_gpu() always enter
+         *    nv_rs_pci_power_get() with runtime PM enabled. */
         nv_rs_pci_rpm_aer_lock(pdev);
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */
@@ -952,9 +961,10 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
                     pm_reset_req ? 1 : 0);
             return;
         }
-        nv_rs_gpu_owner_aer_cleanup(owner);
         nv_rs_pci_reconcile_runtime_pm_locked(pdev, gpu);
+        nv_rs_gpu_owner_aer_release_pm_gate(owner);
         nv_rs_pci_rpm_aer_unlock(pdev);
+        nv_rs_gpu_owner_aer_finish_recovery(owner);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
