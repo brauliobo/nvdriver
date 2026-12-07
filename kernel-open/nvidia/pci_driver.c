@@ -23,13 +23,16 @@ extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
                                       bool runtime_was_active, u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
+extern void nv_rs_gpu_pm_abort_reset_required(void *storage);
+extern void nv_rs_gpu_pm_clear_reset_required(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
-extern void nv_rs_engine_confirm_pt_quiescence_after_reset(u32 gpu_id);
+extern int nv_rs_engine_confirm_pt_quiescence_after_reset(u32 gpu_id, void *pci,
+                                                          bool hw_reset_verified);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -375,8 +378,15 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err) {
             dev_err(dev,
-                    "nvidia_rs: runtime engine teardown failed during PM suspend (%d)\n",
+                    "nvidia_rs: runtime engine teardown failed during PM suspend (%d); "
+                    "keeping PCI in D0, resuming modeset, and marking GPU reset-required\n",
                     stop_err);
+            /* Undo the completed modeset suspend notification before clearing
+             * PM_FLAG_SUSPENDED and latching PM_FLAG_RESET_REQUIRED. PCI stays
+             * in D0 and any page-table quarantine remains latched until a
+             * verified hardware reset clears it. */
+            nv_rs_modeset_notify_resume(gpu_id);
+            nv_rs_gpu_pm_abort_reset_required(gpu);
             return -EIO;
         }
     } else {
@@ -448,14 +458,11 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
 static int nv_rs_pmops_suspend(struct device *dev)
 {
-    int error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
-    if (error) {
-        struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
-        if (owner)
-            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
-        nv_rs_pm_do_resume(dev);
-    }
-    return error ? -EIO : 0;
+    /* Failed teardown in nv_rs_pm_do_suspend() already balanced modeset resume,
+     * kept PCI in D0, preserved any page-table quarantine, and latched
+     * PM_FLAG_RESET_REQUIRED; do not invoke ordinary nv_rs_pm_do_resume() on a
+     * reset-required GPU. */
+    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY) ? -EIO : 0;
 }
 
 static int nv_rs_pmops_resume(struct device *dev)
@@ -465,14 +472,8 @@ static int nv_rs_pmops_resume(struct device *dev)
 
 static int nv_rs_pmops_freeze(struct device *dev)
 {
-    int error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
-    if (error) {
-        struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
-        if (owner)
-            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
-        nv_rs_pm_do_resume(dev);
-    }
-    return error ? -EIO : 0;
+    /* Same reset-required PM outcome as nv_rs_pmops_suspend(). */
+    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_HIBERNATE) ? -EIO : 0;
 }
 
 static int nv_rs_pmops_thaw(struct device *dev)
@@ -509,11 +510,35 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err) {
-            u32 dummy_flags = 0;
+            void *gpu = nv_rs_gpu_owner_state(owner);
+            u32 resume_flags = 0;
+
             dev_err(dev,
                     "nvidia_rs: runtime engine teardown failed during RTD3 suspend (%d)\n",
                     stop_err);
-            (void)nv_rs_gpu_pm_runtime_resume(nv_rs_gpu_owner_state(owner), &dummy_flags);
+            (void)nv_rs_gpu_pm_runtime_resume(gpu, &resume_flags);
+            if ((resume_flags & NV_RS_PM_RESUME_RESTART_RUNTIME) &&
+                nv_rs_runtime_engines()) {
+                struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+                int start_err;
+
+                if (lease)
+                    nv_rs_pci_pm_resume_enter(lease);
+                start_err = nv_rs_gpu_owner_runtime_start(owner);
+                if (lease) {
+                    nv_rs_pci_pm_resume_leave(lease);
+                    nv_rs_pci_put(lease);
+                }
+                if (start_err) {
+                    dev_err(dev,
+                            "nvidia_rs: runtime engine restart failed during RTD3 rollback (%d); "
+                            "marking GPU reset-required\n",
+                            start_err);
+                    nv_rs_gpu_pm_abort_reset_required(gpu);
+                }
+            } else {
+                nv_rs_gpu_pm_abort_reset_required(gpu);
+            }
             return -EIO;
         }
         pci_save_state(pdev);
@@ -592,13 +617,14 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
+    bool frozen = (state == pci_channel_io_frozen);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
     pci_clear_master(pdev);
     if (owner) {
-        nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        nv_rs_gpu_owner_aer_begin_error(owner, frozen);
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
@@ -612,6 +638,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                 "nvidia_rs: runtime worker did not retire during AER; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
     }
+    if (owner && !frozen)
+        nv_rs_gpu_owner_aer_arm_reset_canary(owner);
     return PCI_ERS_RESULT_NEED_RESET;
 }
 
@@ -624,6 +652,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     if (owner) {
         void *gpu = nv_rs_gpu_owner_state(owner);
         struct nv_rs_pci *lease;
+        bool hw_reset_verified;
         u32 gpu_id;
 
         if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
@@ -637,11 +666,28 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             return PCI_ERS_RESULT_DISCONNECT;
         }
         lease = nv_rs_gpu_owner_pci_get(owner);
+        hw_reset_verified = nv_rs_gpu_owner_aer_consume_hw_reset_verified(owner, lease);
         if (lease) {
             gpu_id = nv_rs_pci_gpu_id(lease);
+            if (hw_reset_verified) {
+                int confirm_err = 0;
+                if (gpu_id != U32_MAX)
+                    confirm_err = nv_rs_engine_confirm_pt_quiescence_after_reset(
+                        gpu_id, lease, true);
+                if (confirm_err != 0) {
+                    dev_err(&pdev->dev,
+                            "nvidia_rs: post-reset Pascal BAR1 restore failed after AER slot reset (%d); disconnecting device\n",
+                            confirm_err);
+                    nv_rs_pci_put(lease);
+                    return PCI_ERS_RESULT_DISCONNECT;
+                }
+                if (gpu)
+                    nv_rs_gpu_pm_clear_reset_required(gpu);
+            } else {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: AER slot_reset completed without verified GPU hardware reset; preserving any page-table quarantine\n");
+            }
             nv_rs_pci_put(lease);
-            if (gpu_id != U32_MAX)
-                nv_rs_engine_confirm_pt_quiescence_after_reset(gpu_id);
         }
     }
     return PCI_ERS_RESULT_RECOVERED;
@@ -654,7 +700,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
-        nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        nv_rs_gpu_owner_aer_cleanup(owner);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }

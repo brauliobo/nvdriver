@@ -1929,14 +1929,27 @@ pub(crate) unsafe fn activate_runtime(
 }
 
 /// Confirms page-table quiescence for `gpu_id` after a verified hardware reset
-/// (such as PCIe AER `.slot_reset`), releasing any latched quarantine on that GPU slot.
+/// (such as PCIe AER `.slot_reset`), releasing any latched quarantine on that GPU slot
+/// and restoring any retained Pascal BAR1 USERD registers via `pci`.
+///
+/// Returns `0` on success, `-16` (`-EBUSY`) when `hw_reset_verified` is false (leaving
+/// quarantine latched), or a negative errno if retained Pascal BAR1 registers could not
+/// be restored after reset.
 ///
 /// # Safety
 /// Must be called in sleepable process context without `nv_rs_rmapi_node_lock` held,
-/// and only after hardware reset has established that the GPU can no longer use its
-/// prior page tables.
+/// with a valid live `pci` lease (or null when no BAR1 restore is possible), and only
+/// with `hw_reset_verified = true` after hardware reset has established that the GPU
+/// can no longer use its prior page tables.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    hw_reset_verified: bool,
+) -> i32 {
+    if !hw_reset_verified {
+        return -16;
+    }
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         unsafe extern "C" {
@@ -1944,11 +1957,19 @@ pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(gpu_id: 
             fn nv_rs_rmapi_node_unlock();
         }
         nv_rs_rmapi_node_lock();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).confirm_pt_quiescence_after_reset(gpu_id);
+        let res = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .confirm_pt_quiescence_after_reset(gpu_id, pci, true);
         nv_rs_rmapi_node_unlock();
+        match res {
+            Ok(()) => 0,
+            Err(err) => err,
+        }
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = gpu_id;
+    {
+        let _ = (gpu_id, pci);
+        0
+    }
 }
 
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory

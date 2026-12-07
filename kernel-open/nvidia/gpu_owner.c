@@ -46,6 +46,9 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
+    bool aer_frozen;
+    bool aer_reset_canary_armed;
+    u32 aer_saved_pramin_win;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -1021,6 +1024,108 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+}
+
+#define NV_RS_PBUS_BAR0_WINDOW_REG 0x1700ULL
+#define NV_RS_AER_RESET_CANARY_WIN 0x000000a5u
+
+void nv_rs_gpu_owner_aer_begin_error(struct nv_rs_gpu_owner *owner, bool frozen)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->aer_recovering, true);
+    WRITE_ONCE(owner->aer_frozen, frozen);
+    WRITE_ONCE(owner->aer_reset_canary_armed, false);
+    WRITE_ONCE(owner->aer_saved_pramin_win, 0);
+}
+
+void nv_rs_gpu_owner_aer_arm_reset_canary(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease;
+    u32 orig = 0, readback = 0;
+
+    if (!owner || READ_ONCE(owner->aer_frozen))
+        return;
+    lease = nv_rs_gpu_owner_pci_get(owner);
+    if (!lease)
+        return;
+    /* On pci_channel_io_normal, Linux's pcie_do_recovery() may skip
+     * reset_subordinates() (e.g. Linux 6.12) or perform a bus reset (e.g.
+     * commit d0a2dee7d458 in >= 6.18). Program a harmless non-zero BAR0
+     * PRAMIN window canary while the runtime worker is retired; a real GPU
+     * hardware reset clears NV_PBUS_BAR0_WINDOW (0x1700) back to 0 whereas
+     * a non-reset slot_reset leaves the canary intact. */
+    if (nv_rs_pci_read32(lease, NV_RS_PBUS_BAR0_WINDOW_REG, &orig) == 0 &&
+        orig != U32_MAX && (orig >> 20) != 0xbadu &&
+        nv_rs_pci_write32(lease, NV_RS_PBUS_BAR0_WINDOW_REG,
+                          NV_RS_AER_RESET_CANARY_WIN) == 0 &&
+        nv_rs_pci_read32(lease, NV_RS_PBUS_BAR0_WINDOW_REG, &readback) == 0 &&
+        readback == NV_RS_AER_RESET_CANARY_WIN) {
+        WRITE_ONCE(owner->aer_saved_pramin_win, orig);
+        WRITE_ONCE(owner->aer_reset_canary_armed, true);
+    }
+    nv_rs_pci_put(lease);
+}
+
+bool nv_rs_gpu_owner_aer_consume_hw_reset_verified(struct nv_rs_gpu_owner *owner,
+                                                   struct nv_rs_pci *lease)
+{
+    bool frozen, armed;
+    u32 saved;
+
+    if (!owner)
+        return false;
+    frozen = READ_ONCE(owner->aer_frozen);
+    armed = READ_ONCE(owner->aer_reset_canary_armed);
+    saved = READ_ONCE(owner->aer_saved_pramin_win);
+    WRITE_ONCE(owner->aer_frozen, false);
+    WRITE_ONCE(owner->aer_reset_canary_armed, false);
+    WRITE_ONCE(owner->aer_saved_pramin_win, 0);
+
+    /* On pci_channel_io_frozen, Linux pcie_do_recovery() unconditionally
+     * resets subordinates before invoking slot_reset. */
+    if (frozen)
+        return true;
+
+    /* On pci_channel_io_normal, require positive hardware proof that
+     * NV_PBUS_BAR0_WINDOW (0x1700) was reset to its hardware default (0)
+     * rather than retaining our pre-slot_reset canary. */
+    if (armed && lease) {
+        u32 cur_win = U32_MAX;
+        if (nv_rs_pci_read32(lease, NV_RS_PBUS_BAR0_WINDOW_REG, &cur_win) == 0) {
+            if (cur_win == 0)
+                return true;
+            if (cur_win == NV_RS_AER_RESET_CANARY_WIN)
+                (void)nv_rs_pci_write32(lease, NV_RS_PBUS_BAR0_WINDOW_REG, saved);
+        }
+    }
+    return false;
+}
+
+void nv_rs_gpu_owner_aer_cleanup(struct nv_rs_gpu_owner *owner)
+{
+    bool armed;
+    u32 saved;
+
+    if (!owner)
+        return;
+    armed = READ_ONCE(owner->aer_reset_canary_armed);
+    saved = READ_ONCE(owner->aer_saved_pramin_win);
+    WRITE_ONCE(owner->aer_frozen, false);
+    WRITE_ONCE(owner->aer_reset_canary_armed, false);
+    WRITE_ONCE(owner->aer_saved_pramin_win, 0);
+    if (armed) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        if (lease) {
+            u32 cur_win = U32_MAX;
+            if (nv_rs_pci_read32(lease, NV_RS_PBUS_BAR0_WINDOW_REG, &cur_win) == 0 &&
+                cur_win == NV_RS_AER_RESET_CANARY_WIN) {
+                (void)nv_rs_pci_write32(lease, NV_RS_PBUS_BAR0_WINDOW_REG, saved);
+            }
+            nv_rs_pci_put(lease);
+        }
+    }
+    smp_store_release(&owner->aer_recovering, false);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {

@@ -119,6 +119,9 @@ pub const PM_FLAG_SUSPENDED: u32 = 1 << 0;
 pub const PM_FLAG_HIBERNATED: u32 = 1 << 1;
 pub const PM_FLAG_RUNTIME_SUSPENDED: u32 = 1 << 2;
 pub const PM_FLAG_RUNTIME_ENGINES_SAVED: u32 = 1 << 3;
+/// Set when runtime teardown failed during system or RTD3 suspend (e.g., unconfirmed
+/// page-table quiescence), leaving PCI in D0 until a verified hardware reset clears it.
+pub const PM_FLAG_RESET_REQUIRED: u32 = 1 << 4;
 
 /// Resume output flag bits returned to the Linux PCI PM adapter.
 pub const PM_RESUME_FLAG_FROM_HIBERNATE: u32 = 1 << 0;
@@ -206,6 +209,10 @@ impl PmState {
         self.flags() & PM_FLAG_RUNTIME_SUSPENDED != 0
     }
 
+    pub fn is_reset_required(&self) -> bool {
+        self.flags() & PM_FLAG_RESET_REQUIRED != 0
+    }
+
     pub fn suspend_count(&self) -> u32 {
         self.suspend_count.load(Ordering::Acquire)
     }
@@ -224,6 +231,9 @@ impl PmState {
             return Err(-22);
         }
         let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESET_REQUIRED != 0 {
+            return Err(-5);
+        }
         if cur & PM_FLAG_SUSPENDED != 0 {
             let incremented =
                 self.suspend_count
@@ -248,6 +258,21 @@ impl PmState {
     pub fn rollback_suspend(&self) {
         self.flags.store(0, Ordering::Release);
         self.suspend_count.store(0, Ordering::Release);
+    }
+
+    /// Aborts a suspend whose runtime teardown failed (e.g., unconfirmed page-table
+    /// quiescence): clears suspended/hibernated/runtime-suspended state while latching
+    /// `PM_FLAG_RESET_REQUIRED` so ordinary resume does not claim recovery and later
+    /// suspend attempts fail closed until a verified hardware reset clears it.
+    pub fn abort_suspend_reset_required(&self) {
+        self.flags.store(PM_FLAG_RESET_REQUIRED, Ordering::Release);
+        self.suspend_count.store(0, Ordering::Release);
+    }
+
+    /// Clears `PM_FLAG_RESET_REQUIRED` after a verified hardware GPU reset.
+    pub fn clear_reset_required(&self) {
+        self.flags
+            .fetch_and(!PM_FLAG_RESET_REQUIRED, Ordering::AcqRel);
     }
 
     /// Mirrors 580.178.04 `nvidia_resume` (`nv.c:4575-4594`) and `_nv000816rm`.
@@ -282,6 +307,9 @@ impl PmState {
         runtime_was_active: bool,
     ) -> Result<RuntimeSuspendDecision, i32> {
         let cur = self.flags.load(Ordering::Acquire);
+        if cur & PM_FLAG_RESET_REQUIRED != 0 {
+            return Err(-5);
+        }
         if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
             return Ok(RuntimeSuspendDecision::Noop);
         }
@@ -1451,6 +1479,33 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_rollback(storage: *mut KernelGpu) 
     }
 }
 
+/// Abort a suspend whose runtime teardown failed, clearing suspended state while
+/// latching `PM_FLAG_RESET_REQUIRED` until a verified hardware reset clears it.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_abort_reset_required(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).abort_suspend_reset_required();
+    }
+}
+
+/// Clear `PM_FLAG_RESET_REQUIRED` after a verified hardware GPU reset.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_clear_reset_required(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).clear_reset_required();
+    }
+}
+
 /// Begin S3/S4 resume. Returns `1` when caller must restore PCI/hardware and
 /// call `nv_rs_gpu_pm_resume_finish`, `0` for no-op / nested remaining, or `< 0`.
 /// # Safety
@@ -1780,5 +1835,31 @@ mod pm_tests {
             assert!(!pm.is_suspended());
             assert_eq!(pm.transitions(), cycle);
         }
+    }
+
+    #[test]
+    fn pm_reset_required_blocks_suspend_until_verified_reset_clears_it() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert!(pm.is_suspended());
+        pm.abort_suspend_reset_required();
+        assert!(!pm.is_suspended());
+        assert!(pm.is_reset_required());
+        // Ordinary resume must not report restoring a reset-required GPU.
+        assert_eq!(pm.begin_resume(), ResumeDecision::AlreadyRunning);
+        // Subsequent system and runtime suspends refuse until reset is verified.
+        assert_eq!(pm.begin_suspend(PmAction::Standby, false), Err(-5));
+        assert_eq!(pm.begin_suspend(PmAction::Hibernate, false), Err(-5));
+        assert_eq!(pm.runtime_suspend(1, false), Err(-5));
+
+        pm.clear_reset_required();
+        assert!(!pm.is_reset_required());
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::Perform)
+        );
     }
 }
