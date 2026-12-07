@@ -2611,6 +2611,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     virt_cache_tick: u64,
     /// Next monotonic non-zero identity assigned by [`Table::insert`].
     next_object_id: u64,
+    /// Test-only counter incremented on every [`Table::pin_export`] call.
+    #[cfg(test)]
+    pub pin_export_calls: usize,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2677,6 +2680,8 @@ impl<A: RmAlloc> Table<A> {
             ],
             virt_cache_tick: 0,
             next_object_id: 1,
+            #[cfg(test)]
+            pin_export_calls: 0,
         }
     }
 
@@ -2824,6 +2829,10 @@ impl<A: RmAlloc> Table<A> {
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        #[cfg(test)]
+        {
+            self.pin_export_calls += 1;
+        }
         let Some(idx) = self.export_pins.alloc_slot() else {
             return false;
         };

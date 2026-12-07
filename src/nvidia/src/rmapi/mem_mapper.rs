@@ -39,6 +39,10 @@ pub struct MemMapperNode {
     /// Monotonic `gpu::Entry::entry_id` when `h_phys` resolved through a `Kind::ContextDma`
     /// alias at submission time (`0` when `h_phys` named a memory object directly).
     pub ctxdma_obj_id: u64,
+    /// Monotonic `gpu::Entry::entry_id` of the bound `Kind::SemaphoreSurface` handle captured at
+    /// submission time for `SEMAPHORE_WAIT` (`3`) and `SEMAPHORE_SIGNAL` (`4`) operations
+    /// (`0` = unchecked, `MM_OBJ_ID_MISSING` = absent at submission).
+    pub semsurf_obj_id: u64,
 }
 
 impl MemMapperNode {
@@ -56,6 +60,7 @@ impl MemMapperNode {
         virt_obj_id: 0,
         phys_obj_id: 0,
         ctxdma_obj_id: 0,
+        semsurf_obj_id: 0,
     };
 }
 
@@ -192,15 +197,17 @@ impl MemMapperQueue {
     }
 }
 
-/// Verifies that the memory/ContextDma handles referenced by a queued or retrying `MAP` (`1`)
-/// or `UNMAP` (`2`) operation still resolve to the exact monotonic object identities captured
-/// at submission time. Prevents freeing and reusing a handle from binding a replacement object.
+/// Verifies that the memory/ContextDma/semaphore-surface handles referenced by a queued or
+/// retrying `MAP` (`1`), `UNMAP` (`2`), `SEMAPHORE_WAIT` (`3`), or `SEMAPHORE_SIGNAL` (`4`)
+/// operation still resolve to the exact monotonic object identities captured at submission time.
+/// Prevents freeing and reusing a handle from binding a replacement object.
 #[inline]
 pub fn verify_mm_op_identities(
     op: &MemMapperNode,
     cur_virt_id: Option<u64>,
     cur_phys_id: Option<u64>,
     cur_ctxdma_id: Option<u64>,
+    cur_semsurf_id: Option<u64>,
 ) -> Result<(), u32> {
     match op.op_type {
         1 => {
@@ -221,6 +228,12 @@ pub fn verify_mm_op_identities(
         }
         2 => {
             if op.virt_obj_id != 0 && cur_virt_id != Some(op.virt_obj_id) {
+                return Err(status::OBJECT_NOT_FOUND.0);
+            }
+            Ok(())
+        }
+        3 | 4 => {
+            if op.semsurf_obj_id != 0 && cur_semsurf_id != Some(op.semsurf_obj_id) {
                 return Err(status::OBJECT_NOT_FOUND.0);
             }
             Ok(())
@@ -604,21 +617,21 @@ mod tests {
             ..MemMapperNode::EMPTY
         };
         assert_eq!(
-            verify_mm_op_identities(&map_op, Some(10), Some(20), None),
+            verify_mm_op_identities(&map_op, Some(10), Some(20), None, None),
             Ok(())
         );
         // Freed or reused h_phys rejects with OBJECT_NOT_FOUND.
         assert_eq!(
-            verify_mm_op_identities(&map_op, Some(10), None, None),
+            verify_mm_op_identities(&map_op, Some(10), None, None, None),
             Err(status::OBJECT_NOT_FOUND.0)
         );
         assert_eq!(
-            verify_mm_op_identities(&map_op, Some(10), Some(21), None),
+            verify_mm_op_identities(&map_op, Some(10), Some(21), None, None),
             Err(status::OBJECT_NOT_FOUND.0)
         );
         // Replacing a direct memory handle with a ContextDma pointing at the same backing rejects.
         assert_eq!(
-            verify_mm_op_identities(&map_op, Some(10), Some(20), Some(99)),
+            verify_mm_op_identities(&map_op, Some(10), Some(20), Some(99), None),
             Err(status::OBJECT_NOT_FOUND.0)
         );
         // ContextDma alias requires both ctxdma_obj_id and phys_obj_id to match.
@@ -627,11 +640,11 @@ mod tests {
             ..map_op
         };
         assert_eq!(
-            verify_mm_op_identities(&ctx_map_op, Some(10), Some(20), Some(50)),
+            verify_mm_op_identities(&ctx_map_op, Some(10), Some(20), Some(50), None),
             Ok(())
         );
         assert_eq!(
-            verify_mm_op_identities(&ctx_map_op, Some(10), Some(20), Some(51)),
+            verify_mm_op_identities(&ctx_map_op, Some(10), Some(20), Some(51), None),
             Err(status::OBJECT_NOT_FOUND.0)
         );
         // Handle missing at submission time never matches a newly created object.
@@ -640,7 +653,7 @@ mod tests {
             ..map_op
         };
         assert_eq!(
-            verify_mm_op_identities(&missing_op, Some(10), Some(20), None),
+            verify_mm_op_identities(&missing_op, Some(10), Some(20), None, None),
             Err(status::OBJECT_NOT_FOUND.0)
         );
         // UNMAP checks virt_obj_id.
@@ -651,12 +664,42 @@ mod tests {
             ..MemMapperNode::EMPTY
         };
         assert_eq!(
-            verify_mm_op_identities(&unmap_op, Some(10), None, None),
+            verify_mm_op_identities(&unmap_op, Some(10), None, None, None),
             Ok(())
         );
         assert_eq!(
-            verify_mm_op_identities(&unmap_op, Some(11), None, None),
+            verify_mm_op_identities(&unmap_op, Some(11), None, None, None),
             Err(status::OBJECT_NOT_FOUND.0)
         );
+        // SEMAPHORE_WAIT (3) and SEMAPHORE_SIGNAL (4) check semsurf_obj_id.
+        for op_type in [3u8, 4u8] {
+            let sem_op = MemMapperNode {
+                op_type,
+                h_virt: 0,
+                virt_off: 42,
+                semsurf_obj_id: 77,
+                ..MemMapperNode::EMPTY
+            };
+            assert_eq!(
+                verify_mm_op_identities(&sem_op, None, None, None, Some(77)),
+                Ok(())
+            );
+            assert_eq!(
+                verify_mm_op_identities(&sem_op, None, None, None, None),
+                Err(status::OBJECT_NOT_FOUND.0)
+            );
+            assert_eq!(
+                verify_mm_op_identities(&sem_op, None, None, None, Some(78)),
+                Err(status::OBJECT_NOT_FOUND.0)
+            );
+            let missing_sem_op = MemMapperNode {
+                semsurf_obj_id: MM_OBJ_ID_MISSING,
+                ..sem_op
+            };
+            assert_eq!(
+                verify_mm_op_identities(&missing_sem_op, None, None, None, Some(77)),
+                Err(status::OBJECT_NOT_FOUND.0)
+            );
+        }
     }
 }

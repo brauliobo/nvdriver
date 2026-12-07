@@ -2586,12 +2586,13 @@ static void nv_rs_rmapi_shared_release(int extent);
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge)
 {
     u64 index;
-    u64 sorted_charge = alloc->sorted_pfns_charge;
+    u64 sorted_charge = 0;
     bool user_pinned = alloc->user_pinned;
 
     if (alloc->external_dma) {
         struct nv_rs_ext_release_work *rel = alloc->external_rel_work;
 
+        sorted_charge = alloc->sorted_pfns_charge;
         alloc->external_rel_work = NULL;
         kvfree(alloc->external_dma_addrs);
         alloc->external_dma_addrs = NULL;
@@ -2613,6 +2614,9 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         return;
     }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
+    /* Read the PFN-index charge only after all DMA maps are unpublished so a concurrent
+     * DMA overlap check can no longer lazily build `sorted_pfns` and charge the budget. */
+    sorted_charge = alloc->sorted_pfns_charge;
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->coherent_cpu) {
         dma_free_coherent(alloc->coherent_dev, alloc->coherent_bytes,

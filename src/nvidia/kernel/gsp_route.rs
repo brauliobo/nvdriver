@@ -328,6 +328,7 @@ struct MemMapper {
     object: u32,
     h_device: u32,
     h_semsurf: u32,
+    semsurf_entry_id: u64,
     q: MemMapperQueue,
 }
 
@@ -340,6 +341,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     object: 0,
     h_device: 0,
     h_semsurf: 0,
+    semsurf_entry_id: 0,
     q: MemMapperQueue::EMPTY,
 };
 const MAX_MEM_MAPPERS: usize = 128;
@@ -3370,15 +3372,18 @@ fn post_alloc_mem_mapper(
     if max_queue_size == 0 {
         return Some(ST_INVALID_ARGUMENT);
     }
-    if h_semsurf != 0 {
-        let valid_ss = node
+    let semsurf_entry_id = if h_semsurf != 0 {
+        let Some(en) = node
             .classes
             .find(client, h_semsurf)
-            .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface);
-        if !valid_ss {
+            .filter(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface)
+        else {
             return Some(ST_INVALID_ARGUMENT);
-        }
-    }
+        };
+        en.entry_id
+    } else {
+        0
+    };
     let h_device = if par.class == 0x2080 {
         par.parent
     } else {
@@ -3396,6 +3401,7 @@ fn post_alloc_mem_mapper(
         object,
         h_device,
         h_semsurf,
+        semsurf_entry_id,
         q: MemMapperQueue::with_max_size(max_queue_size),
     };
     trace(
@@ -3416,15 +3422,20 @@ fn flush_dirty_vas(g: &mut Ga10xGpu, dirty_root: &mut Option<u64>) {
     }
 }
 
-/// Resolves the `NV_SEMAPHORE_SURFACE` backing record and slot count for a `MemMapper`.
+/// Resolves the `NV_SEMAPHORE_SURFACE` backing record and slot count for a `MemMapper`,
+/// requiring the handle to still reference the exact monotonic `entry_id` bound at construction.
 #[inline(never)]
 fn mem_mapper_semsurf(
     node: &Node,
     client: u32,
     h_semsurf: u32,
+    expected_entry_id: u64,
 ) -> Option<(nv_rs_core::rmapi::gpu::SemSurfEntry, u64)> {
     let en = node.classes.find(client, h_semsurf)?;
     if en.kind != nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface {
+        return None;
+    }
+    if expected_entry_id != 0 && en.entry_id != expected_entry_id {
         return None;
     }
     let rec = node.classes.find_semsurf(en.instance)?;
@@ -3450,6 +3461,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_obj_id: 0,
             phys_obj_id: 0,
             ctxdma_obj_id: 0,
+            semsurf_obj_id: 0,
         },
         2 => MemMapperNode {
             used: true,
@@ -3465,6 +3477,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_obj_id: 0,
             phys_obj_id: 0,
             ctxdma_obj_id: 0,
+            semsurf_obj_id: 0,
         },
         3 | 4 => MemMapperNode {
             used: true,
@@ -3480,6 +3493,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_obj_id: 0,
             phys_obj_id: 0,
             ctxdma_obj_id: 0,
+            semsurf_obj_id: 0,
         },
         _ => MemMapperNode::EMPTY,
     }
@@ -3516,9 +3530,19 @@ fn reconcile_mem_mapper_semsurf_threshold(
         if other_idx != sem_idx {
             continue;
         }
-        if let Some((other_rec, other_slots)) =
-            mem_mapper_semsurf(node, other.client, other.h_semsurf)
+        if node
+            .classes
+            .verify_mem_mapper_op(other.client, other.h_semsurf, &other_op)
+            .is_err()
         {
+            continue;
+        }
+        if let Some((other_rec, other_slots)) = mem_mapper_semsurf(
+            node,
+            other.client,
+            other.h_semsurf,
+            other.semsurf_entry_id,
+        ) {
             if other_idx < other_slots && node.classes.semsurf_shares_backing(rec, &other_rec) {
                 if let Err(st) = node.classes.lower_semsurf_threshold(
                     &other_rec,
@@ -3550,7 +3574,7 @@ fn exec_mm_op(
     g: &mut Ga10xGpu,
     mm_idx: usize,
     mm: MemMapper,
-    op: MemMapperNode,
+    op: &MemMapperNode,
     dirty_root: &mut Option<u64>,
     signaled: &mut bool,
 ) -> Result<bool, u32> {
@@ -3558,7 +3582,7 @@ fn exec_mm_op(
         // 1: MAP
         1 => {
             node.classes
-                .verify_mem_mapper_op(mm.client, &op)
+                .verify_mem_mapper_op(mm.client, mm.h_semsurf, op)
                 .map_err(|st| st.0)?;
             let (explicit_space, ext, dma_sparse) = match node
                 .classes
@@ -3746,7 +3770,7 @@ fn exec_mm_op(
         // 2: UNMAP
         2 => {
             node.classes
-                .verify_mem_mapper_op(mm.client, &op)
+                .verify_mem_mapper_op(mm.client, mm.h_semsurf, op)
                 .map_err(|st| st.0)?;
             let ext = match node
                 .classes
@@ -3805,7 +3829,15 @@ fn exec_mm_op(
             flush_dirty_vas(g, dirty_root);
             let sem_idx = u64::from(op.h_virt);
             let wait_val = op.virt_off;
-            let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) else {
+            if mm.h_semsurf == 0 {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            node.classes
+                .verify_mem_mapper_op(mm.client, mm.h_semsurf, op)
+                .map_err(|st| st.0)?;
+            let Some((rec, slots)) =
+                mem_mapper_semsurf(node, mm.client, mm.h_semsurf, mm.semsurf_entry_id)
+            else {
                 return Err(ST_INVALID_ARGUMENT);
             };
             if sem_idx >= slots {
@@ -3884,7 +3916,15 @@ fn exec_mm_op(
             flush_dirty_vas(g, dirty_root);
             let sem_idx = u64::from(op.h_virt);
             let sig_val = op.virt_off;
-            let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) else {
+            if mm.h_semsurf == 0 {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            node.classes
+                .verify_mem_mapper_op(mm.client, mm.h_semsurf, op)
+                .map_err(|st| st.0)?;
+            let Some((rec, slots)) =
+                mem_mapper_semsurf(node, mm.client, mm.h_semsurf, mm.semsurf_entry_id)
+            else {
                 return Err(ST_INVALID_ARGUMENT);
             };
             if sem_idx >= slots {
@@ -3935,7 +3975,7 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     let mut dirty_root: Option<u64> = None;
     let mut signaled = false;
     while let Some(&op) = mem_mappers()[idx].q.peek(mm_pool()) {
-        let outcome = exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled);
+        let outcome = exec_mm_op(node, g, idx, mm, &op, &mut dirty_root, &mut signaled);
         if !apply_mm_op_outcome(idx, outcome) {
             break;
         }
@@ -4029,9 +4069,16 @@ fn handle_mem_mapper_ctrl(
             break;
         }
         // Snapshot the monotonic object identities of `h_virt` / `h_phys` (and any ContextDma
-        // alias) at submission time so ops queued behind a semaphore OR retrying `BUSY_RETRY`
-        // can never silently bind a replacement object after handle free and reuse.
-        node.classes.stamp_mem_mapper_op(mm.client, &mut op);
+        // alias) or bound `h_semsurf` at submission time so ops queued behind a semaphore OR
+        // retrying `BUSY_RETRY` can never silently bind a replacement object after handle reuse.
+        node.classes
+            .stamp_mem_mapper_op(mm.client, mm.h_semsurf, &mut op);
+        if (op.op_type == 3 || op.op_type == 4)
+            && mm.semsurf_entry_id != 0
+            && op.semsurf_obj_id != mm.semsurf_entry_id
+        {
+            op.semsurf_obj_id = nv_rs_core::rmapi::mem_mapper::MM_OBJ_ID_MISSING;
+        }
         if queueing {
             if !mm_push(idx, op) {
                 ret_st = ST_NO_MEMORY;
@@ -4040,7 +4087,7 @@ fn handle_mem_mapper_ctrl(
             processed += 1;
             continue;
         }
-        match exec_mm_op(node, g, idx, mm, op, &mut dirty_root, &mut signaled_any) {
+        match exec_mm_op(node, g, idx, mm, &op, &mut dirty_root, &mut signaled_any) {
             Ok(true) => {
                 processed += 1;
             }
@@ -5989,8 +6036,15 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
         for i in 0..MAX_MEM_MAPPERS {
             let mm = mem_mappers()[i];
             if let Some(&op) = mm.used.then(|| mm.q.peek(mm_pool())).flatten() {
-                if op.op_type == 3 {
-                    if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
+                if op.op_type == 3
+                    && node
+                        .classes
+                        .verify_mem_mapper_op(mm.client, mm.h_semsurf, &op)
+                        .is_ok()
+                {
+                    if let Some((rec, slots)) =
+                        mem_mapper_semsurf(node, mm.client, mm.h_semsurf, mm.semsurf_entry_id)
+                    {
                         let sem_idx = u64::from(op.h_virt);
                         if sem_idx < slots {
                             let _ = node.classes.lower_semsurf_threshold(
