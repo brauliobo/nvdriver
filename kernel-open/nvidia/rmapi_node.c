@@ -46,6 +46,7 @@
 #include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/topology.h>
 #include <linux/uaccess.h>
@@ -771,6 +772,17 @@ struct nv_rs_rmapi_dma_map {
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
+    bool needs_sync;
+    /* Cached sorted unique PFNs for per-page fallback maps (`!sg_mapped && !map_bytes &&
+     * !contiguous`), lazily rebuilt under `nv_rs_rmapi_alloc_lock` when `mapped_pfn_gen`
+     * advances after a new `encoded[p]` entry is populated. */
+    unsigned long *sorted_mapped_pfns;
+    u64 sorted_mapped_count;
+    u64 mapped_pages_count;
+    u64 mapped_pfn_gen;
+    u64 sorted_mapped_gen;
+    unsigned long mapped_min_pfn;
+    unsigned long mapped_max_pfn;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_ext_release_work {
@@ -841,10 +853,13 @@ struct nv_rs_rmapi_alloc {
      * While non-zero, atomic CAS / check / pin refuse this allocation so bare CPU
      * `cmpxchg` cannot race a bounced SWIOTLB copy-back in `dma_unmap_*`. */
     u32 pending_dma_unmaps;
-    /* Lazily computed physical PFN bounds of `pages[0..count]` under `nv_rs_rmapi_alloc_lock`
-     * to prune alias-overlap scans on bounced DMA admission and atomic CAS checks. */
+    /* Lazily computed physical PFN bounds and sorted unique PFNs of `pages[0..count]`
+     * under `nv_rs_rmapi_alloc_lock` to prune and accelerate alias-overlap checks
+     * without quadratic scans. */
     unsigned long min_pfn;
     unsigned long max_pfn;
+    unsigned long *sorted_pfns;
+    u64 sorted_pfn_count;
     bool pfn_bounds_valid;
     struct page *pages[];
 };
@@ -2191,6 +2206,9 @@ static void nv_rs_rmapi_dma_map_free_locked(struct nv_rs_rmapi_dma_map *dm)
     bool user_pinned = dm->user_pinned;
 
     WARN_ON_ONCE(dm->sg_mapped || dm->contiguous);
+    kvfree(dm->sorted_mapped_pfns);
+    dm->sorted_mapped_pfns = NULL;
+    dm->sorted_mapped_count = 0;
     kvfree(dm);
     nv_rs_alloc_reg_uncharge_extra(charge - reserved, user_pinned);
     nv_rs_alloc_reg_return_map_charge(alloc_token, reserved, user_pinned);
@@ -2252,6 +2270,9 @@ static void nv_rs_rmapi_dma_map_destroy_attrs(struct nv_rs_rmapi_dma_map *dm,
     user_pinned = dm->user_pinned;
     alloc_token = dm->alloc_token;
     put_device(dm->dev);
+    kvfree(dm->sorted_mapped_pfns);
+    dm->sorted_mapped_pfns = NULL;
+    dm->sorted_mapped_count = 0;
     kvfree(dm);
     /* The refund comes after the storage is gone: releasing the lock first (nv_rs_rmapi_uncharge_extra takes it) lets
      * a lookup on another GPU spend that headroom while the array that occupies it is still allocated. What the record
@@ -2327,9 +2348,10 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
  * tears down the device's DMA context on removal. Retains the allocation by
  * token whether or not its RM object has already marked it `freed` so final
  * teardown (`nv_rs_rmapi_alloc_destroy`) cannot free/pool pages while an
- * unlocked SWIOTLB-bounced `dma_unmap_*` copies back into them; also raises
- * `alloc->pending_dma_unmaps` for live records so bare CPU atomic CAS waits
- * until the unmap completes. */
+ * unlocked SWIOTLB-bounced `dma_unmap_*` copies back into them, and raises
+ * `alloc->pending_dma_unmaps` for every retained record (live or freed) so
+ * bare CPU atomic CAS and DMA admission on physical aliases wait until the
+ * unmap completes. */
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
     struct nv_rs_rmapi_dma_map *dm;
@@ -2337,15 +2359,13 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
         return;
     for (;;) {
         struct nv_rs_rmapi_alloc *alloc = NULL;
-        bool tracked_live = false;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         dm = nv_rs_dma_reg_pop_for_dev(dev);
         if (dm) {
             alloc = nv_rs_alloc_reg_retain_any(dm->alloc_token);
-            if (alloc && nv_rs_alloc_reg_find(dm->alloc_token) == alloc) {
+            if (alloc) {
                 alloc->pending_dma_unmaps++;
                 nv_rs_rmapi_total_pending_dma_unmaps++;
-                tracked_live = true;
             }
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2356,7 +2376,7 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             u64 charge = 0;
             bool destroy;
             mutex_lock(&nv_rs_rmapi_alloc_lock);
-            if (tracked_live && alloc->pending_dma_unmaps > 0) {
+            if (alloc->pending_dma_unmaps > 0) {
                 alloc->pending_dma_unmaps--;
                 if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
                     nv_rs_rmapi_total_pending_dma_unmaps--;
@@ -2413,6 +2433,9 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         alloc->external_rel_work = NULL;
         kvfree(alloc->external_dma_addrs);
         alloc->external_dma_addrs = NULL;
+        kvfree(alloc->sorted_pfns);
+        alloc->sorted_pfns = NULL;
+        alloc->sorted_pfn_count = 0;
         kvfree(alloc);
         /* No pages of its own: the charge the imported mapping represents is the last thing to go. */
         nv_rs_rmapi_release_charge(charge, user_pinned);
@@ -2453,6 +2476,9 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
                 __free_page(alloc->pages[index]);
         }
     }
+    kvfree(alloc->sorted_pfns);
+    alloc->sorted_pfns = NULL;
+    alloc->sorted_pfn_count = 0;
     kvfree(alloc);
     /* The charge goes last: while the pages above were being pooled or freed it was still counted, so a teardown
      * beside an admission cannot leave a page in neither the budget nor the pool. */
@@ -3980,6 +4006,79 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
     }
 }
 
+static int nv_rs_pfn_cmp(const void *a, const void *b)
+{
+    unsigned long pa = *(const unsigned long *)a;
+    unsigned long pb = *(const unsigned long *)b;
+
+    if (pa < pb)
+        return -1;
+    if (pa > pb)
+        return 1;
+    return 0;
+}
+
+static bool nv_rs_pfn_in_sorted(const unsigned long *sorted, u64 count, unsigned long target)
+{
+    u64 lo = 0, hi = count;
+
+    while (lo < hi) {
+        u64 mid = lo + ((hi - lo) >> 1);
+        unsigned long v = sorted[mid];
+
+        if (v == target)
+            return true;
+        if (v < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return false;
+}
+
+/* Returns true iff sorted unique PFN arrays `a[0..a_count)` and `b[0..b_count)` intersect.
+ * Uses binary search when one array is much smaller (`O(min(N,M) log max(N,M))`) and
+ * two-pointer merge (`O(N + M)`) otherwise. */
+static bool nv_rs_sorted_pfns_overlap(const unsigned long *a, u64 a_count,
+                                      const unsigned long *b, u64 b_count)
+{
+    u64 i = 0, j = 0, steps = 0;
+
+    if (!a_count || !b_count)
+        return false;
+    if (a[a_count - 1] < b[0] || b[b_count - 1] < a[0])
+        return false;
+    if (a_count < (b_count >> 4)) {
+        for (i = 0; i < a_count; i++) {
+            if (nv_rs_pfn_in_sorted(b, b_count, a[i]))
+                return true;
+            if ((i & 0xfff) == 0xfff)
+                cond_resched();
+        }
+        return false;
+    }
+    if (b_count < (a_count >> 4)) {
+        for (j = 0; j < b_count; j++) {
+            if (nv_rs_pfn_in_sorted(a, a_count, b[j]))
+                return true;
+            if ((j & 0xfff) == 0xfff)
+                cond_resched();
+        }
+        return false;
+    }
+    while (i < a_count && j < b_count) {
+        if (a[i] == b[j])
+            return true;
+        if (a[i] < b[j])
+            i++;
+        else
+            j++;
+        if ((++steps & 0xfff) == 0)
+            cond_resched();
+    }
+    return false;
+}
+
 /* Lazily caches `[min_pfn, max_pfn]` for `alloc->pages[0..alloc->count]` under
  * `nv_rs_rmapi_alloc_lock`. `pages[]` is immutable once registered. */
 static void nv_rs_rmapi_alloc_ensure_pfn_bounds(struct nv_rs_rmapi_alloc *alloc)
@@ -4004,143 +4103,509 @@ static void nv_rs_rmapi_alloc_ensure_pfn_bounds(struct nv_rs_rmapi_alloc *alloc)
     alloc->pfn_bounds_valid = true;
 }
 
-/* Returns true iff pages `[start_pg, start_pg + pg_count)` of `a` share any physical PFN
- * with `b`. Caller holds `nv_rs_rmapi_alloc_lock` (sleepable mutex). */
-static bool nv_rs_rmapi_alloc_range_overlaps(struct nv_rs_rmapi_alloc *a, u64 start_pg,
-                                             u64 pg_count, struct nv_rs_rmapi_alloc *b)
+/* Lazily caches sorted unique PFNs of `alloc->pages[0..alloc->count]` under
+ * `nv_rs_rmapi_alloc_lock`. Returns 0 on success or -ENOMEM on allocation failure. */
+static int nv_rs_rmapi_alloc_ensure_sorted_pfns(struct nv_rs_rmapi_alloc *alloc)
 {
-    u64 i, j, end_pg;
+    unsigned long *pfns;
+    u64 i, unique;
+
+    if (!alloc || alloc->external_dma || !alloc->count)
+        return 0;
+    if (alloc->sorted_pfns)
+        return 0;
+    if (alloc->count > SIZE_MAX / sizeof(*pfns))
+        return -ENOMEM;
+    pfns = kvmalloc_array((size_t)alloc->count, sizeof(*pfns), GFP_KERNEL);
+    if (!pfns)
+        return -ENOMEM;
+    for (i = 0; i < alloc->count; i++)
+        pfns[i] = page_to_pfn(alloc->pages[i]);
+    if (alloc->count > 1)
+        sort(pfns, (size_t)alloc->count, sizeof(*pfns), nv_rs_pfn_cmp, NULL);
+    unique = 1;
+    for (i = 1; i < alloc->count; i++) {
+        if (pfns[i] != pfns[unique - 1])
+            pfns[unique++] = pfns[i];
+    }
+    alloc->sorted_pfns = pfns;
+    alloc->sorted_pfn_count = unique;
+    alloc->min_pfn = pfns[0];
+    alloc->max_pfn = pfns[unique - 1];
+    alloc->pfn_bounds_valid = true;
+    return 0;
+}
+
+/* Records a newly populated per-page fallback mapping on `dm` under `nv_rs_rmapi_alloc_lock`. */
+static void nv_rs_rmapi_dma_map_note_page_mapped(struct nv_rs_rmapi_dma_map *dm,
+                                                 struct page *page)
+{
+    unsigned long pfn = page_to_pfn(page);
+
+    if (dm->mapped_pages_count == 0) {
+        dm->mapped_min_pfn = pfn;
+        dm->mapped_max_pfn = pfn;
+    } else {
+        if (pfn < dm->mapped_min_pfn)
+            dm->mapped_min_pfn = pfn;
+        if (pfn > dm->mapped_max_pfn)
+            dm->mapped_max_pfn = pfn;
+    }
+    dm->mapped_pages_count++;
+    dm->mapped_pfn_gen++;
+}
+
+/* Lazily builds/refreshes `dm->sorted_mapped_pfns` for a per-page fallback DMA map under
+ * `nv_rs_rmapi_alloc_lock`. Returns 0 on success or -ENOMEM on allocation failure. */
+static int nv_rs_rmapi_dma_map_ensure_sorted_pfns(struct nv_rs_rmapi_dma_map *dm,
+                                                  struct nv_rs_rmapi_alloc *alloc)
+{
+    unsigned long *pfns;
+    u64 limit, i, n = 0, unique;
+
+    if (!dm || !alloc || alloc->external_dma || dm->mapped_pages_count == 0)
+        return 0;
+    if (dm->sorted_mapped_pfns && dm->sorted_mapped_gen == dm->mapped_pfn_gen)
+        return 0;
+    if (dm->mapped_pages_count > SIZE_MAX / sizeof(*pfns))
+        return -ENOMEM;
+    pfns = kvmalloc_array((size_t)dm->mapped_pages_count, sizeof(*pfns), GFP_KERNEL);
+    if (!pfns)
+        return -ENOMEM;
+    limit = dm->count < alloc->count ? dm->count : alloc->count;
+    for (i = 0; i < limit && n < dm->mapped_pages_count; i++) {
+        if (dm->encoded[i])
+            pfns[n++] = page_to_pfn(alloc->pages[i]);
+    }
+    if (n > 1) {
+        sort(pfns, (size_t)n, sizeof(*pfns), nv_rs_pfn_cmp, NULL);
+        unique = 1;
+        for (i = 1; i < n; i++) {
+            if (pfns[i] != pfns[unique - 1])
+                pfns[unique++] = pfns[i];
+        }
+    } else {
+        unique = n;
+    }
+    kvfree(dm->sorted_mapped_pfns);
+    dm->sorted_mapped_pfns = pfns;
+    dm->sorted_mapped_count = unique;
+    dm->sorted_mapped_gen = dm->mapped_pfn_gen;
+    return 0;
+}
+
+/* Checks whether `a->pages[a_start..a_end)` shares any physical PFN with
+ * `b->pages[b_start..b_end)` in O(S log S + L log S) time without quadratic scans.
+ * Returns 1 on overlap, 0 on disjoint, or -ENOMEM on allocation failure. */
+static int nv_rs_rmapi_subranges_overlap(struct nv_rs_rmapi_alloc *a, u64 a_start, u64 a_end,
+                                         struct nv_rs_rmapi_alloc *b, u64 b_start, u64 b_end)
+{
+    struct nv_rs_rmapi_alloc *small = a, *large = b;
+    u64 s_start = a_start, s_end = a_end, l_start = b_start, l_end = b_end;
+    u64 s_len, i, unique;
+    unsigned long *pfns;
+    int rc = 0;
+
+    if (b_end - b_start < a_end - a_start) {
+        small = b;
+        s_start = b_start;
+        s_end = b_end;
+        large = a;
+        l_start = a_start;
+        l_end = a_end;
+    }
+    s_len = s_end - s_start;
+    if (!s_len || l_start >= l_end)
+        return 0;
+    if (s_len == 1) {
+        unsigned long pfn = page_to_pfn(small->pages[s_start]);
+
+        for (i = l_start; i < l_end; i++) {
+            if (page_to_pfn(large->pages[i]) == pfn)
+                return 1;
+            if (((i - l_start) & 0xfff) == 0xfff)
+                cond_resched();
+        }
+        return 0;
+    }
+    if (s_len > SIZE_MAX / sizeof(*pfns))
+        return -ENOMEM;
+    pfns = kvmalloc_array((size_t)s_len, sizeof(*pfns), GFP_KERNEL);
+    if (!pfns)
+        return -ENOMEM;
+    for (i = 0; i < s_len; i++)
+        pfns[i] = page_to_pfn(small->pages[s_start + i]);
+    sort(pfns, (size_t)s_len, sizeof(*pfns), nv_rs_pfn_cmp, NULL);
+    unique = 1;
+    for (i = 1; i < s_len; i++) {
+        if (pfns[i] != pfns[unique - 1])
+            pfns[unique++] = pfns[i];
+    }
+    for (i = l_start; i < l_end; i++) {
+        unsigned long pfn = page_to_pfn(large->pages[i]);
+
+        if (pfn >= pfns[0] && pfn <= pfns[unique - 1] &&
+            nv_rs_pfn_in_sorted(pfns, unique, pfn)) {
+            rc = 1;
+            break;
+        }
+        if (((i - l_start) & 0xfff) == 0xfff)
+            cond_resched();
+    }
+    kvfree(pfns);
+    return rc;
+}
+
+/* Returns 1 iff pages `[start_pg, start_pg + pg_count)` of `a` share any physical PFN
+ * with `b`, 0 if disjoint, or -ENOMEM if sorting metadata could not be allocated (fail closed).
+ * Caller holds `nv_rs_rmapi_alloc_lock` (sleepable mutex). */
+static int nv_rs_rmapi_alloc_range_overlaps(struct nv_rs_rmapi_alloc *a, u64 start_pg,
+                                            u64 pg_count, struct nv_rs_rmapi_alloc *b)
+{
+    u64 i, end_pg;
+    int rc;
 
     if (!a || !b || a->external_dma || b->external_dma || !pg_count || !b->count)
-        return false;
+        return 0;
     if (start_pg >= a->count)
-        return false;
+        return 0;
     end_pg = pg_count > a->count - start_pg ? a->count : start_pg + pg_count;
     if (a == b)
-        return true;
+        return 1;
 
     nv_rs_rmapi_alloc_ensure_pfn_bounds(a);
     nv_rs_rmapi_alloc_ensure_pfn_bounds(b);
     if (a->max_pfn < b->min_pfn || b->max_pfn < a->min_pfn)
-        return false;
+        return 0;
 
-    if (end_pg - start_pg <= b->count) {
+    if (b->min_pfn == b->max_pfn) {
+        if (start_pg == 0 && end_pg == a->count) {
+            if (a->min_pfn == a->max_pfn)
+                return a->min_pfn == b->min_pfn ? 1 : 0;
+            if (a->sorted_pfns)
+                return nv_rs_pfn_in_sorted(a->sorted_pfns, a->sorted_pfn_count,
+                                           b->min_pfn) ? 1 : 0;
+        }
         for (i = start_pg; i < end_pg; i++) {
-            unsigned long pfn = page_to_pfn(a->pages[i]);
-
-            if (pfn < b->min_pfn || pfn > b->max_pfn)
-                continue;
-            for (j = 0; j < b->count; j++) {
-                if (page_to_pfn(b->pages[j]) == pfn)
-                    return true;
-            }
-            if ((i & 0xff) == 0xff)
+            if (page_to_pfn(a->pages[i]) == b->min_pfn)
+                return 1;
+            if (((i - start_pg) & 0xfff) == 0xfff)
                 cond_resched();
         }
-    } else {
-        for (j = 0; j < b->count; j++) {
-            unsigned long pfn = page_to_pfn(b->pages[j]);
-
-            if (pfn < a->min_pfn || pfn > a->max_pfn)
-                continue;
-            for (i = start_pg; i < end_pg; i++) {
-                if (page_to_pfn(a->pages[i]) == pfn)
-                    return true;
-            }
-            if ((j & 0xff) == 0xff)
-                cond_resched();
-        }
+        return 0;
     }
-    return false;
+    if (end_pg - start_pg == 1) {
+        unsigned long pfn = page_to_pfn(a->pages[start_pg]);
+
+        if (pfn < b->min_pfn || pfn > b->max_pfn)
+            return 0;
+        rc = nv_rs_rmapi_alloc_ensure_sorted_pfns(b);
+        if (rc < 0)
+            return rc;
+        return nv_rs_pfn_in_sorted(b->sorted_pfns, b->sorted_pfn_count, pfn) ? 1 : 0;
+    }
+
+    rc = nv_rs_rmapi_alloc_ensure_sorted_pfns(b);
+    if (rc < 0)
+        return rc;
+    if (start_pg == 0 && end_pg == a->count) {
+        rc = nv_rs_rmapi_alloc_ensure_sorted_pfns(a);
+        if (rc < 0)
+            return rc;
+        return nv_rs_sorted_pfns_overlap(a->sorted_pfns, a->sorted_pfn_count,
+                                         b->sorted_pfns, b->sorted_pfn_count) ? 1 : 0;
+    }
+    for (i = start_pg; i < end_pg; i++) {
+        unsigned long pfn = page_to_pfn(a->pages[i]);
+
+        if (pfn >= b->min_pfn && pfn <= b->max_pfn &&
+            nv_rs_pfn_in_sorted(b->sorted_pfns, b->sorted_pfn_count, pfn))
+            return 1;
+        if (((i - start_pg) & 0xfff) == 0xfff)
+            cond_resched();
+    }
+    return 0;
 }
 
-static bool nv_rs_rmapi_alloc_pages_overlap(struct nv_rs_rmapi_alloc *a,
-                                            struct nv_rs_rmapi_alloc *b)
+/* Returns 1 iff pages `[start_pg, start_pg + pg_count)` of `a` share any physical PFN
+ * with pages actually mapped by `peer_dm` on `peer_alloc`, 0 if disjoint, or -ENOMEM on OOM.
+ * For SG/contiguous maps uses the full mapped span; for per-page fallback maps skips unmapped
+ * (`encoded[p] == 0`) entries. Caller holds `nv_rs_rmapi_alloc_lock`. */
+static int nv_rs_rmapi_range_overlaps_dma_map(struct nv_rs_rmapi_alloc *a, u64 start_pg,
+                                              u64 pg_count,
+                                              struct nv_rs_rmapi_alloc *peer_alloc,
+                                              struct nv_rs_rmapi_dma_map *peer_dm)
 {
-    return a && b && nv_rs_rmapi_alloc_range_overlaps(a, 0, a->count, b);
+    u64 i, end_pg;
+    int rc;
+
+    if (!a || !peer_alloc || !peer_dm || a->external_dma || peer_alloc->external_dma ||
+        !pg_count || !peer_alloc->count || start_pg >= a->count)
+        return 0;
+    end_pg = pg_count > a->count - start_pg ? a->count : start_pg + pg_count;
+
+    if (peer_dm->sg_mapped)
+        return nv_rs_rmapi_alloc_range_overlaps(a, start_pg, end_pg - start_pg, peer_alloc);
+
+    if (peer_dm->map_bytes) {
+        u64 mapped_pages = peer_dm->map_bytes >> PAGE_SHIFT;
+
+        if (!peer_dm->count || !peer_dm->encoded[0] || !mapped_pages)
+            return 0;
+        if (mapped_pages >= peer_alloc->count)
+            return nv_rs_rmapi_alloc_range_overlaps(a, start_pg, end_pg - start_pg, peer_alloc);
+        if (start_pg == 0 && end_pg == a->count)
+            return nv_rs_rmapi_alloc_range_overlaps(peer_alloc, 0, mapped_pages, a);
+        return nv_rs_rmapi_subranges_overlap(a, start_pg, end_pg, peer_alloc, 0, mapped_pages);
+    }
+
+    if (peer_dm->contiguous) {
+        if (!peer_dm->count || !peer_dm->encoded[0])
+            return 0;
+        return nv_rs_rmapi_alloc_range_overlaps(a, start_pg, end_pg - start_pg, peer_alloc);
+    }
+
+    /* Per-page fallback map: compare only against populated `encoded[p]` pages. */
+    if (peer_dm->mapped_pages_count == 0)
+        return 0;
+
+    nv_rs_rmapi_alloc_ensure_pfn_bounds(a);
+    if (a->max_pfn < peer_dm->mapped_min_pfn || peer_dm->mapped_max_pfn < a->min_pfn)
+        return 0;
+
+    if (peer_dm->mapped_min_pfn == peer_dm->mapped_max_pfn) {
+        if (start_pg == 0 && end_pg == a->count) {
+            if (a->min_pfn == a->max_pfn)
+                return a->min_pfn == peer_dm->mapped_min_pfn ? 1 : 0;
+            if (a->sorted_pfns)
+                return nv_rs_pfn_in_sorted(a->sorted_pfns, a->sorted_pfn_count,
+                                           peer_dm->mapped_min_pfn) ? 1 : 0;
+        }
+        for (i = start_pg; i < end_pg; i++) {
+            if (page_to_pfn(a->pages[i]) == peer_dm->mapped_min_pfn)
+                return 1;
+            if (((i - start_pg) & 0xfff) == 0xfff)
+                cond_resched();
+        }
+        return 0;
+    }
+
+    rc = nv_rs_rmapi_dma_map_ensure_sorted_pfns(peer_dm, peer_alloc);
+    if (rc < 0)
+        return rc;
+    if (peer_dm->sorted_mapped_count == 0)
+        return 0;
+
+    if (start_pg == 0 && end_pg == a->count) {
+        rc = nv_rs_rmapi_alloc_ensure_sorted_pfns(a);
+        if (rc < 0)
+            return rc;
+        return nv_rs_sorted_pfns_overlap(a->sorted_pfns, a->sorted_pfn_count,
+                                         peer_dm->sorted_mapped_pfns,
+                                         peer_dm->sorted_mapped_count) ? 1 : 0;
+    }
+    for (i = start_pg; i < end_pg; i++) {
+        unsigned long pfn = page_to_pfn(a->pages[i]);
+
+        if (pfn >= peer_dm->mapped_min_pfn && pfn <= peer_dm->mapped_max_pfn &&
+            nv_rs_pfn_in_sorted(peer_dm->sorted_mapped_pfns, peer_dm->sorted_mapped_count, pfn))
+            return 1;
+        if (((i - start_pg) & 0xfff) == 0xfff)
+            cond_resched();
+    }
+    return 0;
+}
+
+/* Returns 1 iff pages actually mapped by `dm_a` on `alloc_a` share any physical PFN with
+ * pages actually mapped by `dm_b` on `alloc_b`, 0 if disjoint, or -ENOMEM on OOM.
+ * Caller holds `nv_rs_rmapi_alloc_lock`. */
+static int nv_rs_rmapi_dma_map_overlaps_dma_map(struct nv_rs_rmapi_alloc *alloc_a,
+                                                struct nv_rs_rmapi_dma_map *dm_a,
+                                                struct nv_rs_rmapi_alloc *alloc_b,
+                                                struct nv_rs_rmapi_dma_map *dm_b)
+{
+    const unsigned long *a_pfns, *b_pfns;
+    u64 a_cnt, b_cnt;
+    int rc;
+
+    if (!alloc_a || !dm_a || !alloc_b || !dm_b ||
+        alloc_a->external_dma || alloc_b->external_dma ||
+        !alloc_a->count || !alloc_b->count)
+        return 0;
+    if (dm_a->sg_mapped || dm_a->contiguous || dm_a->map_bytes) {
+        u64 a_pages = alloc_a->count;
+
+        if (!dm_a->sg_mapped) {
+            if (!dm_a->count || !dm_a->encoded[0])
+                return 0;
+            if (dm_a->map_bytes) {
+                a_pages = dm_a->map_bytes >> PAGE_SHIFT;
+                if (!a_pages)
+                    return 0;
+                if (a_pages > alloc_a->count)
+                    a_pages = alloc_a->count;
+            }
+        }
+        return nv_rs_rmapi_range_overlaps_dma_map(alloc_a, 0, a_pages, alloc_b, dm_b);
+    }
+    if (dm_b->sg_mapped || dm_b->contiguous || dm_b->map_bytes)
+        return nv_rs_rmapi_dma_map_overlaps_dma_map(alloc_b, dm_b, alloc_a, dm_a);
+
+    /* Both maps are per-page fallback maps. */
+    if (dm_a->mapped_pages_count == 0 || dm_b->mapped_pages_count == 0)
+        return 0;
+    if (dm_a->mapped_max_pfn < dm_b->mapped_min_pfn ||
+        dm_b->mapped_max_pfn < dm_a->mapped_min_pfn)
+        return 0;
+    if (dm_a->mapped_min_pfn == dm_a->mapped_max_pfn &&
+        dm_b->mapped_min_pfn == dm_b->mapped_max_pfn)
+        return dm_a->mapped_min_pfn == dm_b->mapped_min_pfn ? 1 : 0;
+
+    if (dm_a->mapped_min_pfn == dm_a->mapped_max_pfn) {
+        a_pfns = &dm_a->mapped_min_pfn;
+        a_cnt = 1;
+    } else {
+        rc = nv_rs_rmapi_dma_map_ensure_sorted_pfns(dm_a, alloc_a);
+        if (rc < 0)
+            return rc;
+        a_pfns = dm_a->sorted_mapped_pfns;
+        a_cnt = dm_a->sorted_mapped_count;
+    }
+    if (dm_b->mapped_min_pfn == dm_b->mapped_max_pfn) {
+        b_pfns = &dm_b->mapped_min_pfn;
+        b_cnt = 1;
+    } else {
+        rc = nv_rs_rmapi_dma_map_ensure_sorted_pfns(dm_b, alloc_b);
+        if (rc < 0)
+            return rc;
+        b_pfns = dm_b->sorted_mapped_pfns;
+        b_cnt = dm_b->sorted_mapped_count;
+    }
+    return nv_rs_sorted_pfns_overlap(a_pfns, a_cnt, b_pfns, b_cnt) ? 1 : 0;
 }
 
 struct nv_rs_alloc_overlap_ctx {
     struct nv_rs_rmapi_alloc *target;
+    struct nv_rs_rmapi_dma_map *target_dm;
     u64 start_pg;
     u64 pg_count;
     bool check_atomic_pin;
     bool check_pending_unmap;
     bool found;
+    int err;
 };
 
 static void nv_rs_alloc_check_overlap_cb(void *alloc_ptr, void *ctx_ptr)
 {
     struct nv_rs_rmapi_alloc *other = alloc_ptr;
     struct nv_rs_alloc_overlap_ctx *ctx = ctx_ptr;
+    int rc;
 
-    if (ctx->found || !other || other == ctx->target || other->external_dma)
+    if (ctx->found || ctx->err || !other || other == ctx->target || other->external_dma)
         return;
     if (ctx->check_atomic_pin && other->atomic_pin_count == 0)
         return;
     if (ctx->check_pending_unmap && other->pending_dma_unmaps == 0)
         return;
-    if (nv_rs_rmapi_alloc_range_overlaps(ctx->target, ctx->start_pg, ctx->pg_count, other))
+    if (ctx->target_dm)
+        rc = nv_rs_rmapi_range_overlaps_dma_map(other, 0, other->count,
+                                                ctx->target, ctx->target_dm);
+    else
+        rc = nv_rs_rmapi_alloc_range_overlaps(ctx->target, ctx->start_pg,
+                                              ctx->pg_count, other);
+    if (rc < 0)
+        ctx->err = rc;
+    else if (rc > 0)
         ctx->found = true;
 }
 
-static bool nv_rs_rmapi_has_atomic_pin_locked(struct nv_rs_rmapi_alloc *alloc)
+static int nv_rs_rmapi_has_atomic_pin_locked(struct nv_rs_rmapi_alloc *alloc,
+                                             u64 start_pg, u64 pg_count)
 {
     struct nv_rs_alloc_overlap_ctx ctx;
 
     if (!alloc)
-        return false;
+        return 0;
     if (alloc->atomic_pin_count > 0)
-        return true;
+        return 1;
     if (nv_rs_rmapi_total_atomic_pins == 0)
-        return false;
+        return 0;
     ctx.target = alloc;
-    ctx.start_pg = 0;
-    ctx.pg_count = alloc->count;
+    ctx.target_dm = NULL;
+    ctx.start_pg = start_pg;
+    ctx.pg_count = pg_count;
     ctx.check_atomic_pin = true;
     ctx.check_pending_unmap = false;
     ctx.found = false;
+    ctx.err = 0;
     nv_rs_alloc_reg_for_each(nv_rs_alloc_check_overlap_cb, &ctx);
-    return ctx.found;
+    return ctx.err ? ctx.err : (ctx.found ? 1 : 0);
 }
 
-static bool nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *alloc)
+static int nv_rs_rmapi_dma_map_has_atomic_pin_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                     struct nv_rs_rmapi_dma_map *dm)
+{
+    struct nv_rs_alloc_overlap_ctx ctx;
+
+    if (!alloc || !dm)
+        return 0;
+    if (alloc->atomic_pin_count > 0)
+        return 1;
+    if (nv_rs_rmapi_total_atomic_pins == 0)
+        return 0;
+    ctx.target = alloc;
+    ctx.target_dm = dm;
+    ctx.start_pg = 0;
+    ctx.pg_count = 0;
+    ctx.check_atomic_pin = true;
+    ctx.check_pending_unmap = false;
+    ctx.found = false;
+    ctx.err = 0;
+    nv_rs_alloc_reg_for_each(nv_rs_alloc_check_overlap_cb, &ctx);
+    return ctx.err ? ctx.err : (ctx.found ? 1 : 0);
+}
+
+static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                    u64 start_pg, u64 pg_count)
 {
     struct nv_rs_alloc_overlap_ctx ctx;
 
     if (!alloc)
-        return false;
+        return 0;
     if (alloc->pending_dma_unmaps > 0)
-        return true;
+        return 1;
     if (nv_rs_rmapi_total_pending_dma_unmaps == 0)
-        return false;
+        return 0;
     ctx.target = alloc;
-    ctx.start_pg = 0;
-    ctx.pg_count = alloc->count;
+    ctx.target_dm = NULL;
+    ctx.start_pg = start_pg;
+    ctx.pg_count = pg_count;
     ctx.check_atomic_pin = false;
     ctx.check_pending_unmap = true;
     ctx.found = false;
+    ctx.err = 0;
     nv_rs_alloc_reg_for_each(nv_rs_alloc_check_overlap_cb, &ctx);
-    return ctx.found;
+    return ctx.err ? ctx.err : (ctx.found ? 1 : 0);
 }
 
-/* Returns true iff `[offset, offset + length)` on `alloc` shares any physical page with an
- * active bounced/non-coherent (`needs_sync`) DMA mapping on another aliasing allocation.
+/* Returns 1 iff `[offset, offset + length)` on `alloc` shares any physical page with an
+ * active bounced/non-coherent (`needs_sync`) DMA mapping on another aliasing allocation,
+ * 0 if disjoint, or -ENOMEM on allocation failure (fail closed).
  * O(1) fast path when no `needs_sync` mapping is registered anywhere. */
-static bool nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc,
-                                                 u64 offset, u64 length)
+static int nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                u64 offset, u64 length)
 {
     size_t idx, len;
     u64 start_pg, end_pg;
 
     if (!alloc || alloc->external_dma || !length || !nv_rs_dma_reg_has_any_needs_sync())
-        return false;
+        return 0;
     if (length > U64_MAX - offset)
-        return true;
+        return 1;
     start_pg = offset >> PAGE_SHIFT;
     end_pg = (offset + length - 1) >> PAGE_SHIFT;
     if (start_pg >= alloc->count)
-        return false;
+        return 0;
     if (end_pg >= alloc->count)
         end_pg = alloc->count - 1;
 
@@ -4150,45 +4615,71 @@ static bool nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc
         void *other_dev_ptr = NULL;
         void *other_dm_ptr = NULL;
         bool other_needs_sync = false;
+        int rc;
 
         if (!nv_rs_dma_reg_entry_at(idx, &other_alloc_ptr, &other_dev_ptr,
                                     &other_dm_ptr, &other_needs_sync))
             continue;
         if (!other_needs_sync || other_alloc_ptr == alloc)
             continue;
-        if (nv_rs_rmapi_alloc_range_overlaps(alloc, start_pg, end_pg - start_pg + 1,
-                                             other_alloc_ptr))
-            return true;
+        rc = nv_rs_rmapi_range_overlaps_dma_map(alloc, start_pg, end_pg - start_pg + 1,
+                                                other_alloc_ptr, other_dm_ptr);
+        if (rc != 0)
+            return rc;
     }
-    return false;
+    return 0;
 }
 
 /* Enforces non-coherent/bounced DMA exclusivity across both same-allocation maps and
  * physical-page aliases (distinct `struct nv_rs_rmapi_alloc` records sharing any PFN).
+ * Compares the candidate span `[start_pg, start_pg + pg_count)` only against pages
+ * actually mapped by each peer DMA map (full span for SG/contiguous maps; populated
+ * `encoded[p]` entries for per-page fallback maps).
  *
  * Fast path: O(1) when `!candidate_needs_sync && !nv_rs_dma_reg_has_any_needs_sync()`,
  * leaving coherent multi-GPU sharing unrestricted and zero-overhead.
+ *
+ * Returns 0 if admitted, `NV_RS_STATUS_NOT_SUPPORTED` on conflict, or
+ * `NV_RS_STATUS_NO_MEMORY` if PFN-index allocation fails (fail closed).
  *
  * Lifetime invariant under `nv_rs_rmapi_alloc_lock`: every `other_alloc_ptr` present in
  * `DMA_MAP_SLOTS` is guaranteed live with valid `pages[]` because `nv_rs_rmapi_alloc_destroy`
  * drains all DMA-map records for an allocation under `nv_rs_rmapi_alloc_lock` before unpinning
  * or freeing its pages or struct. */
-static bool nv_rs_rmapi_dma_can_admit_locked(struct nv_rs_rmapi_alloc *alloc,
-                                             struct nv_rs_rmapi_dma_map *exclude_dm,
-                                             bool candidate_needs_sync)
+static u32 nv_rs_rmapi_dma_can_admit_range_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                  struct nv_rs_rmapi_dma_map *exclude_dm,
+                                                  u64 start_pg, u64 pg_count,
+                                                  bool candidate_needs_sync)
 {
     size_t idx, len;
     bool any_needs_sync;
+    bool check_existing_dm;
+    int ov;
 
     if (!alloc)
-        return false;
-    if (candidate_needs_sync && nv_rs_rmapi_has_atomic_pin_locked(alloc))
-        return false;
+        return NV_RS_STATUS_NOT_SUPPORTED;
+    check_existing_dm = candidate_needs_sync && exclude_dm &&
+                        !exclude_dm->sg_mapped && !exclude_dm->map_bytes &&
+                        !exclude_dm->contiguous && exclude_dm->mapped_pages_count > 0;
+    if (candidate_needs_sync) {
+        ov = nv_rs_rmapi_has_atomic_pin_locked(alloc, start_pg, pg_count);
+        if (ov < 0)
+            return NV_RS_STATUS_NO_MEMORY;
+        if (ov > 0)
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        if (check_existing_dm) {
+            ov = nv_rs_rmapi_dma_map_has_atomic_pin_locked(alloc, exclude_dm);
+            if (ov < 0)
+                return NV_RS_STATUS_NO_MEMORY;
+            if (ov > 0)
+                return NV_RS_STATUS_NOT_SUPPORTED;
+        }
+    }
     any_needs_sync = nv_rs_dma_reg_has_any_needs_sync();
     if (!candidate_needs_sync && !any_needs_sync)
-        return true;
+        return 0;
     if (!nv_rs_dma_reg_can_admit(alloc, exclude_dm, candidate_needs_sync))
-        return false;
+        return NV_RS_STATUS_NOT_SUPPORTED;
 
     len = nv_rs_dma_reg_slot_len();
     for (idx = 0; idx < len; idx++) {
@@ -4204,23 +4695,42 @@ static bool nv_rs_rmapi_dma_can_admit_locked(struct nv_rs_rmapi_alloc *alloc,
             continue;
         if (!candidate_needs_sync && !other_needs_sync)
             continue;
-        if (other_alloc_ptr == alloc ||
-            nv_rs_rmapi_alloc_pages_overlap(alloc, other_alloc_ptr))
-            return false;
+        if (other_alloc_ptr == alloc)
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        ov = nv_rs_rmapi_range_overlaps_dma_map(alloc, start_pg, pg_count,
+                                                other_alloc_ptr, other_dm_ptr);
+        if (ov < 0)
+            return NV_RS_STATUS_NO_MEMORY;
+        if (ov > 0)
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        if (check_existing_dm) {
+            ov = nv_rs_rmapi_dma_map_overlaps_dma_map(alloc, exclude_dm,
+                                                      other_alloc_ptr, other_dm_ptr);
+            if (ov < 0)
+                return NV_RS_STATUS_NO_MEMORY;
+            if (ov > 0)
+                return NV_RS_STATUS_NOT_SUPPORTED;
+        }
     }
-    return true;
+    return 0;
 }
 
 /* Upgrades an already-registered mapping `(alloc, gpu_id, dm->dev)` to `needs_sync = true`
  * only if no other DMA mapping on `alloc` or any physical-page alias (and no atomic pin on
  * `alloc` or any alias) conflicts with bounced exclusivity. */
-static bool nv_rs_rmapi_dma_mark_needs_sync_locked(struct nv_rs_rmapi_alloc *alloc,
-                                                   u32 gpu_id,
-                                                   struct nv_rs_rmapi_dma_map *dm)
+static u32 nv_rs_rmapi_dma_mark_needs_sync_range_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                        u32 gpu_id,
+                                                        struct nv_rs_rmapi_dma_map *dm,
+                                                        u64 start_pg, u64 pg_count)
 {
-    if (!nv_rs_rmapi_dma_can_admit_locked(alloc, dm, true))
-        return false;
-    return nv_rs_dma_reg_mark_needs_sync(alloc, gpu_id, dm->dev);
+    u32 rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, start_pg, pg_count, true);
+
+    if (rc != 0)
+        return rc;
+    if (!nv_rs_dma_reg_mark_needs_sync(alloc, gpu_id, dm->dev))
+        return NV_RS_STATUS_NOT_SUPPORTED;
+    dm->needs_sync = true;
+    return 0;
 }
 
 /* Validates that `[offset, offset + length)` on `token` has no active bounced/non-coherent
@@ -4242,22 +4752,36 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = offset,
-                .length = length,
-                .needs_sync = false,
-            };
+            u64 start_pg = offset >> PAGE_SHIFT;
+            u64 end_pg = (offset + length - 1) >> PAGE_SHIFT;
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
+                                                                end_pg - start_pg + 1);
 
-            nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-            if (!check_ctx.needs_sync &&
-                nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length))
-                check_ctx.needs_sync = true;
-            if (check_ctx.needs_sync)
-                rc = NV_RS_STATUS_NOT_SUPPORTED;
+            if (pend < 0) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (pend > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
+            } else {
+                struct nv_rs_dma_check_ctx check_ctx = {
+                    .alloc = alloc,
+                    .offset = offset,
+                    .length = length,
+                    .needs_sync = false,
+                };
+
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
+                if (!check_ctx.needs_sync) {
+                    int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length);
+
+                    if (alias_rc < 0)
+                        rc = NV_RS_STATUS_NO_MEMORY;
+                    else if (alias_rc > 0)
+                        check_ctx.needs_sync = true;
+                }
+                if (!rc && check_ctx.needs_sync)
+                    rc = NV_RS_STATUS_NOT_SUPPORTED;
+            }
         }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -4284,28 +4808,44 @@ u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length)
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = offset,
-                .length = length,
-                .needs_sync = false,
-            };
+            u64 start_pg = offset >> PAGE_SHIFT;
+            u64 end_pg = (offset + length - 1) >> PAGE_SHIFT;
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
+                                                                end_pg - start_pg + 1);
 
-            nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-            if (!check_ctx.needs_sync &&
-                nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length))
-                check_ctx.needs_sync = true;
-            if (check_ctx.needs_sync) {
-                rc = NV_RS_STATUS_NOT_SUPPORTED;
-            } else if (alloc->atomic_pin_count == U64_MAX ||
-                       nv_rs_rmapi_total_atomic_pins == U64_MAX) {
+            if (pend < 0) {
                 rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (pend > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
-                alloc->atomic_pin_count++;
-                nv_rs_rmapi_total_atomic_pins++;
+                struct nv_rs_dma_check_ctx check_ctx = {
+                    .alloc = alloc,
+                    .offset = offset,
+                    .length = length,
+                    .needs_sync = false,
+                };
+
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
+                if (!check_ctx.needs_sync) {
+                    int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length);
+
+                    if (alias_rc < 0)
+                        rc = NV_RS_STATUS_NO_MEMORY;
+                    else if (alias_rc > 0)
+                        check_ctx.needs_sync = true;
+                }
+                if (!rc) {
+                    if (check_ctx.needs_sync) {
+                        rc = NV_RS_STATUS_NOT_SUPPORTED;
+                    } else if (alloc->atomic_pin_count == U64_MAX ||
+                               nv_rs_rmapi_total_atomic_pins == U64_MAX) {
+                        rc = NV_RS_STATUS_NO_MEMORY;
+                    } else {
+                        alloc->atomic_pin_count++;
+                        nv_rs_rmapi_total_atomic_pins++;
+                    }
+                }
             }
         }
     }
@@ -4354,30 +4894,44 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 8 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = offset,
-                .length = 8,
-                .needs_sync = false,
-            };
+            u64 start_pg = offset >> PAGE_SHIFT;
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg, 1);
 
-            nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-            if (!check_ctx.needs_sync &&
-                nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, 8))
-                check_ctx.needs_sync = true;
-            if (check_ctx.needs_sync) {
-                rc = NV_RS_STATUS_NOT_SUPPORTED;
+            if (pend < 0) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (pend > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
-                if (!alloc->kernel) {
-                    alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
-                    if (!alloc->kernel)
+                struct nv_rs_dma_check_ctx check_ctx = {
+                    .alloc = alloc,
+                    .offset = offset,
+                    .length = 8,
+                    .needs_sync = false,
+                };
+
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
+                if (!check_ctx.needs_sync) {
+                    int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, 8);
+
+                    if (alias_rc < 0)
                         rc = NV_RS_STATUS_NO_MEMORY;
+                    else if (alias_rc > 0)
+                        check_ctx.needs_sync = true;
                 }
-                if (!rc)
-                    *prev_out = cmpxchg64((u64 *)((u8 *)alloc->kernel + offset), expected, desired);
+                if (!rc) {
+                    if (check_ctx.needs_sync) {
+                        rc = NV_RS_STATUS_NOT_SUPPORTED;
+                    } else {
+                        if (!alloc->kernel) {
+                            alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+                            if (!alloc->kernel)
+                                rc = NV_RS_STATUS_NO_MEMORY;
+                        }
+                        if (!rc)
+                            *prev_out = cmpxchg64((u64 *)((u8 *)alloc->kernel + offset), expected, desired);
+                    }
+                }
             }
         }
     }
@@ -4406,30 +4960,44 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 4 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = offset,
-                .length = 4,
-                .needs_sync = false,
-            };
+            u64 start_pg = offset >> PAGE_SHIFT;
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg, 1);
 
-            nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-            if (!check_ctx.needs_sync &&
-                nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, 4))
-                check_ctx.needs_sync = true;
-            if (check_ctx.needs_sync) {
-                rc = NV_RS_STATUS_NOT_SUPPORTED;
+            if (pend < 0) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (pend > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
-                if (!alloc->kernel) {
-                    alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
-                    if (!alloc->kernel)
+                struct nv_rs_dma_check_ctx check_ctx = {
+                    .alloc = alloc,
+                    .offset = offset,
+                    .length = 4,
+                    .needs_sync = false,
+                };
+
+                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
+                if (!check_ctx.needs_sync) {
+                    int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, 4);
+
+                    if (alias_rc < 0)
                         rc = NV_RS_STATUS_NO_MEMORY;
+                    else if (alias_rc > 0)
+                        check_ctx.needs_sync = true;
                 }
-                if (!rc)
-                    *prev_out = cmpxchg((u32 *)((u8 *)alloc->kernel + offset), expected, desired);
+                if (!rc) {
+                    if (check_ctx.needs_sync) {
+                        rc = NV_RS_STATUS_NOT_SUPPORTED;
+                    } else {
+                        if (!alloc->kernel) {
+                            alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+                            if (!alloc->kernel)
+                                rc = NV_RS_STATUS_NO_MEMORY;
+                        }
+                        if (!rc)
+                            *prev_out = cmpxchg((u32 *)((u8 *)alloc->kernel + offset), expected, desired);
+                    }
+                }
             }
         }
     }
@@ -4510,21 +5078,28 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     } else {
         bool dev_needs_sync = !dev_is_dma_coherent(dev);
         bool dm_needs_sync = false;
-        u32 insert_rc;
+        bool try_whole;
+        u64 req_start = alloc->contiguous ? 0 : page_index;
+        u64 req_count = alloc->contiguous ? alloc->count : 1;
+        int pend;
+        u32 admit_rc, insert_rc;
 
-        if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
+        pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, req_start, req_count);
+        if (pend != 0) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return NV_RS_STATUS_BUSY_RETRY;
+            return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
          * across both pinned and unpinned allocations (including physical-page aliases) so
          * a stale bounce buffer can never overwrite another GPU's coherent or bounced writes
          * during CPU sync. */
-        if (!nv_rs_rmapi_dma_can_admit_locked(alloc, NULL, dev_needs_sync)) {
+        admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, req_start, req_count,
+                                                          dev_needs_sync);
+        if (admit_rc != 0) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return NV_RS_STATUS_NOT_SUPPORTED;
+            return admit_rc;
         }
         /* What the map costs - the encoded addresses and, for a range of more than one page, the scatterlist of the
          * whole-allocation path - is charged first (nv_rs_alloc_reg_charge_map: the record's own reservation for its
@@ -4558,11 +5133,35 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         dm->reserved = reserved;
         dm->count = alloc->count;
         created = true;
+        try_whole = alloc->count >= 2;
+        if (try_whole && !alloc->contiguous) {
+            int whole_pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, 0, alloc->count);
+            if (whole_pend < 0) {
+                nv_rs_rmapi_dma_map_free_locked(dm);
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                put_device(dev);
+                return NV_RS_STATUS_NO_MEMORY;
+            }
+            if (whole_pend > 0) {
+                try_whole = false;
+            } else {
+                u32 whole_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
+                                                                      dev_needs_sync);
+                if (whole_rc == NV_RS_STATUS_NO_MEMORY) {
+                    nv_rs_rmapi_dma_map_free_locked(dm);
+                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                    put_device(dev);
+                    return NV_RS_STATUS_NO_MEMORY;
+                }
+                if (whole_rc != 0)
+                    try_whole = false;
+            }
+        }
         /* The whole-allocation path is attempted whenever it applies: its scatterlist was admitted with the record,
          * and the per-page fallback can lose the DMA adjacency a display span needs (nv_rs_rmapi_dma_map_pages). When
          * the attempt does not produce a scatterlist, the pages reserved for it go back to the record's reservation,
          * so the map holds what it actually uses and the record can still map its next GPU with them. */
-        if (!nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
+        if (!try_whole || !nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
             sg_pages = alloc->count < 2 ? 0 : nv_rs_rmapi_dma_sg_pages(alloc->count);
             if (sg_pages) {
                 u64 back = sg_pages < dm->reserved ? sg_pages : dm->reserved;
@@ -4588,10 +5187,14 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 
             nv_rs_dma_check_needs_sync(dm, &check_ctx);
             dm_needs_sync = check_ctx.needs_sync;
-            if (dm_needs_sync && !nv_rs_rmapi_dma_can_admit_locked(alloc, NULL, true)) {
-                mutex_unlock(&nv_rs_rmapi_alloc_lock);
-                nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
-                return NV_RS_STATUS_NOT_SUPPORTED;
+            if (dm_needs_sync) {
+                admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
+                                                                  true);
+                if (admit_rc != 0) {
+                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                    nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
+                    return admit_rc;
+                }
             }
         }
         insert_rc = nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync);
@@ -4601,6 +5204,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
             return insert_rc;
         }
+        dm->needs_sync = dm_needs_sync;
     }
     if (dm->map_bytes) {
         if (!dm->count || !dm->encoded[0] ||
@@ -4612,11 +5216,18 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     } else if (page_index >= dm->count) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!dm->encoded[page_index]) {
-        if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
-        } else if (!dev_is_dma_coherent(dm->dev) &&
-                   !nv_rs_rmapi_dma_can_admit_locked(alloc, dm, true)) {
-            rc = NV_RS_STATUS_NOT_SUPPORTED;
+        u64 req_start = alloc->contiguous ? 0 : page_index;
+        u64 req_count = alloc->contiguous ? alloc->count : 1;
+        bool cand_needs_sync = dm->needs_sync || !dev_is_dma_coherent(dm->dev);
+        int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, req_start, req_count);
+        u32 admit_rc;
+
+        if (pend != 0) {
+            rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+        } else if ((admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, req_start,
+                                                                      req_count,
+                                                                      cand_needs_sync)) != 0) {
+            rc = admit_rc;
         } else if (alloc->contiguous) {
             dma = dma_map_page(dm->dev, alloc->pages[0], 0,
                                alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
@@ -4625,6 +5236,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             } else {
                 bool needs_sync = false;
                 u64 idx;
+                u32 mark_rc = 0;
 
                 for (idx = 0; idx < alloc->count; idx++) {
                     if (nv_rs_dma_addr_needs_sync(dm->dev, dma + (idx << PAGE_SHIFT),
@@ -4633,10 +5245,13 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
                         break;
                     }
                 }
-                if (needs_sync && !nv_rs_rmapi_dma_mark_needs_sync_locked(alloc, gpu_id, dm)) {
+                if (needs_sync)
+                    mark_rc = nv_rs_rmapi_dma_mark_needs_sync_range_locked(alloc, gpu_id, dm, 0,
+                                                                           alloc->count);
+                if (mark_rc != 0) {
                     dma_unmap_page_attrs(dm->dev, dma, alloc->count << PAGE_SHIFT,
                                          DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
-                    rc = NV_RS_STATUS_NOT_SUPPORTED;
+                    rc = mark_rc;
                 } else {
                     dm->contiguous = true;
                     for (idx = 0; idx < alloc->count; idx++)
@@ -4648,14 +5263,21 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             dma = dma_map_page(dm->dev, alloc->pages[page_index], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
             if (dma_mapping_error(dm->dev, dma)) {
                 rc = NV_RS_STATUS_NO_MEMORY;
-            } else if (nv_rs_dma_addr_needs_sync(dm->dev, dma, alloc->pages[page_index], 0) &&
-                       !nv_rs_rmapi_dma_mark_needs_sync_locked(alloc, gpu_id, dm)) {
-                dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
-                                     DMA_ATTR_SKIP_CPU_SYNC);
-                rc = NV_RS_STATUS_NOT_SUPPORTED;
             } else {
-                dm->encoded[page_index] = (u64)dma + 1;
-                *dma_out = (u64)dma;
+                u32 mark_rc = 0;
+
+                if (nv_rs_dma_addr_needs_sync(dm->dev, dma, alloc->pages[page_index], 0))
+                    mark_rc = nv_rs_rmapi_dma_mark_needs_sync_range_locked(alloc, gpu_id, dm,
+                                                                           page_index, 1);
+                if (mark_rc != 0) {
+                    dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
+                                         DMA_ATTR_SKIP_CPU_SYNC);
+                    rc = mark_rc;
+                } else {
+                    dm->encoded[page_index] = (u64)dma + 1;
+                    nv_rs_rmapi_dma_map_note_page_mapped(dm, alloc->pages[page_index]);
+                    *dma_out = (u64)dma;
+                }
             }
         }
     } else {
@@ -4734,21 +5356,28 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     } else {
         bool dev_needs_sync = !dev_is_dma_coherent(dev);
         bool dm_needs_sync = false;
-        u32 insert_rc;
+        bool try_whole;
+        u64 req_start = alloc->contiguous ? 0 : start_page;
+        u64 req_count = alloc->contiguous ? alloc->count : count;
+        int pend;
+        u32 admit_rc, insert_rc;
 
-        if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
+        pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, req_start, req_count);
+        if (pend != 0) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return NV_RS_STATUS_BUSY_RETRY;
+            return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
          * across both pinned and unpinned allocations (including physical-page aliases) so
          * a stale bounce buffer can never overwrite another GPU's coherent or bounced writes
          * during CPU sync. */
-        if (!nv_rs_rmapi_dma_can_admit_locked(alloc, NULL, dev_needs_sync)) {
+        admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, req_start, req_count,
+                                                          dev_needs_sync);
+        if (admit_rc != 0) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return NV_RS_STATUS_NOT_SUPPORTED;
+            return admit_rc;
         }
         /* This lookup maps page by page and builds no scatterlist, so it pays for the encoded addresses only; a
          * lookup above charges nothing. The record's side of the budget is taken now, under the lock: `alloc` carries
@@ -4781,11 +5410,35 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         dm->reserved = reserved;
         dm->count = alloc->count;
         created = true;
+        try_whole = alloc->count >= 2;
+        if (try_whole && !alloc->contiguous && (req_start != 0 || req_count != alloc->count)) {
+            int whole_pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, 0, alloc->count);
+            if (whole_pend < 0) {
+                nv_rs_rmapi_dma_map_free_locked(dm);
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                put_device(dev);
+                return NV_RS_STATUS_NO_MEMORY;
+            }
+            if (whole_pend > 0) {
+                try_whole = false;
+            } else {
+                u32 whole_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
+                                                                      dev_needs_sync);
+                if (whole_rc == NV_RS_STATUS_NO_MEMORY) {
+                    nv_rs_rmapi_dma_map_free_locked(dm);
+                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                    put_device(dev);
+                    return NV_RS_STATUS_NO_MEMORY;
+                }
+                if (whole_rc != 0)
+                    try_whole = false;
+            }
+        }
         /* As in nv_rs_rmapi_os_page_dma: false leaves dm->encoded all zero, and the contiguous or per-page
          * dma_map_page path below maps each page when it is asked for. A batched lookup then gets the same layout
          * as the scalar one - one scatterlist over the whole range - which the RM DMA-map path in gsp_route.rs relies
          * on (sysmem_contiguous_dma checks consecutive addresses). */
-        if (nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
+        if (try_whole && nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
             struct nv_rs_dma_check_ctx check_ctx = {
                 .alloc = alloc,
                 .offset = 0,
@@ -4795,10 +5448,14 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
 
             nv_rs_dma_check_needs_sync(dm, &check_ctx);
             dm_needs_sync = check_ctx.needs_sync;
-            if (dm_needs_sync && !nv_rs_rmapi_dma_can_admit_locked(alloc, NULL, true)) {
-                mutex_unlock(&nv_rs_rmapi_alloc_lock);
-                nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
-                return NV_RS_STATUS_NOT_SUPPORTED;
+            if (dm_needs_sync) {
+                admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
+                                                                  true);
+                if (admit_rc != 0) {
+                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                    nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
+                    return admit_rc;
+                }
             }
         }
         insert_rc = nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync);
@@ -4808,6 +5465,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             nv_rs_rmapi_dma_map_destroy_attrs(dm, DMA_ATTR_SKIP_CPU_SYNC);
             return insert_rc;
         }
+        dm->needs_sync = dm_needs_sync;
     }
     if (dm->map_bytes) {
         u64 mapped_pages = dm->map_bytes >> PAGE_SHIFT;
@@ -4823,11 +5481,16 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         if (alloc->contiguous && !dm->encoded[start_page]) {
-            if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-                rc = NV_RS_STATUS_BUSY_RETRY;
-            } else if (!dev_is_dma_coherent(dm->dev) &&
-                       !nv_rs_rmapi_dma_can_admit_locked(alloc, dm, true)) {
-                rc = NV_RS_STATUS_NOT_SUPPORTED;
+            bool cand_needs_sync = dm->needs_sync || !dev_is_dma_coherent(dm->dev);
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, 0, alloc->count);
+            u32 admit_rc;
+
+            if (pend != 0) {
+                rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+            } else if ((admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, 0,
+                                                                          alloc->count,
+                                                                          cand_needs_sync)) != 0) {
+                rc = admit_rc;
             } else {
                 dma_addr_t dma = dma_map_page(dm->dev, alloc->pages[0], 0,
                                               alloc->count << PAGE_SHIFT, DMA_BIDIRECTIONAL);
@@ -4836,6 +5499,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
                 } else {
                     bool needs_sync = false;
                     u64 idx;
+                    u32 mark_rc = 0;
 
                     for (idx = 0; idx < alloc->count; idx++) {
                         if (nv_rs_dma_addr_needs_sync(dm->dev, dma + (idx << PAGE_SHIFT),
@@ -4844,11 +5508,13 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
                             break;
                         }
                     }
-                    if (needs_sync &&
-                        !nv_rs_rmapi_dma_mark_needs_sync_locked(alloc, gpu_id, dm)) {
+                    if (needs_sync)
+                        mark_rc = nv_rs_rmapi_dma_mark_needs_sync_range_locked(alloc, gpu_id, dm,
+                                                                               0, alloc->count);
+                    if (mark_rc != 0) {
                         dma_unmap_page_attrs(dm->dev, dma, alloc->count << PAGE_SHIFT,
                                              DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
-                        rc = NV_RS_STATUS_NOT_SUPPORTED;
+                        rc = mark_rc;
                     } else {
                         dm->contiguous = true;
                         for (idx = 0; idx < alloc->count; idx++)
@@ -4862,13 +5528,18 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             u64 pg = start_page + i;
             if (!dm->encoded[pg]) {
                 dma_addr_t dma;
-                if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-                    rc = NV_RS_STATUS_BUSY_RETRY;
+                bool cand_needs_sync = dm->needs_sync || !dev_is_dma_coherent(dm->dev);
+                int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, pg, 1);
+                u32 admit_rc;
+
+                if (pend != 0) {
+                    rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
                     break;
                 }
-                if (!dev_is_dma_coherent(dm->dev) &&
-                    !nv_rs_rmapi_dma_can_admit_locked(alloc, dm, true)) {
-                    rc = NV_RS_STATUS_NOT_SUPPORTED;
+                admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, pg, 1,
+                                                                  cand_needs_sync);
+                if (admit_rc != 0) {
+                    rc = admit_rc;
                     break;
                 }
                 dma = dma_map_page(dm->dev, alloc->pages[pg], 0, PAGE_SIZE,
@@ -4877,14 +5548,18 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
                     rc = NV_RS_STATUS_NO_MEMORY;
                     break;
                 }
-                if (nv_rs_dma_addr_needs_sync(dm->dev, dma, alloc->pages[pg], 0) &&
-                    !nv_rs_rmapi_dma_mark_needs_sync_locked(alloc, gpu_id, dm)) {
-                    dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
-                                         DMA_ATTR_SKIP_CPU_SYNC);
-                    rc = NV_RS_STATUS_NOT_SUPPORTED;
-                    break;
+                if (nv_rs_dma_addr_needs_sync(dm->dev, dma, alloc->pages[pg], 0)) {
+                    u32 mark_rc = nv_rs_rmapi_dma_mark_needs_sync_range_locked(alloc, gpu_id, dm,
+                                                                               pg, 1);
+                    if (mark_rc != 0) {
+                        dma_unmap_page_attrs(dm->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL,
+                                             DMA_ATTR_SKIP_CPU_SYNC);
+                        rc = mark_rc;
+                        break;
+                    }
                 }
                 dm->encoded[pg] = (u64)dma + 1;
+                nv_rs_rmapi_dma_map_note_page_mapped(dm, alloc->pages[pg]);
                 mapped = true;
             }
             dmas_out[i] = dm->encoded[pg] - 1;
@@ -5494,20 +6169,26 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 8 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
-            rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
-            if (!rc) {
-                struct nv_rs_dma_sync_ctx sync_ctx = {
-                    .offset = offset,
-                    .length = 8,
-                    .gpu_id = gpu_id,
-                    .filter_gpu = gpu_id != 0,
-                    .dir = DMA_BIDIRECTIONAL,
-                };
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
-                *val_out = READ_ONCE(*(volatile u64 *)((u8 *)alloc->kernel + offset));
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, offset >> PAGE_SHIFT, 1);
+
+            if (pend < 0) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (pend > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
+            } else {
+                rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
+                if (!rc) {
+                    struct nv_rs_dma_sync_ctx sync_ctx = {
+                        .offset = offset,
+                        .length = 8,
+                        .gpu_id = gpu_id,
+                        .filter_gpu = gpu_id != 0,
+                        .dir = DMA_BIDIRECTIONAL,
+                    };
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                    *val_out = READ_ONCE(*(volatile u64 *)((u8 *)alloc->kernel + offset));
+                }
             }
         }
     }
@@ -5533,20 +6214,26 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32
         total = alloc->count << PAGE_SHIFT;
         if (offset > total || 4 > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else if (nv_rs_rmapi_has_pending_dma_unmap_locked(alloc)) {
-            rc = NV_RS_STATUS_BUSY_RETRY;
         } else {
-            rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
-            if (!rc) {
-                struct nv_rs_dma_sync_ctx sync_ctx = {
-                    .offset = offset,
-                    .length = 4,
-                    .gpu_id = gpu_id,
-                    .filter_gpu = gpu_id != 0,
-                    .dir = DMA_BIDIRECTIONAL,
-                };
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
-                *val_out = READ_ONCE(*(volatile u32 *)((u8 *)alloc->kernel + offset));
+            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, offset >> PAGE_SHIFT, 1);
+
+            if (pend < 0) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (pend > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
+            } else {
+                rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
+                if (!rc) {
+                    struct nv_rs_dma_sync_ctx sync_ctx = {
+                        .offset = offset,
+                        .length = 4,
+                        .gpu_id = gpu_id,
+                        .filter_gpu = gpu_id != 0,
+                        .dir = DMA_BIDIRECTIONAL,
+                    };
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                    *val_out = READ_ONCE(*(volatile u32 *)((u8 *)alloc->kernel + offset));
+                }
             }
         }
     }

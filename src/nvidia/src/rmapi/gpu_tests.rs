@@ -24433,6 +24433,21 @@ mod pr11_sem_surf_tests {
         // Adapter whose byte-oriented `kernel_read` panics, proving semaphore reads use the
         // single-access typed `kernel_read_u64_status` / `kernel_read_u32_status` methods
         // directly while still propagating transient `NO_MEMORY` and `BUSY_RETRY`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RetryOp {
+            CmpxchgU64 {
+                tok: OsToken,
+                off: u64,
+                expected: u64,
+                desired: u64,
+                prev: u64,
+            },
+            Write {
+                tok: OsToken,
+                off: u64,
+                len: usize,
+            },
+        }
         struct TypedOnlyOs<'a> {
             inner: &'a mut TestOs,
             read_status_override: Option<nv_rs_abi::NvStatus>,
@@ -24442,6 +24457,7 @@ mod pr11_sem_surf_tests {
             cmpxchg_u64_override: Option<nv_rs_abi::NvStatus>,
             u64_reads: usize,
             u32_reads: usize,
+            ops: Vec<RetryOp>,
         }
         impl OsMemory for TypedOnlyOs<'_> {
             fn alloc_pages(
@@ -24576,7 +24592,15 @@ mod pr11_sem_surf_tests {
                 if let Some(st) = self.cmpxchg_u64_override {
                     return Err(st);
                 }
-                self.inner.kernel_cmpxchg_u64(g, p, o, expected, desired)
+                let prev = self.inner.kernel_cmpxchg_u64(g, p, o, expected, desired)?;
+                self.ops.push(RetryOp::CmpxchgU64 {
+                    tok: p,
+                    off: o,
+                    expected,
+                    desired,
+                    prev,
+                });
+                Ok(prev)
             }
             fn kernel_cmpxchg_u32(
                 &mut self,
@@ -24603,7 +24627,15 @@ mod pr11_sem_surf_tests {
                         return st;
                     }
                 }
-                self.inner.kernel_write(g, p, o, b)
+                let st = self.inner.kernel_write(g, p, o, b);
+                if st == status::OK {
+                    self.ops.push(RetryOp::Write {
+                        tok: p,
+                        off: o,
+                        len: b.len(),
+                    });
+                }
+                st
             }
         }
 
@@ -24633,6 +24665,7 @@ mod pr11_sem_surf_tests {
                 cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
+                ops: Vec::new(),
             };
             assert_eq!(
                 node.classes.read_semsurf_value_mut(&rec_64, 0, &mut to),
@@ -24662,6 +24695,7 @@ mod pr11_sem_surf_tests {
                 cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
+                ops: Vec::new(),
             };
             assert_eq!(
                 node.classes
@@ -24704,6 +24738,7 @@ mod pr11_sem_surf_tests {
                 cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
+                ops: Vec::new(),
             };
             assert_eq!(
                 node.classes
@@ -24758,6 +24793,7 @@ mod pr11_sem_surf_tests {
                 cmpxchg_u64_override: None,
                 u64_reads: 0,
                 u32_reads: 0,
+                ops: Vec::new(),
             };
             assert_eq!(
                 node.classes
@@ -24790,6 +24826,7 @@ mod pr11_sem_surf_tests {
                 cmpxchg_u64_override: Some(status::BUSY_RETRY),
                 u64_reads: 0,
                 u32_reads: 0,
+                ops: Vec::new(),
             };
             assert_eq!(
                 node.classes
@@ -24821,13 +24858,50 @@ mod pr11_sem_surf_tests {
             node.classes.read_semsurf_value(&rec_split, 2, &os),
             Err(status::BUSY_RETRY)
         );
-        // Once the transient fault clears, retrying `write_semsurf_value` recovers
-        // `PendingRollback` first and then commits the signal cleanly.
-        assert_eq!(
-            node.classes
-                .write_semsurf_value(&rec_split, 2, 0x1_0000_0077, &mut os),
-            Ok(())
-        );
+        // Once the transient fault clears, retrying `write_semsurf_value` must first run the
+        // recovery CAS restoring `maxSubmitted` from `0x1_0000_0077` back to `10`, and only then
+        // advance `maxSubmitted` and commit the 32-bit payload.
+        {
+            let mut to = TypedOnlyOs {
+                inner: &mut os,
+                read_status_override: None,
+                fail_write_tok: None,
+                observe_max_on_fail: None,
+                observed_max_at_fail: None,
+                cmpxchg_u64_override: None,
+                u64_reads: 0,
+                u32_reads: 0,
+                ops: Vec::new(),
+            };
+            assert_eq!(
+                node.classes
+                    .write_semsurf_value(&rec_split, 2, 0x1_0000_0077, &mut to),
+                Ok(())
+            );
+            assert_eq!(
+                to.ops,
+                vec![
+                    RetryOp::CmpxchgU64 {
+                        tok: tok_max,
+                        off: slot2_off + SEMSURF_MAX_SUBMITTED_OFF,
+                        expected: 0x1_0000_0077,
+                        desired: 10,
+                        prev: 0x1_0000_0077,
+                    },
+                    RetryOp::Write {
+                        tok: tok_max,
+                        off: slot2_off + SEMSURF_MAX_SUBMITTED_OFF,
+                        len: 8,
+                    },
+                    RetryOp::Write {
+                        tok: tok_sem,
+                        off: slot2_off,
+                        len: 4,
+                    },
+                ],
+                "retry must restore maxSubmitted from 0x1_0000_0077 to 10 via CAS before writing the payload"
+            );
+        }
         assert_eq!(
             node.classes.read_semsurf_value_mut(&rec_split, 2, &mut os),
             Ok(0x1_0000_0077)
@@ -24858,6 +24932,7 @@ mod pr11_sem_surf_tests {
                 cmpxchg_u64_override: Some(status::NOT_SUPPORTED),
                 u64_reads: 0,
                 u32_reads: 0,
+                ops: Vec::new(),
             };
             assert_eq!(
                 node.classes
