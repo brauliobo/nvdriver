@@ -29,6 +29,7 @@ extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -336,6 +337,15 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 #endif
 
 #ifdef CONFIG_PM
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
+{
+    if (!pdev || !pdev->bus)
+        return 0;
+    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+           ((u32)pdev->bus->number << 8) |
+           (u32)PCI_SLOT(pdev->devfn);
+}
+
 /* Faithful 580.178.04 S3/S4 & RTD3 power-management lifecycle matching
  * nvidia/nv.c (nv_pmops_*, nvidia_suspend/resume, nvidia_transition_dynamic_power)
  * and nv-kernel.o_binary (rm_power_management @ 0x6ee4bd0,
@@ -366,14 +376,23 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
+    if (!lost) {
+        int stop_err, clean_err;
         /* Wait for worker retirement before disabling PCI / entering D3hot:
          * modeset suspend and USERD VMA revocation have already occurred, so
          * entering D3hot with a live worker is unsafe and mid-teardown cannot
          * be rolled back without first retiring the worker. */
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
+        stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id);
+        if (stop_err)
+            dev_warn(dev, "runtime worker teardown reported error during PM suspend (%d)\n",
+                     stop_err);
+        if (clean_err)
+            dev_warn(dev, "diagnostic session cleanup reported error during PM suspend (%d)\n",
+                     clean_err);
+    } else {
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -499,7 +518,14 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev));
+        if (stop_err)
+            dev_warn(dev, "runtime worker teardown reported error during runtime suspend (%d)\n",
+                     stop_err);
+        if (clean_err)
+            dev_warn(dev, "diagnostic session cleanup reported error during runtime suspend (%d)\n",
+                     clean_err);
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);

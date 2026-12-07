@@ -834,7 +834,7 @@ impl GspRpcEngine {
         wr_u32_le(tx_buf, 0x0c, 0);
         wr_u32_le(tx_buf, 0x10, params.len() as u32);
         copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
-        let (st, rx_len) = self.rpc_call_with_abi_staged(
+        let (rpc_st, rx_len) = self.rpc_call_with_abi_staged(
             host,
             cmdq,
             msgq,
@@ -845,12 +845,7 @@ impl GspRpcEngine {
             total,
             abi,
         )?;
-        if rx_len >= RM_CONTROL_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                let n = out_params.len().min(params.len());
-                copy_bytes_novec(&mut params[..n], &out_params[..n]);
-            }
-        }
+        let (st, _) = decode_rm_control_reply(rpc_st, &rx_buf[..rx_len], params);
         Ok(st)
     }
 
@@ -1029,6 +1024,11 @@ struct LiveGspSession {
     /// or SEC2 teardown fails to confirm Falcon quiescence and WPR2 clear.
     /// Forces fail-closed RPC rejection and DMA/slot retention.
     hs_unquiesced: bool,
+    /// `true` while PCI bus mastering was enabled for this session (or re-enabled during
+    /// fallback teardown) and a subsequent `nv_rs_pci_bus_master(pci, false)` has not yet
+    /// succeeded, allowing later teardowns to retry ONLY bus-master disable even while
+    /// `hs_unquiesced` keeps the slot and DMA permanently quarantined.
+    pci_bus_master_disable_pending: bool,
     booter_unload_params: Option<HsFalconExecParams>,
     has_static_info: bool,
     static_info: GspStaticInfo,
@@ -1088,6 +1088,7 @@ impl LiveGspSession {
             boot_sig_dma: None,
             dma_retained: false,
             hs_unquiesced: false,
+            pci_bus_master_disable_pending: false,
             booter_unload_params: None,
             has_static_info: false,
             static_info: GspStaticInfo::empty(),
@@ -1351,6 +1352,55 @@ impl LiveGspSession {
         }
     }
 
+    /// Executes the post-active-unload quiescence and PCI bus-master disable phase of teardown.
+    ///
+    /// - When `self.hs_unquiesced` is already latched, NEVER retries Falcon/Booter operations
+    ///   and NEVER authorizes DMA release (`quiesced` is always `false`). If PCI bus-master
+    ///   disable is still pending (or active SEC2 teardown just ran), retries ONLY
+    ///   `disable_bus_master()` + `drain_read()` and updates `pci_bus_master_disable_pending`.
+    /// - Otherwise, runs `run_fallback` when active SEC2 teardown was not attempted, then
+    ///   disables PCI bus mastering and updates `pci_bus_master_disable_pending`.
+    #[allow(clippy::too_many_arguments)]
+    fn teardown_quiesce_step(
+        &mut self,
+        has_pci: bool,
+        has_dma_resources: bool,
+        active_sec2_teardown_attempted: bool,
+        active_sec2_teardown_ok: bool,
+        run_fallback: impl FnOnce(&mut Self) -> bool,
+        disable_bus_master: impl FnOnce() -> i32,
+        drain_read: impl FnOnce() -> (i32, u32),
+    ) -> (bool, i32, i32) {
+        if self.hs_unquiesced {
+            if has_pci
+                && (active_sec2_teardown_attempted || self.pci_bus_master_disable_pending)
+            {
+                let bm = disable_bus_master();
+                self.pci_bus_master_disable_pending = bm != 0;
+                let (rd, _) = drain_read();
+                (false, bm, rd)
+            } else {
+                (false, -16, -16)
+            }
+        } else if has_pci {
+            let engines_ok = if active_sec2_teardown_attempted {
+                active_sec2_teardown_ok
+            } else {
+                run_fallback(self)
+            };
+            let bm = disable_bus_master();
+            self.pci_bus_master_disable_pending = bm != 0;
+            let (rd, drain_val) = drain_read();
+            (
+                engines_ok && !self.hs_unquiesced && bm == 0 && rd == 0 && drain_val != u32::MAX,
+                bm,
+                rd,
+            )
+        } else {
+            (!has_dma_resources && !self.sysmem_flush_programmed, 0, 0)
+        }
+    }
+
     #[inline(never)]
     fn teardown_inner(&mut self, notify_rmapi_node: bool) {
         let mut active_sec2_teardown_attempted = false;
@@ -1510,23 +1560,17 @@ impl LiveGspSession {
             || self.dma.is_some()
             || self.fw_radix3.is_some()
             || self.ucodes_radix3.is_some();
-        let (mut quiesced, bm_rc, rd_rc) = if self.hs_unquiesced {
-            if !self.pci.is_null() && active_sec2_teardown_attempted {
-                let bm = unsafe { nv_rs_pci_bus_master(self.pci, false) };
-                let mut drain_val = 0u32;
-                let rd = unsafe { nv_rs_pci_read32(self.pci, 0, &mut drain_val) };
-                (false, bm, rd)
-            } else {
-                (false, -16, -16)
-            }
-        } else if !self.pci.is_null() {
-            let engines_ok = if active_sec2_teardown_attempted {
-                active_sec2_teardown_ok
-            } else {
-                let pci = self.pci;
-                let unload_params = self.booter_unload_params;
+        let pci_raw = self.pci;
+        let (mut quiesced, bm_rc, rd_rc) = self.teardown_quiesce_step(
+            !pci_raw.is_null(),
+            has_dma_resources,
+            active_sec2_teardown_attempted,
+            active_sec2_teardown_ok,
+            |this| {
+                let pci = this.pci;
+                let unload_params = this.booter_unload_params;
                 let mut host = GspPciHost::new(pci);
-                let mut dma_opt = self.dma.as_mut();
+                let mut dma_opt = this.dma.as_mut();
                 let outcome = Self::run_fallback_engine_teardown(
                     &mut host,
                     unload_params.as_ref(),
@@ -1543,25 +1587,21 @@ impl LiveGspSession {
                     },
                 );
                 if outcome.hs_unquiesced {
-                    self.hs_unquiesced = true;
+                    this.hs_unquiesced = true;
                 }
                 if let Some((mb0, mb1)) = outcome.unload_log {
                     unsafe { gsp_log(pci, 91, mb0, mb1) };
                 }
                 unsafe { gsp_log(pci, 92, outcome.whi_log, 0) };
-                outcome.confirmed && !self.hs_unquiesced
-            };
-            let bm = unsafe { nv_rs_pci_bus_master(self.pci, false) };
-            let mut drain_val = 0u32;
-            let rd = unsafe { nv_rs_pci_read32(self.pci, 0, &mut drain_val) };
-            (
-                engines_ok && !self.hs_unquiesced && bm == 0 && rd == 0 && drain_val != u32::MAX,
-                bm,
-                rd,
-            )
-        } else {
-            (!has_dma_resources && !self.sysmem_flush_programmed, 0, 0)
-        };
+                outcome.confirmed && !this.hs_unquiesced
+            },
+            || unsafe { nv_rs_pci_bus_master(pci_raw, false) },
+            || {
+                let mut drain_val = 0u32;
+                let rd = unsafe { nv_rs_pci_read32(pci_raw, 0, &mut drain_val) };
+                (rd, drain_val)
+            },
+        );
 
         // Clear `REG_PFB_NISO_FLUSH_SYSMEM_ADDR{,_HI}` before releasing `sysmem_flush_dma`
         // so no freed IOVA remains live in hardware registers across a reprobe when bus
@@ -1647,6 +1687,7 @@ impl LiveGspSession {
             drop(self.fw_radix3.take());
             self.dma_retained = false;
             self.hs_unquiesced = false;
+            self.pci_bus_master_disable_pending = false;
             self.sysmem_flush_programmed = false;
             self.booter_unload_params = None;
         } else {
@@ -2098,11 +2139,17 @@ impl Ga10xFallbackClaim {
     }
 
     #[inline(never)]
-    fn finish(mut self, still_owned: bool) {
+    fn finish_with(mut self, has_slot: impl FnOnce(u32) -> bool) {
         self.armed = false;
         let _guard = GspSessionsGuard::acquire();
+        let still_owned = has_slot(self.gpu_id);
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         pool.finish_ga10x_fallback_claim(self.gpu_id, self.claim_gen, still_owned);
+    }
+
+    #[inline(never)]
+    fn finish(self) {
+        self.finish_with(crate::ga10x::has_slot_for);
     }
 }
 
@@ -2112,8 +2159,8 @@ impl Drop for Ga10xFallbackClaim {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            let still_owned = crate::ga10x::has_slot_for(self.gpu_id);
             let _guard = GspSessionsGuard::acquire();
+            let still_owned = crate::ga10x::has_slot_for(self.gpu_id);
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             pool.finish_ga10x_fallback_claim(self.gpu_id, self.claim_gen, still_owned);
         }
@@ -2145,7 +2192,7 @@ pub(crate) fn release_ga10x_ownership(gpu_id: u32) {
 fn run_ga10x_fallback(pci: *mut c_void, gpu_id: u32, level: u32) -> Result<(), i32> {
     let claim = Ga10xFallbackClaim::acquire(gpu_id)?;
     let res = crate::ga10x::open(pci, level, claim.claim_gen);
-    claim.finish(crate::ga10x::has_slot_for(gpu_id));
+    claim.finish();
     res
 }
 
@@ -2242,23 +2289,48 @@ impl Drop for GspSessionsGuard {
     }
 }
 
-#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[cfg(test)]
+static TEST_NODE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(all(not(test), not(nv_rs_edu_guest)), test))]
 struct NodeLockGuard;
 
-#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[cfg(any(all(not(test), not(nv_rs_edu_guest)), test))]
 impl NodeLockGuard {
     #[inline]
     fn acquire() -> Self {
-        unsafe { nv_rs_rmapi_node_lock() };
+        #[cfg(not(test))]
+        unsafe {
+            nv_rs_rmapi_node_lock();
+        }
+        #[cfg(test)]
+        {
+            while TEST_NODE_LOCK
+                .compare_exchange(
+                    false,
+                    true,
+                    core::sync::atomic::Ordering::Acquire,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+        }
         Self
     }
 }
 
-#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[cfg(any(all(not(test), not(nv_rs_edu_guest)), test))]
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe { nv_rs_rmapi_node_unlock() };
+        #[cfg(not(test))]
+        unsafe {
+            nv_rs_rmapi_node_unlock();
+        }
+        #[cfg(test)]
+        TEST_NODE_LOCK.store(false, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2429,6 +2501,25 @@ fn send_gsp_rm_control_in_ws(
     Ok((ctrl_st, rx_len))
 }
 
+/// Decodes an `RM_CONTROL` reply payload, promoting the embedded `RmControlHeader::status`
+/// when the enclosing RPC status is `NvStatus::OK` and copying output parameters back into
+/// `params`. Leaves non-OK RPC results unchanged.
+#[inline]
+fn decode_rm_control_reply(rpc_st: NvStatus, rx: &[u8], params: &mut [u8]) -> (NvStatus, usize) {
+    let mut st = rpc_st;
+    let mut copied = 0usize;
+    if rx.len() >= RM_CONTROL_HEADER_BYTES {
+        if let Ok((out_hdr, out_params)) = RmControlHeader::decode(rx) {
+            if st == NvStatus::OK {
+                st = NvStatus(out_hdr.status);
+            }
+            copied = out_params.len().min(params.len());
+            copy_bytes_novec(&mut params[..copied], &out_params[..copied]);
+        }
+    }
+    (st, copied)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sysmem_rm_control_staged(
@@ -2473,13 +2564,8 @@ fn sysmem_rm_control_staged(
     if host.unquiesced {
         session.latch_unquiesced();
     }
-    let (st, rx_len) = rpc_res?;
-    if rx_len >= RM_CONTROL_HEADER_BYTES {
-        if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&ws.rx_payload[..rx_len]) {
-            let n = out_params.len().min(params.len());
-            copy_bytes_novec(&mut params[..n], &out_params[..n]);
-        }
-    }
+    let (rpc_st, rx_len) = rpc_res?;
+    let (st, _) = decode_rm_control_reply(rpc_st, &ws.rx_payload[..rx_len], params);
     Ok(st)
 }
 
@@ -2528,14 +2614,12 @@ fn sysmem_rm_control_with_copyback(
     if host.unquiesced {
         session.latch_unquiesced();
     }
-    let (st, rx_len) = rpc_res?;
-    let mut copied_back = 0usize;
-    if st == NvStatus::OK && rx_len >= RM_CONTROL_HEADER_BYTES {
-        if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&ws.rx_payload[..rx_len]) {
-            copied_back = out_params.len().min(params.len());
-            copy_bytes_novec(&mut params[..copied_back], &out_params[..copied_back]);
-        }
-    }
+    let (rpc_st, rx_len) = rpc_res?;
+    let (st, copied_back) = if rpc_st == NvStatus::OK {
+        decode_rm_control_reply(rpc_st, &ws.rx_payload[..rx_len], params)
+    } else {
+        (rpc_st, 0)
+    };
     Ok((st, copied_back))
 }
 
@@ -3090,14 +3174,73 @@ fn is_legacy_gsp_gr_class(class: u32) -> bool {
 
 /// Sends `GSP_SUSPEND` / `UNLOADING_GUEST_DRIVER` and tears down the live (or DMA-retained)
 /// GSP-RM session for `gpu_id`. Caller holds `nv_rs_rmapi_node_lock`.
+///
+/// Returns `Ok(())` when every matching session for `gpu_id` shut down cleanly and released
+/// its slot, or `Err(-5)` (`-EIO`) if any session for `gpu_id` remains quarantined
+/// (`dma_retained || hs_unquiesced`).
 #[inline(never)]
-pub fn teardown_gsp_rm(gpu_id: u32) {
+pub fn teardown_gsp_rm_checked(gpu_id: u32) -> Result<(), i32> {
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let mut quarantined = false;
     for session in pool.sessions.iter_mut() {
-        if (session.active || session.dma_retained) && session.gpu_id == gpu_id {
+        if (session.active || session.dma_retained || session.hs_unquiesced)
+            && session.gpu_id == gpu_id
+        {
             session.teardown_inner(true);
+            if session.dma_retained || session.hs_unquiesced {
+                quarantined = true;
+            }
         }
+    }
+    if quarantined { Err(-5) } else { Ok(()) }
+}
+
+/// Sends `GSP_SUSPEND` / `UNLOADING_GUEST_DRIVER` and tears down the live (or DMA-retained)
+/// GSP-RM session for `gpu_id`. Caller holds `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub fn teardown_gsp_rm(gpu_id: u32) {
+    let _ = teardown_gsp_rm_checked(gpu_id);
+}
+
+/// Ends any remaining diagnostic GA10x or native GSP-RM session for `gpu_id` during
+/// system suspend or RTD3 runtime suspend, after `nv_rs_gpu_owner_runtime_stop` has
+/// already retired any runtime worker and before `pci_disable_device` / D3hot.
+///
+/// Returns `0` on clean cleanup (or when no diagnostic session remained active), or
+/// `-5` (`-EIO`) if a leftover session remains quarantined after teardown.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32) -> i32 {
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    {
+        let _node_guard = NodeLockGuard::acquire();
+        let ended_ga10x = crate::ga10x::end(gpu_id);
+        let ga10x_quarantined = if ended_ga10x {
+            crate::gsp_route::forget_gpu(gpu_id, None);
+            if !crate::ga10x::has_slot_for(gpu_id) {
+                release_ga10x_ownership(gpu_id);
+                false
+            } else {
+                true
+            }
+        } else {
+            if !crate::ga10x::has_slot_for(gpu_id) {
+                release_ga10x_ownership(gpu_id);
+            }
+            false
+        };
+        let native_res = teardown_gsp_rm_checked(gpu_id);
+        if ga10x_quarantined || native_res.is_err() {
+            -5
+        } else {
+            0
+        }
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        let _ = gpu_id;
+        0
     }
 }
 
@@ -3108,7 +3251,7 @@ pub fn teardown_all_gsp_sessions() {
     let _guard = GspSessionsGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
-        if session.active || session.dma_retained {
+        if session.active || session.dma_retained || session.hs_unquiesced {
             session.teardown_inner(true);
         }
     }
@@ -4406,34 +4549,36 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
     }
 }
 
+/// Publishes GSP session VRAM window, static info, and FB topology to `ControlNode`.
+///
+/// Caller MUST hold `NodeLockGuard` (`nv_rs_rmapi_node_lock`) followed by `GspSessionsGuard`
+/// (`nv_rs_rm_api_lock`) so no escape or GPU-nice latch can intervene between
+/// `verify_adoptable_active_session` and the `Node` write.
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 #[inline(never)]
-fn publish_gsp_session_facts(
+fn publish_gsp_session_facts_locked(
+    pool: &GspSessionPool,
     gpu_id: u32,
     usable_base: u64,
     client_end: u64,
     vram_total_bytes: u64,
     fb_topology: Option<nv_rs_core::rmapi::gpu::FbTopology>,
 ) {
-    unsafe {
-        nv_rs_rmapi_node_lock();
-        let snap = {
-            let _guard = GspSessionsGuard::acquire();
-            let pool = &*ptr::addr_of!(GSP_SESSIONS);
-            pool.sessions
-                .iter()
-                .find(|s| s.active && s.gpu_id == gpu_id)
-                .map(|s| {
-                    (
-                        s.has_static_info,
-                        s.static_info.gpu_uuid,
-                        s.static_info.gpu_name,
-                        s.static_info.gpu_short_name,
-                        s.static_info.chip_sub_rev,
-                    )
-                })
-        };
-        if let Some((has_static, uuid, name, short_name, sub_rev)) = snap {
+    let snap = pool
+        .sessions
+        .iter()
+        .find(|s| s.active && !s.hs_unquiesced && !s.dma_retained && s.gpu_id == gpu_id)
+        .map(|s| {
+            (
+                s.has_static_info,
+                s.static_info.gpu_uuid,
+                s.static_info.gpu_name,
+                s.static_info.gpu_short_name,
+                s.static_info.chip_sub_rev,
+            )
+        });
+    if let Some((has_static, uuid, name, short_name, sub_rev)) = snap {
+        unsafe {
             if usable_base
                 .checked_add(0x20_0000)
                 .is_some_and(|min_end| client_end > min_end)
@@ -4453,30 +4598,33 @@ fn publish_gsp_session_facts(
                 crate::rmapi_node::set_gpu_gsp_fb_topology_by_id(gpu_id, topo);
             }
         }
-        nv_rs_rmapi_node_unlock();
     }
 }
 
-/// Verifies under `GspSessionsGuard` that `gpu_id` still holds an active, quiesced native
-/// session immediately before publishing facts and again under the park guard immediately
-/// before entering `nv_rs_runtime_park`, skipping publish/park if the session became
-/// `hs_unquiesced` (`-EIO`) or inactive/gone (`-EBUSY`).
+/// Verifies under `NodeLockGuard` then `GspSessionsGuard` that `gpu_id` still holds an active,
+/// quiesced native session across both the check and `publish_locked` write to `Node`, and
+/// verifies again under `_park_guard` immediately before entering `nv_rs_runtime_park`,
+/// skipping publish/park if the session became `hs_unquiesced` (`-EIO`) or inactive/gone (`-EBUSY`).
 #[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
-fn run_verified_publish_and_park<FPub, FPark>(
+fn run_verified_publish_and_park_inner<FPub, FBetween, FPark>(
     gpu_id: u32,
-    publish: FPub,
+    publish_locked: FPub,
+    between_publish_and_park: FBetween,
     park_locked: FPark,
 ) -> Result<(), i32>
 where
-    FPub: FnOnce(),
+    FPub: FnOnce(&GspSessionPool),
+    FBetween: FnOnce(),
     FPark: FnOnce(),
 {
     {
+        let _node_guard = NodeLockGuard::acquire();
         let _check_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
         pool.verify_adoptable_active_session(gpu_id)?;
+        publish_locked(pool);
     }
-    publish();
+    between_publish_and_park();
     {
         let _park_guard = GspSessionsGuard::acquire();
         let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
@@ -4484,6 +4632,19 @@ where
         park_locked();
     }
     Ok(())
+}
+
+#[cfg(any(all(not(nv_rs_edu_guest), not(test)), test))]
+fn run_verified_publish_and_park<FPub, FPark>(
+    gpu_id: u32,
+    publish_locked: FPub,
+    park_locked: FPark,
+) -> Result<(), i32>
+where
+    FPub: FnOnce(&GspSessionPool),
+    FPark: FnOnce(),
+{
+    run_verified_publish_and_park_inner(gpu_id, publish_locked, || {}, park_locked)
 }
 
 /// Executes the Turing–Blackwell GSP-RM boot pipeline (R620 default with GA102/GA106
@@ -4558,8 +4719,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 {
                     run_verified_publish_and_park(
                         gpu_id,
-                        || {
-                            publish_gsp_session_facts(
+                        |pool| {
+                            publish_gsp_session_facts_locked(
+                                pool,
                                 gpu_id,
                                 usable_base,
                                 client_end,
@@ -4570,7 +4732,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                         || unsafe { nv_rs_runtime_park(pci) },
                     )?;
                     let _node_guard = NodeLockGuard::acquire();
-                    teardown_gsp_rm(gpu_id);
+                    teardown_gsp_rm_checked(gpu_id)?;
                 }
                 #[cfg(any(nv_rs_edu_guest, test))]
                 let _ = (usable_base, client_end, vram_total_bytes, fb_topology);
@@ -4702,6 +4864,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         boot_claim.disarm();
         session.gpu_id = gpu_id;
         session.pci = pci;
+        session.pci_bus_master_disable_pending = true;
         session.family = family;
         session.fw_family = fw_family;
         session.abi = resolved_abi;
@@ -4866,8 +5029,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             let is_runtime_worker = unsafe { nv_rs_is_runtime_kthread() };
             run_verified_publish_and_park(
                 gpu_id,
-                || {
-                    publish_gsp_session_facts(
+                |pool| {
+                    publish_gsp_session_facts_locked(
+                        pool,
                         gpu_id,
                         usable_base,
                         client_end,
@@ -4880,10 +5044,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             // Only the dedicated runtime kthread tears down the session on stop-request exit;
             // a direct diagnostic VFS open returns immediately from `nv_rs_runtime_park` and
             // leaves the session alive. Always take `NodeLockGuard` before `GspSessionsGuard`
-            // (inside `teardown_gsp_rm`), preserving the DMA-retaining teardown path.
+            // (inside `teardown_gsp_rm_checked`), preserving the DMA-retaining teardown path
+            // and propagating `-EIO` if teardown leaves the slot quarantined.
             if is_runtime_worker {
                 let _node_guard = NodeLockGuard::acquire();
-                teardown_gsp_rm(gpu_id);
+                teardown_gsp_rm_checked(gpu_id)?;
             }
         }
         #[cfg(any(nv_rs_edu_guest, test))]
@@ -6853,7 +7018,7 @@ mod tests {
             assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
             assert_eq!(Ga10xFallbackClaim::acquire(GPU_A).err(), Some(-16));
             // Clean failure (no live/quarantined GA10x slot) releases the reservation.
-            fb.finish(false);
+            fb.finish();
         }
 
         // Active native session rejects concurrent boot claim and GA10x fallback without tearing
@@ -7229,10 +7394,10 @@ mod tests {
             );
         }
 
-        // 2. Completing diagnostic open (`claim1.finish(true)`) hands off live `owned = true,
-        //    booting = false`. Native boot remains rejected with -EBUSY, while a subsequent
-        //    GA10x worker adoption routes cleanly via `RouteToGa10x`.
-        claim1.finish(true);
+        // 2. Completing diagnostic open (`claim1.finish_with(|_| true)`) hands off live
+        //    `owned = true, booting = false`. Native boot remains rejected with -EBUSY, while
+        //    a subsequent GA10x worker adoption routes cleanly via `RouteToGa10x`.
+        claim1.finish_with(|_| true);
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
         {
             let _guard = GspSessionsGuard::acquire();
@@ -7268,7 +7433,7 @@ mod tests {
         on_ga10x_boot_complete(GPU_A, gen2);
 
         // 4. `ga10x::end` releasing ownership frees the record so a later native boot succeeds, and
-        //    a stale `claim2.finish(false)` after re-claim does NOT clobber the new native slot.
+        //    a stale `claim2.finish_with(|_| false)` after re-claim does NOT clobber the new native slot.
         release_ga10x_ownership(GPU_A);
         {
             let _guard = GspSessionsGuard::acquire();
@@ -7277,15 +7442,15 @@ mod tests {
         }
         let native_claim =
             BootSlotClaim::acquire(GPU_A).expect("native boot succeeds after ga10x teardown");
-        claim2.finish(false);
+        claim2.finish_with(|_| false);
         // Native claim must still be intact (ABA-safe claim generation).
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
         drop(native_claim);
 
-        // 5. Quarantined GA10x failure (`finish(true)`) keeps `owned` set so native boot
+        // 5. Quarantined GA10x failure (`finish_with(|_| true)`) keeps `owned` set so native boot
         //    cannot touch a GPU that `ga10x` quarantined.
         let claim3 = Ga10xFallbackClaim::acquire(GPU_A).expect("fresh GA10x fallback");
-        claim3.finish(true);
+        claim3.finish_with(|_| true);
         assert_eq!(BootSlotClaim::acquire(GPU_A).err(), Some(-16));
         release_ga10x_ownership(GPU_A);
 
@@ -7295,7 +7460,7 @@ mod tests {
         test_set_session(0, GPU_A, false, true);
         let claim4 = Ga10xFallbackClaim::acquire(GPU_A)
             .expect("transiently retained native slot clears on retry");
-        claim4.finish(false);
+        claim4.finish_with(|_| false);
 
         {
             let _guard = GspSessionsGuard::acquire();
@@ -7332,7 +7497,7 @@ mod tests {
         // Cross-backend single-GPU exclusion still holds in both directions.
         assert_eq!(Ga10xFallbackClaim::acquire(0x0020_0000).err(), Some(-16));
         assert_eq!(BootSlotClaim::acquire(GPU_9TH).err(), Some(-16));
-        claim9.finish(false);
+        claim9.finish_with(|_| false);
 
         test_clear_sessions();
     }
@@ -7343,20 +7508,32 @@ mod tests {
         test_clear_sessions();
         const GPU_A: u32 = 0x0021_0000;
 
-        // 1. Active & quiesced session: both publish and park run cleanly.
+        // 1. Active & quiesced session: both publish and park run cleanly, holding
+        //    `NodeLockGuard` + `GspSessionsGuard` across check + publish and only
+        //    `GspSessionsGuard` across park.
         test_set_session(0, GPU_A, true, false);
         let mut published = false;
         let mut parked = false;
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
-                || published = true,
-                || parked = true,
+                |_| {
+                    assert!(TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
+                    assert!(TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
+                    published = true;
+                },
+                || {
+                    assert!(!TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
+                    assert!(TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
+                    parked = true;
+                },
             ),
             Ok(())
         );
         assert!(published);
         assert!(parked);
+        assert!(!TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
+        assert!(!TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
 
         // 2. Session latches `hs_unquiesced` BEFORE publish -> Err(-5), neither runs.
         {
@@ -7369,24 +7546,32 @@ mod tests {
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
-                || published = true,
+                |_| published = true,
                 || parked = true,
             ),
             Err(-5)
         );
         assert!(!published);
         assert!(!parked);
+        assert!(!TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
+        assert!(!TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
 
         // 3. Session latches `hs_unquiesced` in the window BETWEEN publish and park ->
-        //    publish ran, park is skipped, returns Err(-5).
+        //    publish ran under both locks, park is skipped, returns Err(-5).
         test_set_session(0, GPU_A, true, false);
         published = false;
         parked = false;
         assert_eq!(
-            run_verified_publish_and_park(
+            run_verified_publish_and_park_inner(
                 GPU_A,
-                || {
+                |_| {
+                    assert!(TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
+                    assert!(TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
                     published = true;
+                },
+                || {
+                    assert!(!TEST_NODE_LOCK.load(core::sync::atomic::Ordering::Acquire));
+                    assert!(!TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
                     let _guard = GspSessionsGuard::acquire();
                     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
                     pool.sessions[0].hs_unquiesced = true;
@@ -7404,10 +7589,10 @@ mod tests {
         published = false;
         parked = false;
         assert_eq!(
-            run_verified_publish_and_park(
+            run_verified_publish_and_park_inner(
                 GPU_A,
+                |_| published = true,
                 || {
-                    published = true;
                     let _guard = GspSessionsGuard::acquire();
                     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
                     pool.sessions[0].active = false;
@@ -7426,7 +7611,7 @@ mod tests {
         assert_eq!(
             run_verified_publish_and_park(
                 GPU_A,
-                || published = true,
+                |_| published = true,
                 || parked = true,
             ),
             Err(-16)
@@ -7755,6 +7940,264 @@ mod tests {
             pool.sessions[0].workspace = ptr::null_mut();
             pool.sessions[0].pci = ptr::null_mut();
         }
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn fallback_quarantine_retries_only_pci_bus_master_disable_while_retaining_dma() {
+        let mut session = LiveGspSession::empty();
+        session.gpu_id = 0x0022_0000;
+        session.dma_retained = true;
+
+        let mut fallback_calls = 0usize;
+        let mut disable_calls = 0usize;
+        let mut drain_calls = 0usize;
+
+        // 1. Initial fallback teardown latches `hs_unquiesced` and PCI bus-master disable fails:
+        //    `pci_bus_master_disable_pending` becomes true, quiescence is denied.
+        let (quiesced, bm_rc, rd_rc) = session.teardown_quiesce_step(
+            true,
+            true,
+            false,
+            false,
+            |this| {
+                fallback_calls += 1;
+                this.hs_unquiesced = true;
+                false
+            },
+            || {
+                disable_calls += 1;
+                -5
+            },
+            || {
+                drain_calls += 1;
+                (0, 0x10de)
+            },
+        );
+        assert!(!quiesced);
+        assert_eq!(bm_rc, -5);
+        assert_eq!(rd_rc, 0);
+        assert!(session.hs_unquiesced);
+        assert!(session.dma_retained);
+        assert!(session.pci_bus_master_disable_pending);
+        assert_eq!((fallback_calls, disable_calls, drain_calls), (1, 1, 1));
+
+        // 2. Later teardown retry while `hs_unquiesced` is latched and disable still fails:
+        //    ONLY retries bus-master disable (+ drain read), NEVER retries Falcon/Booter fallback.
+        let (quiesced, bm_rc, rd_rc) = session.teardown_quiesce_step(
+            true,
+            true,
+            false,
+            false,
+            |_| {
+                fallback_calls += 1;
+                true
+            },
+            || {
+                disable_calls += 1;
+                -5
+            },
+            || {
+                drain_calls += 1;
+                (0, 0x10de)
+            },
+        );
+        assert!(!quiesced);
+        assert_eq!(bm_rc, -5);
+        assert_eq!(rd_rc, 0);
+        assert!(session.hs_unquiesced);
+        assert!(session.dma_retained);
+        assert!(session.pci_bus_master_disable_pending);
+        assert_eq!((fallback_calls, disable_calls, drain_calls), (1, 2, 2));
+
+        // 3. Subsequent retry where PCI bus-master disable succeeds: clears
+        //    `pci_bus_master_disable_pending`, NEVER retries fallback, and STILL keeps
+        //    `quiesced == false` / `hs_unquiesced == true` / `dma_retained == true`.
+        let (quiesced, bm_rc, rd_rc) = session.teardown_quiesce_step(
+            true,
+            true,
+            false,
+            false,
+            |_| {
+                fallback_calls += 1;
+                true
+            },
+            || {
+                disable_calls += 1;
+                0
+            },
+            || {
+                drain_calls += 1;
+                (0, 0x10de)
+            },
+        );
+        assert!(!quiesced);
+        assert_eq!(bm_rc, 0);
+        assert_eq!(rd_rc, 0);
+        assert!(session.hs_unquiesced);
+        assert!(session.dma_retained);
+        assert!(!session.pci_bus_master_disable_pending);
+        assert_eq!((fallback_calls, disable_calls, drain_calls), (1, 3, 3));
+
+        // 4. Once bus-master disable succeeded, further teardowns touch neither Falcon nor PCI.
+        let (quiesced, bm_rc, rd_rc) = session.teardown_quiesce_step(
+            true,
+            true,
+            false,
+            false,
+            |_| {
+                fallback_calls += 1;
+                true
+            },
+            || {
+                disable_calls += 1;
+                0
+            },
+            || {
+                drain_calls += 1;
+                (0, 0x10de)
+            },
+        );
+        assert!(!quiesced);
+        assert_eq!((bm_rc, rd_rc), (-16, -16));
+        assert_eq!((fallback_calls, disable_calls, drain_calls), (1, 3, 3));
+    }
+
+    #[test]
+    fn sysmem_rm_control_staged_promotes_embedded_status_and_preserves_rpc_error() {
+        let mut rx = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        wr_u32_le(&mut rx, 0x00, 0xc1d0_0001);
+        wr_u32_le(&mut rx, 0x04, 0x5000_0001);
+        wr_u32_le(&mut rx, 0x08, 0xa06c_0107);
+        wr_u32_le(&mut rx, 0x0c, NvStatus::NOT_SUPPORTED.0);
+        wr_u32_le(&mut rx, 0x10, 4);
+        wr_u32_le(&mut rx, RM_CONTROL_HEADER_BYTES, 0x1234_5678);
+
+        // 1. RPC status OK + non-zero embedded header status -> promotes embedded status
+        //    and copies reply parameters back.
+        let mut params = [0u8; 4];
+        let (st, copied) = decode_rm_control_reply(NvStatus::OK, &rx, &mut params);
+        assert_eq!(st, NvStatus::NOT_SUPPORTED);
+        assert_eq!(copied, 4);
+        assert_eq!(u32::from_le_bytes(params), 0x1234_5678);
+
+        // 2. Non-OK RPC status + zero embedded header status -> preserves non-OK RPC status
+        //    and still preserves parameter copyback.
+        wr_u32_le(&mut rx, 0x0c, NvStatus::OK.0);
+        wr_u32_le(&mut rx, RM_CONTROL_HEADER_BYTES, 0xdead_beef);
+        let mut params2 = [0u8; 4];
+        let (st2, copied2) = decode_rm_control_reply(NvStatus(0x65), &rx, &mut params2);
+        assert_eq!(st2, NvStatus(0x65));
+        assert_eq!(copied2, 4);
+        assert_eq!(u32::from_le_bytes(params2), 0xdead_beef);
+
+        // 3. RPC status OK + zero embedded header status -> OK.
+        let mut params3 = [0u8; 4];
+        let (st3, copied3) = decode_rm_control_reply(NvStatus::OK, &rx, &mut params3);
+        assert_eq!(st3, NvStatus::OK);
+        assert_eq!(copied3, 4);
+        assert_eq!(u32::from_le_bytes(params3), 0xdead_beef);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ga10x_fallback_claim_finish_samples_slot_under_sessions_guard() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0023_0000;
+
+        // Seed an owned GA10x record and re-enter via a diagnostic claim (`booting = true`).
+        let claim1 = Ga10xFallbackClaim::acquire(GPU_A).expect("initial GA10x claim");
+        claim1.finish_with(|_| true);
+
+        let claim2 = Ga10xFallbackClaim::acquire(GPU_A).expect("diagnostic re-entry claim");
+        // While `claim2` is booting, `release_ga10x_ownership` skips the record.
+        release_ga10x_ownership(GPU_A);
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            let rec = pool
+                .ga10x_record_for(GPU_A)
+                .expect("record still held while booting");
+            assert!(rec.booting);
+            assert!(rec.owned);
+        }
+
+        // `finish_with` MUST sample `has_slot` while `GspSessionsGuard` is held; when the slot
+        // disappeared before `finish`, it clears the record instead of committing stale `owned`.
+        let mut sampled_under_lock = false;
+        claim2.finish_with(|id| {
+            assert_eq!(id, GPU_A);
+            sampled_under_lock =
+                TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire);
+            false
+        });
+        assert!(sampled_under_lock);
+        assert!(!TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert!(pool.ga10x_record_for(GPU_A).is_none());
+        }
+        // Native boot is immediately unblocked because no stale GA10x ownership record remains.
+        let native = BootSlotClaim::acquire(GPU_A).expect("native boot unblocked");
+        drop(native);
+
+        // Armed `Drop` path also samples `has_slot_for` under `GspSessionsGuard` and clears
+        // when no live GA10x slot exists.
+        {
+            let _armed_drop = Ga10xFallbackClaim::acquire(GPU_A).expect("claim for drop test");
+        }
+        assert!(!TEST_GSP_SESSIONS_LOCK.load(core::sync::atomic::Ordering::Acquire));
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+            assert!(pool.ga10x_record_for(GPU_A).is_none());
+        }
+        test_clear_sessions();
+    }
+
+    #[test]
+    fn teardown_gsp_rm_checked_distinguishes_clean_and_quarantined_outcomes() {
+        let _serial = TEST_SESSIONS_SERIAL.lock().unwrap();
+        test_clear_sessions();
+        const GPU_A: u32 = 0x0024_0000;
+
+        // 1. No slot -> Ok(()).
+        assert_eq!(teardown_gsp_rm_checked(GPU_A), Ok(()));
+
+        // 2. Clean teardown (null pci, no DMA, !hs_unquiesced) -> Ok(()) and slot freed.
+        test_set_session(0, GPU_A, true, false);
+        assert_eq!(teardown_gsp_rm_checked(GPU_A), Ok(()));
+        assert!(!has_session_for(GPU_A));
+        assert!(!gpu_has_dma_retained(GPU_A));
+
+        // 3. Transient DMA retention (`sysmem_flush_programmed` with null pci) -> Err(-5).
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.gpu_id = GPU_A;
+            s.active = true;
+            s.sysmem_flush_programmed = true;
+        }
+        assert_eq!(teardown_gsp_rm_checked(GPU_A), Err(-5));
+        assert!(gpu_has_dma_retained(GPU_A));
+
+        // 4. Permanently quarantined `hs_unquiesced` session -> Err(-5) and stays quarantined.
+        {
+            let _guard = GspSessionsGuard::acquire();
+            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let s = &mut pool.sessions[0];
+            *s = LiveGspSession::empty();
+            s.gpu_id = GPU_A;
+            s.hs_unquiesced = true;
+            s.dma_retained = true;
+        }
+        assert_eq!(teardown_gsp_rm_checked(GPU_A), Err(-5));
+        assert!(gpu_has_dma_retained(GPU_A));
+
         test_clear_sessions();
     }
 }

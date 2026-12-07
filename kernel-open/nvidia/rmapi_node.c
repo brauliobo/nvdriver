@@ -6583,8 +6583,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+    if (owner) {
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        if (stop_err && dev)
+            dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
+                     stop_err);
+    }
     if (dev) {
         nv_rs_rmapi_allocs_unmap_dev(dev);
         nv_rs_uvm_unmap_gpu_dev(dev);

@@ -1901,10 +1901,11 @@ fn end_generation(gpu_id: u32, slot_gen: u64) -> bool {
     end_inner(gpu_id, Some(slot_gen))
 }
 
-/// Forced device removal (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
+/// Forced device removal / PM suspend cleanup (under the RM API node's lock): GSP-RM unloads,
+/// all state goes. Returns `true` if an `ACTIVE` slot was ended for `gpu_id`.
 #[inline(never)]
-pub(crate) fn end(gpu_id: u32) {
-    let _ = end_inner(gpu_id, None);
+pub(crate) fn end(gpu_id: u32) -> bool {
+    end_inner(gpu_id, None)
 }
 
 /// Every GA10x GPU ends (module unload).
