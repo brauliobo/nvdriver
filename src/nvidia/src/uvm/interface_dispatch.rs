@@ -208,6 +208,12 @@ struct DeviceSlot {
     prefetch_faults_enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmPageDirectoryRoot {
+    pub phys: u64,
+    pub vidmem: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct AddressSpaceSlot {
@@ -216,14 +222,45 @@ struct AddressSpaceSlot {
     va_base: u64,
     va_size: u64,
     ats_enabled: bool,
-    page_dir_phys: Option<u64>,
+    page_dir: Option<UvmPageDirectoryRoot>,
     page_dir_entries: u32,
-    page_dir_vidmem: bool,
     page_dir_pasid: u32,
-    hw_pde3: u64,
+    default_hw_pde3: u64,
+    last_vidmem_pde3: u64,
     hw_pde0: u64,
     user_client: u32,
     user_va_space: u32,
+}
+
+impl AddressSpaceSlot {
+    fn default_root(&self) -> UvmPageDirectoryRoot {
+        UvmPageDirectoryRoot {
+            phys: self.default_hw_pde3,
+            vidmem: true,
+        }
+    }
+
+    fn active_root(&self) -> UvmPageDirectoryRoot {
+        self.page_dir.unwrap_or_else(|| self.default_root())
+    }
+
+    fn active_vidmem_pde3(&self) -> u64 {
+        let root = self.active_root();
+        if root.vidmem {
+            root.phys
+        } else {
+            0
+        }
+    }
+
+    fn vidmem_recovery_pde3(&self) -> u64 {
+        let root = self.active_root();
+        if root.vidmem {
+            root.phys
+        } else {
+            self.last_vidmem_pde3
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -822,11 +859,11 @@ impl UvmInterfaceRegistry {
                     va_base,
                     va_size,
                     ats_enabled: enable_ats,
-                    page_dir_phys: None,
+                    page_dir: None,
                     page_dir_entries: 0,
-                    page_dir_vidmem: false,
                     page_dir_pasid: 0,
-                    hw_pde3: 0,
+                    default_hw_pde3: 0,
+                    last_vidmem_pde3: 0,
                     hw_pde0: 0,
                     user_client: 0,
                     user_va_space: 0,
@@ -903,9 +940,12 @@ impl UvmInterfaceRegistry {
         }
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
-                slot.page_dir_phys = Some(phys_address);
+                slot.last_vidmem_pde3 = slot.vidmem_recovery_pde3();
+                slot.page_dir = Some(UvmPageDirectoryRoot {
+                    phys: phys_address,
+                    vidmem: vidmem_aperture,
+                });
                 slot.page_dir_entries = num_entries;
-                slot.page_dir_vidmem = vidmem_aperture;
                 slot.page_dir_pasid = pasid;
                 return Ok(phys_address);
             }
@@ -917,9 +957,9 @@ impl UvmInterfaceRegistry {
     pub fn unset_page_directory(&mut self, va_space: u64) -> NvStatus {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
-                slot.page_dir_phys = None;
+                slot.page_dir = None;
+                slot.last_vidmem_pde3 = 0;
                 slot.page_dir_entries = 0;
-                slot.page_dir_vidmem = false;
                 slot.page_dir_pasid = 0;
                 return NvStatus::OK;
             }
@@ -1484,11 +1524,7 @@ impl UvmInterfaceRegistry {
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {
-        let s = self
-            .address_spaces
-            .iter()
-            .flatten()
-            .find(|s| s.handle == va_space)?;
+        let s = self.address_space_slot(va_space)?;
         if s.user_client != 0 && s.user_va_space != 0 {
             Some((s.user_client, s.user_va_space))
         } else {
@@ -1832,22 +1868,42 @@ impl UvmInterfaceRegistry {
     pub fn set_vas_hw_pdb(&mut self, va_space: u64, pde3: u64, pde0: u64) {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
-                slot.hw_pde3 = pde3;
+                slot.default_hw_pde3 = pde3;
                 slot.hw_pde0 = pde0;
                 return;
             }
         }
     }
 
-    /// Returns `(gpu_id, bar0_vaddr, hw_pde3, hw_pde0)` for a UVM VA space.
-    pub fn vas_hw_info(&self, va_space: u64) -> Option<(u32, usize, u64, u64)> {
-        let vas = self
-            .address_spaces
+    fn address_space_slot(&self, va_space: u64) -> Option<&AddressSpaceSlot> {
+        self.address_spaces
             .iter()
             .flatten()
-            .find(|s| s.handle == va_space)?;
+            .find(|s| s.handle == va_space)
+    }
+
+    /// Returns the GPU ID, default vidmem root, and currently installed root.
+    pub fn vas_hw_roots(
+        &self,
+        va_space: u64,
+    ) -> Option<(u32, UvmPageDirectoryRoot, UvmPageDirectoryRoot)> {
+        let vas = self.address_space_slot(va_space)?;
+        let (gpu_id, _) = self.device_hw_ids(vas.device_handle)?;
+        Some((gpu_id, vas.default_root(), vas.active_root()))
+    }
+
+    /// Returns the last vidmem root for pending PRAMIN page-table cleanup.
+    pub fn vas_hw_recovery(&self, va_space: u64) -> Option<(u32, u64)> {
+        let vas = self.address_space_slot(va_space)?;
+        let (gpu_id, _) = self.device_hw_ids(vas.device_handle)?;
+        Some((gpu_id, vas.vidmem_recovery_pde3()))
+    }
+
+    /// Returns `(gpu_id, bar0_vaddr, active_vidmem_pde3, hw_pde0)` for PRAMIN callers.
+    pub fn vas_hw_info(&self, va_space: u64) -> Option<(u32, usize, u64, u64)> {
+        let vas = self.address_space_slot(va_space)?;
         let (gpu_id, bar0) = self.device_hw_ids(vas.device_handle)?;
-        Some((gpu_id, bar0, vas.hw_pde3, vas.hw_pde0))
+        Some((gpu_id, bar0, vas.active_vidmem_pde3(), vas.hw_pde0))
     }
 
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
@@ -2033,7 +2089,7 @@ impl UvmInterfaceRegistry {
         for vas in self.address_spaces.iter().flatten() {
             if vas.device_handle == device && n < out.len() {
                 if let Some((gpu_id, _)) = self.device_hw_ids(vas.device_handle) {
-                    out[n] = (gpu_id, vas.handle, vas.hw_pde3);
+                    out[n] = (gpu_id, vas.handle, vas.vidmem_recovery_pde3());
                     n += 1;
                 }
             }
@@ -2052,22 +2108,12 @@ impl UvmInterfaceRegistry {
                 .any(|d| d.handle == vas.device_handle && d.session_handle == session);
             if in_session && n < out.len() {
                 if let Some((gpu_id, _)) = self.device_hw_ids(vas.device_handle) {
-                    out[n] = (gpu_id, vas.handle, vas.hw_pde3);
+                    out[n] = (gpu_id, vas.handle, vas.vidmem_recovery_pde3());
                     n += 1;
                 }
             }
         }
         n
-    }
-
-    /// Updates only `hw_pde3` on a VA space after `nvUvmInterfaceSetPageDirectory`.
-    pub fn set_vas_hw_pde3(&mut self, va_space: u64, new_pde3: u64) {
-        for slot in self.address_spaces.iter_mut().flatten() {
-            if slot.handle == va_space {
-                slot.hw_pde3 = new_pde3;
-                return;
-            }
-        }
     }
 
     /// `nvUvmInterfaceDestroyFaultInfo` (`nv_uvm_interface.c:956-968`).
@@ -2661,6 +2707,59 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn active_page_directory_follows_aperture_and_unset_restores_default() {
+        const GPU_ID: u32 = 1;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x42; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = GPU_ID;
+        reg.add_probed_gpu(desc).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+        let default = UvmPageDirectoryRoot {
+            phys: 0x1000,
+            vidmem: true,
+        };
+        let sysmem = UvmPageDirectoryRoot {
+            phys: 0x2000,
+            vidmem: false,
+        };
+        let vidmem = UvmPageDirectoryRoot {
+            phys: 0x3000,
+            vidmem: true,
+        };
+        reg.set_vas_hw_pdb(vas, default.phys, 0x4000);
+        assert_eq!(reg.vas_hw_roots(vas), Some((GPU_ID, default, default)));
+
+        assert_eq!(
+            reg.set_page_directory(vas, sysmem.phys, 512, sysmem.vidmem, 0),
+            Ok(sysmem.phys)
+        );
+        assert_eq!(reg.vas_hw_roots(vas), Some((GPU_ID, default, sysmem)));
+        assert_eq!(reg.vas_hw_info(vas), Some((GPU_ID, 0, 0, 0x4000)));
+        assert_eq!(
+            reg.set_page_directory(vas, vidmem.phys, 0, vidmem.vidmem, 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(reg.vas_hw_roots(vas), Some((GPU_ID, default, sysmem)));
+
+        assert_eq!(
+            reg.set_page_directory(vas, vidmem.phys, 512, vidmem.vidmem, 0),
+            Ok(vidmem.phys)
+        );
+        assert_eq!(reg.vas_hw_roots(vas), Some((GPU_ID, default, vidmem)));
+        assert_eq!(reg.vas_hw_info(vas), Some((GPU_ID, 0, vidmem.phys, 0x4000)));
+        assert_eq!(
+            reg.set_page_directory(vas, sysmem.phys, 512, sysmem.vidmem, 0),
+            Ok(sysmem.phys)
+        );
+        assert_eq!(reg.vas_hw_recovery(vas), Some((GPU_ID, vidmem.phys)));
+        assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
+        assert_eq!(reg.vas_hw_roots(vas), Some((GPU_ID, default, default)));
+    }
 
     #[test]
     fn uvm_interface_lifecycle_and_gv100_queries() {

@@ -2563,17 +2563,14 @@ impl Drop for RmapiNodeLockGuard {
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
     va_space: u64,
-    old_pde3: u64,
-    new_pde3: u64,
-    vidmem: bool,
+    old: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
+    new: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
     channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => {
-                eng.uvm_set_page_directory(va_space, old_pde3, new_pde3, vidmem, channel_insts)
-            }
+            Some(eng) => eng.uvm_set_page_directory(va_space, old, new, channel_insts),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -2583,9 +2580,8 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     _gpu_id: u32,
     _va_space: u64,
-    _old_pde3: u64,
-    _new_pde3: u64,
-    _vidmem: bool,
+    _old: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
+    _new: nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot,
     _channel_insts: &[u64],
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
