@@ -12,6 +12,7 @@
 #include <linux/overflow.h>
 #include <linux/slab.h>
 #include "pci_adapter.h"
+#include "gpu_owner.h"
 #endif
 #include "dma_adapter.h"
 #define NV_RS_DMA_SLOTS 64
@@ -37,6 +38,7 @@ struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
     bool pci_abandoned;
+    u64 pci_dsn;
     struct mutex lock;
     u64 mask;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
@@ -97,6 +99,7 @@ static int context_init(struct device *dev, struct nv_rs_pci *pci, unsigned int 
         goto fail;
     }
     ctx->device = dev;
+    ctx->pci_dsn = pci ? nv_rs_pci_dsn(pci) : 0;
     ctx->pci = pci;
     mutex_init(&ctx->lock);
     ctx->mask = mask;
@@ -147,12 +150,15 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     return 0;
 }
 static int context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed,
-                               struct device *reset_device)
+                               struct nv_rs_pci *reset_pci)
 {
     unsigned int i, count = 0;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
-    if (reset_device ? ctx->device != reset_device : ctx->pci_abandoned) {
+    if (reset_pci ?
+        ctx->device != nv_rs_pci_device(reset_pci) &&
+        !(ctx->pci_abandoned && ctx->pci_dsn && ctx->pci_dsn == nv_rs_pci_dsn(reset_pci)) :
+        ctx->pci_abandoned) {
         mutex_unlock(&ctx->lock);
         return -ENODEV;
     }
@@ -175,7 +181,7 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
 int nv_rs_dma_context_retire_after_reset(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)
 {
     if (!pci) return -ENODEV;
-    return context_force_close(ctx, NULL, nv_rs_pci_device(pci));
+    return context_force_close(ctx, NULL, pci);
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 {

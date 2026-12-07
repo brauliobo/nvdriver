@@ -127,6 +127,7 @@ static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar
 #endif
 struct nv_rs_pci {
     struct pci_dev *pdev;
+    u64 instance_id;
     void __iomem *bar0;
     resource_size_t length;
     void __iomem *bar2;
@@ -161,6 +162,13 @@ static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
  * registry on the old lease requires no allocation on the failure path. */
 static DEFINE_MUTEX(retained_lock);
 static struct nv_rs_pci *retained_pci;
+static DEFINE_MUTEX(instance_lock);
+static u64 last_instance_id;
+
+u64 nv_rs_pci_instance_id(struct nv_rs_pci *p)
+{
+    return p->instance_id;
+}
 
 static void nv_rs_pci_release(struct kref *ref)
 {
@@ -688,6 +696,14 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #endif
     p = kzalloc(sizeof(*p), GFP_KERNEL);
     if (!p) return -ENOMEM;
+    mutex_lock(&instance_lock);
+    if (last_instance_id != ~(u64)0)
+        p->instance_id = ++last_instance_id;
+    mutex_unlock(&instance_lock);
+    if (!p->instance_id) {
+        kfree(p);
+        return -EOVERFLOW;
+    }
     p->pdev = pci_dev_get(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;

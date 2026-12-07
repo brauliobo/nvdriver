@@ -2204,7 +2204,8 @@ struct GspSessionPool {
     quarantine: [QuarantinedGspDma; MAX_GSP_QUARANTINE],
     /// Fail-closed overflow latch if all [`MAX_GSP_QUARANTINE`] slots are ever exhausted.
     teardown_overflow: bool,
-    in_flight_boots: usize,
+    in_flight_boots: [Option<(u32, u64)>; MAX_GSP_QUARANTINE],
+    reset_gen: u64,
 }
 
 impl GspSessionPool {
@@ -2213,7 +2214,8 @@ impl GspSessionPool {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
             quarantine: [const { QuarantinedGspDma::empty() }; MAX_GSP_QUARANTINE],
             teardown_overflow: false,
-            in_flight_boots: 0,
+            in_flight_boots: [None; MAX_GSP_QUARANTINE],
+            reset_gen: 0,
         }
     }
 
@@ -2324,15 +2326,30 @@ impl GspSessionPool {
         }
         let used_q = self.quarantine.iter().filter(|q| q.occupied).count();
         let active_s = self.sessions.iter().filter(|s| s.active).count();
-        used_q + active_s + self.in_flight_boots < MAX_GSP_QUARANTINE
+        let booting = self.in_flight_boots.iter().flatten().count();
+        used_q + active_s + booting < MAX_GSP_QUARANTINE
     }
 
-    fn reserve_boot(&mut self) -> Result<(), i32> {
-        if !self.can_admit_boot() {
+    fn reserve_boot(&mut self, gpu_id: u32) -> Result<BootReservation, i32> {
+        if !self.can_admit_boot()
+            || self
+                .in_flight_boots
+                .iter()
+                .flatten()
+                .any(|&(id, _)| id == gpu_id)
+        {
             return Err(-16);
         }
-        self.in_flight_boots += 1;
-        Ok(())
+        let index = self
+            .in_flight_boots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(-16)?;
+        self.in_flight_boots[index] = Some((gpu_id, self.reset_gen));
+        Ok(BootReservation {
+            index: Some(index),
+            reset_gen: self.reset_gen,
+        })
     }
 
     #[inline(never)]
@@ -2343,6 +2360,12 @@ impl GspSessionPool {
     ) -> Result<(), i32> {
         if !hw_reset_verified {
             return Err(-16);
+        }
+        self.reset_gen += 1;
+        for (id, generation) in self.in_flight_boots.iter_mut().flatten() {
+            if *id == gpu_id {
+                *generation = self.reset_gen;
+            }
         }
         let mut retire_err: Option<i32> = None;
         // Retire any matching pre-reset active or in-slot-quarantined session for `gpu_id`
@@ -2557,19 +2580,28 @@ impl Drop for NodeLockGuard {
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
 struct BootReservation {
-    pending: bool,
+    index: Option<usize>,
+    reset_gen: u64,
 }
 
 impl BootReservation {
+    fn check_reset(&self, pool: &GspSessionPool) -> Result<(), i32> {
+        let index = self.index.unwrap();
+        if pool.in_flight_boots[index].is_some_and(|(_, generation)| generation == self.reset_gen) {
+            Ok(())
+        } else {
+            Err(-16)
+        }
+    }
+
     fn release(&mut self, pool: &mut GspSessionPool) {
-        pool.in_flight_boots -= 1;
-        self.pending = false;
+        pool.in_flight_boots[self.index.take().unwrap()] = None;
     }
 }
 
 impl Drop for BootReservation {
     fn drop(&mut self) {
-        if self.pending {
+        if self.index.is_some() {
             #[cfg(not(test))]
             let _node_guard = NodeLockGuard::acquire();
             self.release(unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) });
@@ -4271,8 +4303,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         if level >= 9 && pool.has_session(gpu_id) {
             return Ok(());
         }
-        pool.reserve_boot()?;
-        BootReservation { pending: true }
+        pool.reserve_boot(gpu_id)?
     };
 
     // Request firmware in sleepable process context before locking registers.
@@ -4483,10 +4514,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             #[cfg(not(test))]
             let _node_guard = NodeLockGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            let reset_status = reservation.check_reset(pool);
             reservation.release(pool);
-            if let Err(e) = pool.install(gpu_id, pci, family, outcome.indices, dma, ws) {
-                return Err(e);
+            if let Err(err) = reset_status {
+                pool.stop_and_cleanup_incoming(gpu_id, pci, family, dma, ws);
+                return Err(err);
             }
+            pool.install(gpu_id, pci, family, outcome.indices, dma, ws)?;
             // Push Dynamic BAR1 P2P + unprivileged profiling + optional ECC disable registry table.
             if let Some(session) = pool
                 .sessions
@@ -5806,18 +5840,38 @@ mod tests {
             assert!(pool.record_teardown_unconfirmed(gpu_id));
         }
 
-        assert_eq!(pool.reserve_boot(), Ok(()));
-        assert_eq!(pool.reserve_boot(), Err(-16));
-        BootReservation { pending: true }.release(&mut pool);
-        assert_eq!(pool.reserve_boot(), Ok(()));
-        BootReservation { pending: true }.release(&mut pool);
+        let mut boot = pool.reserve_boot(u32::MAX).unwrap();
+        assert!(matches!(pool.reserve_boot(u32::MAX - 1), Err(-16)));
+        boot.release(&mut pool);
+        let mut boot = pool.reserve_boot(u32::MAX).unwrap();
+        boot.release(&mut pool);
         pool.sessions[0].active = true;
         assert!(!pool.can_admit_boot());
         pool.sessions[0].active = false;
-        assert_eq!(pool.reserve_boot(), Ok(()));
-        BootReservation { pending: true }.release(&mut pool);
+        let mut boot = pool.reserve_boot(u32::MAX).unwrap();
+        boot.release(&mut pool);
         assert!(pool.record_teardown_unconfirmed(u32::MAX));
         assert!(!pool.teardown_overflow);
+    }
+
+    #[test]
+    fn verified_reset_invalidates_only_the_matching_legacy_boot() {
+        let mut pool = GspSessionPool::new();
+        let mut boot = pool.reserve_boot(0).unwrap();
+        let mut other = pool.reserve_boot(1).unwrap();
+
+        assert_eq!(pool.confirm_teardown_after_reset(0, false), Err(-16));
+        assert_eq!(boot.check_reset(&pool), Ok(()));
+        assert_eq!(pool.confirm_teardown_after_reset(0, true), Ok(()));
+        assert_eq!(boot.check_reset(&pool), Err(-16));
+        assert_eq!(other.check_reset(&pool), Ok(()));
+        assert!(matches!(pool.reserve_boot(0), Err(-16)));
+
+        boot.release(&mut pool);
+        let mut next = pool.reserve_boot(0).unwrap();
+        assert_eq!(next.check_reset(&pool), Ok(()));
+        next.release(&mut pool);
+        other.release(&mut pool);
     }
 
     #[test]

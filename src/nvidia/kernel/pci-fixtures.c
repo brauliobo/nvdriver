@@ -16,6 +16,7 @@ int main(void){
  struct pci_dev second=initial();
  struct nv_rs_pci *second_lease=NULL;
  CHECK(!nv_rs_pci_open(&second,&second_lease));
+ CHECK(nv_rs_pci_instance_id(second_lease)>nv_rs_pci_instance_id(lease));
  unsigned long first_flags=nv_rs_pci_timer_irq_lock(lease);
  CHECK(lease->timer_irq.held&&!second_lease->timer_irq.held);
  unsigned long fifo_flags=nv_rs_pci_fifo_irq_lock(lease);

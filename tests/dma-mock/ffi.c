@@ -1,6 +1,8 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
+#include "dma_mock.h"
+u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p->dsn;}
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
 static unsigned fixture_close_failures;
@@ -76,8 +78,6 @@ u32 fixture_tlb_trigger(void){return fixture_tlb_command;}
 void fixture_register_reset(void){fixture_register_calls=0;fixture_register_value=0;}
 unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
-/* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
-u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;

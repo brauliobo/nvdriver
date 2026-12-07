@@ -2001,9 +2001,8 @@ pub unsafe extern "C" fn nv_rs_engine_confirm_pt_quiescence_after_reset(
         nv_rs_rmapi_node_lock();
         let mut res = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .confirm_pt_quiescence_after_reset(gpu_id, pci, true);
-        if res.is_ok() {
-            res = crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, true);
-        }
+        let gsp_res = crate::gsp_bringup::confirm_teardown_after_reset(gpu_id, true);
+        res = res.and(gsp_res);
         if res.is_ok() {
             res = crate::ga10x::confirm_teardown_after_reset(gpu_id, pci);
         }
@@ -3140,6 +3139,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
     domain: u32,
     bus: u8,
     slot: u8,
+    pci: *mut core::ffi::c_void,
 ) -> i32 {
     unsafe {
         if !valid(node) {
@@ -3149,9 +3149,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            crate::ga10x::end(gpu_id);
+            let _ = crate::ga10x::end(gpu_id, pci);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = pci;
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
