@@ -800,6 +800,17 @@ void nv_rs_pci_set_aer_dma_blocked(struct nv_rs_pci *p, bool blocked)
     mutex_unlock(&p->access);
 }
 
+bool nv_rs_pci_is_aer_dma_blocked(struct nv_rs_pci *p)
+{
+    bool blocked;
+    if (!p)
+        return false;
+    mutex_lock(&p->access);
+    blocked = p->aer_dma_blocked;
+    mutex_unlock(&p->access);
+    return blocked;
+}
+
 void nv_rs_pci_set_reset_dma_blocked(struct nv_rs_pci *p, bool blocked)
 {
     if (!p)
@@ -809,6 +820,17 @@ void nv_rs_pci_set_reset_dma_blocked(struct nv_rs_pci *p, bool blocked)
     if (blocked && !READ_ONCE(p->removed))
         pci_clear_master(p->pdev);
     mutex_unlock(&p->access);
+}
+
+bool nv_rs_pci_is_reset_dma_blocked(struct nv_rs_pci *p)
+{
+    bool blocked;
+    if (!p)
+        return false;
+    mutex_lock(&p->access);
+    blocked = p->reset_dma_blocked;
+    mutex_unlock(&p->access);
+    return blocked;
 }
 
 int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)

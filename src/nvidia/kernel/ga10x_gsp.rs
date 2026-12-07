@@ -3481,16 +3481,27 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
-    // leaves the device as it was
-    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
-    let r = (|| -> Result<(), i32> {
-        if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
-            let rc = unsafe { nv_rs_pci_bus_master(pci, true) };
-            if rc != 0 {
-                return Err(rc);
+    // leaves the device as it was. Decode and store `boot_id` and `fw_family` before attempting Bus Master enable
+    // so family-specific teardown always sees the real chip family; if Bus Master enable itself is rejected before
+    // `init()` starts, close `g.dma` directly without calling `fini()` so no falcon is reset unnecessarily.
+    g.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    g.fw_family = GspFirmwareChipFamily::from_boot_id(&g.boot_id);
+    if !fw::is_turing(g.fw_family) {
+        let rc = unsafe { nv_rs_pci_bus_master(pci, true) };
+        if rc != 0 {
+            error(pci, b"boot failed\0", rc as u64, 0, 0, 0);
+            if g.dma_open && g.dma.close_in_place().is_ok() {
+                g.dma_open = false;
             }
-            g.bus_master = true;
+            let dma_leaked = g.dma_open;
+            if dma_leaked {
+                let _ = h.into_raw();
+            }
+            return Err((rc, dma_leaked, 0));
         }
+        g.bus_master = true;
+    }
+    let r = (|| -> Result<(), i32> {
         g.init()?;
         g.boot()
     })();

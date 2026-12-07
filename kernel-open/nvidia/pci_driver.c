@@ -595,12 +595,14 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         if (stop_err) {
             void *gpu = nv_rs_gpu_owner_state(owner);
             u32 resume_flags = 0;
+            int resume_decision;
 
             dev_err(dev,
                     "nvidia_rs: runtime engine teardown failed during RTD3 suspend (%d)\n",
                     stop_err);
-            (void)nv_rs_gpu_pm_runtime_resume(gpu, &resume_flags);
-            if ((resume_flags & NV_RS_PM_RESUME_RESTART_RUNTIME) &&
+            resume_decision = nv_rs_gpu_pm_runtime_resume(gpu, &resume_flags);
+            if (resume_decision == 1 &&
+                (resume_flags & NV_RS_PM_RESUME_RESTART_RUNTIME) &&
                 nv_rs_runtime_engines()) {
                 struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
                 int start_err;
@@ -612,16 +614,25 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
                     nv_rs_pci_pm_resume_leave(lease);
                     nv_rs_pci_put(lease);
                 }
-                if (start_err) {
-                    /* Runtime teardown already failed with stop_err, so leaving
-                     * rollback without an active runtime leaves hardware state
-                     * unconfirmed; contain DMA and latch reset-required. */
-                    dev_err(dev,
-                            "nvidia_rs: runtime engine restart failed during RTD3 rollback (%d); "
-                            "clearing Bus Master and marking GPU reset-required\n",
-                            start_err);
-                    nv_rs_pci_contain_reset_required(pdev, owner, gpu);
+                if (!start_err && !nv_rs_gpu_pm_is_reset_required(gpu)) {
+                    /* Rollback cleanly restored the active runtime in D0
+                     * without latching reset-required; return -EBUSY so Linux
+                     * runtime PM treats this as a retryable suspend refusal
+                     * rather than latching dev->power.runtime_error = -EIO. */
+                    dev_warn(dev,
+                             "nvidia_rs: RTD3 suspend teardown failed (%d) but runtime rollback succeeded; keeping GPU active in D0\n",
+                             stop_err);
+                    return -EBUSY;
                 }
+                /* Runtime teardown already failed with stop_err, so leaving
+                 * rollback without an active runtime (or with reset-required)
+                 * leaves hardware state unconfirmed; contain DMA and latch
+                 * reset-required. */
+                dev_err(dev,
+                        "nvidia_rs: runtime engine restart failed during RTD3 rollback (%d); "
+                        "clearing Bus Master and marking GPU reset-required\n",
+                        start_err);
+                nv_rs_pci_contain_reset_required(pdev, owner, gpu);
             } else {
                 nv_rs_pci_contain_reset_required(pdev, owner, gpu);
             }
@@ -676,11 +687,20 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         }
         {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            bool aer_blocked = false;
+            bool reset_blocked = false;
+
             error = lease ? nv_rs_pci_bus_master(lease, true) : -ENODEV;
+            if (error && lease) {
+                aer_blocked = nv_rs_pci_is_aer_dma_blocked(lease);
+                reset_blocked = nv_rs_pci_is_reset_dma_blocked(lease);
+            }
             if (lease)
                 nv_rs_pci_put(lease);
             if (error) {
-                if (nv_rs_gpu_owner_is_aer_recovering(owner)) {
+                if ((nv_rs_gpu_owner_is_aer_recovering(owner) || aer_blocked) &&
+                    !reset_blocked &&
+                    !nv_rs_gpu_pm_is_reset_required(gpu)) {
                     dev_warn(dev,
                              "nvidia_rs: PCIe AER recovery blocked Bus Master during RTD3 runtime resume; keeping Bus Master disabled\n");
                     pci_clear_master(pdev);
@@ -836,14 +856,16 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     int stop_err = 0;
     bool frozen = (state == pci_channel_io_frozen);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    /* Latch aer_dma_blocked and clear Bus Master under p->access immediately
-     * before waiting on the runtime worker so even a worker whose bring-up
-     * outlasts the stop deadline cannot re-enable Bus Master via
-     * nv_rs_pci_bus_master(..., true). Reassert after the wait as
-     * defense-in-depth. */
+    /* Clear Bus Master immediately for DMA containment, then publish AER
+     * recovery state before latching aer_dma_blocked under p->access so any
+     * concurrent RTD3 resume whose Bus Master enable is rejected observes
+     * AER recovery regardless of check order. Reassert after waiting on the
+     * runtime worker as defense-in-depth. */
+    pci_clear_master(pdev);
+    if (owner)
+        nv_rs_gpu_owner_aer_begin_error(owner, frozen);
     nv_rs_pci_contain_aer_dma(pdev, owner, true);
     if (owner) {
-        nv_rs_gpu_owner_aer_begin_error(owner, frozen);
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded_status(owner, 10000, &stop_err);
         if (stop_err)
             nv_rs_gpu_owner_aer_mark_stop_failed(owner);
