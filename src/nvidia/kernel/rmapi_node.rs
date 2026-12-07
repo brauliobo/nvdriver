@@ -2282,21 +2282,50 @@ pub(crate) unsafe fn set_gsp_video_region(
     }
 }
 
-/// Populates a GPU's board-specific FB topology in `ControlNode` after GSP-RM boot.
+/// Sets or clears a GPU's board-specific FB topology in `ControlNode` after GSP-RM boot.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_gpu_gsp_fb_topology_by_id(
     gpu_id: u32,
-    topo: nv_rs_core::rmapi::gpu::FbTopology,
+    topo: Option<nv_rs_core::rmapi::gpu::FbTopology>,
 ) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return;
         }
-        let node = &mut *node_ptr;
-        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-            facts.fb_topology = Some(topo);
+        (&mut *node_ptr).set_gpu_gsp_fb_topology_by_id(gpu_id, topo);
+    }
+}
+
+/// Snapshots a GPU's GSP-published `ControlNode` facts before updating them so a failed
+/// runtime-worker park can restore the exact prior `Node` state under `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn snapshot_gsp_gpu_facts_into(
+    gpu_id: u32,
+    out: &mut nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
+) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
         }
+        (&*node_ptr).snapshot_gsp_gpu_facts_into(gpu_id, out)
+    }
+}
+
+/// Restores a previously captured [`nv_rs_core::rmapi::node::GspGpuFactsSnapshot`] into
+/// `ControlNode` under `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn restore_gsp_gpu_facts(
+    gpu_id: u32,
+    snap: &nv_rs_core::rmapi::node::GspGpuFactsSnapshot,
+) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (&mut *node_ptr).restore_gsp_gpu_facts(gpu_id, snap);
     }
 }
 

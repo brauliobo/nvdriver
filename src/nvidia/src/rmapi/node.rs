@@ -29,6 +29,44 @@ use nv_rs_abi::NvStatus;
 
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
+
+#[inline(never)]
+fn copy_fixed_bytes<const N: usize>(dst: &mut [u8; N], src: &[u8; N]) {
+    let mut i = 0usize;
+    while i < N {
+        dst[i] = core::hint::black_box(src[i]);
+        i += 1;
+    }
+}
+
+/// Snapshot of the `Node` GPU facts mutated by GSP-RM session publication so a failed
+/// runtime-worker park can roll back partial `Node` updates under `nv_rs_rmapi_node_lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspGpuFactsSnapshot {
+    pub video: Option<crate::rmapi::memory::VideoRegion>,
+    pub vram_total_bytes: u64,
+    pub fb_topology: Option<crate::rmapi::gpu::FbTopology>,
+    pub gpu_initialized: bool,
+    pub uuid: [u8; 16],
+    pub gpu_name: [u8; 64],
+    pub short_name: [u8; 64],
+    pub subrevision: u8,
+}
+
+impl GspGpuFactsSnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            video: None,
+            vram_total_bytes: 0,
+            fb_topology: None,
+            gpu_initialized: false,
+            uuid: [0u8; 16],
+            gpu_name: [0u8; 64],
+            short_name: [0u8; 64],
+            subrevision: 0,
+        }
+    }
+}
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
 /// needs its exact size (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes, and
 /// `0x00fe0101` `NV00FE_CTRL_CMD_SUBMIT_OPERATIONS` is 229,392 bytes); the bound only limits
@@ -5959,10 +5997,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     pub fn set_gpu_gsp_static_info_by_id(&mut self, gpu_id: u32, uuid: [u8; 16], name: [u8; 64]) {
         if let Some(facts) = self.gpus.facts_mut(gpu_id) {
             if uuid != [0u8; 16] {
-                facts.uuid = uuid;
+                copy_fixed_bytes(&mut facts.uuid, &uuid);
             }
             if name[0] != 0 {
-                facts.gpu_name = name;
+                copy_fixed_bytes(&mut facts.gpu_name, &name);
             }
             facts.gpu_initialized = true;
         }
@@ -5989,6 +6027,106 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(instance) = self.gpus.instance_of(gpu_id) {
             self.cache.flush(instance as u8);
         }
+    }
+
+    /// Sets or clears a GPU's board-specific framebuffer topology override in `Node` by `gpu_id`.
+    /// Passing `None` clears any stale override so RMAPI uses the GA10x fallback.
+    pub fn set_gpu_gsp_fb_topology_by_id(
+        &mut self,
+        gpu_id: u32,
+        topo: Option<crate::rmapi::gpu::FbTopology>,
+    ) {
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.fb_topology = topo;
+        }
+        if let Some(instance) = self.gpus.instance_of(gpu_id) {
+            self.cache.flush(instance as u8);
+        }
+    }
+
+    /// Snapshots all `Node` GPU facts mutated by GSP-RM session publication into `out`.
+    /// Returns `true` when `gpu_id` exists in `self.gpus`.
+    #[inline(never)]
+    pub fn snapshot_gsp_gpu_facts_into(&self, gpu_id: u32, out: &mut GspGpuFactsSnapshot) -> bool {
+        let Some(facts) = self.gpus.facts(gpu_id) else {
+            return false;
+        };
+        out.video = facts.video;
+        out.vram_total_bytes = facts.vram_total_bytes;
+        out.fb_topology = facts.fb_topology;
+        out.gpu_initialized = facts.gpu_initialized;
+        copy_fixed_bytes(&mut out.uuid, &facts.uuid);
+        copy_fixed_bytes(&mut out.gpu_name, &facts.gpu_name);
+        self.gpus
+            .copy_gpu_short_name_into(gpu_id, &mut out.short_name);
+        out.subrevision = facts.props.subrevision;
+        true
+    }
+
+    /// Restores a pre-publish [`GspGpuFactsSnapshot`] into `Node` (used when runtime-worker
+    /// parking fails after facts were published) and flushes the GPU's RMAPI query cache.
+    #[inline(never)]
+    pub fn restore_gsp_gpu_facts(&mut self, gpu_id: u32, snap: &GspGpuFactsSnapshot) {
+        self.gpus.set_gpu_short_name(gpu_id, &snap.short_name);
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.video = snap.video;
+            facts.vram_total_bytes = snap.vram_total_bytes;
+            facts.fb_topology = snap.fb_topology;
+            facts.gpu_initialized = snap.gpu_initialized;
+            copy_fixed_bytes(&mut facts.uuid, &snap.uuid);
+            copy_fixed_bytes(&mut facts.gpu_name, &snap.gpu_name);
+            facts.props.subrevision = snap.subrevision;
+        }
+        if let Some(instance) = self.gpus.instance_of(gpu_id) {
+            self.cache.flush(instance as u8);
+        }
+    }
+
+    /// Publishes GSP-RM session VRAM window, optional static/extended identity, and framebuffer
+    /// topology (`None` clears any prior override so RMAPI uses the GA10x fallback) into `Node`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_gsp_session_facts(
+        &mut self,
+        gpu_id: u32,
+        usable_base: u64,
+        client_end: u64,
+        vram_total_bytes: u64,
+        static_info: Option<(&[u8; 16], &[u8; 64], &[u8; 64], u8)>,
+        fb_topology: Option<crate::rmapi::gpu::FbTopology>,
+    ) {
+        if usable_base
+            .checked_add(0x20_0000)
+            .is_some_and(|min_end| client_end > min_end)
+        {
+            if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+                facts.video = Some(crate::rmapi::memory::VideoRegion {
+                    base: usable_base,
+                    last: client_end - 1,
+                });
+                if vram_total_bytes != 0 {
+                    facts.vram_total_bytes = vram_total_bytes;
+                }
+            }
+        }
+        if let Some((uuid, name, short_name, sub_rev)) = static_info {
+            if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+                if *uuid != [0u8; 16] {
+                    copy_fixed_bytes(&mut facts.uuid, uuid);
+                }
+                if name[0] != 0 {
+                    copy_fixed_bytes(&mut facts.gpu_name, name);
+                }
+                facts.gpu_initialized = true;
+                if sub_rev != 0 {
+                    facts.props.subrevision = sub_rev;
+                }
+            }
+            if short_name[0] != 0 {
+                self.gpus.set_gpu_short_name(gpu_id, short_name);
+            }
+        }
+        self.set_gpu_gsp_fb_topology_by_id(gpu_id, fb_topology);
     }
 
     /// A file of the device node with this minor number was opened. The first open

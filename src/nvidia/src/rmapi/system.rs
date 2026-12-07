@@ -386,19 +386,28 @@ impl GpuTable {
         }
     }
 
-    pub fn gpu_short_name(&self, gpu_id: u32) -> [u8; 64] {
-        let mut out = [0u8; 64];
+    pub fn copy_gpu_short_name_into(&self, gpu_id: u32, dst: &mut [u8; 64]) {
+        let mut i = 0usize;
+        while i < 64 {
+            dst[i] = core::hint::black_box(0);
+            i += 1;
+        }
         if let Some(slot) = self
             .gpus
             .iter()
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
         {
-            let mut i = 0usize;
-            while i < 64 {
-                out[i] = core::hint::black_box(self.short_names[slot][i]);
-                i += 1;
+            let mut j = 0usize;
+            while j < 64 {
+                dst[j] = core::hint::black_box(self.short_names[slot][j]);
+                j += 1;
             }
         }
+    }
+
+    pub fn gpu_short_name(&self, gpu_id: u32) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        self.copy_gpu_short_name_into(gpu_id, &mut out);
         out
     }
 

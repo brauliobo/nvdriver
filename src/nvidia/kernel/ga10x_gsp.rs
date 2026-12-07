@@ -339,6 +339,33 @@ where
     wr_unless_revoked(reg, 2)
 }
 
+/// Executes a generic fallback sequencer BAR0 write (`RegWrite` or `RegModify`)
+/// through a revocation-checked writer (`nv_rs_pci_write32_unless_suspend_revoked`)
+/// so an already-queued firmware sequencer event cannot write launch or control
+/// registers after lost-device suspend has revoked Bus Master authority.
+fn exec_sequencer_reg_write_with<FRd, FWr>(
+    cmd: Command,
+    mut rd: FRd,
+    mut wr_unless_revoked: FWr,
+) -> Result<bool, i32>
+where
+    FRd: FnMut(u32) -> u32,
+    FWr: FnMut(u32, u32) -> Result<(), i32>,
+{
+    match cmd {
+        Command::RegWrite { addr, val } => {
+            wr_unless_revoked(addr, val)?;
+            Ok(true)
+        }
+        Command::RegModify { addr, mask, val } => {
+            let old = rd(addr);
+            wr_unless_revoked(addr, (old & !mask) | val)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 // ---- heap ----
 
 /// `bytes` of zeroed kernel memory (kvzalloc), or null.
@@ -1747,7 +1774,7 @@ impl Ga10xGsp {
             left -= size;
         }
         self.shm_wr32(q.cmdq_write_ptr(), wptr)?;
-        self.wr(GSP + 0xc00, 0); // NV_PGSP_QUEUE_HEAD(0): the doorbell
+        self.regs.wr_unless_revoked(GSP + 0xc00, 0)?; // NV_PGSP_QUEUE_HEAD(0): the doorbell
         Ok(())
     }
 
@@ -1763,12 +1790,19 @@ impl Ga10xGsp {
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
+        if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+            return Err(EIO);
+        }
         if timeout_us == 0 {
             if self.msgq_used() < 1 {
                 return Ok(None);
             }
-        } else if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
+        } else if !poll_sleep(timeout_us, || {
+            crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) || self.msgq_used() >= 1
+        }) {
             return Ok(None);
+        } else if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+            return Err(EIO);
         }
         let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);
@@ -1793,8 +1827,12 @@ impl Ga10xGsp {
                 }
                 return Ok(None);
             }
-        } else if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
+        } else if !poll_sleep(1_000_000, || {
+            crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) || self.msgq_used() >= pages
+        }) {
             return self.drop_message(rptr, &head);
+        } else if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+            return Err(EIO);
         }
         let len = rpc.length as usize;
         let total = (q.count - rptr) as usize * GSP_PAGE as usize - hdr;
@@ -1870,6 +1908,10 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
+            if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+                self.mark_stale(function, seq);
+                return Err(EIO);
+            }
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
@@ -1954,6 +1996,12 @@ impl Ga10xGsp {
             function::EVENT_RUN_CPU_SEQUENCER => {
                 if let Err(e) = self.run_sequencer(n) {
                     self.error(b"sequencer failed\0", e as u64, 0, 0, 0);
+                    if e == EIO
+                        || e == ENODEV
+                        || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci)
+                    {
+                        return Err(EIO);
+                    }
                 }
             }
             function::EVENT_OS_ERROR_LOG => {
@@ -2244,12 +2292,20 @@ impl Ga10xGsp {
             })?;
             off += len;
             match cmd {
-                Command::RegWrite { addr, val } => {
-                    self.wr(addr, val);
+                Command::RegWrite { .. } => {
+                    exec_sequencer_reg_write_with(
+                        cmd,
+                        |a| self.rd(a),
+                        |a, v| self.regs.wr_unless_revoked(a, v),
+                    )?;
                     counts[0] += 1;
                 }
-                Command::RegModify { addr, mask, val } => {
-                    self.regs.mask(addr, mask, val);
+                Command::RegModify { .. } => {
+                    exec_sequencer_reg_write_with(
+                        cmd,
+                        |a| self.rd(a),
+                        |a, v| self.regs.wr_unless_revoked(a, v),
+                    )?;
                     counts[1] += 1;
                 }
                 Command::RegPoll {
@@ -2259,13 +2315,16 @@ impl Ga10xGsp {
                     timeout_us,
                     ..
                 } => {
+                    if self.is_boot_cancelled() {
+                        return Err(EIO);
+                    }
                     let us = if timeout_us != 0 {
                         u64::from(timeout_us)
                     } else {
                         4_000_000
                     };
                     let _ = self.rd(addr);
-                    if !poll_sleep(us, || self.rd(addr) & mask == val) {
+                    if !poll_sleep(us, || self.is_boot_cancelled() || self.rd(addr) & mask == val) {
                         self.error(
                             b"sequencer: poll timed out (register, mask, value, now)\0",
                             u64::from(addr),
@@ -2273,6 +2332,9 @@ impl Ga10xGsp {
                             u64::from(val),
                             u64::from(self.rd(addr)),
                         );
+                    }
+                    if self.is_boot_cancelled() {
+                        return Err(EIO);
                     }
                     counts[2] += 1;
                 }
@@ -2288,8 +2350,8 @@ impl Ga10xGsp {
                 }
                 Command::CoreReset => {
                     self.reset(GSP)?;
-                    self.fmask(GSP, 0x624, 0x80, 0x80);
-                    self.fwr(GSP, 0x10c, 0);
+                    self.fmask_unless_revoked(GSP, 0x624, 0x80, 0x80)?;
+                    self.fwr_unless_revoked(GSP, 0x10c, 0)?;
                     counts[3] += 1;
                 }
                 Command::CoreStart => {
@@ -2302,23 +2364,33 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreWaitForHalt => {
-                    if !poll_sleep(2_000_000, || self.frd(GSP, 0x100) & 0x10 != 0) {
+                    if !poll_sleep(2_000_000, || {
+                        self.is_boot_cancelled() || self.frd(GSP, 0x100) & 0x10 != 0
+                    }) {
                         return Err(ETIMEDOUT);
+                    }
+                    if self.is_boot_cancelled() {
+                        return Err(EIO);
                     }
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
                     self.reset_riscv()?;
-                    self.fwr(GSP, 0x040, self.libos.addr() as u32);
-                    self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+                    self.fwr_unless_revoked(GSP, 0x040, self.libos.addr() as u32)?;
+                    self.fwr_unless_revoked(GSP, 0x044, (self.libos.addr() >> 32) as u32)?;
                     start_falcon_cpu_with(
                         SEC2,
                         true,
                         |addr| self.rd(addr),
                         |addr, val| self.regs.wr_unless_revoked(addr, val),
                     )?;
-                    if !poll_sleep(2_000_000, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
+                    if !poll_sleep(2_000_000, || {
+                        self.is_boot_cancelled() || self.rd(0x11_80f8) & 0x0400_0000 != 0
+                    }) {
                         return Err(ETIMEDOUT);
+                    }
+                    if self.is_boot_cancelled() {
+                        return Err(EIO);
                     }
                     if self.frd(SEC2, 0x040) != 0 {
                         self.error(
@@ -3752,5 +3824,96 @@ mod tests {
             Ok(())
         );
         assert_eq!((last_reg, last_val, writes), (GSP + 0x130, 2, 2));
+    }
+
+    #[test]
+    fn fallback_sequencer_write_sink_rejects_reg_write_and_modify_after_revocation() {
+        let mut writes = 0u32;
+        let mut last = (0u32, 0u32);
+        let mut revoked = true;
+
+        // 1. After suspend revocation, both RegWrite and RegModify fail closed with EIO
+        //    and issue zero BAR0 writes (blocking launch/control writes from queued events).
+        assert_eq!(
+            exec_sequencer_reg_write_with(
+                Command::RegWrite {
+                    addr: SEC2 + 0x100,
+                    val: 2,
+                },
+                |_| 0,
+                |addr, val| {
+                    if revoked {
+                        return Err(EIO);
+                    }
+                    last = (addr, val);
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Err(EIO)
+        );
+        assert_eq!(
+            exec_sequencer_reg_write_with(
+                Command::RegModify {
+                    addr: GSP + 0x100,
+                    mask: 0x0f,
+                    val: 0x02,
+                },
+                |_| 0xf0,
+                |addr, val| {
+                    if revoked {
+                        return Err(EIO);
+                    }
+                    last = (addr, val);
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Err(EIO)
+        );
+        assert_eq!(writes, 0);
+
+        // 2. Live lease permits both RegWrite and RegModify with exact masked value.
+        revoked = false;
+        assert_eq!(
+            exec_sequencer_reg_write_with(
+                Command::RegWrite {
+                    addr: 0x11_0040,
+                    val: 0x1234_5678,
+                },
+                |_| 0,
+                |addr, val| {
+                    if revoked {
+                        return Err(EIO);
+                    }
+                    last = (addr, val);
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!((last, writes), ((0x11_0040, 0x1234_5678), 1));
+
+        assert_eq!(
+            exec_sequencer_reg_write_with(
+                Command::RegModify {
+                    addr: 0x11_0624,
+                    mask: 0x0f,
+                    val: 0x05,
+                },
+                |_| 0xab00_00f3,
+                |addr, val| {
+                    if revoked {
+                        return Err(EIO);
+                    }
+                    last = (addr, val);
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!((last, writes), ((0x11_0624, 0xab00_00f5), 2));
     }
 }

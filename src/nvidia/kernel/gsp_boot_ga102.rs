@@ -337,6 +337,14 @@ impl BootExecError {
     }
 
     #[inline]
+    pub const fn unquiesced(errno: i32) -> Self {
+        Self {
+            errno,
+            unquiesced: true,
+        }
+    }
+
+    #[inline]
     pub fn from_hs(err: HsFalconExecError) -> Self {
         match err {
             HsFalconExecError::Quiesced(st) | HsFalconExecError::InvalidInput(st) => Self {
@@ -1934,6 +1942,36 @@ pub(super) fn install_validated_r620_static_config(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BootPollStep<T> {
+    Ready(T),
+    Pending,
+    ContinueNow,
+}
+
+/// Polls `step` up to `max_iters` times, aborting immediately with
+/// `BootExecError::unquiesced(-5)` (`-EIO`) if `is_revoked()` becomes true instead
+/// of spinning for the full boot poll timeout while holding `GspSessionsGuard`.
+#[inline]
+pub(super) fn poll_until_ready_or_revoked<T>(
+    max_iters: u32,
+    mut is_revoked: impl FnMut() -> bool,
+    mut step: impl FnMut() -> Result<BootPollStep<T>, BootExecError>,
+    mut delay: impl FnMut(),
+) -> Result<Option<T>, BootExecError> {
+    for _ in 0..max_iters {
+        if is_revoked() {
+            return Err(BootExecError::unquiesced(-5));
+        }
+        match step()? {
+            BootPollStep::Ready(val) => return Ok(Some(val)),
+            BootPollStep::Pending => delay(),
+            BootPollStep::ContinueNow => {}
+        }
+    }
+    Ok(None)
+}
+
 /// R620 init handshake: links `statq` v2.0, sends `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`),
 /// and services async `EXEC_GENERIC_BOOTLOADER` (`0x0001_0002`), `EXEC_HS_BINARY` (`0x0001_0003`),
 /// and `GSP_RUN_CPU_SEQUENCER` (`0x1002`) until the `GMCAPI_CMD_GSP_INIT` response arrives.
@@ -1945,21 +1983,28 @@ pub(super) fn run_gsp_init_620_live(
     host: &mut BootBar0Host<'_, '_>,
 ) -> Result<u32, BootExecError> {
     let q_handle = session.shared.handle;
-    let mut linked = false;
-    for _ in 0..GSP_BOOT_POLL_ITERS {
-        unsafe { gsp_queue_sync_read(q_handle) };
-        match session
-            .queue
-            .try_link_statq_620(session.shared.as_mut_slice(), host)
-        {
-            Ok(true) => {
-                linked = true;
-                break;
+    let linked = poll_until_ready_or_revoked(
+        GSP_BOOT_POLL_ITERS,
+        || super::pci_is_suspend_dma_revoked(pci),
+        || {
+            unsafe { gsp_queue_sync_read(q_handle) };
+            match session
+                .queue
+                .try_link_statq_620(session.shared.as_mut_slice(), host)
+            {
+                Ok(true) => Ok(BootPollStep::Ready(())),
+                Ok(false) => Ok(BootPollStep::Pending),
+                Err(e) => Err(BootExecError {
+                    errno: status_errno(e),
+                    unquiesced: host.unquiesced
+                        || host.regs.revoked
+                        || super::pci_is_suspend_dma_revoked(pci),
+                }),
             }
-            Ok(false) => unsafe { nv_rs_os_busy_us(10) },
-            Err(e) => return Err(BootExecError::quiesced(status_errno(e))),
-        }
-    }
+        },
+        || unsafe { nv_rs_os_busy_us(10) },
+    )?
+    .is_some();
     if !linked {
         unsafe { gsp_log(pci, 70, 0xffff_fffe, 0) };
         return Err(BootExecError::quiesced(-110));
@@ -1993,113 +2038,134 @@ pub(super) fn run_gsp_init_620_live(
             R620_MAX_STATIC_INFO_BYTES,
             || unsafe { gsp_queue_sync_write(q_handle) },
         )
-        .map_err(status_errno)?;
+        .map_err(|e| BootExecError {
+            errno: status_errno(e),
+            unquiesced: host.unquiesced
+                || host.regs.revoked
+                || super::pci_is_suspend_dma_revoked(pci),
+        })?;
 
     let mut seq_cmds = 0u32;
-    for _ in 0..GSP_BOOT_POLL_ITERS {
-        let recv = session
-            .queue
-            .recv_one_620(
-                session.shared.as_mut_slice(),
-                &mut state.scratch,
-                host,
-                || unsafe { gsp_queue_sync_read(q_handle) },
-                |off| unsafe { gsp_queue_sync_page(q_handle, off) },
-            )
-            .map_err(status_errno)?;
-        match recv {
-            Some((NVDM_TYPE_GMCAPI, nvdm_len)) => {
-                let gmc_slice = &state.scratch
-                    [MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len];
-                let hdr = GmcApiHeader::decode(gmc_slice).map_err(status_errno)?;
-                let body = &gmc_slice[GMCAPI_HEADER_BYTES..];
-                let cid = hdr.command_id();
-                if hdr.is_response() && cid == gmcapi_cmd::GSP_INIT && hdr.sequence == init_seq {
-                    if hdr.param != 0 {
-                        unsafe { gsp_log(pci, 73, hdr.param, seq_cmds) };
-                        return Err(BootExecError::quiesced(status_errno(NvStatus(hdr.param))));
+    if let Some(done_seq_cmds) = poll_until_ready_or_revoked(
+        GSP_BOOT_POLL_ITERS,
+        || super::pci_is_suspend_dma_revoked(pci),
+        || {
+            let recv = session
+                .queue
+                .recv_one_620(
+                    session.shared.as_mut_slice(),
+                    &mut state.scratch,
+                    host,
+                    || unsafe { gsp_queue_sync_read(q_handle) },
+                    |off| unsafe { gsp_queue_sync_page(q_handle, off) },
+                )
+                .map_err(|e| BootExecError {
+                    errno: status_errno(e),
+                    unquiesced: host.unquiesced
+                        || host.regs.revoked
+                        || super::pci_is_suspend_dma_revoked(pci),
+                })?;
+            match recv {
+                Some((NVDM_TYPE_GMCAPI, nvdm_len)) => {
+                    let gmc_slice = &state.scratch
+                        [MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len];
+                    let hdr = GmcApiHeader::decode(gmc_slice).map_err(status_errno)?;
+                    let body = &gmc_slice[GMCAPI_HEADER_BYTES..];
+                    let cid = hdr.command_id();
+                    if hdr.is_response() && cid == gmcapi_cmd::GSP_INIT && hdr.sequence == init_seq
+                    {
+                        if hdr.param != 0 {
+                            unsafe { gsp_log(pci, 73, hdr.param, seq_cmds) };
+                            return Err(BootExecError::quiesced(status_errno(NvStatus(hdr.param))));
+                        }
+                        let pay_len = hdr.size as usize;
+                        if pay_len > body.len() {
+                            return Err(BootExecError::quiesced(status_errno(NvStatus(0x2f))));
+                        }
+                        install_validated_r620_static_config(
+                            &body[..pay_len],
+                            &mut state.staging_static_info_620,
+                            &mut session.static_info_620,
+                            &mut session.static_info,
+                        )
+                        .map_err(status_errno)?;
+                        session.has_static_info = true;
+                        let uuid_w0 = rd_u32_le(&session.static_info.gpu_uuid, 0);
+                        unsafe {
+                            gsp_log(pci, 80, 0, uuid_w0);
+                            nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, seq_cmds);
+                            nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
+                        }
+                        return Ok(BootPollStep::Ready(seq_cmds));
+                    } else if !hdr.is_response() && cid == gmcapi_cmd::EXEC_GENERIC_BOOTLOADER {
+                        let bl_params = GspLoadExecGenericBootloaderParams::parse(body)
+                            .map_err(status_errno)?;
+                        let bl_desc = state.bl_desc.ok_or(-22)?;
+                        let bl_img = &state.bl_img[..state.bl_img_len];
+                        handle_exec_generic_bootloader_ga102(
+                            host.regs,
+                            &bl_params,
+                            &bl_desc,
+                            bl_img,
+                            host.libos_args_dma,
+                            host.boot_app_version,
+                            |us| unsafe { nv_rs_os_busy_us(us) },
+                        )
+                        .map_err(BootExecError::from_hs)?;
+                        seq_cmds = seq_cmds.saturating_add(1);
+                    } else if !hdr.is_response() && cid == gmcapi_cmd::EXEC_HS_BINARY {
+                        let hs_params =
+                            GspLoadExecHsBinaryParams::parse(body).map_err(status_errno)?;
+                        handle_exec_hs_binary_ga102(
+                            host.regs,
+                            &hs_params,
+                            host.libos_args_dma,
+                            host.boot_app_version,
+                            |us| unsafe { nv_rs_os_busy_us(us) },
+                        )
+                        .map_err(BootExecError::from_hs)?;
+                        seq_cmds = seq_cmds.saturating_add(1);
+                    } else {
+                        unsafe { gsp_log(pci, 72, hdr.command, hdr.size) };
                     }
-                    let pay_len = hdr.size as usize;
-                    if pay_len > body.len() {
+                    Ok(BootPollStep::ContinueNow)
+                }
+                Some((NVDM_TYPE_RM_RPC, nvdm_len)) => {
+                    let rpc = RpcHeader::decode(
+                        &state.scratch
+                            [MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len],
+                    )
+                    .map_err(|_| NvStatus(0x2f))
+                    .map_err(status_errno)?;
+                    if rpc.length as usize > nvdm_len {
                         return Err(BootExecError::quiesced(status_errno(NvStatus(0x2f))));
                     }
-                    install_validated_r620_static_config(
-                        &body[..pay_len],
-                        &mut state.staging_static_info_620,
-                        &mut session.static_info_620,
-                        &mut session.static_info,
-                    )
-                    .map_err(status_errno)?;
-                    session.has_static_info = true;
-                    let uuid_w0 = rd_u32_le(&session.static_info.gpu_uuid, 0);
-                    unsafe {
-                        gsp_log(pci, 80, 0, uuid_w0);
-                        nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, seq_cmds);
-                        nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
+                    let plen = (rpc.length as usize).saturating_sub(RPC_HEADER_BYTES);
+                    if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
+                        let ran = match execute_rpc_sequencer(
+                            host,
+                            &state.scratch
+                                [MSG_620_RPC_PAYLOAD_OFFSET..MSG_620_RPC_PAYLOAD_OFFSET + plen],
+                        ) {
+                            Ok(ran) => ran,
+                            Err(st) => {
+                                return Err(BootExecError {
+                                    errno: status_errno(st),
+                                    unquiesced: host.unquiesced,
+                                });
+                            }
+                        };
+                        seq_cmds = seq_cmds.saturating_add(ran);
                     }
-                    return Ok(seq_cmds);
-                } else if !hdr.is_response() && cid == gmcapi_cmd::EXEC_GENERIC_BOOTLOADER {
-                    let bl_params =
-                        GspLoadExecGenericBootloaderParams::parse(body).map_err(status_errno)?;
-                    let bl_desc = state.bl_desc.ok_or(-22)?;
-                    let bl_img = &state.bl_img[..state.bl_img_len];
-                    handle_exec_generic_bootloader_ga102(
-                        host.regs,
-                        &bl_params,
-                        &bl_desc,
-                        bl_img,
-                        host.libos_args_dma,
-                        host.boot_app_version,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
-                    )
-                    .map_err(BootExecError::from_hs)?;
-                    seq_cmds = seq_cmds.saturating_add(1);
-                } else if !hdr.is_response() && cid == gmcapi_cmd::EXEC_HS_BINARY {
-                    let hs_params = GspLoadExecHsBinaryParams::parse(body).map_err(status_errno)?;
-                    handle_exec_hs_binary_ga102(
-                        host.regs,
-                        &hs_params,
-                        host.libos_args_dma,
-                        host.boot_app_version,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
-                    )
-                    .map_err(BootExecError::from_hs)?;
-                    seq_cmds = seq_cmds.saturating_add(1);
-                } else {
-                    unsafe { gsp_log(pci, 72, hdr.command, hdr.size) };
+                    Ok(BootPollStep::ContinueNow)
                 }
+                Some(_) => Ok(BootPollStep::ContinueNow),
+                None => Ok(BootPollStep::Pending),
             }
-            Some((NVDM_TYPE_RM_RPC, nvdm_len)) => {
-                let rpc = RpcHeader::decode(
-                    &state.scratch
-                        [MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len],
-                )
-                .map_err(|_| NvStatus(0x2f))
-                .map_err(status_errno)?;
-                if rpc.length as usize > nvdm_len {
-                    return Err(BootExecError::quiesced(status_errno(NvStatus(0x2f))));
-                }
-                let plen = (rpc.length as usize).saturating_sub(RPC_HEADER_BYTES);
-                if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
-                    let ran = match execute_rpc_sequencer(
-                        host,
-                        &state.scratch
-                            [MSG_620_RPC_PAYLOAD_OFFSET..MSG_620_RPC_PAYLOAD_OFFSET + plen],
-                    ) {
-                        Ok(ran) => ran,
-                        Err(st) => {
-                            return Err(BootExecError {
-                                errno: status_errno(st),
-                                unquiesced: host.unquiesced,
-                            });
-                        }
-                    };
-                    seq_cmds = seq_cmds.saturating_add(ran);
-                }
-            }
-            Some(_) => {}
-            None => unsafe { nv_rs_os_busy_us(10) },
-        }
+        },
+        || unsafe { nv_rs_os_busy_us(10) },
+    )? {
+        return Ok(done_seq_cmds);
     }
     let rx_head = host
         .read32(nv_rs_core::gpu::gsp_rpc::NV_PGSP_MSGQ_HEAD_0)
@@ -2120,61 +2186,71 @@ pub(super) fn wait_gsp_init_done_live(
     scratch: &mut [u8],
 ) -> Result<u32, BootExecError> {
     let q_handle = shared.handle;
-    let mut linked = false;
-    for _ in 0..GSP_BOOT_POLL_ITERS {
-        unsafe { gsp_queue_sync_read(q_handle) };
-        match queue.try_link_statq(shared.as_mut_slice()) {
-            Ok(true) => {
-                linked = true;
-                break;
+    let linked = poll_until_ready_or_revoked(
+        GSP_BOOT_POLL_ITERS,
+        || super::pci_is_suspend_dma_revoked(pci),
+        || {
+            unsafe { gsp_queue_sync_read(q_handle) };
+            match queue.try_link_statq(shared.as_mut_slice()) {
+                Ok(true) => Ok(BootPollStep::Ready(())),
+                Ok(false) => Ok(BootPollStep::Pending),
+                Err(e) => Err(BootExecError::quiesced(status_errno(e))),
             }
-            Ok(false) => unsafe { nv_rs_os_busy_us(10) },
-            Err(e) => return Err(BootExecError::quiesced(status_errno(e))),
-        }
-    }
+        },
+        || unsafe { nv_rs_os_busy_us(10) },
+    )?
+    .is_some();
     if !linked {
         return Err(BootExecError::quiesced(-110));
     }
     unsafe { gsp_log(pci, 71, queue.statq_count, 580) };
 
     let mut seq_cmds = 0u32;
-    for _ in 0..GSP_BOOT_POLL_ITERS {
-        let recv = queue
-            .recv_one_580(
-                shared.as_mut_slice(),
-                scratch,
-                || unsafe { gsp_queue_sync_read(q_handle) },
-                |off| unsafe { gsp_queue_sync_page(q_handle, off) },
-            )
-            .map_err(status_errno)?;
-        match recv {
-            Some((_seq, rpc, plen)) => {
-                if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
-                    let ran = match execute_rpc_sequencer(
-                        host,
-                        &scratch[MSG_580_PAYLOAD_OFFSET..MSG_580_PAYLOAD_OFFSET + plen],
-                    ) {
-                        Ok(ran) => ran,
-                        Err(st) => {
-                            return Err(BootExecError {
-                                errno: status_errno(st),
-                                unquiesced: host.unquiesced,
-                            });
+    if let Some(done_seq_cmds) = poll_until_ready_or_revoked(
+        GSP_BOOT_POLL_ITERS,
+        || super::pci_is_suspend_dma_revoked(pci),
+        || {
+            let recv = queue
+                .recv_one_580(
+                    shared.as_mut_slice(),
+                    scratch,
+                    || unsafe { gsp_queue_sync_read(q_handle) },
+                    |off| unsafe { gsp_queue_sync_page(q_handle, off) },
+                )
+                .map_err(status_errno)?;
+            match recv {
+                Some((_seq, rpc, plen)) => {
+                    if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
+                        let ran = match execute_rpc_sequencer(
+                            host,
+                            &scratch[MSG_580_PAYLOAD_OFFSET..MSG_580_PAYLOAD_OFFSET + plen],
+                        ) {
+                            Ok(ran) => ran,
+                            Err(st) => {
+                                return Err(BootExecError {
+                                    errno: status_errno(st),
+                                    unquiesced: host.unquiesced,
+                                });
+                            }
+                        };
+                        seq_cmds = seq_cmds.saturating_add(ran);
+                    } else if rpc.function == event::GSP_INIT_DONE {
+                        unsafe { gsp_log(pci, 73, rpc.rpc_result, seq_cmds) };
+                        if rpc.rpc_result != 0 {
+                            return Err(BootExecError::quiesced(status_errno(NvStatus(
+                                rpc.rpc_result,
+                            ))));
                         }
-                    };
-                    seq_cmds = seq_cmds.saturating_add(ran);
-                } else if rpc.function == event::GSP_INIT_DONE {
-                    unsafe { gsp_log(pci, 73, rpc.rpc_result, seq_cmds) };
-                    if rpc.rpc_result != 0 {
-                        return Err(BootExecError::quiesced(status_errno(NvStatus(
-                            rpc.rpc_result,
-                        ))));
+                        return Ok(BootPollStep::Ready(seq_cmds));
                     }
-                    return Ok(seq_cmds);
+                    Ok(BootPollStep::ContinueNow)
                 }
+                None => Ok(BootPollStep::Pending),
             }
-            None => unsafe { nv_rs_os_busy_us(10) },
-        }
+        },
+        || unsafe { nv_rs_os_busy_us(10) },
+    )? {
+        return Ok(done_seq_cmds);
     }
     Err(BootExecError::quiesced(-110))
 }

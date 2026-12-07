@@ -267,6 +267,15 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 }
 #endif
 
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
+{
+    if (!pdev || !pdev->bus)
+        return 0;
+    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+           ((u32)pdev->bus->number << 8) |
+           (u32)PCI_SLOT(pdev->devfn);
+}
+
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
@@ -303,6 +312,10 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_open_trace("remove-enter");
     nv_rs_hwmon_unregister(pdev);
+    /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
+     * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
+     * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
+    nv_rs_gpu_owner_unregister_open(owner);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
@@ -317,6 +330,21 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
+    /* Ensure any runtime worker and any remaining diagnostic GA10x or native
+     * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
+     * nv_rs_gpu_owner_remove() retires PCI access. */
+    {
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev));
+        if (stop_err)
+            dev_warn(&pdev->dev,
+                     "runtime worker teardown reported error during remove (%d)\n",
+                     stop_err);
+        if (clean_err)
+            dev_warn(&pdev->dev,
+                     "final GSP/GA10x teardown reported error during remove (%d)\n",
+                     clean_err);
+    }
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }
@@ -366,15 +394,6 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
     return pci_num_vf(pdev);
 }
 #endif
-
-static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
-{
-    if (!pdev || !pdev->bus)
-        return 0;
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
-}
 
 #ifdef CONFIG_PM
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)

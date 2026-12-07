@@ -33,6 +33,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
+    bool open_removing;
     bool registered,owns_pci;
     struct mutex runtime_lock;
     struct completion runtime_ready;
@@ -1245,6 +1246,9 @@ static int open_gpu(struct inode *inode, struct file *file)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
 
+    if (smp_load_acquire(&owner->open_removing))
+        return -ENODEV;
+
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
      * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
@@ -1305,15 +1309,23 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     return error;
 }
 
+void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->open_removing, true);
+    if (owner->open_registered) {
+        misc_deregister(&owner->open_device);
+        owner->open_registered = false;
+    }
+}
+
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
         return;
     nv_rs_gpu_mark_removed(owner->gpu);
-    if (owner->open_registered) {
-        misc_deregister(&owner->open_device);
-        owner->open_registered = false;
-    }
+    nv_rs_gpu_owner_unregister_open(owner);
     if (owner->registered) {
         int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
         if (error) {
