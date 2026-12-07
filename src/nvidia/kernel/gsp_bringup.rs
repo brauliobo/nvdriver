@@ -4684,6 +4684,7 @@ mod tests {
 
         let initial = 12;
         assert!(!boot_dma_invalidated(initial, initial, false));
+        assert!(boot_dma_invalidated(initial, initial + 1, false));
         assert!(boot_dma_invalidated(initial, initial + 1, true));
         assert!(boot_dma_invalidated(initial, initial + 2, false));
     }

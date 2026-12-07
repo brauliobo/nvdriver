@@ -83,6 +83,11 @@ int main(void){
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
  u64 generation = nv_rs_pci_suspend_dma_gen(lease);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+ nv_rs_pci_advance_suspend_dma_gen(lease);
+ CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 1);
+ CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease) && p.master);
+ CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE && p.master);
+ generation++;
  nv_rs_pci_revoke_bus_master_for_suspend(lease);
  CHECK(nv_rs_pci_is_suspend_dma_revoked(lease) && !p.master);
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 1);

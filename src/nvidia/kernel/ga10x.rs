@@ -2187,6 +2187,7 @@ mod tests {
         slot.state.store(BOOTING, Ordering::Release);
         let generation = 12;
         assert!(slot.boot_publishable_for_dma(generation, generation, false));
+        assert!(!slot.boot_publishable_for_dma(generation, generation + 1, false));
         assert!(!slot.boot_publishable_for_dma(generation, generation + 1, true));
         assert!(!slot.boot_publishable_for_dma(generation, generation + 2, false));
     }

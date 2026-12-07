@@ -997,6 +997,13 @@ void nv_rs_pci_dma_release(struct nv_rs_pci *p)
     if (!WARN_ON_ONCE(!p->dma_users)) p->dma_users--;
     mutex_unlock(&p->access);
 }
+void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->access);
+    p->suspend_dma_gen++;
+    mutex_unlock(&p->access);
+}
+
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 {
     if (!p)

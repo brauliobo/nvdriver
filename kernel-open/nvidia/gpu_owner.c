@@ -25,11 +25,13 @@
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
+extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
     struct mutex operation;
+    struct mutex diagnostic_open;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
@@ -1258,6 +1260,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     if (!owner) return -ENOMEM;
     owner->pci = pci;
     mutex_init(&owner->operation);
+    mutex_init(&owner->diagnostic_open);
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
@@ -1292,15 +1295,18 @@ struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
     return nv_rs_pci_get(owner->pci) ? owner->pci : NULL;
 }
 
-static int open_gpu(struct inode *inode, struct file *file)
+bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 {
-    struct miscdevice *device = file->private_data;
-    struct nv_rs_gpu_owner *owner;
+    return mutex_trylock(&owner->diagnostic_open);
+}
 
-    if (!device)
-        return -ENODEV;
-    owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
+{
+    mutex_unlock(&owner->diagnostic_open);
+}
 
+static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
+{
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
 
@@ -1310,7 +1316,9 @@ static int open_gpu(struct inode *inode, struct file *file)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
+        smp_load_acquire(&owner->aer_recovering) ||
+        (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
+         !nv_rs_gpu_pm_has_resume_failed(owner->gpu)))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
         if (smp_load_acquire(&owner->runtime_stopping) ||
@@ -1327,6 +1335,22 @@ static int open_gpu(struct inode *inode, struct file *file)
      * Remove joins the callback before retiring and freeing the owner. */
     nv_rs_open_trace("glue-enter");
     return nv_rs_gpu_first_open(&owner->key);
+}
+
+static int open_gpu(struct inode *inode, struct file *file)
+{
+    struct miscdevice *device = file->private_data;
+    struct nv_rs_gpu_owner *owner;
+    int error;
+
+    if (!device)
+        return -ENODEV;
+    owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+        return -EBUSY;
+    error = open_gpu_locked(owner);
+    nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    return error;
 }
 
 static const struct file_operations gpu_open_operations = {
