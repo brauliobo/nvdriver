@@ -45,4 +45,5 @@ void nv_rs_gpu_mark_removed(void *storage);
 void nv_rs_gpu_release_driver(void *storage);
 void nv_rs_gpu_retry_cleanup(void *storage);
 int nv_rs_gpu_retry_gp100_hbm_restore(void *storage);
+bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 #endif

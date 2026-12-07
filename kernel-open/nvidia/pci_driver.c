@@ -31,7 +31,6 @@ extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
-extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_reset_required(const void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_engine_quiescence_confirmed(u32 gpu_id);

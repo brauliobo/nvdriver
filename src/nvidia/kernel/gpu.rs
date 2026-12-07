@@ -620,6 +620,9 @@ impl GpuLease {
             self.identity()?;
             let _power = PowerReference::acquire((*self.raw.as_ptr()).pci)?;
             self.identity()?;
+            if (&*ptr::addr_of!((*self.raw.as_ptr()).pm)).is_runtime_suspended() {
+                return Err(-16);
+            }
             Ok(body())
         }
     }

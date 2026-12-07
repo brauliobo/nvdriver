@@ -45,6 +45,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    atomic_t aer_recovery_gen;
     bool aer_recovering;
     bool aer_admission_blocked;
     bool aer_frozen;
@@ -812,10 +813,16 @@ int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
+    int aer_gen;
     if (out_worker_started)
         *out_worker_started = false;
     if (!owner || !runtime_engines)
         return 0;
+    /* Sample the AER recovery generation before checking any recovery gate or
+     * acquiring a runtime-PM power reference so we can prove under runtime_lock
+     * that our power reference was not taken with pm_runtime_get_noresume()
+     * while pm_runtime_disable() was held during an overlapping AER cycle. */
+    aer_gen = atomic_read_acquire(&owner->aer_recovery_gen);
     /* Refuse to spawn a runtime worker while PCIe AER recovery is in flight so
      * concurrent RM-node opens or PM resumes cannot touch hardware or re-enable
      * Bus Master before slot_reset decides recovery. */
@@ -846,7 +853,10 @@ int nv_rs_gpu_owner_runtime_start_tracked(struct nv_rs_gpu_owner *owner,
     mutex_lock(&owner->runtime_lock);
     if (smp_load_acquire(&owner->aer_recovering) ||
         (!nv_rs_pci_is_pm_resuming(pci) &&
-         smp_load_acquire(&owner->aer_admission_blocked))) {
+         smp_load_acquire(&owner->aer_admission_blocked)) ||
+        atomic_read_acquire(&owner->aer_recovery_gen) != aer_gen ||
+        (!nv_rs_pci_is_pm_resuming(pci) && owner->gpu &&
+         nv_rs_gpu_pm_is_runtime_suspended(owner->gpu))) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -1074,8 +1084,10 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (recovering) {
         smp_store_release(&owner->aer_admission_blocked, true);
         smp_store_release(&owner->aer_recovering, true);
+        (void)atomic_inc_return(&owner->aer_recovery_gen);
     } else {
         smp_store_release(&owner->aer_recovering, false);
+        (void)atomic_inc_return(&owner->aer_recovery_gen);
         smp_store_release(&owner->aer_admission_blocked, false);
     }
 }
@@ -1094,6 +1106,7 @@ void nv_rs_gpu_owner_aer_begin_error(struct nv_rs_gpu_owner *owner, bool frozen)
         return;
     smp_store_release(&owner->aer_admission_blocked, true);
     smp_store_release(&owner->aer_recovering, true);
+    (void)atomic_inc_return(&owner->aer_recovery_gen);
     WRITE_ONCE(owner->aer_frozen, frozen);
     WRITE_ONCE(owner->aer_stop_failed, false);
     WRITE_ONCE(owner->aer_reset_canary_armed, false);
@@ -1220,6 +1233,7 @@ void nv_rs_gpu_owner_aer_finish_recovery(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
         return;
+    (void)atomic_inc_return(&owner->aer_recovery_gen);
     smp_store_release(&owner->aer_admission_blocked, false);
 }
 
@@ -1370,6 +1384,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
+    atomic_set(&owner->aer_recovery_gen, 0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
