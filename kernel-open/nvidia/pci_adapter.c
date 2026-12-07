@@ -1034,11 +1034,10 @@ u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
     return generation;
 }
-int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
+static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
 {
     int error = 0;
-    if (!p) return -EINVAL;
-    mutex_lock(&p->access);
+
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
     } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
@@ -1076,6 +1075,28 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
             }
         }
     }
+    return error;
+}
+int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
+{
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bus_master_locked(p, enable);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p, u64 expected_gen)
+{
+    int error = -ESTALE;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (p->suspend_dma_gen == expected_gen)
+        error = nv_rs_pci_bus_master_locked(p, false);
     mutex_unlock(&p->access);
     return error;
 }

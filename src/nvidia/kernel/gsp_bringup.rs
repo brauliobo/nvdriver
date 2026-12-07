@@ -122,8 +122,6 @@ unsafe extern "C" {
     fn nv_rs_gsp_falcon_stop_error(pci: *mut c_void, status: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
-    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_suspend_dma_gen(pci: *mut c_void) -> u64;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
@@ -2154,17 +2152,18 @@ impl GspSessionPool {
     #[allow(clippy::too_many_arguments)]
     fn install(
         &mut self,
-        gpu_id: u32,
         pci: *mut c_void,
         family: ArchFamily,
         indices: RingIndices,
         mut dma: NativeDma,
         mut bus_master: crate::pci::BootBusMaster,
+        suspend_gen: u64,
         wpr_dma: DmaBuffer,
         cmdq_dma: DmaBuffer,
         msgq_dma: DmaBuffer,
         mut workspace: HeapWorkspace,
     ) -> Result<(), i32> {
+        let gpu_id = dma.gpu_id();
         if let Some(existing) = self
             .sessions
             .iter_mut()
@@ -2185,7 +2184,10 @@ impl GspSessionPool {
             // The GPU has already booted, so its GSP is running with these addresses: stop it
             // first, exactly as the non-install path does. `DmaBuffer` has no `Drop`, so
             // whatever cannot be released safely is leaked deliberately and quarantined.
-            let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
+            let engine_stopped = if pci.is_null()
+                || !reset_gsp_falcon_applies_to(family)
+                || unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) }
+            {
                 false
             } else {
                 let mut host = GspPciHost {
@@ -2195,7 +2197,7 @@ impl GspSessionPool {
                 };
                 nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, family).is_ok()
             };
-            let mastering_disabled = unsafe { bus_master.confirm_disabled(pci) }.is_ok();
+            let mastering_disabled = unsafe { bus_master.confirm_disabled_for_gen(pci, suspend_gen) }.is_ok();
             if engine_stopped && mastering_disabled {
                 if let Err(error) =
                     release_boot_dma(workspace.as_mut(), &mut dma, wpr_dma, cmdq_dma, msgq_dma)
@@ -2410,9 +2412,13 @@ impl NativeDma {
         Ok(Self { dma, retirement })
     }
 
+    fn gpu_id(&self) -> u32 {
+        (self.retirement.key - 1) as u32
+    }
+
     #[inline(never)]
     fn retire(self) {
-        NATIVE_DMA_QUARANTINE.record((self.retirement.key - 1) as u32);
+        NATIVE_DMA_QUARANTINE.record(self.gpu_id());
         self.retirement
             .abandon_or_retain(self.dma, |dma| dma.abandon_pci().is_ok());
     }
@@ -4210,17 +4216,6 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
     }
 }
 
-fn boot_dma_invalidated(expected: u64, current: u64, revoked: bool) -> bool {
-    revoked || current != expected
-}
-
-fn native_boot_dma_invalidated(pci: *mut c_void, generation: u64) -> bool {
-    unsafe {
-        let revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
-        boot_dma_invalidated(generation, nv_rs_pci_suspend_dma_gen(pci), revoked)
-    }
-}
-
 fn diagnostic_boot_result(result: Result<(), i32>, dma_released: bool) -> Result<(), i32> {
     result.and(if dma_released { Ok(()) } else { Err(-5) })
 }
@@ -4285,7 +4280,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Ok(());
     }
 
-    let generation = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
+    let suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) };
 
     // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
@@ -4360,7 +4355,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let mut bus_master = crate::pci::BootBusMaster::default();
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
-        if native_boot_dma_invalidated(pci, generation) {
+        if unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) } {
             return Err(-5);
         }
         {
@@ -4488,7 +4483,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
-    let invalidated = native_boot_dma_invalidated(pci, generation);
+    let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
     match outcome_res {
         Ok(outcome)
             if level >= 9
@@ -4497,12 +4492,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         {
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(
-                gpu_id,
                 pci,
                 family,
                 outcome.indices,
                 dma,
                 bus_master,
+                suspend_gen,
                 wpr_dma,
                 cmdq_dma,
                 msgq_dma,
@@ -4559,7 +4554,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         }
         res => {
             let stopped = !bootstrap_begun || (!invalidated && stop_gsp_engine(lease, family));
-            let mastering_disabled = unsafe { bus_master.confirm_disabled(pci) }.is_ok();
+            let disabled = unsafe { bus_master.confirm_disabled_for_gen(pci, suspend_gen) };
+            let mastering_disabled = disabled.is_ok()
+                || (!bootstrap_begun && disabled == Err(crate::pci::ESTALE));
             let res = res.map(|_| ()).and(if level >= 9 { Err(-5) } else { Ok(()) });
             if stopped && mastering_disabled {
                 if let Err(error) =
@@ -4683,6 +4680,8 @@ mod tests {
 
     #[test]
     fn native_boot_rejects_a_completed_suspend_resume_cycle() {
+        use crate::pci::boot_dma_invalidated;
+
         let initial = 12;
         assert!(!boot_dma_invalidated(initial, initial, false));
         assert!(boot_dma_invalidated(initial, initial + 1, true));

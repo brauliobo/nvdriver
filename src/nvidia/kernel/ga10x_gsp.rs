@@ -20,7 +20,7 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
-use crate::pci::BootBusMaster;
+use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
@@ -33,7 +33,6 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
-    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -607,6 +606,7 @@ pub(crate) struct Ga10xGsp {
     dma: LinuxDma,
     dma_open: bool,
     bus_master: BootBusMaster,
+    suspend_gen: u64,
     tearing_down: bool,
     teardown_write_failed: Cell<bool>,
     /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
@@ -648,6 +648,7 @@ pub(crate) struct Ga10xGsp {
     /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
     sysmem_flush: DmaBuf,
+    sysmem_flush_programmed: bool,
     /// GB20x: the GSP-FMC image and its `GSP_FMC_BOOT_PARAMS`, both read by the FSP and the GSP at boot.
     fmc: DmaBuf,
     fmc_args: DmaBuf,
@@ -3070,17 +3071,19 @@ impl Ga10xGsp {
     fn program_sysmem_flush(&mut self) -> Result<(), i32> {
         self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
         let addr = self.sysmem_flush.addr();
-        if self.turing() {
-            if (addr >> 40) != 0 {
-                self.error(
-                    b"Turing sysmem flush DMA address exceeds 40 bits (dma)\0",
-                    addr,
-                    0,
-                    0,
-                    0,
-                );
-                return Err(EINVAL);
-            }
+        let turing = self.turing();
+        if turing && addr >> 40 != 0 {
+            self.error(
+                b"Turing sysmem flush DMA address exceeds 40 bits (dma)\0",
+                addr,
+                0,
+                0,
+                0,
+            );
+            return Err(EINVAL);
+        }
+        self.sysmem_flush_programmed = true;
+        if turing {
             self.wr(0x10_0c10, (addr >> 8) as u32);
         } else if fsp::boots_through_fsp(self.fw_family) {
             fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO)?;
@@ -3905,23 +3908,29 @@ impl Ga10xGsp {
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
         let firmware_exposed = self.launch_reached || self.running || self.frts_started;
+        let flush_exposed = self.sysmem_flush.live && self.sysmem_flush_programmed;
+        let dma_exposed = firmware_exposed || flush_exposed;
         let mut quiesced = true;
         self.tearing_down = true;
-        if firmware_exposed || self.bus_master.may_be_enabled() {
+        if dma_exposed || self.bus_master.may_be_enabled() {
+            let invalidated = unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) };
             if firmware_exposed || self.ga100_hbm_baseline != 0 {
-                quiesced = !unsafe { nv_rs_pci_is_suspend_dma_revoked(self.pci) } && self.unload();
+                quiesced = !invalidated && self.unload();
             }
-            if let Err(rc) = unsafe { self.bus_master.confirm_disabled(self.pci) } {
-                quiesced = false;
-                self.error(
-                    b"fini: PCI bus-master disable failed (errno): system memory kept\0",
-                    rc as u64,
-                    0,
-                    0,
-                    0,
-                );
+            let disabled = unsafe { self.bus_master.confirm_disabled_for_gen(self.pci, self.suspend_gen) };
+            if let Err(rc) = disabled {
+                if rc != ESTALE || dma_exposed {
+                    quiesced = false;
+                    self.error(
+                        b"fini: PCI bus-master disable failed (errno): system memory kept\0",
+                        rc as u64,
+                        0,
+                        0,
+                        0,
+                    );
+                }
             }
-            if quiesced && self.sysmem_flush.live {
+            if quiesced && !invalidated && disabled.is_ok() && flush_exposed && self.rd(0) != u32::MAX {
                 if fsp::boots_through_fsp(self.fw_family) {
                     let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci, self.teardown_writes()), 0);
                 } else {
@@ -3932,7 +3941,7 @@ impl Ga10xGsp {
                 }
             }
             quiesced &= !self.teardown_write_failed.get()
-                && (!firmware_exposed || !unsafe { nv_rs_pci_is_suspend_dma_revoked(self.pci) });
+                && (!dma_exposed || !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) });
         }
         self.tearing_down = false;
         if quiesced {
@@ -4932,6 +4941,20 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
     unsafe { Heap::<Ga10xGsp>::zeroed() }
 }
 
+#[cfg(test)]
+#[test]
+fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1;
+    assert!(gsp.fini().dma_closed);
+
+    gsp.sysmem_flush.live = true;
+    gsp.sysmem_flush_programmed = true;
+    assert!(!gsp.fini().dma_closed);
+    assert!(gsp.sysmem_flush.live);
+}
+
 pub(crate) struct BootFailure {
     pub error: i32,
     pub dma_leaked: bool,
@@ -4942,9 +4965,14 @@ pub(crate) struct BootFailure {
 
 /// Boots GSP-RM using the zeroed state from [`alloc_state`]. On failure the caller
 /// retains any DMA owner still holding the PCI lease and any unrestored GA100 HBM baseline.
-pub(crate) fn boot(mut h: Heap<Ga10xGsp>, pci: *mut c_void) -> Result<Heap<Ga10xGsp>, BootFailure> {
+pub(crate) fn boot(
+    mut h: Heap<Ga10xGsp>,
+    pci: *mut c_void,
+    suspend_gen: u64,
+) -> Result<Heap<Ga10xGsp>, BootFailure> {
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
+    g.suspend_gen = suspend_gen;
     g.gmc = gmc_active();
     if g.gmc {
         note(

@@ -16,6 +16,7 @@ use crate::ga10x_gsp::{
 };
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
+use crate::pci::{boot_dma_invalidated, nv_rs_pci_is_suspend_dma_revoked, nv_rs_pci_suspend_dma_gen};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -25,7 +26,8 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
-    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
@@ -82,10 +84,14 @@ impl Slot {
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
-        self.state.store(
-            if quarantine { QUARANTINED } else { FREE },
-            Ordering::Release,
-        );
+        let state = if quarantine { QUARANTINED } else { FREE };
+        let previous = self.state.swap(state, Ordering::Release);
+        #[cfg(not(any(test, feature = "host")))]
+        if previous == BOOTING_SUSPEND_LOST {
+            unsafe { nv_rs_pci_notify_boot_ended() };
+        }
+        #[cfg(any(test, feature = "host"))]
+        let _ = previous;
     }
 
     fn finish_failed_boot(
@@ -102,6 +108,10 @@ impl Slot {
 
     fn boot_publishable(&self) -> bool {
         self.state.load(Ordering::Acquire) == BOOTING
+    }
+
+    fn boot_publishable_for_dma(&self, expected: u64, current: u64, revoked: bool) -> bool {
+        self.boot_publishable() && !boot_dma_invalidated(expected, current, revoked)
     }
 
     fn publish_booted(&self, gpu: *mut Ga10xGpu, pci: usize, dsn: u64) {
@@ -1692,6 +1702,7 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
 }
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+    let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
     if crate::gsp_bringup::native_dma_quarantined(gpu_id) {
         ga10x_gsp::error(
             pci,
@@ -1790,7 +1801,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             ga10x_gsp::free(g.scratch);
             return Err((ENOMEM, false, 0));
         };
-        g.gsp = match ga10x_gsp::boot(state, pci) {
+        g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
             Ok(gsp) => gsp.into_raw(),
             Err(failed) => {
                 firmware_started =
@@ -1822,9 +1833,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     })();
     #[cfg(not(test))]
     let publish_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-    let lost = !slot.boot_publishable()
-        || crate::gsp_bringup::native_dma_quarantined(gpu_id)
-        || unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
+    let revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(pci) };
+    let current_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
+    let lost = !slot.boot_publishable_for_dma(suspend_gen, current_gen, revoked)
+        || crate::gsp_bringup::native_dma_quarantined(gpu_id);
     match r {
         Ok((mut h, rm)) => {
             if lost {
@@ -2167,6 +2179,16 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_refuses_publication_after_a_completed_suspend_resume_cycle() {
+        let slot = EMPTY;
+        slot.state.store(BOOTING, Ordering::Release);
+        let generation = 12;
+        assert!(slot.boot_publishable_for_dma(generation, generation, false));
+        assert!(!slot.boot_publishable_for_dma(generation, generation + 1, true));
+        assert!(!slot.boot_publishable_for_dma(generation, generation + 2, false));
     }
 
     #[test]

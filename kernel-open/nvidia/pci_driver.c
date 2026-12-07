@@ -588,8 +588,10 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     if (out_was_revoked)
         *out_was_revoked = false;
 
-    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS)
+    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
+        nv_rs_pm_return_to_d3hot(pdev, false);
         return -EBUSY;
+    }
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
@@ -1023,10 +1025,30 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     return PCI_ERS_RESULT_NEED_RESET;
 }
 
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_aer_boot_wait);
+
+void nv_rs_pci_notify_boot_ended(void)
+{
+    wake_up_all(&nv_rs_aer_boot_wait);
+}
+
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+
+    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
+        pci_clear_master(pdev);
+        if (!wait_event_timeout(nv_rs_aer_boot_wait,
+                                (quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id)) !=
+                                    NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS,
+                                msecs_to_jiffies(10000))) {
+            dev_err(&pdev->dev,
+                    "nvidia_rs: GA10x boot did not retire during AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
+                    gpu_id);
+            return PCI_ERS_RESULT_DISCONNECT;
+        }
+    }
 
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         pci_clear_master(pdev);
@@ -1036,9 +1058,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 gpu_id);
         return PCI_ERS_RESULT_DISCONNECT;
     }
-
-    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS)
-        return PCI_ERS_RESULT_DISCONNECT;
 
     if (pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);

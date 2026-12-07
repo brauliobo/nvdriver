@@ -14,6 +14,7 @@ void *nv_rs_fixture_owner(void)
 }
 void nv_rs_fixture_command_read_error(int error) { owner.command_read_error = error; }
 bool nv_rs_fixture_bus_master_enabled(void) { return owner.master; }
+unsigned int nv_rs_fixture_bus_master_clears(void) { return owner.master_clears; }
 u32 nv_rs_fixture_queries(void){return lookup_calls;}
 bool nv_rs_fixture_balanced(void){return target.references==1&&lookup_gets==lookup_puts;}
 bool nv_rs_fixture_clean(void){return !allocations&&owner.references==1&&!owner.enables&&!owner.region&&!owner.mappings;}

@@ -102,6 +102,11 @@ int main(void){
  CHECK(!nv_rs_pci_clear_suspend_dma_revoked(NULL));
  CHECK(nv_rs_pci_clear_suspend_dma_revoked(lease));
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 2);
+ CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+ unsigned int master_clears = p.master_clears;
+ CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE);
+ CHECK(p.master && p.master_clears == master_clears);
+ CHECK(!nv_rs_pci_bus_master_disable_for_gen(lease, generation + 2) && !p.master);
  CHECK(!nv_rs_pci_clear_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) && ready_calls == 1);
