@@ -1203,10 +1203,7 @@ pub mod mmu_v2_pascal {
 
     /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
     /// Writes BOTH `0x100cb8` (`INVALIDATE_PDB`) and `0x100cec` (`INVALIDATE_UPPER_PDB`).
-    pub fn encode_tlb_invalidate_mmio(
-        p: TlbInvalidateParams,
-        wait_for_fifo_empty: bool,
-    ) -> [MmioOp; 4] {
+    pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 4] {
         let pdb_lo = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
         let pdb_hi = ((p.pdb_phys >> 40) as u32) & 0x000f_ffff;
         let mut inv_val: u32 = 1u32 << 31; // TRIGGER
@@ -1238,11 +1235,7 @@ pub mod mmu_v2_pascal {
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
                 mask: MMU_CTRL_PRI_FIFO_EMPTY,
-                expect: if wait_for_fifo_empty {
-                    MMU_CTRL_PRI_FIFO_EMPTY
-                } else {
-                    0
-                },
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -2351,7 +2344,7 @@ mod tests {
             ack_type: 1,
             cache_level: 0,
         };
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(params, true);
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(params);
         assert_eq!(
             ops[0],
             MmioOp::Write32 {
@@ -2676,7 +2669,7 @@ mod tests {
     }
 
     #[test]
-    fn pascal_invalidate_ack_modes_match_fifo_state() {
+    fn pascal_invalidate_requires_fifo_empty() {
         use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_space};
         let idle = 0x0020_8001;
         assert!(invalidate_space(idle));
@@ -2692,13 +2685,11 @@ mod tests {
             ack_type: 1,
             cache_level: 0,
         };
-        for wait_for_fifo_empty in [true, false] {
-            let ops = encode_tlb_invalidate_mmio(params, wait_for_fifo_empty);
-            let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
-                panic!("the fourth op is the poll");
-            };
-            assert_eq!(idle & mask == expect, wait_for_fifo_empty);
-            assert_ne!(0x0020_0001 & mask == expect, wait_for_fifo_empty);
-        }
+        let ops = encode_tlb_invalidate_mmio(params);
+        let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
+            panic!("the fourth op is the poll");
+        };
+        assert_eq!(0x0000_8000 & mask, expect);
+        assert_ne!(0x0001_0000 & mask, expect);
     }
 }

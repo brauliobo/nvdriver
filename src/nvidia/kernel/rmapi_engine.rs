@@ -50,7 +50,8 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
-    fn nv_rs_pascal_tlb_ack() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
@@ -884,12 +885,14 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed
     }
 
-    fn clear_runtime_vecs_preserving_unconfirmed(&mut self, clear_gr_state: bool) {
+    fn clear_runtime_vecs_preserving_unconfirmed(&mut self, clear_gr_state: bool, runlist_clean: bool) {
         if clear_gr_state {
             self.tsg_gr_ctxs.clear_and_free();
         }
-        self.tracked_tsgs.clear_and_free();
-        self.tracked_channels.clear_and_free();
+        if runlist_clean {
+            self.tracked_tsgs.clear_and_free();
+            self.tracked_channels.clear_and_free();
+        }
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
         self.owned_pt_4k.clear_and_free();
@@ -901,7 +904,7 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
-        self.clear_runtime_vecs_preserving_unconfirmed(true);
+        self.clear_runtime_vecs_preserving_unconfirmed(true, true);
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
@@ -1636,6 +1639,7 @@ impl LiveEngine {
             }
             return st;
         }
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
         status::OK
     }
 
@@ -4017,13 +4021,13 @@ impl LiveEngine {
         Ok((inst, bind_word))
     }
 
-    /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
-    /// and caches them so subsequent RM user runlist rebuilds preserve them.
+    /// Update the UVM entries and submit the shared RM/UVM runlist.
     #[inline(never)]
     pub fn uvm_submit_ce_runlist(
         &mut self,
         runlist: u32,
         entries: &[(u16, u16, u64, u64)],
+        runlists: &dyn RunlistOwner,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
@@ -4039,22 +4043,14 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
-        let mut prev = core::mem::replace(&mut self.uvm_rl_entries[rl], next);
+        let mut discarded = core::mem::replace(&mut self.uvm_rl_entries[rl], next);
         let gpu_id = self.gpu_id;
-        let st = self.runlist_begin(gpu_id, runlist);
+        let st = runlists.submit_runlist(self, gpu_id, runlist);
         if st != status::OK {
-            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
-            failed.clear_and_free();
-            return st;
+            core::mem::swap(&mut self.uvm_rl_entries[rl], &mut discarded);
         }
-        let st = self.runlist_submit(gpu_id, runlist);
-        if st != status::OK {
-            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
-            failed.clear_and_free();
-            return st;
-        }
-        prev.clear_and_free();
-        status::OK
+        discarded.clear_and_free();
+        st
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
@@ -5630,6 +5626,42 @@ impl LiveEngine {
         ]
     }
 
+    fn append_single_runlist_channel(&mut self, gpu: u32, channel: nv_rs_core::fifo::RunlistChannel) -> NvStatus {
+        let Ok(words) = nv_rs_core::fifo::single_channel_runlist(channel) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let st = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
+        if st != status::OK {
+            return st;
+        }
+        self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]])
+    }
+
+    fn write_runlist_entry(&mut self, words: &[u32]) -> NvStatus {
+        let entry_bytes = (words.len() * 4) as u32;
+        if self.runlist_write_pos + entry_bytes > 0x2_0000 {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let rl = self.runlist_active as usize;
+        let base = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])] + u64::from(self.runlist_write_pos);
+        for (i, &word) in words.iter().enumerate() {
+            if let Err(st) = self.pramin_write32_checked(base + 4 * i as u64, word) {
+                return st;
+            }
+        }
+        self.runlist_write_pos += entry_bytes;
+        self.runlist_entries += 1;
+        status::OK
+    }
+
+    fn unbind_tracked_channels(&self) -> bool {
+        let mut clean = true;
+        for &ch in self.tracked_channels.as_slice() {
+            clean &= self.pci_write32_checked(CCSR_BASE + 8 * u64::from(ch), 0).is_ok();
+        }
+        clean
+    }
+
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
         self.scrub_ce.active = false;
@@ -5639,6 +5671,7 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
+        let mut channels_clean = self.tracked_channels.is_empty();
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
@@ -5732,8 +5765,8 @@ impl LiveEngine {
                 }
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
-            for &ch in self.tracked_channels.as_slice() {
-                self.wr32(CCSR_BASE + 8 * u64::from(ch), 0);
+            if runlist_clean && scheduler_clean {
+                channels_clean = self.unbind_tracked_channels();
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
@@ -5796,6 +5829,9 @@ impl LiveEngine {
                         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
                             if v & self.used_runlists == 0 {
                                 runlist_clean = true;
+                                if scheduler_clean {
+                                    channels_clean = self.unbind_tracked_channels();
+                                }
                                 break;
                             }
                         }
@@ -5854,7 +5890,8 @@ impl LiveEngine {
         if self.active && !self.pci.is_null() && !self.prepared_map_links.is_empty() {
             self.abort_prepared_map_links();
         }
-        let quiesced = runlist_clean && scheduler_clean && gr_idle_clean;
+        runlist_clean &= scheduler_clean && channels_clean;
+        let quiesced = runlist_clean && gr_idle_clean;
         let has_sparse_adopt_pending = self
             .unresolved_pt_detaches
             .as_slice()
@@ -5927,11 +5964,10 @@ impl LiveEngine {
             && self.failed_pte_restores.is_empty()
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
-            && !self.pt_quiescence_unconfirmed;
-        runlist_clean &= scheduler_clean;
-        let hw_clean = runlist_clean && gr_idle_clean && gv100_bar1_clean;
-        if !pt_clean || !hw_clean {
-            self.pt_quiescence_unconfirmed = true;
+            && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
+        let hw_clean = quiesced && gv100_bar1_clean;
+        self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
+        if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
                 let pending =
                     self.unresolved_pt_detaches
@@ -5955,7 +5991,7 @@ impl LiveEngine {
         if pt_clean && hw_clean {
             self.clear_and_free();
         } else {
-            self.clear_runtime_vecs_preserving_unconfirmed(gr_idle_clean);
+            self.clear_runtime_vecs_preserving_unconfirmed(gr_idle_clean, runlist_clean);
         }
         self.clear_pfifo_pbdma_intrs();
         let bar1_clean = match self.restore_pascal_userd_bar1() {
@@ -6065,19 +6101,16 @@ impl LiveEngine {
                 if !ready {
                     return Err(status::TIMEOUT);
                 }
-                let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
-                    mmu_v2_pascal::TlbInvalidateParams {
-                        pdb_phys,
-                        pdb_is_sysmem,
-                        all_va: true,
-                        all_pdb: true,
-                        replay_mode: 0,
-                        sys_membar: true,
-                        ack_type: 1,
-                        cache_level: 0,
-                    },
-                    unsafe { nv_rs_pascal_tlb_ack() != 0 },
-                );
+                let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+                    pdb_phys,
+                    pdb_is_sysmem,
+                    all_va: true,
+                    all_pdb: true,
+                    replay_mode: 0,
+                    sys_membar: true,
+                    ack_type: 1,
+                    cache_level: 0,
+                });
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;
                 }
@@ -6323,19 +6356,16 @@ impl LiveEngine {
     #[inline(never)]
     fn invalidate_pascal_bar1(&self, table: u64) -> Result<(), i32> {
         self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_SPACE)?;
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
-            mmu_v2_pascal::TlbInvalidateParams {
-                pdb_phys: table,
-                pdb_is_sysmem: false,
-                all_va: true,
-                all_pdb: false,
-                replay_mode: 0,
-                sys_membar: true,
-                ack_type: 1,
-                cache_level: 0,
-            },
-            true,
-        );
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: table,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: false,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        });
         for op in &ops[..3] {
             let MmioOp::Write32 { reg, mut val } = *op else {
                 return Err(-22);
@@ -7711,41 +7741,36 @@ impl Engine for LiveEngine {
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
-            if let Ok(words) =
-                nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
-                    tsg: SCRUB_TSG,
-                    channel: SCRUB_CHID,
-                    runqueue: 0,
-                    instance_address: self.scrub_ce.inst_vram,
-                    instance_aperture: Aperture::Video,
-                    userd_address: self.scrub_ce.userd_vram,
-                    userd_aperture: Aperture::Video,
-                    timeslice_scale: 3,
-                    timeslice_timeout: 0x80,
-                })
-            {
-                let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+            let st = self.append_single_runlist_channel(gpu, nv_rs_core::fifo::RunlistChannel {
+                tsg: SCRUB_TSG,
+                channel: SCRUB_CHID,
+                runqueue: 0,
+                instance_address: self.scrub_ce.inst_vram,
+                instance_aperture: Aperture::Video,
+                userd_address: self.scrub_ce.userd_vram,
+                userd_aperture: Aperture::Video,
+                timeslice_scale: 3,
+                timeslice_timeout: 0x80,
+            });
+            if st != status::OK {
+                return st;
             }
         }
-        let n = self.uvm_rl_entries[rl].len();
-        for i in 0..n {
+        for i in 0..self.uvm_rl_entries[rl].len() {
             let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[i];
-            if let Ok(words) =
-                nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
-                    tsg,
-                    channel: ch,
-                    runqueue: 0,
-                    instance_address: inst,
-                    instance_aperture: Aperture::Video,
-                    userd_address: userd,
-                    userd_aperture: Aperture::SystemCoherent,
-                    timeslice_scale: 3,
-                    timeslice_timeout: 0x80,
-                })
-            {
-                let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+            let st = self.append_single_runlist_channel(gpu, nv_rs_core::fifo::RunlistChannel {
+                tsg,
+                channel: ch,
+                runqueue: 0,
+                instance_address: inst,
+                instance_aperture: Aperture::Video,
+                userd_address: userd,
+                userd_aperture: Aperture::SystemCoherent,
+                timeslice_scale: 3,
+                timeslice_timeout: 0x80,
+            });
+            if st != status::OK {
+                return st;
             }
         }
         status::OK
@@ -7764,28 +7789,12 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
-        let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
-            8u32
-        } else {
-            16u32
-        };
-        if self.runlist_write_pos.saturating_add(entry_bytes) > 0x2_0000 {
-            return status::INSUFFICIENT_RESOURCES;
-        }
         let tsg_id = header[2] & 0xfff;
-        let active_rl = self.runlist_active as u8;
-        self.record_tsg(tsg_id, active_rl);
-        let rl = self.runlist_active as usize;
-        let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
-        let base = buf + u64::from(self.runlist_write_pos);
-        if self.arch_mode.is_legacy_8b_runlist() {
-            // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
-            // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
-            // header[0][31:24] = timeout.
+        let st = if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
-            let v1 = if self.arch_mode.is_pascal() {
+            let words = if self.arch_mode.is_pascal() {
                 let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
                     return status::INVALID_ARGUMENT;
                 };
@@ -7793,54 +7802,30 @@ impl Engine for LiveEngine {
             } else {
                 legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
             };
-            self.pramin_write32(base, v1[0]);
-            self.pramin_write32(base + 4, v1[1]);
-            self.runlist_write_pos += 8;
+            self.write_runlist_entry(&words)
         } else {
-            for (i, &w) in header.iter().enumerate() {
-                self.pramin_write32(base + 4 * (i as u64), w);
-            }
-            self.runlist_write_pos += 16;
+            self.write_runlist_entry(&header)
+        };
+        if st == status::OK {
+            self.record_tsg(tsg_id, self.runlist_active as u8);
         }
-        self.runlist_entries += 1;
-        status::OK
+        st
     }
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
-        let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
-            8u32
-        } else {
-            16u32
-        };
-        if self.runlist_write_pos.saturating_add(entry_bytes) > 0x2_0000 {
-            return status::INSUFFICIENT_RESOURCES;
-        }
-        let rl = self.runlist_active as usize;
-        let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
-        let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
-            // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
-            // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
-            let chid = entry[2] & 0x0fff;
-            let v1 = if self.arch_mode.is_pascal() {
+            let words = if self.arch_mode.is_pascal() {
                 let Some(words) = legacy_fifo::encode_pascal_runlist_channel(entry) else {
                     return status::INVALID_ARGUMENT;
                 };
                 words
             } else {
-                legacy_fifo::encode_runlist_channel_v1(chid)
+                legacy_fifo::encode_runlist_channel_v1(entry[2] & 0xfff)
             };
-            self.pramin_write32(base, v1[0]);
-            self.pramin_write32(base + 4, v1[1]);
-            self.runlist_write_pos += 8;
+            self.write_runlist_entry(&words)
         } else {
-            for (i, &w) in entry.iter().enumerate() {
-                self.pramin_write32(base + 4 * (i as u64), w);
-            }
-            self.runlist_write_pos += 16;
+            self.write_runlist_entry(&entry)
         }
-        self.runlist_entries += 1;
-        status::OK
     }
 
     /// Propagates checked bus-flush, PCI-write and completion-wait errors.
@@ -8427,14 +8412,42 @@ impl LiveEnginePool {
             .any(|e| e.gpu_id == gpu_id && e.pt_quiescence_unconfirmed())
     }
 
+    fn retains_recovery(engine: &LiveEngine, gpu_id: u32) -> bool {
+        engine.gpu_id == gpu_id
+            && !engine.active
+            && (engine.pt_quiescence_unconfirmed() || engine.has_pascal_userd_bar1())
+    }
+
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
-        self.engines.iter().any(|e| {
-            e.gpu_id == gpu_id && !e.active && (e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
-        })
+        self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
+        if pci.is_null() {
+            return false;
+        }
+        #[cfg(test)]
+        let removed = tests::mock_pci_removed(pci).unwrap_or_else(|| unsafe { nv_rs_pci_is_removed(pci) });
+        #[cfg(not(test))]
+        let removed = unsafe { nv_rs_pci_is_removed(pci) };
+        if removed {
+            return false;
+        }
+        let mut clean = true;
+        for engine in &mut self.engines {
+            if Self::retains_recovery(engine, gpu_id) {
+                engine.pci = pci;
+                engine.active = true;
+                clean &= engine.deactivate();
+            }
+        }
+        clean
     }
 
     #[cfg(all(test, not(nv_rs_edu_guest)))]
-    pub(crate) fn with_test_unmap_recovery(&mut self, gpu_id: u32, check: impl FnOnce(&Self)) {
+    pub(crate) fn with_test_unmap_recovery(&mut self, gpu_id: u32, check: impl FnOnce(&mut Self)) {
         let engine = &mut self.engines[0];
         engine.gpu_id = gpu_id;
         engine.record_pending_unmap_invalidation(0x1000);
@@ -10050,6 +10063,7 @@ mod tests {
 
     struct MockPramin {
         win: u32,
+        removed: bool,
         vram: BTreeMap<u64, u32>,
         bar1_bytes: Option<u64>,
         bar1_block: u32,
@@ -10085,6 +10099,7 @@ mod tests {
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
         runlist_writes: Vec<(u64, u32)>,
+        ccsr_unbinds: Vec<u64>,
         fail_ccsr_write: Option<u64>,
         fail_runlist_write: Option<u64>,
         runlist_status: u32,
@@ -10103,6 +10118,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 win: 0,
+                removed: false,
                 vram: BTreeMap::new(),
                 bar1_bytes: None,
                 bar1_block: 0,
@@ -10138,6 +10154,7 @@ mod tests {
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
                 runlist_writes: Vec::new(),
+                ccsr_unbinds: Vec::new(),
                 fail_ccsr_write: None,
                 fail_runlist_write: None,
                 runlist_status: 0,
@@ -10294,6 +10311,9 @@ mod tests {
                 self.fail_ccsr_write = None;
                 return Err(status::INVALID_STATE);
             }
+            if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) && offset % 8 == 0 && val == 0 {
+                self.ccsr_unbinds.push(offset);
+            }
             if matches!(offset, RUNLIST_BASE_REG | RUNLIST_SUBMIT_REG) {
                 self.runlist_writes.push((offset, val));
                 if self.fail_runlist_write == Some(offset) {
@@ -10376,6 +10396,14 @@ mod tests {
     std::thread_local! {
         static ACTIVE_MOCK_PCI: Cell<*mut c_void> = const { Cell::new(core::ptr::null_mut()) };
         static MOCK_PRAMIN: RefCell<Option<MockPramin>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(super) fn mock_pci_removed(pci: *mut c_void) -> Option<bool> {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return None;
+        }
+        MOCK_PRAMIN.with(|m| m.borrow().as_ref().map(|p| p.removed))
     }
 
     pub(super) fn mock_pci_read32(pci: *mut c_void, offset: u64) -> Option<Result<u32, NvStatus>> {
@@ -10477,6 +10505,7 @@ mod tests {
     fn uvm_runlist_submission_requires_checked_writes_and_completion() {
         let mock = MockPraminGuard::install();
         let expected_writes = [(RUNLIST_BASE_REG, 0x40), (RUNLIST_SUBMIT_REG, 0)];
+        let runlists = nv_rs_core::rmapi::channel::Table::new();
         for (fail_offset, writes) in [(BUS_FLUSH_REG, 0), (RUNLIST_BASE_REG, 1), (RUNLIST_SUBMIT_REG, 2)] {
             let mut eng = LiveEngine::new();
             eng.active = true;
@@ -10489,14 +10518,14 @@ mod tests {
                 m.runlist_status_reads = 0;
             });
 
-            assert_eq!(eng.uvm_submit_ce_runlist(0, &[]), status::INVALID_STATE);
+            assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::INVALID_STATE);
             assert_eq!(mock.with(|m| m.runlist_writes.clone()), expected_writes[..writes]);
             assert_eq!(mock.with(|m| m.runlist_status_reads), 0);
             assert_eq!(eng.runlist_pending[0], [writes != 0, false]);
 
             if writes != 0 {
                 mock.with(|m| m.runlist_status = 1 << 20);
-                assert_eq!(eng.uvm_submit_ce_runlist(0, &[]), status::TIMEOUT);
+                assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::TIMEOUT);
                 assert_eq!(eng.runlist_pending[0], [true, false]);
             }
             mock.with(|m| {
@@ -10505,11 +10534,71 @@ mod tests {
                 m.runlist_status = 0;
                 m.runlist_status_reads = 0;
             });
-            assert_eq!(eng.uvm_submit_ce_runlist(0, &[]), status::OK);
+            assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::OK);
             assert_eq!(mock.with(|m| m.runlist_status_reads), 1 + usize::from(writes != 0));
             assert_eq!(eng.runlist_pending[0], [false; 2]);
             eng.clear_and_free();
         }
+    }
+
+    #[test]
+    fn uvm_runlist_update_keeps_rm_channel_in_submitted_buffer() {
+        const RM_CHID: u32 = 19;
+        const UVM_CHID: u16 = 70;
+        const RUNLIST: u32 = 3;
+        struct RmRunlists;
+
+        impl RunlistOwner for RmRunlists {
+            fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
+                let st = engine.runlist_begin(gpu, runlist);
+                if st != status::OK {
+                    return st;
+                }
+                let st = engine.runlist_group(gpu, [0x8000_0001, 1, 5, 0]);
+                if st != status::OK {
+                    return st;
+                }
+                let st = engine.runlist_channel(gpu, [0x1_0000, 0, RM_CHID, 0]);
+                if st != status::OK {
+                    return st;
+                }
+                engine.runlist_submit(gpu, runlist)
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 4;
+        eng.pci = mock.pci();
+        eng.runlist_bufs[RUNLIST as usize] = [0x4_0000, 0x6_0000];
+        assert_eq!(RmRunlists.submit_runlist(&mut eng, 4, RUNLIST), status::OK);
+
+        let uvm = [(10, UVM_CHID, 0x2_0000, 0x3_0000)];
+        assert_eq!(eng.uvm_submit_ce_runlist(RUNLIST, &uvm, &RmRunlists), status::OK);
+        mock.with(|m| {
+            assert_eq!(&m.runlist_writes[2..], &[
+                (RUNLIST_BASE_REG, 0x60),
+                (RUNLIST_SUBMIT_REG, (RUNLIST << 20) | 4),
+            ]);
+            assert_eq!(m.read64(0x6_0018) as u32 & 0xfff, u32::from(UVM_CHID));
+            assert_eq!(m.read64(0x6_0038) as u32 & 0xfff, RM_CHID);
+        });
+
+        mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
+        assert_eq!(eng.uvm_submit_ce_runlist(RUNLIST, &[], &RmRunlists), status::INVALID_STATE);
+        assert_eq!(eng.uvm_rl_entries[RUNLIST as usize].as_slice(), &uvm);
+
+        mock.with(|m| m.fail_runlist_write = None);
+        assert_eq!(eng.uvm_submit_ce_runlist(RUNLIST, &[], &RmRunlists), status::OK);
+        mock.with(|m| {
+            assert_eq!(&m.runlist_writes[6..], &[
+                (RUNLIST_BASE_REG, 0x40),
+                (RUNLIST_SUBMIT_REG, (RUNLIST << 20) | 2),
+            ]);
+            assert_eq!(m.read64(0x4_0018) as u32 & 0xfff, RM_CHID);
+        });
+        eng.clear_and_free();
     }
 
     #[test]
@@ -13693,8 +13782,7 @@ mod tests {
         assert!(eng.pending_unmap_invalidation);
         eng.clear_and_free();
 
-        // Once bit 15 reads 1 (`0x0001_8000`, `PRI_FIFO_EMPTY_TRUE`), `flush_tlb_checked` and
-        // teardown succeed and clear `pending_unmap_invalidation`.
+        // The pre-trigger FIFO-space sample and the post-trigger empty sample are independent.
         mock.with(|m| {
             m.vram.clear();
             m.mmu_ctrl_val = 0x0001_8000;
@@ -13718,8 +13806,14 @@ mod tests {
         );
         assert!(eng2.pending_unmap_invalidation);
 
-        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
+        mock.with(|m| m.mmu_ctrl_post_trigger_val = Some(0x0000_8000));
         assert_eq!(eng2.flush_tlb_checked(pde3_2), Ok(()));
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_0000;
+            m.mmu_ctrl_post_trigger_val = Some(0x0000_8000);
+        });
+        assert_eq!(eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, false), status::OK);
+        assert!(!eng2.pending_unmap_invalidation);
         assert!(eng2.deactivate());
         assert!(!eng2.pt_quiescence_unconfirmed());
         assert!(!eng2.pending_unmap_invalidation);
@@ -16556,6 +16650,71 @@ mod tests {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn first_open_retries_retained_runlist_and_invalidation_before_unbind_and_lifetime_retirement() {
+        use crate::rmapi_node::check_gv100_runtime_recovery;
+
+        const GPU: u32 = 47;
+        const CHANNEL: u32 = 13;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.gpu_id = GPU;
+        eng.pci = mock.pci();
+        eng.used_runlists = 1 << 3;
+        eng.runlist_bufs[3] = [0x4_0000, 0x6_0000];
+        eng.record_channel(CHANNEL);
+        eng.record_tsg(21, 3);
+        eng.record_pending_unmap_invalidation(0x1000);
+        let (lifetime, _) = pool.uvm_engine(GPU).unwrap();
+        mock.with(|m| {
+            m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG);
+            m.fail_tlb_flush = true;
+        });
+
+        assert!(!pool.deactivate_gpu(GPU));
+        assert!(pool.has_retained_recovery(GPU));
+        assert!(!pool.uvm_lifetime_retired(lifetime));
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+
+        mock.with(|m| {
+            m.fail_runlist_write = None;
+            m.runlist_preempt_val = 1 << 3;
+            m.removed = true;
+        });
+        let writes = mock.with(|m| m.runlist_writes.len());
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Err(-16));
+        assert_eq!(mock.with(|m| m.runlist_writes.len()), writes);
+        mock.with(|m| m.removed = false);
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Err(-16));
+        let eng = &pool.engines[0];
+        assert!(!eng.active && eng.pci.is_null());
+        assert_eq!(eng.tracked_channels.as_slice(), &[CHANNEL]);
+        assert_eq!(eng.tracked_tsgs.as_slice()[0].tsg_id, 21);
+        assert!(!pool.uvm_lifetime_retired(lifetime));
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+
+        mock.with(|m| {
+            m.hub_fault_status = 0x8000_0000;
+            m.clear_runlist_preempt_on_ce_reset = true;
+        });
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Err(-16));
+        assert!(!pool.uvm_lifetime_retired(lifetime));
+        assert!(pool.engines[0].tracked_channels.is_empty());
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [CCSR_BASE + 8 * u64::from(CHANNEL)]);
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Ok(true));
+        assert!(!pool.has_retained_recovery(GPU));
+        assert!(pool.uvm_lifetime_retired(lifetime));
+        let eng = &pool.engines[0];
+        assert_eq!(eng.gpu_id, 0);
+        assert!(!eng.active && eng.pci.is_null());
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.len()), 1);
+    }
+
     #[test]
     fn deactivate_fails_on_runlist_preempt_timeout_and_gr_idle_timeout_and_clears_on_ce_recovery() {
         let mock = MockPraminGuard::install();
@@ -16932,7 +17091,7 @@ mod tests {
         };
         assert!(!pool.uvm_retire_sysmem(backing0, 0x1_0000_0000, 0x1000, extra_0));
 
-        // Case 2: If checked invalidation succeeds during `deactivate()`, debt clears and lifetime retires.
+        // Case 2: Both checked invalidations must succeed before an unmap retry clears debt.
         let (lt1, pde3_1, pde0_1, extra_1) = {
             let (lifetime, eng) = pool.uvm_engine(58).unwrap();
             let (pde3, pde0) = eng.uvm_create_vas().unwrap();
@@ -16949,7 +17108,16 @@ mod tests {
                 eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
                 status::INVALID_STATE
             );
-            mock.with(|m| m.fail_write_phys = None);
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_tlb_after = Some(m.tlb_flushes + 1);
+            });
+            assert_ne!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3), status::OK);
+            assert!(eng.has_pending_unmap_invalidation_for(pde3));
+            assert!(eng.has_pending_unmap_invalidation_for(extra_pde3));
+            mock.with(|m| m.fail_tlb_after = None);
+            assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3), status::OK);
+            assert!(!eng.pending_unmap_invalidation);
             assert!(eng.deactivate());
             (lifetime, pde3, pde0, extra_pde3)
         };

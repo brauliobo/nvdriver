@@ -1832,16 +1832,28 @@ pub(crate) unsafe fn check_gv100_pci_runtime_recovery(pci: *mut core::ffi::c_voi
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    with_uvm_backing(|engines, _| check_gv100_runtime_recovery(engines, gpu_id))
+    let recovered = with_uvm_backing(|engines, _| check_gv100_runtime_recovery(engines, gpu_id, pci))?;
+    if recovered {
+        unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::notify_backing_retirement();
+    }
+    Ok(())
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn check_gv100_runtime_recovery(engines: &LiveEnginePool, gpu_id: u32) -> Result<(), i32> {
-    if engines.has_retained_recovery(gpu_id) {
-        Err(-16)
-    } else {
-        Ok(())
+pub(crate) fn check_gv100_runtime_recovery(
+    engines: &mut LiveEnginePool,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+) -> Result<bool, i32> {
+    if !engines.has_retained_recovery(gpu_id) {
+        return Ok(false);
     }
+    if !engines.retry_retained_recovery(gpu_id, pci) {
+        return Err(-16);
+    }
+    Ok(true)
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -1853,12 +1865,13 @@ mod recovery_tests {
         let mut engines = LiveEnginePool::new();
         let gpu = 7;
 
-        assert_eq!(check_gv100_runtime_recovery(&engines, gpu), Ok(()));
+        let pci = core::ptr::null_mut();
+        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci), Ok(false));
         engines.with_test_unmap_recovery(gpu, |engines| {
-            assert_eq!(check_gv100_runtime_recovery(engines, gpu), Err(-16));
-            assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1), Ok(()));
+            assert_eq!(check_gv100_runtime_recovery(engines, gpu, pci), Err(-16));
+            assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1, pci), Ok(false));
         });
-        assert_eq!(check_gv100_runtime_recovery(&engines, gpu), Ok(()));
+        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci), Ok(false));
     }
 }
 
@@ -2586,13 +2599,22 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     runlist: u32,
     entries: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
-    unsafe {
-        let _node_guard = RmapiNodeLockGuard::acquire();
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries),
+    with_uvm_backing(|engines, node| {
+        #[cfg(test)]
+        static EMPTY_RUNLISTS: nv_rs_core::rmapi::channel::Table = nv_rs_core::rmapi::channel::Table::new();
+
+        let runlists: &dyn nv_rs_core::rmapi::channel::RunlistOwner = match node {
+            Some(node) => &node.classes.channels,
+            #[cfg(test)]
+            None => &EMPTY_RUNLISTS,
+            #[cfg(not(test))]
+            None => return nv_rs_core::rmapi::status::INVALID_STATE,
+        };
+        match engines.uvm_engine_with_lifetime(gpu_id, lifetime) {
+            Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries, runlists),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
-    }
+    })
 }
 
 #[cfg(nv_rs_edu_guest)]

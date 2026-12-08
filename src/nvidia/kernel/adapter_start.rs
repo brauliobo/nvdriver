@@ -985,6 +985,16 @@ pub(super) fn bar1_diagnostic_status(
     bar2_setup.map_err(|_| -95).and(runtime_retirement)
 }
 
+fn finish_bar2_bringup(
+    outcome: Result<(), bar2_setup::Error>,
+    runtime_retirement: Result<(), i32>,
+    teardown: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), i32> {
+    teardown()?;
+    outcome.map_err(|_| -5)?;
+    runtime_retirement
+}
+
 #[inline(never)]
 fn bar2_bringup(
     lease: &GpuLease,
@@ -1061,26 +1071,25 @@ fn bar2_bringup(
             }
         });
     }
-    runtime_retirement?;
-    let mut io = Bar2Io {
-        registers: guard,
-        default_us,
-        deadline_ns: 0,
-    };
-    let torn_down = bar2_setup::teardown(&mut io, &mut window, &plan);
-    note(
-        NOTE_BAR2_TEARDOWN,
-        match torn_down {
-            Ok(()) => 0,
-            Err(error) => bar2_error_code(error),
-        },
-    );
-    unsafe { nv_rs_pci_bar2_unmap(pci) };
-    guard.write(PRAMIN_WINDOW_REGISTER, saved_window)?;
-    match (outcome, torn_down) {
-        (Ok(()), Ok(())) => Ok(computed.heap_after_test().ok()),
-        _ => Err(-5),
-    }
+    finish_bar2_bringup(outcome, runtime_retirement, || {
+        let mut io = Bar2Io {
+            registers: guard,
+            default_us,
+            deadline_ns: 0,
+        };
+        let torn_down = bar2_setup::teardown(&mut io, &mut window, &plan);
+        note(
+            NOTE_BAR2_TEARDOWN,
+            match torn_down {
+                Ok(()) => 0,
+                Err(error) => bar2_error_code(error),
+            },
+        );
+        unsafe { nv_rs_pci_bar2_unmap(pci) };
+        guard.write(PRAMIN_WINDOW_REGISTER, saved_window)?;
+        torn_down.map_err(|_| -5)
+    })?;
+    Ok(computed.heap_after_test().ok())
 }
 
 /// Unified owner of the GPU lock interval and hardware bring-up stages for
@@ -3261,6 +3270,19 @@ mod pm_verify_tests {
             bar1_diagnostic_status(Err(bar2_setup::Error::Register(NvStatus(1))), Ok(())),
             Err(-95)
         );
+    }
+
+    #[test]
+    fn bar2_bringup_finishes_teardown_before_returning_runtime_retirement_error() {
+        for (teardown, expected) in [(Ok(()), Err(-16)), (Err(-5), Err(-5)), (Err(-19), Err(-19))] {
+            let mut torn_down = false;
+            let result = super::finish_bar2_bringup(Ok(()), Err(-16), || {
+                torn_down = true;
+                teardown
+            });
+            assert!(torn_down);
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]

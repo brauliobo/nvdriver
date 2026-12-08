@@ -376,14 +376,11 @@ pub(crate) mod test_oom {
     }
 
     pub(crate) fn should_fail() -> bool {
-        FAIL_REMAINING.with(|cell| match cell.get() {
-            Some(0) => true,
-            Some(n) => {
-                cell.set(Some(n - 1));
-                false
-            }
-            None => false,
-        })
+        FAIL_REMAINING.with(|cell| cell.get() == Some(0))
+    }
+
+    pub(crate) fn record_success() {
+        FAIL_REMAINING.with(|cell| cell.set(cell.get().map(|remaining| remaining - 1)));
     }
 
     pub(crate) struct FailAfterGuard(Option<usize>);
@@ -414,7 +411,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
-        if size == 0 || test_oom::should_fail() {
+        if size == 0 {
             return ptr::null_mut();
         }
         let Some(total) = size.checked_add(HDR) else {
@@ -423,10 +420,14 @@ mod tests {
         let Ok(layout) = Layout::from_size_align(total, 16) else {
             return ptr::null_mut();
         };
+        if test_oom::should_fail() {
+            return ptr::null_mut();
+        }
         let raw = unsafe { alloc_zeroed(layout) };
         if raw.is_null() {
             return ptr::null_mut();
         }
+        test_oom::record_success();
         unsafe {
             *(raw.cast::<usize>()) = total;
             raw.add(HDR).cast::<c_void>()
@@ -557,6 +558,16 @@ mod tests {
             assert_eq!(drops.each_ref().map(std::cell::Cell::get), [1, 0, 1, 0, 1]);
         }
         assert_eq!(drops.each_ref().map(std::cell::Cell::get), [1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn failed_allocation_does_not_consume_the_success_allowance() {
+        let _oom = test_oom::FailAfterGuard::fail_after(1);
+        let mut entries = AutoKernelVec::<u8>::new();
+        assert!(!entries.0.reserve(usize::MAX));
+        assert!(!entries.0.reserve(isize::MAX as usize));
+        assert!(entries.0.reserve(1));
+        assert!(!entries.0.reserve(INITIAL_CAP + 1));
     }
 
     #[test]
