@@ -220,11 +220,13 @@ static u32 nv_rs_uvm_iface_channel_destroy(u64 channel)
     return NV_ERR_INVALID_STATE;
 }
 
+static u32 parent_destroy_outcome = CHANNEL_MISSING;
+
 static u32 retire_parent(u64 parent)
 {
     assert(parent == 1);
-    channel_state = CHANNEL_MISSING;
-    return NV_OK;
+    channel_state = parent_destroy_outcome;
+    return parent_destroy_outcome == CHANNEL_RETIRING ? NV_ERR_INVALID_STATE : NV_OK;
 }
 
 static void nv_rs_uvm_iface_memory_free(u64 vas, u64 va)
@@ -274,7 +276,8 @@ static void assert_slot_cleared(const struct nv_rs_bridge_chan *bc)
 
 static void destroy_session(uvmGpuSessionHandle session)
 {
-    assert(nvUvmInterfaceSessionDestroy(session) == NV_OK);
+    u32 expected = parent_destroy_outcome == CHANNEL_RETIRING ? NV_ERR_INVALID_STATE : NV_OK;
+    assert(nvUvmInterfaceSessionDestroy(session) == expected);
 }
 
 int main(void)
@@ -301,6 +304,7 @@ int main(void)
     assert_slot_cleared(bc);
     bridge_chan_free_pages(retiring_pages);
 
+    parent_destroy_outcome = CHANNEL_MISSING;
     for (size_t i = 0; i < ARRAY_SIZE(destroy_parent); ++i) {
         channel_state = CHANNEL_ACTIVE;
         bc = publish_channel(tracked_handle);
@@ -309,6 +313,20 @@ int main(void)
         assert(filter_calls == 1 && handoffs == 0 && page_frees == 2);
         assert_slot_cleared(bc);
     }
+
+    parent_destroy_outcome = CHANNEL_RETIRING;
+    for (size_t i = 0; i < ARRAY_SIZE(destroy_parent); ++i) {
+        channel_state = CHANNEL_ACTIVE;
+        bc = publish_channel(tracked_handle);
+        struct nv_rs_bridge_chan_pages retiring_pages = bc->pages;
+        page_frees = filter_calls = handoffs = 0;
+        destroy_parent[i](parent);
+        assert(filter_calls == 1 && handoffs == 1 && page_frees == 0);
+        assert_handoff(0, tracked_handle, retiring_pages);
+        assert_slot_cleared(bc);
+        bridge_chan_free_pages(retiring_pages);
+    }
+    parent_destroy_outcome = CHANNEL_MISSING;
 
     for (unsigned i = 0; i < 3; ++i) {
         const UvmGpuChannelAllocParams params = { .numGpFifoEntries = 1024 };

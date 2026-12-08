@@ -16809,8 +16809,47 @@ mod tests {
             assert!(channels.iter().all(|&(ch, _)| matches!(
                 unsafe { test_iface_registry() }.channel_state(ch), UvmChannelState::Retiring
             )));
+            // Scoped destroy does not overwrite the worker's saved cursor (0 -> [0, 1] -> [2, 3]).
+            unsafe { nv_rs_uvm_reclaim_backings() };
+            assert_attempted(&[0, 1]);
             unsafe { nv_rs_uvm_reclaim_backings() };
             assert_attempted(&[2, 3]);
+            // A second scoped destroy while the worker cursor is at slot 2 must not reset it.
+            if scope_index == 0 {
+                let extra_tsg = unsafe { test_iface_registry() }
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                    .unwrap();
+                let mut extra_channels = [0u64; 3];
+                let mut extra_ccsr = [0u64; 3];
+                for i in 0..3 {
+                    let (mut runlist, mut chid, mut bar0) = (0, 0, 0);
+                    let phys = 0x20000 + i as u64 * 0x3000;
+                    assert_eq!(unsafe {
+                        nv_rs_uvm_iface_channel_allocate(
+                            extra_tsg, &params, phys, phys + 0x1000, 0x2000,
+                            &mut extra_channels[i], &mut runlist, &mut chid, &mut bar0,
+                        )
+                    }, status::OK.0);
+                    extra_ccsr[i] = CCSR_BASE + 4 + 8 * u64::from(chid);
+                }
+                mock.with(|m| m.ccsr_disables.clear());
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(extra_tsg) }, status::INVALID_STATE.0);
+                assert_eq!(mock.with(|m| core::mem::take(&mut m.ccsr_disables)), extra_ccsr[..2]);
+                mock.with(|m| m.tsg_preempt_read = Ok(0));
+                unsafe { nv_rs_uvm_reclaim_backings() };
+                assert_eq!(
+                    mock.with(|m| core::mem::take(&mut m.ccsr_disables)),
+                    vec![channels[4].1, extra_ccsr[0]]
+                );
+                for _ in 0..5 {
+                    unsafe { nv_rs_uvm_reclaim_backings() };
+                }
+                assert!(channels.iter().all(|&(ch, _)| !unsafe { test_iface_registry() }.has_channel(ch)));
+                assert!(extra_channels.iter().all(|&ch| !unsafe { test_iface_registry() }.has_channel(ch)));
+                assert_eq!(unsafe { test_iface_registry() }.channel_allocate(tsg, params), Err(status::INVALID_OBJECT_HANDLE));
+                assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_some());
+                continue;
+            }
             mock.with(|m| m.tsg_preempt_read = Ok(0));
             for indices in [&[4, 0][..], &[1, 2], &[3]] {
                 unsafe { nv_rs_uvm_reclaim_backings() };

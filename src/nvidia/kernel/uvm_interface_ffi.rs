@@ -423,7 +423,9 @@ fn retire_channel_batch(iface: &mut UvmInterfaceRegistry, scope: Option<UvmChann
                 continue;
             }
             if attempts == CHANNEL_RETIRE_ATTEMPTS_PER_PASS {
-                iface.resume_retiring_channels_at(index);
+                if scope.is_none() {
+                    iface.resume_retiring_channels_at(index);
+                }
                 schedule_retirement_retry(true);
                 return first_error;
             }
