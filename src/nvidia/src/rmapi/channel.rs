@@ -817,6 +817,11 @@ pub trait Engine {
         self.address_space_active(gpu)
     }
 
+    /// Confirms retirement of this exact address-space instance.
+    fn space_retired(&self, _gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        false
+    }
+
     /// Clears any stale unconfirmed-rollback and touched-PTE markers for `gpu` before starting a
     /// new map attempt.
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}

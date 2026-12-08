@@ -1104,6 +1104,7 @@ int main(int argc, char **argv) {
     int cublas_ok = 0;
     void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
     if (!cublas) cublas = dlopen("libcublas.so.12", RTLD_NOW);
+    if (!cublas) cublas = dlopen("libcublas.so.13", RTLD_NOW);
     if (cublas) {
         typedef void *cublasHandle_t;
         int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
@@ -1243,6 +1244,7 @@ int main(int argc, char **argv) {
     int cufft2d_ok = 0;
     void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
     if (!cufft) cufft = dlopen("libcufft.so.11", RTLD_NOW);
+    if (!cufft) cufft = dlopen("libcufft.so.12", RTLD_NOW);
     if (cufft) {
         typedef int cufftHandle;
         int (*cufftPlan1d)(cufftHandle *, int, int, int) = must_sym(cufft, "cufftPlan1d");
@@ -1366,6 +1368,7 @@ int main(int argc, char **argv) {
     int cublaslt_ok = 0;
     void *cublaslt = dlopen("libcublasLt.so.11", RTLD_NOW);
     if (!cublaslt) cublaslt = dlopen("libcublasLt.so.12", RTLD_NOW);
+    if (!cublaslt) cublaslt = dlopen("libcublasLt.so.13", RTLD_NOW);
     if (cublaslt) {
         typedef void *cublasLtHandle_t;
         typedef void *cublasLtMatmulDesc_t;
@@ -1831,8 +1834,10 @@ int main(int argc, char **argv) {
     /* 1af (v19): Real unmodified libnvrtc.so.11.2 (runtime CUDA C++ -> PTX -> SM70 execution) */
     int nvrtc_ok = 0;
     uint32_t nvrtc_digest = 0;
+    int nvrtc_from_so13 = 0;
     void *nvrtc = dlopen("libnvrtc.so.11.2", RTLD_NOW);
     if (!nvrtc) nvrtc = dlopen("libnvrtc.so.12", RTLD_NOW);
+    if (!nvrtc) { nvrtc = dlopen("libnvrtc.so.13", RTLD_NOW); nvrtc_from_so13 = (nvrtc != NULL); }
     if (nvrtc) {
         typedef void *nvrtcProgram;
         int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *) =
@@ -1847,52 +1852,71 @@ int main(int argc, char **argv) {
             "  if (i < n) y[i] = a * x[i] + y[i];\n"
             "}\n";
         nvrtcProgram prog = NULL;
+        char *ptx = NULL;
+        CUmodule nmod = NULL;
+        CUfunction nfn = NULL;
         const char *cuda_arch = getenv("NV_RS_CUDA_ARCH");
         char arch_opt[64];
         if (cuda_arch && *cuda_arch)
             snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s", cuda_arch);
         else if (cc_major < 7)
             snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", cc_major, cc_minor);
+        else if (nvrtc_from_so13)
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_75");
         else
             snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_70");
         const char *opts[] = {arch_opt};
-        CHECK(nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL));
-        CHECK(nvrtcCompileProgram(prog, 1, opts));
-        size_t ptx_sz = 0;
-        CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
-        char *ptx = must_malloc(ptx_sz + 1);
-        CHECK(nvrtcGetPTX(prog, ptx));
-        ptx[ptx_sz] = '\0';
-        CHECK(nvrtcDestroyProgram(&prog));
-        CUmodule nmod = NULL;
-        CUfunction nfn = NULL;
-        CHECK(cuModuleLoadData(&nmod, ptx));
+        /* nvrtcCreateProgram/nvrtcCompileProgram/nvrtcGetPTXSize/nvrtcGetPTX/cuModuleLoadData
+         * are soft-checked: an arch mismatch between NV_RS_CUDA_ARCH (or the guess above) and
+         * the dlopen'd NVRTC is a parity-suite config problem, not a driver bug, so it must
+         * leave nvrtc_ok=0 and fall through to the rest of the suite and the JSON summary
+         * instead of aborting the whole process like CHECK does. */
+        do {
+            int nr = nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcCreateProgram: status=%d\n", nr); break; }
+            nr = nvrtcCompileProgram(prog, 1, opts);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcCompileProgram: status=%d\n", nr); break; }
+            size_t ptx_sz = 0;
+            nr = nvrtcGetPTXSize(prog, &ptx_sz);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcGetPTXSize: status=%d\n", nr); break; }
+            ptx = must_malloc(ptx_sz + 1);
+            nr = nvrtcGetPTX(prog, ptx);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcGetPTX: status=%d\n", nr); break; }
+            ptx[ptx_sz] = '\0';
+            CHECK(nvrtcDestroyProgram(&prog));
+            prog = NULL;
+            nr = cuModuleLoadData(&nmod, ptx);
+            if (nr != 0) { fprintf(stderr, "FAIL cuModuleLoadData: status=%d\n", nr); break; }
+            free(ptx);
+            ptx = NULL;
+            CHECK(cuModuleGetFunction(&nfn, nmod, "saxpy_k"));
+            const int NN = 1024;
+            float hx[1024], hy[1024];
+            for (int i = 0; i < NN; i++) { hx[i] = (float)(i + 1); hy[i] = 0.5f * (float)i; }
+            CUdeviceptr dx = 0, dy = 0;
+            CHECK(cuMemAlloc(&dx, sizeof(hx)));
+            CHECK(cuMemAlloc(&dy, sizeof(hy)));
+            CHECK(cuMemcpyHtoD(dx, hx, sizeof(hx)));
+            CHECK(cuMemcpyHtoD(dy, hy, sizeof(hy)));
+            float alpha = 2.5f; int nn = NN;
+            void *kargs[] = {&alpha, &dx, &dy, &nn};
+            CHECK(cuLaunchKernel(nfn, 4, 1, 1, 256, 1, 1, 0, stream, kargs, NULL));
+            CHECK(cuStreamSynchronize(stream));
+            CHECK(cuMemcpyDtoH(hy, dy, sizeof(hy)));
+            nvrtc_digest = 2166136261u;
+            nvrtc_ok = 1;
+            for (int i = 0; i < NN; i++) {
+                float exp = 2.5f * (float)(i + 1) + 0.5f * (float)i;
+                if (hy[i] != exp) nvrtc_ok = 0;
+                uint32_t bits = 0; memcpy(&bits, &hy[i], 4);
+                nvrtc_digest ^= bits; nvrtc_digest *= 16777619u;
+            }
+            CHECK(cuMemFree(dy));
+            CHECK(cuMemFree(dx));
+            CHECK(cuModuleUnload(nmod));
+        } while (0);
+        if (prog) nvrtcDestroyProgram(&prog);
         free(ptx);
-        CHECK(cuModuleGetFunction(&nfn, nmod, "saxpy_k"));
-        const int NN = 1024;
-        float hx[1024], hy[1024];
-        for (int i = 0; i < NN; i++) { hx[i] = (float)(i + 1); hy[i] = 0.5f * (float)i; }
-        CUdeviceptr dx = 0, dy = 0;
-        CHECK(cuMemAlloc(&dx, sizeof(hx)));
-        CHECK(cuMemAlloc(&dy, sizeof(hy)));
-        CHECK(cuMemcpyHtoD(dx, hx, sizeof(hx)));
-        CHECK(cuMemcpyHtoD(dy, hy, sizeof(hy)));
-        float alpha = 2.5f; int nn = NN;
-        void *kargs[] = {&alpha, &dx, &dy, &nn};
-        CHECK(cuLaunchKernel(nfn, 4, 1, 1, 256, 1, 1, 0, stream, kargs, NULL));
-        CHECK(cuStreamSynchronize(stream));
-        CHECK(cuMemcpyDtoH(hy, dy, sizeof(hy)));
-        nvrtc_digest = 2166136261u;
-        nvrtc_ok = 1;
-        for (int i = 0; i < NN; i++) {
-            float exp = 2.5f * (float)(i + 1) + 0.5f * (float)i;
-            if (hy[i] != exp) nvrtc_ok = 0;
-            uint32_t bits = 0; memcpy(&bits, &hy[i], 4);
-            nvrtc_digest ^= bits; nvrtc_digest *= 16777619u;
-        }
-        CHECK(cuMemFree(dy));
-        CHECK(cuMemFree(dx));
-        CHECK(cuModuleUnload(nmod));
     }
 
     /* 1ag (v19): Real unmodified libcusparse.so.11 (64x64 CSR tridiagonal SpMV) */
@@ -1976,6 +2000,7 @@ int main(int argc, char **argv) {
     int cusolver_ok = 0;
     uint32_t cusolver_digest = 0;
     void *cusolver = dlopen("libcusolver.so.11", RTLD_NOW);
+    if (!cusolver) cusolver = dlopen("libcusolver.so.12", RTLD_NOW);
     if (cusolver) {
         typedef void *cusolverDnHandle_t;
         int (*cusolverDnCreate)(cusolverDnHandle_t *) = must_sym(cusolver, "cusolverDnCreate");

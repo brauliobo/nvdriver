@@ -746,7 +746,11 @@ pub(crate) fn run_runtime_hold(
     let mapped_va = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
-        let map_bytes = IDENTITY_BYTES.min(aperture / 2) & !0x1f_ffff;
+        // Map up to 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000). On 256 MiB
+        // BAR1 SKUs (Quadro GV100 / TITAN V), reserve 2 MiB at the bottom for the
+        // 512 KiB mailbox and 2 MiB at the top (`heap_limit = aperture - 4 KiB - 1`),
+        // yielding 252 MiB (`0x0fc0_0000`) of 2 MiB huge-page 1:1 VRAM identity map.
+        let map_bytes = IDENTITY_BYTES.min(aperture.saturating_sub(0x40_0000)) & !0x1f_ffff;
         let mapped = if map_bytes != 0 {
             space
                 .map(
@@ -771,6 +775,7 @@ pub(crate) fn run_runtime_hold(
                 pci,
                 main_ctx_size,
                 mapped.unwrap_or(0),
+                if mapped.is_some() { map_bytes } else { 0 },
                 computed.usable,
                 nvlink_ready,
                 golden,

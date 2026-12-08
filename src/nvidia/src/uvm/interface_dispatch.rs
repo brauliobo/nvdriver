@@ -93,12 +93,16 @@ impl UvmGpuDescriptor {
 
     /// Helper for any GV100 Tesla V100 SKU (16 GiB or 32 GiB, SXM2/PCIe/SXM3).
     pub const fn tesla_v100(uuid: [u8; 16], pci_device_id: u32, fb_size_bytes: u64) -> Self {
-        let src: &[u8] = match pci_device_id >> 16 {
+        // Keep every branch 20 bytes (NUL-padded) so LLVM constant-folds the copy length
+        // and never emits memcpy/memset calls in the kernel staticlib.
+        let src: &[u8; 20] = match pci_device_id >> 16 {
+            0x1d81 => b"NVIDIA TITAN V\0\0\0\0\0\0",
             0x1db1 => b"Tesla V100-SXM2-16GB",
             0x1db4 => b"Tesla V100-PCIE-16GB",
             0x1db5 => b"Tesla V100-SXM2-32GB",
             0x1db6 => b"Tesla V100-PCIE-32GB",
             0x1db8 => b"Tesla V100-SXM3-32GB",
+            0x1dba => b"Quadro GV100\0\0\0\0\0\0\0\0",
             _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
             _ => b"Tesla V100-SXM2-32GB",
         };

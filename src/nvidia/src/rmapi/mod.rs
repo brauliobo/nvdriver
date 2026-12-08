@@ -33,6 +33,7 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
