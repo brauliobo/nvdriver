@@ -54,6 +54,15 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
         route: Route::Proprietary,
     },
+    // CMP 100-200 (pci.ids `1d83  GV100 [CMP 100-200]`): 6 GB HBM2.
+    // It has no row in the 580.178.04 product matrix, so it is admitted here.
+    Product {
+        device: 0x1d83,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-200 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
     // Second CMP 100-210 PCI ID (pci.ids `1df4  GV100 [CMP 100-210]`, #399). Like 0x1d84 it
     // has no row in the 580.178.04 product matrix, so it is admitted from this list only.
     Product {
@@ -648,6 +657,24 @@ mod tests {
         assert!(pci_admitted(3, 2, 0x10de, 0x1b07, 0x10de, 0));
         // The entry is unlocked from CMP_UNLOCK_PRODUCTS, not from the pinned product matrix.
         assert!(!PRODUCTS.iter().any(|p| p.device == 0x1b07));
+    }
+    #[test]
+    fn cmp_100_200_pci_id_unlocked() {
+        // CMP 100-200 (0x1d83, GV100, 6 GB HBM2) is not in the pinned 580.178.04 product
+        // matrix or its legacy blacklist; without the entry the probe ends in -ENODEV.
+        let card = product(0x1d83, 0x10de, 0x12b5).expect("CMP 100-200 product entry");
+        assert_eq!(card.name, "NVIDIA CMP 100-200 (GV100 Unlocked)");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(pci_admitted(3, 2, 0x10de, 0x1d83, 0x10de, 0x12b5));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1d83));
+        assert!(!LEGACY.iter().any(|r| r.device == 0x1d83));
+        assert_eq!(
+            CMP_UNLOCK_PRODUCTS
+                .iter()
+                .filter(|p| p.device == 0x1d83)
+                .count(),
+            1
+        );
     }
     #[test]
     fn cmp_100_210_both_pci_ids_unlocked() {

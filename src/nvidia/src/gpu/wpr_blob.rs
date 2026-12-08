@@ -377,8 +377,8 @@ pub struct Gv100Inputs {
     pub region_base: u64,
     /// Register 0x10ac08; bit 20 is the debug mode.
     pub pmu_debug_word: u32,
-    /// Register 0x21644; bit 0 clear selects other NVDEC records.
-    pub nvdec_select_word: u32,
+    /// Register 0x21644 for a registered NVDEC engine; bit 0 selects its records.
+    pub nvdec_select_word: Option<u32>,
     /// Registers 0x10a108 and 0x87108, the PMU and SEC2 configuration words.
     pub pmu_hwcfg: u32,
     pub sec2_hwcfg: u32,
@@ -496,7 +496,7 @@ fn gv100_decode_and_plan<'a>(
     Ok(())
 }
 
-/// The GV100 image with its five clients NVDEC, GPCCS, FECS, PMU and SEC2.
+/// The GV100 image for GPCCS, FECS, PMU and SEC2, with NVDEC when registered.
 ///
 /// Order: `_nv043236rm` adds SEC2, then the PMU, then every other registered
 /// Falcon, each at the head of its list; the Falcons are registered in the
@@ -527,14 +527,23 @@ pub fn compose_gv100_into(
     output: &mut [u8],
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    if inputs.nvdec_select_word & 1 == 0 {
+    if inputs.nvdec_select_word.is_some_and(|word| word & 1 == 0) {
         return Err(Error::Unsupported(Unsupported::NvdecAlternateRecords));
     }
     if scratch.len() < gv100_scratch_bytes(pack)? {
         return Err(Error::Scratch);
     }
     // Small descriptors first: their fields are copied out of the scratch.
-    let nvdec_segments = Segments::parse(small(pack, gv100::NVDEC_SEGMENTS, scratch, workspace)?)?;
+    let nvdec_segments = if inputs.nvdec_select_word.is_some() {
+        Some(Segments::parse(small(
+            pack,
+            gv100::NVDEC_SEGMENTS,
+            scratch,
+            workspace,
+        )?)?)
+    } else {
+        None
+    };
     let pmu_loader = Loader::parse(small(pack, gv100::PMU_LOADER, scratch, workspace)?)?;
     let sec2_loader = Loader::parse(small(pack, gv100::SEC2_LOADER, scratch, workspace)?)?;
 
@@ -564,7 +573,7 @@ pub fn compose_gv100_into(
 /// What the client stage of `compose_gv100_into` takes from the stage
 /// before it.
 struct Gv100Parts<'a> {
-    nvdec_segments: Segments,
+    nvdec_segments: Option<Segments>,
     pmu_loader: Loader,
     sec2_loader: Loader,
     fecs: &'a Plan<'a>,
@@ -582,18 +591,22 @@ fn gv100_clients(
     output: &mut [u8],
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    let nvdec_image = record(pack, gv100::NVDEC_IMAGE)?;
-    let mut nvdec = Client {
-        entry: Entry::from_segments(
-            signature(pack, gv100::NVDEC_SIGNATURE, FALCON_NVDEC)?,
-            parts.nvdec_segments,
-            nvdec_image.header.decoded_size,
-            GV100_LAZY,
-        ),
-        image: Image::Packed(nvdec_image),
-        dma_context: 0,
-        arguments: None,
-        required: false,
+    let mut nvdec = if let Some(segments) = parts.nvdec_segments {
+        let image = record(pack, gv100::NVDEC_IMAGE)?;
+        Some(Client {
+            entry: Entry::from_segments(
+                signature(pack, gv100::NVDEC_SIGNATURE, FALCON_NVDEC)?,
+                segments,
+                image.header.decoded_size,
+                GV100_LAZY,
+            ),
+            image: Image::Packed(image),
+            dma_context: 0,
+            arguments: None,
+            required: false,
+        })
+    } else {
+        None
     };
     let mut gpccs = Client {
         entry: Entry::from_plan(parts.gpccs, GV100_LAZY),
@@ -613,7 +626,7 @@ fn gv100_clients(
         pack,
         inputs,
         (parts.pmu_loader, parts.sec2_loader),
-        [&mut nvdec, &mut gpccs, &mut fecs],
+        (nvdec.as_mut(), [&mut gpccs, &mut fecs]),
         workspace,
         output,
         composed,
@@ -627,13 +640,13 @@ const GV100_LAZY: Policy = Policy {
     owner_513: false,
 };
 
-/// The PMU and SEC2 clients and the composition of all five.
+/// Add PMU and SEC2 and write the registered clients in order.
 #[inline(never)]
 fn gv100_last<'a>(
     pack: &Pack<'a>,
     inputs: &Gv100Inputs,
     loaders: (Loader, Loader),
-    first: [&mut Client<'a>; 3],
+    first: (Option<&mut Client<'a>>, [&mut Client<'a>; 2]),
     workspace: &mut Workspace,
     output: &mut [u8],
     composed: &mut Composed,
@@ -667,9 +680,18 @@ fn gv100_last<'a>(
         arguments: Some(dmem_bytes(inputs.sec2_hwcfg).wrapping_sub(gv100::SEC2_ARGUMENT_BYTES)),
         required: true,
     };
-    let [nvdec, gpccs, fecs] = first;
+    let (nvdec, [gpccs, fecs]) = first;
+    let mut video_clients;
+    let mut compute_clients;
+    let clients: &mut [&mut Client<'_>] = if let Some(nvdec) = nvdec {
+        video_clients = [nvdec, gpccs, fecs, &mut pmu, &mut sec2];
+        &mut video_clients
+    } else {
+        compute_clients = [gpccs, fecs, &mut pmu, &mut sec2];
+        &mut compute_clients
+    };
     compose_into(
-        &mut [nvdec, gpccs, fecs, &mut pmu, &mut sec2],
+        clients,
         inputs.region_base,
         inputs.pmu_debug_word & 0x10_0000 != 0,
         workspace,

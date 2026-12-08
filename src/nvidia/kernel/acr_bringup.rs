@@ -281,6 +281,7 @@ pub(crate) fn not_run(pci: *mut c_void) {
 pub(crate) struct Placed {
     pub(crate) primary: placement::Allocation,
     pub(crate) shadow: placement::Allocation,
+    wpr_request: placement::Request,
     /// The requests of PMU InitLocked: instance block and super surface.
     pub(crate) pmu_instance: placement::Allocation,
     pub(crate) pmu_surface: placement::Allocation,
@@ -295,13 +296,19 @@ pub(crate) struct Placed {
 pub(crate) fn place_first(
     pci: *mut c_void,
     heap: &placement::InternalHeap<4>,
+    nvdec_present: bool,
 ) -> Option<(placement::InternalHeap<4>, Placed)> {
     let notes = Notes(pci);
     let mut heap = *heap;
+    let wpr_request = if nvdec_present {
+        placement::WPR_REQUEST_GV100
+    } else {
+        placement::WPR_REQUEST_GV100_WITHOUT_NVDEC
+    };
     let placed = placement::init_locked(
         &mut heap,
         placement::InitLockedRequests {
-            wpr: Some(placement::WPR_REQUEST_GV100),
+            wpr: Some(wpr_request),
             wpr_shadow: true,
             pmu_instance_block: true,
             pmu_surface_bytes: Some(pmu_surface_size::GV100_SUPER_SURFACE_BYTES),
@@ -319,6 +326,7 @@ pub(crate) fn place_first(
         Placed {
             primary,
             shadow,
+            wpr_request,
             pmu_instance,
             pmu_surface,
         },
@@ -683,7 +691,7 @@ impl acr_load_bar2::Io for AcrIo<'_> {
             _ => None,
         };
         if let Some(region) = region {
-            if shape != placement::WPR_REQUEST_GV100 {
+            if shape != self.placed.wpr_request {
                 return self.unavailable(SERVICE_MEMORY);
             }
             return Ok(Ok(region.address));
@@ -1630,7 +1638,15 @@ fn compose<'a>(
 ) -> Result<Option<&'a wpr_blob::Composed>, i32> {
     used.region_base = prepared.placed.primary.address;
     used.pmu_debug_word = guard.read(flcn::REG_10AC08)?;
-    used.nvdec_select_word = guard.read(flcn::REG_21644)?;
+    used.nvdec_select_word = if prepared
+        .records
+        .iter()
+        .any(|record| record.descriptor() == flcn::NVDEC_ENGINE)
+    {
+        Some(guard.read(flcn::REG_21644)?)
+    } else {
+        None
+    };
     used.pmu_hwcfg = guard.read(acr_load::PMU_BASE + FALCON_HWCFG)?;
     used.sec2_hwcfg = guard.read(acr_load::SEC2_BASE + FALCON_HWCFG)?;
     let buffers = prepared.buffers;
@@ -1991,7 +2007,7 @@ fn execute(
     let mut used = wpr_blob::Gv100Inputs {
         region_base: 0,
         pmu_debug_word: 0,
-        nvdec_select_word: 0,
+        nvdec_select_word: None,
         pmu_hwcfg: 0,
         sec2_hwcfg: 0,
     };

@@ -955,18 +955,15 @@ fn log_run(notes: &Notes, observed: &Observed, falcon: &hs::Falcon) {
 
 /// Level 5. `firmware` is the container requested before the register lock
 /// was taken.
+/// Report whether NVDEC exists after a successful bring-up or skip.
 pub(crate) fn run(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
     firmware: &Result<LoadedPack, firmware_pack::Error>,
-) -> Result<(), i32> {
+) -> Result<bool, i32> {
     let notes = Notes(guard.pci_token());
     let entry = guard.read(hs::PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);
-    if entry & NVDEC_PMC_BIT == 0 {
-        notes.note(NOTE_STAGE, STAGE_PMC_BIT_CLEAR);
-        return Err(-95);
-    }
     let mut missing = Missing {
         notes: &notes,
         count: 0,
@@ -1012,6 +1009,19 @@ pub(crate) fn run(
             &[]
         }
     };
+    // Only a complete topology can establish that there is nothing to boot.
+    if published.is_some()
+        && !records
+            .iter()
+            .any(|record| record.descriptor() == hs::NVDEC_ENGINE)
+    {
+        notes.note(NOTE_STAGE, STAGE_NOT_RUN);
+        return Ok(false);
+    }
+    if entry & NVDEC_PMC_BIT == 0 {
+        notes.note(NOTE_STAGE, STAGE_PMC_BIT_CLEAR);
+        return Err(-95);
+    }
     if published.is_some() {
         let index = constructed::kernel_fifo_slot_1b8(records, 0, 0, hs::NVDEC_ENGINE, 8);
         let bit = match index {
@@ -1141,7 +1151,7 @@ pub(crate) fn run(
         // MemorySystem+c68 then returns zero without the run.
         log_run(&notes, &io.observed, &falcon);
         notes.note(NOTE_STAGE, STAGE_NOT_RUN);
-        return Ok(());
+        return Ok(true);
     }
 
     // MemorySystem+c78 with the wait at +c80. MemorySystem+8cc5 is clear
@@ -1223,7 +1233,7 @@ pub(crate) fn run(
     match (outcome, cleanup) {
         (Ok(NvStatus::OK), Ok(_)) => {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
-            Ok(())
+            Ok(true)
         }
         (Err(hs::Error::Provider(NvStatus::NOT_SUPPORTED)), _)
         | (Err(hs::Error::Unsupported), _) => {

@@ -837,12 +837,12 @@ fn upper_levels(
         return Ok(());
     };
     let nvdec = nvdec_bringup::run(lease, guard, firmware);
-    upper.nvdec = Some(nvdec);
-    if nvdec != Ok(()) {
+    upper.nvdec = Some(nvdec.map(|_| ()));
+    let Ok(nvdec_present) = nvdec else {
         unsafe { nv_rs_bringup_note(pci, fifo_bringup::NOTE_STAGE, fifo_bringup::STAGE_NOT_RUN) };
         top_not_run(pci);
         return Ok(());
-    }
+    };
     let mut heap = computed.heap_after_test().ok();
     if !acr {
         let mut graphics = gr_bringup::Level::new(lease, firmware, computed);
@@ -858,7 +858,7 @@ fn upper_levels(
     let mut placed = None;
     if let Some((after, first)) = heap
         .as_ref()
-        .and_then(|model| acr_bringup::place_first(pci, model))
+        .and_then(|model| acr_bringup::place_first(pci, model, nvdec_present))
     {
         heap = Some(after);
         placed = Some(first);
@@ -1424,7 +1424,7 @@ impl<'a> StageOwner<'a> {
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
             Some(firmware) if outcome == Ok(NvStatus::OK) => {
-                Some(nvdec_bringup::run(self.lease, guard, firmware))
+                Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
         };

@@ -13,7 +13,7 @@ pub(crate) const REGION_BYTES: u32 = 0xe_0000;
 pub(crate) const TRACED: Gv100Inputs = Gv100Inputs {
     region_base: PRIMARY,
     pmu_debug_word: 0,
-    nvdec_select_word: 1,
+    nvdec_select_word: Some(1),
     pmu_hwcfg: 0x400e_0100,
     sec2_hwcfg: 0x2042_0100,
 };
@@ -766,6 +766,59 @@ pub(crate) fn composed_image(
     let composed =
         wpr_blob::compose_gv100(pack, used, workspace, &mut scratch, &mut output).unwrap();
     (output, composed)
+}
+
+#[test]
+#[ignore = "requires the GV100 firmware container"]
+fn gv100_region_writer_visits_only_registered_falcons() {
+    let firmware = firmware();
+    let pack = Pack::parse(&firmware.bytes).unwrap();
+    let used = Gv100Inputs {
+        nvdec_select_word: None,
+        ..TRACED
+    };
+    let mut workspace = Box::new(Workspace::new());
+    let (image, composed) = composed_image(&pack, &mut workspace, &used);
+    let mut io = Model {
+        reads: BTreeMap::from([
+            (flcn::REG_10AC08, vec![used.pmu_debug_word]),
+            (PMU_BASE + HWCFG, vec![used.pmu_hwcfg]),
+            (SEC2_BASE + HWCFG, vec![used.sec2_hwcfg]),
+        ]),
+        ..Model::default()
+    };
+    let region = io.add(
+        composed.request.allocation_bytes.into(),
+        Some(used.region_base),
+    );
+    assert_eq!(
+        write_region_image(&mut io, region, &image, &composed, &used),
+        Ok(NvStatus::OK)
+    );
+    let reads: Vec<_> = io
+        .trace
+        .iter()
+        .filter(|entry| entry.starts_with("r:"))
+        .collect();
+    let debug = "r:10ac08:0";
+    // _nv043215rm on FECS, GPCCS, PMU and SEC2 registered in that order.
+    assert_eq!(
+        reads.into_iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            debug,
+            debug,
+            debug,
+            debug,
+            debug,
+            debug,
+            "r:10a108:400e0100",
+            debug,
+            debug,
+            debug,
+            debug,
+            "r:87108:20420100",
+        ]
+    );
 }
 
 #[test]

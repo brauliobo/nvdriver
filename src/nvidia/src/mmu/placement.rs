@@ -1191,6 +1191,11 @@ pub const WPR_REQUEST_GV100: Request = Request {
     alignment: 0x2_0000,
     small_pages: false,
 };
+/// The same pinned GV100 firmware with no NVDEC Falcon registered.
+pub const WPR_REQUEST_GV100_WITHOUT_NVDEC: Request = Request {
+    size: 0xa_0000,
+    ..WPR_REQUEST_GV100
+};
 /// Buffers of one runlist owner (KernelFifo _nv040400rm).
 pub const RUNLIST_BUFFERS: usize = 2;
 

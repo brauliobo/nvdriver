@@ -2429,8 +2429,45 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+const NVENC_FALCON_BASES: [u32; 3] = [0x1c_8000, 0x1c_c000, 0x1d_0000];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn video_engine_present(records: &[EngineRecord], descriptor: u32) -> bool {
+    records
+        .iter()
+        .any(|record| record.descriptor() == descriptor)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn runtime_video_mask(records: &[EngineRecord]) -> u32 {
+    use nv_rs_core::gpu::video_falcon::VideoEngine;
+    const NVENC: u32 = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
+    [
+        (flcn::NVDEC_ENGINE, VideoEngine::Nvdec0),
+        (NVENC, VideoEngine::Nvenc0),
+        (NVENC | 1, VideoEngine::Nvenc1),
+        (NVENC | 2, VideoEngine::Nvenc2),
+    ]
+    .into_iter()
+    .filter(|(descriptor, _)| video_engine_present(records, *descriptor))
+    .fold(VideoEngine::Sec2.bit(), |mask, (_, engine)| mask | engine.bit())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, vram_usable: u64) {
+fn runtime_nvenc_boot_all(
+    regs: &mut LockedGpuRegisters,
+    firmware: &LoadedPack,
+    vram_usable: u64,
+    records: &[EngineRecord],
+) {
+    let nvenc = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
+    let present = core::array::from_fn::<_, 3, _>(|index| {
+        video_engine_present(records, nvenc | index as u32)
+    });
+    if !present.contains(&true) {
+        return;
+    }
     let notes = Notes(regs.pci_token());
     let Ok(pack) = firmware.pack() else {
         return;
@@ -2513,7 +2550,10 @@ fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, 
     drop(img_store);
     drop(ws_store);
 
-    for (idx, &base) in [0x1c_8000u32, 0x1c_c000, 0x1d_0000].iter().enumerate() {
+    for (idx, (base, present)) in NVENC_FALCON_BASES.into_iter().zip(present).enumerate() {
+        if !present {
+            continue;
+        }
         let cpuctl = runtime_nvenc_boot_one(
             regs,
             base,
@@ -2528,8 +2568,20 @@ fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, 
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_video_unload(regs: &mut LockedGpuRegisters) {
-    for &base in &[0x1d_0000u32, 0x1c_c000, 0x1c_8000, flcn::NVDEC_BASE] {
+fn runtime_video_unload(regs: &mut LockedGpuRegisters, records: &[EngineRecord]) {
+    let nvenc = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
+    let encoders = NVENC_FALCON_BASES
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(index, base)| (nvenc | index as u32, base));
+    for (descriptor, base) in encoders.chain([(
+        nv_rs_core::gpu::nvdec_hs_run::NVDEC_ENGINE,
+        flcn::NVDEC_BASE,
+    )]) {
+        if !video_engine_present(records, descriptor) {
+            continue;
+        }
         let _ = RegisterIo::write32(regs, base + 0x14, 0xffff_ffff); // IRQMCLR
         if let Ok(itfen) = RegisterIo::read32(regs, base + flcn::ITFEN) {
             let _ = RegisterIo::write32(regs, base + flcn::ITFEN, itfen & !3);
@@ -2655,6 +2707,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         io.registers,
                                         firmware,
                                         io.parts.computed.usable,
+                                        io.parts.records,
                                     );
                                     nvlink_ready = runtime_nvlink_boot(io.registers, firmware);
                                 }
@@ -3556,9 +3609,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 if ce_ready {
                                     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
                                     // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
-                                    if let Ok(vrep) =
-                                        nv_rs_core::gpu::video_falcon::boot_video_engines(io.registers)
-                                    {
+                                    let video_mask = runtime_video_mask(io.parts.records);
+                                    if let Ok(vrep) = nv_rs_core::gpu::video_falcon::boot_selected_video_engines(
+                                        io.registers,
+                                        video_mask,
+                                    ) {
                                         io.parts.notes.note(0x5649_0001, vrep.ready_mask);
                                     }
                                     {
@@ -3641,7 +3696,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 if p0_restored && pmu_volt_restored {
                                     io.registers.release_clean_gv100_recovery_slot();
                                 }
-                                runtime_video_unload(io.registers);
+                                runtime_video_unload(io.registers, io.parts.records);
                             }
                         }
                     }

@@ -17,7 +17,7 @@ use std::vec::Vec;
 const TRACED: Gv100Inputs = Gv100Inputs {
     region_base: 0x7_fde8_0000,
     pmu_debug_word: 0,
-    nvdec_select_word: 1,
+    nvdec_select_word: Some(1),
     pmu_hwcfg: 0x400e_0100,
     sec2_hwcfg: 0x2042_0100,
 };
@@ -614,7 +614,7 @@ fn gv100_blob_equals_the_original_and_the_trace() {
 
     // Refused selections and resource errors.
     let mut inputs = TRACED;
-    inputs.nvdec_select_word = 0xffff_fffe;
+    inputs.nvdec_select_word = Some(0xffff_fffe);
     assert_eq!(
         compose_gv100(&pack, &inputs, &mut workspace, &mut scratch, &mut output),
         Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
@@ -640,6 +640,44 @@ fn gv100_blob_equals_the_original_and_the_trace() {
         ),
         Err(Error::Output)
     );
+}
+
+#[test]
+#[ignore = "requires the GV100 firmware container"]
+fn gv100_without_nvdec_writes_four_signed_clients() {
+    let bytes = read_firmware();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; gv100_scratch_bytes(&pack).unwrap()];
+    let mut output = vec![0xa5u8; 0xe0000];
+    let inputs = Gv100Inputs {
+        nvdec_select_word: None,
+        ..TRACED
+    };
+    let composed =
+        compose_gv100(&pack, &inputs, &mut workspace, &mut scratch, &mut output).unwrap();
+    assert_eq!(composed.count, 4);
+    assert_eq!(composed.total_bytes, 0x8_8000);
+    // Original _nv043215rm with NVDEC absent from the registration list.
+    assert_eq!(
+        sha256(&output[..composed.total_bytes as usize]),
+        "35c99c7f53d04097b7c78b52657b74770362f39a04ad3412a1b7d4a10808837c"
+    );
+    assert_eq!(
+        u64::from(composed.request.allocation_bytes),
+        crate::mmu::placement::WPR_REQUEST_GV100_WITHOUT_NVDEC.size
+    );
+    for (index, traced) in TRACED_CLIENTS[1..].iter().enumerate() {
+        let placed = composed.clients[index].unwrap();
+        let start = placed.placement.image_offset as usize;
+        assert_eq!(placed.falcon_id, traced.0);
+        assert_eq!(word(&output, index * 24), traced.0);
+        assert_eq!(
+            sha256(&output[start..start + placed.image_bytes as usize]),
+            traced.6
+        );
+    }
+    assert_eq!(word(&output, 4 * 24), u32::MAX);
 }
 
 fn parse_inputs(text: &str) -> BTreeMap<String, String> {
@@ -729,11 +767,14 @@ fn compare_original_wpr_blob() {
         let gv100_inputs = Gv100Inputs {
             region_base: number(&inputs, "base"),
             pmu_debug_word: number(&inputs, "r10ac08") as u32,
-            nvdec_select_word: number(&inputs, "r21644") as u32,
+            nvdec_select_word: Some(number(&inputs, "r21644") as u32),
             pmu_hwcfg: number(&inputs, "r10a108") as u32,
             sec2_hwcfg: number(&inputs, "r87108") as u32,
         };
-        if gv100_inputs.nvdec_select_word & 1 == 0 {
+        if gv100_inputs
+            .nvdec_select_word
+            .is_some_and(|word| word & 1 == 0)
+        {
             // Other NVDEC records, which the container does not carry.
             assert_eq!(
                 compose_gv100(

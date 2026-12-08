@@ -485,15 +485,15 @@ pub fn init_locked<S: Services>(
     })))
 }
 
-/// The place of each Falcon in the registration order FECS, GPCCS, NVDEC,
-/// PMU, SEC2: _nv043197rm reads 0x10ac08 once per Falcon it passes.
-fn lookups(falcon_id: u32) -> Option<u32> {
+/// _nv043197rm reads 0x10ac08 once per registered Falcon through the match.
+/// GV100 registers FECS, GPCCS, optional NVDEC, PMU, then SEC2.
+fn lookups(falcon_id: u32, nvdec_registered: bool) -> Option<u32> {
     Some(match falcon_id {
         wpr_blob::FALCON_FECS => 1,
         wpr_blob::FALCON_GPCCS => 2,
-        wpr_blob::FALCON_NVDEC => 3,
-        wpr_blob::FALCON_PMU => 4,
-        wpr_blob::FALCON_SEC2 => 5,
+        wpr_blob::FALCON_NVDEC if nvdec_registered => 3,
+        wpr_blob::FALCON_PMU => 3 + u32::from(nvdec_registered),
+        wpr_blob::FALCON_SEC2 => 4 + u32::from(nvdec_registered),
         _ => return None,
     })
 }
@@ -533,7 +533,9 @@ pub fn write_region_image<S: Services>(
             u64::from(lsb),
             part(lsb, wpr_blob::LSB_HEADER_BYTES as u32)?,
         )?;
-        for _ in 0..lookups(placed.falcon_id).ok_or(Error::Layout)? {
+        let lookups =
+            lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
+        for _ in 0..lookups {
             let value = io.read32(flcn::REG_10AC08)?;
             if (value ^ used.pmu_debug_word) >> 20 & 1 != 0 {
                 return Err(Error::Changed(flcn::REG_10AC08));
