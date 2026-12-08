@@ -2419,6 +2419,13 @@ impl LiveEngine {
                 );
             }
         }
+        self.release_empty_pte_restore_capacity();
+    }
+
+    fn release_empty_pte_restore_capacity(&mut self) {
+        if self.failed_pte_restores.is_empty() {
+            self.failed_pte_restores.clear_and_free();
+        }
     }
 
     fn table_has_failed_pte_restore(&self, pdb: u64, child: u64, bytes: u64) -> bool {
@@ -2572,6 +2579,7 @@ impl LiveEngine {
         if let Err(st) =
             self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0)
         {
+            self.release_empty_pte_restore_capacity();
             return st;
         }
         // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
@@ -2676,6 +2684,7 @@ impl LiveEngine {
             return st;
         }
         let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        self.release_empty_pte_restore_capacity();
         status::OK
     }
 
@@ -3208,6 +3217,7 @@ impl LiveEngine {
         if !reclaim_failed {
             self.retry_unresolved_pt_detaches_for_pdb(pde3);
         }
+        self.release_empty_pte_restore_capacity();
         status::OK
     }
 
@@ -3655,6 +3665,7 @@ impl LiveEngine {
         if let Err(st) =
             self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0)
         {
+            self.release_empty_pte_restore_capacity();
             return st;
         }
         // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
@@ -3751,6 +3762,7 @@ impl LiveEngine {
             return st;
         }
         let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        self.release_empty_pte_restore_capacity();
         status::OK
     }
 
@@ -6979,18 +6991,21 @@ impl RegisterIo for LiveEngine {
 }
 
 #[inline]
-fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl FnMut()) -> bool {
+fn runlist_wait_loop(
+    mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), NvStatus> {
     for _ in 0..50_000 {
-        let v = read_eng_rl();
+        let v = read_eng_rl()?;
         if v == u32::MAX {
-            return false;
+            break;
         }
         if (v & (1 << 20)) == 0 {
-            return true;
+            return Ok(());
         }
         delay_1us();
     }
-    false
+    Err(status::TIMEOUT)
 }
 
 #[inline]
@@ -7530,15 +7545,15 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
+        match runlist_wait_loop(
+            || self.pci_read32_checked(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
-        );
-        if cleared {
-            self.runlist_pending[rl] = [false; 2];
-            status::OK
-        } else {
-            NvStatus(0x65)
+        ) {
+            Ok(()) => {
+                self.runlist_pending[rl] = [false; 2];
+                status::OK
+            }
+            Err(st) => st,
         }
     }
 
@@ -7549,9 +7564,12 @@ impl Engine for LiveEngine {
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
             let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-            let v = self.rd32(eng_rl_reg);
+            let v = match self.pci_read32_checked(eng_rl_reg) {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
             if v == u32::MAX || (v & (1 << 20)) != 0 {
-                return NvStatus(0x65);
+                return status::TIMEOUT;
             }
             self.runlist_pending[rl] = [false; 2];
         }
@@ -7691,51 +7709,35 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn runlist_submit(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
+    fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus {
         let rl = runlist as usize;
         if rl >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
         }
+        if let Err(st) = self.flush_bus_checked() {
+            return st;
+        }
         self.used_runlists |= 1u32 << rl;
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
-        self.flush_bus();
-        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-        self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
-        // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
-        // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
-        // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let mut cleared = false;
-        for _ in 0..50_000 {
-            let v = self.rd32(eng_rl_reg);
-            if v == u32::MAX {
-                break;
-            }
-            if v & (1 << 20) == 0 {
-                cleared = true;
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-        if cleared {
-            self.runlist_pending[rl] = [false; 2];
-        } else {
-            self.runlist_pending[rl][idx] = true;
+        self.runlist_pending[rl][idx] = true;
+        if let Err(st) = self
+            .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
+            .and_then(|()| self.pci_write32_checked(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries))
+        {
+            return st;
         }
         self.runlist_flip[rl] ^= 1;
-        if cleared {
-            status::OK
-        } else {
-            if self.arch_mode.is_pascal() {
-                let pending = self.rd32(eng_rl_reg);
-                unsafe {
-                    nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
-                    nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
-                }
+        // Wait for PFIFO to finish parsing the new runlist before CCSR unbind.
+        let st = self.runlist_wait(gpu, runlist);
+        if st == status::TIMEOUT && self.arch_mode.is_pascal() {
+            let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
+                nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
             }
-            NvStatus(0x65) // NV_ERR_TIMEOUT
         }
+        st
     }
 
     fn timeslice_fields(&mut self, _gpu: u32, microseconds: u64) -> Result<(u8, u8), NvStatus> {
@@ -9898,6 +9900,10 @@ mod tests {
         sched_disabled: u32,
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
+        runlist_writes: Vec<(u64, u32)>,
+        fail_runlist_write: Option<u64>,
+        runlist_status: u32,
+        runlist_status_reads: usize,
         runlist_preempt_val: u32,
         fail_runlist_preempt_write: bool,
         clear_runlist_preempt_on_ce_reset: bool,
@@ -9944,6 +9950,10 @@ mod tests {
                 sched_disabled: 0,
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
+                runlist_writes: Vec::new(),
+                fail_runlist_write: None,
+                runlist_status: 0,
+                runlist_status_reads: 0,
                 runlist_preempt_val: 0,
                 fail_runlist_preempt_write: false,
                 clear_runlist_preempt_on_ce_reset: false,
@@ -9986,6 +9996,10 @@ mod tests {
                     return Err(status::INVALID_STATE);
                 }
                 return Ok(self.sched_disabled);
+            }
+            if offset == 0x2284 {
+                self.runlist_status_reads += 1;
+                return Ok(self.runlist_status);
             }
             if offset == RUNLIST_PREEMPT_REG {
                 return Ok(self.runlist_preempt_val);
@@ -10082,6 +10096,12 @@ mod tests {
                 }
                 self.sched_disabled = val;
                 return Ok(());
+            }
+            if matches!(offset, RUNLIST_BASE_REG | RUNLIST_SUBMIT_REG) {
+                self.runlist_writes.push((offset, val));
+                if self.fail_runlist_write == Some(offset) {
+                    return Err(status::INVALID_STATE);
+                }
             }
             if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
                 return Err(status::INVALID_STATE);
@@ -10232,15 +10252,95 @@ mod tests {
     #[test]
     fn runlist_wait_loop_clears_or_times_out() {
         let sleeps = Cell::new(0u32);
-        assert!(runlist_wait_loop(
-            || if sleeps.get() >= 2 { 0 } else { 1 << 20 },
-            || sleeps.set(sleeps.get() + 1),
-        ));
+        assert_eq!(
+            runlist_wait_loop(
+                || Ok(if sleeps.get() >= 2 { 0 } else { 1 << 20 }),
+                || sleeps.set(sleeps.get() + 1),
+            ),
+            Ok(())
+        );
         assert_eq!(sleeps.get(), 2);
 
         let mut timeout_sleeps = 0u32;
-        assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
+        assert_eq!(
+            runlist_wait_loop(|| Ok(1 << 20), || timeout_sleeps += 1),
+            Err(status::TIMEOUT)
+        );
+        assert_eq!(
+            runlist_wait_loop(|| Err(status::INVALID_STATE), || unreachable!()),
+            Err(status::INVALID_STATE)
+        );
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn uvm_runlist_submission_requires_checked_writes_and_completion() {
+        let mock = MockPraminGuard::install();
+        let expected_writes = [(RUNLIST_BASE_REG, 0x40), (RUNLIST_SUBMIT_REG, 0)];
+        for (fail_offset, writes) in [(BUS_FLUSH_REG, 0), (RUNLIST_BASE_REG, 1), (RUNLIST_SUBMIT_REG, 2)] {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            mock.with(|m| {
+                m.fail_bus_flush_after = (fail_offset == BUS_FLUSH_REG).then_some(m.bus_flushes);
+                m.fail_runlist_write = Some(fail_offset);
+                m.runlist_writes.clear();
+                m.runlist_status_reads = 0;
+            });
+
+            assert_eq!(eng.uvm_submit_ce_runlist(0, &[]), status::INVALID_STATE);
+            assert_eq!(mock.with(|m| m.runlist_writes.clone()), expected_writes[..writes]);
+            assert_eq!(mock.with(|m| m.runlist_status_reads), 0);
+            assert_eq!(eng.runlist_pending[0], [writes != 0, false]);
+
+            if writes != 0 {
+                mock.with(|m| m.runlist_status = 1 << 20);
+                assert_eq!(eng.uvm_submit_ce_runlist(0, &[]), status::TIMEOUT);
+                assert_eq!(eng.runlist_pending[0], [true, false]);
+            }
+            mock.with(|m| {
+                m.fail_bus_flush_after = None;
+                m.fail_runlist_write = None;
+                m.runlist_status = 0;
+                m.runlist_status_reads = 0;
+            });
+            assert_eq!(eng.uvm_submit_ce_runlist(0, &[]), status::OK);
+            assert_eq!(mock.with(|m| m.runlist_status_reads), 1 + usize::from(writes != 0));
+            assert_eq!(eng.runlist_pending[0], [false; 2]);
+            eng.clear_and_free();
+        }
+    }
+
+    #[test]
+    fn completed_map_and_unmap_release_pte_restore_capacity_when_empty() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000;
+
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x40_0000, 0x1000, 0), status::OK);
+        assert_eq!(eng.failed_pte_restores.cap(), 0);
+
+        let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
+        let restore = FailedPteRestore { pdb, va, pte_addr: pte };
+        assert!(eng.failed_pte_restores.push(restore).is_some());
+        let restore_capacity = eng.failed_pte_restores.cap();
+        assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0), status::OK);
+        assert_eq!(eng.unmap_in_pdb(pdb, va + 0x1000, 0x1000), status::OK);
+        assert_eq!(eng.failed_pte_restores.as_slice(), &[restore]);
+        assert_eq!(eng.failed_pte_restores.cap(), restore_capacity);
+
+        assert_eq!(eng.unmap_in_pdb(pdb, va, 0x1000), status::OK);
+        assert!(eng.failed_pte_restores.is_empty());
+        assert_eq!(eng.failed_pte_restores.cap(), 0);
+        eng.clear_and_free();
     }
 
     #[test]
@@ -13336,10 +13436,10 @@ mod tests {
 
         // Fail ONLY the initial pending invalidation in `deactivate()`, then let detach retries
         // succeed so leaf 1's detach invalidation clears debt and promotes leaf 2.
-        let flushes_before = mock.with(|m| {
+        let (attempts_before, flushes_before) = mock.with(|m| {
             m.fail_tlb_flush = false;
-            m.fail_tlb_remaining = 1;
-            m.tlb_flushes
+            m.fail_tlb_remaining = 3;
+            (m.tlb_commands.len(), m.tlb_flushes)
         });
         assert!(eng.deactivate());
         assert!(!eng.pt_quiescence_unconfirmed());
@@ -13347,6 +13447,7 @@ mod tests {
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert_eq!(mock.with(|m| m.read64(slot_empty)), 0);
         assert_eq!(mock.with(|m| m.read64(slot_sparse)), 0);
+        assert_eq!(mock.with(|m| m.tlb_commands.len()), attempts_before + 5);
         assert_eq!(mock.with(|m| m.tlb_flushes), flushes_before + 2);
         eng.clear_and_free();
 
@@ -13417,7 +13518,7 @@ mod tests {
         );
         mock.with(|m| {
             m.fail_tlb_flush = false;
-            m.fail_tlb_remaining = 1;
+            m.fail_tlb_remaining = 3;
         });
         assert!(!eng2.deactivate());
         assert!(eng2.pt_quiescence_unconfirmed());
@@ -13485,7 +13586,7 @@ mod tests {
         );
         mock.with(|m| {
             m.fail_tlb_flush = false;
-            m.fail_tlb_remaining = 1;
+            m.fail_tlb_remaining = 3;
         });
         assert!(eng3.deactivate());
         assert!(!eng3.pt_quiescence_unconfirmed());
