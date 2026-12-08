@@ -9506,8 +9506,13 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
                      stop_err);
     }
     if (dev) {
-        nv_rs_rmapi_allocs_unmap_dev(dev);
-        nv_rs_uvm_unmap_gpu_dev(dev);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (!pdev)
+#endif
+        {
+            nv_rs_rmapi_allocs_unmap_dev(dev);
+            nv_rs_uvm_unmap_gpu_dev(dev);
+        }
         put_device(dev);
     }
     if (minor >= 0) {
@@ -9532,6 +9537,14 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
     nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL);
+}
+
+void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
+{
+    struct device *dev = nv_rs_pci_device(pci);
+
+    nv_rs_rmapi_allocs_unmap_dev(dev);
+    nv_rs_uvm_unmap_gpu_dev(dev);
 }
 
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)

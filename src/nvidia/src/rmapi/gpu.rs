@@ -6244,6 +6244,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map_or(0, |e| e.space_id)
     }
 
+    pub fn space_handle_with(
+        &self,
+        space_id: u64,
+        mut matches: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u32, u32)> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.space_id == space_id && matches(entry.client, entry.handle))
+            .map(|entry| (entry.client, entry.handle))
+    }
+
     /// Returns the monotonic default VA-space identity (`Entry::default_space_id`) for Device
     /// `(client, device)`, or `0` if not found.
     pub fn device_default_space_id(&self, client: u32, device: u32) -> u64 {

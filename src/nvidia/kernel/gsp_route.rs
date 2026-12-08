@@ -6950,6 +6950,16 @@ pub(crate) fn ga10x_flush_all() {
     });
 }
 
+pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32, u32)> {
+    let m = find(client, vas)?;
+    if m.class != 0x90f1 {
+        return None;
+    }
+    let parent = find(client, m.parent)?;
+    let device = if parent.class == 0x2080 { parent.parent } else { parent.object };
+    Some((m.gpu, device))
+}
+
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
 /// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
 #[inline(never)]
@@ -6959,16 +6969,8 @@ pub(crate) fn ga10x_page_directory(
     root: Option<u64>,
     sysmem: bool,
 ) -> Option<u32> {
-    let m = find(client, vas)?;
-    if m.class != 0x90f1 {
-        return None;
-    }
-    let g = ga10x::get(m.gpu)?;
-    let device = match find(client, m.parent) {
-        Some(p) if p.class == 0x2080 => p.parent,
-        Some(p) => p.object,
-        None => return None,
-    };
+    let (gpu, device) = ga10x_page_directory_target(client, vas)?;
+    let g = ga10x::get(gpu)?;
     let r = match root {
         Some(r) => objs::set_page_directory(g, client, device, vas, r, sysmem),
         None => objs::unset_page_directory(g, client, device, vas),

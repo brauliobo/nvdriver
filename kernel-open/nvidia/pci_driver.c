@@ -351,6 +351,17 @@ static void nv_rs_remove(struct pci_dev *pdev)
                      "final GSP/GA10x teardown reported error during remove (%d)\n",
                      clean_err);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (lease) {
+            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
+                nv_rs_rmapi_unmap_pci_dma(lease);
+            nv_rs_pci_put(lease);
+        }
+    }
+#endif
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }

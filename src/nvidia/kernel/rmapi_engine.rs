@@ -373,6 +373,7 @@ struct FailedPteRestore {
     pdb: u64,
     va: u64,
     pte_addr: u64,
+    cleared: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -645,6 +646,8 @@ struct PascalUserdBar1 {
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     pci_generation: u64,
+    #[cfg(not(nv_rs_edu_guest))]
+    removing_pci: *mut c_void,
     uvm_lifetime: u64,
     pub active: bool,
     pub gpu_id: u32,
@@ -778,6 +781,8 @@ impl LiveEngine {
         Self {
             #[cfg(not(nv_rs_edu_guest))]
             pci_generation: 0,
+            #[cfg(not(nv_rs_edu_guest))]
+            removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
             active: false,
             gpu_id: 0,
@@ -2535,6 +2540,7 @@ impl LiveEngine {
                     pdb: pde3,
                     va: entry.va,
                     pte_addr: entry.pte_addr,
+                    cleared: false,
                 });
             }
             if restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
@@ -2961,6 +2967,8 @@ impl LiveEngine {
 
     #[inline(never)]
     fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
+        self.failed_pte_restores.retain_unordered(|restore| !restore.cleared);
+        self.release_empty_pte_restore_capacity();
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
         self.pending_unmap_invalidation_pdbs.clear_len();
@@ -4156,18 +4164,17 @@ impl LiveEngine {
 
     #[inline(never)]
     fn invalidate_for_quiesced_teardown(&mut self, pending_pdb: u64) -> bool {
-        let retained_restores = if self.pt_quiescence_unconfirmed {
-            self.failed_pte_restores.as_slice()
-        } else {
-            &[]
-        };
+        let recover_ptes = self.pt_quiescence_unconfirmed;
         let root = self
             .unresolved_pd_migrations
             .as_slice()
             .first()
             .map(|m| m.old)
             .or_else(|| self.external_pd_roots.as_slice().first().map(|r| r.root))
-            .or_else(|| retained_restores.first().map(|r| self.tlb_root(r.pdb)))
+            .or_else(|| {
+                let first = self.failed_pte_restores.as_slice().first()?;
+                recover_ptes.then(|| self.tlb_root(first.pdb))
+            })
             .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: true });
         for index in 0..self.unresolved_pd_migrations.len() {
             let migration = self.unresolved_pd_migrations.as_slice()[index];
@@ -4175,14 +4182,17 @@ impl LiveEngine {
                 return false;
             }
         }
-        let stale_ptes_cleared = !retained_restores.is_empty()
-            && retained_restores.iter().all(|r| self.pramin_write64_checked(r.pte_addr, 0).is_ok());
+        if recover_ptes {
+            for index in 0..self.failed_pte_restores.len() {
+                let restore = self.failed_pte_restores.as_slice()[index];
+                if !restore.cleared && self.pramin_write64_checked(restore.pte_addr, 0).is_ok() {
+                    self.failed_pte_restores.as_mut_slice()[index].cleared = true;
+                }
+            }
+        }
         if root.phys != 0 {
             for _ in 0..3 {
                 if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
-                    if stale_ptes_cleared {
-                        self.failed_pte_restores.clear_and_free();
-                    }
                     self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
                     break;
                 }
@@ -8496,7 +8506,7 @@ impl LiveEnginePool {
         let mut clean = true;
         for engine in &mut self.engines {
             if Self::retains_recovery(engine, gpu_id) {
-                if engine.pci_generation == generation {
+                if engine.pci_generation == generation && engine.removing_pci.is_null() {
                     engine.pci = pci;
                     engine.active = true;
                     clean &= engine.deactivate();
@@ -8506,6 +8516,47 @@ impl LiveEnginePool {
             }
         }
         clean
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn defer_pci_removal(&mut self, gpu_id: u32, generation: u64, pci: *mut c_void) -> bool {
+        let Some(engine) = self.engines.iter_mut().find(|engine| {
+            Self::retains_recovery(engine, gpu_id) && engine.pci_generation == generation
+        }) else {
+            return false;
+        };
+        engine.removing_pci = pci;
+        true
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn retire_removed_pci(
+        &mut self,
+        gpu_id: u32,
+        mut drain_dma: impl FnMut(*mut c_void) -> bool,
+    ) -> bool {
+        let mut drained = true;
+        for engine in &mut self.engines {
+            if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
+                continue;
+            }
+            if !drain_dma(engine.removing_pci) {
+                drained = false;
+                continue;
+            }
+            engine.clear_and_free();
+            engine.bar1_ext_pdb = 0;
+            engine.bar1_ext_pde1 = 0;
+            engine.bar1_ext_dir_end = 0;
+            engine.bar1_ext_bytes = 0;
+            engine.pascal_userd_bar1 = None;
+            engine.pt_quiescence_unconfirmed = false;
+            engine.uvm_lifetime = 0;
+            engine.removing_pci = core::ptr::null_mut();
+            engine.gpu_id = 0;
+        }
+        drained
     }
 
     #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -10681,7 +10732,7 @@ mod tests {
         assert_eq!(eng.failed_pte_restores.cap(), 0);
 
         let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
-        let restore = FailedPteRestore { pdb, va, pte_addr: pte };
+        let restore = FailedPteRestore { pdb, va, pte_addr: pte, cleared: false };
         assert!(eng.failed_pte_restores.push(restore).is_some());
         let restore_capacity = eng.failed_pte_restores.cap();
         assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0), status::OK);
@@ -11017,6 +11068,7 @@ mod tests {
                 pdb,
                 va: PAGE,
                 pte_addr: pte_table + 8,
+                cleared: false,
             })
             .unwrap();
         let failed_restores = eng.failed_pte_restores.as_slice().to_vec();
@@ -13116,6 +13168,109 @@ mod tests {
         pool.clear_and_free();
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pci_removal_retires_retained_backings_after_dma_drain() {
+        let original = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let gpu_id = 7;
+        let engine = &mut pool.engines[0];
+        engine.active = true;
+        engine.gpu_id = gpu_id;
+        engine.pci_generation = 1;
+        engine.pci = original.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        engine.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data: 0x4000,
+            bytes: 0x1000,
+            previous_block: 0,
+            previous_userd: 0,
+            programmed_block: 0x8000_0004,
+            programmed_userd: 1,
+            ready: false,
+        });
+        let (lifetime, engine) = pool.uvm_engine(gpu_id).unwrap();
+        engine.record_pending_unmap_invalidation(0x1000);
+        original.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert!(!pool.deactivate_gpu(gpu_id));
+        assert!(pool.engines[0].has_pascal_userd_bar1());
+        assert!(!pool.defer_pci_removal(gpu_id, 2, original.pci()));
+        assert!(pool.defer_pci_removal(gpu_id, 1, original.pci()));
+        assert!(!pool.retire_removed_pci(gpu_id, |pci| {
+            assert_eq!(pci, original.pci());
+            false
+        }));
+        assert!(!pool.uvm_lifetime_retired(lifetime));
+
+        let old_pci = original.pci();
+        drop(original);
+        let replacement = MockPraminGuard::install();
+        assert_eq!(replacement.pci(), old_pci);
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Err(-16));
+        assert!(pool.retire_removed_pci(gpu_id, |pci| pci == old_pci));
+        assert!(pool.uvm_lifetime_retired(lifetime));
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
+        assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
+        let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false), Ok(()));
+        assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn verified_detach_invalidation_on_another_pdb_retires_only_cleared_ptes() {
+        for fail_clear in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut engine = LiveEngine::new();
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            engine.active = true;
+            engine.gpu_id = 7;
+            engine.pci = mock.pci();
+            engine.vram_floor = floor;
+            engine.vram_cursor = cursor;
+            let pdb_a = engine.alloc_vram(0x1000, 0x1000).unwrap();
+            let pdb_b = engine.alloc_vram(0x1000, 0x1000).unwrap();
+            let va = 0x2000_0000;
+            assert_eq!(engine.map_vram_in_pdb(pdb_a, va, 0x40_0000, 0x3000, 0), status::OK);
+            assert_eq!(engine.map_vram_in_pdb(pdb_b, va, 0x50_0000, 0x1000, 0), status::OK);
+            let (_, pte_a) = engine.walk_v2_pte4k_with_slot_checked(pdb_a, va).unwrap().unwrap();
+            let (slot_b, leaf_b) = engine.walk_v2_pte4k_with_slot_checked(pdb_b, va).unwrap().unwrap();
+            assert_eq!(engine.pramin_write64_checked(leaf_b, 0), Ok(()));
+            for offset in [0, 8] {
+                assert!(engine.failed_pte_restores.push(FailedPteRestore {
+                    pdb: pdb_a, va: va + offset / 8 * 0x1000, pte_addr: pte_a + offset, cleared: false,
+                }).is_some());
+            }
+            engine.record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
+            engine.pt_quiescence_unconfirmed = true;
+            mock.with(|m| {
+                m.tlb_commands.clear();
+                m.fail_tlb_remaining = 3;
+                m.fail_write_phys = fail_clear.then_some(pte_a);
+            });
+            assert_eq!(engine.deactivate(), !fail_clear);
+            assert_eq!(engine.failed_pte_restores.len(), usize::from(fail_clear));
+            mock.with(|m| {
+                assert_eq!(m.read64(pte_a) != 0, fail_clear);
+                assert_eq!(m.read64(pte_a + 8), 0);
+                assert_eq!(m.read64(slot_b), 0);
+                assert_eq!(m.tlb_commands.len(), 4);
+                assert_ne!(m.tlb_commands[2].0, m.tlb_commands[3].0);
+                assert_eq!(m.tlb_commands[3].2 & 3, 3);
+                m.fail_write_phys = None;
+            });
+
+            if fail_clear {
+                assert_eq!(engine.failed_pte_restores.as_slice()[0].pte_addr, pte_a);
+                engine.active = true;
+                engine.pci = mock.pci();
+                assert!(engine.deactivate());
+                assert_eq!(mock.with(|m| m.read64(pte_a)), 0);
+            }
+            assert!(engine.failed_pte_restores.is_empty());
+        }
+    }
+
     #[test]
     fn deactivate_with_undrainable_quarantine_latches_quiescence_and_blocks_window_reuse() {
         struct DummyRunlists;
@@ -14402,6 +14557,7 @@ mod tests {
                 pdb: pdb_a,
                 va,
                 pte_addr: pte4k_a,
+                cleared: false,
             })
             .is_some());
         eng.record_unresolved_pt_detach(pdb_a, 0, pde0_slot_a, pte4k_a, 0x1000, false, true, false);
@@ -15000,7 +15156,8 @@ mod tests {
             .push(FailedPteRestore {
                 pdb: old,
                 va,
-                pte_addr: leaf
+                pte_addr: leaf,
+                cleared: false,
             })
             .is_some());
 
@@ -15077,6 +15234,7 @@ mod tests {
                 pdb: old,
                 va,
                 pte_addr: leaf,
+                cleared: false,
             })
             .is_some());
 

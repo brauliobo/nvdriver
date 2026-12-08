@@ -4,6 +4,7 @@
 struct device;
 struct pci_dev;
 struct nv_rs_gpu_owner;
+struct nv_rs_pci;
 
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {
@@ -61,6 +62,10 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
+#ifndef NV_RS_PCI_TEST_EDU
+bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
+#endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);

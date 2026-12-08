@@ -19,6 +19,8 @@ use core::{ptr, slice};
 use core::sync::atomic::{AtomicBool, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::interface_abi::{
     UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo, UvmGpuAddressSpaceInfo, UvmGpuAllocInfo,
@@ -93,10 +95,39 @@ struct PageDirectoryBacking {
     va_space: u64,
     rm_space_id: u64,
     gsp_pending: bool,
+    gsp_recovery: Option<GspRootRecovery>,
     gpu_id: u32,
     phys: u64,
     root: UvmPageDirectoryRoot,
     dev: *mut c_void,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+enum GspRootRecovery {
+    Revoke(Option<PageDir>),
+    Restore(PageDir),
+    Invalidate,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl GspRootRecovery {
+    fn retry(
+        &mut self,
+        mut update: impl FnMut(Option<PageDir>) -> Result<(), NvStatus>,
+        flush: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if let Self::Revoke(previous) = *self {
+            update(None)?;
+            *self = previous.map_or(Self::Invalidate, Self::Restore);
+        }
+        if let Self::Restore(previous) = *self {
+            *self = Self::Revoke(Some(previous));
+            update(Some(previous))?;
+            *self = Self::Invalidate;
+        }
+        flush()
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -106,7 +137,8 @@ impl PageDirectoryBacking {
         let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
         let phys = requested.phys;
         if let Some(backing) = backings.iter().find(|b| {
-            b.va_space == va_space && b.gpu_id == gpu_id && b.phys == phys && b.root.vidmem == requested.vidmem
+            b.va_space == va_space && b.rm_space_id == rm_space_id && b.gpu_id == gpu_id
+                && b.phys == phys && b.root.vidmem == requested.vidmem
         }) {
             return Ok(backing.root);
         }
@@ -119,7 +151,9 @@ impl PageDirectoryBacking {
             Self::pin_system(phys, gpu_id)?
         };
         let root = UvmPageDirectoryRoot { phys: dma, vidmem: requested.vidmem };
-        let _ = backings.push(Self { va_space, rm_space_id, gsp_pending: false, gpu_id, phys, root, dev });
+        let _ = backings.push(Self {
+            va_space, rm_space_id, gsp_pending: false, gsp_recovery: None, gpu_id, phys, root, dev,
+        });
         HAS_PENDING_BACKINGS.store(true, Ordering::Relaxed);
         Ok(root)
     }
@@ -149,6 +183,7 @@ impl PageDirectoryBacking {
         for backing in backings.iter_mut().filter(|b| b.rm_space_id == space_id) {
             if status == NvStatus::OK {
                 backing.gsp_pending = false;
+                backing.gsp_recovery = None;
             } else if root == Some(backing.root)
                 && matches!(status, nv_rs_core::rmapi::status::INVALID_STATE | nv_rs_core::rmapi::status::TIMEOUT)
                 && crate::ga10x::get(backing.gpu_id).is_some()
@@ -158,11 +193,55 @@ impl PageDirectoryBacking {
         }
     }
 
-    fn retain_gsp_roots(space_id: u64) {
+    fn defer_gsp_recovery(space_id: u64, root: UvmPageDirectoryRoot, previous: Option<PageDir>) {
         let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
         for backing in backings.iter_mut().filter(|b| b.rm_space_id == space_id) {
             backing.gsp_pending = true;
         }
+        if let Some(candidate) = backings.iter_mut().find(|b| b.rm_space_id == space_id && b.root == root) {
+            candidate.gsp_recovery = Some(GspRootRecovery::Revoke(previous));
+        }
+    }
+
+    #[inline(never)]
+    fn retry_gsp_recovery(space_id: u64) -> Result<(), NvStatus> {
+        use crate::rmapi_node as rm;
+
+        let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
+        let Some((gpu, root, recovery)) = backings.iter_mut().find_map(|b| {
+            if b.rm_space_id == space_id {
+                b.gsp_recovery.as_mut().map(|recovery| (b.gpu_id, b.root, recovery))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(());
+        };
+        if crate::ga10x::dma_quarantined(gpu) {
+            return Err(status::INVALID_STATE);
+        }
+        let running = crate::ga10x::get(gpu).is_some();
+        let handle = unsafe { rm::uvm_rm_space_handle(space_id, |client, handle| {
+            !running || crate::gsp_route::ga10x_page_directory_target(client, handle)
+                .is_some_and(|(target, _)| gpu == target)
+        }) };
+        if let Some((client, handle)) = handle {
+            recovery.retry(
+                |directory| update_rm_directory(client, handle, directory),
+                || if running {
+                    unsafe { rm::flush_gpu_tlb_checked(gpu, root.phys) }
+                } else {
+                    Ok(())
+                },
+            )?;
+        } else if running {
+            if unsafe { rm::uvm_rm_space_handle(space_id, |_, _| true) }.is_some() {
+                return Err(status::INVALID_STATE);
+            }
+            unsafe { rm::flush_gpu_tlb_checked(gpu, root.phys) }?;
+        }
+        Self::record_rm_update(space_id, None, NvStatus::OK);
+        Ok(())
     }
 
     fn fb_in_use(gpu_id: u32, range: &core::ops::Range<u64>) -> bool {
@@ -309,6 +388,19 @@ pub(crate) unsafe fn reclaim_retired_engine_backings() {
 fn reclaim_backings(iface: &mut UvmInterfaceRegistry) {
     reclaim_engine_backings(iface, true);
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
+        {
+            let _node_guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
+            let count = unsafe { (&*ptr::addr_of!(ROOT_BACKINGS)).len() };
+            for index in 0..count {
+                let space_id = unsafe {
+                    let backing = &(&*ptr::addr_of!(ROOT_BACKINGS)).as_slice()[index];
+                    backing.gsp_recovery.map(|_| backing.rm_space_id)
+                };
+                if let Some(space_id) = space_id {
+                    let _ = PageDirectoryBacking::retry_gsp_recovery(space_id);
+                }
+            }
+        }
         crate::rmapi_node::with_uvm_backing(|engines, node| {
             let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
             backings.retain_unordered(|b| {
@@ -317,6 +409,7 @@ fn reclaim_backings(iface: &mut UvmInterfaceRegistry) {
                 let rm_in_use = b.rm_space_id != 0
                     && (engines.pt_quiescence_unconfirmed(b.gpu_id)
                         || crate::ga10x::dma_quarantined(b.gpu_id)
+                        || b.gsp_recovery.is_some()
                         || (b.gsp_pending && crate::ga10x::get(b.gpu_id).is_some())
                         || node.is_some_and(|node| {
                             if b.root.vidmem {
@@ -997,6 +1090,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn update_rm_directory(client: u32, handle: u32, directory: Option<PageDir>) -> Result<(), NvStatus> {
+    let st = unsafe { crate::rmapi_node::set_vaspace_page_directory_full(
+        client, handle, directory.map(|dir| dir.address),
+        directory.map_or(0, |dir| dir.entries), directory.is_some_and(|dir| dir.sysmem),
+    ) };
+    if st == NvStatus::OK { Ok(()) } else { Err(st) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 unsafe fn set_duplicated_page_directory(
     va_space: u64,
     client: u32,
@@ -1020,6 +1123,7 @@ unsafe fn set_duplicated_page_directory(
             {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
+            PageDirectoryBacking::retry_gsp_recovery(rm_space_id)?;
             if !root.vidmem || gsp {
                 root = PageDirectoryBacking::pin(va_space, rm_space_id, gpu_id, root)?;
             }
@@ -1029,15 +1133,13 @@ unsafe fn set_duplicated_page_directory(
         if st == NvStatus::OK && gpu_id != 0 {
             if let Err(st) = rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys) {
                 if gsp {
-                    PageDirectoryBacking::retain_gsp_roots(rm_space_id);
+                    PageDirectoryBacking::defer_gsp_recovery(rm_space_id, root, previous);
+                    if PageDirectoryBacking::retry_gsp_recovery(rm_space_id).is_err() {
+                        #[cfg(not(feature = "host"))]
+                        queue_backing_reclaim();
+                    }
                 } else {
-                    let _ = rmapi_node::set_vaspace_page_directory_full(
-                        client,
-                        handle,
-                        previous.map(|dir| dir.address),
-                        previous.map_or(0, |dir| dir.entries),
-                        previous.is_some_and(|dir| dir.sysmem),
-                    );
+                    let _ = update_rm_directory(client, handle, previous);
                 }
                 return Err(st);
             }
@@ -1150,6 +1252,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
             let _node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
             #[cfg(not(nv_rs_edu_guest))]
             let rm_space_id = crate::rmapi_node::uvm_rm_space_id(user_client, user_va_space);
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Err(st) = PageDirectoryBacking::retry_gsp_recovery(rm_space_id) {
+                return st.0;
+            }
             let st = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
                 user_va_space,
@@ -3930,5 +4036,85 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
     unsafe {
         let _guard = LockGuard::acquire();
         iface_mut().deregister_uvm_events();
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod gsp_root_recovery_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn gsp_set_timeout_revokes_candidate_and_restores_previous_before_invalidation() {
+        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
+        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false }));
+        let mut recovery = GspRootRecovery::Revoke(Some(previous));
+        assert_eq!(
+            recovery.retry(
+                |next| {
+                    assert!(next.is_none() || registered.get().is_none());
+                    registered.set(next);
+                    Ok(())
+                },
+                || {
+                    assert_eq!(registered.get(), Some(previous));
+                    Ok(())
+                },
+            ),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn gsp_set_timeout_revokes_candidate_when_no_previous_root() {
+        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false }));
+        let mut recovery = GspRootRecovery::Revoke(None);
+        assert_eq!(
+            recovery.retry(
+                |next| {
+                    assert_eq!(next, None);
+                    registered.set(next);
+                    Ok(())
+                },
+                || {
+                    assert_eq!(registered.get(), None);
+                    Ok(())
+                },
+            ),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn gsp_root_reclaim_retries_unconfirmed_revoke_restore_and_invalidation() {
+        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
+        let mut recovery = GspRootRecovery::Revoke(Some(previous));
+        assert_eq!(
+            recovery.retry(|_| Err(status::TIMEOUT), || panic!("revoke unconfirmed")),
+            Err(status::TIMEOUT),
+        );
+        let mut writes = std::vec::Vec::new();
+        assert_eq!(
+            recovery.retry(
+                |next| {
+                    writes.push(next);
+                    if next.is_some() { Err(status::TIMEOUT) } else { Ok(()) }
+                },
+                || panic!("restore unconfirmed"),
+            ),
+            Err(status::TIMEOUT),
+        );
+        assert_eq!(
+            recovery.retry(
+                |next| {
+                    writes.push(next);
+                    Ok(())
+                },
+                || Err(status::TIMEOUT),
+            ),
+            Err(status::TIMEOUT),
+        );
+        assert_eq!(writes, [None, Some(previous), None, Some(previous)]);
+        assert_eq!(recovery.retry(|_| panic!("only invalidation remains"), || Ok(())), Ok(()));
     }
 }

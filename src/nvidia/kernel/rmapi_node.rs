@@ -1792,6 +1792,49 @@ pub(crate) unsafe fn stop_channel_context(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        fn nv_rs_pci_track_removed_dma(pci: *mut core::ffi::c_void);
+    }
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return false;
+    };
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    if !engines.defer_pci_removal(gpu_id, generation, pci) {
+        return false;
+    }
+    // The owner keeps the lease until its post-removal DMA retry succeeds.
+    unsafe { nv_rs_pci_track_removed_dma(pci) };
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pci_drain_removed_dma(pci: *mut core::ffi::c_void) -> i32;
+        fn nv_rs_rmapi_unmap_pci_dma(pci: *mut core::ffi::c_void);
+    }
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    engines.retire_removed_pci(gpu_id, |pci| {
+        if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
+            return false;
+        }
+        unsafe { nv_rs_rmapi_unmap_pci_dma(pci) };
+        if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
+            node.recover_mem_mapper_map_pins(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine, gpu_id, true);
+        }
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::queue_backing_reclaim();
+        true
+    })
+}
+
 /// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 /// Shared scratch buffer for BAR0 PROM InfoROM scans during GPU activation (protected by
@@ -2756,6 +2799,14 @@ pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&mut LiveEnginePool, Opti
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
     unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_rm_space_handle(
+    space_id: u64,
+    matches: impl FnMut(u32, u32) -> bool,
+) -> Option<(u32, u32)> {
+    unsafe { RMAPI_NODE_PTR.as_ref() }?.classes.space_handle_with(space_id, matches)
 }
 
 /// Serializes the hardware root update against runtime deactivation.
