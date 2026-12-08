@@ -489,7 +489,11 @@ impl VersionStore {
                 break;
             }
         }
-        if !matched {
+        if matched {
+            if !record_negotiated(active_ver) {
+                return -12; // ENOMEM
+            }
+        } else {
             Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
         }
         if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
