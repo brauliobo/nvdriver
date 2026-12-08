@@ -1570,6 +1570,14 @@ pub(crate) unsafe fn set_vaspace_page_directory(
     unsafe { set_vaspace_page_directory_full(client, handle, root_phys, 512, true) }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn vaspace_page_directory(
+    client: u32,
+    handle: u32,
+) -> Option<nv_rs_core::rmapi::channel::PageDir> {
+    unsafe { RMAPI_NODE_PTR.as_ref() }?.classes.page_directory(client, handle)
+}
+
 /// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
 /// entry count and aperture (`sysmem = true` for coherent system memory, `false` for vidmem).
 #[cfg(not(nv_rs_edu_guest))]
@@ -1832,7 +1840,8 @@ pub(crate) unsafe fn check_gv100_pci_runtime_recovery(pci: *mut core::ffi::c_voi
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    let recovered = with_uvm_backing(|engines, _| check_gv100_runtime_recovery(engines, gpu_id, pci))?;
+    let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
+    let recovered = with_uvm_backing(|engines, _| check_gv100_runtime_recovery(engines, gpu_id, pci, generation))?;
     if recovered {
         unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
         #[cfg(not(feature = "host"))]
@@ -1846,11 +1855,12 @@ pub(crate) fn check_gv100_runtime_recovery(
     engines: &mut LiveEnginePool,
     gpu_id: u32,
     pci: *mut core::ffi::c_void,
+    generation: u64,
 ) -> Result<bool, i32> {
     if !engines.has_retained_recovery(gpu_id) {
         return Ok(false);
     }
-    if !engines.retry_retained_recovery(gpu_id, pci) {
+    if !engines.retry_retained_recovery(gpu_id, pci, generation) {
         return Err(-16);
     }
     Ok(true)
@@ -1866,12 +1876,12 @@ mod recovery_tests {
         let gpu = 7;
 
         let pci = core::ptr::null_mut();
-        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci), Ok(false));
+        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
         engines.with_test_unmap_recovery(gpu, |engines| {
-            assert_eq!(check_gv100_runtime_recovery(engines, gpu, pci), Err(-16));
-            assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1, pci), Ok(false));
+            assert_eq!(check_gv100_runtime_recovery(engines, gpu, pci, 0), Err(-16));
+            assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1, pci, 0), Ok(false));
         });
-        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci), Ok(false));
+        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
     }
 }
 
@@ -2415,13 +2425,25 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
             crate::gsp_route::ga10x_flush_all();
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb_all(pdb_phys);
             return;
         }
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
-        }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        let _ = flush_gpu_tlb_checked(gpu_id, pdb_phys);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn flush_gpu_tlb_checked(gpu_id: u32, pdb_phys: u64) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
+
+    match crate::gsp_route::ga10x_flush(gpu_id) {
+        Some(true) => Ok(()),
+        Some(false) => Err(status::TIMEOUT),
+        None => unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
+            .by_gpu_mut(gpu_id)
+            .ok_or(status::INVALID_STATE)?
+            .flush_tlb_checked(pdb_phys),
     }
 }
 

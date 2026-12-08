@@ -643,6 +643,8 @@ struct PascalUserdBar1 {
 
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
+    #[cfg(not(nv_rs_edu_guest))]
+    pci_generation: u64,
     uvm_lifetime: u64,
     pub active: bool,
     pub gpu_id: u32,
@@ -774,6 +776,8 @@ impl LiveEngine {
 
     pub const fn new() -> Self {
         Self {
+            #[cfg(not(nv_rs_edu_guest))]
+            pci_generation: 0,
             uvm_lifetime: 0,
             active: false,
             gpu_id: 0,
@@ -896,7 +900,9 @@ impl LiveEngine {
         }
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
-        self.owned_pt_4k.clear_and_free();
+        if self.unresolved_pt_detaches.is_empty() {
+            self.owned_pt_4k.clear_and_free();
+        }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         for rl in self.uvm_rl_entries.iter_mut() {
@@ -905,8 +911,8 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
-        self.clear_runtime_vecs_preserving_unconfirmed(true, true);
         self.unresolved_pt_detaches.clear_and_free();
+        self.clear_runtime_vecs_preserving_unconfirmed(true, true);
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
         self.pending_unmap_invalidation = false;
@@ -4150,12 +4156,18 @@ impl LiveEngine {
 
     #[inline(never)]
     fn invalidate_for_quiesced_teardown(&mut self, pending_pdb: u64) -> bool {
+        let retained_restores = if self.pt_quiescence_unconfirmed {
+            self.failed_pte_restores.as_slice()
+        } else {
+            &[]
+        };
         let root = self
             .unresolved_pd_migrations
             .as_slice()
             .first()
             .map(|m| m.old)
             .or_else(|| self.external_pd_roots.as_slice().first().map(|r| r.root))
+            .or_else(|| retained_restores.first().map(|r| self.tlb_root(r.pdb)))
             .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: true });
         for index in 0..self.unresolved_pd_migrations.len() {
             let migration = self.unresolved_pd_migrations.as_slice()[index];
@@ -4163,9 +4175,14 @@ impl LiveEngine {
                 return false;
             }
         }
+        let stale_ptes_cleared = !retained_restores.is_empty()
+            && retained_restores.iter().all(|r| self.pramin_write64_checked(r.pte_addr, 0).is_ok());
         if root.phys != 0 {
             for _ in 0..3 {
                 if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
+                    if stale_ptes_cleared {
+                        self.failed_pte_restores.clear_and_free();
+                    }
                     self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
                     break;
                 }
@@ -4800,6 +4817,10 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
+        }
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -6664,6 +6685,10 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
+        }
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -8457,8 +8482,8 @@ impl LiveEnginePool {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
-        if pci.is_null() {
+    pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void, generation: u64) -> bool {
+        if pci.is_null() || generation == 0 {
             return false;
         }
         #[cfg(test)]
@@ -8471,9 +8496,13 @@ impl LiveEnginePool {
         let mut clean = true;
         for engine in &mut self.engines {
             if Self::retains_recovery(engine, gpu_id) {
-                engine.pci = pci;
-                engine.active = true;
-                clean &= engine.deactivate();
+                if engine.pci_generation == generation {
+                    engine.pci = pci;
+                    engine.active = true;
+                    clean &= engine.deactivate();
+                } else {
+                    clean = false;
+                }
             }
         }
         clean
@@ -9284,19 +9313,13 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn flush_gpu_tlb(&mut self, gpu_id: u32, pdb_phys: u64) {
+    pub fn flush_gpu_tlb_all(&mut self, pdb_phys: u64) {
         if pdb_phys == 0 {
             return;
         }
-        if gpu_id != 0 {
-            if let Some(eng) = self.by_gpu_mut(gpu_id) {
+        for eng in self.engines.iter_mut() {
+            if eng.active {
                 let _ = eng.flush_tlb(pdb_phys);
-            }
-        } else {
-            for eng in self.engines.iter_mut() {
-                if eng.active {
-                    let _ = eng.flush_tlb(pdb_phys);
-                }
             }
         }
     }
@@ -12982,6 +13005,117 @@ mod tests {
         pool.clear_and_free();
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn first_open_keeps_reused_pt_generation_until_detach_invalidation() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci_generation = 1;
+        eng.pci = mock.pci();
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let leaf = eng.alloc_vram_pt(0x1000).unwrap();
+        assert!(eng.reclaim_invalidated_pt(0x2000, leaf, 0x1000));
+        assert_eq!(eng.alloc_vram_pt(0x1000), Some(leaf));
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.record_unresolved_pt_detach(0x1000, 0, 0x2000, leaf, 0x1000, true, true, true);
+        let generation = eng.unresolved_pt_detaches.as_slice()[0].child_generation;
+        assert_ne!(generation, 0);
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(!pool.deactivate_gpu(7));
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, mock.pci(), 1), Err(-16));
+        assert_eq!(pool.engines[0].unresolved_pt_detaches.as_slice()[0].child_generation, generation);
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, mock.pci(), 1), Ok(true));
+        assert!(pool.engines[0].unresolved_pt_detaches.is_empty());
+        assert_eq!(pool.engines[0].owned_pt_4k.cap(), 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn first_open_retries_failed_restore_in_existing_leaf_before_unpinning() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci_generation = 1;
+        eng.pci = mock.pci();
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000;
+        assert_eq!(eng.map_space_vram_with_flags(0, pdb, va, 0x40_0000, 0x1000, 0, false, false, false), status::OK);
+        let (_, leaf) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
+        let stale_pte = leaf + 8;
+        let existing_pte = mock.with(|m| {
+            m.fail_tlb_remaining = 1;
+            m.fail_write_phys = Some(stale_pte);
+            m.skip_fail_write_hits = 2;
+            m.read64(leaf)
+        });
+        assert_eq!(eng.map_space_vram_with_flags(0, pdb, va + 0x1000, 0x50_0000, 0x1000, 0, false, false, false), status::INVALID_STATE);
+        assert_ne!(mock.with(|m| m.read64(stale_pte)), 0);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(!eng.pending_unmap_invalidation);
+        assert_eq!(eng.failed_pte_restores.len(), 1);
+        let (lifetime, _) = pool.uvm_engine(7).unwrap();
+
+        assert!(!pool.deactivate_gpu(7));
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, mock.pci(), 1), Err(-16));
+        assert_ne!(mock.with(|m| m.read64(stale_pte)), 0);
+        assert!(!pool.uvm_lifetime_retired(lifetime));
+
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_tlb_flush = true;
+        });
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, mock.pci(), 1), Err(-16));
+        assert_eq!(mock.with(|m| m.read64(stale_pte)), 0);
+        assert!(!pool.uvm_lifetime_retired(lifetime));
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, mock.pci(), 1), Ok(true));
+        assert!(pool.uvm_lifetime_retired(lifetime));
+        assert_eq!(mock.with(|m| m.read64(leaf)), existing_pte);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn first_open_does_not_restore_bar1_on_replacement_at_same_slot() {
+        let original = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci_generation = 1;
+        eng.pci = original.pci();
+        eng.bar1_ext_pdb = 0x1000_1000;
+        eng.bar1_ext_pde1 = 0x1000_0000;
+        eng.bar1_ext_dir_end = 5;
+        eng.bar1_ext_bytes = 0x8000_0000;
+        let pde1_slot = eng.bar1_ext_pde1 + 4 * 8;
+        original.with(|m| m.fail_write_phys = Some(pde1_slot));
+        assert!(!pool.deactivate_gpu(7));
+        original.with(|m| m.removed = true);
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, original.pci(), 1), Err(-16));
+
+        let released_token = original.pci();
+        drop(original);
+        let replacement = MockPraminGuard::install();
+        assert_eq!(replacement.pci(), released_token);
+        assert_eq!(crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 7, replacement.pci(), 2), Err(-16));
+        assert_eq!(replacement.with(|m| m.read64(pde1_slot)), 0);
+        assert!(replacement.with(|m| m.tlb_commands.is_empty()));
+        pool.clear_and_free();
+    }
+
     #[test]
     fn deactivate_with_undrainable_quarantine_latches_quiescence_and_blocks_window_reuse() {
         struct DummyRunlists;
@@ -15654,9 +15788,29 @@ mod tests {
         let phys = 0x1000_0000;
         let mut dma = 0;
 
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+        }
         assert_eq!(unsafe { nv_rs_uvm_iface_set_page_directory(uvm_vas, phys, 4, false, 0, &mut dma) }, status::OK.0);
         assert_eq!(dma, test_system_root_dma(phys));
-        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(PageDir { address: dma, entries: 4, sysmem: true }));
+        let previous = PageDir { address: dma, entries: 4, sysmem: true };
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(previous));
+        let mut failed_dma = 0;
+        mock.with(|m| m.mmu_ctrl_post_trigger_val = Some(0x0001_0000));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_set_page_directory(uvm_vas, phys + 0x1000, 8, false, 0, &mut failed_dma) },
+            status::TIMEOUT.0
+        );
+        assert_eq!(failed_dma, 0);
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(previous));
+        assert_eq!(unsafe { test_iface_registry().vas_hw_roots(uvm_vas).unwrap().2.phys }, dma);
+        assert_eq!(test_system_root_backings(), 1);
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
+
         let (group, share, channel, userd) = (5u32, 6u32, 7u32, 8u32);
         let inst = {
             let node = unsafe { &mut *rm.node };
@@ -16726,6 +16880,7 @@ mod tests {
         let eng = &mut pool.engines[0];
         eng.active = true;
         eng.gpu_id = GPU;
+        eng.pci_generation = 1;
         eng.pci = mock.pci();
         eng.used_runlists = 1 << 3;
         eng.runlist_bufs[3] = [0x4_0000, 0x6_0000];
@@ -16749,10 +16904,10 @@ mod tests {
             m.removed = true;
         });
         let writes = mock.with(|m| m.runlist_writes.len());
-        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Err(-16));
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
         assert_eq!(mock.with(|m| m.runlist_writes.len()), writes);
         mock.with(|m| m.removed = false);
-        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Err(-16));
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
         let eng = &pool.engines[0];
         assert!(!eng.active && eng.pci.is_null());
         assert_eq!(eng.tracked_channels.as_slice(), &[CHANNEL]);
@@ -16764,13 +16919,13 @@ mod tests {
             m.hub_fault_status = 0x8000_0000;
             m.clear_runlist_preempt_on_ce_reset = true;
         });
-        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Err(-16));
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
         assert!(!pool.uvm_lifetime_retired(lifetime));
         assert!(pool.engines[0].tracked_channels.is_empty());
         assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [CCSR_BASE + 8 * u64::from(CHANNEL)]);
 
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci()), Ok(true));
+        assert_eq!(check_gv100_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Ok(true));
         assert!(!pool.has_retained_recovery(GPU));
         assert!(pool.uvm_lifetime_retired(lifetime));
         let eng = &pool.engines[0];
