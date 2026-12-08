@@ -16069,6 +16069,10 @@ mod tests {
         }
 
         fn create_vas(&self, default: u64, pde0: u64) -> u64 {
+            self.create_vas_with_parents(default, pde0).0
+        }
+
+        fn create_vas_with_parents(&self, default: u64, pde0: u64) -> (u64, u64, u64) {
             use crate::uvm_interface_ffi::test_iface_registry;
             use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
 
@@ -16084,7 +16088,7 @@ mod tests {
                 let (vas, _) = reg.address_space_create(dev, 0, 1 << 49, false).unwrap();
                 let lifetime = (*self.pool).uvm_engine(Self::GPU_ID).map_or(0, |(lifetime, _)| lifetime);
                 reg.set_vas_hw_pdb(vas, default, pde0, lifetime);
-                vas
+                (vas, dev, sess)
             }
         }
     }
@@ -16114,33 +16118,44 @@ mod tests {
             test_system_root_backings, test_system_root_dma,
         };
 
-        let mock = MockPraminGuard::install();
-        let fixture = UvmFfiFixture::new();
-        let default = 0x2000_0000;
-        unsafe {
-            let eng = &mut (*fixture.pool).engines[0];
-            eng.active = true;
-            eng.gpu_id = UvmFfiFixture::GPU_ID;
-            eng.pci = mock.pci();
-            eng.arch_mode = EngineArchMode::VoltaGv100;
-        }
-        let vas = fixture.create_vas(default, default + 0x1000);
-        test_after_next_node_unlock(|| {
-            assert!(unsafe { (*test_engine_pool()).deactivate_gpu(UvmFfiFixture::GPU_ID) });
-        });
+        for retiring in [false, true] {
+            let mock = MockPraminGuard::install();
+            let fixture = UvmFfiFixture::new();
+            let default = 0x2000_0000;
+            unsafe {
+                let eng = &mut (*fixture.pool).engines[0];
+                eng.active = true;
+                eng.gpu_id = UvmFfiFixture::GPU_ID;
+                eng.pci = mock.pci();
+                eng.arch_mode = EngineArchMode::VoltaGv100;
+            }
+            let vas = fixture.create_vas(default, default + 0x1000);
+            if retiring {
+                let iface = unsafe { crate::uvm_interface_ffi::test_iface_registry() };
+                assert_eq!(iface.begin_address_space_destroy(vas), status::OK);
+            } else {
+                test_after_next_node_unlock(|| {
+                    assert!(unsafe { (*test_engine_pool()).deactivate_gpu(UvmFfiFixture::GPU_ID) });
+                });
+            }
 
-        let phys = 0x1000_0000;
-        let mut dma = 0;
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, false, 0, &mut dma) },
-            status::OK.0
-        );
-        assert_eq!(dma, test_system_root_dma(phys));
-        assert_eq!(test_system_root_backings(), 1);
-        unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(test_system_root_backings(), 1);
-        assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(vas) }, status::OK.0);
-        assert_eq!(test_system_root_backings(), 0);
+            let phys = 0x1000_0000;
+            let mut dma = 0;
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, false, 0, &mut dma) },
+                if retiring { status::INVALID_STATE.0 } else { status::OK.0 }
+            );
+            assert_eq!(dma, if retiring { 0 } else { test_system_root_dma(phys) });
+            assert_eq!(test_system_root_backings(), usize::from(!retiring));
+            if retiring {
+                assert_eq!(unsafe { crate::uvm_interface_ffi::nv_rs_uvm_iface_unset_page_directory(vas) }, status::OK.0);
+                continue;
+            }
+            unsafe { nv_rs_uvm_reclaim_backings() };
+            assert_eq!(test_system_root_backings(), 1);
+            assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(vas) }, status::OK.0);
+            assert_eq!(test_system_root_backings(), 0);
+        }
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -16366,7 +16381,7 @@ mod tests {
                 unsafe { nv_rs_uvm_iface_filter_live_channels(handles.as_ptr(), handles.len(), live.as_mut_ptr()) },
                 status::OK.0
             );
-            live
+            live.map(|state| u8::from(state != 0))
         };
 
         for (read, fail_write, expected) in [
@@ -16462,7 +16477,7 @@ mod tests {
                     unsafe { nv_rs_uvm_iface_filter_live_channels(&channel, 1, &mut live) },
                     status::OK.0
                 );
-                live
+                u8::from(live != 0)
             };
             assert_eq!(live(), 1);
 
@@ -16558,7 +16573,7 @@ mod tests {
                     unsafe { nv_rs_uvm_iface_filter_live_channels(&allocated, 1, &mut live) },
                     status::OK.0
                 );
-                live
+                u8::from(live != 0)
             };
             assert_eq!(channel, if fail_rollback { allocated } else { 0 });
             assert_eq!(live(), u8::from(fail_rollback));
@@ -16651,7 +16666,7 @@ mod tests {
                 unsafe { nv_rs_uvm_iface_filter_live_channels(&channel, 1, &mut live) },
                 status::OK.0
             );
-            assert_eq!(live, expected);
+            assert_eq!(u8::from(live != 0), expected);
         };
 
         unsafe { (*fixture.pool).engines[0].active = false };
@@ -16707,16 +16722,32 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
-    fn uvm_va_space_finishes_teardown_when_the_last_channel_retires() {
+    fn uvm_reclaim_finishes_teardown_when_the_last_channel_retires() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_channel_destroy,
-            nv_rs_uvm_iface_set_page_directory, reclaim_retired_engine_backings, test_iface_registry,
-            test_system_root_backings,
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_device_destroy,
+            nv_rs_uvm_iface_filter_live_channels, nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_session_destroy,
+            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_reclaim_backings, reclaim_retired_engine_backings,
+            test_iface_registry, test_system_root_backings, TEST_FREED_BRIDGE_PAGES,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
+        use nv_rs_core::uvm::interface_dispatch::{UvmChannelState, NV_ERR_INVALID_OBJECT_HANDLE};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Destroy {
+            AddressSpace,
+            Device,
+            Session,
+        }
+
         const GPU: u32 = UvmFfiFixture::GPU_ID;
-        for retire_engine in [false, true] {
+        for (destroy, retire_engine, keep_failing) in [
+            (Destroy::AddressSpace, false, false),
+            (Destroy::AddressSpace, false, true),
+            (Destroy::AddressSpace, true, false),
+            (Destroy::Device, false, true),
+            (Destroy::Session, false, true),
+        ] {
             let mock = MockPraminGuard::install();
             let fixture = UvmFfiFixture::new();
             let (pde3, pde0) = unsafe {
@@ -16730,7 +16761,7 @@ mod tests {
                 engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
                 crate::rmapi_node::uvm_hw_create_vas(GPU).map(|(pde3, pde0, _)| (pde3, pde0)).unwrap()
             };
-            let vas = fixture.create_vas(pde3, pde0);
+            let (vas, device, session) = fixture.create_vas_with_parents(pde3, pde0);
             let tsg_params = UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 };
             let tsg = unsafe { test_iface_registry() }.tsg_allocate(vas, tsg_params).unwrap();
             let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
@@ -16748,6 +16779,7 @@ mod tests {
             };
             let pending = allocate(0x4000, 0x8000);
             let sibling = allocate(0x5000, 0xa000);
+            let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
             let mut dma = 0;
             assert_eq!(
                 unsafe { nv_rs_uvm_iface_set_page_directory(vas, 0x1000_0000, 4, false, 0, &mut dma) },
@@ -16776,7 +16808,23 @@ mod tests {
                     status::INVALID_STATE
                 }
             });
-            assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(vas) }, expected.0);
+            unsafe {
+                match destroy {
+                    Destroy::AddressSpace => assert_eq!(nv_rs_uvm_iface_address_space_destroy(vas), expected.0),
+                    Destroy::Device => nv_rs_uvm_iface_device_destroy(device),
+                    Destroy::Session => assert_eq!(nv_rs_uvm_iface_session_destroy(session), expected.0),
+                }
+            }
+            let mut state = u8::MAX;
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_filter_live_channels(&pending, 1, &mut state) },
+                status::OK.0
+            );
+            assert_eq!(state, UvmChannelState::Retiring as u8);
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_retain_channel_pages(pending, 0x4000, 0x1000, 0x8000, 0x2000) },
+                status::OK.0
+            );
             let iface = unsafe { test_iface_registry() };
             assert!(iface.vas_hw_roots(vas).is_some());
             assert_eq!(iface.has_channel(sibling), retire_engine);
@@ -16784,11 +16832,28 @@ mod tests {
             assert!(iface.has_channel(pending));
             assert!(iface.channel_hw_info(pending).is_none());
             assert!(iface.channel_gpfifo_mapping(pending).is_some());
+            if destroy != Destroy::AddressSpace {
+                assert_eq!(iface.address_space_create(device, 0, 0x1000, false).unwrap_err(), status::INVALID_STATE);
+            }
+            if destroy == Destroy::Session {
+                assert_eq!(iface.device_create(session, &[42; 16]), Err(status::INVALID_STATE));
+            }
             assert_eq!(iface.tsg_allocate(vas, tsg_params), Err(status::INVALID_STATE));
             assert_eq!(iface.channel_allocate(tsg, params), Err(status::INVALID_STATE));
             assert_eq!(test_system_root_backings(), 1);
             assert!(!unsafe { &(*fixture.pool).engines[0] }.unresolved_pd_migrations.as_slice()[0].abandoned);
 
+            assert!(take_freed().is_empty());
+            if keep_failing {
+                mock.with(|m| m.fail_tlb_remaining = 1);
+                unsafe { nv_rs_uvm_reclaim_backings() };
+                assert_eq!(mock.with(|m| m.fail_tlb_remaining), 0);
+                let iface = unsafe { test_iface_registry() };
+                assert!(iface.channel_gpfifo_mapping(pending).is_some());
+                assert!(iface.vas_hw_roots(vas).is_some());
+                assert!(take_freed().is_empty());
+                assert_eq!(test_system_root_backings(), 1);
+            }
             if retire_engine {
                 mock.with(|m| m.mmu_ctrl_val = 0x1_8000);
                 unsafe {
@@ -16796,14 +16861,20 @@ mod tests {
                     reclaim_retired_engine_backings();
                 }
             } else {
-                assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(pending) }, status::OK.0);
+                unsafe { nv_rs_uvm_reclaim_backings() };
+                assert!(unsafe { &(*fixture.pool).engines[0] }.active);
             }
             let iface = unsafe { test_iface_registry() };
             assert!(!iface.has_channel(pending));
             assert!(!iface.has_channel(sibling));
             assert!(iface.vas_hw_roots(vas).is_none());
+            assert_eq!(iface.device_hw_ids(device).is_some(), destroy == Destroy::AddressSpace);
+            if destroy == Destroy::Session {
+                assert_eq!(iface.device_create(session, &[42; 16]), Err(NV_ERR_INVALID_OBJECT_HANDLE));
+            }
             assert!(unsafe { &(*fixture.pool).engines[0] }.unresolved_pd_migrations.is_empty());
             assert_eq!(test_system_root_backings(), 0);
+            assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
         }
     }
 

@@ -204,6 +204,29 @@ struct RegisteredGpu {
 #[derive(Clone, Copy)]
 struct SessionSlot {
     handle: u64,
+    retiring: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum UvmDestroyParent {
+    Device(u64),
+    Session(u64),
+}
+
+impl UvmDestroyParent {
+    fn owns_device(self, device: &DeviceSlot) -> bool {
+        match self {
+            Self::Device(handle) => device.handle == handle,
+            Self::Session(handle) => device.session_handle == handle,
+        }
+    }
+}
+
+#[repr(u8)]
+pub enum UvmChannelState {
+    Missing,
+    Active,
+    Retiring,
 }
 
 #[allow(dead_code)]
@@ -212,6 +235,7 @@ struct DeviceSlot {
     handle: u64,
     session_handle: u64,
     gpu_index: usize,
+    retiring: bool,
     owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
 }
@@ -601,7 +625,10 @@ impl UvmInterfaceRegistry {
         let handle = self.alloc_handle();
         for slot in &mut self.sessions {
             if slot.is_none() {
-                *slot = Some(SessionSlot { handle });
+                *slot = Some(SessionSlot {
+                    handle,
+                    retiring: false,
+                });
                 return Ok((
                     handle,
                     UvmPlatformInfo {
@@ -639,12 +666,14 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceDeviceCreate` (`nv_uvm_interface.c:232-256`).
     pub fn device_create(&mut self, session: u64, uuid: &[u8; 16]) -> Result<u64, NvStatus> {
-        let valid_session = self
+        let session_slot = self
             .sessions
             .iter()
-            .any(|s| s.is_some_and(|x| x.handle == session));
-        if !valid_session {
-            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+            .flatten()
+            .find(|slot| slot.handle == session)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if session_slot.retiring {
+            return Err(status::INVALID_STATE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
         let handle = self.alloc_handle();
@@ -654,6 +683,7 @@ impl UvmInterfaceRegistry {
                     handle,
                     session_handle: session,
                     gpu_index,
+                    retiring: false,
                     owns_page_fault_intr: false,
                     prefetch_faults_enabled: false,
                 });
@@ -717,16 +747,19 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    fn device_slot(&self, device: u64) -> Result<&DeviceSlot, NvStatus> {
+        self.devices
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == device)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)
+    }
+
     fn device_gpu(&self, device: u64) -> Result<&UvmGpuDescriptor, NvStatus> {
-        for d in self.devices.iter().flatten() {
-            if d.handle == device {
-                return self.gpus[d.gpu_index]
-                    .as_ref()
-                    .map(|g| &g.desc)
-                    .ok_or(NV_ERR_GPU_UUID_NOT_FOUND);
-            }
-        }
-        Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        self.gpus[self.device_slot(device)?.gpu_index]
+            .as_ref()
+            .map(|gpu| &gpu.desc)
+            .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)
     }
 
     /// `nvUvmInterfaceGetGpuInfo` (`nv_uvm_interface.c:655-672`).
@@ -898,6 +931,9 @@ impl UvmInterfaceRegistry {
         va_size: u64,
         enable_ats: bool,
     ) -> Result<(u64, UvmGpuAddressSpaceInfo), NvStatus> {
+        if self.device_slot(device)?.retiring {
+            return Err(status::INVALID_STATE);
+        }
         let g = *self.device_gpu(device)?;
         if va_size == 0 || va_base.checked_add(va_size).is_none() {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -952,6 +988,72 @@ impl UvmInterfaceRegistry {
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    pub fn begin_parent_destroy(
+        &mut self,
+        parent: UvmDestroyParent,
+        out: &mut [u64; MAX_UVM_ADDRESS_SPACES],
+    ) -> Result<usize, NvStatus> {
+        match parent {
+            UvmDestroyParent::Device(device) => {
+                self.device_slot(device)?;
+            }
+            UvmDestroyParent::Session(session) => {
+                let slot = self
+                    .sessions
+                    .iter_mut()
+                    .flatten()
+                    .find(|slot| slot.handle == session)
+                    .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+                slot.retiring = true;
+            }
+        }
+        for device in self.devices.iter_mut().flatten() {
+            if parent.owns_device(device) {
+                device.retiring = true;
+            }
+        }
+        let mut count = 0;
+        for vas in self.address_spaces.iter_mut().flatten() {
+            if self
+                .devices
+                .iter()
+                .flatten()
+                .any(|device| device.handle == vas.device_handle && parent.owns_device(device))
+            {
+                vas.retiring = true;
+                out[count] = vas.handle;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn next_parent_ready_to_destroy(&self) -> Option<UvmDestroyParent> {
+        let mut parents = self
+            .sessions
+            .iter()
+            .flatten()
+            .filter(|slot| slot.retiring)
+            .map(|slot| UvmDestroyParent::Session(slot.handle))
+            .chain(
+                self.devices
+                    .iter()
+                    .flatten()
+                    .filter(|slot| slot.retiring)
+                    .map(|slot| UvmDestroyParent::Device(slot.handle)),
+            );
+        parents.find(|parent| {
+            !self.devices.iter().flatten().any(|device| {
+                parent.owns_device(device)
+                    && self
+                        .address_spaces
+                        .iter()
+                        .flatten()
+                        .any(|vas| vas.device_handle == device.handle)
+            })
+        })
     }
 
     pub fn begin_address_space_destroy(&mut self, va_space: u64) -> NvStatus {
@@ -1016,6 +1118,7 @@ impl UvmInterfaceRegistry {
         if num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        self.check_address_space_active(va_space)?;
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.last_vidmem_pde3 = slot.vidmem_recovery_pde3();
@@ -1211,6 +1314,29 @@ impl UvmInterfaceRegistry {
 
     pub fn has_channel(&self, channel: u64) -> bool {
         self.channel_slot_index(channel).is_some()
+    }
+
+    pub fn channel_state(&self, channel: u64) -> UvmChannelState {
+        match self
+            .channel_slot_index(channel)
+            .and_then(|index| self.channels[index])
+        {
+            Some(slot) if slot.hw_retiring => UvmChannelState::Retiring,
+            Some(_) => UvmChannelState::Active,
+            None => UvmChannelState::Missing,
+        }
+    }
+
+    pub fn next_retiring_channel_from(&self, cursor: &mut usize) -> Option<(u64, u32, u64)> {
+        let (index, channel) = self
+            .channels
+            .iter()
+            .enumerate()
+            .skip(*cursor)
+            .filter_map(|(index, slot)| slot.as_ref().map(|channel| (index, channel)))
+            .find(|(_, channel)| channel.hw_retiring)?;
+        *cursor = index + 1;
+        Some((channel.handle, channel.hw_gpu_id, channel.hw_lifetime))
     }
 
     pub fn retire_engine_channels(&mut self, mut is_retired: impl FnMut(u64) -> bool) {
@@ -2091,6 +2217,10 @@ impl UvmInterfaceRegistry {
         Ok(vas)
     }
 
+    pub fn check_address_space_active(&self, va_space: u64) -> Result<(), NvStatus> {
+        self.active_address_space_slot(va_space).map(|_| ())
+    }
+
     pub fn vas_hw_lifetime(&self, va_space: u64) -> u64 {
         self.address_space_slot(va_space)
             .map_or(0, |vas| vas.hw_engine_lifetime)
@@ -2437,39 +2567,6 @@ impl UvmInterfaceRegistry {
             if in_vas && n < out.len() {
                 out[n] = c.hw_inst_phys;
                 n += 1;
-            }
-        }
-        n
-    }
-
-    /// Collects `(gpu_id, va_space_handle, hw_pde3)` for all address spaces belonging to `device`.
-    pub fn collect_vas_for_device(&self, device: u64, out: &mut [(u32, u64, u64)]) -> usize {
-        let mut n = 0usize;
-        for vas in self.address_spaces.iter().flatten() {
-            if vas.device_handle == device && n < out.len() {
-                if let Some((gpu_id, _)) = self.device_hw_ids(vas.device_handle) {
-                    out[n] = (gpu_id, vas.handle, vas.vidmem_recovery_pde3());
-                    n += 1;
-                }
-            }
-        }
-        n
-    }
-
-    /// Collects `(gpu_id, va_space_handle, hw_pde3)` for all address spaces belonging to `session`.
-    pub fn collect_vas_for_session(&self, session: u64, out: &mut [(u32, u64, u64)]) -> usize {
-        let mut n = 0usize;
-        for vas in self.address_spaces.iter().flatten() {
-            let in_session = self
-                .devices
-                .iter()
-                .flatten()
-                .any(|d| d.handle == vas.device_handle && d.session_handle == session);
-            if in_session && n < out.len() {
-                if let Some((gpu_id, _)) = self.device_hw_ids(vas.device_handle) {
-                    out[n] = (gpu_id, vas.handle, vas.vidmem_recovery_pde3());
-                    n += 1;
-                }
             }
         }
         n
