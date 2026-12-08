@@ -38,6 +38,7 @@ extern u32 nv_rs_uvm_iface_tsg_allocate(u64 va_space, const void *params, u64 *t
 extern u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg);
 extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out);
 extern u32 nv_rs_uvm_iface_channel_destroy(u64 channel);
+extern u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out);
 extern u32 nv_rs_uvm_iface_paging_channel_allocate(u64 device, const void *params, u64 *channel_out);
 extern u32 nv_rs_uvm_iface_paging_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_toggle_prefetch_faults(u64 device, bool enable);
@@ -125,6 +126,7 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_tsg_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_tsg_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_channel_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_channel_destroy);
+EXPORT_SYMBOL(nv_rs_uvm_iface_filter_live_channels);
 EXPORT_SYMBOL(nv_rs_uvm_iface_paging_channel_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_paging_channel_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_toggle_prefetch_faults);

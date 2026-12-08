@@ -34,11 +34,13 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
         uvm = load_module("check_uvm_symbol_conformance", "tools/check_uvm_symbol_conformance.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers"):
+            for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers",
+                         "stock-uvm.ko", "stock-nv.ko"):
                 (tmp / name).write_text("dummy\n")
             report_path = tmp / "report.json"
 
             ffi_syms = {f"nv_rs_uvm_iface_fn{i}" for i in range(76)}
+            ffi_syms.add("nv_rs_uvm_iface_filter_live_channels")
             symvers_map = {s: "0x11111111" for s in ffi_syms}
 
             def fake_run(*args: str) -> str:
@@ -106,7 +108,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
         ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers"):
+            for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers",
+                         "stock-ms.ko", "stock-drm.ko", "stock-nv.ko"):
                 (tmp / name).write_text("dummy\n")
             report_path = tmp / "report.json"
 

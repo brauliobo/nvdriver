@@ -48,6 +48,7 @@ extern u32 nv_rs_uvm_iface_tsg_allocate(u64 va_space, const void *params, u64 *t
 extern u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg);
 extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out);
 extern u32 nv_rs_uvm_iface_channel_destroy(u64 channel);
+extern u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out);
 extern u32 nv_rs_uvm_iface_paging_channel_allocate(u64 device, const void *params, u64 *channel_out);
 extern u32 nv_rs_uvm_iface_paging_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_toggle_prefetch_faults(u64 device, bool enable);
@@ -140,18 +141,23 @@ struct nv_rs_bridge_mem {
 	size_t alloc_size;
 };
 
-struct nv_rs_bridge_chan {
-	bool used;
-	u64 handle;
-	u32 work_submit;
-	NvNotification error_notifier;
+struct nv_rs_bridge_chan_pages {
 	void *userd_cpu;
 	size_t userd_size;
 	void *gpfifo_cpu;
 	size_t gpfifo_size;
 };
 
+struct nv_rs_bridge_chan {
+	bool used;
+	u64 handle;
+	u32 work_submit;
+	NvNotification error_notifier;
+	struct nv_rs_bridge_chan_pages pages;
+};
+
 static DEFINE_MUTEX(g_bridge_lock);
+static DEFINE_MUTEX(g_bridge_chan_publish_lock);
 static struct nv_rs_bridge_gpu g_bridge_gpus[MAX_BRIDGE_GPUS];
 static struct nv_rs_bridge_handle_gpu g_bridge_devs[NV_RS_BRIDGE_MAX_DEVS];
 static struct nv_rs_bridge_handle_gpu g_bridge_vas[NV_RS_BRIDGE_MAX_VAS];
@@ -400,53 +406,101 @@ static void bridge_mem_remove(u64 va_space, u64 gpu_va)
 	}
 }
 
-static struct nv_rs_bridge_chan *bridge_chan_alloc(u64 handle, void *userd_cpu, size_t userd_size,
-						   void *gpfifo_cpu, size_t gpfifo_size)
+static struct nv_rs_bridge_chan *bridge_chan_reserve(void)
 {
 	int i;
 
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
-		if (!g_bridge_chans[i].used) {
-			memset(&g_bridge_chans[i], 0, sizeof(g_bridge_chans[i]));
-			g_bridge_chans[i].used = true;
-			g_bridge_chans[i].handle = handle;
-			g_bridge_chans[i].userd_cpu = userd_cpu;
-			g_bridge_chans[i].userd_size = userd_size;
-			g_bridge_chans[i].gpfifo_cpu = gpfifo_cpu;
-			g_bridge_chans[i].gpfifo_size = gpfifo_size;
+		struct nv_rs_bridge_chan *bc = &g_bridge_chans[i];
+
+		if (!bc->used) {
+			memset(bc, 0, sizeof(*bc));
+			bc->used = true;
 			mutex_unlock(&g_bridge_lock);
-			return &g_bridge_chans[i];
+			return bc;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
 	return NULL;
 }
 
+static void bridge_chan_free_pages(struct nv_rs_bridge_chan_pages pages)
+{
+	if (pages.userd_cpu)
+		free_pages_exact(pages.userd_cpu, pages.userd_size);
+	if (pages.gpfifo_cpu)
+		free_pages_exact(pages.gpfifo_cpu, pages.gpfifo_size);
+}
+
+static struct nv_rs_bridge_chan_pages bridge_chan_detach_locked(struct nv_rs_bridge_chan *bc)
+{
+	struct nv_rs_bridge_chan_pages pages = bc->pages;
+
+	bc->pages  = (struct nv_rs_bridge_chan_pages){};
+	bc->used   = false;
+	bc->handle = 0;
+	return pages;
+}
+
 static void bridge_chan_free(u64 handle)
 {
+	struct nv_rs_bridge_chan_pages pages = {};
 	int i;
-	void *userd = NULL, *gpfifo = NULL;
-	size_t userd_sz = 0, gpfifo_sz = 0;
 
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
-		if (g_bridge_chans[i].used && g_bridge_chans[i].handle == handle) {
-			userd = g_bridge_chans[i].userd_cpu;
-			userd_sz = g_bridge_chans[i].userd_size;
-			gpfifo = g_bridge_chans[i].gpfifo_cpu;
-			gpfifo_sz = g_bridge_chans[i].gpfifo_size;
-			g_bridge_chans[i].userd_cpu = NULL;
-			g_bridge_chans[i].gpfifo_cpu = NULL;
-			g_bridge_chans[i].used = false;
+		struct nv_rs_bridge_chan *bc = &g_bridge_chans[i];
+
+		if (bc->used && bc->handle == handle) {
+			pages = bridge_chan_detach_locked(bc);
 			break;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
-	if (userd)
-		free_pages_exact(userd, userd_sz);
-	if (gpfifo)
-		free_pages_exact(gpfifo, gpfifo_sz);
+	bridge_chan_free_pages(pages);
+}
+
+static void bridge_chan_reclaim_unregistered(void)
+{
+	u64 handles[16];
+	u8 live[ARRAY_SIZE(handles)];
+	unsigned int indices[ARRAY_SIZE(handles)];
+	unsigned int i = 0;
+
+	mutex_lock(&g_bridge_chan_publish_lock);
+	while (i < ARRAY_SIZE(g_bridge_chans)) {
+		unsigned int count = 0, k;
+
+		mutex_lock(&g_bridge_lock);
+		for (; i < ARRAY_SIZE(g_bridge_chans) && count < ARRAY_SIZE(handles); i++) {
+			const struct nv_rs_bridge_chan *bc = &g_bridge_chans[i];
+
+			if (bc->used && bc->handle != 0) {
+				indices[count] = i;
+				handles[count] = bc->handle;
+				count++;
+			}
+		}
+		mutex_unlock(&g_bridge_lock);
+
+		if (!count || nv_rs_uvm_iface_filter_live_channels(handles, count, live) != NV_OK)
+			break;
+
+		for (k = 0; k < count; k++) {
+			struct nv_rs_bridge_chan_pages pages = {};
+			struct nv_rs_bridge_chan *bc = &g_bridge_chans[indices[k]];
+
+			if (live[k])
+				continue;
+			mutex_lock(&g_bridge_lock);
+			if (bc->used && bc->handle == handles[k])
+				pages = bridge_chan_detach_locked(bc);
+			mutex_unlock(&g_bridge_lock);
+			bridge_chan_free_pages(pages);
+		}
+	}
+	mutex_unlock(&g_bridge_chan_publish_lock);
 }
 
 static inline u64 h2u(const void *p) { return (u64)(uintptr_t)p; }
@@ -570,7 +624,10 @@ EXPORT_SYMBOL(nvUvmInterfaceSessionCreate);
 
 NV_STATUS nvUvmInterfaceSessionDestroy(uvmGpuSessionHandle session)
 {
-	return nv_rs_uvm_iface_session_destroy(h2u(session));
+	NV_STATUS st = nv_rs_uvm_iface_session_destroy(h2u(session));
+
+	bridge_chan_reclaim_unregistered();
+	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceSessionDestroy);
 
@@ -605,6 +662,7 @@ void nvUvmInterfaceDeviceDestroy(uvmGpuDeviceHandle device)
 {
 	bridge_handle_map_del(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS, h2u(device));
 	nv_rs_uvm_iface_device_destroy(h2u(device));
+	bridge_chan_reclaim_unregistered();
 }
 EXPORT_SYMBOL(nvUvmInterfaceDeviceDestroy);
 
@@ -659,6 +717,7 @@ void nvUvmInterfaceAddressSpaceDestroy(uvmGpuAddressSpaceHandle vaSpace)
 {
 	bridge_handle_map_del(g_bridge_vas, NV_RS_BRIDGE_MAX_VAS, h2u(vaSpace));
 	(void)nv_rs_uvm_iface_address_space_destroy(h2u(vaSpace));
+	bridge_chan_reclaim_unregistered();
 }
 EXPORT_SYMBOL(nvUvmInterfaceAddressSpaceDestroy);
 
@@ -875,6 +934,7 @@ void nvUvmInterfaceTsgDestroy(uvmGpuTsgHandle tsg)
 {
 	bridge_handle_map_del(g_bridge_tsgs, NV_RS_BRIDGE_MAX_TSGS, h2u(tsg));
 	(void)nv_rs_uvm_iface_tsg_destroy(h2u(tsg));
+	bridge_chan_reclaim_unregistered();
 }
 EXPORT_SYMBOL(nvUvmInterfaceTsgDestroy);
 
@@ -886,7 +946,7 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	u64 h = 0, bar0_vaddr = 0;
 	u32 hw_runlist = 1, hw_chid = 0;
 	NV_STATUS st;
-	void *userd_cpu = NULL, *gpfifo_cpu = NULL;
+	struct nv_rs_bridge_chan_pages pages;
 	size_t userd_sz = PAGE_SIZE;
 	size_t gpfifo_raw, gpfifo_sz, entries;
 	u64 userd_phys, gpfifo_phys;
@@ -901,37 +961,36 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	gpfifo_sz = PAGE_ALIGN(gpfifo_raw);
 	if (gpfifo_sz == 0)
 		return NV_ERR_INVALID_ARGUMENT;
-	userd_cpu = alloc_pages_exact(userd_sz, GFP_KERNEL | __GFP_ZERO);
-	gpfifo_cpu = alloc_pages_exact(gpfifo_sz, GFP_KERNEL | __GFP_ZERO);
-	if (!userd_cpu || !gpfifo_cpu) {
-		if (userd_cpu)
-			free_pages_exact(userd_cpu, userd_sz);
-		if (gpfifo_cpu)
-			free_pages_exact(gpfifo_cpu, gpfifo_sz);
-		return 0x51U; /* NV_ERR_NO_MEMORY */
-	}
-	userd_phys = (u64)virt_to_phys(userd_cpu);
-	gpfifo_phys = (u64)virt_to_phys(gpfifo_cpu);
+	pages = (struct nv_rs_bridge_chan_pages){
+		.userd_cpu   = alloc_pages_exact(userd_sz, GFP_KERNEL | __GFP_ZERO),
+		.userd_size  = userd_sz,
+		.gpfifo_cpu  = alloc_pages_exact(gpfifo_sz, GFP_KERNEL | __GFP_ZERO),
+		.gpfifo_size = gpfifo_sz,
+	};
+	st = 0x51U; /* NV_ERR_NO_MEMORY */
+	if (!pages.userd_cpu || !pages.gpfifo_cpu)
+		goto free_pages;
+	userd_phys  = (u64)virt_to_phys(pages.userd_cpu);
+	gpfifo_phys = (u64)virt_to_phys(pages.gpfifo_cpu);
 
+	bc = bridge_chan_reserve();
+	if (!bc)
+		goto free_pages;
+
+	mutex_lock(&g_bridge_chan_publish_lock);
 	st = nv_rs_uvm_iface_channel_allocate(h2u(tsg), allocParams, userd_phys, gpfifo_phys,
 					      gpfifo_sz, &h, &hw_runlist, &hw_chid, &bar0_vaddr);
 	if (st != NV_OK) {
-		free_pages_exact(userd_cpu, userd_sz);
-		free_pages_exact(gpfifo_cpu, gpfifo_sz);
-		return st;
+		mutex_lock(&g_bridge_lock);
+		bc->used = false;
+		mutex_unlock(&g_bridge_lock);
+		mutex_unlock(&g_bridge_chan_publish_lock);
+		goto free_pages;
 	}
-	bc = bridge_chan_alloc(h, userd_cpu, userd_sz, gpfifo_cpu, gpfifo_sz);
-	if (!bc) {
-		(void)nv_rs_uvm_iface_channel_destroy(h);
-		free_pages_exact(userd_cpu, userd_sz);
-		free_pages_exact(gpfifo_cpu, gpfifo_sz);
-		return 0x51U;
-	}
-	*channel = (uvmGpuChannelHandle)u2h(h);
 	memset(channelInfo, 0, sizeof(*channelInfo));
-	channelInfo->gpGet = (volatile unsigned *)((u8 *)userd_cpu + 0x88);
-	channelInfo->gpPut = (volatile unsigned *)((u8 *)userd_cpu + 0x8c);
-	channelInfo->gpFifoEntries = (UvmGpuPointer *)gpfifo_cpu;
+	channelInfo->gpGet = (volatile unsigned *)((u8 *)pages.userd_cpu + 0x88);
+	channelInfo->gpPut = (volatile unsigned *)((u8 *)pages.userd_cpu + 0x8c);
+	channelInfo->gpFifoEntries = (UvmGpuPointer *)pages.gpfifo_cpu;
 	channelInfo->numGpFifoEntries = allocParams->numGpFifoEntries;
 	channelInfo->channelClassNum = 0xc36fU; /* VOLTA_CHANNEL_GPFIFO_A */
 	channelInfo->errorNotifier = &bc->error_notifier;
@@ -946,17 +1005,33 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 
 		bridge_gpu_set_bar0(gpu_idx, bar0_vaddr);
 	}
+	mutex_lock(&g_bridge_lock);
+	bc->pages  = pages;
+	bc->handle = h;
+	mutex_unlock(&g_bridge_lock);
+	*channel = (uvmGpuChannelHandle)u2h(h);
+	mutex_unlock(&g_bridge_chan_publish_lock);
+
 	UVM_TRACE("ChannelAllocate(tsg=0x%llx, ch=0x%llx, rl=%u, chid=%u) -> st=0x%x",
 		  h2u(tsg), h, hw_runlist, hw_chid, st);
+	return st;
+
+free_pages:
+	bridge_chan_free_pages(pages);
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceChannelAllocate);
 
 void nvUvmInterfaceChannelDestroy(uvmGpuChannelHandle channel)
 {
+	NV_STATUS st;
+
 	UVM_TRACE("ChannelDestroy(ch=0x%llx)", h2u(channel));
-	(void)nv_rs_uvm_iface_channel_destroy(h2u(channel));
-	bridge_chan_free(h2u(channel));
+	st = nv_rs_uvm_iface_channel_destroy(h2u(channel));
+	if (st == NV_OK)
+		bridge_chan_free(h2u(channel));
+	else
+		bridge_chan_reclaim_unregistered();
 }
 EXPORT_SYMBOL(nvUvmInterfaceChannelDestroy);
 
@@ -1751,17 +1826,8 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 			g_bridge_mems[i].used = false;
 		}
 	}
-	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
-		if (g_bridge_chans[i].used) {
-			if (g_bridge_chans[i].userd_cpu)
-				free_pages_exact(g_bridge_chans[i].userd_cpu, g_bridge_chans[i].userd_size);
-			if (g_bridge_chans[i].gpfifo_cpu)
-				free_pages_exact(g_bridge_chans[i].gpfifo_cpu, g_bridge_chans[i].gpfifo_size);
-			g_bridge_chans[i].userd_cpu = NULL;
-			g_bridge_chans[i].gpfifo_cpu = NULL;
-			g_bridge_chans[i].used = false;
-		}
-	}
+	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++)
+		bridge_chan_free_pages(bridge_chan_detach_locked(&g_bridge_chans[i]));
 	memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
 	memset(g_bridge_devs, 0, sizeof(g_bridge_devs));
 	memset(g_bridge_vas, 0, sizeof(g_bridge_vas));

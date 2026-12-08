@@ -1161,6 +1161,10 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
+    pub fn has_channel(&self, channel: u64) -> bool {
+        channel != 0 && self.channels.iter().flatten().any(|c| c.handle == channel)
+    }
+
     /// `nvUvmInterfaceChannelDestroy` (`nv_uvm_interface.c:611-617`).
     pub fn channel_destroy(&mut self, channel: u64) -> NvStatus {
         for slot in self.channels.iter_mut() {

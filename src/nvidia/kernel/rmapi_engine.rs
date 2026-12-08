@@ -15239,6 +15239,57 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn uvm_channel_ffi_keeps_channel_registered_until_parent_retry_succeeds() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_destroy, nv_rs_uvm_iface_filter_live_channels,
+            nv_rs_uvm_iface_tsg_destroy, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let vas = UvmFfiFixture::create_vas(0x2000_0000, 0x2000_1000);
+        let (tsg, channel) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.gpu_id = UvmFfiFixture::GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+
+            let reg = test_iface_registry();
+            let tsg = reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+            let channel = reg.channel_allocate(tsg, UvmGpuChannelAllocParams {
+                num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1,
+            }).unwrap();
+            reg.channel_set_hw(channel, eng.gpu_id, 0, 1, 0x1000, 0x2000).unwrap();
+            (tsg, channel)
+        };
+
+        let live_channels = || {
+            let handles = [0, channel];
+            let mut live = [u8::MAX; 2];
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_filter_live_channels(handles.as_ptr(), handles.len(), live.as_mut_ptr()) },
+                status::OK.0
+            );
+            live
+        };
+
+        mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::INVALID_STATE.0);
+        assert_eq!(mock.with(|m| m.runlist_writes.last().copied()), Some((RUNLIST_SUBMIT_REG, 0)));
+        assert_eq!(live_channels(), [0, 1]);
+        assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_STATE.0);
+        assert_eq!(live_channels(), [0, 1]);
+
+        mock.with(|m| m.fail_runlist_write = None);
+        assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
+        assert_eq!(live_channels(), [0, 0]);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_bind_channel_resources_ffi_rejects_system_root_before_context_binding() {
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_bind_channel_resources, test_iface_registry};
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;

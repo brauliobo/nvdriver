@@ -1163,6 +1163,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32 {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_filter_live_channels(
+    handles: *const u64,
+    count: usize,
+    live_out: *mut u8,
+) -> u32 {
+    if count > 0 && (handles.is_null() || live_out.is_null()) {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        for i in 0..count {
+            live_out.add(i).write(u8::from(iface.has_channel(handles.add(i).read())));
+        }
+    }
+    NvStatus::OK.0
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channel_allocate(
     device: u64,
     params: *const UvmGpuPagingChannelAllocParams,
