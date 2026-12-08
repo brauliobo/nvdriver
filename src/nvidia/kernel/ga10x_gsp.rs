@@ -4427,6 +4427,22 @@ impl Ga10xGsp {
         }
     }
 
+    pub(crate) fn pending_hbm_baseline(&self) -> u32 {
+        self.ga100_hbm_baseline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_state_with_hbm_baseline(
+        pci: *mut c_void,
+        gpu_id: u32,
+        baseline: u32,
+    ) -> Heap<Self> {
+        let mut state = alloc_state().unwrap();
+        Self::new_into(state.get(), pci, gpu_id);
+        state.get().ga100_hbm_baseline = baseline;
+        state
+    }
+
     pub(crate) fn abandon_dma_pci(&mut self) -> bool {
         if !self.dma_open {
             return true;
@@ -5590,7 +5606,7 @@ mod tests {
         use crate::ga10x::{reset_slots_for_test, test_lose_boot_slot};
         use crate::gsp_bringup::{
             test_clear_pci_suspend_revoked, test_quarantine_lock, test_revoke_pci_for_suspend,
-            test_with_pci_registers,
+            test_with_pci_register_writes,
         };
 
         unsafe extern "C" {
@@ -5622,10 +5638,17 @@ mod tests {
 
             let cleared = programmed && !revoked && boot != u32::MAX;
             let freed = !programmed || cleared;
-            let write = test_with_pci_registers(pci, [(0, boot)], None, || {
+            let writes = test_with_pci_register_writes(pci, [(0, boot)], None, || {
                 assert_eq!(gsp.fini().dma_closed, freed);
             });
-            assert_eq!(write, cleared.then_some((0x10_0c40, 0)));
+            assert_eq!(
+                writes,
+                if cleared {
+                    vec![(0x10_0c10, 0), (0x10_0c40, 0)]
+                } else {
+                    Vec::new()
+                },
+            );
             assert_eq!(gsp.sysmem_flush.live, !freed);
             if revoked {
                 test_clear_pci_suspend_revoked(pci);

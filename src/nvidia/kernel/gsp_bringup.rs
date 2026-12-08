@@ -3025,12 +3025,28 @@ type TestRegisters = (
     *mut c_void,
     std::collections::BTreeMap<u32, u32>,
     Option<u32>,
-    Option<(u32, u32)>,
+    Vec<(u32, u32)>,
 );
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
     static TEST_REGISTERS: std::cell::RefCell<Option<TestRegisters>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_with_pci_register_writes(
+    pci: *mut c_void,
+    reads: impl IntoIterator<Item = (u32, u32)>,
+    revoke_at: Option<u32>,
+    run: impl FnOnce(),
+) -> Vec<(u32, u32)> {
+    TEST_REGISTERS.with(|registers| {
+        assert!(registers
+            .replace(Some((pci, reads.into_iter().collect(), revoke_at, Vec::new())))
+            .is_none());
+        run();
+        registers.take().unwrap().3
+    })
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3040,13 +3056,7 @@ pub(crate) fn test_with_pci_registers(
     revoke_at: Option<u32>,
     run: impl FnOnce(),
 ) -> Option<(u32, u32)> {
-    TEST_REGISTERS.with(|registers| {
-        assert!(registers
-            .replace(Some((pci, reads.into_iter().collect(), revoke_at, None)))
-            .is_none());
-        run();
-        registers.take().and_then(|(_, _, _, write)| write)
-    })
+    test_with_pci_register_writes(pci, reads, revoke_at, run).pop()
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3068,8 +3078,8 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
 fn test_pci_write(pci: *mut c_void, offset: u32, value: u32) -> bool {
     TEST_REGISTERS.with(|registers| {
         let mut registers = registers.borrow_mut();
-        if let Some((_, _, _, write)) = registers.as_mut().filter(|state| state.0 == pci) {
-            *write = Some((offset, value));
+        if let Some((_, _, _, writes)) = registers.as_mut().filter(|state| state.0 == pci) {
+            writes.push((offset, value));
             return true;
         }
         false

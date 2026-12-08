@@ -635,9 +635,20 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+    u16 cap;
+    u32 lo, hi;
+
     if (!device)
         return 0;
-    return pci_get_dsn(to_pci_dev(device));
+    pdev = to_pci_dev(device);
+    cap = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_DSN);
+    if (!cap)
+        return 0;
+    if (pci_read_config_dword(pdev, cap + 4, &lo) != PCIBIOS_SUCCESSFUL ||
+        pci_read_config_dword(pdev, cap + 8, &hi) != PCIBIOS_SUCCESSFUL)
+        return 0;
+    return ((u64)hi << 32) | lo;
 }
 
 static int runtime_kthread_fn(void *data)
