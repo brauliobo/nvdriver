@@ -11,6 +11,8 @@ void nv_rs_open_trace(const char *where);
  * callback code alive through the return after module_put. */
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
+void nv_rs_gpu_module_init_commit(void);
+bool nv_rs_gpu_module_init_committed(void);
 bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then

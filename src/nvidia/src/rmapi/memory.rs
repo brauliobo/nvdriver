@@ -27,6 +27,7 @@
 //! implementation notes (section 10): explicitly non-contiguous video memory and the
 //! non-contiguous fallback, CPU mappings of video memory (BAR1), requests with compression
 //! or depth attributes.
+use super::mem_mapper::ObjectIdentities;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -2581,6 +2582,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     /// O(1) chained hash index over `objects` keyed by `(client, handle)`.
     obj_index: HandleIndex<A>,
+    object_ids: ObjectIdentities<A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -2613,6 +2615,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    #[cfg(test)]
+    pub pin_export_calls: usize,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2666,6 +2670,7 @@ impl<A: RmAlloc> Table<A> {
         Self {
             objects: Slab::new(),
             obj_index: HandleIndex::new(),
+            object_ids: ObjectIdentities::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             mappings: Slab::new(),
@@ -2690,6 +2695,8 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            #[cfg(test)]
+            pin_export_calls: 0,
         }
     }
 
@@ -2837,6 +2844,10 @@ impl<A: RmAlloc> Table<A> {
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        #[cfg(test)]
+        {
+            self.pin_export_calls += 1;
+        }
         let Some(idx) = self.export_pins.alloc_slot() else {
             return false;
         };
@@ -3847,11 +3858,18 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
+    pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
+        self.obj_slot(client, handle)
+            .map(|slot| self.object_ids.get(slot))
+    }
+
     pub fn insert(&mut self, object: Object) -> Result<(), NvStatus> {
         let slot = self
             .objects
-            .insert(object)
+            .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.object_ids.assign(slot)?;
+        self.objects[slot] = Some(object);
         self.obj_index.insert(object.client, object.handle, slot);
         if !self.dma_refs_disabled {
             while self.dma_refs.len() <= slot {

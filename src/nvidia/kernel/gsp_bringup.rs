@@ -3546,6 +3546,32 @@ pub fn forward_escape(
                     wr_u32_le(top, status_off, st.0);
                     return Some(st);
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                let device_mirror_inserted = if class == 0x0080 {
+                    let h_client_share = if params.len() >= 8 {
+                        rd_u32_le(params, 4)
+                    } else {
+                        0
+                    };
+                    match unsafe {
+                        crate::rmapi_node::on_gsp_legacy_object_alloc(
+                            session.gpu_id,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            h_client_share,
+                        )
+                    } {
+                        Ok(inserted) => inserted,
+                        Err(st) => {
+                            wr_u32_le(top, status_off, st.0);
+                            return Some(st);
+                        }
+                    }
+                } else {
+                    false
+                };
                 // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
                 // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
                 // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
@@ -3604,22 +3630,23 @@ pub fn forward_escape(
                         .unwrap_or_else(|e| e)
                 };
                 #[cfg(not(nv_rs_edu_guest))]
+                if st != NvStatus::OK && device_mirror_inserted {
+                    unsafe { crate::rmapi_node::rollback_gsp_device_mirror(client, object) };
+                }
+                #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
                     let _ = ws.legacy_objects.record(client, parent, object, class);
-                    let h_client_share = if class == 0x0080 && params.len() >= 8 {
-                        rd_u32_le(params, 4)
-                    } else {
-                        0
-                    };
-                    unsafe {
-                        crate::rmapi_node::on_gsp_legacy_object_alloc(
-                            session.gpu_id,
-                            client,
-                            parent,
-                            object,
-                            class,
-                            h_client_share,
-                        );
+                    if class != 0x0080 {
+                        let _ = unsafe {
+                            crate::rmapi_node::on_gsp_legacy_object_alloc(
+                                session.gpu_id,
+                                client,
+                                parent,
+                                object,
+                                class,
+                                0,
+                            )
+                        };
                     }
                     if class == 0x2080 {
                         session.record_subdevice(client, object);
@@ -3750,7 +3777,7 @@ pub fn forward_escape(
                 let _ = ws
                     .legacy_objects
                     .record(payload.client, payload.parent, payload.object, 0);
-                unsafe {
+                let _ = unsafe {
                     crate::rmapi_node::on_gsp_legacy_object_alloc(
                         session.gpu_id,
                         payload.client,
@@ -3758,8 +3785,8 @@ pub fn forward_escape(
                         payload.object,
                         0,
                         0,
-                    );
-                }
+                    )
+                };
             }
             wr_u32_le(top, 24, st.0);
             Some(st)

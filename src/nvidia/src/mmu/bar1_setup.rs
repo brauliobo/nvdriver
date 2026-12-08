@@ -69,8 +69,9 @@
 //! `(page >> 12) << 8 | 1`, with bit 6 for a read-only mapping; a sparse
 //! entry is 8.
 //!
-//! Refused here: an aperture above 256 GiB or not a multiple of 512 MiB
-//! (the original then makes a lowest directory for the last part [E]), a GPU
+//! Refused here: an aperture above 256 GiB or not a multiple of 2 MiB (`SLOT`;
+//! apertures that end inside a 512 MiB directory allocate a lowest directory
+//! with sparse entries for the slots inside the aperture), a GPU
 //! marked lost or in reset (GPU+917, +918, +926: the original then skips the
 //! bind wait [A] and its flushes and invalidates change too [E]), more than `DIRECTORIES` lowest directories, `TABLES` slots with
 //! tables, `MAPPINGS` mappings or sixteen tables of 64 KiB pages; memory
@@ -531,7 +532,7 @@ impl Space {
     fn check_inputs(&self) -> Result<(), NvStatus> {
         let inputs = self.inputs;
         let reserved = if inputs.mailbox { MAILBOX_BYTES } else { 0 };
-        if inputs.aperture & (DIRECTORY - 1) != 0
+        if inputs.aperture & (SLOT - 1) != 0
             || inputs.instance_block & (PAGE - 1) != 0
             || inputs.aperture > APERTURE_LIMIT
             || inputs.aperture < reserved + GROUP + PAGE
@@ -587,10 +588,21 @@ impl Space {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
         };
-        let bar2 = io.bar2_place(PAGE as u32)?;
-        bar2_map(io, plan, bar2, address)?;
-        io.bar2_fill(bar2, 0, PAGE as u32)?;
-        unmap_kept(io, plan)?;
+        let bar2 = match io.bar2_place(PAGE as u32) {
+            Ok(bar2) => bar2,
+            Err(err) => {
+                let _ = io.release_level(address);
+                return Err(err);
+            }
+        };
+        if let Err(err) = bar2_map(io, plan, bar2, address)
+            .and_then(|()| io.bar2_fill(bar2, 0, PAGE as u32))
+            .and_then(|()| unmap_kept(io, plan))
+        {
+            let _ = io.release_level(address);
+            let _ = io.bar2_drop(bar2, PAGE as u32);
+            return Err(err);
+        }
         Ok(Ok(Level { address, bar2 }))
     }
 
@@ -661,32 +673,45 @@ impl Space {
         Ok(())
     }
 
-    /// KernelBus+470 _nv039462rm. Returns the original's status: 0, the
-    /// allocator's status, or 0x65 after a bind timeout; in both failures
-    /// the space is gone again as the original leaves it.
-    pub fn init<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
-        self.check_inputs()?;
-        if self.failed {
-            return Err(NvStatus::NOT_SUPPORTED);
+    /// Best-effort release of directory levels created during an aborted `init`
+    /// before `self.created` is set, leaving `Space` empty so no allocated page
+    /// or BAR2 window leaks when a BAR2 write returns `Err`.
+    fn release_init_levels<I: Io>(&mut self, io: &mut I) {
+        for directory in self.directories.iter_mut() {
+            if directory.present {
+                let _ = io.release_level(directory.level.address);
+                let _ = io.bar2_drop(directory.level.bar2, PAGE as u32);
+                directory.present = false;
+            }
         }
-        if self.created {
-            return Ok(NvStatus::OK);
+        while self.upper_count != 0 {
+            self.upper_count -= 1;
+            let level = self.upper[usize::from(self.upper_count)];
+            let _ = io.release_level(level.address);
+            let _ = io.bar2_drop(level.bar2, PAGE as u32);
         }
+    }
+
+    fn init_levels<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
         // The root: a zeroed page whose four entries are cleared again.
         let root = match Self::level(io, plan)? {
             Ok(root) => root,
-            Err(status) => return Ok(status),
+            Err(status) => return Ok(Err(status)),
         };
-        io.bar2_fill(root.bar2, 0, 32)?;
-        unmap_kept(io, plan)?;
         self.upper[0] = root;
         self.upper_count = 1;
+        io.bar2_fill(root.bar2, 0, 32)?;
+        unmap_kept(io, plan)?;
         for index in 1..3 {
             let level = match Self::level(io, plan)? {
                 Ok(level) => level,
                 Err(status) => {
                     self.unwind_create(io, plan)?;
-                    return Ok(status);
+                    return Ok(Err(status));
                 }
             };
             let parent = self.upper_level(index - 1)?;
@@ -701,8 +726,70 @@ impl Space {
             )?;
         }
         let lowest = self.upper_level(2)?;
-        let entries = self.inputs.aperture.div_ceil(DIRECTORY) as usize;
-        Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), entries)?;
+        let full = (self.inputs.aperture / DIRECTORY) as usize;
+        let partial_slots = ((self.inputs.aperture % DIRECTORY) / SLOT) as usize;
+        if full != 0 {
+            Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), full)?;
+        }
+        if partial_slots != 0 {
+            // An aperture ending inside a 512 MiB PDE1 entry (e.g. 256 MiB BAR1 on
+            // Quadro GV100 / TITAN V) allocates one lowest directory (PDE0) and marks
+            // only its slots inside `[0, aperture)` sparse, leaving slots above it zero.
+            let level = match Self::level(io, plan)? {
+                Ok(level) => level,
+                Err(status) => {
+                    if full != 0 {
+                        Self::fill_run(io, plan, lowest.bar2, (full * 8) as u32)?;
+                    }
+                    self.unwind_create(io, plan)?;
+                    return Ok(Err(status));
+                }
+            };
+            {
+                let directory = &mut self.directories[0];
+                directory.present = true;
+                directory.index = full as u16;
+                directory.level = level;
+                for word in 0..4 {
+                    directory.sparse[word] = 0;
+                    directory.huge[word] = 0;
+                    directory.tabled[word] = 0;
+                }
+            }
+            Self::copy_run(
+                io,
+                plan,
+                lowest.bar2 + (full * 8) as u32,
+                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+                1,
+            )?;
+            Self::copy_run(io, plan, level.bar2, &wide(SPARSE), partial_slots)?;
+            for slot in 0..partial_slots {
+                self.set_slot(0, slot, true, false, false);
+            }
+        }
+        Ok(Ok(root.address))
+    }
+
+    /// KernelBus+470 _nv039462rm. Returns the original's status: 0, the
+    /// allocator's status, or 0x65 after a bind timeout; in both failures
+    /// the space is gone again as the original leaves it.
+    pub fn init<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
+        self.check_inputs()?;
+        if self.failed {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.created {
+            return Ok(NvStatus::OK);
+        }
+        let root = match self.init_levels(io, plan) {
+            Ok(Ok(root)) => root,
+            Ok(Err(status)) => return Ok(status),
+            Err(err) => {
+                self.release_init_levels(io);
+                return Err(err);
+            }
+        };
         self.created = true;
         if self.inputs.mailbox {
             let limit = self.heap_limit().min(MAILBOX_LIMIT - 1);
@@ -721,7 +808,6 @@ impl Space {
         }
         // _nv039293rm: kgmmuInstBlkInit, KernelBus+4a8(1), _nv039553rm, bind.
         let block = self.block_offset(io, plan)?;
-        let root = root.address;
         io.bar2_write64(block + VA_LIMIT_WORD, self.inputs.aperture - 1)?;
         io.bar2_write32(block + PDB_HIGH, (root >> 32) as u32)?;
         io.bar2_write32(block + PDB_LOW, root as u32 & 0xffff_f000 | 0xc00)?;
@@ -1675,6 +1761,83 @@ impl Space {
 pub fn unbind<I: Io>(io: &mut I) -> Result<(), NvStatus> {
     let value = io.read32(BAR1_BLOCK)?;
     io.write32(BAR1_BLOCK, value & 0x4fff_ffff)
+}
+
+/// Result of inspecting a GPU's runtime BAR1 identity map before resolving the
+/// physical BAR1 aperture exposed to `nvidia_rs_modeset` (`modeset_bar1_window`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeBar1Window {
+    /// Verified runtime BAR1 identity window: VRAM `[0, bytes)` is mapped at
+    /// `pci_bar1 + base`.
+    Mapped { base: u64, bytes: u64 },
+    /// Runtime manages the BAR1 page tables for this GPU (e.g. Volta GV100 / GSP-RM),
+    /// but no identity window was established (failed map or not yet brought up).
+    /// Must not fall back to the raw PCI BAR1 aperture.
+    Unmapped,
+    /// Legacy pre-Volta aperture with no runtime-managed BAR1 identity table:
+    /// uses the raw PCI BAR1 base and size.
+    LegacyAperture,
+}
+
+/// Resolves the physical `(bar1_phys_base, bar1_mapped_bytes)` window for the
+/// modeset VRAM allocator and BAR1 query paths.
+///
+/// Keeps a failed or unestablished runtime identity map (`RuntimeBar1Window::Unmapped`)
+/// distinct from a valid legacy aperture (`RuntimeBar1Window::LegacyAperture`) so
+/// BAR1-mappable allocations and queries fail closed (`bar1_mapped == 0`) until a
+/// runtime BAR1 window is verified.
+pub const fn resolve_modeset_bar1_window(
+    pci_bar1: u64,
+    pci_bar1_size: u64,
+    runtime: RuntimeBar1Window,
+) -> (u64, u64) {
+    match runtime {
+        RuntimeBar1Window::Mapped { base, bytes } => {
+            if pci_bar1 == 0 || bytes == 0 {
+                return (pci_bar1, 0);
+            }
+            match pci_bar1.checked_add(base) {
+                Some(phys) => (phys, bytes),
+                None => (0, 0),
+            }
+        }
+        RuntimeBar1Window::Unmapped => (pci_bar1, 0),
+        RuntimeBar1Window::LegacyAperture => {
+            if pci_bar1 == 0 {
+                (0, 0)
+            } else {
+                (pci_bar1, pci_bar1_size)
+            }
+        }
+    }
+}
+
+/// Validates a video-memory BAR1 mapping range `[offset, offset + length)` against a
+/// runtime-managed BAR1 identity window (when `identity_bytes != 0`) and returns the
+/// BAR1 aperture offset `identity_base + offset`.
+///
+/// When `identity_bytes == 0` (legacy pre-Volta or GSP-RM path that does not use the
+/// Volta `bar1_identity_*` window), only overflow is checked so those paths preserve
+/// their existing aperture and doorbell checks unchanged.
+pub const fn bar1_identity_offset_checked(
+    offset: u64,
+    length: u64,
+    identity_base: u64,
+    identity_bytes: u64,
+) -> Option<u64> {
+    let Some(vram_end) = offset.checked_add(length) else {
+        return None;
+    };
+    if identity_bytes != 0 && vram_end > identity_bytes {
+        return None;
+    }
+    let Some(bar1_offset) = offset.checked_add(identity_base) else {
+        return None;
+    };
+    if bar1_offset.checked_add(length).is_none() {
+        return None;
+    }
+    Some(bar1_offset)
 }
 
 #[cfg(test)]

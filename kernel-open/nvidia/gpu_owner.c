@@ -1059,8 +1059,11 @@ static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(owner_wait);
+static bool module_init_committed;
 bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
 void nv_rs_gpu_module_put(void) { module_put(THIS_MODULE); }
+void nv_rs_gpu_module_init_commit(void) { smp_store_release(&module_init_committed, true); }
+bool nv_rs_gpu_module_init_committed(void) { return smp_load_acquire(&module_init_committed); }
 unsigned int nv_rs_gpu_owner_pending(void) { return atomic_read(&pending_owners); }
 unsigned int nv_rs_gpu_owner_retries(void) { return atomic_read(&cleanup_retries); }
 unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *owner) { return owner ? atomic_read(&owner->operation_waiters) : 0; }
@@ -1269,9 +1272,13 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     wait_operation(owner);
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+        int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
+        if (p0_rc)
+            pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
+                   p0_rc);
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);

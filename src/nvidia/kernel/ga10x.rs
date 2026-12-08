@@ -155,6 +155,7 @@ pub(crate) struct Ga10xGpu {
     pub sys: SysPool,
     pub objs: Objects,
     pub ev: Events,
+    pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
     pub gr_size: [u32; GR_ENGINE_IDS],
@@ -2050,6 +2051,9 @@ pub(crate) fn end(gpu_id: u32) {
                 drop(h);
             }
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
+            if stopped && !dma_leaked {
+                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+            }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
                 if ga10x_gsp::retry_ga100_hbm_baseline_restore(pci_raw, pending_hbm) {

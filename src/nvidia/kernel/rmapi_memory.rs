@@ -190,19 +190,23 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) {
-            // The dedicated root has no general framebuffer identity mapping.
+        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
-        // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v`: the identity
-        // window starts at the base it returned (the instance-block/mailbox
-        // area below it is reserved), so a VRAM offset becomes the aperture
-        // offset `base + offset` before the OS helpers add
-        // `pci_resource_start(bar1)`. A guest/GSP path without a window has
-        // base 0 and keeps the plain offset.
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
-            .ok_or(status::INVALID_ADDRESS)?;
+        // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v` for `v < identity_bytes`:
+        // the identity window starts at `base` (the instance-block/mailbox area below it
+        // is reserved) and ends at `base + identity_bytes` (on 256 MiB BAR1 boards, the
+        // top 2 MiB of the PCI BAR is sparse). Check `[offset, offset + length)` against
+        // `identity_bytes` when a runtime-managed identity window is active; guest/legacy/
+        // GSP paths have `identity_bytes == 0` and keep their existing checks unchanged.
+        let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+            offset,
+            length,
+            super::bar1_identity_base(gpu),
+            super::bar1_identity_bytes(gpu),
+        )
+        .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
             .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
         {
@@ -420,14 +424,15 @@ impl OsMemory for KernelOs {
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
-        if super::pascal_userd_bar1_active(gpu) {
-            // The dedicated root has no general framebuffer identity mapping.
+        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_base = super::bar1_identity_base(gpu);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            let id_bytes = super::bar1_identity_bytes(gpu);
             let doorbell = crate::gsp_route::bar1_doorbell(gpu);
             for ext in extents {
                 if ext.last < ext.base {
@@ -436,10 +441,10 @@ impl OsMemory for KernelOs {
                 let seg_len = (ext.last - ext.base)
                     .checked_add(1)
                     .ok_or(status::INVALID_ARGUMENT)?;
-                let bar1_offset = ext
-                    .base
-                    .checked_add(bar1_base)
-                    .ok_or(status::INVALID_ADDRESS)?;
+                let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+                    ext.base, seg_len, bar1_base, id_bytes,
+                )
+                .ok_or(status::INVALID_ADDRESS)?;
                 let bar1_end = bar1_offset
                     .checked_add(seg_len)
                     .ok_or(status::INVALID_ADDRESS)?;

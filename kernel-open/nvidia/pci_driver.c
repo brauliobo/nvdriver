@@ -170,7 +170,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error) goto fail_lease;
     error = nv_rs_pci_read32(lease, 0xa00, &info.boot42);
     if (error) goto fail_lease;
-    if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
+    if (info.boot0 == U32_MAX || info.boot42 == U32_MAX ||
+        (info.boot0 >> 20) == 0xbadU || (info.boot42 >> 20) == 0xbadU) {
         error = -ENODEV; goto fail_lease;
     }
     info.vendor = pdev->vendor; info.device = pdev->device;
@@ -693,7 +694,11 @@ void nv_rs_pci_driver_unregister(void)
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
 #endif
-    /* External GPU leases pin the module. Base-only removal may queue cleanup
-     * during exit; the owner queue waits for every pending timer/worker owner. */
+    /* External GPU leases and active/unrestored GV100 P0/VOLT recovery slots
+     * pin THIS_MODULE so rmmod returns -EBUSY until the same die rebinds with
+     * verified restoration or completes a verified cold reset (a permanently
+     * removed die keeps the pin until host reboot). Base-only removal may still
+     * queue cleanup during exit; the owner queue waits for every pending
+     * timer/worker owner. */
     nv_rs_gpu_owner_queue_destroy();
 }

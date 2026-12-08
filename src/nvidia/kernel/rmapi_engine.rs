@@ -645,6 +645,7 @@ pub struct LiveEngine {
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
+    pub bar1_identity_bytes: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
@@ -774,6 +775,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
+            bar1_identity_bytes: 0,
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -4654,6 +4656,7 @@ impl LiveEngine {
         pci: *mut c_void,
         main_ctx_size: u64,
         bar1_base: u64,
+        bar1_bytes: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
@@ -4673,6 +4676,7 @@ impl LiveEngine {
         self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
+        self.bar1_identity_bytes = bar1_bytes;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
@@ -5835,6 +5839,7 @@ impl LiveEngine {
         }
         if gv100_bar1_clean {
             self.bar1_identity_base = 0;
+            self.bar1_identity_bytes = 0;
         }
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
@@ -8065,6 +8070,7 @@ impl LiveEnginePool {
         pci: *mut c_void,
         main_ctx_size: u64,
         bar1_base: u64,
+        bar1_bytes: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
@@ -8087,6 +8093,7 @@ impl LiveEnginePool {
             pci,
             main_ctx_size,
             bar1_base,
+            bar1_bytes,
             vram_usable,
             golden,
             runlists,
@@ -8112,9 +8119,14 @@ impl LiveEnginePool {
         // A failed retirement retains the binding and GPU identity, but no
         // PCI pointer. Retry only on a fresh lease and after a read-only
         // check that the old BAR1 registers have already been restored.
-        if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
+        if let Some(engine) = self
+            .engines
+            .iter_mut()
+            .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+        {
             engine.pci = pci;
-            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
+            let restored =
+                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
@@ -8122,7 +8134,9 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
         }
-        let engine = self.engines.iter_mut()
+        let engine = self
+            .engines
+            .iter_mut()
             .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.pt_quiescence_unconfirmed())
             .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
@@ -9765,6 +9779,18 @@ impl Engine for LiveEnginePool {
         #[cfg(nv_rs_edu_guest)]
         {
             let _ = (pdb_phys, space_id);
+            false
+        }
+    }
+
+    fn space_retired(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_route::ga10x_space_retired(gpu, pdb_phys, space_id)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, pdb_phys, space_id);
             false
         }
     }
@@ -12424,7 +12450,7 @@ mod tests {
         // the VRAM allocation window or discard quarantine until quiescence is confirmed.
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            eng.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            eng.activate(7, mock.pci(), 0x1000, 0, 0, 0x4_0000_0000, &golden, &runlists),
             Err(-16)
         );
         assert!(!eng.active);
@@ -12622,7 +12648,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            pool.activate(7, mock.pci(), 0x1000, 0, 0, 0x4_0000_0000, &golden, &runlists),
             Ok(())
         );
         let eng = pool.by_gpu_mut(7).unwrap();
@@ -12645,7 +12671,7 @@ mod tests {
         // rather than silently succeeding while quarantine is latched.
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate(7, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            pool.activate(7, mock.pci(), 0x1000, 0, 0, 0x4_0000_0000, &golden, &runlists),
             Err(-16)
         );
         assert!(pool.by_gpu(7).is_none());
@@ -12734,7 +12760,7 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(slot_2)), 0);
 
         assert_eq!(
-            eng.activate(12, mock.pci(), 0x1000, 0, 0x4_0000_0000, &golden, &runlists),
+            eng.activate(12, mock.pci(), 0x1000, 0, 0, 0x4_0000_0000, &golden, &runlists),
             Ok(())
         );
         assert!(eng.active);

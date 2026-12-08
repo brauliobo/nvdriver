@@ -244,6 +244,9 @@ static int __init nvidia_rs_init(void)
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
     if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    /* Commit module init once no fallible step remains so GV100 tuning and
+     * recovery reservations stay disabled during init-error unwind windows. */
+    nv_rs_gpu_module_init_commit();
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
             protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;

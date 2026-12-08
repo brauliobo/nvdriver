@@ -102,8 +102,7 @@ const MISSING_FIRMWARE: u32 = 1;
 /// could not be computed by `lsfm_nvdec_bit`; `NOTE_LSFM_REFUSAL` says why.
 const MISSING_LSFM_198: u32 = 2;
 // 3 was `Io::vbios_slot_270`, now `constructed::GV100_VBIOS_SLOT_270`.
-/// `Io::fuse_register_67c`: the function at +168 of the GPU+1e78 object.
-const MISSING_FUSE_168: u32 = 4;
+// 4 was `Io::fuse_register_67c`, now `lsfm::FUSE_BLOCK + 0x67c` (`_nv029047rm`).
 /// `Io::gpu_slot_3b8`: the GPU function _nv030210rm.
 const MISSING_GPU_3B8: u32 = 5;
 const MISSING_REGISTRY: u32 = 6;
@@ -848,8 +847,10 @@ impl hs::Io for NvdecIo<'_> {
     fn vbios_slot_270(&mut self) -> Result<bool, NvStatus> {
         Ok(constructed::GV100_VBIOS_SLOT_270)
     }
+    /// OBJFUSE+0x168 (`_nv029047rm` bound for GV100 HAL 0x23 by `_nv005974rm`):
+    /// `0x21000 + (0x67c & 0xfff) = 0x2167c`.
     fn fuse_register_67c(&mut self) -> Result<u32, NvStatus> {
-        self.unavailable(MISSING_FUSE_168)
+        Ok(lsfm::FUSE_BLOCK + 0x67c)
     }
     fn gpu_slot_3b8(&mut self) -> Result<bool, NvStatus> {
         self.unavailable(MISSING_GPU_3B8)

@@ -376,6 +376,24 @@ fn probe_preparation_retains_and_releases_actual_adapter_lease() {
     bad.boot42 = u32::MAX;
     assert!(unsafe { kernel_gpu::KernelGpu::prepare(pci, bad) }.is_err());
     bad = info;
+    bad.boot0 = 0xbadf_5040;
+    assert!(matches!(
+        unsafe { kernel_gpu::KernelGpu::prepare(pci, bad) },
+        Err(-19)
+    ));
+    bad = info;
+    bad.boot0 = u32::MAX;
+    assert!(matches!(
+        unsafe { kernel_gpu::KernelGpu::prepare(pci, bad) },
+        Err(-19)
+    ));
+    bad = info;
+    bad.boot42 = 0xbadf_5040;
+    assert!(matches!(
+        unsafe { kernel_gpu::KernelGpu::prepare(pci, bad) },
+        Err(-19)
+    ));
+    bad = info;
     bad.boot0 = 0;
     bad.boot42 = 1;
     // Zero architecture placeholders in the recovered table are not chips.
