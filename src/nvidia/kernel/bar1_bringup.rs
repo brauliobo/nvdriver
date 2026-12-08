@@ -789,28 +789,27 @@ pub(crate) fn run_runtime_hold(
                 golden,
             )
         };
-        if startup.is_ok() {
-            unsafe {
-                loop {
-                    match nv_rs_runtime_park_wait(pci) {
-                        rc if rc <= 0 => break,
-                        1 => {
-                            let ok = on_gr_reset(io.registers);
-                            nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
-                        }
-                        3 => {
-                            let mut cfg = [0u32; 4];
-                            nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
-                            let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
-                            nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
-                        }
-                        _ => {
-                            on_tick(io.registers);
-                        }
+        let startup = startup.and_then(|()| unsafe {
+            loop {
+                match nv_rs_runtime_park_wait(pci) {
+                    0 => break Ok(()),
+                    error if error < 0 => break Err(error),
+                    1 => {
+                        let ok = on_gr_reset(io.registers);
+                        nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                    }
+                    3 => {
+                        let mut cfg = [0u32; 4];
+                        nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
+                        let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
+                        nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
+                    }
+                    _ => {
+                        on_tick(io.registers);
                     }
                 }
             }
-        }
+        });
         if let Err(err) = unsafe { crate::rmapi_node::deactivate_runtime(pci) } {
             io.note(NOTE_RUNTIME_DEACTIVATE, err as u32);
             return Err(RuntimeHoldError::Retirement { startup, error: err });

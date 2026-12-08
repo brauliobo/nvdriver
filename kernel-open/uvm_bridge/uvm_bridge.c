@@ -34,7 +34,7 @@ extern u32 nv_rs_uvm_iface_get_nvlink_info(u64 device, void *out_info);
 extern u32 nv_rs_uvm_iface_query_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_query_copy_engines_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_memory_alloc_fb(u64 va_space, u64 length, u64 *gpu_va_out, void *alloc_info);
-extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info);
+extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info, size_t cpu_ptr);
 extern void nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
 extern u32 nv_rs_uvm_iface_service_device_interrupts_rm(u64 device);
 extern u32 nv_rs_uvm_iface_own_page_fault_intr(u64 device, bool own);
@@ -751,6 +751,7 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 				       UvmGpuPointer *gpuPointer,
 				       UvmGpuAllocInfo *allocInfo)
 {
+	const size_t uvm_page_size = 4096;
 	NV_STATUS st;
 	void *cpu_ptr = NULL;
 	u64 *phys_arr = NULL;
@@ -764,7 +765,7 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 		alloc_sz = PAGE_ALIGN((size_t)length);
 		if (alloc_sz == 0)
 			return NV_ERR_INVALID_ARGUMENT;
-		num_pages = (u64)(alloc_sz >> PAGE_SHIFT);
+		num_pages = DIV_ROUND_UP_ULL(length, uvm_page_size);
 		cpu_ptr = vzalloc(alloc_sz);
 		if (!cpu_ptr)
 			return 0x51U; /* NV_ERR_NO_MEMORY */
@@ -774,19 +775,18 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 			return 0x51U; /* NV_ERR_NO_MEMORY */
 		}
 		for (i = 0; i < num_pages; i++) {
-			void *p = (u8 *)cpu_ptr + (i << PAGE_SHIFT);
-			phys_arr[i] = (u64)PFN_PHYS(vmalloc_to_pfn(p));
+			void *p = (u8 *)cpu_ptr + i * uvm_page_size;
+
+			phys_arr[i] = (u64)PFN_PHYS(vmalloc_to_pfn(p)) + offset_in_page(p);
 		}
 	}
 
-	st = nv_rs_uvm_iface_memory_alloc_sys(h2u(vaSpace), length, phys_arr, num_pages, gpuPointer, allocInfo);
+	st = nv_rs_uvm_iface_memory_alloc_sys(h2u(vaSpace), length, phys_arr, num_pages,
+                                             gpuPointer, allocInfo, (size_t)cpu_ptr);
 	kvfree(phys_arr);
-	if (st != NV_OK || !gpuPointer) {
-		kvfree(cpu_ptr);
+	if (st != NV_OK)
 		return st;
-	}
-	if (cpu_ptr && bridge_mem_insert(h2u(vaSpace), *gpuPointer, cpu_ptr, alloc_sz, false) != 0) {
-		kvfree(cpu_ptr);
+	if (bridge_mem_insert(h2u(vaSpace), *gpuPointer, NULL, 0, false) != 0) {
 		nv_rs_uvm_iface_memory_free(h2u(vaSpace), *gpuPointer);
 		return 0x51U;
 	}
@@ -1831,7 +1831,8 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 	bridge_chan_reclaim_unregistered();
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
-		if (g_bridge_mems[i].used && g_bridge_mems[i].cpu_ptr) {
+		if (g_bridge_mems[i].used) {
+			nv_rs_uvm_iface_memory_free(g_bridge_mems[i].va_space, g_bridge_mems[i].gpu_va);
 			if (g_bridge_mems[i].pages_exact)
 				free_pages_exact(g_bridge_mems[i].cpu_ptr, g_bridge_mems[i].alloc_size);
 			else

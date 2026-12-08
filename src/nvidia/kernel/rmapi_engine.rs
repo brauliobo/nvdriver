@@ -640,6 +640,7 @@ struct PascalUserdBar1 {
 
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
+    uvm_lifetime: u64,
     pub active: bool,
     pub gpu_id: u32,
     pub pci: *mut c_void,
@@ -770,6 +771,7 @@ impl LiveEngine {
 
     pub const fn new() -> Self {
         Self {
+            uvm_lifetime: 0,
             active: false,
             gpu_id: 0,
             pci: core::ptr::null_mut(),
@@ -1292,6 +1294,17 @@ impl LiveEngine {
         self.wr32(PRAMIN_WIN_REG, saved);
     }
 
+    fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
+        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+        if saved == u32::MAX {
+            return Err(status::INVALID_STATE);
+        }
+        let write = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+            .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
+        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        write.and(restore)
+    }
+
     fn pramin_read32(&self, phys: u64) -> u32 {
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
@@ -1442,7 +1455,7 @@ impl LiveEngine {
             return None;
         }
         let total_pages = Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()).ok()?;
-        Some(self.uvm_map_range_checked(pde3, pde0, va_base, phys_base, total_pages, is_video))
+        Some(self.uvm_map_range_checked(pde3, pde0, va_base, total_pages, is_video, |index| phys_base + index * 0x1000))
     }
 
     fn uvm_range_page_count(va_base: u64, bytes: u64, mmu_v2: bool) -> Result<u64, NvStatus> {
@@ -1483,9 +1496,9 @@ impl LiveEngine {
         pde3: u64,
         pde0: u64,
         va_base: u64,
-        phys_base: u64,
         total_pages: u64,
         is_video: bool,
+        physical_page: impl Fn(u64) -> u64,
     ) -> Result<(), NvStatus> {
         if self.arch_mode.is_maxwell() {
             for p in 0..total_pages {
@@ -1515,7 +1528,7 @@ impl LiveEngine {
                     privilege: false,
                     read_only: false,
                     encrypted: false,
-                    phys_addr: phys_base + p * 0x1000,
+                    phys_addr: physical_page(p),
                     peer_id: 0,
                     volatile: !is_video,
                     aperture: if is_video {
@@ -1555,7 +1568,7 @@ impl LiveEngine {
                 ).map_err(|(st, _)| st)?;
             }
             for i in 0..chunk {
-                let phys = phys_base + (mapped + i) * 0x1000;
+                let phys = physical_page(mapped + i);
                 self.pramin_write64_checked(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags)
                     .map_err(|(st, _)| st)?;
             }
@@ -1615,6 +1628,11 @@ impl LiveEngine {
         ret.map_or_else(|st| st, |()| status::OK)
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_has_lifetime(&self, lifetime: u64) -> bool {
+        self.uvm_lifetime == lifetime
+    }
+
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
     /// into a UVM VA space's `pde0` and invalidates the GV100 MMU TLB for `pde3`.
     #[inline(never)]
@@ -1624,60 +1642,13 @@ impl LiveEngine {
         pde0: u64,
         va_base: u64,
         page_phys: &[u64],
-    ) -> Option<()> {
+    ) -> Option<Result<(), NvStatus>> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 {
             return None;
         }
         let bytes = (page_phys.len() as u64).checked_mul(0x1000)?;
-        let total_pages = Self::uvm_range_page_count(va_base, bytes, true).ok()?;
-        // PTE flags: VALID=1 | SYS_COH=2<<1 | VOL=1<<3 = 0x0d.
-        let pte_flags: u64 = 0x0d;
-        let mut mapped = 0u64;
-        while mapped < total_pages {
-            let va = va_base + mapped * 0x1000;
-            let slot = (va >> 21) & 0xff;
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(total_pages - mapped);
-            let pde0_entry_addr = pde0 + slot * 16 + 8;
-            let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-            let pte4k = if (existing & 0x3) == 2 {
-                (existing >> 8) << 12
-            } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
-                self.pramin_zero(page, 0x1000);
-                self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
-                page
-            };
-            for i in 0..chunk {
-                let phys = page_phys[(mapped + i) as usize];
-                self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags);
-            }
-            mapped += chunk;
-        }
-        self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
-            let mut cleared = 0u64;
-            while cleared < total_pages {
-                let va = va_base + cleared * 0x1000;
-                let slot = (va >> 21) & 0xff;
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(total_pages - cleared);
-                let pde0_entry_addr = pde0 + slot * 16 + 8;
-                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-                if (existing & 0x3) == 2 {
-                    let pte4k = (existing >> 8) << 12;
-                    for i in 0..chunk {
-                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
-                    }
-                }
-                cleared += chunk;
-            }
-            return None;
-        }
-        Some(())
+        let total_pages = Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()).ok()?;
+        Some(self.uvm_map_range_checked(pde3, pde0, va_base, total_pages, false, |index| page_phys[index as usize]))
     }
 
     /// Lazily allocates the root page directory for the RM-managed default VA space:
@@ -3938,65 +3909,101 @@ impl LiveEngine {
         gpfifo_va: u64,
         gpfifo_entries: u32,
         userd_phys: u64,
-    ) -> Option<u64> {
-        if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
-            return None;
+    ) -> Result<u64, (NvStatus, Option<u64>)> {
+        let saved_cursor = self.vram_cursor;
+        let (inst, word) = self.uvm_prepare_ce_instance(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
+            .map_err(|status| {
+                self.vram_cursor = saved_cursor;
+                (status, None)
+            })?;
+        self.record_channel(hw_chid);
+        let bind = (|| {
+            self.pci_write32_checked(CCSR_BASE + 8 * u64::from(hw_chid), word)?;
+            let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
+            let cur = self.read_uvm_ccsr_status(reg)?;
+            if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_enable_mmio(hw_chid, cur))?;
+            } else {
+                self.pci_write32_checked(reg, cur | 0x400)?;
+            }
+            self.read_uvm_ccsr_status(reg)?;
+            Ok(())
+        })();
+        bind.map(|()| inst).map_err(|status| (status, Some(inst)))
+    }
+
+    fn read_uvm_ccsr_status(&self, reg: u64) -> Result<u32, NvStatus> {
+        let value = self.pci_read32_checked(reg)?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(status::RESOURCE_LOST);
         }
-        let inst = self.alloc_vram(0x1000, 0x1000)?;
-        let mb = self.alloc_vram(0x1000, 0x1000)?;
-        self.pramin_zero(inst, 0x1000);
-        self.pramin_zero(mb, 0x1000);
+        Ok(value)
+    }
+
+    #[inline(never)]
+    fn uvm_prepare_ce_instance(
+        &mut self,
+        hw_chid: u32,
+        pde3: u64,
+        gpfifo_va: u64,
+        gpfifo_entries: u32,
+        userd_phys: u64,
+    ) -> Result<(u64, u32), NvStatus> {
+        if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
+            return Err(status::INVALID_STATE);
+        }
+        let inst = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let mb = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        self.pramin_zero_checked(inst, 0x1000)?;
+        self.pramin_zero_checked(mb, 0x1000)?;
 
         let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
         let pdb_hi = (pde3 >> 32) as u32;
-        self.pramin_write32(inst + 0x200, pdb_lo);
-        self.pramin_write32(inst + 0x204, pdb_hi);
-        self.pramin_write32(inst + 0x208, 0xffff_ffff);
-        self.pramin_write32(inst + 0x20c, 0x0001_ffff);
+        self.pramin_write32_checked(inst + 0x200, pdb_lo)?;
+        self.pramin_write32_checked(inst + 0x204, pdb_hi)?;
+        self.pramin_write32_checked(inst + 0x208, 0xffff_ffff)?;
+        self.pramin_write32_checked(inst + 0x20c, 0x0001_ffff)?;
 
         // Subcontext 0 valid with PDB.
-        self.pramin_write32(inst + 0x298, 0x1);
-        self.pramin_write32(inst + 0x29c, 0x0);
-        self.pramin_write32(inst + 0x2a0, pdb_lo);
-        self.pramin_write32(inst + 0x2a4, pdb_hi);
+        self.pramin_write32_checked(inst + 0x298, 0x1)?;
+        self.pramin_write32_checked(inst + 0x29c, 0x0)?;
+        self.pramin_write32_checked(inst + 0x2a0, pdb_lo)?;
+        self.pramin_write32_checked(inst + 0x2a4, pdb_hi)?;
         for sc in 1..64u64 {
             let off = 0x2a0 + sc * 16;
-            self.pramin_write32(inst + off, 1);
-            self.pramin_write32(inst + off + 4, 1);
+            self.pramin_write32_checked(inst + off, 1)?;
+            self.pramin_write32_checked(inst + off + 4, 1)?;
         }
 
         // RAMFC words matching `fifo::initialize_ramfc` + `fifo::userd_words` bit-for-bit.
         let userd_lo = (userd_phys as u32) | 2; // Aperture::SystemCoherent = 2
         let userd_hi = ((userd_phys >> 32) as u32) & 0xff;
-        self.pramin_write32(inst + 0x08, userd_lo);
-        self.pramin_write32(inst + 0x0c, userd_hi);
-        self.pramin_write32(inst + 0x10, 0xface);
-        self.pramin_write32(inst + 0x30, 0x7fff_f902);
-        self.pramin_write32(inst + 0x48, gpfifo_va as u32);
-        self.pramin_write32(
+        self.pramin_write32_checked(inst + 0x08, userd_lo)?;
+        self.pramin_write32_checked(inst + 0x0c, userd_hi)?;
+        self.pramin_write32_checked(inst + 0x10, 0xface)?;
+        self.pramin_write32_checked(inst + 0x30, 0x7fff_f902)?;
+        self.pramin_write32_checked(inst + 0x48, gpfifo_va as u32)?;
+        self.pramin_write32_checked(
             inst + 0x4c,
             (((gpfifo_va >> 32) as u32) & 0xff) | (gpfifo_entries.trailing_zeros() << 16),
-        );
-        self.pramin_write32(inst + 0x84, 0x2040_0000);
-        self.pramin_write32(inst + 0x94, 0x3000_0001);
-        self.pramin_write32(inst + 0xac, 0x0002_0000);
+        )?;
+        self.pramin_write32_checked(inst + 0x84, 0x2040_0000)?;
+        self.pramin_write32_checked(inst + 0x94, 0x3000_0001)?;
+        self.pramin_write32_checked(inst + 0xac, 0x0002_0000)?;
         // UVM channels are privileged (CE physical vidmem writes + MEM_OP TLB invalidates):
         // RAMFC 0xe4 = 0x20 (HCE_CTRL_PRIV) and 0xf4 = 0x1120 (bit 8 = flag_3f9 / PRIV).
-        self.pramin_write32(inst + 0xe4, 0x20);
-        self.pramin_write32(inst + 0xe8, hw_chid);
-        self.pramin_write32(inst + 0xf4, 0x1120);
-        self.pramin_write32(inst + 0xf8, 0x1000_3080);
-        self.pramin_write32(inst + 0xfc, 0);
-        self.pramin_write32(inst + 0x218, 0);
-        self.pramin_write32(inst + 0x220, mb as u32);
-        self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
-        self.flush_bus();
+        self.pramin_write32_checked(inst + 0xe4, 0x20)?;
+        self.pramin_write32_checked(inst + 0xe8, hw_chid)?;
+        self.pramin_write32_checked(inst + 0xf4, 0x1120)?;
+        self.pramin_write32_checked(inst + 0xf8, 0x1000_3080)?;
+        self.pramin_write32_checked(inst + 0xfc, 0)?;
+        self.pramin_write32_checked(inst + 0x218, 0)?;
+        self.pramin_write32_checked(inst + 0x220, mb as u32)?;
+        self.pramin_write32_checked(inst + 0x224, (mb >> 32) as u32)?;
+        self.flush_bus_checked()?;
 
-        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).ok()?;
-        let gpu_id = self.gpu_id;
-        let _ = self.bind(gpu_id, hw_chid, bind_word);
-        let _ = self.enable(gpu_id, hw_chid);
-        Some(inst)
+        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).map_err(|_| status::INVALID_STATE)?;
+        Ok((inst, bind_word))
     }
 
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
@@ -4045,14 +4052,19 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
-        let gpu_id = self.gpu_id;
-        let st = self.disable(gpu_id, hw_chid);
-        if st != status::OK {
-            return st;
-        }
-        let st = self.preempt_group(gpu_id, hw_tsg_id, true, None);
-        self.flush_bus();
-        st
+        let retire = (|| {
+            let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
+            let cur = self.read_uvm_ccsr_status(reg)?;
+            if self.arch_mode.is_legacy_8b_runlist() {
+                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(hw_chid, cur))?;
+            } else {
+                self.pci_write32_checked(reg, cur | 0x800)?;
+            }
+            let st = self.preempt_group(self.gpu_id, hw_tsg_id, true, None);
+            self.flush_bus_checked()?;
+            Ok(st)
+        })();
+        retire.unwrap_or_else(|st| st)
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
@@ -4064,13 +4076,19 @@ impl LiveEngine {
         }
         let gpu_id = self.gpu_id;
         self.runlist_flush(gpu_id);
-        let ch_st = self.channel_status(gpu_id, hw_chid);
-        if ch_st == u32::MAX {
-            return status::RESOURCE_LOST;
-        }
-        let st = self.unbind(gpu_id, hw_chid);
-        self.flush_bus();
-        st
+        let unbind = (|| {
+            self.read_uvm_ccsr_status(CCSR_BASE + 4 + 8 * u64::from(hw_chid))?;
+            if self.arch_mode.is_legacy_8b_runlist() {
+                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(hw_chid))?;
+            } else {
+                self.pci_write32_checked(CCSR_BASE + 8 * u64::from(hw_chid), 0)?;
+            }
+            if self.rd32(0x2100) != 0 {
+                self.clear_pfifo_pbdma_intrs();
+            }
+            self.flush_bus_checked()
+        })();
+        unbind.map_or_else(|st| st, |()| status::OK)
     }
 
     fn pdb_has_unresolved_migration(&self, pde3: u64) -> bool {
@@ -5942,7 +5960,11 @@ impl LiveEngine {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
-        pt_clean && hw_clean && bar1_clean
+        let retired = pt_clean && hw_clean && bar1_clean;
+        if retired {
+            self.uvm_lifetime = 0;
+        }
+        retired
     }
 
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
@@ -8095,6 +8117,24 @@ impl LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_engine(&mut self, gpu_id: u32) -> Option<(u64, &mut LiveEngine)> {
+        let engine = self.by_gpu_mut(gpu_id)?;
+        if engine.uvm_lifetime == 0 {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            engine.uvm_lifetime = NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .ok()?;
+        }
+        Some((engine.uvm_lifetime, engine))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_lifetime_retired(&self, lifetime: u64) -> bool {
+        self.engines.iter().all(|engine| engine.uvm_lifetime != lifetime)
+    }
+
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
         self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id)
     }
@@ -9996,6 +10036,7 @@ mod tests {
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
         runlist_writes: Vec<(u64, u32)>,
+        fail_ccsr_write: Option<u64>,
         fail_runlist_write: Option<u64>,
         runlist_status: u32,
         runlist_status_reads: usize,
@@ -10046,6 +10087,7 @@ mod tests {
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
                 runlist_writes: Vec::new(),
+                fail_ccsr_write: None,
                 fail_runlist_write: None,
                 runlist_status: 0,
                 runlist_status_reads: 0,
@@ -10191,6 +10233,10 @@ mod tests {
                 }
                 self.sched_disabled = val;
                 return Ok(());
+            }
+            if self.fail_ccsr_write == Some(offset) {
+                self.fail_ccsr_write = None;
+                return Err(status::INVALID_STATE);
             }
             if matches!(offset, RUNLIST_BASE_REG | RUNLIST_SUBMIT_REG) {
                 self.runlist_writes.push((offset, val));
@@ -11144,7 +11190,7 @@ mod tests {
             m.fail_read_remaining = 0;
         });
 
-        assert_eq!(eng.uvm_map_pages(pde3, pde0, last, &[0xa000]), Some(()));
+        assert_eq!(eng.uvm_map_pages(pde3, pde0, last, &[0xa000]), Some(Ok(())));
         assert_eq!(mock.with(|m| m.read64(last_pte)), 0xa0d);
         assert_eq!(eng.uvm_unmap_range(pde3, pde0, last, 0x1000, 0), status::OK);
         assert_eq!(mock.with(|m| (m.read64(first_pte), m.read64(last_pte))), (0x80d, 0));
@@ -15582,7 +15628,8 @@ mod tests {
     fn uvm_channel_ffi_returns_setup_error_and_retains_pages_until_rollback_is_confirmed() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_filter_live_channels,
-            nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_tsg_destroy, test_iface_registry,
+            nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_tsg_destroy, nv_rs_uvm_reclaim_backings,
+            test_iface_registry,
             TEST_FREED_BRIDGE_PAGES,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
@@ -15626,7 +15673,7 @@ mod tests {
                         &mut channel, &mut runlist, &mut chid, &mut bar0,
                     )
                 },
-                status::INVALID_STATE.0
+                if fail_bind { status::NO_MEMORY.0 } else { status::INVALID_STATE.0 }
             );
 
             let allocated = tsg + 1;
@@ -15668,6 +15715,12 @@ mod tests {
                 assert!(m.runlist_writes.is_empty());
                 m.fail_tlb_after = None;
             });
+            if fail_rollback && !fail_bind {
+                unsafe {
+                    assert!((*fixture.pool).deactivate_gpu(UvmFfiFixture::GPU_ID));
+                    nv_rs_uvm_reclaim_backings();
+                }
+            }
             assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
             assert_eq!(live(), 0);
             if !fail_rollback {
@@ -15731,6 +15784,10 @@ mod tests {
         assert_live(tsg + 1, 0);
 
         unsafe { (*fixture.pool).engines[0].active = true };
+        mock.with(|m| m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * 64));
+        assert_eq!(allocate(), 0);
+        assert_live(tsg + 2, 0);
+
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         let pending = allocate();
         assert_ne!(pending, 0);
@@ -15740,6 +15797,55 @@ mod tests {
         mock.with(|m| m.fail_runlist_write = None);
         assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
         assert_live(pending, 0);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_sysmem_ffi_holds_the_va_until_a_failed_map_retires() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_memory_alloc_sys, nv_rs_uvm_iface_memory_free, nv_rs_uvm_reclaim_backings,
+            test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::UvmGpuAllocInfo;
+        use nv_rs_core::uvm::interface_dispatch::UVM_HW_PDE0_WINDOW_BASE;
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let (pde3, pde0) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.gpu_id = UvmFfiFixture::GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = 0x1000_0000;
+            eng.vram_cursor = 0x1200_0000;
+            eng.uvm_create_vas().unwrap()
+        };
+        let vas = UvmFfiFixture::create_vas(pde3, pde0);
+        let alloc = || {
+            let mut va = u64::MAX;
+            let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
+            let st = unsafe { nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, &0x8000, 1, &mut va, &mut info, 0) };
+            assert_eq!(info.h_phys_handle != 0, st == status::OK.0);
+            (st, va)
+        };
+        let next_va = || unsafe { test_iface_registry().alloc_internal_gpu_va(0x1000, 0x1000) };
+        assert_eq!(alloc(), (status::OK.0, UVM_HW_PDE0_WINDOW_BASE));
+        assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
+        unsafe { nv_rs_uvm_iface_memory_free(vas, UVM_HW_PDE0_WINDOW_BASE) };
+        assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE));
+
+        mock.with(|m| m.fail_tlb_after = Some(m.tlb_flushes));
+        assert_eq!(alloc(), (status::INVALID_STATE.0, 0));
+        assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
+        mock.with(|m| m.fail_tlb_after = None);
+        unsafe {
+            assert!((*fixture.pool).deactivate_gpu(UvmFfiFixture::GPU_ID));
+            nv_rs_uvm_reclaim_backings();
+        }
+        assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE));
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -15874,10 +15980,10 @@ mod tests {
         let mut va = 0;
         let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
         assert_eq!(unsafe {
-            nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, PAGES.as_ptr(), 1, &mut va, &mut info)
+            nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, PAGES.as_ptr(), 1, &mut va, &mut info, 0)
         }, NV_ERR_NOT_SUPPORTED.0);
         assert_eq!(unsafe {
-            nv_rs_uvm_iface_memory_alloc_sys(vas, 0, PAGES.as_ptr(), 1, &mut va, &mut info)
+            nv_rs_uvm_iface_memory_alloc_sys(vas, 0, PAGES.as_ptr(), 1, &mut va, &mut info, 0)
         }, status::INVALID_ARGUMENT.0);
         assert_eq!(va, 0);
         assert_eq!(info.h_phys_handle, 0);

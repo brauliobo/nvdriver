@@ -299,6 +299,7 @@ struct ChannelSlot {
     hw_chid: u16,
     hw_inst_phys: u64,
     hw_userd_phys: u64,
+    hw_lifetime: u64,
     hw_gpfifo_pde3: u64,
     hw_gpfifo_pde0: u64,
     hw_gpfifo_va: u64,
@@ -327,8 +328,18 @@ struct MemoryAllocSlot {
     length: u64,
     is_vidmem: bool,
     pending_free: bool,
+    sysmem: Option<UvmSysmemBacking>,
     fb_backing: Option<(u32, u64)>,
     phys_handle: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct UvmSysmemBacking {
+    pub cpu_ptr: usize,
+    pub gpu_id: u32,
+    pub pde3: u64,
+    pub pde0: u64,
+    pub lifetime: u64,
 }
 
 impl MemoryAllocSlot {
@@ -480,7 +491,7 @@ impl UvmInterfaceRegistry {
             conf_computing_enabled,
             fatal_error: NvStatus::OK,
             next_handle: 0x1000,
-            next_gpu_va: UVM_HW_PDE0_WINDOW_BASE,
+            next_gpu_va: 0x2_0000_0000,
         }
     }
 
@@ -1166,6 +1177,7 @@ impl UvmInterfaceRegistry {
                     hw_chid: 0,
                     hw_inst_phys: 0,
                     hw_userd_phys: 0,
+                    hw_lifetime: 0,
                     hw_gpfifo_pde3: 0,
                     hw_gpfifo_pde0: 0,
                     hw_gpfifo_va: 0,
@@ -1179,6 +1191,16 @@ impl UvmInterfaceRegistry {
 
     pub fn has_channel(&self, channel: u64) -> bool {
         self.channel_slot_index(channel).is_some()
+    }
+
+    pub fn retire_engine_channels(&mut self, mut is_retired: impl FnMut(u64) -> bool) {
+        for slot in &mut self.channels {
+            if slot
+                .is_some_and(|channel| channel.hw_lifetime != 0 && is_retired(channel.hw_lifetime))
+            {
+                *slot = None;
+            }
+        }
     }
 
     pub fn channel_slot_index(&self, channel: u64) -> Option<usize> {
@@ -1370,6 +1392,7 @@ impl UvmInterfaceRegistry {
         va_space: u64,
         length: u64,
         is_vidmem: bool,
+        sysmem: Option<UvmSysmemBacking>,
         alloc_info: &mut UvmGpuAllocInfo,
     ) -> Result<u64, NvStatus> {
         if length == 0 {
@@ -1391,7 +1414,14 @@ impl UvmInterfaceRegistry {
             .checked_add(0xfff)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
             & !0xfff;
-        let (gpu_va, fb_backing) = if is_vidmem && alloc_info.b_contiguous_phys_alloc != 0 {
+        let hardware = sysmem.is_some_and(|backing| backing.pde0 != 0);
+        let (gpu_va, fb_backing) = if hardware {
+            (
+                self.find_hardware_va(aligned_len, align)
+                    .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?,
+                None,
+            )
+        } else if is_vidmem && alloc_info.b_contiguous_phys_alloc != 0 {
             let gpu = self.device_gpu(vas.device_handle)?;
             let va = self
                 .find_contiguous_fb_va(gpu, start, aligned_len, align)
@@ -1416,10 +1446,13 @@ impl UvmInterfaceRegistry {
                     length,
                     is_vidmem,
                     pending_free: false,
+                    sysmem,
                     fb_backing,
                     phys_handle,
                 });
-                self.next_gpu_va = next;
+                if !hardware {
+                    self.next_gpu_va = next;
+                }
                 alloc_info.h_phys_handle = phys_handle;
                 if alloc_info.b_contiguous_phys_alloc != 0 {
                     alloc_info.gpu_phys_offset = gpu_va & 0xffff_ffff;
@@ -1437,7 +1470,7 @@ impl UvmInterfaceRegistry {
         length: u64,
         alloc_info: &mut UvmGpuAllocInfo,
     ) -> Result<u64, NvStatus> {
-        self.alloc_memory_common(va_space, length, true, alloc_info)
+        self.alloc_memory_common(va_space, length, true, None, alloc_info)
     }
 
     /// `nvUvmInterfaceMemoryAllocSys` (`nv_uvm_interface.c:355-375`).
@@ -1447,7 +1480,51 @@ impl UvmInterfaceRegistry {
         length: u64,
         alloc_info: &mut UvmGpuAllocInfo,
     ) -> Result<u64, NvStatus> {
-        self.alloc_memory_common(va_space, length, false, alloc_info)
+        self.alloc_memory_common(va_space, length, false, None, alloc_info)
+    }
+
+    pub fn allocate_owned_sysmem(
+        &mut self,
+        va_space: u64,
+        length: u64,
+        backing: UvmSysmemBacking,
+        alloc_info: &mut UvmGpuAllocInfo,
+    ) -> Result<u64, NvStatus> {
+        self.alloc_memory_common(va_space, length, false, Some(backing), alloc_info)
+    }
+
+    pub fn retire_owned_sysmem(
+        &mut self,
+        va_space: u64,
+        gpu_va: u64,
+        retire: impl FnOnce(UvmSysmemBacking, u64) -> bool,
+    ) -> bool {
+        let Some(slot) = self.allocs.iter_mut().find(|slot| {
+            slot.is_some_and(|alloc| {
+                alloc.va_space_handle == va_space
+                    && alloc.gpu_va == gpu_va
+                    && alloc.sysmem.is_some()
+            })
+        }) else {
+            return false;
+        };
+        let alloc = slot.as_mut().unwrap();
+        if retire(alloc.sysmem.unwrap(), alloc.length) {
+            *slot = None;
+        } else {
+            alloc.pending_free = true;
+        }
+        true
+    }
+
+    pub fn reclaim_sysmem(&mut self, mut release: impl FnMut(UvmSysmemBacking) -> bool) {
+        for slot in &mut self.allocs {
+            if slot
+                .is_some_and(|alloc| alloc.pending_free && alloc.sysmem.is_some_and(&mut release))
+            {
+                *slot = None;
+            }
+        }
     }
 
     /// `nvUvmInterfaceMemoryFree` (`nv_uvm_interface.c:497-506`).
@@ -1486,7 +1563,9 @@ impl UvmInterfaceRegistry {
     ) -> bool {
         let mut pending = false;
         for slot in &mut self.allocs {
-            if let Some(alloc) = slot.filter(|alloc| alloc.pending_free) {
+            if let Some(alloc) =
+                slot.filter(|alloc| alloc.pending_free && alloc.fb_backing.is_some())
+            {
                 let (id, range) = alloc.fb_memory_backing().unwrap();
                 if in_use(id, range) {
                     pending = true;
@@ -1709,7 +1788,7 @@ impl UvmInterfaceRegistry {
             h_phys_handle: src.phys_handle,
             b_unprotected: 0,
         };
-        self.alloc_memory_common(dst_va_space, src.length, src.is_vidmem, &mut info)
+        self.alloc_memory_common(dst_va_space, src.length, src.is_vidmem, None, &mut info)
     }
 
     /// `nvUvmInterfaceDupMemory` (`nv_uvm_interface.c:752-777`).
@@ -1763,7 +1842,9 @@ impl UvmInterfaceRegistry {
         if length > alloc.length {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        Ok(gpu_va)
+        Ok(alloc
+            .sysmem
+            .map_or(gpu_va, |backing| backing.cpu_ptr as u64))
     }
 
     /// `nvUvmInterfaceMemoryCpuUnMap` (`nv_uvm_interface.c:545-552`).
@@ -2033,19 +2114,45 @@ impl UvmInterfaceRegistry {
     }
 
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
-    pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
+    pub fn alloc_internal_gpu_va(&self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
         if bytes == 0 || !align.is_power_of_two() {
             return None;
         }
-        let va = self.next_gpu_va.checked_add(align - 1)? & !(align - 1);
-        let aligned_bytes = bytes.checked_add(0xfff)? & !0xfff;
-        let next = va.checked_add(aligned_bytes)?;
-        if va < UVM_HW_PDE0_WINDOW_BASE || next > UVM_HW_PDE0_WINDOW_END {
-            return None;
+        self.find_hardware_va(bytes.checked_add(0xfff)? & !0xfff, align)
+    }
+
+    fn find_hardware_va(&self, bytes: u64, align: u64) -> Option<u64> {
+        let mut first = UVM_HW_PDE0_WINDOW_BASE;
+        loop {
+            let va = first.checked_add(align - 1)? & !(align - 1);
+            let end = va.checked_add(bytes)?;
+            if end > UVM_HW_PDE0_WINDOW_END {
+                return None;
+            }
+            let channels = self
+                .channels
+                .iter()
+                .flatten()
+                .filter(|channel| channel.hw_gpfifo_bytes != 0)
+                .map(|channel| (channel.hw_gpfifo_va, channel.hw_gpfifo_bytes));
+            let sysmem = self
+                .allocs
+                .iter()
+                .flatten()
+                .filter(|alloc| alloc.sysmem.is_some_and(|backing| backing.pde0 != 0))
+                .map(|alloc| (alloc.gpu_va, alloc.length));
+            let conflict = channels
+                .chain(sysmem)
+                .map(|(base, length)| (base, base + length.next_multiple_of(0x1000)))
+                .filter(|&(base, limit)| base < end && va < limit)
+                .map(|(_, limit)| limit)
+                .max();
+            match conflict {
+                Some(limit) => first = limit,
+                None => return Some(va),
+            }
         }
-        self.next_gpu_va = next;
-        Some(va)
     }
 
     /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
@@ -2102,10 +2209,12 @@ impl UvmInterfaceRegistry {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn channel_set_gpfifo_mapping(
         &mut self,
         channel: u64,
         gpu_id: u32,
+        lifetime: u64,
         pde3: u64,
         pde0: u64,
         va_base: u64,
@@ -2118,6 +2227,7 @@ impl UvmInterfaceRegistry {
             .find(|c| c.handle == channel)
         {
             c.hw_gpu_id = gpu_id;
+            c.hw_lifetime = lifetime;
             c.hw_gpfifo_pde3 = pde3;
             c.hw_gpfifo_pde0 = pde0;
             c.hw_gpfifo_va = va_base;
@@ -3843,16 +3953,47 @@ mod tests {
     fn internal_gpu_va_stays_inside_pde0_window() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let window_size = UVM_HW_PDE0_WINDOW_END - UVM_HW_PDE0_WINDOW_BASE;
-        assert_eq!(
-            reg.alloc_internal_gpu_va(window_size - 0x1000, 0x1000),
-            Some(UVM_HW_PDE0_WINDOW_BASE)
-        );
+        let desc = UvmGpuDescriptor::tesla_v100_32gb([0x55; 16]);
+        reg.add_probed_gpu(desc).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &[0x55; 16]).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 40, false).unwrap();
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 0x1000,
+            alignment: 0x1000,
+            b_contiguous_phys_alloc: 1,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let fb = reg.memory_alloc_fb(vas, window_size, &mut info).unwrap();
+        assert!(fb >= UVM_HW_PDE0_WINDOW_END);
+        assert_eq!(reg.memory_free(vas, fb), NvStatus::OK);
+        let backing = UvmSysmemBacking {
+            cpu_ptr: 0x1000,
+            gpu_id: 1,
+            pde3: 1,
+            pde0: 2,
+            lifetime: 1,
+        };
+        let va = reg
+            .allocate_owned_sysmem(vas, window_size - 0x1000, backing, &mut info)
+            .unwrap();
+        assert_eq!(va, UVM_HW_PDE0_WINDOW_BASE);
         assert_eq!(
             reg.alloc_internal_gpu_va(1, 0x1000),
             Some(UVM_HW_PDE0_WINDOW_END - 0x1000)
         );
-        assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x1000), None);
-        assert_eq!(reg.next_gpu_va, UVM_HW_PDE0_WINDOW_END);
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000, 0x1000), None);
+        assert!(reg.retire_owned_sysmem(vas, va, |_, _| false));
+        assert_eq!(reg.alloc_internal_gpu_va(0x2000, 0x1000), None);
+        reg.reclaim_sysmem(|backing| backing.lifetime == 1);
+        assert_eq!(
+            reg.alloc_internal_gpu_va(window_size, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE)
+        );
     }
 
     #[test]
