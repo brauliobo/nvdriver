@@ -2451,6 +2451,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe { deactivate_runtime_with_bar1(pci, &mut None) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn deactivate_runtime_with_bar1(
+    pci: *mut core::ffi::c_void,
+    bar1: &mut Option<crate::bar1_bringup::DeferredRuntimeHold>,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2479,7 +2488,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            let retired = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let retired = engines.deactivate_gpu(gpu_id);
+            if !retired && bar1.is_some() {
+                engines.retain_deferred_bar1(gpu_id, bar1);
+            }
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {

@@ -131,7 +131,10 @@ pub enum LevelRequest {
 }
 
 /// Device access and the services of other modules.
-pub trait Io: bar2_setup::Io {
+pub trait Io: bar2_setup::Io + Sized {
+    fn flush_posted_writes(&mut self, plan: &Plan) -> Result<(), NvStatus> {
+        bar2_setup::flush_page_read(self, plan).map_err(status)
+    }
     /// A byte copy into BAR2 (the original's os_mem_copy).
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus>;
     /// A byte fill of BAR2 (os_mem_set).
@@ -142,7 +145,7 @@ pub trait Io: bar2_setup::Io {
     fn release_level(&mut self, address: u64) -> Result<(), NvStatus>;
     /// A free BAR2 offset for a new mapping of `bytes` (the bus's mapping
     /// cache gives its lowest free one).
-    fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus>;
+    fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus>;
     /// The mapping at `offset` is given up with its descriptor; its entries
     /// are left as they are.
     fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus>;
@@ -368,7 +371,7 @@ fn ignore_waits(outcome: Result<(), bar2_setup::Error>) -> Result<(), NvStatus> 
 }
 
 fn flush_read<I: Io>(io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
-    bar2_setup::flush_page_read(io, plan).map_err(status)
+    io.flush_posted_writes(plan)
 }
 
 /// The end of an access through a mapping that stays in place.
@@ -553,7 +556,7 @@ impl Space {
         if self.block_mapped {
             return Ok(self.block);
         }
-        let offset = io.bar2_place(PAGE as u32)?;
+        let offset = io.bar2_place(self.inputs.instance_block, PAGE as u32)?;
         bar2_map(io, plan, offset, self.inputs.instance_block)?;
         self.block = offset;
         self.block_mapped = true;
@@ -578,7 +581,7 @@ impl Space {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
         };
-        let bar2 = match io.bar2_place(PAGE as u32) {
+        let bar2 = match io.bar2_place(address, PAGE as u32) {
             Ok(bar2) => bar2,
             Err(err) => {
                 let _ = io.release_level(address);
@@ -980,7 +983,7 @@ impl Space {
         self.pieces.free_count -= 1;
         let piece = self.pieces.free[usize::from(self.pieces.free_count)];
         if self.pieces.mapped >> piece & 1 == 0 {
-            let bar2 = io.bar2_place(PAGE as u32)?;
+            let bar2 = io.bar2_place(self.pieces.address, PAGE as u32)?;
             bar2_map(io, plan, bar2, self.pieces.address)?;
             self.pieces.bar2[usize::from(piece)] = bar2;
             self.pieces.mapped |= 1 << piece;
@@ -1627,40 +1630,12 @@ impl Space {
                 self.put_tables(number, tables);
             }
         }
-        if let Some(range) = self.ranges.get_mut(entry) {
-            range.present = false;
-        }
-        self.commit(io, plan)
+        self.commit(io, plan)?;
+        self.ranges[entry].present = false;
+        Ok(())
     }
 
-    /// kbusDestroyBar1 _nv039357rm: the mailbox reservation is given back
-    /// (an invalidate and two bus flushes), then every level is zeroed and
-    /// released from the lowest up. The instance block and its mapping
-    /// stay, and so does register 0x1704: `unbind` follows in the unload.
-    /// Mappings that still exist are removed first, lowest address first,
-    /// as the destructor does (it logs each one).
-    pub fn destroy<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
-        if !self.created || self.failed {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        if self
-            .ranges
-            .iter()
-            .any(|range| range.present && !range.mapped)
-        {
-            flush_read(io, plan)?;
-            self.commit(io, plan)?;
-        }
-        loop {
-            let mut next: Option<(u64, usize)> = None;
-            for (entry, range) in self.ranges.iter().enumerate() {
-                if range.present && range.mapped && next.is_none_or(|(va, _)| range.va < va) {
-                    next = Some((range.va, entry));
-                }
-            }
-            let Some((_, entry)) = next else { break };
-            self.remove(io, plan, entry)?;
-        }
+    fn destroy_directories<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
         let lowest = self.upper_level(2)?;
         let entries = self.inputs.aperture.div_ceil(DIRECTORY) as usize;
         let mut index = 0;
@@ -1705,7 +1680,42 @@ impl Space {
             self.directories[at].present = false;
             index += 1;
         }
-        for index in (0..2).rev() {
+        Ok(())
+    }
+
+    /// kbusDestroyBar1 _nv039357rm: the mailbox reservation is given back
+    /// (an invalidate and two bus flushes), then every level is zeroed and
+    /// released from the lowest up. The instance block and its mapping
+    /// stay, and so does register 0x1704: `unbind` follows in the unload.
+    /// Mappings that still exist are removed first, lowest address first,
+    /// as the destructor does (it logs each one).
+    pub fn destroy<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+        if !self.created || self.failed {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self
+            .ranges
+            .iter()
+            .any(|range| range.present && !range.mapped)
+        {
+            flush_read(io, plan)?;
+            self.commit(io, plan)?;
+        }
+        loop {
+            let mut next: Option<(u64, usize)> = None;
+            for (entry, range) in self.ranges.iter().enumerate() {
+                if range.present && range.mapped && next.is_none_or(|(va, _)| range.va < va) {
+                    next = Some((range.va, entry));
+                }
+            }
+            let Some((_, entry)) = next else { break };
+            self.remove(io, plan, entry)?;
+        }
+        if self.upper_count == 3 {
+            self.destroy_directories(io, plan)?;
+        }
+        while self.upper_count > 1 {
+            let index = usize::from(self.upper_count) - 2;
             let parent = self.upper_level(index)?;
             let child = self.upper_level(index + 1)?;
             Self::fill_run(io, plan, parent.bar2, 8)?;
@@ -1713,10 +1723,12 @@ impl Space {
             io.bar2_drop(child.bar2, PAGE as u32)?;
             self.upper_count = index as u8 + 1;
         }
-        let root = self.upper_level(0)?;
-        io.release_level(root.address)?;
-        io.bar2_drop(root.bar2, PAGE as u32)?;
-        self.upper_count = 0;
+        if self.upper_count != 0 {
+            let root = self.upper_level(0)?;
+            io.release_level(root.address)?;
+            io.bar2_drop(root.bar2, PAGE as u32)?;
+            self.upper_count = 0;
+        }
         if self.pieces.present {
             while self.pieces.free_count != 0 {
                 self.pieces.free_count -= 1;

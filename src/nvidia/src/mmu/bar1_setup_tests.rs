@@ -164,7 +164,7 @@ impl Io for Replay<'_> {
         self.expect(&format!("x:{address:x}"));
         Ok(())
     }
-    fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
+    fn bar2_place(&mut self, _address: u64, bytes: u32) -> Result<u32, NvStatus> {
         let token = self.peek().expect("a placement");
         let fields: Vec<&str> = token.split(':').collect();
         assert_eq!(
@@ -654,7 +654,7 @@ impl Io for Recorder {
             .unwrap();
         Ok(())
     }
-    fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
+    fn bar2_place(&mut self, _address: u64, bytes: u32) -> Result<u32, NvStatus> {
         let offset = self.next_bar2;
         self.next_bar2 += bytes;
         Ok(offset)
@@ -1023,8 +1023,8 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
         fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
             self.inner.release_level(address)
         }
-        fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
-            let offset = self.inner.bar2_place(bytes)?;
+        fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
+            let offset = self.inner.bar2_place(address, bytes)?;
             assert!(self.live_bar2.insert(offset, bytes).is_none());
             Ok(offset)
         }

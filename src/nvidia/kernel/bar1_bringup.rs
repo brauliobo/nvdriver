@@ -37,6 +37,12 @@
 //! written last (zeros, the instance block words 0x200..0x20c).
 use crate::{dma::LinuxDma, gpu::LockedGpuRegisters, nvdec_bringup::Storage};
 use core::ffi::c_void;
+#[cfg(not(nv_rs_edu_guest))]
+use core::{mem::size_of, ptr::addr_of_mut};
+#[cfg(not(nv_rs_edu_guest))]
+use crate::rmapi_engine::{pci_read32_checked, pci_write32_checked};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::dma::{Backing, DeviceMapping};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     dma::Backend,
@@ -132,24 +138,52 @@ const POOL: usize = 8;
 const BAR2_SLOTS: u32 = 12;
 /// First BAR2 offset used. Offset 0 is the BAR2 test page's place.
 const BAR2_BASE: u32 = 0x1000;
+#[cfg(not(nv_rs_edu_guest))]
+const BAR2_BASE_RUNTIME: u32 = 0x10_0000;
+const PCI_COMMAND: u32 = 0x88004;
+const PCI_BUS_MASTER: u32 = 0x4;
 
 fn failure(status: NvStatus) -> u32 {
     0x8000_0000 | status.0
 }
 
-struct Bar1Io<'a> {
+struct Bar1LevelPool {
+    pages: [u64; POOL],
+    used: [bool; POOL],
+}
+
+impl Bar1LevelPool {
+    fn allocate(&mut self) -> Result<Result<u64, NvStatus>, NvStatus> {
+        let Some(index) = self.used.iter().position(|used| !used) else {
+            return Ok(Err(NvStatus(0x51)));
+        };
+        self.used[index] = true;
+        Ok(Ok(self.pages[index]))
+    }
+
+    fn release(&mut self, address: u64) -> Result<(), NvStatus> {
+        let index = self.pages.iter().position(|&page| page == address).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if !self.used[index] {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.used[index] = false;
+        Ok(())
+    }
+}
+
+struct Bar1Io<'a, 'pages> {
     registers: &'a mut LockedGpuRegisters,
     default_us: u32,
     deadline_ns: u64,
     /// Pages of the pool, highest first, and which are in use.
-    pool: [u64; POOL],
-    used: [bool; POOL],
+    pool: Bar1LevelPool,
     /// BAR2 offsets handed out.
     placed: u32,
     /// First BAR2 offset used by this instance (`BAR2_BASE` or `BAR2_BASE_RUNTIME`).
     bar2_base: u32,
+    pages: Option<&'pages mut [u64; BAR2_SLOTS as usize]>,
 }
-impl Bar1Io<'_> {
+impl Bar1Io<'_, '_> {
     fn pci(&self) -> *mut c_void {
         self.registers.pci_token()
     }
@@ -184,7 +218,19 @@ impl Bar1Io<'_> {
         outcome
     }
 }
-impl bar2_setup::Io for Bar1Io<'_> {
+fn bar1_deadline(default_us: u32) -> u64 {
+    crate::clock::LinuxClock.monotonic_ns().saturating_add(u64::from(default_us) * 1000)
+}
+
+fn bar1_wait(deadline_ns: u64) -> NvStatus {
+    if crate::clock::LinuxClock.monotonic_ns() < deadline_ns {
+        NvStatus::OK
+    } else {
+        bar2_setup::TIMEOUT
+    }
+}
+
+impl bar2_setup::Io for Bar1Io<'_, '_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.registers.read32(offset)
     }
@@ -200,23 +246,17 @@ impl bar2_setup::Io for Bar1Io<'_> {
     /// The mappings are uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
     fn timeout_start(&mut self, _wait: bar2_setup::Wait) {
-        self.deadline_ns = crate::clock::LinuxClock
-            .monotonic_ns()
-            .saturating_add(u64::from(self.default_us) * 1000);
+        self.deadline_ns = bar1_deadline(self.default_us);
     }
     fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        if crate::clock::LinuxClock.monotonic_ns() < self.deadline_ns {
-            NvStatus::OK
-        } else {
-            bar2_setup::TIMEOUT
-        }
+        bar1_wait(self.deadline_ns)
     }
     /// Not used by the BAR1 module.
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
 }
-impl bar1_setup::Io for Bar1Io<'_> {
+impl bar1_setup::Io for Bar1Io<'_, '_> {
     /// The original copies bytes; the same bytes go out as 32-bit stores.
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
         if offset & 3 != 0 || bytes.len() & 3 != 0 {
@@ -254,34 +294,21 @@ impl bar1_setup::Io for Bar1Io<'_> {
     /// The highest free page of the pool, which is what the heap gives for
     /// consecutive 4 KiB requests.
     fn allocate_level(&mut self, _: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
-        let mut index = 0;
-        while index < POOL {
-            if !self.used[index] {
-                self.used[index] = true;
-                return Ok(Ok(self.pool[index]));
-            }
-            index += 1;
-        }
-        Ok(Err(NvStatus(0x51)))
+        self.pool.allocate()
     }
     fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
-        let mut index = 0;
-        while index < POOL {
-            if self.pool[index] == address && self.used[index] {
-                self.used[index] = false;
-                return Ok(());
-            }
-            index += 1;
-        }
-        Err(NvStatus::INVALID_ARGUMENT)
+        self.pool.release(address)
     }
     /// Offsets are handed out once and upwards; the entries are made sparse
     /// again at the end of the option.
-    fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
+    fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
         if u64::from(bytes) != PAGE || self.placed >= BAR2_SLOTS {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let offset = self.bar2_base + self.placed * PAGE as u32;
+        if let Some(pages) = self.pages.as_mut() {
+            pages[self.placed as usize] = address;
+        }
         self.placed += 1;
         Ok(offset)
     }
@@ -341,7 +368,7 @@ pub(crate) fn not_run(pci: *mut c_void) {
 
 /// The proof: see the module text. Returns whether both MMU comparisons
 /// were equal.
-fn proof(io: &mut Bar1Io<'_>, page: u64, bar2: u32) -> Result<bool, NvStatus> {
+fn proof(io: &mut Bar1Io<'_, '_>, page: u64, bar2: u32) -> Result<bool, NvStatus> {
     let saved = io.pramin(page, None)?;
     let outcome = (|| -> Result<bool, NvStatus> {
         io.bar1_write(0, WORD_BAR1)?;
@@ -401,10 +428,10 @@ pub(crate) fn run(
         registers: guard,
         default_us,
         deadline_ns: 0,
-        pool: pages,
-        used,
+        pool: Bar1LevelPool { pages, used },
         placed: 0,
         bar2_base: BAR2_BASE,
+        pages: None,
     };
     // The space lives in zeroed kernel storage: it is too large for a
     // stack frame of this module.
@@ -438,8 +465,6 @@ pub(crate) fn run(
     // PCI bus mastering to complete on hardware. Program our own 32-bit DMA
     // flush page before enabling bus mastering, and restore both before
     // releasing the page.
-    const PCI_COMMAND: u32 = 0x88004;
-    const PCI_BUS_MASTER: u32 = 0x4;
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
         note(NOTE_STAGE, STAGE_INPUTS | 1);
         note(NOTE_RESULT, RESULT_INPUTS);
@@ -562,7 +587,7 @@ pub(crate) fn run(
     if let Some(va) = mapped {
         // The same page at a BAR2 offset, and the CPU mapping of the BAR1
         // address.
-        let compared = bar1_setup::Io::bar2_place(&mut io, PAGE as u32)
+        let compared = bar1_setup::Io::bar2_place(&mut io, data_page, PAGE as u32)
             .and_then(|offset| {
                 let entry =
                     bar2_setup::page_entry(data_page).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -691,6 +716,340 @@ pub(crate) enum RuntimeHoldError {
     Retirement { startup: Result<(), i32>, error: i32 },
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct RuntimeHoldState {
+    space: Space,
+    plan: bar2_setup::Plan,
+    pages: [u64; BAR2_SLOTS as usize],
+    pool: Bar1LevelPool,
+    mapped_va: Option<u64>,
+    default_us: u32,
+    flush: Option<RuntimeFlush>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct DeferredRuntimeHold(Storage);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl DeferredRuntimeHold {
+    #[inline(never)]
+    fn new(plan: &bar2_setup::Plan, default_us: u32) -> Option<Self> {
+        let storage = Storage::zeroed(size_of::<RuntimeHoldState>())
+            .filter(|storage| storage.aligned_for::<RuntimeHoldState>())?;
+        let state = storage.pointer.cast::<RuntimeHoldState>().as_ptr();
+        unsafe {
+            addr_of_mut!((*state).plan).write(*plan);
+            addr_of_mut!((*state).mapped_va).write(None);
+            addr_of_mut!((*state).default_us).write(default_us);
+            addr_of_mut!((*state).flush).write(None);
+        }
+        Some(Self(storage))
+    }
+
+    fn state(&mut self) -> &mut RuntimeHoldState {
+        unsafe { self.0.pointer.cast::<RuntimeHoldState>().as_mut() }
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish_deferred_runtime_hold(
+        &mut self,
+        pci: *mut c_void,
+        retire_engine: impl FnOnce() -> bool,
+    ) -> Result<(), i32> {
+        let state = self.state();
+        state.retire_flush(pci)?;
+        if !state.space.is_bound() {
+            return Ok(());
+        }
+        let flush = state.flush.insert(RuntimeFlush::new(pci)?);
+        let mut io = PraminBar1Io {
+            pci,
+            pages: &state.pages,
+            pool: &mut state.pool,
+            default_us: state.default_us,
+            deadline_ns: 0,
+        };
+        let result = flush.program(pci).and_then(|()| {
+            if !retire_engine() {
+                return Err(-16);
+            }
+            release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
+                .and_then(|()| bar1_setup::unbind(&mut io))
+                .map_err(|_| -5)?;
+            state.space.unbound();
+            Ok(())
+        });
+        state.retire_flush(pci)?;
+        result
+    }
+
+    pub(crate) fn retire_removed(&mut self) {
+        if let Some(flush) = self.state().flush.as_mut() {
+            // The PCI owner has drained DMA and retains the device until this context closes.
+            let _ = unsafe { flush.dma.force_close() };
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RuntimeHoldState {
+    fn retire_flush(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        if let Some(flush) = self.flush.as_mut() {
+            flush.retire(pci)?;
+            self.flush = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for DeferredRuntimeHold {
+    fn drop(&mut self) {
+        unsafe { core::ptr::drop_in_place(self.0.pointer.cast::<RuntimeHoldState>().as_ptr()) };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RuntimeFlush {
+    dma: LinuxDma,
+    backing: Option<Backing>,
+    mapping: Option<DeviceMapping>,
+    previous: u32,
+    master_was_on: bool,
+    programmed: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RuntimeFlush {
+    #[inline(never)]
+    fn new(pci: *mut c_void) -> Result<Self, i32> {
+        let previous = pci_read32_checked(pci, u64::from(FLUSH_ADDRESS_REGISTER)).map_err(|_| -5)?;
+        let command = pci_read32_checked(pci, u64::from(PCI_COMMAND)).map_err(|_| -5)?;
+        if command == u32::MAX || previous == u32::MAX {
+            return Err(-5);
+        }
+        let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
+        let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
+            Ok(backing) => backing,
+            Err(error) => {
+                dma.close_in_place().map_err(|e| e.0)?;
+                return Err(error.0);
+            }
+        };
+        let mapping = match dma.map(&backing) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                dma.release(&backing).map_err(|e| e.0)?;
+                dma.close_in_place().map_err(|e| e.0)?;
+                return Err(error.0);
+            }
+        };
+        Ok(Self {
+            dma,
+            backing: Some(backing),
+            mapping: Some(mapping),
+            previous,
+            master_was_on: command & PCI_BUS_MASTER != 0,
+            programmed: false,
+        })
+    }
+
+    fn program(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        let address = self.mapping.ok_or(-5)?.address;
+        let reg = u64::from(FLUSH_ADDRESS_REGISTER);
+        let value = (address >> FLUSH_ADDRESS_SHIFT) as u32;
+        self.programmed = true;
+        pci_write32_checked(pci, reg, value).map_err(|_| -5)?;
+        if pci_read32_checked(pci, reg) != Ok(value) {
+            return Err(-5);
+        }
+        if !self.master_was_on {
+            let error = unsafe { nv_rs_pci_bus_master(pci, true) };
+            if error != 0 {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn retire(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        if self.programmed {
+            let error = unsafe { nv_rs_pci_bus_master(pci, false) };
+            if error != 0 {
+                return Err(error);
+            }
+            let reg = u64::from(FLUSH_ADDRESS_REGISTER);
+            pci_write32_checked(pci, reg, self.previous).map_err(|_| -5)?;
+            if pci_read32_checked(pci, reg) != Ok(self.previous) {
+                return Err(-5);
+            }
+            if self.master_was_on {
+                let error = unsafe { nv_rs_pci_bus_master(pci, true) };
+                if error != 0 {
+                    return Err(error);
+                }
+            }
+            self.programmed = false;
+        }
+        if let Some(backing) = self.backing {
+            if let Some(mapping) = self.mapping {
+                self.dma.unmap(&backing, &mapping).map_err(|e| e.0)?;
+                self.mapping = None;
+            }
+            self.dma.release(&backing).map_err(|e| e.0)?;
+            self.backing = None;
+        }
+        self.dma.close_in_place().map_err(|e| e.0)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct PraminBar1Io<'a> {
+    pci: *mut c_void,
+    pages: &'a [u64; BAR2_SLOTS as usize],
+    pool: &'a mut Bar1LevelPool,
+    default_us: u32,
+    deadline_ns: u64,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PraminBar1Io<'_> {
+    fn write_words(&mut self, offset: u32, words: impl Iterator<Item = u32>) -> Result<(), NvStatus> {
+        let relative = offset.checked_sub(BAR2_BASE_RUNTIME).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let page = self.pages.get((u64::from(relative) / PAGE) as usize).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let window = u64::from(PRAMIN_WINDOW_REGISTER);
+        let saved = pci_read32_checked(self.pci, window)?;
+        if saved == u32::MAX {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let address = page + (u64::from(relative) % PAGE);
+        let start = u64::from(PRAMIN) + (address & 0xffff);
+        let written = (|| {
+            pci_write32_checked(self.pci, window, (address >> 16) as u32)?;
+            for (i, word) in words.enumerate() {
+                pci_write32_checked(self.pci, start + 4 * i as u64, word)?;
+            }
+            Ok(())
+        })();
+        let restored = pci_write32_checked(self.pci, window, saved);
+        written.and(restored)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl bar2_setup::Io for PraminBar1Io<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let value = pci_read32_checked(self.pci, u64::from(offset))?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        pci_write32_checked(self.pci, u64::from(offset), value)
+    }
+
+    fn bar2_read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write_words(offset, core::iter::once(value))
+    }
+
+    fn write_combine_flush(&mut self) {}
+
+    fn timeout_start(&mut self, _wait: bar2_setup::Wait) {
+        self.deadline_ns = bar1_deadline(self.default_us);
+    }
+
+    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
+        bar1_wait(self.deadline_ns)
+    }
+
+    fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl bar1_setup::Io for PraminBar1Io<'_> {
+    fn flush_posted_writes(&mut self, _plan: &bar2_setup::Plan) -> Result<(), NvStatus> {
+        bar2_setup::flush_bus(self).map_err(bar2_setup::status)
+    }
+
+    fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        self.write_words(offset, bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes))
+    }
+
+    fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
+        self.write_words(offset, core::iter::repeat_n(u32::from_le_bytes([value; 4]), (bytes / 4) as usize))
+    }
+
+    fn bar2_write64(&mut self, offset: u32, value: u64) -> Result<(), NvStatus> {
+        self.write_words(offset, [value as u32, (value >> 32) as u32].into_iter())
+    }
+
+    fn allocate_level(&mut self, _request: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+        self.pool.release(address)
+    }
+
+    fn bar2_place(&mut self, _address: u64, _bytes: u32) -> Result<u32, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn bar2_drop(&mut self, _offset: u32, _bytes: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn bind_timeout_start(&mut self) {}
+    fn bind_timeout_check(&mut self) -> NvStatus {
+        NvStatus::NOT_SUPPORTED
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn release_runtime_space(
+    space: &mut Space,
+    mapped_va: &mut Option<u64>,
+    plan: &bar2_setup::Plan,
+    io: &mut impl bar1_setup::Io,
+) -> Result<(), NvStatus> {
+    if let Some(va) = *mapped_va {
+        space.unmap(io, plan, va)?;
+        *mapped_va = None;
+    }
+    if space.root().is_some() {
+        space.destroy(io, plan)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_runtime_bar2_slots(io: &mut Bar1Io<'_, '_>, plan: &bar2_setup::Plan) -> Result<(), NvStatus> {
+    let mut result = Ok(());
+    for slot in 0..io.placed {
+        let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
+        let cleared = plan.entry_offset(offset).map_err(bar2_setup::status).and_then(|at| {
+            bar1_setup::Io::bar2_write64(io, at, bar2_setup::SPARSE_PTE)
+        });
+        result = result.and(cleared);
+    }
+    if io.placed != 0 {
+        let flushed = bar2_setup::flush_page_read(io, plan)
+            .and_then(|()| bar2_setup::invalidate_bar(io, plan))
+            .map_err(bar2_setup::status);
+        result = result.and(flushed);
+    }
+    result
+}
+
 /// Persistent BAR1 bring-up + runtime hold inside Level 9 (`runtime_engines=1`).
 /// Uses BAR2 offsets starting at `0x10_0000` (1 MiB) so PMU's low BAR2 mappings
 /// remain untouched. Maps a 128 MiB 1:1 identity window (`0..0x0800_0000`) with
@@ -709,7 +1068,6 @@ pub(crate) fn run_runtime_hold(
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
 ) -> Result<(), RuntimeHoldError> {
-    const BAR2_BASE_RUNTIME: u32 = 0x10_0000;
     const IDENTITY_BYTES: u64 = 0x7fe0_0000; // 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000)
     let pci = guard.pci_token();
     let mut aperture = 0u64;
@@ -719,21 +1077,20 @@ pub(crate) fn run_runtime_hold(
     let Some(pages) = pool(computed) else {
         return Err(RuntimeHoldError::Startup(-95));
     };
+    let Some(mut hold) = DeferredRuntimeHold::new(plan, default_us) else {
+        return Err(RuntimeHoldError::Startup(-12));
+    };
+    let state = hold.state();
+    let space = &mut state.space;
     let mut io = Bar1Io {
         registers: guard,
         default_us,
         deadline_ns: 0,
-        pool: pages,
-        used: [false; POOL],
+        pool: Bar1LevelPool { pages, used: [false; POOL] },
         placed: 0,
         bar2_base: BAR2_BASE_RUNTIME,
+        pages: Some(&mut state.pages),
     };
-    let Some(storage) = Storage::zeroed(core::mem::size_of::<Space>())
-        .filter(|storage| storage.aligned_for::<Space>())
-    else {
-        return Err(RuntimeHoldError::Startup(-12));
-    };
-    let space = unsafe { &mut *storage.pointer.cast::<Space>().as_ptr() };
     let inputs = space.set_inputs(bar1_setup::Inputs {
         aperture: bar1_setup::aperture_bytes(aperture, None),
         instance_block: computed.bar1_instance_block(),
@@ -742,7 +1099,7 @@ pub(crate) fn run_runtime_hold(
     if inputs.is_err() {
         return Err(RuntimeHoldError::Startup(-5));
     }
-    let (mapped_va, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
+    let (started, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
         // Map up to 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000). On 256 MiB
@@ -801,31 +1158,111 @@ pub(crate) fn run_runtime_hold(
                 }
             }
         });
-        if let Err(err) = unsafe { crate::rmapi_node::deactivate_runtime(pci) } {
-            io.note(NOTE_RUNTIME_DEACTIVATE, err as u32);
-            return Err(RuntimeHoldError::Retirement { startup, error: err });
+        for i in 0..POOL {
+            state.pool.pages[i] = io.pool.pages[i];
+            state.pool.used[i] = io.pool.used[i];
         }
-        (mapped, startup)
+        state.mapped_va = mapped;
+        (true, startup)
     } else {
-        (None, Err(-5))
+        (false, Err(-5))
     };
-    if let Some(va) = mapped_va {
-        let _ = space.unmap(&mut io, plan, va);
-    }
-    if space.root().is_some() {
-        let _ = space.destroy(&mut io, plan);
-    }
-    let _ = bar1_setup::unbind(&mut io);
-    space.unbound();
-    for slot in 0..io.placed {
-        let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
-        if let Ok(at) = plan.entry_offset(offset) {
-            let _ = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE);
+    let mut io = Bar1Io { pages: None, ..io };
+    if started {
+        let mut guard = Some(hold);
+        if let Err(error) = unsafe { crate::rmapi_node::deactivate_runtime_with_bar1(pci, &mut guard) } {
+            io.note(NOTE_RUNTIME_DEACTIVATE, error as u32);
+            if let Err(status) = clear_runtime_bar2_slots(&mut io, plan) {
+                io.note(NOTE_DESTROY, failure(status));
+            }
+            return Err(RuntimeHoldError::Retirement { startup, error });
         }
+        hold = guard.expect("retirement leaves the BAR1 hold with its caller");
     }
-    if io.placed != 0 {
-        let _ = bar2_setup::flush_page_read(&mut io, plan)
-            .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
+    let state = hold.state();
+    let cleanup = release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io);
+    let unbound = bar1_setup::unbind(&mut io);
+    state.space.unbound();
+    let slots = clear_runtime_bar2_slots(&mut io, plan);
+    startup.and(cleanup.and(unbound).and(slots).map_err(|_| -5)).map_err(RuntimeHoldError::Startup)
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn runtime_hold_fixture() -> (DeferredRuntimeHold, u64, u64) {
+    use bar2_setup::Wait;
+
+    struct Staging<'a> {
+        pages: &'a mut [u64; BAR2_SLOTS as usize],
+        placed: u32,
     }
-    startup.map_err(RuntimeHoldError::Startup)
+
+    impl bar2_setup::Io for Staging<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(if offset == 0x100c80 { 0x18000 } else { 0 })
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+        fn bar2_read32(&mut self, _: u32) -> Result<u32, NvStatus> { Ok(0) }
+        fn bar2_write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+        fn write_combine_flush(&mut self) {}
+        fn timeout_start(&mut self, _: Wait) {}
+        fn timeout_check(&mut self, _: Wait) -> NvStatus { bar2_setup::TIMEOUT }
+        fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> { Ok(()) }
+    }
+
+    impl bar1_setup::Io for Staging<'_> {
+        fn bar2_copy_to(&mut self, _: u32, _: &[u8]) -> Result<(), NvStatus> { Ok(()) }
+        fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> { Ok(()) }
+        fn bar2_write64(&mut self, _: u32, _: u64) -> Result<(), NvStatus> { Ok(()) }
+        fn allocate_level(&mut self, _: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
+            Ok(Ok(0x20_0000 + u64::from(self.placed) * PAGE))
+        }
+        fn release_level(&mut self, _: u64) -> Result<(), NvStatus> { Ok(()) }
+        fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
+            assert_eq!(u64::from(bytes), PAGE);
+            let offset = BAR2_BASE_RUNTIME + self.placed * bytes;
+            self.pages[self.placed as usize] = address;
+            self.placed += 1;
+            Ok(offset)
+        }
+        fn bar2_drop(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+        fn bind_timeout_start(&mut self) {}
+        fn bind_timeout_check(&mut self) -> NvStatus { bar2_setup::TIMEOUT }
+    }
+
+    let plan = bar2_setup::Plan::new(bar2_setup::Inputs {
+        visible_limit: 0x1ff_ffff,
+        hidden_base: 0x200_0000,
+        hidden_limit: 0xa09_0fff,
+        rm_aperture_limit: 0xff_ffff,
+        reserved_base: 0x7_fffa_0000,
+        default_window: 0x7_fff0_0000,
+        flush_page: 0x7_fdf7_f000,
+        verify_page: 0x7_fdf7_e000,
+    }).unwrap();
+    let mut hold = DeferredRuntimeHold::new(&plan, 0).unwrap();
+    let state = hold.state();
+    state.space.set_inputs(bar1_setup::Inputs {
+        aperture: 0x1000_0000,
+        instance_block: 0x10_0000,
+        mailbox: true,
+    }).unwrap();
+    let mut io = Staging { pages: &mut state.pages, placed: 0 };
+    state.space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(state.space.init(&mut io, &plan), Ok(NvStatus::OK));
+    let va = state.space.map(&mut io, &plan, Mapping {
+        address: 0x40_0000,
+        bytes: PageSize::Huge.bytes(),
+        page: PageSize::Huge,
+        downward: false,
+        read_only: false,
+    }).unwrap().unwrap();
+    state.mapped_va = Some(va);
+    let placed = io.placed as usize;
+    for (index, &page) in state.pages[1..placed].iter().enumerate() {
+        state.pool.pages[index] = page;
+        state.pool.used[index] = true;
+    }
+    let pte = state.pages[4] + (va >> 21) * 16;
+    let root = state.space.root().unwrap();
+    (hold, pte, root)
 }

@@ -481,18 +481,7 @@ impl Ga10xGpu {
         fw::copy(&mut b[h..], params);
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else if n >= h {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        } else {
-            0x40
-        };
-        let copied_back = st == 0 && len > 0 && n >= h + len;
-        if copied_back {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok((st, copied_back))
+        rm_control_reply(res, &b[..n.min(b.len())], params)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
@@ -2322,6 +2311,20 @@ pub(crate) fn status_to_errno(st: u32) -> i32 {
     }
 }
 
+fn rm_control_reply(res: u32, reply: &[u8], params: &mut [u8]) -> Result<(u32, bool), (i32, bool)> {
+    if res != 0 {
+        return Ok((res, false));
+    }
+    let payload = reply.get(RM_CONTROL_HEADER_BYTES..).ok_or((EIO, true))?;
+    let status = fw::rd32(reply, 12).map_err(|_| (EIO, true))?;
+    let len = params.len();
+    let copied_back = status == 0 && len != 0 && payload.len() >= len;
+    if copied_back {
+        fw::copy(params, &payload[..len]);
+    }
+    Ok((status, copied_back))
+}
+
 #[cfg(test)]
 pub(crate) fn reset_slots_for_test() {
     for s in SLOTS.iter() {
@@ -2343,6 +2346,31 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    #[test]
+    fn page_directory_controls_require_a_complete_status_header() {
+        use crate::rmapi_node::PageDirectoryUpdate;
+
+        let mut reply = [0; RM_CONTROL_HEADER_BYTES + 0x20];
+        for (cmd, len) in [(0x0080_1813, 0x20), (0x0080_1814, 8)] {
+            fw::wr32(&mut reply, 8, cmd).unwrap();
+            fw::wr32(&mut reply, 12, 0x40).unwrap();
+            fw::wr32(&mut reply, 16, len as u32).unwrap();
+            let mut params = [0xa5; 0x20];
+            let mut update = |status, bytes| {
+                PageDirectoryUpdate::from_gsp(
+                    rm_control_reply(status, &reply[..bytes], &mut params[..len]).map(|(st, _)| st),
+                )
+            };
+            for bytes in 0..RM_CONTROL_HEADER_BYTES {
+                assert_eq!(update(0, bytes), PageDirectoryUpdate::Unconfirmed, "{cmd:#x}");
+            }
+            let rejected = PageDirectoryUpdate::Confirmed(nv_rs_abi::NvStatus(0x40));
+            assert_eq!(update(0, RM_CONTROL_HEADER_BYTES), rejected);
+            assert_eq!(update(0x40, 0), rejected);
+            assert_eq!(params, [0xa5; 0x20]);
+        }
+    }
 
     #[test]
     fn ga10x_end_propagates_quarantine_failure_and_reports_pm_quarantine() {
