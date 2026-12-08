@@ -2945,7 +2945,7 @@ impl LiveEngine {
                 .retain(|entry| entry.child_bytes != 0);
         }
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
-        crate::uvm_interface_ffi::notify_fb_retirement();
+        crate::uvm_interface_ffi::notify_backing_retirement();
         promoted
     }
 
@@ -4103,12 +4103,12 @@ impl LiveEngine {
         recovery_pde3: u64,
         channel_insts: &[u64],
     ) -> NvStatus {
-        let external = new.vidmem && new != default;
+        let external = new != default;
         let existing = self.external_pd_roots.as_slice().iter().any(|r| r.va_space == va_space);
         if external && !existing && !self.external_pd_roots.reserve_one() {
             return status::NO_MEMORY;
         }
-        let copy_pde3_src = (external && new != old).then_some(default.phys);
+        let copy_pde3_src = (new.vidmem && external && new != old).then_some(default.phys);
         let st = self.uvm_set_page_directory(va_space, old, new, copy_pde3_src, recovery_pde3, channel_insts);
         if st == status::OK {
             self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
@@ -8237,6 +8237,14 @@ impl LiveEnginePool {
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|e| {
             e.gpu_id == gpu_id && !e.active && (e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
+        })
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_system_root_in_use(&self, gpu_id: u32, root: UvmPageDirectoryRoot) -> bool {
+        self.engines.iter().filter(|e| e.gpu_id == gpu_id).any(|e| {
+            e.external_pd_roots.iter().any(|r| r.root == root)
+                || e.unresolved_pd_migrations.iter().any(|m| m.old == root || m.new == root)
         })
     }
 
@@ -14772,14 +14780,14 @@ mod tests {
         eng.clear_and_free();
     }
 
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_page_directory_ffi_recovers_unset_and_preserves_rm_branch() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_memory_alloc_fb, nv_rs_uvm_iface_memory_alloc_sys,
             nv_rs_uvm_iface_memory_cpu_map, nv_rs_uvm_iface_memory_free,
             nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_iface_unset_page_directory,
-            test_iface_registry,
+            test_iface_registry, test_system_root_backings, test_system_root_dma,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
         use nv_rs_core::uvm::interface_dispatch::{
@@ -14844,7 +14852,8 @@ mod tests {
         let set = |phys, vidmem| {
             let mut dma = 0;
             let result = unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, vidmem, 0, &mut dma) };
-            assert_eq!(dma, if result == status::OK.0 { phys } else { 0 });
+            let expected = if vidmem { phys } else { test_system_root_dma(phys) };
+            assert_eq!(dma, if result == status::OK.0 { expected } else { 0 });
             NvStatus(result)
         };
         let unset = || NvStatus(unsafe { nv_rs_uvm_iface_unset_page_directory(vas) });
@@ -14879,9 +14888,27 @@ mod tests {
         assert_eq!(unset(), status::OK);
         assert_eq!(mock.with(|m| m.tlb_commands.len()), commands);
 
-        let sysmem = system_root(0x1000_0000);
-        assert_eq!(set(sysmem.phys, false), status::OK);
+        let sysmem_phys = 0x1000_0000;
+        let sysmem = system_root(test_system_root_dma(sysmem_phys));
+        mock.with(|m| {
+            m.fail_tlb_remaining = 1;
+            m.fail_write_phys = Some(inst + 0x200);
+            m.skip_fail_write_hits = 2;
+        });
+        assert_eq!(set(sysmem_phys, false), status::INVALID_STATE);
+        assert_eq!(active(), video_root(default));
+        assert_eq!(test_system_root_backings(), 1);
+        assert_eq!(mock.with(|m| m.read64(inst + 0x200)), inst_pdb_value(sysmem));
+        mock.with(|m| m.fail_write_phys = None);
+        assert_eq!(unset(), status::OK);
+        assert_eq!(test_system_root_backings(), 0);
+
+        assert_eq!(set(sysmem_phys, false), status::OK);
         assert_eq!(active(), sysmem);
+        assert_eq!(test_system_root_backings(), 1);
+        mock.with(|m| m.fail_tlb_remaining = 1);
+        assert_eq!(unset(), status::INVALID_STATE);
+        assert_eq!(test_system_root_backings(), 1);
         let mut va = 0;
         let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
         assert_eq!(unsafe {
@@ -14898,6 +14925,7 @@ mod tests {
 
         assert_eq!(set(target, true), status::OK);
         assert_eq!(active(), video_root(target));
+        assert_eq!(test_system_root_backings(), 0);
         mock.with(|m| {
             assert_eq!(m.read64(target), default_slot);
             for slot in 1..4 {

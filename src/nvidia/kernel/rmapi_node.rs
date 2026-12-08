@@ -2587,7 +2587,7 @@ mod test_locks {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn with_uvm_fb_backing<T>(inspect: impl FnOnce(&LiveEnginePool) -> T) -> T {
+pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&LiveEnginePool) -> T) -> T {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         inspect(&*ptr::addr_of!(LIVE_ENGINES))

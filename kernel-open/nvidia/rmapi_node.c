@@ -221,21 +221,21 @@ extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
 #ifndef NV_RS_PCI_TEST_EDU
-extern void nv_rs_uvm_reclaim_fb_frees(void);
+extern void nv_rs_uvm_reclaim_backings(void);
 
-static void nv_rs_uvm_fb_reclaim_workfn(struct work_struct *work)
+static void nv_rs_uvm_backing_reclaim_workfn(struct work_struct *work)
 {
-    nv_rs_uvm_reclaim_fb_frees();
+    nv_rs_uvm_reclaim_backings();
 }
 
-static DECLARE_WORK(nv_rs_uvm_fb_reclaim_work, nv_rs_uvm_fb_reclaim_workfn);
-static bool nv_rs_uvm_fb_reclaim_stopping;
+static DECLARE_WORK(nv_rs_uvm_backing_reclaim_work, nv_rs_uvm_backing_reclaim_workfn);
+static bool nv_rs_uvm_backing_reclaim_stopping;
 
-void nv_rs_uvm_queue_fb_reclaim(void);
-void nv_rs_uvm_queue_fb_reclaim(void)
+void nv_rs_uvm_queue_backing_reclaim(void);
+void nv_rs_uvm_queue_backing_reclaim(void)
 {
-    if (!READ_ONCE(nv_rs_uvm_fb_reclaim_stopping))
-        schedule_work(&nv_rs_uvm_fb_reclaim_work);
+    if (!READ_ONCE(nv_rs_uvm_backing_reclaim_stopping))
+        schedule_work(&nv_rs_uvm_backing_reclaim_work);
 }
 #endif
 /* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
@@ -4223,6 +4223,57 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
 #endif
     return dma_need_sync(dev, dma_addr);
 }
+
+#ifndef NV_RS_PCI_TEST_EDU
+u32 nv_rs_uvm_pin_system_root(u32 gpu_id, u64 phys, struct device **dev_out, u64 *dma_out);
+u32 nv_rs_uvm_pin_system_root(u32 gpu_id, u64 phys, struct device **dev_out, u64 *dma_out)
+{
+    struct device *dev;
+    struct page *page;
+    dma_addr_t dma;
+    u32 status = NV_RS_STATUS_NOT_SUPPORTED;
+
+    if (offset_in_page(phys) || !pfn_valid(PHYS_PFN(phys)))
+        return NV_RS_STATUS_INVALID_ADDRESS;
+    page = pfn_to_page(PHYS_PFN(phys));
+    if (PageSlab(page))
+        return NV_RS_STATUS_INVALID_ADDRESS;
+
+    dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (!dev)
+        return NV_RS_STATUS_INVALID_ADDRESS;
+    if (!dev_is_dma_coherent(dev))
+        goto out_dev;
+
+    get_page(page);
+    dma = dma_map_page_attrs(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+    if (dma_mapping_error(dev, dma)) {
+        status = NV_RS_STATUS_INVALID_ADDRESS;
+        goto out_page;
+    }
+    if (!nv_rs_dma_addr_needs_sync(dev, dma, page, 0)) {
+        __module_get(THIS_MODULE);
+        *dev_out = dev;
+        *dma_out = dma;
+        return 0;
+    }
+    dma_unmap_page_attrs(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+out_page:
+    put_page(page);
+out_dev:
+    put_device(dev);
+    return status;
+}
+
+void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma);
+void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma)
+{
+    dma_unmap_page_attrs(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+    put_page(pfn_to_page(PHYS_PFN(phys)));
+    put_device(dev);
+    module_put(THIS_MODULE);
+}
+#endif
 
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
@@ -9776,8 +9827,8 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
-    WRITE_ONCE(nv_rs_uvm_fb_reclaim_stopping, true);
-    cancel_work_sync(&nv_rs_uvm_fb_reclaim_work);
+    WRITE_ONCE(nv_rs_uvm_backing_reclaim_stopping, true);
+    cancel_work_sync(&nv_rs_uvm_backing_reclaim_work);
 #endif
     {
         unsigned long flags;

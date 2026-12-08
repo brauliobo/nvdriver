@@ -704,7 +704,7 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 		if (alloc_sz == 0)
 			return NV_ERR_INVALID_ARGUMENT;
 		num_pages = (u64)(alloc_sz >> PAGE_SHIFT);
-		cpu_ptr = kvzalloc(alloc_sz, GFP_KERNEL);
+		cpu_ptr = vzalloc(alloc_sz);
 		if (!cpu_ptr)
 			return 0x51U; /* NV_ERR_NO_MEMORY */
 		phys_arr = kvmalloc_array((size_t)num_pages, sizeof(u64), GFP_KERNEL);
@@ -714,9 +714,7 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 		}
 		for (i = 0; i < num_pages; i++) {
 			void *p = (u8 *)cpu_ptr + (i << PAGE_SHIFT);
-			phys_arr[i] = is_vmalloc_addr(p)
-				? (u64)PFN_PHYS(vmalloc_to_pfn(p))
-				: (u64)virt_to_phys(p);
+			phys_arr[i] = (u64)PFN_PHYS(vmalloc_to_pfn(p));
 		}
 	}
 
