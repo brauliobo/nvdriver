@@ -1874,7 +1874,7 @@ pub trait HsFalconIo {
     /// `kflcnReset_HAL`
     fn falcon_reset(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnStartCpu_HAL`
-    fn start_cpu(&mut self);
+    fn start_cpu(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnWaitForHalt_HAL(GPU_TIMEOUT_DEFAULT, 0)`
     fn wait_for_halt(&mut self) -> core::result::Result<(), u32>;
     /// `kgspExecuteCoreResume_HAL` (`kgspExecuteCoreResume_TU102`)
@@ -1972,7 +1972,7 @@ pub fn exec_hs_binary(
     io.wr(MOD_SEL, 1); // ALGO RSA3K
     io.wr(MAILBOX0, ERR_BINARY_NOT_STARTED);
     io.wr(BOOTVEC, p.ucode_imem_va);
-    io.start_cpu();
+    io.start_cpu()?;
     io.wait_for_halt()?;
     io.core_resume()
 }

@@ -3,7 +3,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm-module"
 mkdir -p "$OUT"
-for source in pci_adapter dma_adapter irq_adapter clock_adapter nano_timer_adapter event_work_adapter rom_buffer scheduling_adapter thread_adapter thread_state_adapter rom_fw_adapter gpu_owner memory_copy clock_store_adapter registry_adapter software_manager_adapter; do
+for source in pci_adapter dma_adapter gsp_dma_adapter irq_adapter clock_adapter nano_timer_adapter event_work_adapter rom_buffer scheduling_adapter thread_adapter thread_state_adapter rom_fw_adapter gpu_owner memory_copy clock_store_adapter registry_adapter software_manager_adapter; do
  cp "$ROOT/kernel-open/nvidia/$source.c" "$ROOT/kernel-open/nvidia/$source.h" "$OUT/"
 done
 cp "$ROOT/kernel-open/nvidia/firmware_store.h" "$OUT/"
@@ -61,7 +61,7 @@ cp "$ROOT/kernel-open/compat_probes.mk" "$OUT/"
 cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o dma_adapter.o irq_adapter.o clock_adapter.o nano_timer_adapter.o event_work_adapter.o rom_buffer.o rom_cpu_test.o scheduling_adapter.o thread_adapter.o thread_state_adapter.o rom_fw_adapter.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_adapter.o registry_adapter.o software_manager_adapter.o dmabuf_p2p.o rmapi_node.o rust_backing.o page_table_oracle.o
+nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o dma_adapter.o gsp_dma_adapter.o irq_adapter.o clock_adapter.o nano_timer_adapter.o event_work_adapter.o rom_buffer.o rom_cpu_test.o scheduling_adapter.o thread_adapter.o thread_state_adapter.o rom_fw_adapter.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_adapter.o registry_adapter.o software_manager_adapter.o dmabuf_p2p.o rmapi_node.o rust_backing.o page_table_oracle.o
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
 quiet_cmd_rustcopy = RUSTOBJ $@
       cmd_rustcopy = cp $< $@

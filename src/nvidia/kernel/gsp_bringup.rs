@@ -2981,6 +2981,167 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool {
+    #[cfg(test)]
+    if TEST_REVOKED_PCI.with(|slot| slot.get() == Some(pci)) {
+        return true;
+    }
+    unsafe { crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    static TEST_REVOKED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
+    static TEST_REVOKE_AT_QUEUE_STORE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_revoke_pci_for_suspend(pci: *mut c_void) {
+    TEST_REVOKED_PCI.with(|slot| slot.set(Some(pci)));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_clear_pci_suspend_revoked(pci: *mut c_void) {
+    TEST_REVOKED_PCI.with(|slot| {
+        assert_eq!(slot.replace(None), Some(pci));
+    });
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_revoke_at_queue_store() {
+    TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.set(true));
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32) -> Result<(), i32> {
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_pci_store_u32_release_unless_suspend_revoked(
+                pci: *mut c_void,
+                dst: *mut u32,
+                value: u32,
+            ) -> i32;
+        }
+        match unsafe { nv_rs_pci_store_u32_release_unless_suspend_revoked(pci, dst, value) } {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
+    }
+    #[cfg(test)]
+    {
+        if TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.replace(false)) {
+            test_revoke_pci_for_suspend(pci);
+        }
+        if pci_is_suspend_dma_revoked(pci) {
+            return Err(-5);
+        }
+        core::sync::atomic::fence(Ordering::Release);
+        unsafe { ptr::write_volatile(dst, value) };
+        Ok(())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn rearm_ga10x_events(pci: *mut c_void) {
+    unsafe extern "C" {
+        fn nv_rs_pci_call_unless_suspend_revoked(
+            pci: *mut c_void,
+            callback: Option<unsafe extern "C" fn(*mut c_void)>,
+            context: *mut c_void,
+        ) -> i32;
+        fn nv_rs_rmapi_engine_events_later();
+    }
+    unsafe extern "C" fn rearm(_: *mut c_void) {
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
+    unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, Some(rearm), ptr::null_mut()) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+type TestRegisters = (
+    *mut c_void,
+    std::collections::BTreeMap<u32, u32>,
+    Option<u32>,
+    Option<(u32, u32)>,
+);
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    static TEST_REGISTERS: std::cell::RefCell<Option<TestRegisters>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_with_pci_registers(
+    pci: *mut c_void,
+    reads: impl IntoIterator<Item = (u32, u32)>,
+    revoke_at: Option<u32>,
+    run: impl FnOnce(),
+) -> Option<(u32, u32)> {
+    TEST_REGISTERS.with(|registers| {
+        assert!(registers
+            .replace(Some((pci, reads.into_iter().collect(), revoke_at, None)))
+            .is_none());
+        run();
+        registers.take().and_then(|(_, _, _, write)| write)
+    })
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32, i32>> {
+    TEST_REGISTERS.with(|registers| {
+        let registers = registers.borrow();
+        let (token, reads, revoke_at, _) = registers.as_ref()?;
+        if *token != pci {
+            return None;
+        }
+        if *revoke_at == Some(offset) {
+            test_revoke_pci_for_suspend(pci);
+        }
+        Some(reads.get(&offset).copied().ok_or(-5))
+    })
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+fn test_pci_write(pci: *mut c_void, offset: u32, value: u32) -> bool {
+    TEST_REGISTERS.with(|registers| {
+        let mut registers = registers.borrow_mut();
+        if let Some((_, _, _, write)) = registers.as_mut().filter(|state| state.0 == pci) {
+            *write = Some((offset, value));
+            return true;
+        }
+        false
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_write32_unless_revoked(
+    pci: *mut c_void,
+    offset: u32,
+    value: u32,
+) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_write32_unless_suspend_revoked(
+            pci: *mut c_void,
+            offset: u64,
+            value: u32,
+        ) -> i32;
+    }
+    #[cfg(test)]
+    if pci_is_suspend_dma_revoked(pci) {
+        return Err(-5);
+    }
+    #[cfg(test)]
+    if test_pci_write(pci, offset, value) {
+        return Ok(());
+    }
+    match unsafe { nv_rs_pci_write32_unless_suspend_revoked(pci, u64::from(offset), value) } {
+        0 => Ok(()),
+        rc => Err(rc),
+    }
+}
+
 /// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation when hardware teardown is
 /// skipped. Quarantines active GSP sessions and freezes in-progress GA10x boots until
 /// the boot owner reports whether it exposed DMA.
@@ -3031,6 +3192,8 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     let native_ok = teardown_gsp_rm(gpu_id);
     if removing {
         retry_dma_leases(gpu_id);
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::finish_remove(gpu_id);
     }
     if ga10x_err != 0 {
         ga10x_err

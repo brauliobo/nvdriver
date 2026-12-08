@@ -115,6 +115,17 @@ impl G {
         assert_eq!(self.doorbells.get(), rings);
     }
 
+    fn push(&mut self, function: u32, payload: &[u8], seq: u32) -> Result<(), (i32, bool)> {
+        let mut ring = false;
+        let result = self.push_with(function, payload, seq, || false, |g, off, value| g.shm_wr32(off, value), || {
+            ring = true;
+            Ok(())
+        });
+        if ring { self.wr(GSP + 0xc00, 0); }
+        result
+    }
+
+    @PUSH_COMMIT@
     @PUSH@
 }
 
@@ -122,7 +133,7 @@ impl G {
 fn timeout_on_full_queue_keeps_cmdq_seq() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
-    assert_eq!(g.push(1, &[], 0), Err(ETIMEDOUT));
+    assert_eq!(g.push(1, &[], 0), Err((ETIMEDOUT, false)));
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
@@ -131,7 +142,7 @@ fn timeout_on_full_queue_keeps_cmdq_seq() {
 fn bad_write_ptr_keeps_cmdq_seq() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_write_ptr(), g.queues.count).unwrap();
-    assert_eq!(g.push(1, &[], 0), Err(EIO));
+    assert_eq!(g.push(1, &[], 0), Err((EIO, false)));
     g.assert_publication(g.queues.count, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
@@ -140,7 +151,7 @@ fn bad_write_ptr_keeps_cmdq_seq() {
 fn entry_write_error_keeps_cmdq_seq() {
     let mut g = G::new();
     g.fail_entry_write = true;
-    assert_eq!(g.push(1, &[], 0), Err(EIO));
+    assert_eq!(g.push(1, &[], 0), Err((EIO, false)));
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
@@ -149,7 +160,7 @@ fn entry_write_error_keeps_cmdq_seq() {
 fn write_ptr_publish_error_keeps_cmdq_seq() {
     let mut g = G::new();
     g.fail_wptr_write = true;
-    assert_eq!(g.push(1, &[], 0), Err(EIO));
+    assert_eq!(g.push(1, &[], 0), Err((EIO, false)));
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
@@ -158,7 +169,7 @@ fn write_ptr_publish_error_keeps_cmdq_seq() {
 fn next_published_element_after_failure_has_no_gap() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
-    assert_eq!(g.push(1, &[], 0), Err(ETIMEDOUT));
+    assert_eq!(g.push(1, &[], 0), Err((ETIMEDOUT, false)));
     g.assert_publication(0, 0);
     g.shm_wr32(g.queues.cmdq_read_ptr(), 0).unwrap();
     g.push(2, &[], 1).unwrap();
@@ -193,7 +204,7 @@ fn wrapped_two_page_element_advances_once() {
 fn oversize_payload_keeps_cmdq_seq() {
     let mut g = G::new();
     let payload = vec![0; fw::max_rpc_payload(RPC_ABI) + 1];
-    assert_eq!(g.push(1, &payload, 0), Err(E2BIG));
+    assert_eq!(g.push(1, &payload, 0), Err((E2BIG, false)));
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
@@ -218,7 +229,8 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push\("),
+        "@PUSH_COMMIT@": extract_item(kernel, r"^[ \t]*fn push_commit_with<"),
+        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push_with<"),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:

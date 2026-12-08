@@ -331,8 +331,8 @@ impl HsFalconIo for HsLog {
     fn falcon_reset(&mut self) -> core::result::Result<(), u32> {
         self.op("RESET")
     }
-    fn start_cpu(&mut self) {
-        let _ = self.op("START");
+    fn start_cpu(&mut self) -> core::result::Result<(), u32> {
+        self.op("START")
     }
     fn wait_for_halt(&mut self) -> core::result::Result<(), u32> {
         self.op("HALT")
@@ -411,6 +411,32 @@ fn gmc_response_data_must_fit_its_record() {
         finish_gmc_response(&record(0x41, 0x1f, 0), 0x100),
         Ok((0x1f, 0))
     );
+}
+
+#[test]
+fn exec_hs_binary_reports_start_refusal_without_waiting_for_halt() {
+    let mut io = HsLog {
+        regs: std::vec![0; 0x4000],
+        mode: "idle",
+        dma_reads: 0,
+        fail: "START",
+        log: Vec::new(),
+    };
+    let params = HsBinaryParams {
+        imem_phys_addr: 0,
+        dmem_phys_addr: 0,
+        ucode_imem_va: 0,
+        ucode_imem_pa: 0,
+        ucode_imem_size: 0,
+        ucode_dmem_va: 0,
+        ucode_dmem_pa: 0,
+        ucode_dmem_size: 0,
+        hs_sig_dmem_addr: 0,
+        engine_id_mask: 0,
+        ucode_id: 0,
+    };
+    assert_eq!(exec_hs_binary(&mut io, &params), Err(0x65));
+    assert_eq!(io.log.last().map(String::as_str), Some("START"));
 }
 
 #[test]

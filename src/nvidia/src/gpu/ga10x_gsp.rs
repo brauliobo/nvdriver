@@ -1438,13 +1438,13 @@ pub fn route_control_copyback(
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
     fn take_seq(&mut self) -> u32;
-    /// Sends one record.
+    /// Sends one record. Errors indicate whether its write pointer was published.
     fn push_record(
         &mut self,
         function: u32,
         payload: &[u8],
         seq: u32,
-    ) -> core::result::Result<(), i32>;
+    ) -> core::result::Result<(), (i32, bool)>;
     /// Waits for the reply record and copies up to rx.len() payload bytes to rx.
     /// Returns (rpc_result, payload bytes of the record). On an error it has marked (function, seq) stale.
     fn wait_record(
@@ -1505,14 +1505,14 @@ pub fn rpc_large<T: LargeRpcIo>(
         if k == 0 {
             first = seq;
         }
-        if let Err(e) = io.push_record(f, &buf[span], seq) {
-            for j in rpc_large_dropped(records, k, false) {
+        if let Err((e, published)) = io.push_record(f, &buf[span], seq) {
+            for j in 0..k + usize::from(published) {
                 io.mark_stale_record(
                     rpc_record_function(function, j),
                     first.wrapping_add(j as u32),
                 );
             }
-            return Err(LargeRpcErr::Push(e, k > 0));
+            return Err(LargeRpcErr::Push(e, k > 0 || published));
         }
     }
 
@@ -3727,6 +3727,7 @@ mod tests {
     struct Fake {
         seq: u32,
         push_fail_at: Option<usize>,
+        push_failure_published: bool,
         replies: Vec<(u32, usize)>,
         pushes: Vec<(u32, u32, usize)>,
         waits: Vec<(u32, u32)>,
@@ -3740,6 +3741,7 @@ mod tests {
             Self {
                 seq,
                 push_fail_at,
+                push_failure_published: false,
                 replies,
                 pushes: Vec::new(),
                 waits: Vec::new(),
@@ -3762,10 +3764,10 @@ mod tests {
             function: u32,
             payload: &[u8],
             seq: u32,
-        ) -> core::result::Result<(), i32> {
+        ) -> core::result::Result<(), (i32, bool)> {
             let call = self.pushes.len();
             if self.push_fail_at == Some(call) {
-                return Err(-11);
+                return Err((-11, self.push_failure_published));
             }
             self.pushes.push((function, seq, payload.len()));
             Ok(())
@@ -3857,6 +3859,25 @@ mod tests {
         assert!(fake.wait_stale.is_empty());
         assert!(buf[..max].iter().all(|&b| b == 1));
         assert!(buf[max..tx_len].iter().all(|&b| b == 2));
+    }
+
+    #[test]
+    fn ga10x_large_rpc_marks_the_failed_record_stale_if_its_pointer_was_published() {
+        const F: u32 = 0x2080_0001;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let tx_len = max_rpc_payload(abi) + 1;
+        let mut buf = vec![0u8; tx_len];
+        for (failed, stale) in [(0, vec![(F, 10)]), (1, vec![(F, 10), (C, 11)])] {
+            let mut fake = Fake::new(10, Some(failed), vec![]);
+            fake.push_failure_published = true;
+            assert_eq!(
+                rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+                Err(LargeRpcErr::Push(-11, true))
+            );
+            assert_eq!(fake.stale, stale);
+            assert!(fake.waits.is_empty());
+        }
     }
 
     #[test]

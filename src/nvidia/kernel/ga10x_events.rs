@@ -879,7 +879,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
+pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
@@ -936,6 +936,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     if closed {
         e.armed.store(false, Ordering::Release);
     }
+    closed
 }
 
 /// Enables or disables hardware head VBLANK timing interrupts (`NV_PDISP_FE_EVT_EN_HEAD_TIMING`,
