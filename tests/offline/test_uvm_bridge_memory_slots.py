@@ -83,7 +83,8 @@ int main(void)
             r"static void bridge_chan_free_pages\(.*?\n\}",
             r"static struct nv_rs_bridge_chan_pages bridge_chan_detach_locked\(.*?\n\}",
             r"static void bridge_chan_free\(.*?\n\}",
-            r"static void bridge_chan_reclaim_unregistered\(.*?\n\}",
+            r"enum \{\s*NV_RS_BRIDGE_CHANNEL_ACTIVE\s*=\s*[^}]+\};",
+            r"static void bridge_chan_handoff_retiring\(.*?\n\}",
             r"static inline u64 h2u\([^\n]+",
             r"NV_STATUS nvUvmInterfaceSessionDestroy\(.*?\n\}",
             r"void nvUvmInterfaceDeviceDestroy\(.*?\n\}",
@@ -133,7 +134,9 @@ typedef struct {
 #define UVM_TRACE(...) ((void)0)
 #define __exit
 
-static u64 live_handle;
+enum { CHANNEL_MISSING, CHANNEL_ACTIVE, CHANNEL_RETIRING };
+static u64 tracked_handle;
+static u8 channel_state;
 static bool filter_failed;
 static unsigned page_frees;
 static unsigned filter_calls;
@@ -143,6 +146,7 @@ static u64 handed_handle[2];
 static size_t handed_pages[2][4];
 static u64 allocate_handle;
 static u32 allocate_status = NV_ERR_INVALID_STATE;
+static size_t allocated_pages[4];
 
 static void *alloc_pages_exact(size_t size, unsigned flags)
 {
@@ -163,6 +167,10 @@ static u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const UvmGpuChannelAllocPar
 {
     assert(tsg == 1 && params->numGpFifoEntries == 1024);
     assert(userd_phys && gpfifo_phys && gpfifo_bytes == 8192 && runlist && chid && bar0);
+    allocated_pages[0] = userd_phys;
+    allocated_pages[1] = PAGE_SIZE;
+    allocated_pages[2] = gpfifo_phys;
+    allocated_pages[3] = gpfifo_bytes;
     *channel = allocate_handle;
     return allocate_status;
 }
@@ -178,7 +186,13 @@ static void free_pages_exact(void *ptr, size_t size)
 static u32 nv_rs_uvm_iface_retain_channel_pages(u64 handle, size_t userd_cpu, size_t userd_size,
                                                size_t gpfifo_cpu, size_t gpfifo_size)
 {
-    assert(!g_bridge_lock && handoffs < ARRAY_SIZE(handed_pages));
+    assert(!g_bridge_lock);
+    if (handle != tracked_handle || channel_state == CHANNEL_MISSING) {
+        free_pages_exact((void *)userd_cpu, userd_size);
+        free_pages_exact((void *)gpfifo_cpu, gpfifo_size);
+        return NV_OK;
+    }
+    assert(handoffs < ARRAY_SIZE(handed_pages));
     handed_handle[handoffs] = handle;
     handed_pages[handoffs][0] = userd_cpu;
     handed_pages[handoffs][1] = userd_size;
@@ -194,21 +208,22 @@ static u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count
         return NV_ERR_INVALID_STATE;
     for (size_t i = 0; i < count; ++i) {
         assert(handles[i] != 0);
-        live_out[i] = handles[i] == live_handle;
+        live_out[i] = handles[i] == tracked_handle ? channel_state : CHANNEL_MISSING;
     }
     return NV_OK;
 }
 
 static u32 nv_rs_uvm_iface_channel_destroy(u64 channel)
 {
-    assert(channel == live_handle);
+    assert(channel == tracked_handle && channel_state == CHANNEL_ACTIVE);
+    channel_state = CHANNEL_RETIRING;
     return NV_ERR_INVALID_STATE;
 }
 
 static u32 retire_parent(u64 parent)
 {
     assert(parent == 1);
-    live_handle = 0;
+    channel_state = CHANNEL_MISSING;
     return NV_OK;
 }
 
@@ -272,51 +287,57 @@ int main(void)
     };
     void *parent = (void *)(uintptr_t)1;
 
+    tracked_handle = 2;
+    channel_state = CHANNEL_ACTIVE;
+    struct nv_rs_bridge_chan *bc = publish_channel(tracked_handle);
+    struct nv_rs_bridge_chan_pages retiring_pages = bc->pages;
+    bridge_chan_handoff_retiring();
+    assert(NV_RS_BRIDGE_CHANNEL_ACTIVE == (int)CHANNEL_ACTIVE);
+    assert(filter_calls == 1 && handoffs == 0 && page_frees == 0);
+    assert(bc->used && bc->handle == tracked_handle);
+    nvUvmInterfaceChannelDestroy((void *)(uintptr_t)tracked_handle);
+    assert(filter_calls == 2 && handoffs == 1 && page_frees == 0);
+    assert_handoff(0, tracked_handle, retiring_pages);
+    assert_slot_cleared(bc);
+    bridge_chan_free_pages(retiring_pages);
+
     for (size_t i = 0; i < ARRAY_SIZE(destroy_parent); ++i) {
-        live_handle = 2;
-        struct nv_rs_bridge_chan *bc = publish_channel(live_handle);
-        struct nv_rs_bridge_chan_pages pages = bc->pages;
-        page_frees = filter_calls = 0;
-
-        nvUvmInterfaceChannelDestroy((void *)(uintptr_t)live_handle);
-        assert(filter_calls == 1 && page_frees == 0);
-        assert(bc->used && bc->handle == live_handle);
-        assert(bc->pages.userd_cpu == pages.userd_cpu);
-        assert(bc->pages.gpfifo_cpu == pages.gpfifo_cpu);
-
+        channel_state = CHANNEL_ACTIVE;
+        bc = publish_channel(tracked_handle);
+        page_frees = filter_calls = handoffs = 0;
         destroy_parent[i](parent);
-        assert(filter_calls == 2 && page_frees == 2);
+        assert(filter_calls == 1 && handoffs == 0 && page_frees == 2);
         assert_slot_cleared(bc);
     }
 
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         const UvmGpuChannelAllocParams params = { .numGpFifoEntries = 1024 };
         UvmGpuChannelInfo info = { .hwChannelId = 99 };
         uvmGpuChannelHandle channel = (void *)(uintptr_t)99;
-        struct nv_rs_bridge_chan *bc = &g_bridge_chans[0];
 
-        allocate_handle = i == 0 ? 0 : 2;
-        live_handle = i == 2 ? allocate_handle : 0;
-        filter_failed = i == 3;
-        page_frees = filter_calls = 0;
+        allocate_handle = i == 0 ? 0 : tracked_handle;
+        channel_state = i == 2 ? CHANNEL_RETIRING : CHANNEL_MISSING;
+        page_frees = filter_calls = handoffs = 0;
         assert(nvUvmInterfaceChannelAllocate(parent, &params, &channel, &info) == NV_ERR_INVALID_STATE);
         assert(channel == (void *)(uintptr_t)99 && info.hwChannelId == 99);
-        assert(filter_calls == (allocate_handle != 0));
-        if (live_handle || filter_failed) {
-            assert(page_frees == 0 && bc->used && bc->handle == allocate_handle);
-            assert(bc->pages.userd_cpu && bc->pages.gpfifo_cpu);
-            filter_failed = false;
-            nvUvmInterfaceTsgDestroy(parent);
+        assert(filter_calls == 0);
+        assert_slot_cleared(&g_bridge_chans[0]);
+        if (channel_state == CHANNEL_RETIRING) {
+            assert(handoffs == 1 && handed_handle[0] == allocate_handle && page_frees == 0);
+            assert(memcmp(handed_pages[0], allocated_pages, sizeof(allocated_pages)) == 0);
+            free_pages_exact((void *)handed_pages[0][0], handed_pages[0][1]);
+            free_pages_exact((void *)handed_pages[0][2], handed_pages[0][3]);
+        } else {
+            assert(handoffs == 0);
         }
         assert(page_frees == 2);
-        assert_slot_cleared(bc);
     }
 
     const UvmGpuChannelAllocParams params = { .numGpFifoEntries = 1024 };
     UvmGpuChannelInfo info = {};
     uvmGpuChannelHandle channel = NULL;
-    live_handle = 2;
-    struct nv_rs_bridge_chan *live_slot = publish_channel(live_handle);
+    channel_state = CHANNEL_ACTIVE;
+    struct nv_rs_bridge_chan *live_slot = publish_channel(tracked_handle);
     struct nv_rs_bridge_chan *retired_slot = publish_channel(3);
     for (size_t i = 2; i < ARRAY_SIZE(g_bridge_chans); ++i)
         assert(bridge_chan_reserve() == &g_bridge_chans[i]);
@@ -327,42 +348,36 @@ int main(void)
     assert(nvUvmInterfaceChannelAllocate(parent, &params, &channel, &info) == NV_OK);
     assert(channel == (void *)(uintptr_t)4);
     assert(filter_calls == 1 && page_frees == 2);
-    assert(live_slot->used && live_slot->handle == live_handle);
+    assert(live_slot->used && live_slot->handle == tracked_handle);
     assert(retired_slot->used && retired_slot->handle == 4);
     for (size_t i = 2; i < ARRAY_SIZE(g_bridge_chans); ++i)
         assert(g_bridge_chans[i].used && g_bridge_chans[i].handle == 0);
-    bridge_chan_free(live_handle);
+    bridge_chan_free(tracked_handle);
     bridge_chan_free(4);
     memset(g_bridge_chans, 0, sizeof(g_bridge_chans));
 
     for (unsigned i = 0; i < 2; ++i) {
-        live_handle = 2;
+        channel_state = CHANNEL_ACTIVE;
         filter_failed = i != 0;
-        struct nv_rs_bridge_chan *live = publish_channel(live_handle);
+        struct nv_rs_bridge_chan *live = publish_channel(tracked_handle);
         struct nv_rs_bridge_chan *reserved = bridge_chan_reserve();
         struct nv_rs_bridge_chan *dead = publish_channel(3);
         reserved->pages.userd_cpu = malloc(4096);
         reserved->pages.userd_size = 4096;
         assert(reserved->pages.userd_cpu);
         struct nv_rs_bridge_chan_pages live_pages = live->pages;
-        struct nv_rs_bridge_chan_pages dead_pages = dead->pages;
         assert(reserved && reserved->used && reserved->handle == 0);
         page_frees = filter_calls = handoffs = 0;
 
         nv_rs_uvm_bridge_exit();
         assert(filter_calls == 1);
-        assert(page_frees == (filter_failed ? 1 : 3));
-        assert(handoffs == (filter_failed ? 2 : 1));
-        assert_handoff(0, 2, live_pages);
-        if (filter_failed)
-            assert_handoff(1, 3, dead_pages);
+        assert(page_frees == 3 && handoffs == 1);
+        assert_handoff(0, tracked_handle, live_pages);
         assert_slot_cleared(live);
         assert_slot_cleared(reserved);
         assert_slot_cleared(dead);
 
         bridge_chan_free_pages(live_pages);
-        if (filter_failed)
-            bridge_chan_free_pages(dead_pages);
     }
 }
 """

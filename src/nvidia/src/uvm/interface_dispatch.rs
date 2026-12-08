@@ -222,6 +222,13 @@ impl UvmDestroyParent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum UvmChannelScope {
+    Tsg(u64),
+    AddressSpace(u64),
+    Parent(UvmDestroyParent),
+}
+
 #[repr(u8)]
 pub enum UvmChannelState {
     Missing,
@@ -313,6 +320,7 @@ struct TsgSlot {
     va_space_handle: u64,
     engine_type: u32,
     engine_index: u32,
+    retiring: bool,
 }
 
 #[allow(dead_code)]
@@ -481,6 +489,7 @@ pub struct UvmInterfaceRegistry {
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
     tsgs: [Option<TsgSlot>; MAX_UVM_TSGS],
     channels: [Option<ChannelSlot>; MAX_UVM_CHANNELS],
+    channel_reclaim_cursor: usize,
     paging_channels: [Option<PagingChannelSlot>; MAX_UVM_PAGING_CHANNELS],
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
@@ -515,6 +524,7 @@ impl UvmInterfaceRegistry {
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
             tsgs: [None; MAX_UVM_TSGS],
             channels: [None; MAX_UVM_CHANNELS],
+            channel_reclaim_cursor: 0,
             paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
             allocs: [None; MAX_UVM_ALLOCS],
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
@@ -990,11 +1000,7 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
-    pub fn begin_parent_destroy(
-        &mut self,
-        parent: UvmDestroyParent,
-        out: &mut [u64; MAX_UVM_ADDRESS_SPACES],
-    ) -> Result<usize, NvStatus> {
+    fn begin_parent_destroy(&mut self, parent: UvmDestroyParent) -> Result<(), NvStatus> {
         match parent {
             UvmDestroyParent::Device(device) => {
                 self.device_slot(device)?;
@@ -1014,7 +1020,6 @@ impl UvmInterfaceRegistry {
                 device.retiring = true;
             }
         }
-        let mut count = 0;
         for vas in self.address_spaces.iter_mut().flatten() {
             if self
                 .devices
@@ -1023,11 +1028,55 @@ impl UvmInterfaceRegistry {
                 .any(|device| device.handle == vas.device_handle && parent.owns_device(device))
             {
                 vas.retiring = true;
-                out[count] = vas.handle;
-                count += 1;
             }
         }
-        Ok(count)
+        Ok(())
+    }
+
+    pub fn begin_channel_scope_destroy(&mut self, scope: UvmChannelScope) -> Result<(), NvStatus> {
+        match scope {
+            UvmChannelScope::Parent(parent) => self.begin_parent_destroy(parent)?,
+            UvmChannelScope::AddressSpace(va_space) => {
+                let slot = self
+                    .address_spaces
+                    .iter_mut()
+                    .flatten()
+                    .find(|vas| vas.handle == va_space)
+                    .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+                slot.retiring = true;
+            }
+            UvmChannelScope::Tsg(tsg) => {
+                let slot = self
+                    .tsgs
+                    .iter_mut()
+                    .flatten()
+                    .find(|slot| slot.handle == tsg)
+                    .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+                slot.retiring = true;
+            }
+        }
+        for index in 0..self.channels.len() {
+            if self.channels[index]
+                .as_ref()
+                .is_some_and(|c| self.tsg_in_scope(c.tsg_handle, scope))
+                && let Some(channel) = &mut self.channels[index]
+            {
+                channel.hw_retiring = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn tsg_in_scope(&self, tsg: u64, scope: UvmChannelScope) -> bool {
+        let va_space = || self.tsg_slot(tsg).map(|(_, slot)| slot.va_space_handle);
+        match scope {
+            UvmChannelScope::Tsg(handle) => tsg == handle,
+            UvmChannelScope::AddressSpace(handle) => va_space() == Some(handle),
+            UvmChannelScope::Parent(parent) => va_space()
+                .and_then(|handle| self.address_space_slot(handle))
+                .and_then(|vas| self.device_slot(vas.device_handle).ok())
+                .is_some_and(|device| parent.owns_device(device)),
+        }
     }
 
     pub fn next_parent_ready_to_destroy(&self) -> Option<UvmDestroyParent> {
@@ -1054,19 +1103,6 @@ impl UvmInterfaceRegistry {
                         .any(|vas| vas.device_handle == device.handle)
             })
         })
-    }
-
-    pub fn begin_address_space_destroy(&mut self, va_space: u64) -> NvStatus {
-        let Some(slot) = self
-            .address_spaces
-            .iter_mut()
-            .flatten()
-            .find(|vas| vas.handle == va_space)
-        else {
-            return NV_ERR_INVALID_OBJECT_HANDLE;
-        };
-        slot.retiring = true;
-        NvStatus::OK
     }
 
     pub fn next_address_space_ready_to_destroy(&self) -> Option<u64> {
@@ -1256,6 +1292,7 @@ impl UvmInterfaceRegistry {
                     va_space_handle: va_space,
                     engine_type: params.engine_type,
                     engine_index: params.engine_index,
+                    retiring: false,
                 });
                 return Ok(handle);
             }
@@ -1277,6 +1314,21 @@ impl UvmInterfaceRegistry {
         NvStatus::OK
     }
 
+    pub fn finish_retiring_tsgs(&mut self) {
+        for slot in &mut self.tsgs {
+            if slot.as_ref().is_some_and(|tsg| {
+                tsg.retiring
+                    && !self
+                        .channels
+                        .iter()
+                        .flatten()
+                        .any(|c| c.tsg_handle == tsg.handle)
+            }) {
+                *slot = None;
+            }
+        }
+    }
+
     /// `nvUvmInterfaceChannelAllocate` (`nv_uvm_interface.c:586-609`).
     pub fn channel_allocate(
         &mut self,
@@ -1284,8 +1336,7 @@ impl UvmInterfaceRegistry {
         params: UvmGpuChannelAllocParams,
     ) -> Result<u64, NvStatus> {
         params.validate_gpfifo_entries()?;
-        let (_, tsg_slot) = self.tsg_slot(tsg).ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-        self.active_address_space_slot(tsg_slot.va_space_handle)?;
+        self.active_tsg_slot(tsg)?;
         let handle = self.alloc_handle();
         for slot in self.channels.iter_mut() {
             if slot.is_none() {
@@ -1327,16 +1378,39 @@ impl UvmInterfaceRegistry {
         }
     }
 
-    pub fn next_retiring_channel_from(&self, cursor: &mut usize) -> Option<(u64, u32, u64)> {
-        let (index, channel) = self
-            .channels
-            .iter()
-            .enumerate()
-            .skip(*cursor)
-            .filter_map(|(index, slot)| slot.as_ref().map(|channel| (index, channel)))
-            .find(|(_, channel)| channel.hw_retiring)?;
-        *cursor = index + 1;
-        Some((channel.handle, channel.hw_gpu_id, channel.hw_lifetime))
+    pub fn retiring_channel_pass(&self, scope: Option<UvmChannelScope>) -> core::ops::Range<usize> {
+        let start = if scope.is_some() {
+            0
+        } else {
+            self.channel_reclaim_cursor
+        };
+        start..start + self.channels.len()
+    }
+
+    pub fn resume_retiring_channels_at(&mut self, index: usize) {
+        self.channel_reclaim_cursor = index;
+    }
+
+    pub fn next_retiring_channel_from(
+        &self,
+        cursor: &mut core::ops::Range<usize>,
+        scope: Option<UvmChannelScope>,
+    ) -> Option<(usize, u64, Option<(u32, u64)>)> {
+        cursor.find_map(|index| {
+            let index = index % self.channels.len();
+            let channel = self.channels[index].as_ref()?;
+            (channel.hw_retiring
+                && scope.is_none_or(|scope| self.tsg_in_scope(channel.tsg_handle, scope)))
+            .then(|| {
+                (
+                    index,
+                    channel.handle,
+                    channel
+                        .has_hw_resources()
+                        .then_some((channel.hw_gpu_id, channel.hw_lifetime)),
+                )
+            })
+        })
     }
 
     pub fn retire_engine_channels(&mut self, mut is_retired: impl FnMut(u64) -> bool) {
@@ -2305,11 +2379,19 @@ impl UvmInterfaceRegistry {
             .find_map(|(i, slot)| slot.as_ref().filter(|t| t.handle == tsg).map(|t| (i, t)))
     }
 
+    fn active_tsg_slot(&self, tsg: u64) -> Result<(usize, &TsgSlot), NvStatus> {
+        let (index, slot) = self.tsg_slot(tsg).ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if slot.retiring {
+            return Err(status::INVALID_STATE);
+        }
+        self.active_address_space_slot(slot.va_space_handle)?;
+        Ok((index, slot))
+    }
+
     /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
     /// for an allocating TSG.
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
-        let (idx, t) = self.tsg_slot(tsg)?;
-        self.active_address_space_slot(t.va_space_handle).ok()?;
+        let (idx, t) = self.active_tsg_slot(tsg).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
         // GV100: CE2..CE8 -> runlists 6..=12; CE0/1 -> runlist 0.
         let runlist = if t.engine_index >= 2 && t.engine_index <= 8 {
@@ -2477,22 +2559,11 @@ impl UvmInterfaceRegistry {
     }
 
     pub fn next_channel_in_va_space(&self, va_space: u64) -> Option<u64> {
-        self.next_channel_in_va_space_from(va_space, &mut 0)
-    }
-
-    pub fn next_channel_in_va_space_from(&self, va_space: u64, cursor: &mut usize) -> Option<u64> {
-        let (index, channel) =
-            self.channels
-                .iter()
-                .enumerate()
-                .skip(*cursor)
-                .find_map(|(index, slot)| {
-                    let channel = slot.as_ref()?;
-                    let (_, tsg) = self.tsg_slot(channel.tsg_handle)?;
-                    (tsg.va_space_handle == va_space).then_some((index, channel))
-                })?;
-        *cursor = index + 1;
-        Some(channel.handle)
+        self.channels
+            .iter()
+            .flatten()
+            .find(|c| self.tsg_in_scope(c.tsg_handle, UvmChannelScope::AddressSpace(va_space)))
+            .map(|c| c.handle)
     }
 
     /// Returns the next channel handle belonging to any VA space under `device`.
