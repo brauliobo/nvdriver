@@ -1590,8 +1590,11 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 {
             return status::INVALID_STATE;
         }
+        let pages = match Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()) {
+            Ok(pages) => pages,
+            Err(st) => return st,
+        };
         let ret = (|| {
-            let pages = Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell())?;
             let mut cleared = 0;
             while cleared < pages {
                 let va = va_base + cleared * 0x1000;
@@ -1625,7 +1628,14 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        ret.map_or_else(|st| st, |()| status::OK)
+        if let Err(st) = ret {
+            self.record_pending_unmap_invalidation(pde3);
+            if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
+                self.record_pending_unmap_invalidation(extra_tlb_pde3);
+            }
+            return st;
+        }
+        status::OK
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -16860,5 +16870,91 @@ mod tests {
         );
         assert!(!eng4.pt_quiescence_unconfirmed());
         assert_eq!(eng4.used_runlists, 0);
+    }
+
+    #[test]
+    fn uvm_unmap_pte_error_records_invalidation_debt_and_pins_lifetime_until_flushed() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut pool = LiveEnginePool::new();
+        for (slot, gpu_id) in [(0, 57u32), (1, 58u32)] {
+            let eng = &mut pool.engines[slot];
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+        }
+
+        // Case 1: PTE write failure records invalidation debt for both `pde3` and `extra_tlb_pde3`.
+        // If TLB invalidation fails during `deactivate()`, `uvm_lifetime` remains pinned.
+        let (lt0, pde3_0, pde0_0, extra_0) = {
+            let (lifetime, eng) = pool.uvm_engine(57).unwrap();
+            let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+            let (extra_pde3, _) = eng.uvm_create_vas().unwrap();
+            let va = 0x1_0000_0000u64;
+            assert_eq!(
+                eng.uvm_map_pages(pde3, pde0, va, &[0x20_0000]),
+                Some(Ok(()))
+            );
+            let pde0_slot = pde0 + ((va >> 21) & 0xff) * 16 + 8;
+            let pte4k = ((mock.with(|m| m.read64(pde0_slot)) >> 8) << 12) + ((va >> 12) & 0x1ff) * 8;
+            mock.with(|m| m.fail_write_phys = Some(pte4k));
+            assert_eq!(
+                eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
+                status::INVALID_STATE
+            );
+            assert!(eng.pending_unmap_invalidation);
+            assert!(eng.has_pending_unmap_invalidation_for(pde3));
+            assert!(eng.has_pending_unmap_invalidation_for(extra_pde3));
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_tlb_flush = true;
+            });
+            assert!(!eng.deactivate());
+            mock.with(|m| m.fail_tlb_flush = false);
+            (lifetime, pde3, pde0, extra_pde3)
+        };
+        assert!(!pool.uvm_lifetime_retired(lt0));
+        let backing0 = nv_rs_core::uvm::interface_dispatch::UvmSysmemBacking {
+            gpu_id: 57,
+            lifetime: lt0,
+            pde3: pde3_0,
+            pde0: pde0_0,
+            cpu_ptr: 0,
+        };
+        assert!(!pool.uvm_retire_sysmem(backing0, 0x1_0000_0000, 0x1000, extra_0));
+
+        // Case 2: If checked invalidation succeeds during `deactivate()`, debt clears and lifetime retires.
+        let (lt1, pde3_1, pde0_1, extra_1) = {
+            let (lifetime, eng) = pool.uvm_engine(58).unwrap();
+            let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+            let (extra_pde3, _) = eng.uvm_create_vas().unwrap();
+            let va = 0x1_0000_0000u64;
+            assert_eq!(
+                eng.uvm_map_pages(pde3, pde0, va, &[0x21_0000]),
+                Some(Ok(()))
+            );
+            let pde0_slot = pde0 + ((va >> 21) & 0xff) * 16 + 8;
+            let pte4k = ((mock.with(|m| m.read64(pde0_slot)) >> 8) << 12) + ((va >> 12) & 0x1ff) * 8;
+            mock.with(|m| m.fail_write_phys = Some(pte4k));
+            assert_eq!(
+                eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
+                status::INVALID_STATE
+            );
+            mock.with(|m| m.fail_write_phys = None);
+            assert!(eng.deactivate());
+            (lifetime, pde3, pde0, extra_pde3)
+        };
+        assert!(pool.uvm_lifetime_retired(lt1));
+        let backing1 = nv_rs_core::uvm::interface_dispatch::UvmSysmemBacking {
+            gpu_id: 58,
+            lifetime: lt1,
+            pde3: pde3_1,
+            pde0: pde0_1,
+            cpu_ptr: 0,
+        };
+        assert!(pool.uvm_retire_sysmem(backing1, 0x1_0000_0000, 0x1000, extra_1));
     }
 }
