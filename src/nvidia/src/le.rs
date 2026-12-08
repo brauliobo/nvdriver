@@ -151,6 +151,33 @@ pub mod idx {
         }
     }
 
+    /// Write `v` as a little-endian `u32` at `off`, each byte through `black_box` so a run of
+    /// these stores is never merged into a `memset` call.
+    #[inline(always)]
+    pub fn put_u32_opaque(bytes: &mut [u8], off: usize, v: u32) {
+        let b = v.to_le_bytes();
+        bytes[off] = core::hint::black_box(b[0]);
+        bytes[off + 1] = core::hint::black_box(b[1]);
+        bytes[off + 2] = core::hint::black_box(b[2]);
+        bytes[off + 3] = core::hint::black_box(b[3]);
+    }
+
+    /// Byte-wise equality of `a` and `b` (lengths included), through `black_box` so the loop
+    /// never becomes a `memcmp`/`bcmp` call.
+    pub fn eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if core::hint::black_box(a[i]) != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// Copy `min(dst.len(), src.len())` bytes from the start of `src` to the start of `dst`.
     #[inline]
     pub fn copy(dst: &mut [u8], src: &[u8]) {

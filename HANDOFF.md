@@ -4,6 +4,68 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-W. RUSD for 620 userspace on GSP-RM 580: power.draw, power.draw.instant, temperature.gpu (2026-12-08 UTC)
+
+- **Symptom `[O]`** (2x RTX 5080 GB203, 580 mode, 620.73.04 nvidia-smi, master `793ed464`): power.draw missing on
+  one card, power.draw.instant on both, temperature.gpu `Invalid Argument` in `--query-gpu`. Stock 620.73.04 NVML
+  reads these from the RM User Shared Data object (`0xde`, masks 0x10/0x12/0x1a via `0x00de0001`); in 580 mode it
+  got a zeroed page and fell back to 620-only controls (`0x2080a647/a648`) that GSP-RM 580 refuses.
+- **Change:** in 580 mode each GA10x GPU gets a two-page RUSD buffer. GSP-RM 580 is linked to page 1
+  (`INIT_USER_SHARED_DATA`, then `SET_DATA_POLL` with the 500/100 ms interval once and mask-only requests after, as
+  580.178.04's `gpu_user_shared_data.c` does), and `0xde` objects of R620 userspace map page 0, a 620.73.04-layout
+  shadow that `rusd::refresh_shadow` fills from page 1 (after each poll request, and from a delayed work at the poll
+  interval while a shadow is mapped). Offsets are `offsetof` of `cl00de.h` at 580.178.04 (2608 bytes, identical at
+  580.196.07) and 620.73.04 (3184) `[A]`; `clkPublicDomainInfos` (620 adds `actualClkKHz`), `memBankRemap` and
+  `procUtil` keep timestamp 0. 580 userspace keeps the earlier zeroed page.
+- Hardware result: in the PR for branch `fix/r620-rusd-on-580`.
+
+## 0-V. Hosts 10.1.1.200 and 10.1.1.122 run nvidia_rs; cuInit fix (PR #967) verified on both V100 boards; master build breakage fixed by #976 (2026-12-08 UTC)
+
+- **Installed and verified on `10.1.1.200`** (`msi-MS-7A20`, 1x Tesla V100-PCIE-32GB, Ubuntu 24.04,
+  kernel `7.0.0-44-generic`, userspace `580.196.07`) from `/home/msi/nvdriver`. Evidence:
+  `INSTALL_RC=0` with all conformance gates passed (`check_kernel_module.py`, uvm/modeset symbol
+  conformance); GPU bound to `nvidia_rs`; `cuInit=0` with 1 device; HBM at 1107 MHz
+  (`v100_hbm_ndiv=82` active), SM 1290 MHz; the Strata sc117 lane started, filled its GPU expert
+  cache (22.48 GiB VRAM), served `HTTP 200` on `:8086/v1` and generated tokens from a real chat
+  completion. The A/B worktree `/home/msi/nvdrv-5879` was removed afterwards.
+- **Root cause of `cuInit=999` (issue #855, fixed by PR #967 = `dab46bf6` on master).** libcuda
+  probes `/sys/module/nvidia_uvm/initstate`; when it is missing, libcuda falls back to
+  `nvidia-modprobe -u`, which our modprobe config blocks (`install nvidia_uvm /bin/false`) and the
+  init fails. The fix is the `uvm_sysfs_compat=1` module parameter, which creates
+  `/sys/module/nvidia_uvm -> nvidia_rs`; `install.sh` prepends it automatically for standalone
+  installs. Second half of the trap: after a reload the `/dev/nvidia-uvm` node must be recreated
+  (`tools/bind_dev_nodes.sh --bind`); a stale node from an earlier UVM major/minor returns `ENXIO`
+  on open and still surfaces as 999. Both halves were confirmed by strace before/after the fix.
+- **Master tip `0b4fed54` briefly did not compile**: `rd32` not in scope in
+  `src/rmapi/r620_translate.rs`, missing field `source` in `NvkmsModeTiming` plus a type mismatch
+  in `src/nvkms/modes.rs`. Fixed by Eric Hartford's post-merge integration branch, merged as
+  **#976** (`312533f5`), with the parity ledger refreshed after it in #979. Host 200 was installed
+  from that branch's pre-merge tip (`c7f7ea4c`, local branch `fix-post-merge` there); for the fix
+  files its tree matches master, except that master additionally carries the checked Pascal poll
+  hardening added during #976 review (`poll_mmu_ctrl_checked`: bus-loss/read error ->
+  `INVALID_STATE`, exhaustion-only -> `TIMEOUT`) - the point CodeRabbit raised on PR #981. A fresh
+  install from current master picks all of it up; this section rides #981 as a docs-only change,
+  after Lolzen noted #976 already covers the code.
+- **Host `10.1.1.122` (`cloud`, 1x Tesla V100-SXM2-32GB, kernel `6.8.0-151-generic`) reinstalled from
+  current master `793ed464` the same day.** Its userspace moved to `580.196.07` since the December
+  install (then `.178.04`, the reference version needing no override), so this one takes
+  `driver_version=580.196.07`, plus `v100_hbm_ndiv=82` per the SXM2 field report's HBM-unlock arm.
+  Same result as host 200: all gates green, srcversion built == loaded (`7F1DE2CA…`), stock modules
+  gone, `uvm_sysfs_compat` auto-prepend keeps `/sys/module/nvidia_uvm -> nvidia_rs` live,
+  `cuInit=0` / 1 device, HBM held 1107 MHz under load, taint 12289 (the `P` bit is this morning's
+  stock session; it drops to 12288 on reboot), and the Strata q4lite lane served a real ~84k-token
+  eval at ~134 tok/s while pulling its KV cache tier from host 200.
+- **Two install-invocation traps, each cost one failed run.** (1) `sudo env ... ./install.sh` without
+  preserving `HOME`: the build runs as root, `utils.mk` resolves rustc via `$(HOME)/.cargo/bin` ->
+  `/root`, RUSTC is empty, every cargo invocation dies with an ignored `Error 127`, stale Rust
+  archives get reused, and modpost then fails on symbols introduced by the merged C/Rust changes
+  (host 200, `INSTALL_RC=2`; an earlier "successful" install only worked because nothing triggered a
+  Rust recompile). (2) Running `install.sh` as the normal user while relying on a cached sudo ticket:
+  in a tty-less nohup session the internal `sudo` calls have neither a terminal to prompt nor a
+  valid timestamp and fail at the first privileged step (host 122, first attempt). The one
+  invocation that satisfies both hosts keeps the user's HOME inside a single root wrapper:
+  `sudo env HOME=/home/<user> PATH="/home/<user>/.cargo/bin:$PATH" SKIP_VOLTA_FOREVER=1 MODPROBE_ARGS="..." ./install.sh`.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work

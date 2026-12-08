@@ -1,4 +1,5 @@
 """Verify the structured result from the desktop guest smoke executable."""
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -18,6 +19,19 @@ class DesktopSmokeResultTests(unittest.TestCase):
         errors = []
         self.assertIsNone(read_smoke_result("no result\n", errors))
         self.assertTrue(errors)
+
+    def test_virtual_topology_requires_each_requested_drm_resource(self):
+        for counts, valid in (
+            ({"crtcs": 3, "encoders": 3, "connectors": 3}, True),
+            ({"crtcs": 1, "encoders": 1, "connectors": 1}, False),
+            ({"crtcs": 3, "encoders": 2, "connectors": 3}, False),
+            ({"crtcs": 3, "encoders": 3}, False),
+        ):
+            with self.subTest(counts=counts):
+                serial = "NV_RS_DESKTOP_JSON " + json.dumps({"passed": True, "counts": counts})
+                errors = []
+                read_smoke_result(serial, errors, expected_heads=3)
+                self.assertEqual(not errors, valid)
 
     def test_preserves_a_well_formed_result(self):
         for passed in ("true", "false"):

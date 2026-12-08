@@ -74,16 +74,7 @@ def download_file(url: str, dest: Path) -> None:
         shutil.copyfileobj(resp, f)
 
 
-def ensure_vkpeak(vkpeak_dir: Path, force_fetch: bool = False) -> Path:
-    vkpeak_bin = vkpeak_dir / "vkpeak"
-    if vkpeak_bin.is_file() and not force_fetch:
-        if (vkpeak_bin.stat().st_mode & 0o111) == 0:
-            vkpeak_bin.chmod(0o755)
-        return vkpeak_bin
-
-    vkpeak_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = vkpeak_dir / "vkpeak-linux.zip"
-
+def download_vkpeak_archive(zip_path: Path) -> None:
     urls = [VKPEAK_PINNED_URL]
     last_err: Exception | None = None
     downloaded = False
@@ -110,19 +101,35 @@ def ensure_vkpeak(vkpeak_dir: Path, force_fetch: bool = False) -> Path:
     if not downloaded:
         raise RuntimeError(f"Failed to download vkpeak: {last_err}")
 
-    with zipfile.ZipFile(zip_path) as zf:
-        zf.extractall(vkpeak_dir)
-        candidates = [
-            vkpeak_dir / name
-            for name in zf.namelist()
-            if name.endswith("/vkpeak") or name == "vkpeak"
-        ]
-    if not candidates or not candidates[0].is_file():
-        raise FileNotFoundError(f"vkpeak binary not found inside {zip_path}")
 
-    if candidates[0].resolve() != vkpeak_bin.resolve():
-        shutil.copy2(candidates[0], vkpeak_bin)
-    vkpeak_bin.chmod(0o755)
+def ensure_vkpeak(vkpeak_dir: Path, force_fetch: bool = False) -> Path:
+    vkpeak_bin = vkpeak_dir / "vkpeak"
+    if vkpeak_bin.is_file() and vkpeak_bin.stat().st_size and not force_fetch:
+        if (vkpeak_bin.stat().st_mode & 0o111) == 0:
+            vkpeak_bin.chmod(0o755)
+        return vkpeak_bin
+
+    vkpeak_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=vkpeak_dir) as tmp:
+        archive = Path(tmp) / "vkpeak-linux.zip"
+        binary = Path(tmp) / "vkpeak"
+        download_vkpeak_archive(archive)
+        with zipfile.ZipFile(archive) as zf:
+            members = [m for m in zf.infolist() if not m.is_dir() and Path(m.filename).name == "vkpeak"]
+            if not members:
+                raise FileNotFoundError("vkpeak binary not found in release archive")
+            if len(members) != 1 or not members[0].file_size:
+                raise ValueError("expected one nonempty vkpeak binary in release archive")
+            with zf.open(members[0]) as src, binary.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if binary.stat().st_size != members[0].file_size:
+                raise ValueError("incomplete vkpeak binary in release archive")
+        binary.chmod(0o755)
+        # Concurrent refreshes must publish the archive and its executable in the same order.
+        with (vkpeak_dir / ".vkpeak-publish.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            archive.replace(vkpeak_dir / archive.name)
+            binary.replace(vkpeak_bin)
     return vkpeak_bin
 
 

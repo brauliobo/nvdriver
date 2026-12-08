@@ -1784,15 +1784,8 @@ pub fn init_display_caps_page(rm_class: u32, window_mask: u32, page: &mut [u8]) 
         return false;
     }
 
-    #[inline(always)]
-    fn wr(page: &mut [u8], off: usize, v: u32) {
-        let b = v.to_le_bytes();
-        // black_box keeps LLVM from turning these stores into a memset call.
-        page[off] = core::hint::black_box(b[0]);
-        page[off + 1] = core::hint::black_box(b[1]);
-        page[off + 2] = core::hint::black_box(b[2]);
-        page[off + 3] = core::hint::black_box(b[3]);
-    }
+    // black_box keeps LLVM from turning these stores into a memset call.
+    use crate::le::idx::put_u32_opaque as wr;
 
     // SYS_CAP: advertise the heads/SORs our RM actually enumerates. Claiming
     // more makes NVKMS walk per-head channel slots that were never allocated

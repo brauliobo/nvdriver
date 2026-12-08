@@ -2627,6 +2627,27 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
+        self.map_ptes_in_pdb(pde3, va_base, page_count, pages_usize, restore_sparse, |page| {
+            nv_rs_core::mmu::v2_map::encode_v2_pte(
+                dma_addrs.0.as_slice()[page as usize],
+                nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
+                pte_kind,
+                read_only,
+                volatile,
+            )
+        })
+    }
+
+    #[inline(never)]
+    fn map_ptes_in_pdb(
+        &mut self,
+        pde3: u64,
+        va_base: u64,
+        page_count: u64,
+        pages_usize: usize,
+        restore_sparse: bool,
+        pte: impl Fn(u64) -> u64,
+    ) -> NvStatus {
         // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
         // page-table tree so journal OOM never leaves newly published intermediate tables behind.
         let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
@@ -2683,7 +2704,6 @@ impl LiveEngine {
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
-                let phys = dma_addrs.0.as_slice()[(idx + i) as usize];
                 let pte_addr = pte4k + (pte_start + i) * 8;
                 let prev = match self.pramin_read64_checked(pte_addr) {
                     Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
@@ -2706,14 +2726,9 @@ impl LiveEngine {
                         return st;
                     }
                 };
-                let pte = nv_rs_core::mmu::v2_map::encode_v2_pte(
-                    phys,
-                    nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
-                    pte_kind,
-                    read_only,
-                    volatile,
-                );
-                if let Err((st, may_have_stored)) = self.pramin_write64_checked(pte_addr, pte) {
+                if let Err((st, may_have_stored)) =
+                    self.pramin_write64_checked(pte_addr, pte(idx + i))
+                {
                     // Only include the current page in rollback if either 32-bit half may have
                     // been stored; a failure before any store preserves an existing exact remap.
                     if may_have_stored {
@@ -3716,121 +3731,9 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
-        // page-table tree so journal OOM never leaves newly published intermediate tables behind.
-        let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
-        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
-            return status::NO_MEMORY;
-        };
-        if !old_ptes.0.reserve_total(pages_usize)
-            || !self.failed_pte_restores.reserve_total(restore_capacity)
-        {
-            return status::NO_MEMORY;
-        }
-        // Pass 1: allocate all intermediate page tables before modifying any leaf PTEs.
-        let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        if let Err(st) =
-            self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0)
-        {
-            self.release_empty_pte_restore_capacity();
-            return st;
-        }
-        // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
-        let mut created_leaf_cursor = 0usize;
-        let mut idx = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let (pde0_slot, pte4k) = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
-                    self.rollback_map_failure(
-                        pde3,
-                        &mut old_ptes.0,
-                        &mut created_links.0,
-                        restore_sparse,
-                    );
-                    return status::INVALID_STATE;
-                }
-                Err(st) => {
-                    self.rollback_map_failure(
-                        pde3,
-                        &mut old_ptes.0,
-                        &mut created_links.0,
-                        restore_sparse,
-                    );
-                    return st;
-                }
-            };
-            let created_leaf_idx = Self::advance_created_leaf_cursor(
-                created_links.0.as_slice(),
-                &mut created_leaf_cursor,
-                pde0_slot,
-                pte4k,
-            );
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
-                let phys = vram_phys + (idx + i) * 0x1000;
-                let pte_addr = pte4k + (pte_start + i) * 8;
-                let prev = match self.pramin_read64_checked(pte_addr) {
-                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-                    Ok(_) => {
-                        self.rollback_map_failure(
-                            pde3,
-                            &mut old_ptes.0,
-                            &mut created_links.0,
-                            restore_sparse,
-                        );
-                        return status::INVALID_STATE;
-                    }
-                    Err(st) => {
-                        self.rollback_map_failure(
-                            pde3,
-                            &mut old_ptes.0,
-                            &mut created_links.0,
-                            restore_sparse,
-                        );
-                        return st;
-                    }
-                };
-                let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
-                if let Err((st, may_have_stored)) = self.pramin_write64_checked(pte_addr, pte) {
-                    if may_have_stored {
-                        let _ = old_ptes.0.push(JournaledPte {
-                            va: va + i * 0x1000,
-                            pte_addr,
-                            prev,
-                            created_leaf_idx,
-                        });
-                    }
-                    self.rollback_map_failure(
-                        pde3,
-                        &mut old_ptes.0,
-                        &mut created_links.0,
-                        restore_sparse,
-                    );
-                    return st;
-                }
-                let _ = old_ptes.0.push(JournaledPte {
-                    va: va + i * 0x1000,
-                    pte_addr,
-                    prev,
-                    created_leaf_idx,
-                });
-            }
-            idx += chunk;
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
-            return st;
-        }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
-            return st;
-        }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
-        self.release_empty_pte_restore_capacity();
-        status::OK
+        self.map_ptes_in_pdb(pde3, va_base, page_count, pages_usize, restore_sparse, |page| {
+            default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)
+        })
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
@@ -5456,45 +5359,15 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
-        if self.scrub_ce.retire_pending {
-            return if self.stop_scrub_ce(runlists) {
-                ScrubCeOutcome::Unavailable
-            } else {
-                ScrubCeOutcome::RetirePending
-            };
-        }
-        if !self.scrub_ce.active || bytes == 0 {
-            return ScrubCeOutcome::Unavailable;
-        }
-        let mut cur = dst_phys;
-        let mut rem = bytes;
-        while rem > 0 {
-            let seq = self.scrub_ce.seq.wrapping_add(1).max(1);
-            let encoded = unsafe {
-                let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
-                nv_rs_core::gpu::gv100_ce_scrub::encode_memset_zero_push(
-                    cur,
-                    rem,
-                    SCRUB_SEM_VA,
-                    seq,
-                    scratch,
-                )
-            };
-            let Some((dwords, covered)) = encoded else {
-                return ScrubCeOutcome::Unavailable;
-            };
-            if dwords == 0 || covered == 0 {
-                break;
-            }
-            match self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
-                ScrubCeOutcome::Done => {}
-                other => return other,
-            }
-            self.scrub_ce.seq = seq;
-            cur = cur.wrapping_add(covered);
-            rem -= covered;
-        }
-        ScrubCeOutcome::Done
+        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
+            nv_rs_core::gpu::gv100_ce_scrub::encode_memset_zero_push(
+                dst_phys.wrapping_add(done),
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                scratch,
+            )
+        })
     }
 
     /// Hardware-copies `bytes` between physical VRAM addresses using GV100 CE `0xC3B5`.
@@ -5506,6 +5379,27 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
+        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
+            nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
+                dst_phys.wrapping_add(done),
+                src_phys.wrapping_add(done),
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                scratch,
+            )
+        })
+    }
+
+    /// The scrub CE's chunk loop for [`Self::scrub_ce_memset_zero`] and [`Self::scrub_ce_copy`]: `encode(done, rem,
+    /// seq, scratch)` builds the push for the bytes from offset `done` on (`rem` left) and returns its dword count and
+    /// the bytes it covers; each push is submitted and waited for before the next.
+    fn scrub_ce_chunks(
+        &mut self,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+        encode: impl Fn(u64, u64, u32, &mut [u32]) -> Option<(usize, u64)>,
+    ) -> ScrubCeOutcome {
         if self.scrub_ce.retire_pending {
             return if self.stop_scrub_ce(runlists) {
                 ScrubCeOutcome::Unavailable
@@ -5516,21 +5410,12 @@ impl LiveEngine {
         if !self.scrub_ce.active || bytes == 0 {
             return ScrubCeOutcome::Unavailable;
         }
-        let mut cur_dst = dst_phys;
-        let mut cur_src = src_phys;
         let mut rem = bytes;
         while rem > 0 {
             let seq = self.scrub_ce.seq.wrapping_add(1).max(1);
             let encoded = unsafe {
                 let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
-                nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
-                    cur_dst,
-                    cur_src,
-                    rem,
-                    SCRUB_SEM_VA,
-                    seq,
-                    scratch,
-                )
+                encode(bytes - rem, rem, seq, scratch)
             };
             let Some((dwords, covered)) = encoded else {
                 return ScrubCeOutcome::Unavailable;
@@ -5543,8 +5428,6 @@ impl LiveEngine {
                 other => return other,
             }
             self.scrub_ce.seq = seq;
-            cur_dst = cur_dst.wrapping_add(covered);
-            cur_src = cur_src.wrapping_add(covered);
             rem -= covered;
         }
         ScrubCeOutcome::Done

@@ -306,6 +306,35 @@ static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
 
+#ifndef NV_RS_PCI_TEST_EDU
+/* RUSD: the 620-layout shadows of GSP-RM 580 buffers that 0xde objects map are refreshed from
+ * GSP-RM's page at the poll interval (gsp_route::rusd_refresh) while any is mapped. */
+extern u32 nv_rs_rusd_refresh(void *node);
+static atomic_t nv_rs_rusd_stopping = ATOMIC_INIT(0);
+static void nv_rs_rusd_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rusd_work, nv_rs_rusd_work_fn);
+
+/* Rust side, nv_rs_rmapi_lock held; a pending refresh keeps its time. */
+void nv_rs_rusd_schedule(u32 ms);
+void nv_rs_rusd_schedule(u32 ms)
+{
+    if (!atomic_read(&nv_rs_rusd_stopping))
+        schedule_delayed_work(&nv_rs_rusd_work, msecs_to_jiffies(ms));
+}
+
+static void nv_rs_rusd_work_fn(struct work_struct *work)
+{
+    u32 ms = 0;
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_rusd_stopping))
+        ms = nv_rs_rusd_refresh(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (ms)
+        nv_rs_rusd_schedule(ms);
+}
+#endif
+
 static int gpu_nice_auto = 1;
 static int gpu_desktop_boost = 1;
 
@@ -9956,6 +9985,8 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    atomic_set(&nv_rs_rusd_stopping, 1);
+    cancel_delayed_work_sync(&nv_rs_rusd_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
 #ifndef NV_RS_PCI_TEST_EDU

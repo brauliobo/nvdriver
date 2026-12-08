@@ -9,7 +9,12 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 KVER=${KVER:-$(uname -r)}
-SIGN_FILE=${SIGN_FILE:-/usr/src/linux-headers-${KVER}/scripts/sign-file}
+if [ -z "${SIGN_FILE:-}" ]; then
+    SIGN_FILE="${KERNEL_OUTPUT:-/lib/modules/$KVER/build}/scripts/sign-file"
+    if [ ! -x "$SIGN_FILE" ] && [ -x "/usr/src/linux-headers-$KVER/scripts/sign-file" ]; then
+        SIGN_FILE="/usr/src/linux-headers-$KVER/scripts/sign-file"
+    fi
+fi
 HASH_ALGO=${HASH_ALGO:-sha256}
 
 if [ ! -x "$SIGN_FILE" ]; then

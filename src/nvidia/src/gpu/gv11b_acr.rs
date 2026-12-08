@@ -383,11 +383,7 @@ fn check_load_layout(img: &HsAcrImage) -> Result<(), Error> {
     Ok(())
 }
 
-fn zero(buf: &mut [u8]) {
-    for byte in buf {
-        *byte = 0;
-    }
-}
+use crate::le::idx::zero;
 
 fn check_dma(base: u64, size: u64) -> Result<(), Error> {
     match base.checked_add(size) {

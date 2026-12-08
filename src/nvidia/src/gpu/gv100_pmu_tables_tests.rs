@@ -489,3 +489,42 @@ fn pwr_chrelationship_deep_transitive_dep_mask_reaches_fixed_point() {
     assert_eq!(u32_at(slot_off(0) + 0x20), 0x3e);
     assert_eq!(u32_at(slot_off(5) + 0x20), 0x1e);
 }
+
+#[test]
+fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
+    let mut rom = vec![0u8; 0x800];
+    // BIT header at 0 (12 bytes, 6-byte tokens, 1 token): 'P' v2, 0x70 bytes at 0x40.
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    // Slot 0x2c (PWR_POLICY) -> table at 0x100.
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    let t = 0x100usize;
+    let hs = 0x20usize;
+    let es = 42usize;
+    rom[t] = 0x30;
+    rom[t + 1] = hs as u8;
+    rom[t + 2] = es as u8;
+    rom[t + 3] = 4; // 4 policy entries
+    rom[t + 0x0a] = 2; // tgpPolicyIdx = 2 (stock V100-PCIE-32GB)
+    let p2 = t + hs + 2 * es;
+    rom[p2 + 2..p2 + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[p2 + 6..p2 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p2 + 10..p2 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        pwr_policy_tgp_limits(&vb),
+        Some((100_000, 250_000, 250_000))
+    );
+
+    // Unset tgpPolicyIdx (0xff) returns None.
+    rom[t + 0x0a] = 0xff;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+
+    // Inverted bounds (min > rated) return None.
+    rom[t + 0x0a] = 2;
+    rom[p2 + 2..p2 + 6].copy_from_slice(&300_000u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_policy_tgp_limits(&vb), None);
+}

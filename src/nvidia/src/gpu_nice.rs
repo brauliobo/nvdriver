@@ -396,19 +396,7 @@ pub fn trim_comm(raw: &[u8]) -> &[u8] {
     &raw[..end]
 }
 
-fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+use crate::le::idx::eq as eq_bytes;
 
 /// Returns `true` if `comm` matches a known interactive compositor / display server.
 pub fn is_builtin_desktop_comm(comm: &[u8]) -> bool {
@@ -1873,29 +1861,13 @@ impl GpuNiceTable {
         tsg_or_chan_handle: u32,
         attempted_level: Option<InterleaveLevel>,
     ) {
-        let resolved_tsg = self.find_channel_tsg(client, tsg_or_chan_handle);
-        let mut t = 0usize;
-        while t < MAX_TRACKED_TSGS {
-            if self.tsgs[t].active
-                && self.tsgs[t].client == client
-                && (self.tsgs[t].handle == tsg_or_chan_handle
-                    || resolved_tsg == Some(self.tsgs[t].handle))
-            {
-                let base = self.tsgs[t]
-                    .baseline_policy
-                    .or(self.tsgs[t].applied_policy)
-                    .unwrap_or_else(TsgSchedulePolicy::default_normal);
-                if let Some(lvl) = attempted_level {
-                    let mut cand = base;
-                    cand.interleave = lvl;
-                    self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, cand));
-                }
-                self.tsgs[t].applied_policy = None;
-                self.tsgs[t].needs_sync = true;
-                return;
+        self.invalidate_tsg_attempt(client, tsg_or_chan_handle, |cand| match attempted_level {
+            Some(lvl) => {
+                cand.interleave = lvl;
+                true
             }
-            t += 1;
-        }
+            None => false,
+        });
     }
 
     /// Invalidates `applied_policy` (`None`) and queues sync for the TSG matching `(client, handle)`
@@ -1906,6 +1878,29 @@ impl GpuNiceTable {
         client: u32,
         tsg_or_chan_handle: u32,
         attempted_timeslice_us: Option<u64>,
+    ) {
+        self.invalidate_tsg_attempt(
+            client,
+            tsg_or_chan_handle,
+            |cand| match attempted_timeslice_us {
+                Some(us) => {
+                    cand.timeslice_us = us;
+                    true
+                }
+                None => false,
+            },
+        );
+    }
+
+    /// The shared body of [`Self::invalidate_tsg_by_obj`] and [`Self::invalidate_tsg_timeslice_by_obj`]: on the
+    /// first active TSG of `client` named by `tsg_or_chan_handle` (or owning that channel), `attempt` applies the
+    /// attempted setting to a copy of the baseline (false: nothing was attempted); a candidate is kept as baseline
+    /// through `max_hw_scheduling`, then the applied policy is dropped and a sync queued.
+    fn invalidate_tsg_attempt(
+        &mut self,
+        client: u32,
+        tsg_or_chan_handle: u32,
+        attempt: impl FnOnce(&mut TsgSchedulePolicy) -> bool,
     ) {
         let resolved_tsg = self.find_channel_tsg(client, tsg_or_chan_handle);
         let mut t = 0usize;
@@ -1919,9 +1914,8 @@ impl GpuNiceTable {
                     .baseline_policy
                     .or(self.tsgs[t].applied_policy)
                     .unwrap_or_else(TsgSchedulePolicy::default_normal);
-                if let Some(us) = attempted_timeslice_us {
-                    let mut cand = base;
-                    cand.timeslice_us = us;
+                let mut cand = base;
+                if attempt(&mut cand) {
                     self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, cand));
                 }
                 self.tsgs[t].applied_policy = None;

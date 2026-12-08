@@ -177,11 +177,7 @@ pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u3
     }
 }
 
-fn zero(out: &mut [u8], start: usize, end: usize) {
-    for b in out[start..end].iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
+use crate::le::idx::zero;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
 /// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
@@ -191,7 +187,7 @@ pub fn encode_caps_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
     if out.len() < CAPS_PARAMS_BYTES {
         return NvStatus(0x3a);
     }
-    zero(out, 0x08, 0x30);
+    zero(&mut out[0x08..0x30]);
     NvStatus::OK
 }
 
@@ -203,8 +199,8 @@ pub fn encode_status_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
     if out.len() < 24 {
         return NvStatus(0x3a);
     }
-    zero(out, 0x00, 0x04);
-    zero(out, 0x08, 0x18);
+    zero(&mut out[0x00..0x04]);
+    zero(&mut out[0x08..0x18]);
     NvStatus::OK
 }
 

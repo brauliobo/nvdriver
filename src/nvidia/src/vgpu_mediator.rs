@@ -1743,22 +1743,33 @@ impl VgpuSession {
         off: u64,
         dst: &mut [u8],
     ) -> Result<(), i32> {
-        Self::check_buf_range(buf_bytes, off, dst.len())?;
-        let len_u64 = u64::try_from(dst.len()).map_err(|_| -22)?;
-        match ap {
-            VgpuBufAperture::Sysmem => {
-                let base = gpa.ok_or(-19)?;
-                let addr = base.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.read_guest_mem(addr, dst)
-            }
-            VgpuBufAperture::Fbmem => {
-                let addr = bar2_off.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.read_guest_fbmem(addr, dst)
-            }
-            VgpuBufAperture::Invalid => Err(-19),
+        match Self::buf_addr(ap, gpa, bar2_off, buf_bytes, off, dst.len())? {
+            (VgpuBufAperture::Sysmem, addr) => backend.read_guest_mem(addr, dst),
+            (_, addr) => backend.read_guest_fbmem(addr, dst),
         }
+    }
+
+    /// Where [`Self::read_buf_at`] / [`Self::write_buf_at`] access `len` bytes at `off`: the range is checked
+    /// against `buf_bytes`, then resolved in guest system memory (`gpa`, -19 without one) or the guest's BAR2
+    /// framebuffer window (`bar2_off`); -22 when the address or its end overflows, -19 for an invalid aperture.
+    fn buf_addr(
+        ap: VgpuBufAperture,
+        gpa: Option<u64>,
+        bar2_off: u64,
+        buf_bytes: usize,
+        off: u64,
+        len: usize,
+    ) -> Result<(VgpuBufAperture, u64), i32> {
+        Self::check_buf_range(buf_bytes, off, len)?;
+        let len_u64 = u64::try_from(len).map_err(|_| -22)?;
+        let base = match ap {
+            VgpuBufAperture::Sysmem => gpa.ok_or(-19)?,
+            VgpuBufAperture::Fbmem => bar2_off,
+            VgpuBufAperture::Invalid => return Err(-19),
+        };
+        let addr = base.checked_add(off).ok_or(-22)?;
+        let _ = addr.checked_add(len_u64).ok_or(-22)?;
+        Ok((ap, addr))
     }
 
     fn write_buf_at<B: VgpuHostBackend>(
@@ -1770,21 +1781,9 @@ impl VgpuSession {
         off: u64,
         src: &[u8],
     ) -> Result<(), i32> {
-        Self::check_buf_range(buf_bytes, off, src.len())?;
-        let len_u64 = u64::try_from(src.len()).map_err(|_| -22)?;
-        match ap {
-            VgpuBufAperture::Sysmem => {
-                let base = gpa.ok_or(-19)?;
-                let addr = base.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.write_guest_mem(addr, src)
-            }
-            VgpuBufAperture::Fbmem => {
-                let addr = bar2_off.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.write_guest_fbmem(addr, src)
-            }
-            VgpuBufAperture::Invalid => Err(-19),
+        match Self::buf_addr(ap, gpa, bar2_off, buf_bytes, off, src.len())? {
+            (VgpuBufAperture::Sysmem, addr) => backend.write_guest_mem(addr, src),
+            (_, addr) => backend.write_guest_fbmem(addr, src),
         }
     }
 

@@ -333,15 +333,7 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
     None
 }
 
-#[inline]
-fn copy_bytes_novecc(dst: &mut [u8], src: &[u8]) {
-    let len = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i < len {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
-    }
-}
+use crate::le::idx::copy as copy_bytes_novecc;
 
 #[inline(never)]
 fn parse_prom_object_with_buf<R: RegisterIo>(

@@ -12,8 +12,8 @@ from guest_results import validate_guest_results
 
 class ResultGate(unittest.TestCase):
     def test_incomplete_and_differently_typed_json_records_are_rejected(self):
-        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
-        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
+        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text(encoding="utf-8"))
+        serial = (ROOT / "reports/vm-adapter-serial.log").read_text(encoding="utf-8")
         results = report["guest_results"]
 
         with self.subTest(row=None):
@@ -40,8 +40,8 @@ class ResultGate(unittest.TestCase):
 
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu, suffix in ((False, ""), (True, "-iommu")):
-            report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())
-            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text()
+            report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text(encoding="utf-8"))
+            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text(encoding="utf-8")
             results = report["guest_results"]
             with self.subTest(iommu=iommu, mutation="unchanged"):
                 self.assertEqual(validate_guest_results(results, serial, iommu), [])

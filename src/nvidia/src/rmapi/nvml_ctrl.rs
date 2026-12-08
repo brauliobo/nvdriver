@@ -17,14 +17,7 @@ fn get(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-#[inline(always)]
-fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    buf[offset] = bytes[0];
-    buf[offset + 1] = bytes[1];
-    buf[offset + 2] = bytes[2];
-    buf[offset + 3] = bytes[3];
-}
+use crate::le::idx::put_u32 as put;
 
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
@@ -824,6 +817,82 @@ pub fn gpu_inforom_object_version(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x2080013f `NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO` on a Tesla P100 PCIe 16 GB, from the
+/// InfoROM OBD object of its flash file system (`gpu::gp100_inforom`). The fields of
+/// `NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS` (`ctrl2080gpu.h`) up to `board699PartNumber`
+/// are, in order and size, the fields of `INFOROM_OBD_OBJECT_V1_XX` after its 8-byte header
+/// (`ifrstruct.h`), so they are copied as they are: buildDate 0x00, marketingName 0x04,
+/// serialNumber 0x1c, memory fields 0x2c..0x47, productPartNumber 0x47 ("Board Part
+/// Number"), boardRevision 0x5b, boardType 0x5e, board699PartNumber 0x5f.
+/// board965PartNumber (0x73) is not in a v1 OBD and stays 0. `NOT_SUPPORTED` without an
+/// intact OBD.
+#[inline(never)]
+pub fn gp100_oem_board_info(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let Some(obd) = inforom.and_then(|ir| ir.obd()) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut i = 0usize;
+    while i < 0x73 {
+        params[i] = core::hint::black_box(obd[8 + i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x20800156 `NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION` on a Tesla P100 PCIe 16 GB: the
+/// IMG version string of the flash file system; `NOT_SUPPORTED` without an intact IMG.
+#[inline(never)]
+pub fn gp100_inforom_image_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let mut version = [0u8; 16];
+    if !inforom.is_some_and(|ir| ir.image_version_into(&mut version)) {
+        return status::NOT_SUPPORTED;
+    }
+    let mut i = 0usize;
+    while i < 16 {
+        params[i] = core::hint::black_box(version[i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB: the
+/// version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
+/// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
+/// nvidia-smi shows as N/A.
+#[inline(never)]
+pub fn gp100_inforom_object_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 5 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let tag = [params[0], params[1], params[2]];
+    match inforom.and_then(|ir| ir.object_version(&tag)) {
+        Some((version, subversion)) => {
+            params[3] = version;
+            params[4] = subversion;
+            status::OK
+        }
+        None => status::OBJECT_NOT_FOUND,
+    }
+}
+
 /// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes).
 #[inline(never)]
 pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
@@ -1513,6 +1582,27 @@ pub struct PwrLimits {
     pub max_mw: u32,
 }
 
+impl PwrLimits {
+    /// A usable envelope: a nonzero minimum and `min <= default <= max`.
+    pub const fn is_ordered(&self) -> bool {
+        self.min_mw != 0 && self.min_mw <= self.default_mw && self.default_mw <= self.max_mw
+    }
+
+    /// The limit that follows `current` into this envelope: the envelope's default when `keep_default` (no
+    /// operator override was set), otherwise `current` clamped to `[min, max]`.
+    pub const fn retarget(&self, current: u32, keep_default: bool) -> u32 {
+        if keep_default {
+            self.default_mw
+        } else if current < self.min_mw {
+            self.min_mw
+        } else if current > self.max_mw {
+            self.max_mw
+        } else {
+            current
+        }
+    }
+}
+
 pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: PMGR_PWR_LIMIT_MIN_MW,
     default_mw: PMGR_PWR_LIMIT_DEFAULT_MW,
@@ -1557,12 +1647,23 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Returns the power policy envelope for `[arch, imp, rev]` and the PCI device/vendor word.
-/// The envelope is the board's: only the Tesla P100 PCIe 16 GB (10de:15f8) differs from
-/// [`pwr_limits_for_arch`]; other GP100 boards (not observed) keep it.
+/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
+/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
+/// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
+/// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
-    if arch[0] == 0x130 && arch[1] == 0 && pci_device_id >> 16 == 0x15f8 {
+    let dev = pci_device_id >> 16;
+    if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+        GV100_PCIE_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }

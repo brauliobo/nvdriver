@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -59,6 +60,44 @@ def _make_minimal_elf64(path: Path, interp: str | None) -> None:
 
 
 class RunVgpuVkpeakTests(unittest.TestCase):
+    def test_vkpeak_refresh_publishes_only_a_complete_unambiguous_binary(self):
+        def archive(*members):
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w") as zf:
+                for name, payload in members:
+                    zf.writestr(name, payload)
+            return output.getvalue()
+
+        valid = archive(("release/vkpeak", b"new executable"))
+        damaged = archive(("vkpeak", b"damaged payload")).replace(b"damaged payload", b"changed payload")
+        ambiguous = archive(("a/vkpeak", b"first"), ("b/vkpeak", b"second"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            binary = cache / "vkpeak"
+            for extracted in (b"", b"short"):
+                with self.subTest(extracted=extracted):
+                    binary.write_bytes(b"known good")
+                    cached_archive = cache / "vkpeak-linux.zip"
+                    cached_archive.write_bytes(b"previous archive")
+                    with mock.patch.object(harness, "download_file", side_effect=lambda url, p: p.write_bytes(valid)), \
+                         mock.patch.object(zipfile.ZipFile, "open", return_value=io.BytesIO(extracted)):
+                        with self.assertRaises(ValueError):
+                            harness.ensure_vkpeak(cache, force_fetch=True)
+                    self.assertEqual(binary.read_bytes(), b"known good")
+                    self.assertEqual(cached_archive.read_bytes(), b"previous archive")
+            for package, error in ((damaged, zipfile.BadZipFile), (ambiguous, ValueError)):
+                with self.subTest(error=error):
+                    binary.write_bytes(b"known good")
+                    with mock.patch.object(harness, "download_file", side_effect=lambda url, p: p.write_bytes(package)):
+                        with self.assertRaises(error):
+                            harness.ensure_vkpeak(cache, force_fetch=True)
+                    self.assertEqual(harness.ensure_vkpeak(cache).read_bytes(), b"known good")
+            binary.write_bytes(b"")  # Recover an incomplete entry left by an older build.
+            with mock.patch.object(harness, "download_file", side_effect=lambda url, p: p.write_bytes(valid)):
+                self.assertEqual(harness.ensure_vkpeak(cache), binary)
+            self.assertEqual(binary.read_bytes(), b"new executable")
+            self.assertTrue(os.access(binary, os.X_OK))
+
     def test_integer_throughput_is_reported_in_giops(self) -> None:
         sample = """
 int32-scalar = 2804.59 GIOPS

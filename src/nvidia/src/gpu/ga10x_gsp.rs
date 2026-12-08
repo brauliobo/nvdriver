@@ -169,19 +169,9 @@ pub fn span_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8]> {
         .ok_or(Error::Truncated)
 }
 
-/// Byte loops instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
-/// which the kernel-module gate refuses.
-pub fn copy(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(*s);
-    }
-}
-
-pub fn zero(dst: &mut [u8]) {
-    for d in dst.iter_mut() {
-        *d = core::hint::black_box(0);
-    }
-}
+// Byte loops instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
+// which the kernel-module gate refuses. Re-exported so the GSP/FSP/NVKV callers keep their paths.
+pub use crate::le::idx::{copy, zero};
 
 pub const fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)

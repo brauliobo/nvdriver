@@ -5,6 +5,7 @@ execute tools/desktop_drm_smoke.c against /dev/dri/card0 and /dev/nvidia-rs-mode
 and verify clean module unload with zero kernel oops/warnings.
 """
 from pathlib import Path
+import argparse
 import json
 import os
 import re
@@ -150,6 +151,10 @@ def write_initramfs(fs: Path, initrd: Path) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--virtual-heads", type=int, choices=range(1, 5), default=1,
+                        help="number of virtual DisplayPort outputs to exercise (default 1)")
+    virtual_heads = parser.parse_args().virtual_heads
     OUT.mkdir(parents=True, exist_ok=True)
     smoke_src = ROOT / "tools" / "desktop_drm_smoke.c"
     smoke_bin = OUT / "desktop-drm-smoke"
@@ -215,7 +220,7 @@ shutdown_guest() {{
 echo NV_RS_DESKTOP_VM_START
 {dep_lines}
 insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; shutdown_guest; }}
-insmod /mods/nvidia_rs_modeset.ko virtual_display=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; shutdown_guest; }}
+insmod /mods/nvidia_rs_modeset.ko virtual_display=1 virtual_heads={virtual_heads} || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; shutdown_guest; }}
 insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; shutdown_guest; }}
 echo NV_RS_DESKTOP_MODULES_LOADED
 ls -la /dev/dri /dev/nvidia-rs-modeset 2>&1 || true
@@ -280,7 +285,7 @@ shutdown_guest
     log_path.write_text(out)
     errors.extend(validate_desktop_serial(out))
 
-    smoke_json = read_smoke_result(out, errors)
+    smoke_json = read_smoke_result(out, errors, expected_heads=virtual_heads)
 
     report = {
         "passed": not errors and exit_code == 0 and smoke_json is not None and smoke_json["passed"],
@@ -292,7 +297,9 @@ shutdown_guest
     return 0 if report["passed"] else 1
 
 
-def read_smoke_result(serial: str, errors: list[str]) -> dict | None:
+def read_smoke_result(
+    serial: str, errors: list[str], expected_heads: int | None = None,
+) -> dict | None:
     prefix = "NV_RS_DESKTOP_JSON "
     lines = (line.strip() for line in serial.splitlines())
     payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
@@ -307,6 +314,12 @@ def read_smoke_result(serial: str, errors: list[str]) -> dict | None:
     if not isinstance(result, dict) or type(result.get("passed")) is not bool:
         errors.append("desktop smoke result must contain a boolean passed field")
         return None
+    if expected_heads is not None:
+        counts = result.get("counts")
+        for resource in ("crtcs", "encoders", "connectors"):
+            actual = counts.get(resource) if isinstance(counts, dict) else None
+            if type(actual) is not int or actual != expected_heads:
+                errors.append(f"expected {expected_heads} {resource}, got {actual}")
     return result
 
 

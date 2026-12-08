@@ -155,20 +155,8 @@ impl Gp100InfoRom {
     }
 }
 
-/// Byte-wise equality without a `memcmp`/`bcmp` library call.
-fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if core::hint::black_box(a[i]) != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+// Byte-wise equality without a `memcmp`/`bcmp` library call.
+use crate::le::idx::eq as same_bytes;
 
 impl PartialEq for Gp100InfoRom {
     fn eq(&self, other: &Self) -> bool {
@@ -198,12 +186,8 @@ impl Default for Gp100InfoRom {
     }
 }
 
-/// Zeroes a buffer byte by byte (no `memset` call in the kernel object).
-fn zero(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
+// Zeroes a buffer byte by byte (no `memset` call in the kernel object).
+use crate::le::idx::zero;
 
 /// A block header, as read.
 #[derive(Clone, Copy)]

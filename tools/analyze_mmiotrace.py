@@ -48,6 +48,9 @@ def block(offset):
 
 
 def bars(pci, *, resource_file=None):
+    # linux/ioport.h: the resource type lives in bits 8..12 of the flags.
+    type_mask, memory = 0x1f00, 0x0200
+    disabled, unset = 0x10000000, 0x20000000
     ranges = []
     path = resource_file if resource_file is not None else Path("/sys/bus/pci/devices") / pci / "resource"
     try:
@@ -59,10 +62,10 @@ def bars(pci, *, resource_file=None):
         if len(parts) < 3:
             continue
         try:
-            start, end, _flags = (int(field, 16) for field in parts[:3])
+            start, end, flags = (int(field, 16) for field in parts[:3])
         except ValueError:
             continue
-        if end > start:
+        if end > start and flags & type_mask == memory and not flags & (disabled | unset):
             ranges.append((index, start, end))
     return ranges
 

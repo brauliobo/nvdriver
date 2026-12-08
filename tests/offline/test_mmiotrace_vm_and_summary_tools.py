@@ -24,6 +24,23 @@ def load_module(name: str, rel_path: str):
 
 
 class TestAnalyzeMmiotrace(unittest.TestCase):
+    def test_only_assigned_memory_bars_can_own_mmio_accesses(self):
+        mod = load_module("analyze_mmiotrace", "tools/analyze_mmiotrace.py")
+        with tempfile.TemporaryDirectory() as td:
+            resource, trace = Path(td) / "resource", Path(td) / "trace"
+            resource.write_text(
+                "0x1000 0x10ff 0x101\n"       # BAR0, I/O ports
+                "0x1000 0x1fff 0x40200\n"     # BAR1, memory
+                "0x0000 0x3fff 0x20000200\n"  # BAR2, unassigned memory
+                "0x3000 0x3fff 0x10000200\n"  # BAR3, disabled memory
+            )
+            trace.write_text("W 4 1.0 1 0x1010 0xff 0x0 1\nR 4 2.0 1 0x3010 0x0 0x0 1\n")
+            result = mod.summarize(trace, "0000:01:00.0", 4, resource_file=resource)
+            self.assertEqual(result["bars"], ["BAR1 0x1000-0x1fff"])
+            phase = result["phases"]["before-first-marker"]
+            self.assertEqual(phase["other_bars"], {"BAR1 W": 1})
+            self.assertEqual(phase["writes"], {})
+
     def test_skips_corrupt_lines_and_handles_uppercase_find_and_empty_pattern(self) -> None:
         mod = load_module("analyze_mmiotrace", "tools/analyze_mmiotrace.py")
         with tempfile.TemporaryDirectory() as td:

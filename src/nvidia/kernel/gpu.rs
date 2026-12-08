@@ -1020,21 +1020,23 @@ impl GpuRegisters {
         }
     }
     pub fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
-        if self.gpu.removed() {
-            return Err(-19);
-        }
-        let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
-        match unsafe { nv_rs_pci_write32(pci, u64::from(offset), value) } {
-            0 => Ok(()),
-            error => Err(error),
-        }
+        self.write_through(nv_rs_pci_write32, offset, value)
     }
     pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.write_through(nv_rs_pci_write32_unless_suspend_revoked, offset, value)
+    }
+    /// One BAR0 write through the C adapter's `write`: -ENODEV once the GPU is removed, else its status.
+    fn write_through(
+        &mut self,
+        write: unsafe extern "C" fn(*mut c_void, u64, u32) -> i32,
+        offset: u32,
+        value: u32,
+    ) -> Result<(), i32> {
         if self.gpu.removed() {
             return Err(-19);
         }
         let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
-        match unsafe { nv_rs_pci_write32_unless_suspend_revoked(pci, u64::from(offset), value) } {
+        match unsafe { write(pci, u64::from(offset), value) } {
             0 => Ok(()),
             error => Err(error),
         }

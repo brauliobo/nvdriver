@@ -153,6 +153,79 @@ fn push_semaphore_release(out: &mut [u32], len: &mut usize, sem_va: u64, seq: u3
         && push_word(out, len, LAUNCH_DMA_SEMAPHORE_RELEASE_SYS)
 }
 
+/// The memset launches for `bytes` from `*cur` on, `max_chunk` bytes at most each: `OFFSET_OUT`, `LINE_LENGTH_IN`
+/// (`chunk / elem` elements of the size the remap constants set) and `LAUNCH_DMA` (`launch.1` on the push's last
+/// launch when `ends_push`, else `launch.0`). `*cur` ends past the range.
+#[allow(clippy::too_many_arguments)]
+fn push_memset_lines(
+    out: &mut [u32],
+    len: &mut usize,
+    cur: &mut u64,
+    bytes: u64,
+    elem: u64,
+    max_chunk: u64,
+    launch: (u32, u32),
+    ends_push: bool,
+) -> bool {
+    let mut rem = bytes;
+    while rem > 0 {
+        let chunk = rem.min(max_chunk);
+        let is_last = chunk == rem && ends_push;
+        let word = if is_last { launch.1 } else { launch.0 };
+        if !push_word(out, len, method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2))
+            || !push_word(out, len, ((*cur >> 32) as u32) & 0x1_ffff)
+            || !push_word(out, len, *cur as u32)
+            || !push_word(out, len, method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1))
+            || !push_word(out, len, (chunk / elem) as u32)
+            || !push_word(out, len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+            || !push_word(out, len, word)
+        {
+            return false;
+        }
+        *cur = cur.wrapping_add(chunk);
+        rem -= chunk;
+    }
+    true
+}
+
+/// The aligned part of a zero-fill: `SET_REMAP_CONST_A` (constants 0, `components`, i.e. `elem`-byte elements), then
+/// [`push_memset_lines`]. Nothing when `bytes` is 0.
+#[allow(clippy::too_many_arguments)]
+fn push_memset_aligned(
+    out: &mut [u32],
+    len: &mut usize,
+    cur: &mut u64,
+    bytes: u64,
+    components: u32,
+    elem: u64,
+    max_chunk: u64,
+    launch: (u32, u32),
+    ends_push: bool,
+) -> bool {
+    bytes == 0
+        || (push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3))
+            && push_word(out, len, 0)
+            && push_word(out, len, 0)
+            && push_word(out, len, components)
+            && push_memset_lines(out, len, cur, bytes, elem, max_chunk, launch, ends_push))
+}
+
+/// The 1-byte tail of a zero-fill: `SET_REMAP_CONST_B` (constant 0, 1-byte elements), then [`push_memset_lines`]
+/// up to the end of the push. Nothing when `bytes` is 0.
+fn push_memset_tail(
+    out: &mut [u32],
+    len: &mut usize,
+    cur: &mut u64,
+    bytes: u64,
+    launch: (u32, u32),
+) -> bool {
+    bytes == 0
+        || (push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_B, 2))
+            && push_word(out, len, 0)
+            && push_word(out, len, REMAP_COMPONENTS_1B)
+            && push_memset_lines(out, len, cur, bytes, 1, MAX_CHUNK_BYTES, launch, true))
+}
+
 /// Encodes channel initialization: `SET_OBJECT(copy_class)` on CE subchannel 4 + 1-word semaphore release.
 pub fn encode_init_push_class(
     copy_class: u32,
@@ -210,83 +283,23 @@ pub fn encode_virtual_memset_zero_push(
 
     let mut len = 0usize;
     let mut cur = dst_va;
-    let mut rem = aligned_bytes;
-    if rem > 0 {
-        if !push_word(
-            out,
-            &mut len,
-            method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3),
-        ) || !push_word(out, &mut len, 0)
-            || !push_word(out, &mut len, 0)
-            || !push_word(out, &mut len, REMAP_COMPONENTS_16B)
-        {
-            return None;
-        }
-        // With 16-byte remap elements, a single `LAUNCH_DMA` covers up to 512 MiB
-        // (`0x0200_0000 * 16`), matching full 128-bit memory sector beats.
-        const MAX_CHUNK_16B: u64 = 0x2000_0000;
-        while rem > 0 {
-            let chunk = rem.min(MAX_CHUNK_16B);
-            let is_last = chunk == rem && tail_bytes == 0;
-            let elems = (chunk / 16) as u32;
-            let launch = if is_last { launch_last } else { launch_mid };
-            if !push_word(
-                out,
-                &mut len,
-                method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
-            ) || !push_word(out, &mut len, ((cur >> 32) as u32) & 0x1_ffff)
-                || !push_word(out, &mut len, cur as u32)
-                || !push_word(
-                    out,
-                    &mut len,
-                    method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
-                )
-                || !push_word(out, &mut len, elems)
-                || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
-                || !push_word(out, &mut len, launch)
-            {
-                return None;
-            }
-            cur = cur.wrapping_add(chunk);
-            rem -= chunk;
-        }
-    }
-
-    let mut rem_tail = tail_bytes;
-    if rem_tail > 0 {
-        if !push_word(
-            out,
-            &mut len,
-            method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_B, 2),
-        ) || !push_word(out, &mut len, 0)
-            || !push_word(out, &mut len, REMAP_COMPONENTS_1B)
-        {
-            return None;
-        }
-        while rem_tail > 0 {
-            let chunk = rem_tail.min(MAX_CHUNK_BYTES);
-            let is_last = chunk == rem_tail;
-            let launch = if is_last { launch_last } else { launch_mid };
-            if !push_word(
-                out,
-                &mut len,
-                method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
-            ) || !push_word(out, &mut len, ((cur >> 32) as u32) & 0x1_ffff)
-                || !push_word(out, &mut len, cur as u32)
-                || !push_word(
-                    out,
-                    &mut len,
-                    method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
-                )
-                || !push_word(out, &mut len, chunk as u32)
-                || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
-                || !push_word(out, &mut len, launch)
-            {
-                return None;
-            }
-            cur = cur.wrapping_add(chunk);
-            rem_tail -= chunk;
-        }
+    // With 16-byte remap elements, a single `LAUNCH_DMA` covers up to 512 MiB
+    // (`0x0200_0000 * 16`), matching full 128-bit memory sector beats.
+    const MAX_CHUNK_16B: u64 = 0x2000_0000;
+    let launch = (launch_mid, launch_last);
+    if !push_memset_aligned(
+        out,
+        &mut len,
+        &mut cur,
+        aligned_bytes,
+        REMAP_COMPONENTS_16B,
+        16,
+        MAX_CHUNK_16B,
+        launch,
+        tail_bytes == 0,
+    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
+    {
+        return None;
     }
 
     if !push_semaphore_release(out, &mut len, sem_va, seq) {
@@ -324,88 +337,20 @@ pub fn encode_memset_zero_push(
     }
 
     let mut cur = dst_phys;
-    let mut rem = aligned_bytes;
-    if rem > 0 {
-        if !push_word(
-            out,
-            &mut len,
-            method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3),
-        ) || !push_word(out, &mut len, 0)
-            || !push_word(out, &mut len, 0)
-            || !push_word(out, &mut len, REMAP_COMPONENTS_8B)
-        {
-            return None;
-        }
-        while rem > 0 {
-            let chunk = rem.min(MAX_CHUNK_BYTES);
-            let is_last = chunk == rem && tail_bytes == 0;
-            let elems = (chunk / 8) as u32;
-            let launch = if is_last {
-                LAUNCH_DMA_PHYS_MEMSET_FLUSH
-            } else {
-                LAUNCH_DMA_PHYS_MEMSET
-            };
-            if !push_word(
-                out,
-                &mut len,
-                method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
-            ) || !push_word(out, &mut len, ((cur >> 32) as u32) & 0x1_ffff)
-                || !push_word(out, &mut len, cur as u32)
-                || !push_word(
-                    out,
-                    &mut len,
-                    method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
-                )
-                || !push_word(out, &mut len, elems)
-                || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
-                || !push_word(out, &mut len, launch)
-            {
-                return None;
-            }
-            cur = cur.wrapping_add(chunk);
-            rem -= chunk;
-        }
-    }
-
-    let mut rem_tail = tail_bytes;
-    if rem_tail > 0 {
-        if !push_word(
-            out,
-            &mut len,
-            method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_B, 2),
-        ) || !push_word(out, &mut len, 0)
-            || !push_word(out, &mut len, REMAP_COMPONENTS_1B)
-        {
-            return None;
-        }
-        while rem_tail > 0 {
-            let chunk = rem_tail.min(MAX_CHUNK_BYTES);
-            let is_last = chunk == rem_tail;
-            let launch = if is_last {
-                LAUNCH_DMA_PHYS_MEMSET_FLUSH
-            } else {
-                LAUNCH_DMA_PHYS_MEMSET
-            };
-            if !push_word(
-                out,
-                &mut len,
-                method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
-            ) || !push_word(out, &mut len, ((cur >> 32) as u32) & 0x1_ffff)
-                || !push_word(out, &mut len, cur as u32)
-                || !push_word(
-                    out,
-                    &mut len,
-                    method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
-                )
-                || !push_word(out, &mut len, chunk as u32)
-                || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
-                || !push_word(out, &mut len, launch)
-            {
-                return None;
-            }
-            cur = cur.wrapping_add(chunk);
-            rem_tail -= chunk;
-        }
+    let launch = (LAUNCH_DMA_PHYS_MEMSET, LAUNCH_DMA_PHYS_MEMSET_FLUSH);
+    if !push_memset_aligned(
+        out,
+        &mut len,
+        &mut cur,
+        aligned_bytes,
+        REMAP_COMPONENTS_8B,
+        8,
+        MAX_CHUNK_BYTES,
+        launch,
+        tail_bytes == 0,
+    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
+    {
+        return None;
     }
 
     if !push_semaphore_release(out, &mut len, sem_va, seq) {

@@ -67,7 +67,7 @@ def main(argv=None):
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=90)
+            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
             out = p.stdout + p.stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
@@ -81,7 +81,7 @@ def main(argv=None):
 
     reports = R / "reports"
     reports.mkdir(exist_ok=True)
-    (reports / f"vm-adapter{suffix}-serial.log").write_text(out)
+    (reports / f"vm-adapter{suffix}-serial.log").write_text(out, encoding="utf-8")
     results = []
     for match in re.findall(r"NV_RS_VM_PASS ([^\r\n]*)", out):
         try:

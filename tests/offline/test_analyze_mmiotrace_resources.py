@@ -14,7 +14,7 @@ class RecordedResourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             resources = root / "resource"
-            resources.write_text("0x1000 0x1fff 0x0\n")
+            resources.write_text("0x1000 0x1fff 0x200\n")
             trace = root / "trace"
             trace.write_text(
                 "MARK 1.0 start\n"
@@ -41,7 +41,7 @@ class RecordedResourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             resources = root / "resource"
-            resources.write_text("0x1000 0x1fff 0x0\n")
+            resources.write_text("0x1000 0x1fff 0x200\n")
             trace = root / "trace"
             trace.write_text(
                 "MARK 1.0 synthetic-phase\n"

@@ -351,17 +351,10 @@ fn clk_9063(params: &mut [u8]) -> NvStatus {
 }
 
 /// `0x2080a027` (`_nv058535rm`): `u32@8 > 0x20 || u32@0x20c > 0x20` -> `INVALID_ARGUMENT`,
-/// else `NOT_SUPPORTED`.
+/// else `NOT_SUPPORTED`; the same checks as `0x2080a09f` (`_nv058418rm`).
 #[inline(never)]
 fn perf_check_counts_a027(params: &mut [u8]) -> NvStatus {
-    if params.len() < 0x210 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 8) > 0x20 || get_u32(params, 0x20c) > 0x20 {
-        status::INVALID_ARGUMENT
-    } else {
-        status::NOT_SUPPORTED
-    }
+    super::ctrl_ext2::perf_check_counts_a09f(params)
 }
 
 /// `0x2080a06b` (`_nv058419rm`): validates counts `u32@4 <= 16`, `u32@8 <= 32`, `u32@12 <= 32`

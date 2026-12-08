@@ -118,21 +118,20 @@ impl<'a> Encoder<'a> {
 
     /// `nvkvSetSeq64_1U..4U` (`NVKV_SET_SEQ64_*`): one word per value, consecutive keys.
     pub fn seq64(&mut self, index: u64, key: u64, values: &[u64]) {
-        let n = values.len() as u64;
-        if self.room(1 + n) {
-            self.put(self.index, instruction(OPCODE_SEQ64, index, key, n));
-            for (i, &v) in values.iter().enumerate() {
-                self.put(self.index + 1 + i as u64, v);
-            }
-        }
-        self.index += 1 + n;
+        self.list64(OPCODE_SEQ64, index, key, values);
     }
 
     /// `nvkvSetArray64` (`NVKV_SET_ARRAY64`)
     pub fn array64(&mut self, index: u64, key: u64, values: &[u64]) {
+        self.list64(OPCODE_ARRAY64, index, key, values);
+    }
+
+    /// An instruction with `opcode` and `values.len()` 64-bit words after it (`seq64`, `array64`); counted
+    /// even when the buffer has no room for it.
+    fn list64(&mut self, opcode: u64, index: u64, key: u64, values: &[u64]) {
         let n = values.len() as u64;
         if self.room(1 + n) {
-            self.put(self.index, instruction(OPCODE_ARRAY64, index, key, n));
+            self.put(self.index, instruction(opcode, index, key, n));
             for (i, &v) in values.iter().enumerate() {
                 self.put(self.index + 1 + i as u64, v);
             }

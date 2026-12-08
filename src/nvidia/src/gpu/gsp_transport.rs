@@ -159,6 +159,121 @@ pub fn send_rpc(
     payload: &[u8],
     gfid: u32,
 ) -> Result<u32, NvStatus> {
+    send_packed(
+        io,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        pack_message,
+    )
+}
+
+/// Polls `NV_PGSP_MSGQ_HEAD(queue_id)`, reads and verifies the next incoming message from
+/// `msgq_ring` into `scratch`, advances `NV_PGSP_MSGQ_TAIL(queue_id)`, and returns
+/// `Some((seq_num, RpcHeader, payload_len))` where the payload resides in
+/// `scratch[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES .. MSG_ELEM_HEADER_BYTES + rpc.length]`.
+pub fn recv_rpc(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
+    recv_framed(
+        io,
+        indices,
+        queue_id,
+        msgq_ring,
+        scratch,
+        // `elem_count` at +0x28 of the first page
+        |first| {
+            Ok(u32::from_le_bytes([
+                first[0x28],
+                first[0x29],
+                first[0x2a],
+                first[0x2b],
+            ]))
+        },
+        |frame| unpack_message(frame).map(|(seq, rpc, payload)| (seq, rpc, payload.len())),
+    )
+}
+
+/// 620.70.06 MCTP+NVDM outbound RPC send (`GspMsgQueueSendCommand` with `NVDM_TYPE_RM_RPC = 0x25`).
+#[allow(clippy::too_many_arguments)]
+pub fn send_rpc_620(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+) -> Result<u32, NvStatus> {
+    send_packed(
+        io,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        |scratch, _seq, rpc, payload| {
+            pack_message_620(scratch, NVDM_TYPE_RM_RPC, rpc, payload, false, None)
+        },
+    )
+}
+
+/// 620.70.06 MCTP+NVDM inbound RPC receive (`GspMsgQueueReceiveStatus`).
+///
+/// Payload resides in `scratch[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES .. MSG_ELEM_HDR_620_NO_ENC + rpc.length]`.
+pub fn recv_rpc_620(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+) -> Result<Option<(u8, RpcHeader, usize)>, NvStatus> {
+    recv_framed(
+        io,
+        indices,
+        queue_id,
+        msgq_ring,
+        scratch,
+        |first| {
+            // 620.70.06: `mctpPayloadSize` at +0x04 determines element count.
+            let mctp_size = u32::from_le_bytes([first[4], first[5], first[6], first[7]]) as usize;
+            if mctp_size < MSG_ELEM_HDR_620_NO_ENC {
+                return Err(NvStatus(0x2f));
+            }
+            Ok(mctp_size.div_ceil(MSG_PAGE_BYTES) as u32)
+        },
+        |frame| {
+            unpack_message_620(frame, false)
+                .map(|(nvdm_type, rpc, payload)| (nvdm_type, rpc, payload.len()))
+        },
+    )
+}
+
+/// The command-queue side of [`send_rpc`] and [`send_rpc_620`], which differ only in the message format: `pack(scratch,
+/// seq, rpc, payload)` writes the whole message and returns its length and page count.
+#[allow(clippy::too_many_arguments)]
+fn send_packed<E>(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+    pack: impl FnOnce(&mut [u8], u32, &RpcHeader, &[u8]) -> Result<(usize, u32), E>,
+) -> Result<u32, NvStatus> {
     let head_reg = cmdq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_CMDQ_TAIL_0 + queue_id * 8;
     let cmdq_tail = io.read32(tail_reg)?;
@@ -168,7 +283,7 @@ pub fn send_rpc(
     let seq = indices.next_seq;
     let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
     let (total_len, elem_count) =
-        pack_message(scratch, seq, &rpc, payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        pack(scratch, seq, &rpc, payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     if indices.tx_free_pages(cmdq_tail) < elem_count {
         return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
     }
@@ -191,17 +306,18 @@ pub fn send_rpc(
     Ok(seq)
 }
 
-/// Polls `NV_PGSP_MSGQ_HEAD(queue_id)`, reads and verifies the next incoming message from
-/// `msgq_ring` into `scratch`, advances `NV_PGSP_MSGQ_TAIL(queue_id)`, and returns
-/// `Some((seq_num, RpcHeader, payload_len))` where the payload resides in
-/// `scratch[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES .. MSG_ELEM_HEADER_BYTES + rpc.length]`.
-pub fn recv_rpc(
+/// The message-queue side of [`recv_rpc`] and [`recv_rpc_620`], which differ only in the message format:
+/// `elem_count(first_page)` gives the message's page count (or its own error), `unpack(frame)` decodes the whole
+/// message into its tag (sequence number or NVDM type), RPC header and payload length.
+fn recv_framed<T, E>(
     io: &mut impl RegisterIo,
     indices: &mut RingIndices,
     queue_id: u32,
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
-) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
+    elem_count: impl FnOnce(&[u8]) -> Result<u32, NvStatus>,
+    unpack: impl FnOnce(&[u8]) -> Result<(T, RpcHeader, usize), E>,
+) -> Result<Option<(T, RpcHeader, usize)>, NvStatus> {
     let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_MSGQ_TAIL_0 + queue_id * 8;
     let msgq_head = io.read32(head_reg)?;
@@ -215,11 +331,10 @@ pub fn recv_rpc(
     // The producer index is visible before the payload in this protocol. Pull
     // the device-written pages into the CPU ring before decoding them.
     io.refresh_msgq(msgq_ring)?;
-    // Read first page to inspect `elem_count` at +0x28.
+    // Read the first page to find the message's page count.
     read_ring_pages(msgq_ring, indices.ring_pages, indices.rx_tail, 1, scratch)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let elem_count =
-        u32::from_le_bytes([scratch[0x28], scratch[0x29], scratch[0x2a], scratch[0x2b]]);
+    let elem_count = elem_count(scratch)?;
     if elem_count == 0 || elem_count > pending {
         return Err(NvStatus(0x2f));
     }
@@ -234,117 +349,14 @@ pub fn recv_rpc(
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     }
     let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
-    let (seq, rpc, payload) =
-        unpack_message(&scratch[..frame_bytes]).map_err(|_| NvStatus(0x2f))?;
-    let payload_len = payload.len();
+    let (tag, rpc, payload_len) = unpack(&scratch[..frame_bytes]).map_err(|_| NvStatus(0x2f))?;
     let new_tail = (indices.rx_tail + elem_count) % indices.ring_pages;
     io.write32(tail_reg, new_tail)?;
     indices.rx_tail = new_tail;
     if let Some(next_phase) = indices.phase.advance(rpc.function) {
         indices.phase = next_phase;
     }
-    Ok(Some((seq, rpc, payload_len)))
-}
-
-/// 620.70.06 MCTP+NVDM outbound RPC send (`GspMsgQueueSendCommand` with `NVDM_TYPE_RM_RPC = 0x25`).
-#[allow(clippy::too_many_arguments)]
-pub fn send_rpc_620(
-    io: &mut impl RegisterIo,
-    indices: &mut RingIndices,
-    queue_id: u32,
-    cmdq_ring: &mut [u8],
-    scratch: &mut [u8],
-    function: u32,
-    payload: &[u8],
-    gfid: u32,
-) -> Result<u32, NvStatus> {
-    let head_reg = cmdq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let tail_reg = NV_PGSP_CMDQ_TAIL_0 + queue_id * 8;
-    let cmdq_tail = io.read32(tail_reg)?;
-    if cmdq_tail == u32::MAX {
-        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-    }
-    let seq = indices.next_seq;
-    let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
-    let (total_len, elem_count) =
-        pack_message_620(scratch, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    if indices.tx_free_pages(cmdq_tail) < elem_count {
-        return Err(NvStatus(0x1a));
-    }
-    let new_head = write_ring_pages(
-        cmdq_ring,
-        indices.ring_pages,
-        indices.tx_head,
-        &scratch[..total_len],
-    )
-    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    // The device must see the new command pages before the producer index
-    // publishes them. A host without a DMA backing keeps the no-op default.
-    io.publish_cmdq(cmdq_ring)?;
-    io.write32(head_reg, new_head)?;
-    indices.tx_head = new_head;
-    indices.next_seq = seq.wrapping_add(1);
-    if let Some(next_phase) = indices.phase.advance(function) {
-        indices.phase = next_phase;
-    }
-    Ok(seq)
-}
-
-/// 620.70.06 MCTP+NVDM inbound RPC receive (`GspMsgQueueReceiveStatus`).
-///
-/// Payload resides in `scratch[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES .. MSG_ELEM_HDR_620_NO_ENC + rpc.length]`.
-pub fn recv_rpc_620(
-    io: &mut impl RegisterIo,
-    indices: &mut RingIndices,
-    queue_id: u32,
-    msgq_ring: &mut [u8],
-    scratch: &mut [u8],
-) -> Result<Option<(u8, RpcHeader, usize)>, NvStatus> {
-    let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let tail_reg = NV_PGSP_MSGQ_TAIL_0 + queue_id * 8;
-    let msgq_head = io.read32(head_reg)?;
-    if msgq_head == u32::MAX {
-        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-    }
-    let pending = indices.rx_pending_pages(msgq_head);
-    if pending == 0 {
-        return Ok(None);
-    }
-    // Same producer/consumer rule as the R580 receive path.
-    io.refresh_msgq(msgq_ring)?;
-    read_ring_pages(msgq_ring, indices.ring_pages, indices.rx_tail, 1, scratch)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    // 620.70.06: `mctpPayloadSize` at +0x04 determines element count.
-    let mctp_size = u32::from_le_bytes([scratch[4], scratch[5], scratch[6], scratch[7]]) as usize;
-    if mctp_size < MSG_ELEM_HDR_620_NO_ENC {
-        return Err(NvStatus(0x2f));
-    }
-    let elem_count = mctp_size.div_ceil(MSG_PAGE_BYTES) as u32;
-    if elem_count == 0 || elem_count > pending {
-        return Err(NvStatus(0x2f));
-    }
-    if elem_count > 1 {
-        read_ring_pages(
-            msgq_ring,
-            indices.ring_pages,
-            indices.rx_tail,
-            elem_count,
-            scratch,
-        )
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    }
-    let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
-    let (nvdm_type, rpc, payload) =
-        unpack_message_620(&scratch[..frame_bytes], false).map_err(|_| NvStatus(0x2f))?;
-    let payload_len = payload.len();
-    let new_tail = (indices.rx_tail + elem_count) % indices.ring_pages;
-    io.write32(tail_reg, new_tail)?;
-    indices.rx_tail = new_tail;
-    if let Some(next_phase) = indices.phase.advance(rpc.function) {
-        indices.phase = next_phase;
-    }
-    Ok(Some((nvdm_type, rpc, payload_len)))
+    Ok(Some((tag, rpc, payload_len)))
 }
 
 /// 620.70.06 fragmented RPC send using `CONTINUATION_RECORD` (`0x47`) over MCTP+NVDM.
@@ -360,24 +372,18 @@ pub fn send_rpc_fragmented_620(
     gfid: u32,
     max_rpc_bytes: usize,
 ) -> Result<(u32, u32), NvStatus> {
-    let start_seq = indices.next_seq;
-    let mut splitter = ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let mut packets = 0u32;
-    while let Some((hdr, chunk)) = splitter.next_chunk() {
-        let _ = send_rpc_620(
-            io,
-            indices,
-            queue_id,
-            cmdq_ring,
-            scratch,
-            hdr.function,
-            chunk,
-            gfid,
-        )?;
-        packets += 1;
-    }
-    Ok((start_seq, packets))
+    send_fragments(
+        send_rpc_620,
+        io,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        max_rpc_bytes,
+    )
 }
 
 /// Sends an arbitrarily large RPC payload by automatically fragmenting across a primary packet
@@ -396,12 +402,50 @@ pub fn send_rpc_fragmented(
     gfid: u32,
     max_rpc_bytes: usize,
 ) -> Result<(u32, u32), NvStatus> {
+    send_fragments(
+        send_rpc,
+        io,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        max_rpc_bytes,
+    )
+}
+
+/// The fragment loop of [`send_rpc_fragmented`] and [`send_rpc_fragmented_620`]: the primary packet and the
+/// `CONTINUATION_RECORD` (`0x47`) packets of `payload`, each sent with `send` (the release's single-RPC send).
+#[allow(clippy::too_many_arguments)]
+fn send_fragments<I: RegisterIo>(
+    send: impl Fn(
+        &mut I,
+        &mut RingIndices,
+        u32,
+        &mut [u8],
+        &mut [u8],
+        u32,
+        &[u8],
+        u32,
+    ) -> Result<u32, NvStatus>,
+    io: &mut I,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+    max_rpc_bytes: usize,
+) -> Result<(u32, u32), NvStatus> {
     let start_seq = indices.next_seq;
     let mut splitter = ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     let mut packets = 0u32;
     while let Some((hdr, chunk)) = splitter.next_chunk() {
-        let _ = send_rpc(
+        let _ = send(
             io,
             indices,
             queue_id,

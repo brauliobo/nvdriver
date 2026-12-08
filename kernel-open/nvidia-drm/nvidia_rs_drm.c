@@ -3389,6 +3389,35 @@ static void __exit nv_rs_drm_exit(void)
 	nv_rs_drm_exiting = true;
 	mutex_unlock(&nv_rs_drm_reg_lock);
 
+	/*
+	 * Turn every head off while the KMS vblank callback is still connected.
+	 * drm_atomic_helper_shutdown() (and the fbdev framebuffer removal done by
+	 * drm_dev_unplug()) wait for vblank/flip_done on active CRTCs; once
+	 * set_drm_callbacks(NULL) runs, nv_rs_drm_cb_vblank() is no longer called,
+	 * the vblank counter freezes and every active CRTC costs a
+	 * drm_atomic_helper_wait_for_vblanks WARN plus a 10 s flip_done timeout.
+	 * Take DRM device references under the list lock and shut down without it:
+	 * nv_rs_drm_cb_vblank() needs nv_rs_drm_list_lock to deliver the vblanks
+	 * the shutdown commit is waiting for.
+	 */
+	if (modeset) {
+		struct drm_device *devs[NV_RS_KMS_MAX_GPUS];
+		unsigned int n = 0, i;
+
+		mutex_lock(&nv_rs_drm_list_lock);
+		list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
+			if (nv_dev->dev && n < ARRAY_SIZE(devs)) {
+				drm_dev_get(nv_dev->dev);
+				devs[n++] = nv_dev->dev;
+			}
+		}
+		mutex_unlock(&nv_rs_drm_list_lock);
+		for (i = 0; i < n; i++) {
+			drm_atomic_helper_shutdown(devs[i]);
+			drm_dev_put(devs[i]);
+		}
+	}
+
 	nv_kms.set_drm_callbacks(NULL);
 
 	mutex_lock(&nv_rs_drm_reg_lock);
