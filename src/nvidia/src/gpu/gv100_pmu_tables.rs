@@ -811,9 +811,17 @@ struct PwrDevices {
     hs: usize,
     es: usize,
     n: usize,
+    rel_es: usize,
+    rel_n: usize,
     mask: u32,
+    phys_mask: u32,
     smask: u32,
     top: u16,
+    has_rel_table: bool,
+    /// True when the sub-group entries are safe to emit (always true when backed by a
+    /// VBIOS `PWR_CHRELATIONSHIP` table; for synthetic tables without one, true only
+    /// when type-2 `(a, b)` input pairs do not collide).
+    subgroup_safe: bool,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -823,49 +831,171 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if es < 16 || n > 32 {
+    if hs < 4 || es < 16 || n > 32 {
         return None;
     }
-    let (mut mask, mut smask, mut top, mut derived) = (0u32, 0u32, 0u16, 0u32);
+    let (rel_es, rel_n) = if hs >= 6 {
+        (usize::from(vb.b(t + 4)?), usize::from(vb.b(t + 5)?))
+    } else {
+        (0, 0)
+    };
+    if rel_n > 32 {
+        return None;
+    }
+
+    let (mut mask, mut phys_mask) = (0u32, 0u32);
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
         match vb.b(v)? {
-            0x01 => mask |= 1 << i,
+            0x01 => {
+                mask |= 1 << i;
+                phys_mask |= 1 << i;
+            }
             0x02 => {
                 mask |= 1 << i;
-                derived += 1;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
                 }
-                smask |= 1 << a | 1 << b;
-                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
             }
             _ => {}
         }
         i += 1;
     }
-    // [O] The sub-group layout (one entry per input index) was matched on a board with a
-    // single type-2 device. A table with several (one PCIe board in #136 has four, sharing
-    // inputs) has no stock reference, and the PMU halted on it, so refuse it: no power
-    // reading rather than a PMU fault.
-    if derived > 1 {
-        return None;
+
+    // Power Topology Table 2.0 (`6b` header + `n` channels + `rel_n` `2b1d` relationships).
+    // When `rel_es >= 6 && rel_n > 0`, the sub-group at `0x30 + 32*0x150` is populated
+    // directly from the VBIOS PWR_CHRELATIONSHIP entries (`type`, `chIdx`, `weight`).
+    let (mut smask, mut top) = (0u32, 0u16);
+    let has_rel_table = rel_es >= 6 && rel_n > 0;
+    let mut subgroup_safe = true;
+    if has_rel_table {
+        let rel_base = t + hs + n * es;
+        let mut j = 0;
+        while j < rel_n {
+            let r = rel_base + j * rel_es;
+            let ty = vb.b(r)?;
+            // Bounds-check the full 6-byte `2b1d` entry here so `pwr_device_status_shape`
+            // and `pwr_device` agree on truncated ROMs.
+            let ch = vb.b(r + 1)?;
+            let _weight = vb.u32(r + 2)?;
+            match ty {
+                0 => {}
+                1 => {
+                    if ch >= 32 {
+                        return None;
+                    }
+                    smask |= 1 << j;
+                    top = (j as u16) + 1;
+                }
+                _ => return None,
+            }
+            j += 1;
+        }
+    } else {
+        // Fallback for synthetic VBIOS tables without a trailing relationship section:
+        // derive sub-group indices from type-2 `(first, last)` pairs only when disjoint.
+        // If two type-2 devices share an input, skip emitting colliding sub-group entries.
+        let mut claimed = [false; 32];
+        let mut i = 0;
+        while i < n {
+            let v = t + hs + i * es;
+            if vb.b(v)? == 0x02 {
+                let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
+                if claimed[a as usize] || claimed[b as usize] {
+                    subgroup_safe = false;
+                }
+                claimed[a as usize] = true;
+                claimed[b as usize] = true;
+                smask |= 1 << a | 1 << b;
+                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
+            }
+            i += 1;
+        }
+        if !subgroup_safe {
+            smask = 0;
+            top = 0;
+        }
     }
+
     Some(PwrDevices {
         t,
         hs,
         es,
         n,
+        rel_es,
+        rel_n,
         mask,
+        phys_mask,
         smask,
         top,
+        has_rel_table,
+        subgroup_safe,
     })
 }
 
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
+
+    // Build direct relationship channel indices for computing transitive `dependentChMask`
+    // (`+0x20`) of type-2 (SUMMATION) channels, matching stock 580.178.04 capture.
+    let mut rel_ch = [0xffu8; 32];
+    if d.has_rel_table {
+        let rel_base = d.t + d.hs + d.n * d.es;
+        let mut j = 0;
+        while j < d.rel_n {
+            let r = rel_base + j * d.rel_es;
+            if vb.b(r)? != 0 {
+                rel_ch[j] = vb.b(r + 1)?;
+            }
+            j += 1;
+        }
+    }
+    let mut dep_mask = [0u32; 32];
+    if d.has_rel_table {
+        let mut i = 0;
+        while i < d.n {
+            let v = d.t + d.hs + i * d.es;
+            if vb.b(v)? == 0x02 {
+                let (first, last) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
+                let mut j = first;
+                while j <= last && j < d.rel_n {
+                    if rel_ch[j] < 32 {
+                        dep_mask[i] |= 1u32 << rel_ch[j];
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        // Transitive closure until fixed point (bounded by channel count `d.n`).
+        let mut pass = 0;
+        while pass < d.n {
+            let mut changed = false;
+            let mut i = 0;
+            while i < d.n {
+                let mut m = dep_mask[i];
+                let mut c = 0;
+                while c < d.n {
+                    if (m & (1u32 << c)) != 0 {
+                        m |= dep_mask[c];
+                    }
+                    c += 1;
+                }
+                if m != dep_mask[i] {
+                    dep_mask[i] = m;
+                    changed = true;
+                }
+                i += 1;
+            }
+            if !changed {
+                break;
+            }
+            pass += 1;
+        }
+    }
+
     let mut i = 0;
     while i < d.n {
         let v = d.t + d.hs + i * d.es;
@@ -875,46 +1005,66 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
             o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // [O] FXP4.12 1.0, source unknown
-            o.u32(e + 0x1c, u32::from(vb.b(v + 10)?))?;
+            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
-                o.u32(e + 0x20, 3)?; // [O] unexplained
+                let dm = if d.has_rel_table { dep_mask[i] } else { 3 };
+                o.u32(e + 0x20, dm)?;
             }
         }
         i += 1;
     }
+
     o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
-    // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
-    // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
+    // Header extras verified against stock 580.178.04 super-surface captures (`0x203b0`):
+    // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
+    // +0x18 = physicalChannelMask (type-1 channels: 0x03 SXM2, 0x833c PCIe),
+    // +0x1c = low-8 channel mask (`d.mask & 0xff`: 0x83 SXM2, 0xff PCIe), +0x20..+0x24 = 5x 0xff.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
-    o.u32(0x18, d.mask.count_ones())?;
-    o.u32(0x1c, d.mask)?;
+    o.u32(0x18, d.phys_mask)?;
+    o.u32(0x1c, d.mask & 0xff)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
         k += 1;
     }
-    // Sub-group after the 32 device slots: the inputs of each type-2 (derived) device,
-    // bytes 14 / 15 weighted -1.0 / +1.0 (FXP4.12). [O] one card; [D] PMU firmware
-    // 0x17a0f halts when this header's type byte does not match.
+
+    // Sub-group after the 32 channel slots (`0x30 + 32*0x150 = 0x2a30`, surface `0x22de0`):
+    // PWR_CHRELATIONSHIP table. Stock 580.178.04 populates it from the VBIOS relationship
+    // entries (`2b1d`: u8 type, u8 chIdx, i32 weight FXP4.12); PMU firmware 0x17a0f/0x17b3a
+    // halts if this header (`01 ff ff 00`) is missing.
     let sub = 0x30 + 32 * 0x150;
-    let mut i = 0;
-    while i < d.n {
-        let v = d.t + d.hs + i * d.es;
-        if vb.b(v)? == 0x02 {
-            let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
-            o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
-            o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
-            o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+    if d.has_rel_table {
+        let rel_base = d.t + d.hs + d.n * d.es;
+        let mut j = 0;
+        while j < d.rel_n {
+            let r = rel_base + j * d.rel_es;
+            if vb.b(r)? == 1 {
+                let ch = u32::from(vb.b(r + 1)?);
+                let weight = vb.u32(r + 2)?;
+                o.u32(sub + 0x10 + j * 0x40 + 4, ch)?;
+                o.u32(sub + 0x10 + j * 0x40 + 8, weight)?;
+            }
+            j += 1;
         }
-        i += 1;
+    } else if d.subgroup_safe {
+        let mut i = 0;
+        while i < d.n {
+            let v = d.t + d.hs + i * d.es;
+            if vb.b(v)? == 0x02 {
+                let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
+                o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
+                o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
+                o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+            }
+            i += 1;
+        }
     }
     o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub + 4, d.top)?; // [O] count = highest index + 1
+    o.u16(sub + 4, d.top)?;
     o.u32(sub + 8, d.smask)
 }
 

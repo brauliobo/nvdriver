@@ -200,8 +200,8 @@ if [ "${BOOT_MNT}" = "/boot" ]; then
 else
     BOOT_PREFIX="/boot"
 fi
-BASE_CMDLINE="$(grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub | head -n 1 | sed -E 's/^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$/\1/')"
-EXTRA_CMDLINE="$(grep -E '^GRUB_CMDLINE_LINUX=' /etc/default/grub | head -n 1 | sed -E 's/^GRUB_CMDLINE_LINUX="(.*)"$/\1/')"
+BASE_CMDLINE="$(sed -nE '/^GRUB_CMDLINE_LINUX_DEFAULT=/{ s/^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$/\1/; p; q; }' /etc/default/grub)"
+EXTRA_CMDLINE="$(sed -nE '/^GRUB_CMDLINE_LINUX=/{ s/^GRUB_CMDLINE_LINUX="(.*)"$/\1/; p; q; }' /etc/default/grub)"
 
 cat > /etc/grub.d/42_nvidia_rs <<EOF
 #!/bin/sh

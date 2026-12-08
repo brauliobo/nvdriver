@@ -766,3 +766,28 @@ fn gss_legacy_controls_are_not_sized_by_an_exported_row_under_615() {
     assert_eq!(gss, ControlPlan::Copy(7));
     assert_eq!(ordinary, ControlPlan::Done(status::INVALID_ARGUMENT));
 }
+
+#[test]
+fn global_control_index_preserves_first_match_and_misses() {
+    use super::control_lookup::first_by_id;
+    use super::control_table::METHODS;
+    for method in &METHODS {
+        let expected = METHODS.iter().find(|entry| entry.id == method.id);
+        assert!(core::ptr::eq(
+            first_by_id(method.id).unwrap(),
+            expected.unwrap()
+        ));
+        for neighbor in [method.id.wrapping_sub(1), method.id.wrapping_add(1)] {
+            assert_eq!(
+                first_by_id(neighbor),
+                METHODS.iter().find(|entry| entry.id == neighbor)
+            );
+        }
+    }
+    for command in [0, 1, u32::MAX] {
+        assert_eq!(
+            first_by_id(command),
+            METHODS.iter().find(|entry| entry.id == command)
+        );
+    }
+}

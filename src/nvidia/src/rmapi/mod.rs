@@ -18,6 +18,7 @@ pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+mod control_lookup;
 pub mod control_table;
 pub mod ctrl_ext;
 pub mod ctrl_ext10;

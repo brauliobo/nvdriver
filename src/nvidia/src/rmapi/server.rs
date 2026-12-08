@@ -216,6 +216,7 @@ struct Client {
 
 #[derive(Clone, Copy)]
 struct Resource {
+    instance_id: u64,
     client: u32,
     handle: u32,
     parent: u32,
@@ -239,6 +240,7 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     res_index: HandleIndex<A>,
     /// RsServer `clientCurrentHandleIndex`.
     client_index: u32,
+    next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
 }
@@ -535,7 +537,13 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
             return Some(method);
         }
     }
-    if let Some(method) = t.methods.iter().find(|method| method.id == cmd) {
+    // The compile-time index is bound to the exact R580 method table. GMC
+    // uses the active versioned profile; keep its own table and precedence.
+    let global = match abi {
+        abi::Abi::R580 => crate::rmapi::control_lookup::first_by_id(cmd),
+        abi::Abi::Gmc => t.methods.iter().find(|method| method.id == cmd),
+    };
+    if let Some(method) = global {
         return Some(method);
     }
     if let Some(method) = t.extra.iter().find(|method| method.id == cmd) {
@@ -614,6 +622,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             resources: Slab::new(),
             res_index: HandleIndex::new(),
             client_index: 0,
+            next_instance_id: 1,
             order: DynVec::new(),
         }
     }
@@ -725,6 +734,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .and_then(|slot| self.resources[slot])
             .map(|resource| resource.object())
     }
+    pub fn resource_instance_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let resource = self.resources[self.resource_slot(client, handle)?]?;
+        (!resource.invalidated).then_some(resource.instance_id)
+    }
+
     /// The share policies recorded for a client by 0xd04.
     pub fn share_list(&self, client: u32) -> Option<&ShareList> {
         let slot = self.client_slot(client)?;
@@ -795,6 +809,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
+            instance_id: 0,
             client: dst_client,
             handle,
             parent: dst_parent,
@@ -844,6 +859,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let res = Resource {
+            instance_id: 0,
             client: dst_client,
             handle,
             parent: dst_parent,
@@ -965,6 +981,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
+            instance_id: 0,
             client: dst_client,
             handle,
             parent: dst_parent,
@@ -980,7 +997,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         Ok(dup.object())
     }
 
-    fn insert_resource_at(&mut self, slot: usize, res: Resource) {
+    fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
+        res.instance_id = self.next_instance_id;
+        self.next_instance_id += 1;
         self.resources[slot] = Some(res);
         self.res_index.insert(res.client, res.handle, slot);
         self.inc_parent_children(res.client, res.parent);
@@ -1259,6 +1278,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         let resource = Resource {
+            instance_id: 0,
             client: request.root,
             handle,
             parent: parent.map_or(request.root, |parent| parent.handle),
@@ -1361,6 +1381,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 self.insert_resource_at(
                     child_slot,
                     Resource {
+                        instance_id: 0,
                         client: request.root,
                         handle: *handle,
                         parent: *parent,
@@ -1422,6 +1443,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.insert_resource_at(
             slot,
             Resource {
+                instance_id: 0,
                 client: root,
                 handle,
                 parent: parent_obj.handle,

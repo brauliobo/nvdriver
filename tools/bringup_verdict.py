@@ -57,7 +57,8 @@ def failures(level, acr, pmu, regions_cleared_after_unload):
     acr = acr or {}
     pmu = pmu or {}
     result = outcome(acr, ACR_COMPLETED)
-    if result != "completed":
+    acr_completed = result == "completed"
+    if not acr_completed:
         found.append(f"LEVEL 8 (ACR load and unload) DID NOT COMPLETE: {result}")
     if "unload_failed_or_regions_still_set" in acr:
         found.append("LEVEL 8: ALARM NOTE 414300ff (unload failed, SEC2 not confirmed stopped, "
@@ -65,16 +66,17 @@ def failures(level, acr, pmu, regions_cleared_after_unload):
     reached_gate = "region_set_at_entry" in acr
     wrote = reached_gate and any(name in acr for name in (
         "load_status", "unload_status", "pci_command_with_bus_mastering"))
-    if reached_gate:
+    # A truncated log can retain a completion note after losing earlier markers.
+    if acr_completed or reached_gate:
         for name, meaning in (("region_set_at_end", "at the end of the level's cleanup"),
                               ("region_set_after_restore", "after the final restore")):
             if acr.get(name) != "00000000":
                 found.append(f"LEVEL 8: REGIONS NOT CONFIRMED CLEAR {meaning.upper()} "
                              f"({name} is {acr.get(name)})")
-        if "load_status" in acr and regions_cleared_after_unload is not True:
+        if (acr_completed or "load_status" in acr) and regions_cleared_after_unload is not True:
             found.append("LEVEL 8: A LOAD WAS NOT FOLLOWED BY AN UNLOAD THAT LEFT THE REGIONS "
                          "CLEAR")
-    if wrote and acr.get("cleanup_bits") != ACR_CLEANUP:
+    if (acr_completed or wrote) and acr.get("cleanup_bits") != ACR_CLEANUP:
         found.append(f"LEVEL 8: CLEANUP INCOMPLETE (cleanup_bits {acr.get('cleanup_bits')}, "
                      f"expected {ACR_CLEANUP})")
     for name in ("load_unsupported_branch", "unload_unsupported_branch"):
@@ -96,7 +98,7 @@ def failures(level, acr, pmu, regions_cleared_after_unload):
             found.append(f"LEVEL 9 (PMU, SEC2, FECS and GPCCS start) DID NOT COMPLETE: {result}")
         started = any(name in pmu for name in ("pmu_load_status", "pmu_state_word",
                                                "instance_block_fill_status"))
-        if started and pmu.get("cleanup_bits") != PMU_CLEANUP:
+        if (result == "completed" or started) and pmu.get("cleanup_bits") != PMU_CLEANUP:
             found.append(f"LEVEL 9: CLEANUP INCOMPLETE (cleanup_bits {pmu.get('cleanup_bits')}, "
                          f"expected {PMU_CLEANUP})")
         if "system_memory_kept" in pmu:
@@ -222,6 +224,12 @@ def check():
         ("level 9 refused in prepare: the ACR level did not run either", 9,
          {"stage": "ffff0002"}, {"stage": "ffff0002", "refusal": "6"}, None, 2),
         ("level 9 notes missing", 9, good_acr, {}, True, 1),
+        ("level 8 completion note alone", 8, {"stage": "00080000"}, {}, None, 4),
+        ("level 9 completion note alone", 9, good_acr, {"stage": "00090000"}, True, 1),
+        ("level 8 gate and load markers missing", 8,
+         {key: value for key, value in good_acr.items()
+          if key not in ("region_set_at_entry", "load_status", "pci_command_with_bus_mastering")},
+         {}, None, 1),
         # F4: region set at entry, cleared, cleanup incomplete.
         ("unload only with incomplete cleanup", 8,
          {**good_acr, "stage": "00080001", "region_set_at_entry": "00000001",

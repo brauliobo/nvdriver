@@ -101,9 +101,9 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
 
         fake = mod._bind_cuda(FakeCuda())
         self.assertEqual(fake.cuMemAlloc_v2.argtypes[1], ctypes.c_size_t)
-        self.assertEqual(fake.cuMemcpyHtoD_v2.argtypes, [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t])
-        self.assertEqual(fake.cuMemcpyDtoH_v2.argtypes, [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t])
-        self.assertEqual(fake.cuMemFree_v2.argtypes, [ctypes.c_uint64])
+        self.assertEqual(tuple(fake.cuMemcpyHtoD_v2.argtypes), (ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t))
+        self.assertEqual(tuple(fake.cuMemcpyDtoH_v2.argtypes), (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t))
+        self.assertEqual(tuple(fake.cuMemFree_v2.argtypes), (ctypes.c_uint64,))
 
 
 if __name__ == "__main__":

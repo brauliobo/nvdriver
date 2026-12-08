@@ -66,6 +66,80 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 
 See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the full 3-way breakdown comparing stock `877.5 MHz` vs. unlocked `1107 MHz` HBM2 (`v100_hbm_ndiv=82`).
 
+### GGUF model loading
+
+`tools/llama_cpp_load.py` checks local GGUF metadata and shard numbering before launching
+the runtime. Supply free VRAM in MiB in visible device order. When weights exceed
+the total budget, the runtime fitter can choose the GPU split and expert placement.
+An explicit `--cpu-experts all` or `--cpu-experts N` uses manual placement and
+keeps all experts or the first N layers of experts in host memory. Manual GPU
+splits use the remaining budget on each device. File size estimates weight
+placement. The runtime also needs space for the KV cache and working buffers.
+
+```sh
+python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000
+```
+
+`--run` times startup and reports CUDA model buffers. Warmup is disabled, and omitting
+`--prompt-file` supplies a placeholder prompt and generates zero tokens.
+Use `--binary` with a local `llama-completion` built for the model and GPU. Compare
+`--load-mode mmap` and `--load-mode dio` with a runtime that supports those options.
+Interpret startup timings in light of the operating system's page cache. Use the
+repository hardware gate and approved guest workflow before running on the V100s.
+[llama.cpp completion options](https://github.com/ggml-org/llama.cpp/blob/master/tools/completion/README.md)
+
+Add `--prompt-file` to measure prompt processing and decoding separately. The JSON
+report includes the runtime's processed token count and tokens per second for both
+phases. Tune `--threads` and `--threads-batch` independently when using CPU experts.
+`--batch-size`, `--ubatch-size`, and `--flash-attn` let you compare GPU settings.
+`--prompt-cache-dir` stores prompt state for repeat runs with the same model,
+runtime settings, and prompt. Use a directory you own with no other writers.
+Compare processed token counts when measuring a cache hit.
+
+```sh
+python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000 \
+  --run --prompt-file prompt.txt --tokens 128 --prompt-cache-dir target/prompt-cache
+```
+
+Step 5 Preview requires a compatible runtime for its specific checkpoint. The
+experimental GGUF release documents a CUDA fork and the tested architectures.
+V100 loading and speed remain unverified here. [StepFun deployment guide](https://github.com/stepfun-ai/Step-5-Preview) · [Experimental GGUF runtime](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
+
+### PyTorch training throughput
+
+`tools/pytorch_training_perf.py` compares gradient synchronization on every
+microbatch with synchronization at the end of each optimizer update. Both runs
+use the same effective batch. A four-microbatch update needs one synchronizing
+backward pass in the deferred mode. The benchmark reports tokens per second,
+wall time per update, and CUDA peak allocated memory when applicable. DDP uses
+gradient views into reduction buckets. Peak CUDA memory is measured after
+warmup and before report generation.
+
+```sh
+torchrun --standalone --nproc-per-node=2 tools/pytorch_training_perf.py --device cpu --accumulate 4
+```
+
+For an approved CUDA run, select `--device cuda` and use one process per GPU.
+`--fp16` enables CUDA autocast with gradient scaling, and `--fused-adamw` lets
+you measure the fused optimizer separately. The benchmark uses synthetic,
+device-resident batches. `train_update` accepts a sum-reduced loss. When
+training with masked labels across DDP ranks, pass the global valid-label count
+divided by world size as `loss_normalizer` on each rank. [PyTorch DDP guidance](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [PyTorch AMP examples](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
+
+### CUDA transfer and training diagnostics
+
+`python3 tools/perf_bench.py --queued-transfers` also measures pinned H2D and D2H
+copies queued on a private CUDA stream. Each timed batch waits for completion
+once. The benchmark checks the first and last words of each transfer outside
+the timed region. It releases the 512 MiB device-to-device destination buffer
+before allocating the 256 MiB pinned host buffer. [CUDA copy synchronization](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html)
+
+The native CUDA DDP harness stores loss samples on-device and reads the full
+history once per GPU. The worker barriers still order forward and backward work
+before the peer reductions. Use the repository's existing hardware gates for
+live diagnostics.
+
+
 ---
 
 ## GPU Support Matrix
@@ -146,7 +220,7 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
 ### Install & Module Options
-Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`).
+Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
 
 Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 

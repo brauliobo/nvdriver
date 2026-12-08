@@ -140,9 +140,27 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
 pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
     let mut generic = None;
-    for p in &PRODUCTS {
+    // Keep the original cheap early exact match for the first device group.
+    // Generic matches still fall through, since a later specific row wins.
+    if device == PRODUCTS[0].device {
+        for p in &PRODUCTS {
+            if p.device != device {
+                break;
+            }
+            if (p.subvendor.is_some() || p.subdevice.is_some())
+                && p.subvendor.is_none_or(|v| v == subvendor)
+                && p.subdevice.is_none_or(|v| v == subdevice)
+            {
+                return Some(p);
+            }
+        }
+    }
+    let index = &generated::PRODUCT_INDEX;
+    let first = index.partition_point(|&i| PRODUCTS[usize::from(i)].device < device);
+    for &i in &index[first..] {
+        let p = &PRODUCTS[usize::from(i)];
         if p.device != device {
-            continue;
+            break;
         }
         if p.subvendor.is_none() && p.subdevice.is_none() {
             generic = Some(p)
@@ -172,11 +190,20 @@ pub fn pci_admitted(
     if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
         return true;
     }
-    !LEGACY.iter().any(|r| {
-        r.device == device
-            && r.branch != 0
+    let index = &generated::LEGACY_INDEX;
+    let first = index.partition_point(|&i| LEGACY[usize::from(i)].device < device);
+    for &i in &index[first..] {
+        let r = &LEGACY[usize::from(i)];
+        if r.device != device {
+            break;
+        }
+        if r.branch != 0
             && (r.subdevice == 0 || (r.subdevice == subdevice && r.subvendor == subvendor))
-    })
+        {
+            return false;
+        }
+    }
+    true
 }
 pub fn soc_key(boot0: u32) -> u32 {
     let a = (boot0 >> 8) & 255;
@@ -333,6 +360,61 @@ pub const REMAINING_COVERAGE: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_indexes_preserve_all_original_admission_and_product_precedence() {
+        fn old_product(d: u16, v: u16, s: u16) -> Option<&'static Product> {
+            let mut generic = None;
+            for p in &PRODUCTS {
+                if p.device != d {
+                    continue;
+                }
+                if p.subvendor.is_none() && p.subdevice.is_none() {
+                    generic = Some(p);
+                } else if p.subvendor.is_none_or(|x| x == v) && p.subdevice.is_none_or(|x| x == s) {
+                    return Some(p);
+                }
+            }
+            generic.or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+        }
+        fn check(d: u16, v: u16, s: u16) {
+            match (product(d, v, s), old_product(d, v, s)) {
+                (Some(a), Some(b)) => {
+                    // The unlocked fallback is a const slice, so identical
+                    // promoted values need not have pointer identity across
+                    // call sites in debug builds. Compare every public field.
+                    assert_eq!(
+                        (a.device, a.subvendor, a.subdevice, a.name, a.route),
+                        (b.device, b.subvendor, b.subdevice, b.name, b.route),
+                        "device {d:#x}"
+                    );
+                    if PRODUCTS.iter().any(|p| core::ptr::eq(p, b)) {
+                        assert!(core::ptr::eq(a, b), "source row precedence {d:#x}");
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("product mismatch {d:#x}"),
+            }
+            let old = d > 0x1f
+                && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
+                    || !LEGACY.iter().any(|r| {
+                        r.device == d
+                            && r.branch != 0
+                            && (r.subdevice == 0 || (r.subdevice == s && r.subvendor == v))
+                    }));
+            assert_eq!(pci_admitted(3, 2, 0x10de, d, v, s), old);
+        }
+        for d in 0..=u16::MAX {
+            check(d, 0, 0);
+            check(d, 0xffff, 0xffff);
+        }
+        for p in &PRODUCTS {
+            check(p.device, p.subvendor.unwrap_or(0), p.subdevice.unwrap_or(0));
+        }
+        for r in &LEGACY {
+            check(r.device, r.subvendor, r.subdevice);
+        }
+    }
+
     #[test]
     fn matrix_specificity_and_scope() {
         assert_eq!(PRODUCTS.len(), 1129);

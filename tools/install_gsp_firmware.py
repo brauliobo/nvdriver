@@ -80,6 +80,8 @@ def plan_archive(source):
     check_privileged_source(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{manifest_path}: firmware manifest must be a JSON object")
     version = manifest.get("version", "")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version):
         raise ValueError("manifest has an invalid full driver version")
@@ -89,7 +91,9 @@ def plan_archive(source):
     if not isinstance(records, list):
         raise ValueError(f"{version}: invalid firmware inventory")
     images, licenses, seen, license_sources = [], [], set(), set()
-    for record in records:
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ValueError(f"{manifest_path}: firmware inventory entry {index} must be a JSON object")
         relative = PurePosixPath(record["path"])
         if not relative.parts:
             raise ValueError("empty archive path")

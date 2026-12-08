@@ -15,8 +15,11 @@ use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::pid_info as pi;
 use nv_rs_core::rmapi::rusd;
+use nv_rs_core::rmapi::server::Server;
+use nv_rs_core::rmapi::slab::RmAlloc;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -47,8 +50,10 @@ unsafe extern "C" {
 }
 
 const CLASS_ROOT: u32 = 0;
+const ST_BUSY_RETRY: u32 = 0x03;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 const ST_INVALID_PARAM_STRUCT: u32 = 0x3a;
@@ -326,6 +331,9 @@ struct MemMapper {
     object: u32,
     h_device: u32,
     h_semsurf: u32,
+    semsurf_instance: u64,
+    notification: MemMapperNotification,
+    notification_pending: bool,
     max_queue_size: u32,
     /// Number of currently queued pending operations for this mapper.
     q_len: u32,
@@ -334,6 +342,22 @@ struct MemMapper {
     /// Pending FIFO queue head/tail (`0` = empty, else `pool_index + 1`).
     q_head: u16,
     q_tail: u16,
+}
+
+#[derive(Clone, Copy)]
+struct MemMapperNotification {
+    handle: u32,
+    instance: u64,
+    offset: u64,
+}
+
+impl MemMapper {
+    fn publish_failure(&mut self, write: impl FnOnce(MemMapperNotification, u32) -> u32) {
+        if self.notification_pending {
+            self.notification_pending =
+                write(self.notification, self.failed_status) == ST_BUSY_RETRY;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -348,6 +372,7 @@ struct MemMapperNode {
     virt_off: u64,
     phys_off: u64,
     size: u64,
+    instances: Option<[u64; 3]>,
 }
 
 const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
@@ -359,6 +384,13 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     object: 0,
     h_device: 0,
     h_semsurf: 0,
+    semsurf_instance: 0,
+    notification: MemMapperNotification {
+        handle: 0,
+        instance: 0,
+        offset: 0,
+    },
+    notification_pending: false,
     max_queue_size: 0,
     q_len: 0,
     failed_status: 0,
@@ -376,12 +408,12 @@ const EMPTY_MM_NODE: MemMapperNode = MemMapperNode {
     virt_off: 0,
     phys_off: 0,
     size: 0,
+    instances: None,
 };
 const MAX_MEM_MAPPERS: usize = 128;
 const MAX_MM_PENDING: usize = 4096;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [EMPTY_MM_NODE; MAX_MM_PENDING];
-static mut MM_PENDING_COUNT: u32 = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
@@ -389,11 +421,6 @@ fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
 
 fn mm_pool() -> &'static mut [MemMapperNode; MAX_MM_PENDING] {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL) }
-}
-
-#[inline]
-fn mm_pending_count() -> u32 {
-    unsafe { core::ptr::read(core::ptr::addr_of!(MM_PENDING_COUNT)) }
 }
 
 fn mm_push(idx: usize, node: MemMapperNode) -> bool {
@@ -418,11 +445,60 @@ fn mm_push(idx: usize, node: MemMapperNode) -> bool {
     }
     mm.q_tail = handle;
     mm.q_len = mm.q_len.saturating_add(1);
-    unsafe {
-        let p = core::ptr::addr_of_mut!(MM_PENDING_COUNT);
-        *p = (*p).saturating_add(1);
-    }
     true
+}
+
+fn mm_op_instances<const C: usize, const R: usize, A: RmAlloc>(
+    server: &Server<C, R, A>,
+    mm: MemMapper,
+    op: MemMapperNode,
+    resolved_phys: u32,
+) -> Option<[u64; 3]> {
+    let instance = |handle| server.resource_instance_id(mm.client, handle);
+    match op.op_type {
+        1 => Some([
+            instance(op.h_virt)?,
+            instance(op.h_phys)?,
+            instance(resolved_phys)?,
+        ]),
+        2 => Some([instance(op.h_virt)?, 0, 0]),
+        3 | 4 if instance(mm.h_semsurf) == Some(mm.semsurf_instance) => {
+            Some([mm.semsurf_instance, 0, 0])
+        }
+        _ => None,
+    }
+}
+
+fn mm_resolved_phys(node: &Node, mm: MemMapper, op: MemMapperNode) -> u32 {
+    if op.op_type == 1 {
+        return node.classes.resolve_memory_handle(mm.client, op.h_phys);
+    }
+    0
+}
+
+fn queue_mm_op(node: &Node, idx: usize, mm: MemMapper, mut op: MemMapperNode) -> Result<(), u32> {
+    let resolved_phys = mm_resolved_phys(node, mm, op);
+    op.instances =
+        Some(mm_op_instances(&node.server, mm, op, resolved_phys).ok_or(ST_INVALID_OBJECT_HANDLE)?);
+    if !mm_push(idx, op) {
+        return Err(ST_NO_MEMORY);
+    }
+    Ok(())
+}
+
+fn replay_mm_op<const C: usize, const R: usize, A: RmAlloc>(
+    server: &Server<C, R, A>,
+    mm: MemMapper,
+    op: MemMapperNode,
+    resolved_phys: u32,
+) -> Result<(), u32> {
+    let [first, second, third] = op.instances.ok_or(ST_INVALID_OBJECT_HANDLE)?;
+    let [live_first, live_second, live_third] =
+        mm_op_instances(server, mm, op, resolved_phys).ok_or(ST_INVALID_OBJECT_HANDLE)?;
+    if (first ^ live_first) | (second ^ live_second) | (third ^ live_third) != 0 {
+        return Err(ST_INVALID_OBJECT_HANDLE);
+    }
+    Ok(())
 }
 
 fn mm_pop(idx: usize) -> Option<MemMapperNode> {
@@ -439,10 +515,6 @@ fn mm_pop(idx: usize) -> Option<MemMapperNode> {
     }
     mm.q_len = mm.q_len.saturating_sub(1);
     pool[pi] = EMPTY_MM_NODE;
-    unsafe {
-        let p = core::ptr::addr_of_mut!(MM_PENDING_COUNT);
-        *p = (*p).saturating_sub(1);
-    }
     Some(n)
 }
 
@@ -455,7 +527,10 @@ fn drop_mem_mapper(client: u32, object: u32) {
         let mm = mem_mappers()[i];
         if mm.used
             && mm.client == client
-            && (mm.object == object || mm.parent == object || mm.h_device == object)
+            && (mm.object == object
+                || mm.parent == object
+                || mm.h_device == object
+                || mm.notification.handle == object)
         {
             mm_clear_queue(i);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
@@ -2676,8 +2751,8 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
     }
 }
 
-/// Overrides client-VRAM indices (`RAM_SIZE` 0x08 when capped, `HEAP_SIZE` 0x09,
-/// `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
+/// Overrides client-VRAM indices (`RAM_SIZE` 0x07 and `TOTAL_RAM_SIZE` 0x08 when capped,
+/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
 /// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
 /// `[heap_base, client_last]`, effective `vram_limit_bytes`, and `Node`'s live video-memory accounting.
 #[inline(never)]
@@ -2697,7 +2772,7 @@ fn patch_fb_info_v2_heap(
     let mut needs_largest_free = false;
     for i in 0..count {
         match rd(params, 4 + i * 8) {
-            0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
+            0x07 | 0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
             0x09 => needs_total = true,
             0x12 => needs_largest_free = true,
             0x16 => needs_free = true,
@@ -3071,7 +3146,12 @@ fn map_dma_ga10x_no_flush(
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
         return Err((ST_INVALID_ARGUMENT, None, false, true));
     };
-    let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
+    let Some(mem) = node
+        .classes
+        .memory
+        .find(client, resolved_mem)
+        .or_else(|| node.compute_mmio_object(client, h_mem, resolved_mem, Some(map_gpu)))
+    else {
         return Err((ST_INVALID_ARGUMENT, None, false, true));
     };
     if mem_offset > mem.size {
@@ -3189,32 +3269,66 @@ fn map_dma_ga10x_no_flush(
             ) else {
                 return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
-            let visit_res = node.classes.memory.visit_video_range(
-                &mem,
-                aligned_off,
-                map_len,
-                |delta, phys, chunk| {
-                    if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
-                        return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+            let empty_backing = nv_rs_core::rmapi::memory::backing_is_empty(mem.backing);
+            // An empty backing names no frames, so its only valid PTE is the SMSKED_MESSAGE kind
+            // whose address the GPU ignores. An explicit or virtual kind override that resolves
+            // to any other kind would map physical VRAM page 0, which the caller does not own.
+            if empty_backing
+                && !nv_rs_core::rmapi::memory::empty_backing_kind_ok(
+                    true,
+                    flags,
+                    kind_override,
+                    pte_kind,
+                    dma_pte_kind,
+                )
+            {
+                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+            }
+            // A compute object's MMIO page owns no frames: one SMSKED_MESSAGE PTE whose address
+            // the GPU ignores (`kgrobjSetComputeMmio` describes it at `chid * 4 KiB`).
+            let visit_res = if empty_backing {
+                match g
+                    .mem
+                    .map4k_range_vram_flags_tracked(root, va, 0, pages_n, kind, read_only, volatile)
+                {
+                    Ok(()) => {
+                        mapped_pages = pages_n;
+                        written_pages = pages_n;
+                        Ok(())
                     }
-                    let chunk_pages = chunk.div_ceil(0x1000);
-                    if let Err((_, partial)) = g.mem.map4k_range_vram_flags_tracked(
-                        root,
-                        va + delta,
-                        phys,
-                        chunk_pages,
-                        kind,
-                        read_only,
-                        volatile,
-                    ) {
-                        written_pages = mapped_pages.saturating_add(partial);
-                        return Err(nv_rs_abi::NvStatus(ST_NO_MEMORY));
+                    Err((_, partial)) => {
+                        written_pages = partial;
+                        Err(nv_rs_abi::NvStatus(ST_NO_MEMORY))
                     }
-                    mapped_pages = mapped_pages.saturating_add(chunk_pages);
-                    written_pages = mapped_pages;
-                    Ok(())
-                },
-            );
+                }
+            } else {
+                node.classes.memory.visit_video_range(
+                    &mem,
+                    aligned_off,
+                    map_len,
+                    |delta, phys, chunk| {
+                        if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
+                            return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+                        }
+                        let chunk_pages = chunk.div_ceil(0x1000);
+                        if let Err((_, partial)) = g.mem.map4k_range_vram_flags_tracked(
+                            root,
+                            va + delta,
+                            phys,
+                            chunk_pages,
+                            kind,
+                            read_only,
+                            volatile,
+                        ) {
+                            written_pages = mapped_pages.saturating_add(partial);
+                            return Err(nv_rs_abi::NvStatus(ST_NO_MEMORY));
+                        }
+                        mapped_pages = mapped_pages.saturating_add(chunk_pages);
+                        written_pages = mapped_pages;
+                        Ok(())
+                    },
+                )
+            };
             visit_res.map_err(|st| st.0)
         }
         nv_rs_core::rmapi::memory::Backing::System {
@@ -3242,11 +3356,15 @@ fn map_dma_ga10x_no_flush(
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
-                if unsafe {
+                let dma_rc = unsafe {
                     nv_rs_rmapi_os_page_dma_batch(map_gpu, pages, start_pg + mapped_pages, n, ptr)
-                } != 0
-                {
-                    r = Err(ST_INVALID_STATE);
+                };
+                if dma_rc != 0 {
+                    r = Err(if dma_rc == ST_BUSY_RETRY {
+                        ST_BUSY_RETRY
+                    } else {
+                        ST_INVALID_STATE
+                    });
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
@@ -3285,11 +3403,15 @@ fn map_dma_ga10x_no_flush(
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
-                if unsafe {
+                let dma_rc = unsafe {
                     nv_rs_rmapi_os_page_dma_batch(map_gpu, pages, start_pg + mapped_pages, n, ptr)
-                } != 0
-                {
-                    r = Err(ST_INVALID_STATE);
+                };
+                if dma_rc != 0 {
+                    r = Err(if dma_rc == ST_BUSY_RETRY {
+                        ST_BUSY_RETRY
+                    } else {
+                        ST_INVALID_STATE
+                    });
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
@@ -3356,7 +3478,9 @@ fn post_map_memory_dma(
     let pending = node.pending_post_dma_map_info();
     let has_pending = pending.is_some();
     let (resolved_mem, _) = node.classes.resolve_memory_with_offset(client, h_mem);
-    let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
+    let Some(mem) = node.classes.memory.find(client, resolved_mem).or_else(|| {
+        node.compute_mmio_object(client, h_mem, resolved_mem, pending.map(|(gpu, _)| gpu))
+    }) else {
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         return if has_pending {
             Some(ST_INVALID_STATE)
@@ -3658,23 +3782,43 @@ fn post_alloc_mem_mapper(
     owner: u64,
 ) -> Option<u32> {
     let par = find(client, parent)?;
-    if params.len() < 8 {
+    if params.len() < 24 {
         return Some(ST_INVALID_ARGUMENT);
     }
     let h_semsurf = rd(params, 0);
     let max_queue_size = rd(params, 4);
-    if max_queue_size == 0 {
+    let handle = rd(params, 8);
+    let offset = rd64(params, 16);
+    if max_queue_size == 0
+        || mem_mapper_semsurf(node, client, h_semsurf).is_none()
+        || offset & 3 != 0
+    {
         return Some(ST_INVALID_ARGUMENT);
     }
-    if h_semsurf != 0 {
-        let valid_ss = node
-            .classes
-            .find(client, h_semsurf)
-            .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface);
-        if !valid_ss {
-            return Some(ST_INVALID_ARGUMENT);
-        }
+    let Some(semsurf_instance) = node.server.resource_instance_id(client, h_semsurf) else {
+        return Some(ST_INVALID_OBJECT_HANDLE);
+    };
+    let Some(instance) = node.server.resource_instance_id(client, handle) else {
+        return Some(ST_INVALID_OBJECT_HANDLE);
+    };
+    let Some(memory) = node.classes.memory.find(client, handle) else {
+        return Some(ST_INVALID_ARGUMENT);
+    };
+    if offset.checked_add(4).is_none_or(|end| end > memory.size)
+        || !matches!(
+            memory.backing,
+            Backing::System { .. }
+                | Backing::UserPages { writable: true, .. }
+                | Backing::Video { .. }
+        )
+    {
+        return Some(ST_INVALID_ARGUMENT);
     }
+    let notification = MemMapperNotification {
+        handle,
+        instance,
+        offset,
+    };
     let h_device = if par.class == 0x2080 {
         par.parent
     } else {
@@ -3692,6 +3836,9 @@ fn post_alloc_mem_mapper(
         object,
         h_device,
         h_semsurf,
+        semsurf_instance,
+        notification,
+        notification_pending: false,
         max_queue_size,
         q_len: 0,
         failed_status: 0,
@@ -3747,6 +3894,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_off: rd64(params, off + 0x10),
             phys_off: rd64(params, off + 0x20),
             size: rd64(params, off + 0x28),
+            instances: None,
         },
         2 => MemMapperNode {
             used: true,
@@ -3759,6 +3907,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_off: rd64(params, off + 0x10),
             phys_off: 0,
             size: rd64(params, off + 0x18),
+            instances: None,
         },
         3 | 4 => MemMapperNode {
             used: true,
@@ -3771,6 +3920,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
             virt_off: rd64(params, off + 0x10),
             phys_off: 0,
             size: 0,
+            instances: None,
         },
         _ => EMPTY_MM_NODE,
     }
@@ -3791,6 +3941,11 @@ fn exec_mm_op(
     dirty_root: &mut Option<u64>,
     signaled: &mut bool,
 ) -> Result<bool, u32> {
+    if matches!(op.op_type, 3 | 4)
+        && node.server.resource_instance_id(mm.client, mm.h_semsurf) != Some(mm.semsurf_instance)
+    {
+        return Err(ST_INVALID_OBJECT_HANDLE);
+    }
     match op.op_type {
         // 1: MAP
         1 => {
@@ -3859,7 +4014,13 @@ fn exec_mm_op(
                     Ok(true)
                 }
                 Ok(None) => Ok(true),
-                Err((st, _, _, _)) => Err(st),
+                Err((st, _, _, rollback_confirmed)) => {
+                    if st == ST_BUSY_RETRY && !rollback_confirmed {
+                        Err(ST_INVALID_STATE)
+                    } else {
+                        Err(st)
+                    }
+                }
             }
         }
         // 2: UNMAP
@@ -3927,24 +4088,43 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let mut cur = node
-                .classes
-                .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
-                .unwrap_or(0);
+            let mut cur = match node.classes.read_semsurf_value(
+                &rec,
+                sem_idx,
+                &mut crate::rmapi_node::memory_os::KernelOs,
+            ) {
+                Ok(v) => v,
+                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    crate::ga10x_events::arm(g);
+                    return Ok(false);
+                }
+                Err(_) => 0,
+            };
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
                 // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
-                node.classes.lower_semsurf_threshold(
+                let st = node.classes.lower_semsurf_threshold(
                     &rec,
                     sem_idx,
                     wait_val,
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 );
+                if st != nv_rs_core::rmapi::status::OK {
+                    return Err(st.0);
+                }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                cur = node
-                    .classes
-                    .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
-                    .unwrap_or(0);
+                cur = match node.classes.read_semsurf_value(
+                    &rec,
+                    sem_idx,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                ) {
+                    Ok(v) => v,
+                    Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                        crate::ga10x_events::arm(g);
+                        return Ok(false);
+                    }
+                    Err(_) => 0,
+                };
             }
             if cur >= wait_val {
                 node.classes.update_semsurf_threshold(
@@ -3969,13 +4149,17 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            if !node.classes.write_semsurf_value(
+            if let Err(st) = node.classes.write_semsurf_value(
                 &rec,
                 sem_idx,
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
-                return Err(ST_INVALID_STATE);
+                return Err(if st == nv_rs_core::rmapi::status::BUSY_RETRY {
+                    ST_BUSY_RETRY
+                } else {
+                    ST_INVALID_STATE
+                });
             }
             crate::ga10x_events::arm(g);
             *signaled = true;
@@ -3989,48 +4173,128 @@ fn exec_mm_op(
 #[inline(never)]
 fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     let mm = mem_mappers()[idx];
-    if !mm.used || mm.q_head == 0 {
+    if !mm.used {
         return (false, false);
+    }
+    if mm.q_head == 0 {
+        return (false, publish_mem_mapper_failure(node, idx));
     }
     let Some(g) = ga10x::get(mm.gpu) else {
         return (false, false);
     };
     let mut dirty_root: Option<u64> = None;
     let mut signaled = false;
+    let pending = drain_mem_mapper(idx, |op| {
+        replay_mm_op(&node.server, mm, op, mm_resolved_phys(node, mm, op))?;
+        exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled)
+    });
+    flush_dirty_vas(g, &mut dirty_root);
+    (signaled, publish_mem_mapper_failure(node, idx) || pending)
+}
+
+fn drain_mem_mapper(idx: usize, mut exec: impl FnMut(MemMapperNode) -> Result<bool, u32>) -> bool {
     while mem_mappers()[idx].q_head != 0 {
         let head_i = (mem_mappers()[idx].q_head - 1) as usize;
         let op = mm_pool()[head_i];
-        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled) {
+        match exec(op) {
             Ok(true) => {
                 let _ = mm_pop(idx);
             }
-            Ok(false) => {
+            Ok(false) | Err(ST_BUSY_RETRY) => {
+                // Unsatisfied SEMAPHORE_WAIT or transient pending-DMA-unmap BUSY_RETRY:
+                // keep the operation queued for retry without latching a terminal failure.
                 break;
             }
             Err(st) => {
                 // Latch the failure and abort remaining queued ops (including any following
                 // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
-                mem_mappers()[idx].failed_status = st;
-                while mm_pop(idx).is_some() {}
+                fail_mem_mapper(idx, st);
                 break;
             }
         }
     }
-    flush_dirty_vas(g, &mut dirty_root);
-    (signaled, mem_mappers()[idx].q_head != 0)
+    mem_mappers()[idx].q_head != 0
+}
+
+fn fail_mem_mapper(idx: usize, status: u32) {
+    let mm = &mut mem_mappers()[idx];
+    mm.failed_status = status;
+    mm.notification_pending = true;
+    mm_clear_queue(idx);
+}
+
+#[inline(never)]
+fn publish_mem_mapper_failure(node: &Node, idx: usize) -> bool {
+    let mm = &mut mem_mappers()[idx];
+    let client = mm.client;
+    let object = mm.object;
+    mm.publish_failure(|notification, status| {
+        let st = write_mem_mapper_status(node, client, notification, status);
+        if st != 0 && st != ST_BUSY_RETRY {
+            trace(
+                b"mem_mapper failure notification (client, obj, failure, status)\0",
+                client,
+                object,
+                status,
+                st,
+            );
+        }
+        st
+    });
+    mm.notification_pending
+}
+
+fn write_mem_mapper_status(
+    node: &Node,
+    client: u32,
+    notification: MemMapperNotification,
+    status: u32,
+) -> u32 {
+    let MemMapperNotification {
+        handle,
+        instance,
+        offset,
+    } = notification;
+    if node.server.resource_instance_id(client, handle) != Some(instance) {
+        return ST_INVALID_OBJECT_HANDLE;
+    }
+    let Some(memory) = node.classes.memory.find(client, handle) else {
+        return ST_INVALID_OBJECT_HANDLE;
+    };
+    match memory.backing {
+        Backing::System { pages, .. }
+        | Backing::UserPages {
+            pages,
+            writable: true,
+            ..
+        } => {
+            crate::rmapi_node::memory_os::KernelOs
+                .kernel_write(memory.gpu, pages, offset, &status.to_le_bytes())
+                .0
+        }
+        Backing::Video { .. } => {
+            let Some((address, 4..)) = node.classes.memory.video_phys_at(&memory, offset) else {
+                return ST_INVALID_STATE;
+            };
+            let Some(g) = ga10x::get(memory.gpu) else {
+                return ST_INVALID_STATE;
+            };
+            g.mem.wr32(address, status);
+            g.mem.rd32(address);
+            0
+        }
+        _ => ST_INVALID_STATE,
+    }
 }
 
 /// Pumps all `NV_MEMORY_MAPPER` instances with queued operations. Returns `(signaled_any, any_pending)`.
 #[inline(never)]
 fn pump_all_mem_mappers(node: &mut Node, gpu_filter: Option<u32>) -> (bool, bool) {
-    if mm_pending_count() == 0 {
-        return (false, false);
-    }
     let mut signaled_any = false;
     let mut any_pending = false;
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
-        if !mm.used || mm.q_head == 0 {
+        if !mm.used || (mm.q_head == 0 && !mm.notification_pending) {
             continue;
         }
         if gpu_filter.is_some_and(|id| id != mm.gpu) {
@@ -4085,15 +4349,14 @@ fn handle_mem_mapper_ctrl(
     if ops_count > 0x1000 {
         return Some(ST_INVALID_ARGUMENT);
     }
-    let g = ga10x::get(mm.gpu)?;
     // Drain any previously queued ops that are now ready before processing this batch.
     let (mut signaled_any, mut queueing) = pump_mem_mapper(node, idx);
     if mem_mappers()[idx].failed_status != 0 {
         let st = mem_mappers()[idx].failed_status;
-        mem_mappers()[idx].failed_status = 0;
         wr(params, 0x3_8008, 0);
         return Some(st);
     }
+    let g = ga10x::get(mm.gpu)?;
     let mut dirty_root: Option<u64> = None;
     let mut processed: u32 = 0;
     let mut ret_st: u32 = 0;
@@ -4105,8 +4368,8 @@ fn handle_mem_mapper_ctrl(
             break;
         }
         if queueing {
-            if !mm_push(idx, op) {
-                ret_st = ST_NO_MEMORY;
+            if let Err(st) = queue_mm_op(node, idx, mm, op) {
+                ret_st = st;
                 break;
             }
             processed += 1;
@@ -4119,8 +4382,8 @@ fn handle_mem_mapper_ctrl(
             Ok(false) => {
                 // Unsatisfied SEMAPHORE_WAIT: queue this and all subsequent ops for async
                 // completion without blocking `nv_rs_rmapi_lock` (matches 580.196.07).
-                if !mm_push(idx, op) {
-                    ret_st = ST_NO_MEMORY;
+                if let Err(st) = queue_mm_op(node, idx, mm, op) {
+                    ret_st = st;
                     break;
                 }
                 queueing = true;
@@ -6092,30 +6355,51 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
             break;
         }
     }
-    // Re-apply monitoredFenceThreshold for any pending MemMapper SEMAPHORE_WAIT in case
-    // `poll_semsurf_waiters` raised the slot's threshold after another waiter completed.
     if mm_pending {
-        for i in 0..MAX_MEM_MAPPERS {
-            let mm = mem_mappers()[i];
-            if mm.used && mm.q_head != 0 {
-                let op = mm_pool()[(mm.q_head - 1) as usize];
-                if op.op_type == 3 {
-                    if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
-                        let sem_idx = u64::from(op.h_virt);
-                        if sem_idx < slots {
-                            node.classes.lower_semsurf_threshold(
-                                &rec,
-                                sem_idx,
-                                op.virt_off,
-                                &mut crate::rmapi_node::memory_os::KernelOs,
-                            );
-                        }
+        mm_pending = rearm_mem_mapper_thresholds(node);
+    }
+    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+}
+
+#[inline(never)]
+fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
+    let mut pending = false;
+    for i in 0..MAX_MEM_MAPPERS {
+        let mm = mem_mappers()[i];
+        if !mm.used || (mm.q_head == 0 && !mm.notification_pending) {
+            continue;
+        }
+        if mm.q_head == 0 {
+            pending = true;
+            continue;
+        }
+        let op = mm_pool()[(mm.q_head - 1) as usize];
+        if op.op_type == 3 {
+            if let Err(st) = replay_mm_op(&node.server, mm, op, 0) {
+                fail_mem_mapper(i, st);
+                pending |= publish_mem_mapper_failure(node, i);
+                continue;
+            }
+            if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
+                let sem_idx = u64::from(op.h_virt);
+                if sem_idx < slots {
+                    let st = node.classes.lower_semsurf_threshold(
+                        &rec,
+                        sem_idx,
+                        op.virt_off,
+                        &mut crate::rmapi_node::memory_os::KernelOs,
+                    );
+                    if st != nv_rs_core::rmapi::status::OK && st.0 != ST_BUSY_RETRY {
+                        fail_mem_mapper(i, st.0);
+                        pending |= publish_mem_mapper_failure(node, i);
+                        continue;
                     }
                 }
             }
         }
+        pending = true;
     }
-    (fired_any, node.classes.has_semsurf_waiters() || mm_pending)
+    pending
 }
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
@@ -6133,8 +6417,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         &mut []
     };
     let still_waiting = if !node.is_null() {
-        let (_, waiting) =
-            poll_semsurf_waiters_and_queue(unsafe { &mut *(node as *mut Node) }, None);
+        let node = unsafe { &mut *(node as *mut Node) };
+        node.classes.channels.retry_xid_notifications(&mut crate::rmapi_node::memory_os::KernelOs);
+        let (_, waiting) = poll_semsurf_waiters_and_queue(node, None);
         waiting
     } else {
         false
@@ -6201,7 +6486,13 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
             return 0;
         }
         let node = &mut *(node as *mut Node);
-        let _ = poll_semsurf_waiters_and_queue(node, Some(gpu));
+        let (_, still_waiting) = poll_semsurf_waiters_and_queue(node, Some(gpu));
+        if still_waiting {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_engine_events_later();
+            }
+            nv_rs_rmapi_engine_events_later();
+        }
         let events = &node.classes.events;
         let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {
@@ -7434,6 +7725,121 @@ mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn mapper_rejects_reused_operands_and_notifies_without_another_submit() {
+        use nv_rs_core::rmapi::{
+            server::{Alloc, Caller, NoObjects},
+            status,
+        };
+
+        let client = 1;
+        let mut server = Node::new().server;
+        let caller = Caller {
+            owner: 1,
+            pid: 0,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        let mut alloc = Alloc {
+            root: client,
+            parent: 0,
+            new: client,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&caller, &mut alloc, false, &mut [], &mut NoObjects),
+            status::OK
+        );
+
+        let idx = 0;
+        for (op_type, operand) in [(1, 2), (1, 3), (2, 2), (3, 4), (4, 4)] {
+            let (mut h_virt, mut h_phys, mut h_semsurf) = (2, 3, 4);
+            for (handle, class) in [
+                (&mut h_virt, 0x70),
+                (&mut h_phys, 0x3e),
+                (&mut h_semsurf, 0xda),
+            ] {
+                server
+                    .alloc_internal_resource(client, client, handle, class)
+                    .unwrap();
+            }
+            let mm = MemMapper {
+                client,
+                h_semsurf,
+                semsurf_instance: server.resource_instance_id(client, h_semsurf).unwrap(),
+                max_queue_size: 2,
+                notification: MemMapperNotification {
+                    handle: 5,
+                    instance: 9,
+                    offset: 8,
+                },
+                ..EMPTY_MEM_MAPPER
+            };
+            mem_mappers()[idx] = mm;
+            let mut op = MemMapperNode {
+                op_type,
+                h_virt: if op_type <= 2 { h_virt } else { 0 },
+                h_phys,
+                ..EMPTY_MM_NODE
+            };
+            op.instances = mm_op_instances(&server, mm, op, h_phys);
+            assert!(op.instances.is_some());
+            assert!(mm_push(idx, op));
+            assert!(mm_push(
+                idx,
+                MemMapperNode {
+                    op_type: 4,
+                    ..EMPTY_MM_NODE
+                }
+            ));
+
+            assert!(drain_mem_mapper(idx, |op| {
+                replay_mm_op(&server, mm, op, h_phys)?;
+                Err(ST_BUSY_RETRY)
+            }));
+            assert!(!mem_mappers()[idx].notification_pending);
+            assert!(server.free_object(client, operand, &mut NoObjects));
+            let mut reused = operand;
+            let class = [0x70, 0x3e, 0xda][(operand - 2) as usize];
+            server
+                .alloc_internal_resource(client, client, &mut reused, class)
+                .unwrap();
+            assert_eq!(reused, operand);
+            let mut replayed = 0;
+            assert!(!drain_mem_mapper(idx, |op| {
+                replayed += 1;
+                assert_eq!(op.op_type, op_type);
+                replay_mm_op(&server, mm, op, h_phys)?;
+                panic!("replayed an operation after its operand was replaced");
+            }));
+            assert_eq!(replayed, 1);
+
+            let mm = &mut mem_mappers()[idx];
+            let mut notifier = [0u8; 16];
+            mm.publish_failure(|_, _| ST_BUSY_RETRY);
+            assert!(mm.notification_pending);
+            mm.publish_failure(|notification, status| {
+                assert_eq!((notification.handle, notification.instance), (5, 9));
+                let offset = notification.offset as usize;
+                notifier[offset..offset + 4].copy_from_slice(&status.to_le_bytes());
+                0
+            });
+            mm.publish_failure(|_, _| panic!("published the same failure twice"));
+            assert_eq!(
+                &notifier[8..12],
+                &status::INVALID_OBJECT_HANDLE.0.to_le_bytes()
+            );
+            assert_eq!(mm.failed_status, status::INVALID_OBJECT_HANDLE.0);
+            assert_eq!(mm.q_len, 0);
+            for handle in [h_virt, h_phys, h_semsurf] {
+                assert!(server.free_object(client, handle, &mut NoObjects));
+            }
+        }
+        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+    }
 
     #[test]
     fn require_copyback_rejects_short_zero_status_reply() {

@@ -22,9 +22,12 @@
  * Build:
  *   cc -O2 -Wall -Wextra tools/cuda_nvdec_nvenc_bitstream_parity.c -ldl -o target/hardware-hello/cuda-nvdec-nvenc-bitstream-parity
  * Run:
- *   target/hardware-hello/cuda-nvdec-nvenc-bitstream-parity
+ *   target/hardware-hello/cuda-nvdec-nvenc-bitstream-parity --pci-bdf 0000:01:00.0
+ *   Omit --pci-bdf only for legacy ordinal-zero testing; matched comparisons
+ *   should always specify and verify the actual PCI device.
  */
 #include <dlfcn.h>
+#include <strings.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +57,8 @@ typedef unsigned long long CUdeviceptr;
 
 typedef CUresult (*fn_cuInit)(unsigned int);
 typedef CUresult (*fn_cuDeviceGet)(CUdevice *, int);
+typedef CUresult (*fn_cuDeviceGetByPCIBusId)(CUdevice *, const char *);
+typedef CUresult (*fn_cuDeviceGetPCIBusId)(char *, int, CUdevice);
 typedef CUresult (*fn_cuDeviceGetName)(char *, int, CUdevice);
 typedef CUresult (*fn_cuCtxCreate_v2)(CUcontext *, unsigned int, CUdevice);
 typedef CUresult (*fn_cuCtxDestroy_v2)(CUcontext);
@@ -553,13 +558,50 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
     }
 }
 
+/* Canonical PCI BDF, with a 16-bit domain and no shortened aliases. */
+static int valid_bdf(const char *s) {
+    if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.')
+        return 0;
+    for (size_t i = 0; i < 12; ++i) {
+        if (i == 4 || i == 7 || i == 10) continue;
+        if (!strchr("0123456789abcdefABCDEF", s[i])) return 0;
+    }
+    return s[8] <= '1' && s[8] >= '0' && s[11] >= '0' && s[11] <= '7';
+}
+
+/* The explicit-target path must never silently select CUDA ordinal zero. */
+static CUresult select_device(const char *requested, fn_cuDeviceGet ordinal,
+                              fn_cuDeviceGetByPCIBusId by_bdf,
+                              fn_cuDeviceGetPCIBusId get_bdf,
+                              CUdevice *dev, char observed[32]) {
+    memset(observed, 0, 32);
+    if (requested && (!valid_bdf(requested) || !by_bdf || !get_bdf)) return -1;
+    if (!requested && !ordinal) return -1;
+    CUresult rc = requested ? by_bdf(dev, requested) : ordinal(dev, 0);
+    if (rc != 0) return rc;
+    if (!get_bdf) return requested ? -1 : 0;
+    rc = get_bdf(observed, 32, *dev);
+    if (rc != 0 || !memchr(observed, 0, 32) || !valid_bdf(observed)) {
+        observed[0] = 0;
+        return requested ? (rc ? rc : -1) : 0;
+    }
+    if (requested && strcasecmp(requested, observed) != 0) return -1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int use_hevc = 0;
-    if (argc == 2 && strcmp(argv[1], "--hevc") == 0) {
-        use_hevc = 1;
-    } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--hevc]\n", argv[0]);
-        return 2;
+    const char *requested_bdf = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--hevc") == 0 && !use_hevc) {
+            use_hevc = 1;
+        } else if (strcmp(argv[i], "--pci-bdf") == 0 && !requested_bdf &&
+                   i + 1 < argc && valid_bdf(argv[i + 1])) {
+            requested_bdf = argv[++i];
+        } else {
+            fprintf(stderr, "usage: %s [--hevc] [--pci-bdf dddd:bb:dd.f]\n", argv[0]);
+            return 2;
+        }
     }
     NV_GUID codec_guid = use_hevc ? GUID_CODEC_HEVC : GUID_CODEC_H264;
     int cuvid_codec = use_hevc ? CUDA_VIDEO_CODEC_HEVC : CUDA_VIDEO_CODEC_H264;
@@ -574,11 +616,13 @@ int main(int argc, char **argv) {
     }
     fn_cuInit p_cuInit = (fn_cuInit)dlsym(libcuda, "cuInit");
     fn_cuDeviceGet p_cuDeviceGet = (fn_cuDeviceGet)dlsym(libcuda, "cuDeviceGet");
+    fn_cuDeviceGetByPCIBusId p_by_bdf = (fn_cuDeviceGetByPCIBusId)dlsym(libcuda, "cuDeviceGetByPCIBusId");
+    fn_cuDeviceGetPCIBusId p_get_bdf = (fn_cuDeviceGetPCIBusId)dlsym(libcuda, "cuDeviceGetPCIBusId");
     fn_cuDeviceGetName p_cuDeviceGetName = (fn_cuDeviceGetName)dlsym(libcuda, "cuDeviceGetName");
     fn_cuCtxCreate_v2 p_cuCtxCreate = (fn_cuCtxCreate_v2)dlsym(libcuda, "cuCtxCreate_v2");
     fn_cuCtxDestroy_v2 p_cuCtxDestroy = (fn_cuCtxDestroy_v2)dlsym(libcuda, "cuCtxDestroy_v2");
     g_cuMemcpyDtoH = (fn_cuMemcpyDtoH_v2)dlsym(libcuda, "cuMemcpyDtoH_v2");
-    if (!p_cuInit || !p_cuDeviceGet || !p_cuDeviceGetName ||
+    if (!p_cuInit || (!requested_bdf && !p_cuDeviceGet) || !p_cuDeviceGetName ||
         !p_cuCtxCreate || !p_cuCtxDestroy || !g_cuMemcpyDtoH) {
         printf("{\"passed\":false,\"error\":\"missing_cuda_symbols\"}\n");
         return 1;
@@ -588,7 +632,14 @@ int main(int argc, char **argv) {
     CUcontext ctx = NULL;
     char dev_name[128] = {0};
     CUresult cr = p_cuInit(0);
-    if (cr == 0) cr = p_cuDeviceGet(&dev, 0);
+    char observed_bdf[32];
+    if (cr == 0) cr = select_device(requested_bdf, p_cuDeviceGet, p_by_bdf,
+                                    p_get_bdf, &dev, observed_bdf);
+    if (cr != 0) {
+        printf("{\"passed\":false,\"error\":\"cuda_device_selection\",\"cu_rc\":%d}\n", cr);
+        dlclose(libcuda);
+        return 1;
+    }
     if (cr == 0) p_cuDeviceGetName(dev_name, sizeof(dev_name), dev);
     if (cr == 0) cr = p_cuCtxCreate(&ctx, 0, dev);
     if (cr != 0) {
@@ -839,14 +890,14 @@ int main(int argc, char **argv) {
     free(bs_data);
     p_cuCtxDestroy(ctx);
 
-    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\","
+    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
            "\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
            "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},"
            "\"nvdec\":{\"parser_rc\":%d,\"parse_rc\":%d,\"eos_rc\":%d,\"last_err\":%d,"
            "\"seq_count\":%d,\"dec_count\":%d,\"disp_count\":%d,\"w\":%u,\"h\":%u,"
            "\"yuv_bytes\":%llu,\"yuv_hash\":\"%016llx\","
            "\"first_y\":[%u,%u,%u,%u,%u,%u,%u,%u]}}\n",
-           passed ? "true" : "false", codec_name, dev_name,
+           passed ? "true" : "false", codec_name, dev_name, observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
            enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
            enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash,
            parser_create_rc, parse_rc, parse_eos_rc, dst.last_err,

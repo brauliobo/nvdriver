@@ -156,6 +156,28 @@ class TestVmTools(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 mod._parse_ram_mb(bad)
 
+    def test_verify_rust_guest_resolves_compiler_like_the_build(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            compiler = bin_dir / "compiler-launcher"
+            compiler.write_text("#!/bin/sh\nexit 0\n")
+            compiler.chmod(0o700)
+            rustc = bin_dir / "rustc"
+            rustc.symlink_to(compiler.name)
+            for setting in (None, "rustc", str(rustc)):
+                with self.subTest(RUSTC=setting):
+                    env = {"PATH": td}
+                    if setting is not None:
+                        env["RUSTC"] = setting
+                    with patch.dict(os.environ, env, clear=True):
+                        self.assertEqual(mod.resolve_rustc(), rustc)
+            with patch.dict(os.environ, {"PATH": td, "RUSTC": "missing-rustc"}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "missing-rustc"):
+                    mod.resolve_rustc()
+
     def test_verify_rust_guest_symbol_matching(self) -> None:
         mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
         self.assertTrue(mod.has_defined_symbol("0000000000000000 T vm_rust_backing\n", "vm_rust_backing"))

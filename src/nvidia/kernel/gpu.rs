@@ -1218,7 +1218,16 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
     }
 }
 
-struct DirectPciRegIo(*mut c_void);
+/// The caller retains the PCI token and serializes register access for the operation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_pci_registers<T>(
+    pci: *mut c_void,
+    op: impl FnOnce(&mut DirectPciRegIo) -> T,
+) -> T {
+    op(&mut DirectPciRegIo(pci))
+}
+
+pub(crate) struct DirectPciRegIo(*mut c_void);
 
 impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {

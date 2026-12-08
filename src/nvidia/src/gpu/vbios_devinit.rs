@@ -8,6 +8,8 @@
 //! `target_id = 1`, PMU), packs the signed Devinit HS IMEM + DMEM/tables/scripts
 //! into two <64 KiB DMA buffers, and runs them on the PMU Falcon via
 //! `_nv052043rm` (`acr_unload::launch_hs`, `image_type = 0xb`).
+pub mod gm107_gpio;
+
 use super::{acr_load::PMU_BASE, bus_stage, nvdec_hs_run as flcn, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 

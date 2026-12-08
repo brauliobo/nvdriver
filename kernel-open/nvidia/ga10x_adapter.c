@@ -454,7 +454,8 @@ void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
                     rev = (u16)((jt_caps & 0xfff00000u) >> 20);
                     memcpy(sysinfo + 0x0f0, &jt_caps, sizeof(jt_caps));
                     memcpy(sysinfo + 0x0f4, &rev, sizeof(rev));
-                    sysinfo[0x0f6] = 0;
+                    /* Match gpuSetGC6SBIOSCapabilities_IMPL: JT_ENABLED bit 0 and rev 1.03/2.00 */
+                    sysinfo[0x0f6] = ((jt_caps & 1u) != 0 && (rev == 0x103u || rev == 0x200u)) ? 1u : 0u;
                 }
                 ACPI_FREE(obj);
             }

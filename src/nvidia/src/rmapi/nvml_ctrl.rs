@@ -295,6 +295,9 @@ fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u3
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosP0Clocks {
     pub base_gpc_khz: u32,
+    /// Clock for virtual P-state 0x400: the TURBO_BOOST entry (header byte 7), as stock does.
+    /// Stock returns NOT_SUPPORTED when that index is not valid. The BOOST and CUDA_MAX
+    /// fallbacks are not from stock.
     pub boost_gpc_khz: u32,
     pub cuda_max_gpc_khz: u32,
     pub p0_mclk_khz: u32,
@@ -499,9 +502,9 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
             let vver = prom_u8(&mut rd32, vptr);
             let vhsz = u32::from(prom_u8(&mut rd32, vptr + 1));
             let vbsz = u32::from(prom_u8(&mut rd32, vptr + 2));
-            let vccnt = u32::from(prom_u8(&mut rd32, vptr + 3));
+            let vbcnt = u32::from(prom_u8(&mut rd32, vptr + 3)); // entry count
             let vcsz = u32::from(prom_u8(&mut rd32, vptr + 4));
-            let vbcnt = u32::from(prom_u8(&mut rd32, vptr + 5));
+            let vccnt = u32::from(prom_u8(&mut rd32, vptr + 5)); // clocks per entry
             let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
             if matches!(vver, 0x20 | 0x21)
                 && vhsz >= 11
@@ -540,10 +543,10 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                 let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
 
                 vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
-                vp_boost_gpc = if raw_boost != 0 {
-                    raw_boost
-                } else if raw_turbo != 0 {
+                vp_boost_gpc = if raw_turbo != 0 {
                     raw_turbo
+                } else if raw_boost != 0 {
+                    raw_boost
                 } else {
                     raw_cuda
                 };
@@ -2789,9 +2792,9 @@ mod tests {
                 rom[vp] = 0x20; // ver 2.0
                 rom[vp + 1] = 18; // hsz
                 rom[vp + 2] = 1; // bsz
-                rom[vp + 3] = 10; // ccnt
+                rom[vp + 3] = 2; // entry count
                 rom[vp + 4] = 4; // csz
-                rom[vp + 5] = 2; // bcnt
+                rom[vp + 5] = 10; // clocks per entry
                 rom[vp + 6] = 0; // RATED_TDP -> vp[0]
                 rom[vp + 7] = 1; // TURBO_BOOST -> vp[1]
                 rom[vp + 8] = 0; // BOOST -> vp[0]
@@ -2829,25 +2832,26 @@ mod tests {
             })
         );
 
-        // 2. GTX 1080 Ti (GP102, clocksHAL=1, VPSTATE 2.0): Base 1480 MHz, BOOST 1480 MHz, CUDA_MAX 1607 MHz, P0 MCLK 5505 MHz.
+        // 2. Synthetic Pascal table (not a real board dump): base 1480 MHz, TURBO_BOOST and
+        // CUDA_MAX 1607 MHz.
         let ti = build_rom(1, 2960, 3164, 5505, Some(2960), Some(3214));
         assert_eq!(
             read_rom(&ti),
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_480_000,
-                boost_gpc_khz: 1_480_000,
+                boost_gpc_khz: 1_607_000,
                 cuda_max_gpc_khz: 1_607_000,
                 p0_mclk_khz: 5_505_000,
             })
         );
 
-        // 3. Tesla V100 (GV100, clocksHAL=3 -> 1x GPCCLK, MCLK at clk[2]): Base 1290 MHz, BOOST 1290 MHz, CUDA_MAX 1530 MHz, MCLK 877 MHz.
+        // 3. Synthetic Tesla V100: clocksHAL=3 uses GPCCLK directly, so TURBO_BOOST is 1530 MHz.
         let v100 = build_rom(3, 555, 1530, 877, Some(1290), Some(1530));
         assert_eq!(
             read_rom(&v100),
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_290_000,
-                boost_gpc_khz: 1_290_000,
+                boost_gpc_khz: 1_530_000,
                 cuda_max_gpc_khz: 1_530_000,
                 p0_mclk_khz: 877_000,
             })
@@ -2865,6 +2869,108 @@ mod tests {
 
         // 6. Empty / un-POSTed PROM safely returns None.
         assert_eq!(read_prom_vbios_p0_clocks(|_| 0xffff_ffff), None);
+
+        // In these Pascal PROM dumps the table ends at the pointer in BIT 'P'+0x44.
+        // Each 41-byte entry holds a P-state byte and ten four-byte clocks, with GPC2 first.
+        // Entry MCLK is a fallback. P-state 5.0 supplies MCLK in all three cases.
+        let put_vpstate =
+            |rom: &mut [u8; 0x3000], hdr: &[u8], n: usize, ents: &[(u8, u16, usize, u16)]| {
+                rom[0x220 + 0x38..0x220 + 0x3c].copy_from_slice(&0x1400u32.to_le_bytes());
+                let vp = 0x1c00usize;
+                rom[vp..vp + hdr.len()].copy_from_slice(hdr);
+                let first = vp + usize::from(hdr[1]);
+                for k in 0..n {
+                    rom[first + k * 41] = 0xff;
+                }
+                for (k, &(ps, gpc2, mclk_idx, mclk)) in ents.iter().enumerate() {
+                    let e = first + k * 41;
+                    rom[e] = ps;
+                    rom[e + 1..e + 5].copy_from_slice(&u32::from(gpc2).to_le_bytes());
+                    if mclk != 0 {
+                        let off = e + 1 + 4 * mclk_idx;
+                        rom[off..off + 4].copy_from_slice(&u32::from(mclk).to_le_bytes());
+                    }
+                }
+            };
+
+        // 7. Tesla P40, clocksHAL=2 with MCLK at clk[2].
+        let mut p40v = build_rom(2, 1139, 3062, 3615, None, None);
+        put_vpstate(
+            &mut p40v,
+            &[
+                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x03, 0x02, 0xff, 0xff, 0x01, 0xff, 0xff,
+                0xff, 0xff,
+            ],
+            15,
+            &[
+                (0x0f, 2607, 2, 3615),
+                (0x0f, 3062, 0, 0),
+                (0x0f, 2607, 0, 0),
+                (0x0f, 3062, 0, 0),
+            ],
+        );
+        assert_eq!(
+            read_rom(&p40v),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_303_500,
+                boost_gpc_khz: 1_531_000,
+                cuda_max_gpc_khz: 1_531_000,
+                p0_mclk_khz: 3_615_000,
+            })
+        );
+
+        // 8. GTX 1080 Ti, using HAL 1 for this fixture. Stock reports 1_607_000 kHz.
+        // The source of the extra 50 MHz in the GPC2 domain is unknown.
+        let mut tiv = build_rom(1, 2961, 3164, 5505, None, None);
+        put_vpstate(
+            &mut tiv,
+            &[
+                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x03, 0x08, 0xff, 0xff, 0xff,
+                0xff, 0xff,
+            ],
+            15,
+            &[
+                (0x0f, 2961, 3, 5505),
+                (0x0f, 2961, 0, 0),
+                (0x0f, 3164, 0, 0),
+                (0x07, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            read_rom(&tiv),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_480_500,
+                boost_gpc_khz: 1_582_000,
+                cuda_max_gpc_khz: 1_582_000,
+                p0_mclk_khz: 5_505_000,
+            })
+        );
+
+        // 9. Tesla P100 has equal counts and distinct BOOST and TURBO_BOOST entries.
+        let mut p100 = build_rom(1, 2379, 2657, 715, None, None);
+        put_vpstate(
+            &mut p100,
+            &[
+                0x20, 0x12, 0x01, 0x0a, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x04, 0x06, 0x03, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff,
+            ],
+            10,
+            &[
+                (0x0f, 2379, 3, 715),
+                (0x0f, 2379, 0, 0),
+                (0x0f, 2657, 0, 0),
+                (0x0f, 2657, 0, 0),
+            ],
+        );
+        assert_eq!(
+            read_rom(&p100),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_189_500,
+                boost_gpc_khz: 1_328_500,
+                cuda_max_gpc_khz: 1_328_500,
+                p0_mclk_khz: 715_000,
+            })
+        );
     }
 
     #[test]

@@ -59,6 +59,18 @@ def _make_minimal_elf64(path: Path, interp: str | None) -> None:
 
 
 class RunVgpuVkpeakTests(unittest.TestCase):
+    def test_integer_throughput_is_reported_in_giops(self) -> None:
+        sample = """
+int32-scalar = 2804.59 GIOPS
+int8-matrix  = 194476.41 GIOPS
+fp32-scalar  = 17606.54 GFLOPS
+copy-d2d     = 145.23 GBPS
+"""
+        parsed = harness.parse_vkpeak_metrics(sample)
+        self.assertEqual(parsed["giops"], {"int32-scalar": 2804.59, "int8-matrix": 194476.41})
+        self.assertEqual(parsed["gflops"], {"fp32-scalar": 17606.54})
+        self.assertEqual(parsed["bandwidth_gbps"], {"copy-d2d": 145.23})
+
     def test_vkpeak_parser_prefers_selected_device_and_accepts_gbps_and_gb_per_s(self) -> None:
         sample = """
 [0] llvmpipe (LLVM 19.1.7, 256 bits)

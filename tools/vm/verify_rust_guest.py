@@ -16,22 +16,12 @@ def run(*args):
 
 
 def resolve_rustc():
-    rustc_env = os.environ.get("RUSTC")
-    if rustc_env:
-        candidate = Path(rustc_env)
-    else:
-        rustup_bin = shutil.which("rustup") or (
-            str(Path.home() / ".cargo/bin/rustup")
-            if (Path.home() / ".cargo/bin/rustup").exists()
-            else None
-        )
-        if rustup_bin:
-            candidate = Path(run(rustup_bin, "which", "rustc").strip())
-        else:
-            candidate = Path(shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc"))
-    if not candidate.is_file():
-        raise SystemExit(f"cannot find rustc binary at {candidate}")
-    return candidate
+    requested = os.environ.get("RUSTC") or shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
+    compiler = shutil.which(requested)
+    if compiler is None:
+        raise SystemExit(f"cannot find an executable rustc at {requested}")
+    # Keep the executable name: rustup selects its proxy tool via argv[0].
+    return Path(compiler).absolute()
 
 
 def has_defined_symbol(nm_output, symbol):

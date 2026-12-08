@@ -4,6 +4,340 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
+
+Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work
+reached master. Each PR was cut from the branch state against current master and checked offline only (cargo
+tests, `make modules` with `check_kernel_module.py`, gate tests, `audit-codegen`, QEMU guests with and without
+IOMMU, `driver_profile.py generate --check`).
+
+- 1/8 and 2/8 were merged earlier.
+- 3/8 core profile framework and the 615.71.09 GMCAPI protocol, offline (#692, merged); 4/8 the 620.85.02 and
+  621.73.03 profiles, registered and unverified (#696, merged).
+- 5/8 the 615.71.09 userspace interface under the GMCAPI ABI and the 620.85.02 report refresh (#705, #706).
+- 6/8 the kernel GA10x GMCAPI boot on AD10x and `ga10x_gsp_rm` profile selection (#711).
+- 7/8 RM User Shared Data (`0xde`) on that path (branch `rusd-gmc`).
+- 8/8 this trial harness (`tools/ada_single_gpu_trial.sh`, `tools/probe_fb_stats.py`), the trial log and port scope
+  reports, and the parity and offline-testing docs (branch `trial-docs`).
+
+Differences from the branch form that ran on the RTX 4090: the 580/R620 path keeps master's `RPC_ABI` element framing;
+the GMCAPI command-queue header is written before `regHead` is reset; a GMCAPI event larger than its record is
+dropped; RUSD buffers carry master's `Backing::System { shared: false }` (#668). **Nothing of the master form has run
+on hardware.** Next hardware step, once 3/8 to 8/8 are merged: build master, `prepare` on the stock driver, a 580-mode
+regression run (`sudo bash tools/ada_single_gpu_trial.sh run`), then `sudo GSP_RM=615 bash
+tools/ada_single_gpu_trial.sh run`, and record both here and in `docs/PARITY_AND_UNLOCKS.md`.
+
+## 0-P. In progress: release-agnostic driver profiles for the GMCAPI path (planned 2026-12-05, branch `nv615-renew`)
+
+**Goal (user, 2026-12-05):** install a new beta (`621.73.03`, RTX 4090) without hand-editing the many 615.71.09
+values. Decisions the user made: profiles **side by side** (615.71.09 stays, new releases are added next to it);
+**build pipeline + report** (not runtime parsing: tables, layouts and NVKV keys are in the `.run` and the open
+source tree, not in the firmware); **build the pipeline first**, with 615.71.09 as the first profile. The user runs
+the pipeline for 621.73.03 and all tests/hardware trials on their machine (the container reaches neither
+github.com nor download.nvidia.com).
+
+**Design.**
+- *One procedure, data per release.* The GMCAPI-generation path (MCTP/NVDM queues, GMCAPI `GSP_INIT` with NVKV,
+  `EXEC_HS_BINARY`, the release's own RM API/UVM interface) is written once and named after the family, not the
+  release: `Abi::R615` -> `Abi::Gmc`, `gsp_615` -> `gsp_gmc`, `msgq615` -> `msgq_gmc`, `class_list_615` ->
+  `class_list_gmc`, `fb_heap_615` -> `fb_heap_gmc`, `r615` -> `gmc`, kernel log prefix `615:` -> `gmc:`.
+- *Profile* (`src/nvidia/src/profile.rs`, `DriverProfile`): version, build identity (`nvBldVer.h`), changelist,
+  firmware file names, layouts (`GSP_ARGUMENTS_CACHED`, queue parameters, GMCAPI limits/errors,
+  `GspLoadExecHsBinaryParams`, the RM control/alloc blocks the kernel side fills incl. `NV_CHANNEL_ALLOC_PARAMS`),
+  NVKV keys + engine map + GMCAPI table, RM API tables (methods/ancestors/resources), per-chip class DB, UVM routes
+  that differ from 580 + removed ioctls + the UVM field offsets the code reads, RUSD sizes/commands/intervals,
+  registry defaults (`ImexChannelCount`). Generated per release as `src/nvidia/src/profile/v<release>.rs` +
+  `v<release>/{tables,class_db,keys}.rs` + `v<release>/vectors/*.rs` (the oracle vectors of that release);
+  `profile/gmc_keys.rs` (key struct = union of all profiles' keys, a key a release lacks = never-matching sentinel)
+  and `profile/registry.rs` (`PROFILES`, oldest first) are generated too.
+- *Selection:* `ga10x_gsp_rm` becomes a string: `580` (default, unchanged behaviour), `<release>` (exact),
+  `<major>` (newest profile of that major), `auto` (newest compiled-in profile whose
+  `/lib/firmware/nvidia/<release>/gsp_ga10x.bin` exists). An unknown release keeps the 580 path with a clear
+  warning naming the pipeline command. `rmapi::abi::current()` is `Gmc` exactly when a profile is active;
+  `/proc/driver/nvidia/version`, the auto driver version, firmware paths and the system info sent to GSP-RM come
+  from the active profile.
+- *Pipeline* `tools/driver_profile.py`:
+  * `add --ogkm <open-gpu-kernel-modules@release> --run NVIDIA-Linux-x86_64-<release>.run` (or `--nv-kernel OBJ`,
+    or `--rmapi-tables JSON`): extracts every fact into `analysis/driver-profiles/<release>/` (layout facts compiled
+    from the tree's headers with its own Makefile flags, `tools/gmc_facts.py`; keys/engine map/GMCAPI table,
+    `tools/gmc_keys.py`; class DB, `tools/gmc_class_db.py`; RM API tables, `tools/decode_rmapi_tables.py` on the
+    open-kernel `nv-kernel.o_binary`; UVM routes from the headers + `uvm.c`; identity from `nvBldVer.h`), runs the
+    oracle tools (`tools/oracle_gmc_*.py`, formerly `*_615.py`, now `--root/--out` and release-independent) into
+    the profile's `vectors/`, renders the Rust and regenerates registry and key struct.
+  * `generate [--check]`: re-renders all profiles from `analysis/driver-profiles/*` (no source trees needed; wired
+    into `make check` instead of the old `generate_*_615.py --check`).
+  * `report <release> [--base <release>]` -> `reports/driver-profiles/<release>.md`: (1) data that changed and is
+    carried automatically; (2) **invariants** that changed and need code (MCTP/NVDM framing, RPC function/event
+    numbers, GMCAPI command IDs, shared 620 constants: the old `EXPECTED` set of `oracle_gsp_615.py`); (3) oracle
+    vectors that differ from the base release (logic of msgq/NVKV/static-info/system-info/GMCAPI/HS handler
+    changed -> REA and port before trusting the profile); (4) NVKV keys nvdriver uses that the release dropped or
+    renamed, and new keys; (5) control commands nvdriver answers itself whose size/flags/presence changed; (6) UVM
+    ioctl changes; (7) every reference function cited in nvdriver's comments (`kgsp*_IMPL`, `_kgsp*`, ...) whose
+    body hash changed against the base release, with the Rust files citing it. Per AGENTS.md §1 anything in (2),
+    (3), (5) or (7) is ported REA-first; the profile alone only covers what is data.
+- *Tests:* the vector tests replay the base profile's vectors; the profile tests check selection and that every
+  profile's data is consistent (the user runs them).
+
+**Open point found while planning:** the 615 path sends `NVGMC_SI_KERNEL_DRIVER_CHANGELIST` 38888698
+(`NV_LAST_OFFICIAL_CHANGELIST_NUM`) while the RM API reports `changelistNumber` 0 (observed, open-kernel build
+without `NV_BUILDMEISTER_BLD`); both macros are `NV_BUILD_CHANGELIST_NUM` in `kernel_gsp.c` /
+`client_resource.c`. The profile keeps today's values (`driver_changelist` = last official changelist); whether
+stock sends 0 to GSP-RM needs a capture.
+
+**Status (2026-12-05, offline only; nothing of this has run on hardware).**
+- *Recovered:* `553ea670` had committed only the file renames (0 content changes); the content work was lost and is
+  redone in `65376c0f`..HEAD from the four tools the user pasted (`driver_profile.py`, `gmc_facts.py`,
+  `gmc_keys.py`, `gmc_class_db.py`); `profile.rs` and `docs/DRIVER_PROFILES.md` were rewritten.
+- *Done and pushed:*
+  * Pipeline: `tools/driver_profile.py add|generate|report`; `add` ran end to end on the 615.71.09 tree
+    (`--rmapi-tables analysis/driver-profiles/615.71.09/rmapi-tables-open.json`). Fixes against the pasted
+    version: UVM `removed` against `ROUTES` + `EXT_ROUTES`; rustfmt through stdin; `NO_KEY`/`NO_FIELD` imported
+    only when used; `profile.rs` formatted with the other outputs; `sources.json` records the tag, not a path.
+  * `tools/oracle_gmc_*.py` release-independent (`--root/--out`, `OPEN_GPU_ROOT`, version from the tree); each
+    reproduces the committed 615.71.09 vectors byte for byte below the header.
+  * `analysis/driver-profiles/615.71.09/`: invariants pass, 86 profile values, identity = the old `IDENTITY_615`,
+    tables and class DB data unchanged, UVM routes/removed = the old hand-checked `ROUTES_615`/`REMOVED_615` (0x10's
+    615 block equals 580's `EXT_ROUTES` entry, so it is not listed).
+  * Core: `profile.rs` (type, generated registry, `request`/`select`/`active`/`current`/`keys`, test override,
+    tests); module renames (`gsp_gmc`, `msgq_gmc`, `class_list_gmc`, `fb_heap_gmc`, vectors from
+    `profile/v615_71_09/vectors/`); `Abi::Gmc` (= a profile is active); identity, tables, GR info maximum, UVM
+    routes, AD10x class DB, NVKV keys / engine map / GMCAPI table, `rm_layout` (KGR info, device info table,
+    `GR_GET_INFO_V2`, channel group and channel alloc blocks) and the IMEX default from the profile.
+  * Kernel/C: `ga10x_gsp_rm` is a string (`580|<release>|<major>|auto`, `auto` checks the firmware with
+    `kern_path`), `nv_rs_profile_select` replaces `nv_rs_rmapi_set_rm_abi`; firmware names, `.fwversion` and
+    `/proc/driver/nvidia/version` from the profile; `r615` -> `gmc`, log prefix `gmc:`. `GSP_RM=615` of the trial
+    script still works (`615` selects the newest 615 profile).
+  * `make check` runs `driver_profile.py generate --check`; `docs/DRIVER_PROFILES.md`.
+  * Gates: `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` (1620 core tests), kernel build with IBT and
+    `check_kernel_module.py` passed (largest stack 1016 B). Two kernel-object traps met on the way:
+    `core::str::from_utf8` is not built with return thunks, and byte-slice `==` / `starts_with` call `memcmp`.
+- *Consumers read the profile:* queue parameters, `GSP_ARGUMENTS_CACHED` offsets/flags, GMCAPI limits and errors
+  (`gsp_gmc::queue/rm_args/gmc/hs_params` are functions over the profile now), the system-info driver version and
+  changelist, the RUSD commands/size/poll intervals (`rmapi::rusd`), next to the items above. Test
+  `profile::tests::the_615_profile_equals_the_former_constants` pins the 615.71.09 profile to every former
+  constant. Still code, not data: the kernel's `LOGS_GMC` (stock 615's LibOS log regions on AD10x), the CPU-RM
+  answers of `gpu/cpu_rm_info.rs`, and every procedure (a changed procedure shows in the report's sections 2-7).
+- *Next hardware run (user, RTX 4090, 2026-12-05): trial 615-10 = the first run of `nv615-renew` on silicon
+  at all* (`prepare` on stock 615.71.09, ECC off, then `sudo GSP_RM=615 bash tools/ada_single_gpu_trial.sh run`).
+  New against trial 615-9: master's structure (the merged form of `nv615`), the driver-profile selection
+  (`ga10x_gsp_rm=615` -> profile 615.71.09; dmesg `nvidia_rs: ga10x_gsp_rm=615: driver profile 615.71.09`, log
+  prefix `ga10x: gmc:`), RUSD (power draw in `nvidia-smi -q`), HOST_GET_CAPS_V2 answered by the CPU-RM side,
+  IN_USE from attached files, GPU_PHYS_IO_ADDR 0, the fixed FB probe. The trial script accepts both log prefixes.
+  The 580-mode regression run (580 mode also changed) is still to do.
+- *Trial 615-10 result (run-20261205-165859, git c7f379b8-dirty):* machine healthy throughout (tainted 12288
+  before and after). Profile selected (`nvidia_rs: ga10x_gsp_rm=615: driver profile 615.71.09`), GMCAPI GSP_INIT
+  status 0, RUSD buffer linked (poll 500 ms), the nvidia-smi steps and the FB probe pass. **`cuda_basic` fails:
+  `cuCtxCreate_v2` = 1.** The capture matches stock up to record 120 (except the known 0x46); the first divergence
+  is `RM_ALLOC` of class 0xa06c (KEPLER_CHANNEL_GROUP_A, TSG) = status 0x1f, where stock succeeds (dmesg
+  `rt RM_ALLOC class=0xa06c status=0x1f`). The profile's 0xa06c entry (28 B, required) and core
+  `channel::group_alloc` are unchanged from `nv615`, so the suspects are master code running in 615 mode for the
+  first time: kernel `ga10x_objects::tsg_alloc` (zeroes hObjectError/hObjectEccError, adds the VAS, admin/privileged,
+  interleave and schedule fields before `rm_alloc(.., 0xa06c, ..)`) and `gsp_route`'s TSG post-alloc
+  (`rmapi_node::on_tsg_alloc` / `apply_tsg_policy_ga10x`, GPU nice). *Next run (prepare first: the merge below and
+  the new traces change the module):* `sudo GSP_RM=615 EXTRA_INSMOD=gsp_route_trace=1 bash
+  tools/ada_single_gpu_trial.sh run`; `tsg_alloc` now traces each step (`tsg: method buffer size query`,
+  `tsg: GSP-RM alloc` with params bytes and engineType, `tsg: promote method buffers`), so dmesg names the step
+  that returns 0x1f. 615's own constructor (`kchangrpapiConstruct`, ogkm 615.71.09) returns INVALID_ARGUMENT for
+  an unknown parent device, an invalid engine type (per-runlist CHRAM: Ada has it) or a GR engine other than GR0;
+  615's struct is 28 bytes with `reserved` (+20) and `internalFlags` (+24: TSG id and GSP_OWNED, set by the
+  kernel side before the RPC); 580's is 20 bytes. `EXTRA_INSMOD` (new) appends
+  module parameters and is recorded in `info.txt`.
+- **580-mode regression run of this branch (run-20261205-180153, git f0b61a1d-dirty, no trace): all steps ran.**
+  Machine healthy throughout (tainted 12288). First open (GSP-RM 580 boots with `GPU_PHYS_IO_ADDR` 0), nvidia-smi
+  -L/-q, `cuda_basic` round trip, `cuda_parity` passed, perf. Against master's last 580 run on this card
+  (run-20261202-094951, 3d522137, ECC then on): parity differs only by ECC (`ecc_enabled` 1 -> 0, `total_mem`
+  accordingly) and the suite's newer fields; perf HBM D2D 797 -> 918 GB/s and PCIe D2H 16-23 -> 26-27 GB/s (ECC off
+  now), fp16 170, fp32 60 TFLOPS, launch 4.7 -> 3.9-4.2 us. `nvidia-smi -q`: PCIe generation now Max/Device Max/Host
+  Max 4 (master: 3 from GSP-RM's link caps; this branch answers them from config space, as stock's CPU-RM), current
+  1 at idle; link width 16x/16x. So the 615 `-q` "Link Width Current: Unknown Error" is 615-specific (580 mode shows
+  16x with the same `cpu_rm_info` answers). 615 `-q` control statuses differing from stock (capture 615-12):
+  0x208001a3 and 0x2080a0a4 NOT_SUPPORTED here (stock OK), 0x20801322 OK here (stock NOT_SUPPORTED), 0x90e70113
+  0x55 here (stock 0x56); 0x3d0e and 0x2080018e not issued here. Next for 615: find which reply feeds NVML's link
+  width (start with these).
+- **Trial 615-12 (run-20261205-173029, git b65014b5-dirty, `gsp_route_trace=1`): `nv615-renew` reaches the
+  `nv615` state on silicon.** Machine healthy throughout (tainted 12288). `cuda_basic` rc 0 (H2D/D2H round trip
+  OK); `cuda_parity` passed, every digest equal to stock; the only differences are the two known ones,
+  `pageable_memory_access` (0 here, 1 stock) and `total_mem` (0x5f0000 apart, as in 615-9). TSG trace: 30 TSGs,
+  each size query / GSP-RM alloc (28 bytes, engineType 1) / method-buffer promote with status 0. Perf (3 runs,
+  torch cu128): HBM D2D 918 GB/s, triad 925, fp16 GEMM 170-171 TFLOPS, fp32 60, eager launch 4.1-4.2 us, PCIe
+  H2D/D2H 25/27 GB/s (run 2: 20/21, the known variance). `nvidia-smi -q` unchanged from 615-10 apart from live
+  values; `0x2080183c` does not appear in either nvidia-smi capture, so the merged host-only answer is not
+  exercised by this userspace. Still open against stock's `-q` (all already there in 615-10): PCIe link width
+  "Current: Unknown Error" and generation current 1 (stock 4/16x), Addressing Mode None (stock HMM, follows
+  pageable memory access), ECC error counters 0 / page blacklist No (stock N/A), Display Active (headless trial).
+  Next: the 580-mode regression run of this branch (`GSP_RM=580`), then the open `-q` items.
+  `cargo test --workspace` on `d17ead5a` (user's machine, 2026-12-05): core 1651 passed, 0 failed, 153 ignored;
+  all integration tests pass.
+- *PR gate status (user's machine, 2026-12-05; WIP PR `nv615-renew` -> master planned):* green: `cargo fmt --check`,
+  `clippy -D warnings`, `cargo test --workspace`, `make modules` + `check_kernel_module.py` (trial 615-12 build),
+  `audit-codegen` + `check_native_codegen.py` (largest frame 856 B), `test_gate_cases.py` (37 cases, IBT forced) +
+  `test_kernel_archive.py` (5). The EDU guest module failed modpost on the new profile selection (no GA10x adapter
+  in the guest); fixed in `3df01c26` (selection production-only), guest module now builds (frame 1016 B). The
+  QEMU runs themselves have not run yet: on Void the initramfs `busybox` is dynamically linked and fails to load its
+  libraries, `/init` dies and the guest panics before any test (environment, not this branch). Cause (reproduced
+  with Void's busybox 1.34.1_12 and glibc 2.41_1 in a chroot): Void's loader searches only `/usr/lib64/`, a link to
+  `/usr/lib` on the host but a real directory holding only the loader in the initramfs, so `libm.so.6` is not
+  found. Fixed in `build_initramfs.sh`: host library-directory links (`lib`, `lib64`, `lib32`, `usr/lib64`,
+  `usr/lib32`) are mirrored as relative links in the initramfs (a stale real directory is replaced), and
+  `busybox.static` (Void package `busybox-static`) is preferred when installed; `tests/vm/test_initramfs_build.py`
+  covers both (10 tests). With `busybox-static` installed the non-IOMMU guest ran every test: both IRQ modes
+  `NV_RS_VM_PASS` (144 checks), `NV_RS_VM_RMAPI_PASS` (457), clean unloads; it then failed only because Void's
+  busybox has no `poweroff` applet (nor reboot/halt), so `/init` exited and the guest panicked. `/init` now falls
+  back to `echo o > /proc/sysrq-trigger` and waits. **Both EDU guests pass (2026-12-05, `4cee571a`):**
+  `run_guest.py` and `run_guest.py --iommu` `"passed": true`, no validation errors, both IRQ modes 144 checks,
+  RM API userspace 457, `iommu_dma_domain` true under `--iommu`. All PR gates are green now; open: CodeRabbit.
+  Still open before merge: CodeRabbit review (580-mode regression run and QEMU guests: passed).
+- *PR 619 CodeRabbit round (2026-12-05, pushed together, `11b841b4`..`db8d26d2`):* each finding checked against the
+  code; most were already fixed by the remote review commits, the rest fixed here: EXEC_HS_BINARY refuses
+  IMEM/DMEM over 16 MiB before touching the falcon and a failed one takes the 615 transport out of service; reply,
+  event and GSP_INIT consumers read only their own status record (`status_payload`), GMCAPI response data must fit
+  it; `rx_link` refuses an `entry_off` inside the peer's header (-12); the short RM RPC record is pinned as
+  ignored; the trial passes `ga10x_gsp_rm=615.71.09` and snapshots the reference `.err` logs and the reference
+  driver; tool fixes (decode_rmapi_tables relocation bound, extract_nvoc_methods per-owner dossier check, gmc_facts
+  refuses unexpandable CFLAGS, diff_rm_layouts drops its stand-in value); docs (OFFLINE_TESTING vector coverage,
+  PARITY RUSD/HOST_GET_CAPS_V2 on silicon, probe_fb_stats timeout). Two RUSD tests on the remote branch failed since
+  `0x65` became `rusd::UNCONFIRMED`; they now refuse with `NV_ERR_INVALID_ARGUMENT` (`nv-rs-core` lib: 1661 pass).
+  Skipped with reason: the msgq u32 slot wrap (same as `msgq.c` and the firmware's reader), `Seen::in_caps` RM
+  index (stock tests the NV2080 bit; the stock class list pins it), the trial's sysrq restart (by design; NO_REBOOT=1
+  exists).
+- *PR 619 CodeRabbit round 2 (2026-12-05, `9b794bc6`..`d4c707c2`):* each finding checked against the code and the
+  stock 615.71.09 sources. **Fixed:** gmc_keys reads a key's whole definition (`9b794bc6`); driver_profile binds key
+  reviews to both records and scans `rmapi/gpu.rs` for handled controls (`705b4fa6`); a pre-GSP GPU keeps the
+  profile's reported version (`8635870b`); RUSD link updates go through the held GPU, `HEAP_SIZE` honours
+  `vram_limit_mb` (`dfa5e505`); an accepted RUSD aggregate resets the retry budget (`8d0b2c04`); ATTACH_GPUS_TO_FD
+  keeps GPU IDs, not instances (`1c8581c2`, records reworked in `bc5da242` to avoid a struct-copy `memcpy`); GR/GPU
+  info copy-in plans use the interface's list capacity (`7bf4577a`, new profile fact `gpu_info_max_list_size`);
+  sub-page sysmem objects (the 0xc70-byte RUSD buffer) map their page and an imported 0xde object is a RUSD
+  reference like a dup (`bc5da242`); a GMCAPI boot failing before its firmware is loaded re-arms the one-boot guard
+  (`a0022dc4`); `driver_profile add --run-sha256` checks the `.run` before `--extract-only` runs it (`d4c707c2`).
+  **Not changed, by design (stock parity, please do not re-raise):**
+  - *RUSD link / `FEATURES_GSP_CLIENT` only after a confirmed INIT_USER_SHARED_DATA* (`ga10x.rs`, `gsp_route.rs`
+    `rusd_link`): stock `gpuCreateRusdMemory_IMPL` ignores the result of `gpuRusdInitPhysical`, and `_rusdSupported`
+    depends only on the buffer existing. Linking and advertising on buffer presence is the stock behaviour.
+  - *RUSD `request_data_poll` returns early when the mask is unchanged* (`rusd.rs`): stock
+    `gpushareddataCtrlCmdRequestDataPoll_IMPL` has the same shortcut; a transport-ambiguous send is already covered
+    by the `UNCONFIRMED` state, which forces the next reconcile.
+  - *RUSD interval change sends `lastPolledDataMask`* (`rusd.rs`): stock `_handlePollMaskHelper` sends the last
+    polled mask with the shorter interval, exactly as here.
+  - *RUSD early returns on removal* (`rusd.rs`): removal marks the buffer dirty and the aggregate is recomputed by
+    `reconcile` -> `helper` once the free completes; the early returns mirror `gpushareddataDestruct_IMPL`
+    (`!bConstructed` / no memdesc).
+  - *RUSD retry cap* (architecture): bounded by design so a dead GSP cannot spin cleanups; `8d0b2c04` gives every
+    accepted aggregate a fresh budget.
+  - *Suspend wait in `drain_gmc` / its caller* (`ga10x_gsp.rs`): stock `_kgspRpcDrainOneEvent` checks the condition
+    after each GMCAPI event and `_kgspRpcDrainEvents` once more after the drain; `drain_gmc` does the first, the
+    unload loop (`met = met || mailbox0 bit 31`) the second, including when no event arrived.
+  - *`export_slot` rollback via `purge_owner`* (`node.rs`, OS_UNIX_EXPORT_OBJECT_TO_FD): `init_export_fd` refuses an
+    fd that already has export state (`STATE_IN_USE`), so at that point every record of the owner was created by this
+    request; `purge_owner` removes exactly those.
+  **Deferred (feature, fails closed):** RM controls whose parameters exceed one RPC record (`gsp_route.rs`
+  `NOT_SUPPORTED`) need stock's large-RPC continuation protocol (`_issueRpcAndWaitLarge`,
+  `NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD`); until it is ported they are refused, never truncated.
+  **Open point found while checking:** stock's copy constructor of `GpuUserSharedData` gives a dup its own empty
+  poll mask and the default interval (`RS_IS_COPY_CTOR`), while `rusd::Table` treats a dup/import as another
+  reference to the original's mask; to be verified with a capture before changing.
+- *Trial 615-11 (run-20261205-171821, git 239288f6-dirty, `gsp_route_trace=1`): cause of the TSG failure found.*
+  Same result as 615-10 (machine healthy, nvidia-smi steps pass, `RM_ALLOC 0xa06c` = 0x1f), but the route trace has
+  no `alloc (client, object, class, status)` line for the TSG: `gsp_route::post` runs only after the core accepted
+  the alloc, so GSP-RM never saw it. **Cause:** master's lock-free `Node::prepare_alloc_stateless` (#518) sized the
+  parameter copy from the 580 table (`resources::parameter_size`: 0xa06c 20 bytes), while the server checks against
+  the active interface (`abi::parameter_size`, 615: 28) and refuses the mismatch with INVALID_ARGUMENT. Channels
+  escaped only because a 368-byte copy falls back to the locked `prepare`, which already used the active
+  interface. Classes whose 615 size differs from 580: 0xa06c (20/28), 0x503b (72/88), the channel classes
+  (368/376). **Fix:** the fast path uses `abi::parameter_size` (unchanged under 580); test
+  `prepare_alloc_stateless_matches_node_prepare` checks these classes under the 615 interface. Needs a new
+  prepare + run (`EXTRA_INSMOD=gsp_route_trace=1` stays useful: the `tsg:` step traces are in this build).
+- *Master merged (21 commits, 2026-12-05, up to 5e519089):* mostly GV11B/Jetson; for Ada relevant: VBIOS read through
+  `fw::pci_rom_offset` (0 for a plain PCI ROM), peer BAR1 PTEs non-coherent, UVM file capacity 16384, rtN kthread in
+  TASK_IDLE, dma-buf address bounds. Conflicts resolved: the Makefile `-u` list (union, `profile_select` kept),
+  `rmapi_node.rs` facts (`primary_device` and `pci_class`), the UVM tests (both added), and `gsp_route`'s host-only
+  list: `0x2080_183c` (BUS_GET_PCI_INFO_V2, in the stock 615 capture) is now answered by master's native 28-byte
+  body instead of GSP-RM, under 615 as well; in the 615 table it has the v1 form's flags (0x10518, no
+  ROUTE_TO_PHYSICAL), i.e. the kernel side's own control there too. `abi_tests` asserts this now; the next
+  `nvidia-smi -q` parity checks the bytes.
+- *For a new release (the user, e.g. 621.73.03):* `python3 tools/driver_profile.py add --ogkm
+  <open-gpu-kernel-modules@621.73.03> --run NVIDIA-Linux-x86_64-621.73.03.run`, then work off
+  `reports/driver-profiles/621.73.03.md` (docs/DRIVER_PROFILES.md).
+- *Open point (unchanged):* the GMCAPI path sends `NVGMC_SI_KERNEL_DRIVER_CHANGELIST` = the last official
+  changelist while the RM API reports `changelistNumber` 0; whether stock sends 0 to GSP-RM needs a capture.
+
+## 0-615. Branch `nv615-renew`: GSP-RM 615.71.09 on the GA10x path, merged into master's structure (2026-12-05 UTC)
+
+- **To test on the RTX 4090 (user's decision 2026-12-05, PR 619 review): a second 615 boot after a clean stop.**
+  The per-GPU guard (`ga10x.rs` `GMC_TRIED`) now re-arms when `end` confirms GSP-RM stopped (`fini.dma_closed`, no
+  HBM restore pending) after a successful boot, so the open after S3/s2idle resume or RTD3 boots GSP-RM 615 again;
+  a failed or unconfirmed boot still refuses later opens. Never run on hardware: check a suspend/resume (or
+  runtime-PM) cycle with `GSP_RM=615`, looking for `gmc: GSP-RM stopped cleanly; the next open boots it again`
+  followed by a second full 615 boot in the kernel log, then `nvidia-smi` and `cuda_basic` again.
+
+- **What this branch is.** `nv615`'s own commits ported onto master (`f3838d6`) as four commits, with one
+  implementation per behaviour instead of `nv615`'s and master's side by side. `nv615` itself merged master only up
+  to 2026-12-03 and conflicts with today's master in 11 files. `nv615`'s full trial log (615-1 to 615-8, P1 list)
+  is preserved verbatim in `reports/nv615-trial-log.md`; the scope analysis is `reports/nv615-port-scope.md`.
+- **Why master's flags do not replace it.** `gsp_abi=580|620` selects the framing of `gsp_bringup` only, and
+  `driver_version=auto` / `r620_translate` translate a 620.x *userspace* onto GSP-RM 580. Neither boots GSP-RM
+  615.71.09 (MCTP/NVDM queues with register-held counters, GMCAPI `GSP_INIT` with NVKV system/static info,
+  `EXEC_HS_BINARY`), and neither gives the 615 userspace its own RM API (615's control sizes differ from 620's, e.g.
+  0x20800102 580 vs 588 bytes, 0x2080012f 1664 vs 1824).
+- **Commits.** `f4e040f` trial harness + scope analysis; `e6e0cc5` 615 protocol core (`msgq615`, `nvkv`,
+  `gsp_615`, `fb_heap_615`; master's offline-only `gmcapi.rs` removed in favour of `nvkv`/`gsp_615`); `d1fefda`
+  the 615 userspace interface (`rmapi::abi` R580/R615 selects tables, identity, parameter sizes, GSS-legacy/BinaryApi
+  forwards, UVM routes; master's R620 resized sizes and `OPEN_RM_DISP_METHODS` are now part of the R580 interface
+  only); `cef195e` kernel/C (`ga10x_gsp_rm=580|615`, routing).
+- **One rule per behaviour (what changed against `nv615` and master):**
+  * GA10x element framing: the 580 header (`frame_element_payload`/`parse_reply`/`element_pages`) or `msgq615`;
+    master's never-used R620 branch of the GA10x framing (its `RPC_ABI` was fixed to R580) is removed.
+  * Kernel-side CPU-RM answers (link caps from config space, COHERENT/NONCOHERENT_DMA_FLAGS 5, DMABUF_CAPABILITY 1):
+    `gpu/cpu_rm_info.rs` for **both** releases (580's `kern_bus_ctrl.c` / `subdevice_ctrl_gpu_kernel.c` answer the
+    same), applied to every BUS/GPU_GET_INFO(_V2) reply on every path (`gsp_route::answer_cpu_rm_entries`); master's
+    `answer_dmabuf_capability` is folded in. **This changes 580 mode too** (link caps / DMA flags were GSP-RM's
+    answers there before): untested on silicon.
+  * Inline V2 controls built from v1 lists are sized from the active table (`gsp_param_size`,
+    `gr_info_v2_layout`; `abi_tests::gsp_side_info_v2_layouts_follow_the_table`): same numbers as before under 580.
+  * `r620_translate` (GR_GET_INFO batching, resized controls, the 376-byte channel struct) only toward GSP-RM 580:
+    615's channel struct is 376 bytes too, and would otherwise have been translated to 580's.
+  * Version string: Rust only (`VersionStore`, auto default follows `abi::current()`); `nv615`'s C override is gone.
+  * `rpc_615` reports whether a failed RPC was published, as master's `rpc_inplace_staged` callers expect (a failed
+    send counts as published, since part of a multi-element record may be in the queue).
+- **Offline checks (2026-12-05, container, no GPU):** `validate_all.sh --offline`: everything PASS except `modules`
+  and `guest_build` (no kernel tree in the container) and `test_symbol_conformance` (no `/sbin/modprobe`);
+  1606 core tests; the kernel staticlib built and linked, `check_kernel_module.py --object-only` PASS with IBT
+  enforced (largest stack 1016 B); `oracle_gsp_615.py` no diffs; all 615 oracle vectors and generators up to date;
+  `diff_uvm_ioctls_615.py --check-rust` 61 routes OK; `diff_rm_layouts_615.py --set kernel`: the 5 known differences,
+  all handled. Evidence category: offline only. **Nothing of this merged form has run on hardware.**
+- **Ported after the first push: `nv615`'s `96f488a` (after trial 615-9, 2026-12-03).** Trial 615-9 put P1-a..d on
+  silicon (`reports/nv615-trial-log.md`): parity digests equal, CUDA capture fields equal except a short list,
+  `total_mem` now exactly 0x5f0000 short of stock (was 414 MiB). The fixes after it, as one rule each:
+  * GPU id info IN_USE also for a GPU attached to a file (`NV_ESC_ATTACH_GPUS_TO_FD` -> `externalKernelClientCount`;
+    `gpuIsInUse` is the same in 580 and 615, so it applies to both); test `id_info_in_use_follows_attached_files`.
+  * `GPU_PHYS_IO_ADDR` / `gpuPhysIoAddr` 0 in the GSP-RM system info: the Linux open RM zeroes `GPUATTACHARG` and
+    never sets `ioPhysAddr` (580 `osinit.c` as 615). `nv615` changed it for 615 only; here **580 mode sends 0 too**
+    (master sent BAR 5): a boot-input change on the 580 path, untested on silicon.
+  * `tools/probe_fb_stats.py` passes NV0080/NV2080 parameters as nvidia-smi does and finds nvidia_rs's version file.
+- **Continued after the port (2026-12-05, offline only; the user runs tests and hardware trials on their machine):**
+  * `fa8a6f8` HOST_GET_CAPS_V2 (`0x0080_1402`, flags 0x518, not ROUTE_TO_PHYSICAL) answered by the native
+    `kernel_bus::host_caps` in both modes (stock `kbusGetDeviceCaps` on the CPU-RM, same in 580 and 615); trial 615-9
+    had GSP-RM's EXPLICIT_CACHE_FLUSH_REQD. Stock x86 answer: `[0, 0, 0]`.
+  * `f746992` P1-e RUSD (`0xde`) after stock 615 `gpu_user_shared_data.c`, new `rmapi::rusd` (+ tests) and
+    `memory_tests::rusd_objects_share_the_gpus_read_only_buffer`: one zeroed cached page per GPU, made and linked after
+    the GA10x 615 boot (`0x2080_0afe` with its DMA address, then `0x2080_0aff` {0, 500 ms; 100 ms if Tesla-branded}),
+    unlinked in `teardown`, freed on GPU removal (kept if GSP-RM was not confirmed stopped). Every `0xde` object maps it
+    (3184 bytes, read-only); alloc mask, `0xde0001`, `0xde0002` and frees follow `_handlePollMaskHelper`;
+    RUSD_GET_SUPPORTED_FEATURES (`0x2080_01ea`) answers NON_POLLING|POLLING. 615 mode only (580 mode serves 620
+    userspace with another layout). Not modelled: SET_FEATURES permanent mask, registry overrides, the PMA/BAR1
+    fields the CPU-RM writes itself (stay invalid, NVML falls back to controls).
+  * Offline: `cargo test --workspace` green (1618 core tests), kernel object built with IBT and
+    `check_kernel_module.py --object-only` PASS (largest stack 1016 B), `validate_all.sh --offline` 26 PASS; FAIL only
+    for the missing kernel build tree / `modprobe` in this container (`modules`, `guest_build`,
+    `test_symbol_conformance`).
+  * What to look at in the next 615 trial: `nvidia-smi` power usage no longer N/A, `nvidia-smi -q` clocks/utilisation
+    as stock, the route trace lines `RUSD ...` and the GSP note `615: RUSD buffer linked`, a clean unload.
+- **Next (on the 4090 machine, the user's decision):** a 580-mode regression run first (`sudo bash
+  tools/ada_single_gpu_trial.sh run`, no `GSP_RM`), because 580 mode changed (CPU-RM info rule, GPU_PHYS_IO_ADDR 0, master's code
+  paths); then `sudo GSP_RM=615 bash tools/ada_single_gpu_trial.sh run` (nvidia-smi, CUDA, parity suite, as trial 615-8). Still open from `nv615`: display class 0x73, `MEMACCT_GET_IMPL`, the CUDA heap 414 MiB smaller, PCIe D2H variance; master's
+  features added since 2026-12-03 (display instmem, GPU nice, memory mapper 0xfe) are untested in
+  615 mode.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**

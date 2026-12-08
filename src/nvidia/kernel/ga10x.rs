@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 
 use crate::ga10x_events::Events;
 use crate::ga10x_gsp::{
-    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO,
+    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EREMOTEIO,
 };
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
@@ -32,6 +32,9 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_acpi_sync_initial(pci: *mut c_void);
+    fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
+    fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
 }
 
 const MAX_GPUS: usize = 8;
@@ -1474,6 +1477,107 @@ impl Ga10xGpu {
         }
     }
 
+    #[inline(never)]
+    fn query_aux_power_state_locked(&mut self) -> Option<u32> {
+        if self.gmc() {
+            return None;
+        }
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let mut p = [0u8; 4];
+        match self.rm_control_with_copyback(c, s, fw::CMD_INTERNAL_PERF_GET_AUX_POWER_STATE, &mut p)
+        {
+            Ok((0, true)) => Some(u32::from_le_bytes(p)),
+            Ok((0, false)) => {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"perf: INTERNAL_PERF_GET_AUX_POWER_STATE empty reply\0",
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                None
+            }
+            Ok((st, _)) => {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"perf: INTERNAL_PERF_GET_AUX_POWER_STATE status\0",
+                    u64::from(st),
+                    0,
+                    0,
+                    0,
+                );
+                None
+            }
+            Err(e) => {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"perf: INTERNAL_PERF_GET_AUX_POWER_STATE rpc error\0",
+                    e as u64,
+                    0,
+                    0,
+                    0,
+                );
+                None
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn apply_power_control_locked(
+        &mut self,
+        cmd: u32,
+        val: u32,
+        label: &'static [u8],
+    ) -> Result<(u32, Option<u32>), i32> {
+        // The PERF power-state and aux-power-state controls have unverified 615 layouts under
+        // GMCAPI-release GSP-RM; refuse before dispatching any RPC.
+        if self.gmc() {
+            ga10x_gsp::note(
+                self.pci,
+                b"gmc: PERF power control off: GMCAPI-release 615 layouts not verified (cmd, val)\0",
+                u64::from(cmd),
+                u64::from(val),
+                0,
+                0,
+            );
+            return Err(EOPNOTSUPP);
+        }
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let mut p = val.to_le_bytes();
+        let st = self.rm_control(c, s, cmd, &mut p)?;
+        ga10x_gsp::note(self.pci, label, u64::from(val), u64::from(st), 0, 0);
+        let aux = if st == 0 {
+            self.query_aux_power_state_locked()
+        } else {
+            None
+        };
+        Ok((st, aux))
+    }
+
+    #[inline(never)]
+    fn set_power_source_locked(&mut self, on_battery: bool) -> Result<(u32, Option<u32>), i32> {
+        let state = if on_battery {
+            fw::PERF_POWER_SOURCE_BATTERY
+        } else {
+            fw::PERF_POWER_SOURCE_AC
+        };
+        self.apply_power_control_locked(
+            fw::CMD_PERF_SET_POWERSTATE,
+            state,
+            b"perf: SET_POWERSTATE (battery, status)\0",
+        )
+    }
+
+    #[inline(never)]
+    fn set_aux_power_state_locked(&mut self, aux_state: u32) -> Result<(u32, Option<u32>), i32> {
+        self.apply_power_control_locked(
+            fw::CMD_PERF_SET_AUX_POWER_STATE,
+            aux_state,
+            b"perf: SET_AUX_POWER_STATE (state, status)\0",
+        )
+    }
+
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
     /// Returns `(clean_teardown, pending_hbm_baseline)`: `clean_teardown` is `true` only when
     /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
@@ -1585,6 +1689,76 @@ pub(crate) fn hwmon_poll(
     let sample = g.poll_hwmon();
     unsafe { core::ptr::write(out, sample) };
     0
+}
+
+#[inline(never)]
+fn finish_power_control(
+    res: Result<(u32, Option<u32>), i32>,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    match res {
+        Ok((st, aux)) => {
+            if let Some(a) = aux {
+                if !out_aux_state.is_null() {
+                    unsafe { *out_aux_state = a };
+                }
+                if !out_has_aux.is_null() {
+                    unsafe { *out_has_aux = true };
+                }
+            } else if !out_has_aux.is_null() {
+                unsafe { *out_has_aux = false };
+            }
+            status_to_errno(st)
+        }
+        Err(e) => {
+            if !out_has_aux.is_null() {
+                unsafe { *out_has_aux = false };
+            }
+            e
+        }
+    }
+}
+
+/// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GSP-RM GPU.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn set_power_source(
+    gpu_id: u32,
+    on_battery: u32,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    if !out_has_aux.is_null() {
+        unsafe { *out_has_aux = false };
+    }
+    let Some(g) = get(gpu_id) else {
+        return ENODEV;
+    };
+    let res = g.set_power_source_locked(on_battery != 0);
+    finish_power_control(res, out_aux_state, out_has_aux)
+}
+
+/// Applies ACPI D-notifier aux power state (`0x2080_2092`, `0..=4 = P0..=P4`) on an active GA10x+
+/// GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn set_aux_power_state(
+    gpu_id: u32,
+    aux_state: u32,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    if !out_has_aux.is_null() {
+        unsafe { *out_has_aux = false };
+    }
+    if aux_state >= fw::PERF_AUX_POWER_STATE_COUNT {
+        return EINVAL;
+    }
+    let Some(g) = get(gpu_id) else {
+        return ENODEV;
+    };
+    let res = g.set_aux_power_state_locked(aux_state);
+    finish_power_control(res, out_aux_state, out_has_aux)
 }
 
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
@@ -1812,6 +1986,14 @@ fn publish_facts(gpu_id: u32) {
     unsafe { nv_rs_rmapi_node_unlock() };
 }
 
+/// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
+/// and requests SBIOS D-notifier state (`GPS_FUNC_REQUESTDXSTATE`) after GSP-RM finishes booting.
+#[inline(never)]
+fn sync_acpi_power_initial(pci: *mut c_void) {
+    unsafe { nv_rs_acpi_sync_initial(pci) };
+    unsafe { nv_rs_acpi_request_dnotifier(pci) };
+}
+
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
 /// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
 /// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
@@ -1823,6 +2005,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         boot(pci, gpu_id)?;
     }
     publish_facts(gpu_id);
+    sync_acpi_power_initial(pci);
     if level >= 9 {
         unsafe {
             nv_rs_rm_api_lock();
@@ -1866,6 +2049,7 @@ pub(crate) fn end(gpu_id: u32) {
                 stopped = true;
                 drop(h);
             }
+            unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
                 if ga10x_gsp::retry_ga100_hbm_baseline_restore(pci_raw, pending_hbm) {

@@ -20,7 +20,8 @@ def _load_tool(name: str):
     spec = importlib.util.spec_from_file_location(f"tool_{name}", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
-    spec.loader.exec_module(mod)
+    with mock.patch.object(sys, "path", [str(path.parent), *sys.path]):
+        spec.loader.exec_module(mod)
     return mod
 
 

@@ -3891,12 +3891,21 @@ struct PmuVbios {
     bit: u32,
     base: u32,
     expansion: u32,
+    /// 'P' token version found at `bit` (0 = none in the scanned span); logged at stage=2.
+    p_version: u32,
 }
 #[cfg(not(nv_rs_edu_guest))]
 impl PmuVbios {
     fn bytes(&self) -> &[u8] {
-        // Exclusively owned and at least GV100_MAX_BYTES >= len long.
-        unsafe { core::slice::from_raw_parts(self.image.pointer.cast::<u8>().as_ptr(), self.len) }
+        // Exclusively owned and GV100_MAX_BYTES long. Return the full captured PROM
+        // (matching `rom_bit::locate(buf, 0)`), not the PDE-truncated `self.len`, so
+        // BIT 'P' tokens or tables past the last PDE entry remain readable by `Vbios::new`.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.image.pointer.cast::<u8>().as_ptr(),
+                rom::GV100_MAX_BYTES,
+            )
+        }
     }
 }
 
@@ -3938,16 +3947,34 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
             .map(|e| (e.relative_offset, e.bytes, e.code_type)),
     );
     let len = (end as usize).min(rom::GV100_MAX_BYTES);
-    let bit = match rom_bit::locate(&buf[..len], 0) {
+    // Stock `_nv000892rm` scans the ENTIRE PROM object for the BIT header, not just the
+    // image-list span: on boards whose BIT 'P' v2 token or 'P' data lives past the last
+    // PDE entry, an image-list-truncated scan finds nothing (stage=2 on V100-PCIe).
+    let bit = match rom_bit::locate(buf, 0) {
         Ok(found) if found.status == NvStatus::OK => found.offset,
         _ => return Err(6),
     };
+    // 'P' token version near the BIT header, for the stage=2 diagnostic only.
+    let mut p_version = 0u32;
+    let hdr_size = *buf.get(bit as usize + 8).unwrap_or(&0) as usize;
+    let tok_size = *buf.get(bit as usize + 9).unwrap_or(&0) as usize;
+    let tok_count = *buf.get(bit as usize + 10).unwrap_or(&0) as usize;
+    if (6..=7).contains(&tok_size) {
+        for i in 0..tok_count {
+            let t = bit as usize + hdr_size + tok_size * i;
+            if *buf.get(t).unwrap_or(&0) == 0x50 {
+                p_version = u32::from(*buf.get(t + 1).unwrap_or(&0));
+                break;
+            }
+        }
+    }
     Ok(PmuVbios {
         image,
         len,
         bit,
         base,
         expansion,
+        p_version,
     })
 }
 
@@ -4073,6 +4100,22 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     record.map(|(mw, _)| mw)
 }
 
+/// Dry-runs every VBIOS group serializer before touching BAR2 or the live PMU,
+/// returning `Err(group_index + 1)` on the first malformed table so bring-up fails
+/// cleanly before any partial SET sequence is sent.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_validate_groups(vb: &gv100_pmu_tables::Vbios<'_>) -> Result<(), u32> {
+    let mut g = 0usize;
+    while g < gv100_pmu_tables::GROUPS.len() {
+        if gv100_pmu_tables::emit(vb, g, &mut |_, _| {}).is_none() {
+            return Err((g as u32) + 1);
+        }
+        g += 1;
+    }
+    Ok(())
+}
+
 /// Stock's boot sequence, built: the nine groups, each followed by its SET request, then
 /// three PWR_DEVICE copy-outs 1 s apart (as stock). Stops at the first failed command or
 /// halted PMU. Returns the commands completed; on success the copy-out shape is stored
@@ -4091,6 +4134,10 @@ fn pmu_built_sequence(
         log(2, 0xffff, 0, 0);
         return (0, 0);
     };
+    if let Err(bad_group) = pmu_validate_groups(vb) {
+        log(3, bad_group, 4, 0);
+        return (0, 0);
+    }
     log(2, mask, u32::from(count), 0);
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;
@@ -4161,7 +4208,18 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
         captured.base,
         captured.expansion,
     ) else {
-        unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, 1, 0) };
+        // Diagnostics: non-overlapping BIT header fields (header_size, token_size,
+        // token_count, 'P' token version) in `a`; PDE image-list len + base flag in `b`.
+        let img = captured.bytes();
+        let b = captured.bit as usize;
+        let hdr = |i: usize| img.get(b + i).copied().unwrap_or(0) as u32;
+        let packed = (hdr(8) << 24)
+            | (hdr(9) << 16)
+            | (hdr(10) << 8)
+            | (captured.p_version & 0xff);
+        let summary = (captured.len as u32).min(0x0fff_ffff)
+            | (u32::from(captured.base != 0) << 28);
+        unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, packed, summary) };
         return;
     };
     let saved = *field!(io, budget);

@@ -395,11 +395,25 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #ifdef CONFIG_PCI_IOV
                 struct nv_rs_vf_bar_snap vf_snaps[PCI_SRIOV_NUM_BARS];
                 bool any_vf_populated = nv_rs_pci_capture_vf_bar_snaps(pdev, vf_snaps);
+                bool vf_bars_assigned = any_vf_populated;
+                int vf_idx;
+
+                /* Firmware that already placed every VF BAR beside a large BAR1 leaves
+                 * nothing for a shrink to free, and the shrink costs the peer BAR1 window. */
+                for (vf_idx = 0; vf_idx < PCI_SRIOV_NUM_BARS; vf_idx++)
+                    if (vf_snaps[vf_idx].populated &&
+                        !nv_rs_pci_bar_is_assigned(pdev, PCI_IOV_RESOURCES + vf_idx))
+                        vf_bars_assigned = false;
+#else
+                const bool vf_bars_assigned = false;
 #endif
                 pr_info("nvidia_rs: %s: skipping BAR1 ReBAR expansion on SR-IOV PF/target device to preserve VF BAR1/BAR3 bridge windows\n",
                         pci_name(pdev));
 
-                if (had_bar1 &&
+                if (vf_bars_assigned) {
+                    dev_info(&pdev->dev,
+                             "nvidia_rs: SR-IOV VF BARs already assigned; keeping firmware BAR1 size\n");
+                } else if (had_bar1 &&
                     old_size > target_bar1_size &&
                     target_supported &&
                     (!host || !host->preserve_config)) {

@@ -8,6 +8,7 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
@@ -1602,18 +1603,45 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ADDRESS);
         }
         let pages = length / PAGE_4K;
+        // A one-page request needs one range lookup and the same two DMA
+        // translations as the general preflight/write path.
+        if pages == 1 {
+            let Some(range) = table.iter().find(|r| {
+                r.active
+                    && (tree_owner == 0 || r.owner == tree_owner)
+                    && base >= r.base
+                    && base < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+            }) else {
+                return Ok(status::INVALID_ADDRESS);
+            };
+            let page_idx = ((base - range.base) / PAGE_4K) as usize;
+            if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            if cpu.is_null() || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) } == 0 {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            if !tree.map_page_4k(base, phys, false, Protection::ReadWriteAtomic, false) {
+                return Ok(status::NO_MEMORY);
+            }
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            return Ok(status::OK);
+        }
+        let bounds = |r: &ManagedRange| {
+            (r.active && (tree_owner == 0 || r.owner == tree_owner))
+                .then(|| (r.base, r.base.saturating_add(u64::from(r.pages) * PAGE_4K)))
+        };
+        let mut cursor = RangeCursor::new(table.as_slice(), bounds);
         // Preflight range lookup and DMA translation before writing any PTE so
         // an invalid tail page never leaves a partial prefix mapped.
         for i in 0..pages {
             let Some(va) = i.checked_mul(PAGE_4K).and_then(|d| base.checked_add(d)) else {
                 return Ok(status::INVALID_ADDRESS);
             };
-            let Some(range) = table.iter().find(|r| {
-                r.active
-                    && (tree_owner == 0 || r.owner == tree_owner)
-                    && va >= r.base
-                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-            }) else {
+            let Some(range) = cursor.find(va) else {
                 return Ok(status::INVALID_ADDRESS);
             };
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
@@ -1631,12 +1659,7 @@ impl Backend for KernelUvmBackend {
         }
         for i in 0..pages {
             let va = base + i * PAGE_4K;
-            let Some(range) = table.iter().find(|r| {
-                r.active
-                    && (tree_owner == 0 || r.owner == tree_owner)
-                    && va >= r.base
-                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-            }) else {
+            let Some(range) = cursor.find(va) else {
                 return Ok(status::INVALID_ADDRESS);
             };
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
