@@ -11658,6 +11658,7 @@ pub(in crate::rmapi) mod pr10_tests {
         pub(in crate::rmapi) atomic_unpins: Vec<OsToken>,
         pub(in crate::rmapi) write_calls: usize,
         pub(in crate::rmapi) write_log: Vec<(OsToken, u64)>,
+        pub(in crate::rmapi) cas_attempts: usize,
         pub(in crate::rmapi) cmpxchg_log: Vec<(OsToken, u64, u8, u64, u64, bool)>,
         pub(in crate::rmapi) semsurf_work_wakes: usize,
         pub(in crate::rmapi) release_before_threshold_write: Option<(OsToken, u64, u64)>,
@@ -11954,6 +11955,7 @@ pub(in crate::rmapi) mod pr10_tests {
             expected: u64,
             desired: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
+            self.cas_attempts += 1;
             if self.busy_retry_tokens.contains(&pages) {
                 return Err(status::BUSY_RETRY);
             }
@@ -11993,6 +11995,7 @@ pub(in crate::rmapi) mod pr10_tests {
             expected: u32,
             desired: u32,
         ) -> Result<u32, nv_rs_abi::NvStatus> {
+            self.cas_attempts += 1;
             if self.busy_retry_tokens.contains(&pages) {
                 return Err(status::BUSY_RETRY);
             }

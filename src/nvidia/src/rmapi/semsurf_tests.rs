@@ -231,23 +231,67 @@ struct ThresholdWriteFault<'a> {
     fail_status: NvStatus,
 }
 
+impl ThresholdWriteFault<'_> {
+    fn fails_at(&self, pages: OsToken, offset: u64) -> bool {
+        self.fail_status != status::OK
+            && pages == self.fail_token
+            && match self.offsets {
+                WriteOffsets::Exact(failed_offset) => offset == failed_offset,
+                WriteOffsets::Suffix(first_offset) => offset >= first_offset,
+            }
+    }
+}
+
 impl OsMemory for ThresholdWriteFault<'_> {
     forward_page_memory!();
-    forward_memory!(kernel_read, kernel_read_u64_status, kernel_read_u32_status);
+    forward_memory!(
+        check_atomic_backing,
+        kernel_read,
+        kernel_read_u64_status,
+        kernel_read_u32_status
+    );
 
     fn schedule_semsurf_work(&mut self) {
         self.inner.schedule_semsurf_work();
     }
 
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
-        let fail = match self.offsets {
-            WriteOffsets::Exact(failed_offset) => offset == failed_offset,
-            WriteOffsets::Suffix(first_offset) => offset >= first_offset,
-        };
-        if pages == self.fail_token && fail {
+        if self.fails_at(pages, offset) {
             return self.fail_status;
         }
         self.inner.kernel_write(gpu, pages, offset, bytes)
+    }
+
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u64,
+        desired: u64,
+    ) -> Result<u64, NvStatus> {
+        if self.fails_at(pages, offset) {
+            self.inner.cas_attempts += 1;
+            return Err(self.fail_status);
+        }
+        self.inner
+            .kernel_cmpxchg_u64(gpu, pages, offset, expected, desired)
+    }
+
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<u32, NvStatus> {
+        if self.fails_at(pages, offset) {
+            self.inner.cas_attempts += 1;
+            return Err(self.fail_status);
+        }
+        self.inner
+            .kernel_cmpxchg_u32(gpu, pages, offset, expected, desired)
     }
 }
 
@@ -2732,7 +2776,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     let mut sv_eq = [0u8; 16];
     sv_eq[8..16].copy_from_slice(&10u64.to_le_bytes());
     let log_before = os.write_log.len();
-    let cas_before = os.cmpxchg_log.len();
+    let cas_before = os.cas_attempts;
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2748,7 +2792,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         status::OK.0
     );
     assert_eq!(os.write_log[log_before..], [(tok_64, 0)]);
-    assert_eq!(os.cmpxchg_log.len(), cas_before);
+    assert_eq!(os.cas_attempts, cas_before);
     assert_eq!(os.read_u64(tok_64, 0), 10);
 
     // Split 32-bit `SET_VALUE` on bounced `max` backing raises `maxSubmitted` via
@@ -2808,44 +2852,26 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         0x1_0000_0025
     );
 
-    // A transient low-word write error on a bounced split backing must NOT enter the CAS rollback
-    // path or poison the slot (`maxSubmitted` stays monotonically raised and retry succeeds).
     os.non_atomic_tokens.clear();
     os.non_atomic_tokens.push(tok_m1);
     os.write_u64(tok_x, 0, 10);
     os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
     let mut sv_retry = [0u8; 16];
     sv_retry[8..16].copy_from_slice(&0x2_0000_0030u64.to_le_bytes());
-    {
-        let mut fault_os = ThresholdWriteFault {
-            inner: &mut os,
-            fail_token: tok_x,
-            offsets: WriteOffsets::Exact(0),
-            fail_status: status::BUSY_RETRY,
-        };
-        assert_eq!(
-            ctrl_with_flags(
-                &mut node,
-                &mut fault_os,
-                &mut eng,
-                who,
-                cl,
-                0xda41,
-                0x00da_0004,
-                0,
-                &mut sv_retry,
-            ),
-            status::BUSY_RETRY.0
-        );
-    }
-    assert_eq!(
-        os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
-        0x2_0000_0030
-    );
-    assert_eq!(
+    let rec = node
+        .classes
+        .find_semsurf(node.classes.find(cl, 0xda41).unwrap().instance)
+        .unwrap();
+    let mut fault_os = ThresholdWriteFault {
+        inner: &mut os,
+        fail_token: tok_x,
+        offsets: WriteOffsets::Exact(0),
+        fail_status: status::BUSY_RETRY,
+    };
+    let mut set_split = |node: &mut Node, os: &mut ThresholdWriteFault<'_>| {
         ctrl_with_flags(
-            &mut node,
-            &mut os,
+            node,
+            os,
             &mut eng,
             who,
             cl,
@@ -2853,13 +2879,42 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             0x00da_0004,
             0,
             &mut sv_retry,
-        ),
-        status::OK.0
+        )
+    };
+    assert_eq!(set_split(&mut node, &mut fault_os), status::BUSY_RETRY.0);
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
+        Ok(10)
     );
-    assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 0x30);
-    os.non_atomic_tokens.clear();
-    os.write_u64(tok_x, 0, 10);
-    os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
+    assert_eq!(
+        fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        10
+    );
+
+    fault_os.fail_status = status::OK;
+    assert_eq!(set_split(&mut node, &mut fault_os), status::OK.0);
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
+        Ok(0x2_0000_0030)
+    );
+    assert_eq!(fault_os.inner.cas_attempts, cas_before);
+    fault_os.inner.non_atomic_tokens.clear();
+    fault_os.inner.write_u64(tok_x, 0, 10);
+    fault_os
+        .inner
+        .write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
+
+    fault_os.fail_status = status::NOT_SUPPORTED;
+    assert_eq!(set_split(&mut node, &mut fault_os), status::NOT_SUPPORTED.0);
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
+        Ok(10)
+    );
+    assert_eq!(
+        fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        10
+    );
+    assert_eq!(fault_os.inner.cas_attempts, cas_before + 3);
 
     // Equal SET_VALUE writes once per payload on supported coherent backing: one native 8-byte
     // payload CAS and one split 4-byte low-word CAS (without touching `maxSubmitted`).
@@ -5741,10 +5796,7 @@ fn sem_surf_round7_transient_no_memory_retains_waiters() {
                 tok_max,
                 slot2_off,
             ),
-            Some(super::gpu::SplitSlotFailureKind::PendingRollback {
-                orig_max: 10,
-                provisional_max: 0x1_0000_0030,
-            }),
+            Some(SplitSlotFailureKind::PendingRollback(SplitMaxRollback::atomic(10, 0x1_0000_0030))),
             "NO_MEMORY rollback failure must record PendingRollback with original and provisional maxSubmitted"
         );
     });
@@ -6432,10 +6484,9 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
                 tok_max,
                 slot2_off,
             ),
-            Some(super::gpu::SplitSlotFailureKind::PendingRollback {
-                orig_max: 10,
-                provisional_max: 0x1_0000_0077,
-            }),
+            Some(SplitSlotFailureKind::PendingRollback(
+                SplitMaxRollback::atomic(10, 0x1_0000_0077)
+            )),
             "transient rollback failure in write_semsurf_value must record PendingRollback"
         );
     });
