@@ -131,6 +131,31 @@ impl MapperFixture {
             .record_unconfirmed_dma_map(&mut self.os, &mut self.engine, pin, touched, false);
     }
 
+    fn record_live_dma_map(&mut self) -> DmaMapRecord {
+        let phys = self.phys(PHYS);
+        assert!(self.node.classes.memory.pin_export(phys.gpu, phys.backing));
+        let record = DmaMapRecord {
+            client: self.client,
+            dma: DMA,
+            memory: PHYS,
+            resolved_mem: PHYS,
+            gpu: GPU,
+            space_pdb: PDB,
+            space_id: SPACE,
+            va: VA,
+            size: SPAN,
+            phys_gpu: phys.gpu,
+            phys_size: phys.size,
+            phys_backing: Some(phys.backing),
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        assert_eq!(self.node.classes.record_dma_map(record), Ok(None));
+        record
+    }
+
     fn release(&mut self, pin: MemMapperMapPin) {
         self.node
             .release_mem_mapper_map_pin(&mut self.os, &mut self.engine, pin);
@@ -220,27 +245,7 @@ fn round14_mem_mapper_overlapping_map_blocked_until_pending_cleanup_retires() {
 #[test]
 fn round15_mem_mapper_rejects_live_dma_map_overlap_and_matches_shared_space_id() {
     let mut f = MapperFixture::new();
-    let phys = f.phys(PHYS);
-    assert!(f.node.classes.memory.pin_export(phys.gpu, phys.backing));
-    let record = DmaMapRecord {
-        client: f.client,
-        dma: DMA,
-        memory: PHYS,
-        resolved_mem: PHYS,
-        gpu: GPU,
-        space_pdb: PDB,
-        space_id: SPACE,
-        va: VA,
-        size: SPAN,
-        phys_gpu: phys.gpu,
-        phys_size: phys.size,
-        phys_backing: Some(phys.backing),
-        pending_cleanup: false,
-        hw_mapped: true,
-        mem_mapper_cleanup: false,
-        dma_sparse: false,
-    };
-    assert_eq!(f.node.classes.record_dma_map(record), Ok(None));
+    let record = f.record_live_dma_map();
     assert_eq!(
         f.admit(f.client, DMA + 1, VA + 0x1000, PHYS),
         Err(status::INVALID_ARGUMENT)
@@ -269,6 +274,38 @@ fn round15_mem_mapper_rejects_live_dma_map_overlap_and_matches_shared_space_id()
         f.admit(f.client + 1, DMA + 1, VA + SPAN, PHYS),
         Err(status::BUSY_RETRY)
     );
+}
+
+#[test]
+fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_ranges() {
+    let mut f = MapperFixture::new();
+    let record = f.record_live_dma_map();
+    for dma in [DMA, DMA + 1] {
+        assert_eq!(
+            f.node.check_mem_mapper_dma_ownership(
+                f.client,
+                dma,
+                GPU,
+                PDB,
+                SPACE,
+                VA + 0x1000..VA + SPAN,
+            ),
+            Err(status::INVALID_ARGUMENT)
+        );
+    }
+
+    let adjacent = VA + SPAN;
+    let pin = f.admit(f.client, DMA, adjacent, PHYS).unwrap();
+    assert_eq!(
+        f.node.complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, true, Ok(())),
+        Ok(true)
+    );
+    assert_eq!(
+        f.node.check_mem_mapper_dma_ownership(f.client, DMA, GPU, PDB, SPACE, adjacent..adjacent + SPAN),
+        Ok(())
+    );
+    assert_eq!(f.node.classes.find_dma_map(f.client, DMA, PHYS, VA), Some(record));
+    assert_eq!(f.node.classes.memory.export_pin_count(), 1);
 }
 
 #[test]

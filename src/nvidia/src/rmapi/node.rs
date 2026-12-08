@@ -2276,6 +2276,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    pub fn check_mem_mapper_dma_ownership(
+        &self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        range: core::ops::Range<u64>,
+    ) -> Result<(), NvStatus> {
+        if !range.is_empty()
+            && self.classes.has_overlapping_dma_map_in_space(
+                client,
+                dma,
+                gpu,
+                space_pdb,
+                space_id,
+                range.start,
+                range.end,
+                false,
+            )
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        Ok(())
+    }
+
     /// Reserves the cleanup record and pins the backing before a Memory Mapper MAP writes PTEs.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -2301,25 +2327,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return Err(status::INVALID_ARGUMENT);
         }
-        if size != 0 {
+        if size != 0
+            && self.classes.has_overlapping_dma_map_in_space(
+                client, dma, gpu, space_pdb, space_id, va, end, true,
+            )
+        {
+            self.retry_overlapping_pending_dma_cleanups(
+                os, engine, client, dma, gpu, space_pdb, space_id, va, size,
+            );
             if self.classes.has_overlapping_dma_map_in_space(
                 client, dma, gpu, space_pdb, space_id, va, end, true,
             ) {
-                self.retry_overlapping_pending_dma_cleanups(
-                    os, engine, client, dma, gpu, space_pdb, space_id, va, size,
-                );
-                if self.classes.has_overlapping_dma_map_in_space(
-                    client, dma, gpu, space_pdb, space_id, va, end, true,
-                ) {
-                    return Err(status::BUSY_RETRY);
-                }
-            }
-            if self.classes.has_overlapping_dma_map_in_space(
-                client, dma, gpu, space_pdb, space_id, va, end, false,
-            ) {
-                return Err(status::INVALID_ARGUMENT);
+                return Err(status::BUSY_RETRY);
             }
         }
+        self.check_mem_mapper_dma_ownership(client, dma, gpu, space_pdb, space_id, va..end)?;
         let record = DmaMapRecord {
             client,
             dma,

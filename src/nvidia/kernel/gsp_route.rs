@@ -3534,22 +3534,26 @@ fn post_map_memory_dma(
     }
 }
 
-/// Unmaps `[raw_va .. raw_va + req_sz)` from the GA10x page tables (restoring `SPARSE_PTE` when
-/// `h_dma` is a `FLAG_SPARSE` virtual allocation) without flushing FB / invalidating TLB; returns
-/// `Ok(Some(root))` when PTEs were modified, or `Err((Some(root), errno))` if partial-unmap
-/// demotion failed (e.g. `ENOMEM`).
+struct Ga10xDmaUnmap {
+    root: u64,
+    space_id: u64,
+    va: u64,
+    end: u64,
+    sparse: bool,
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn unmap_dma_ga10x_no_flush(
+fn prepare_ga10x_dma_unmap(
     node: &Node,
-    g: &mut Ga10xGpu,
+    g: &Ga10xGpu,
     client: u32,
     raw_dev: u32,
     h_dma: u32,
     h_mem: u32,
     raw_va: u64,
     req_sz: u64,
-) -> Result<Option<u64>, (Option<u64>, i32)> {
+) -> Option<Ga10xDmaUnmap> {
     let page_off = raw_va & 0xfff;
     let va = raw_va & !0xfff;
     let dma_obj = node.classes.memory.find(client, h_dma);
@@ -3584,9 +3588,7 @@ fn unmap_dma_ga10x_no_flush(
     } else {
         explicit_space
     };
-    let Some(root) = objs::vas_root(g, client, space) else {
-        return Ok(None);
-    };
+    let (root, space_id) = objs::vas_root_and_space_id(g, client, space)?;
     let sz = if req_sz != 0 {
         page_off.saturating_add(req_sz)
     } else if let Some(m) = mem_obj {
@@ -3596,27 +3598,32 @@ fn unmap_dma_ga10x_no_flush(
     } else {
         range_sz
     };
-    let Some(va_end_excl) = va.checked_add(sz) else {
-        return Ok(None);
-    };
-    if sz != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
-        return Ok(None);
+    let va_end_excl = va.checked_add(sz)?;
+    if sz == 0 || (va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START) {
+        return None;
     }
-    let total_pages = sz.div_ceil(0x1000);
-    if total_pages == 0 {
-        return Ok(None);
-    }
+    Some(Ga10xDmaUnmap {
+        root,
+        space_id,
+        va,
+        end: va_end_excl,
+        sparse: dma_sparse,
+    })
+}
+
+#[inline(never)]
+fn unmap_dma_ga10x_no_flush(g: &mut Ga10xGpu, unmap: &Ga10xDmaUnmap) -> Result<(), i32> {
     const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
+    let total_pages = (unmap.end - unmap.va).div_ceil(0x1000);
     let mut done = 0u64;
     while done < total_pages {
         let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-        let cur_va = va + (done << 12);
-        if let Err(e) = g.mem.unmap4k_range_opt(root, cur_va, chunk, dma_sparse) {
-            return Err((Some(root), e));
-        }
+        let cur_va = unmap.va + (done << 12);
+        g.mem
+            .unmap4k_range_opt(unmap.root, cur_va, chunk, unmap.sparse)?;
         done += chunk;
     }
-    Ok(Some(root))
+    Ok(())
 }
 
 /// Unmaps `hMemory` pages from the GA10x kernel-managed `0x90f1` VA space (or implicit device
@@ -3662,7 +3669,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     };
     // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
     // otherwise checked page-rounded `page_off + req_sz` capped at `mapped_size`. Passing
-    // `va_aligned` ensures `unmap_dma_ga10x_no_flush` sees `page_off == 0` and does not add
+    // `va_aligned` ensures `prepare_ga10x_dma_unmap` sees `page_off == 0` and does not add
     // `page_off` twice.
     let effective_sz = if req_sz == 0 {
         dm.mapped_size
@@ -3679,7 +3686,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         .classes
         .find_dma_map(client, h_dma, h_mem, va_aligned)
         .map_or(0, |r| r.space_id);
-    match unmap_dma_ga10x_no_flush(
+    let unmap = prepare_ga10x_dma_unmap(
         node,
         g,
         client,
@@ -3688,23 +3695,17 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         h_mem,
         va_aligned,
         effective_sz,
-    ) {
-        Ok(Some(root)) => {
-            if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
-                return Some(ST_TIMEOUT);
-            }
-            record_pre_unmapped_dma(gpu, root, space_id, va_aligned, effective_sz);
-            None
-        }
-        Ok(None) => None,
-        Err((root_opt, _)) => {
-            if let Some(root) = root_opt {
-                let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate(root);
-            }
-            Some(ST_NO_MEMORY)
-        }
+    )?;
+    if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
+        let _ = g.mem.fb_flush();
+        let _ = g.mem.tlb_invalidate(unmap.root);
+        return Some(ST_NO_MEMORY);
     }
+    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(unmap.root).is_err() {
+        return Some(ST_TIMEOUT);
+    }
+    record_pre_unmapped_dma(gpu, unmap.root, space_id, va_aligned, effective_sz);
+    None
 }
 
 /// Records a host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance allocated under a GA10x subdevice
@@ -4022,7 +4023,7 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            match unmap_dma_ga10x_no_flush(
+            let Some(unmap) = prepare_ga10x_dma_unmap(
                 node,
                 g,
                 mm.client,
@@ -4031,16 +4032,22 @@ fn exec_mm_op(
                 0,
                 va,
                 op.size,
-            ) {
-                Ok(Some(root)) => sync_dma_vas(g, root)?,
-                Ok(None) => {}
-                Err((root, _)) => {
-                    if let Some(root) = root {
-                        sync_dma_vas(g, root)?;
-                    }
-                    return Err(ST_NO_MEMORY);
-                }
-            }
+            ) else {
+                return Ok(true);
+            };
+            // Live RMAPI DMA mappings must be unmapped via NV04_UNMAP_MEMORY_DMA.
+            node.check_mem_mapper_dma_ownership(
+                mm.client,
+                op.h_virt,
+                mm.gpu,
+                unmap.root,
+                unmap.space_id,
+                unmap.va..unmap.end,
+            )
+            .map_err(|st| st.0)?;
+            let result = unmap_dma_ga10x_no_flush(g, &unmap);
+            sync_dma_vas(g, unmap.root)?;
+            result.map_err(|_| ST_NO_MEMORY)?;
             Ok(true)
         }
         // 3: SEMAPHORE_WAIT (non-blocking check; lowers monitoredFenceThreshold on block)
