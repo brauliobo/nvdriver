@@ -1031,7 +1031,7 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
         0
     );
 
-    // SET_VALUE to 5 succeeds; backwards signal 4 is rejected with INVALID_ARGUMENT.
+    // SET_VALUE writes both 5 and the lower value 4.
     let mut set_p = [0u8; 16];
     set_p[8..16].copy_from_slice(&5u64.to_le_bytes());
     assert_eq!(
@@ -1062,9 +1062,9 @@ fn sem_surf_waiter_signal_split_wrap_alias_chain_retry_and_event_callback() {
             0,
             &mut set_p
         ),
-        status::INVALID_ARGUMENT.0
+        status::OK.0
     );
-    assert_eq!(os.read_u64(tok1, 0), 5);
+    assert_eq!(os.read_u64(tok1, 0), 4);
 
     // Alias waiter chaining + OS event notification:
     // - waiter 1 on 0xda02: wait >= 10 -> write 20, notify ev1
@@ -2489,8 +2489,8 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
         0
     );
 
-    // 4) SET_VALUE atomic monotonic raise (both 64-bit and split 32-bit):
-    // (a) 64-bit: slot 1 currently 0; SET_VALUE(0) is a clean no-op (OK).
+    // 4) SET_VALUE writes the requested value for both slot widths.
+    // (a) 64-bit: slot 1 currently 0; SET_VALUE(0) succeeds.
     let mut sv = [0u8; 16];
     sv[0..8].copy_from_slice(&1u64.to_le_bytes());
     sv[8..16].copy_from_slice(&0u64.to_le_bytes());
@@ -2509,7 +2509,7 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
         0
     );
     // Raise slot 1 to 10, then simulate concurrent GPU advance to 50 before CAS of SET_VALUE(20):
-    // must reject with INVALID_ARGUMENT and preserve 50!
+    // the requested value replaces 50.
     sv[8..16].copy_from_slice(&10u64.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
@@ -2540,11 +2540,11 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
             0,
             &mut sv,
         ),
-        status::INVALID_ARGUMENT.0
+        status::OK.0
     );
-    assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 50);
-    // Downward update (49 < 50) rejected cleanly.
-    sv[8..16].copy_from_slice(&49u64.to_le_bytes());
+    assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 20);
+    // A subsequent decrease succeeds.
+    sv[8..16].copy_from_slice(&19u64.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2557,12 +2557,12 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
             0,
             &mut sv,
         ),
-        status::INVALID_ARGUMENT.0
+        status::OK.0
     );
-    assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 50);
+    assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 19);
 
     // (b) Split 32-bit: set slot 0 to 10, then simulate concurrent GPU advance to 40
-    // before CAS of SET_VALUE(25): must reject with INVALID_ARGUMENT and preserve 40!
+    // before CAS of SET_VALUE(25). The low word changes while maxSubmitted stays at 40.
     os.write_u64(tok_split_sem, 0, 10);
     os.write_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF, 40);
     os.race_before_cmpxchg_u32 = Some((tok_split_sem, 0, 40));
@@ -2580,9 +2580,26 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
             0,
             &mut sv_split,
         ),
-        status::INVALID_ARGUMENT.0
+        status::OK.0
     );
-    assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 40);
+    assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 25);
+    assert_eq!(os.read_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF), 40);
+    sv_split[8..16].copy_from_slice(&24u64.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            0xda30,
+            0x00da_0004,
+            0,
+            &mut sv_split,
+        ),
+        status::OK.0
+    );
+    assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 24);
     assert_eq!(os.read_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF), 40);
 }
 
@@ -2685,7 +2702,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     );
 
     // 1) Equal SET_VALUE on a non-atomic/bounced backing returns NOT_SUPPORTED, while
-    //    supported backing returns OK without writing.
+    //    supported backing writes the value again.
     os.write_u64(tok_64, 0, 10);
     os.non_atomic_tokens.push(tok_64);
     let mut sv_eq = [0u8; 16];
@@ -2728,7 +2745,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     assert_eq!(os.write_calls, writes_before);
     os.non_atomic_tokens.clear();
 
-    // Now supported backing: equal SET_VALUE returns OK without issuing any write.
+    // Equal SET_VALUE writes once per payload on supported backing.
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2757,7 +2774,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         ),
         0
     );
-    assert_eq!(os.write_calls, writes_before);
+    assert_eq!(os.write_calls, writes_before + 2);
 
     // 2) Auto-update REGISTER_WAITER on a non-atomic/bounced backing is rejected upfront
     //    with NOT_SUPPORTED and NOT enqueued.
@@ -2882,8 +2899,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     // 3) Split-counter epoch-change race:
     //    max=0xffff_ffff, payload=0xffff_fffe advancing to max=0x1_0000_0002, payload=2
     //    after max1 read and before payload read during SET_VALUE(3):
-    //    SET_VALUE(3) must detect the epoch change and reject with INVALID_ARGUMENT
-    //    without writing 3.
+    //    SET_VALUE(3) writes the low word and preserves the advanced maxSubmitted.
     os.write_u64(tok_x, 0, 0xffff_fffe);
     os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 0xffff_ffff);
     os.race_after_max_read = Some((
@@ -2908,9 +2924,9 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             0,
             &mut sv3,
         ),
-        status::INVALID_ARGUMENT.0
+        status::OK.0
     );
-    assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 2);
+    assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 3);
     assert_eq!(
         os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
         0x1_0000_0002
@@ -2990,7 +3006,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
                     fail_u32: true,
                 };
                 assert_eq!(
-                    super::gpu::GpuClasses::<64>::set_semsurf_value_monotonic_in(
+                    super::gpu::GpuClasses::<64>::set_semsurf_value_in(
                         memory,
                         in_flight,
                         failures,
@@ -3017,7 +3033,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     // And a subsequent valid SET_VALUE(0x1_0000_0014) succeeds cleanly.
     assert_eq!(
         node.classes
-            .set_semsurf_value_monotonic(&rec_split, 0, 0x1_0000_0014, &mut os),
+            .set_semsurf_value(&rec_split, 0, 0x1_0000_0014, &mut os),
         status::OK
     );
     assert_eq!(
@@ -3243,7 +3259,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     let tok_64 = os.pages[4].0;
 
     // Allocate two split surfaces (0xda50 for raise_semsurf_value, 0xda51 for
-    // set_semsurf_value_monotonic) on a pre-Ampere split-mode GPU and one 64-bit surface (0xda52).
+    // set_semsurf_value) on a pre-Ampere split-mode GPU and one 64-bit surface (0xda52).
     node.gpus.add(gv100_split(1, 0x0001_1061)).unwrap();
     node.gpu_open(1).unwrap();
     let mut dev_split_p = device_block(cl);
@@ -3387,7 +3403,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         Ok(7)
     );
 
-    // 1b) `atomic_set_monotonic_split_32`: if a concurrent writer already raised
+    // 1b) `atomic_set_split_32`: if a concurrent writer already raised
     // maxSubmitted past desired (`prev > desired`), rollback sees `Ok(prev > desired)`
     // and does NOT poison the slot.
     os.write_u64(tok_set_sem, 0, 10);
@@ -3398,7 +3414,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
             Some((tok_set_max, SEMSURF_MAX_SUBMITTED_OFF, 0x1_0000_0030));
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_set, 0, 0x1_0000_0014, &mut df_os),
+                .set_semsurf_value(&rec_set, 0, 0x1_0000_0014, &mut df_os),
             status::INVALID_STATE
         );
         assert_eq!(df_os.u64_cas_calls, 2);
@@ -3412,7 +3428,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         Ok(0x1_0000_000a)
     );
 
-    // 1c) `atomic_set_monotonic_split_32`: when BOTH payload CAS and rollback CAS fail,
+    // 1c) `atomic_set_split_32`: when BOTH payload CAS and rollback CAS fail,
     // slot 0 IS poisoned and subsequent reads return Err(status::INVALID_STATE).
     os.write_u64(tok_set_sem, 0, 10);
     os.write_u64(tok_set_max, SEMSURF_MAX_SUBMITTED_OFF, 10);
@@ -3420,7 +3436,7 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         let mut df_os = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_set, 0, 0x1_0000_0014, &mut df_os),
+                .set_semsurf_value(&rec_set, 0, 0x1_0000_0014, &mut df_os),
             status::INVALID_STATE
         );
         assert_eq!(df_os.u64_cas_calls, 2);
@@ -3668,7 +3684,7 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
         let mut df = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_a, idx, 0x1_0000_0014, &mut df),
+                .set_semsurf_value(&rec_a, idx, 0x1_0000_0014, &mut df),
             status::INVALID_STATE
         );
         assert_eq!(df.u64_cas_calls, 2);
@@ -3718,7 +3734,7 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
     let writes_before = os.write_calls;
     assert_eq!(
         node.classes
-            .set_semsurf_value_monotonic(&rec_a, 8, 0x1_0000_0050, &mut os),
+            .set_semsurf_value(&rec_a, 8, 0x1_0000_0050, &mut os),
         status::INSUFFICIENT_RESOURCES
     );
     assert_eq!(os.write_calls, writes_before);
@@ -3764,7 +3780,7 @@ fn sem_surf_round5_poison_slot_reservation_no_global_overflow_and_recovery() {
     // slots are completely full!
     assert_eq!(
         node.classes
-            .set_semsurf_value_monotonic(&rec_b, 0, 0x1_0000_0050, &mut os),
+            .set_semsurf_value(&rec_b, 0, 0x1_0000_0050, &mut os),
         status::OK
     );
     {
@@ -3979,7 +3995,7 @@ fn sem_surf_round5_seqlock_interleaving_rejects_provisional_rollback() {
                         saw_mid_read: None,
                     };
                     assert_eq!(
-                        super::gpu::GpuClasses::<64>::set_semsurf_value_monotonic_in(
+                        super::gpu::GpuClasses::<64>::set_semsurf_value_in(
                             self.memory,
                             self.in_flight,
                             &mut failures,
@@ -4293,7 +4309,7 @@ fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
         let mut pos = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_a, 0, 0x1_0000_0014, &mut pos),
+                .set_semsurf_value(&rec_a, 0, 0x1_0000_0014, &mut pos),
             status::INVALID_STATE
         );
     }
@@ -4344,7 +4360,7 @@ fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
     );
     assert_eq!(
         node.classes
-            .set_semsurf_value_monotonic(&rec_b, 0, 0x2_0000_0000, &mut os),
+            .set_semsurf_value(&rec_b, 0, 0x2_0000_0000, &mut os),
         status::INVALID_STATE
     );
     assert_eq!(
@@ -4402,7 +4418,7 @@ fn sem_surf_round6_poison_keyed_only_to_max_submitted_backing() {
         let mut pos = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_s, 0, 0x1_0000_0014, &mut pos),
+                .set_semsurf_value(&rec_s, 0, 0x1_0000_0014, &mut pos),
             status::INVALID_STATE
         );
     }
@@ -4581,7 +4597,7 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
     }
     assert_eq!(
         node.classes
-            .set_semsurf_value_monotonic(&rec, 0, 0x1_0000_0020, &mut os),
+            .set_semsurf_value(&rec, 0, 0x1_0000_0020, &mut os),
         status::OK
     );
     {
@@ -4595,7 +4611,7 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
         );
     }
 
-    // 2) Slot 1: `set_semsurf_value_monotonic` enters `PendingRollback`, then directly recovers on retry.
+    // 2) Slot 1: `set_semsurf_value` enters `PendingRollback`, then directly recovers on retry.
     {
         let mut br = BusyRollbackOs {
             inner: &mut os,
@@ -4603,7 +4619,7 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
         };
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec, 1, 0x1_0000_0014, &mut br),
+                .set_semsurf_value(&rec, 1, 0x1_0000_0014, &mut br),
             status::BUSY_RETRY
         );
     }
@@ -4619,7 +4635,7 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
     }
     assert_eq!(
         node.classes
-            .set_semsurf_value_monotonic(&rec, 1, 0x1_0000_0030, &mut os),
+            .set_semsurf_value(&rec, 1, 0x1_0000_0030, &mut os),
         status::OK
     );
     {
@@ -4918,7 +4934,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         let mut pf = SplitCasFault::new(&mut os);
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec_split, idx, 0x1_0000_0014, &mut pf),
+                .set_semsurf_value(&rec_split, idx, 0x1_0000_0014, &mut pf),
             status::INVALID_STATE
         );
     }
@@ -5171,7 +5187,7 @@ fn sem_surf_round7_pending_rollback_capacity_recovery_retains_waiters() {
         };
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec, idx, 0x1_0000_0014, &mut br),
+                .set_semsurf_value(&rec, idx, 0x1_0000_0014, &mut br),
             status::BUSY_RETRY
         );
     }
@@ -5266,7 +5282,7 @@ fn sem_surf_round7_pending_rollback_capacity_recovery_retains_waiters() {
         };
         assert_eq!(
             node.classes
-                .set_semsurf_value_monotonic(&rec, idx, 0x1_0000_0014, &mut br),
+                .set_semsurf_value(&rec, idx, 0x1_0000_0014, &mut br),
             status::BUSY_RETRY
         );
     }

@@ -67,6 +67,10 @@ All live hardware workloads below were verified side-by-side against stock NVIDI
 | **RM Control Table** (`src/nvidia/src/rmapi/`) | **`2,096 / 2,096` (100.0%)** 580.178.04 controls + **0 open gaps** against stock **620.73.04** capture (`captures/golden/known-gaps.tsv` empty; `r620_resized_control` + `0x3d0f`/`0x20801802`) | **119/119** `mock_gv100_diff.py` PASS + **19/19** `oracle_gsp_620.py` PASS + **0-gap** `stock_capture_controls` |
 | **GV100 First-Open Engine Coverage** (`reports/first-open-coverage.json`) | Faithful `pre_init` → `init` → `load` pass callbacks | **184 / 192 (95.8%)** connected & verified |
 
+Semaphore Surface (`0x00da`) requires an engine that reports `supports_semsurf_notify`.
+The default engine hook reports no support. On pre-GSP GV100,
+`construct_semsurf` returns `NOT_SUPPORTED` pending live notification wiring.
+
 ---
 
 ## Head-to-Head Performance Benchmark (GV100 Tesla V100-SXM2-32GB)

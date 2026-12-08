@@ -5867,10 +5867,17 @@ fn atomic_raise_split_32<A: RmAlloc>(
     Err(status::BUSY_RETRY)
 }
 
-/// Atomically sets a 64-bit semaphore slot at `(gpu, pages, off)` to `desired` only while the
-/// live slot value is `<= desired`, enforcing a monotonic shared-counter contract at commit time.
+fn semsurf_set_error(st: NvStatus) -> NvStatus {
+    if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
+        st
+    } else {
+        status::INVALID_STATE
+    }
+}
+
+/// Atomically writes the requested 64-bit semaphore payload.
 #[inline(never)]
-fn atomic_set_monotonic_u64(
+fn atomic_set_u64(
     os: &mut dyn OsMemory,
     gpu: u32,
     pages: memory::OsToken,
@@ -5879,40 +5886,22 @@ fn atomic_set_monotonic_u64(
 ) -> NvStatus {
     let mut cur = match GpuClasses::<0>::os_read_u64_mut(os, gpu, pages, off) {
         Ok(v) => v,
-        Err(st) if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) => return st,
-        Err(_) => return status::INVALID_STATE,
+        Err(st) => return semsurf_set_error(st),
     };
     for _ in 0..64 {
-        if desired < cur {
-            return status::INVALID_ARGUMENT;
-        }
-        if desired == cur {
-            return match os.check_atomic_backing(gpu, pages, off, 8) {
-                Ok(()) => status::OK,
-                Err(st) if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) => st,
-                Err(_) => status::INVALID_STATE,
-            };
-        }
         match os.kernel_cmpxchg_u64(gpu, pages, off, cur, desired) {
             Ok(prev) if prev == cur => return status::OK,
             Ok(prev) => cur = prev,
-            Err(st) => {
-                return if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
-                    st
-                } else {
-                    status::INVALID_STATE
-                };
-            }
+            Err(st) => return semsurf_set_error(st),
         }
     }
     status::BUSY_RETRY
 }
 
-/// Atomically sets a split 32-bit semaphore slot (`+0x00` lo32, `+0x18` 64-bit `maxSubmitted`)
-/// to `desired` only while the reconstructed live 64-bit value is `<= desired`.
+/// Raises `maxSubmitted` as needed before atomically writing the requested low word.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn atomic_set_monotonic_split_32<A: RmAlloc>(
+fn atomic_set_split_32<A: RmAlloc>(
     os: &mut dyn OsMemory,
     in_flight: &InFlightSplitGuard,
     failures: &mut Slab<SplitSlotFailure, 0, A>,
@@ -5930,7 +5919,7 @@ fn atomic_set_monotonic_split_32<A: RmAlloc>(
     }
     let mut checked_atomic = false;
     for _ in 0..64 {
-        let (cur_max, sem_lo) = match read_split_consistent(
+        let (cur_max, mut expected_lo) = match read_split_consistent(
             in_flight,
             |mp, off| find_split_failure(failures.as_slice(), mp, off),
             os,
@@ -5945,45 +5934,18 @@ fn atomic_set_monotonic_split_32<A: RmAlloc>(
                 return status::BUSY_RETRY;
             }
             SplitReadResult::Poisoned => return status::INVALID_STATE,
-            SplitReadResult::Error(st) => {
-                return if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
-                    st
-                } else {
-                    status::INVALID_STATE
-                };
-            }
+            SplitReadResult::Error(st) => return semsurf_set_error(st),
         };
-        let live = reconstruct_split_64(cur_max, sem_lo);
-        if desired < live {
-            return status::INVALID_ARGUMENT;
-        }
         if !checked_atomic {
-            if let Err(st) = os.check_atomic_backing(sem_gpu, sem_pages, slot_off, 4) {
-                return if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
-                    st
-                } else {
-                    status::INVALID_STATE
-                };
-            }
-            if let Err(st) = os.check_atomic_backing(max_gpu, max_pages, max_off, 8) {
-                return if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
-                    st
-                } else {
-                    status::INVALID_STATE
-                };
+            if let Err(st) = os
+                .check_atomic_backing(sem_gpu, sem_pages, slot_off, 4)
+                .and_then(|()| os.check_atomic_backing(max_gpu, max_pages, max_off, 8))
+            {
+                return semsurf_set_error(st);
             }
             checked_atomic = true;
         }
-        if desired == live {
-            return status::OK;
-        }
-        let orig_max = cur_max;
-        let mut bumped_max = false;
         let needs_max_bump = desired > cur_max;
-        // Pre-reserve a per-backing recovery/poison tracking slot before performing any
-        // provisional `maxSubmitted` write so a failed rollback can infallibly record
-        // `PendingRollback` or `Poisoned`; reclaim recoverable `PendingRollback` entries on this
-        // backing if at capacity, and reject upfront without modifying either word if full.
         let failure_slot = if needs_max_bump {
             match try_reserve_split_failure(failures, in_flight, os, max_gpu, max_pages, slot_off) {
                 Ok(idx) => Some(idx),
@@ -5992,104 +5954,43 @@ fn atomic_set_monotonic_split_32<A: RmAlloc>(
         } else {
             None
         };
-        let mut guard =
-            in_flight.begin(sem_pages, max_pages, slot_off, live, failures, failure_slot);
+        let prior_value = reconstruct_split_64(cur_max, expected_lo);
+        let mut guard = in_flight.begin(
+            sem_pages,
+            max_pages,
+            slot_off,
+            prior_value,
+            failures,
+            failure_slot,
+        );
         if needs_max_bump {
             match os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired) {
-                Ok(observed) if observed == cur_max => {
-                    bumped_max = true;
-                }
-                Ok(_) => {
-                    continue;
-                }
-                Err(st) => {
-                    return if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
-                        st
-                    } else {
-                        status::INVALID_STATE
-                    };
-                }
+                Ok(observed) if observed == cur_max => {}
+                Ok(_) => continue,
+                Err(st) => return semsurf_set_error(st),
             }
         }
-        let mut expected_lo = sem_lo;
-        let mut retry_outer = false;
+
+        let mut failure = status::BUSY_RETRY;
         for _ in 0..64 {
             match os.kernel_cmpxchg_u32(sem_gpu, sem_pages, slot_off, expected_lo, desired_lo) {
                 Ok(observed) if observed == expected_lo => return status::OK,
-                Ok(observed) => {
-                    if !bumped_max {
-                        retry_outer = true;
-                        break;
-                    }
-                    let now_max =
-                        match GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off) {
-                            Ok(v) => v,
-                            Err(st) => {
-                                if rollback_split_max(
-                                    os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
-                                ) == Err(status::INVALID_STATE)
-                                    && is_transient_semsurf_status(st)
-                                {
-                                    return status::INVALID_STATE;
-                                }
-                                return if st == status::NOT_SUPPORTED
-                                    || is_transient_semsurf_status(st)
-                                {
-                                    st
-                                } else {
-                                    status::INVALID_STATE
-                                };
-                            }
-                        };
-                    if now_max > desired {
-                        bumped_max = false;
-                        retry_outer = true;
-                        break;
-                    }
-                    let observed_live = if desired.saturating_sub(live) < 0x1_0000_0000 {
-                        reconstruct_split_64(now_max, observed)
-                    } else {
-                        reconstruct_split_64(orig_max, observed)
-                    };
-                    if desired < observed_live {
-                        let _ = rollback_split_max(
-                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
-                        );
-                        return status::INVALID_ARGUMENT;
-                    }
-                    if desired == observed_live {
-                        return status::OK;
-                    }
-                    expected_lo = observed;
-                }
+                Ok(observed) => expected_lo = observed,
                 Err(st) => {
-                    if bumped_max
-                        && rollback_split_max(
-                            os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
-                        ) == Err(status::INVALID_STATE)
-                        && is_transient_semsurf_status(st)
-                    {
-                        return status::INVALID_STATE;
-                    }
-                    return if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
-                        st
-                    } else {
-                        status::INVALID_STATE
-                    };
+                    failure = semsurf_set_error(st);
+                    break;
                 }
             }
         }
-        if retry_outer {
-            continue;
-        }
-        if bumped_max
+        if needs_max_bump
             && rollback_split_max(
-                os, &mut guard, max_gpu, max_pages, slot_off, orig_max, desired,
+                os, &mut guard, max_gpu, max_pages, slot_off, cur_max, desired,
             ) == Err(status::INVALID_STATE)
+            && is_transient_semsurf_status(failure)
         {
             return status::INVALID_STATE;
         }
-        return status::BUSY_RETRY;
+        return failure;
     }
     status::BUSY_RETRY
 }
@@ -7855,17 +7756,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         )
     }
 
-    /// Host `SET_VALUE` preserves concurrent GPU releases by refusing to lower the
-    /// live value. See `reports/semsurf-0x00da-rea.md` for the ABI difference.
+    /// Writes the requested host `SET_VALUE` payload.
     #[inline(never)]
-    pub fn set_semsurf_value_monotonic(
+    pub fn set_semsurf_value(
         &mut self,
         rec: &SemSurfEntry,
         index: u64,
         new_val: u64,
         os: &mut dyn OsMemory,
     ) -> NvStatus {
-        Self::set_semsurf_value_monotonic_in(
+        Self::set_semsurf_value_in(
             &self.memory,
             &self.in_flight_split,
             &mut self.split_failures,
@@ -7877,7 +7777,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     #[inline(never)]
-    pub(crate) fn set_semsurf_value_monotonic_in(
+    pub(crate) fn set_semsurf_value_in(
         memory: &memory::Table<A>,
         in_flight: &InFlightSplitGuard,
         failures: &mut Slab<SplitSlotFailure, 0, A>,
@@ -7906,7 +7806,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         let use_64bit = semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0);
         if use_64bit {
-            return atomic_set_monotonic_u64(os, sem_mem.gpu, sem_pages, off, new_val);
+            return atomic_set_u64(os, sem_mem.gpu, sem_pages, off, new_val);
         }
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
@@ -7925,7 +7825,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             (max_mem.gpu, pages)
         };
-        atomic_set_monotonic_split_32(
+        atomic_set_split_32(
             os,
             in_flight,
             failures,

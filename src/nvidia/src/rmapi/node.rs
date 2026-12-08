@@ -5379,9 +5379,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                let st = self
-                    .classes
-                    .set_semsurf_value_monotonic(&rec, index, new_val, os);
+                let st = self.classes.set_semsurf_value(&rec, index, new_val, os);
                 if st != status::OK {
                     return st;
                 }

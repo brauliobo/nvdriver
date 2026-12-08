@@ -39,7 +39,8 @@ The local architecture policy retains `0` on pre-Ampere and `3` on Ampere and la
   differs from the checked-in GV100 result described above.
 - `sem_surf.c:780,811` divides each backing's size by the layout stride and takes the
   minimum when a separate max-submitted backing is present. A 4 KiB backing has
-  **128 slots** (`4096 / 32`).
+  **128 slots** (`4096 / 32`). Closed-binary confirmation of the 580.178.04
+  slot-count calculation is unavailable on this 620-only host.
 - `sem_surf.c:1689–1710,1840–1887` resolves the userspace handle through
   `osGetAndRefEventFromUserHandle` for register and unregister. The kernel path uses
   the supplied kernel notification directly. The Linux port keys userspace lookup by
@@ -55,17 +56,20 @@ The local architecture policy retains `0` on pre-Ampere and `3` on Ampere and la
 
 ## Host behavior and evidence limits
 
-Host `SET_VALUE` retains its monotonic CAS guard. It returns `INVALID_ARGUMENT` if a
-lower value would overwrite already-observed GPU or CPU progress. This protects
-shared-counter forward progress across concurrent fence writers. The split path
-also tracks and recovers a provisional max-submitted write if the low-word CAS
-fails. The MemMapper signal path uses the separate value writer. The 580
-export records establish the command and ABI size. They leave the host CAS guard
-unverified as a stock behavior.
+Host `SET_VALUE` writes the requested value for both widths, including repeated and
+lower values. The split path atomically raises `maxSubmitted` as needed before
+writing the low word. A failed low-word write triggers rollback of a provisional
+`maxSubmitted` raise, with deferred recovery or poisoning if rollback fails.
+Waiter auto-update retains its separate monotonic advancement.
 
-The allocation gate requires an engine with Semaphore Surface notification support.
-The kernel pool admits published GA10x devices and active GSP sessions. Pre-GSP
-GV100 allocation returns `NOT_SUPPORTED` pending live notification support.
+After a successful userspace `SET_VALUE`, the driver scans the waiter slab under
+the RMAPI lock for waiters on the addressed slot and its backing aliases. Waiter
+admission is bounded to 128 per client and 512 globally.
+
+The allocation gate requires an engine that reports `supports_semsurf_notify`.
+The default engine hook reports no support. The kernel pool enables support for
+published GA10x devices and active GSP sessions. On pre-GSP GV100,
+`construct_semsurf` returns `NOT_SUPPORTED` pending live notification wiring.
 
 This report records static evidence. The work used host fixtures and emulated
 guests. Stock hardware transcripts were outside the scope of this run.
