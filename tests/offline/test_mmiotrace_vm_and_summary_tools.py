@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -182,6 +183,31 @@ class TestVmTools(unittest.TestCase):
         mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
         self.assertTrue(mod.has_defined_symbol("0000000000000000 T vm_rust_backing\n", "vm_rust_backing"))
         self.assertFalse(mod.has_defined_symbol("0000000000000000 T my_vm_rust_backing_helper\n", "vm_rust_backing"))
+
+    def test_guest_report_records_build_flags_only_when_supplied(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            artifacts = root / "target/vm-module"
+            artifacts.mkdir(parents=True)
+            for name in ("rust_backing.o_binary", "nv_rs_edu_test.ko"):
+                (artifacts / name).touch()
+            build_script = root / "tools/vm/build_guest_test.sh"
+            build_script.parent.mkdir(parents=True)
+            build_script.write_text('RUSTFLAGS="base flags"\n')
+            actual = "-C opt-level=2 -Z cf-protection=branch"
+            with (
+                patch.object(mod, "R", root),
+                patch.object(mod, "run", return_value="0 T vm_rust_backing"),
+                patch.object(mod, "resolve_rustc", return_value=build_script),
+            ):
+                for args, expected in (([f"--build-flags={actual}"], actual), ([], None)):
+                    with self.subTest(args=args), patch.object(sys, "argv", ["verify_rust_guest.py", *args]):
+                        self.assertEqual(mod.main(), 0)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertEqual(report["flags"], expected)
 
 
 class TestCaptureOriginalInitKernel(unittest.TestCase):

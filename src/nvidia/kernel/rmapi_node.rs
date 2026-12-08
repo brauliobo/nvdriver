@@ -2288,6 +2288,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 }
             }
+            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                // Set on every activation: an unreadable SKU must not keep the one an earlier
+                // activation of this record read, so it falls back to "896".
+                facts.vbios_chip_sku =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+            }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
@@ -3549,7 +3555,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             escape,
             control_node,
         };
-        match (&*node).prepare_with_file_owner(&call, file_owner, block(top, top_length)) {
+        let build_major = if escape == nv_rs_core::rmapi::escape::RM_ALLOC {
+            current_build_major()
+        } else {
+            None
+        };
+        match (&*node).prepare_with_file_owner(
+            &call,
+            file_owner,
+            build_major,
+            block(top, top_length),
+        ) {
             Step::Finish(value) => {
                 ptr::write(result, value);
                 1
@@ -4234,6 +4250,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     nested_length: usize,
     writes: *mut RmapiWrite,
     write_count: *mut u32,
+    build_major: *mut u32,
 ) -> i32 {
     unsafe {
         if !valid(node)
@@ -4243,6 +4260,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             || (nested.is_null() && nested_length != 0)
             || writes.is_null()
             || write_count.is_null()
+            || build_major.is_null()
         {
             return EINVAL;
         }
@@ -4251,6 +4269,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             crate::uvm_interface_ffi::notify_backing_retirement();
         }
         ptr::write(write_count, 0);
+        ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
         let caller_pid = {
@@ -4760,6 +4779,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        if caller_pid != 0
+            && value == 0
+            && is_build_version_escape(escape, top)
+            && top.get(28..32) == Some(&[0; 4])
+        {
+            let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+            let major = nv_rs_core::rmapi::node::build_version_reply_major(
+                cmd,
+                block(params, params_length),
+                &pending,
+            );
+            ptr::write(build_major, major.unwrap_or(0));
+        }
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
             let mut out_write = RmapiWrite {
                 address: write.address,
@@ -4822,6 +4854,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced();
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
+                build_versions::clear();
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
             ptr::drop_in_place(node);
@@ -5080,7 +5113,81 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
     }
 }
 
-/// Returns the unambiguous RM major version negotiated by open control fds of `pid`.
+#[cfg(not(nv_rs_edu_guest))]
+mod build_versions {
+    use core::{ffi::c_void, num::NonZeroU32, ptr};
+    use nv_rs_core::rmapi::build_versions::BuildVersions;
+
+    unsafe extern "C" {
+        fn nv_rs_rmapi_current_tgid(retain: bool) -> *mut c_void;
+        fn nv_rs_rmapi_tgid_alive(tgid: *mut c_void) -> bool;
+        fn put_pid(tgid: *mut c_void);
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct TgidRef(*mut c_void);
+
+    impl Drop for TgidRef {
+        fn drop(&mut self) {
+            unsafe { put_pid(self.0) };
+        }
+    }
+
+    // Lookups, reservations, and completion hold nv_rs_rmapi_lock. Shutdown
+    // runs after the device files have been drained.
+    static mut VERSIONS: BuildVersions<TgidRef, super::kernel_alloc::KernelAlloc> =
+        BuildVersions::new();
+
+    pub(super) unsafe fn lookup() -> Option<u32> {
+        let tgid = unsafe { nv_rs_rmapi_current_tgid(false) };
+        unsafe { (&*ptr::addr_of!(VERSIONS)).lookup(|process| process.0 == tgid) }
+    }
+
+    pub(super) unsafe fn reserve() -> Option<usize> {
+        let tgid = TgidRef(unsafe { nv_rs_rmapi_current_tgid(true) });
+        unsafe {
+            (&mut *ptr::addr_of_mut!(VERSIONS))
+                .reserve(tgid, |process| nv_rs_rmapi_tgid_alive(process.0))
+        }
+    }
+
+    pub(super) unsafe fn finish(reservation: usize, major: u32) {
+        unsafe { (&mut *ptr::addr_of_mut!(VERSIONS)).finish(reservation, NonZeroU32::new(major)) };
+    }
+
+    pub(super) unsafe fn clear() {
+        unsafe { (&mut *ptr::addr_of_mut!(VERSIONS)).clear() };
+    }
+}
+
+/// Reserve a slot before delivering a build-version reply. The caller holds the RM node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_reserve_build_version() -> usize {
+    #[cfg(not(nv_rs_edu_guest))]
+    return unsafe { build_versions::reserve() }.unwrap_or(usize::MAX);
+    #[cfg(nv_rs_edu_guest)]
+    usize::MAX
+}
+
+/// Commit or discard a reply under the RM node lock. Zero denotes a failed copyout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_finish_build_version(reservation: usize, major: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        build_versions::finish(reservation, major)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (reservation, major);
+}
+
+fn current_build_major() -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    return unsafe { build_versions::lookup() };
+    #[cfg(nv_rs_edu_guest)]
+    None
+}
+
+/// Returns the current process's unambiguous RM major version for UVM open.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock()`.
@@ -5095,7 +5202,7 @@ pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
             if node.is_null() {
                 return None;
             }
-            (&*node).negotiated_major_for_pid(pid)
+            (&*node).negotiated_major_for_pid(pid, current_build_major())
         }
     }
     #[cfg(nv_rs_edu_guest)]

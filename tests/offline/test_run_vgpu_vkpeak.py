@@ -138,6 +138,25 @@ VKMARK_RC=0
         self.assertEqual(vk["score"], 3200)
         self.assertEqual([s["scene"] for s in vk["scenes"]], ["cube"])
 
+    def test_selected_benchmarks_identify_their_own_renderer(self) -> None:
+        for vendor, renderer, expected in (
+            ("NVIDIA Corporation", "Quadro P2000/PCIe/SSE2", True),
+            ("Mesa", "zink Vulkan 1.4 (NVIDIA GeForce RTX 3060)", True),
+            ("nouveau", "NV117", True),
+            ("Mesa", "llvmpipe (LLVM 19.1.7, 256 bits)", False),
+        ):
+            with self.subTest(vendor=vendor, renderer=renderer):
+                section = f"GL_VENDOR: {vendor}\nGL_RENDERER: {renderer}"
+                self.assertEqual(harness.parse_glmark2(section)["nvidia_renderer"], expected)
+        for vendor_id, name, expected in (
+            ("0x10DE", "Quadro P2000", True),
+            ("0x10005", "llvmpipe (LLVM 19.1.7, 256 bits)", False),
+            ("0x8086", "Intel UHD Graphics", False),
+        ):
+            with self.subTest(vendor_id=vendor_id):
+                section = f"Vendor ID: {vendor_id}\nDevice Name: {name}"
+                self.assertEqual(harness.parse_vkmark(section)["nvidia_renderer"], expected)
+
     def test_vkmark_help_zero_scenes_is_not_marked_supported(self) -> None:
         vk_section = """
 VKMARK_ATTEMPT_BEGIN=headless
@@ -187,6 +206,55 @@ VKMARK_RC=0
         self.assertIn('[ "$rc" -eq 124 ] || [ "$rc" -ge 126 ]', gpu_script)
         self.assertIn("dlopen|cannot open shared object|undefined symbol|failed to load", gpu_script)
         self.assertIn("VKMARK_HAD_EXEC_ERROR=1", gpu_script)
+
+    def test_gpu_verdict_requires_a_measured_vkpeak_workload(self) -> None:
+        serial = """VGPU_VKPEAK_BOOT_OK
+NVIDIA_ICD_JSON=/usr/share/vulkan/icd.d/nvidia_icd.json
+MODPROBE_NVIDIA_RC=0
+NVIDIA_SMI_RC=0
+=== SECTION:VULKANINFO ===
+deviceName = NVIDIA GeForce RTX 3060
+VULKANINFO_RC=0
+=== SECTION:VKPEAK ===
+device = NVIDIA GeForce RTX 3060
+{}
+VKPEAK_RC=0
+RMMOD_NVIDIA_RC=0
+VGPU_VKPEAK_GPU_DONE
+"""
+        cases = [
+            ("", False),
+            ("fp8-matrix = 0.00 GFLOPS", False),
+            ("fp8-matrix = 0.00 GFLOPS\nfp32-scalar = 833.12 GFLOPS", True),
+            ("int32-scalar = 225.65 GIOPS", True),
+            ("copy-d2d = 12.34 GBPS", True),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            report = root / "report.json"
+            with (
+                mock.patch.object(harness, "OUT_BASE", root),
+                mock.patch.object(harness, "ensure_vkpeak", return_value=root / "vkpeak"),
+                mock.patch.object(harness, "require_guest_python3"),
+                mock.patch.object(harness, "find_kernel", return_value=(root / "kernel", "test")),
+                mock.patch.object(harness, "collect_9p_kmods", return_value=[]),
+                mock.patch.object(harness, "build_initramfs", return_value=root / "initramfs"),
+                mock.patch.object(harness, "resolve_vfio_group", return_value=7),
+                mock.patch.object(harness, "acquire_vfio_group_lock"),
+                mock.patch.object(harness, "ensure_vfio_bound"),
+                mock.patch.object(harness, "ensure_qemu_exited"),
+                mock.patch.object(harness.os, "access", return_value=True),
+                mock.patch.object(harness.subprocess, "Popen") as popen,
+                mock.patch.object(sys, "argv", ["harness", "--vfio-bdf", "0000:01:00.0", "--json-out", str(report)]),
+                redirect_stdout(io.StringIO()),
+            ):
+                proc = popen.return_value
+                proc.returncode = 0
+                for metrics, passed in cases:
+                    with self.subTest(metrics=metrics):
+                        proc.communicate.return_value = (serial.format(metrics), "")
+                        self.assertEqual(harness.main(), 0 if passed else 1)
+                        self.assertEqual(json.loads(report.read_text())["passed"], passed)
 
     def test_default_qemu_timeout_covers_full_suite_and_fallbacks(self) -> None:
         full_budget = harness.compute_default_qemu_timeout(

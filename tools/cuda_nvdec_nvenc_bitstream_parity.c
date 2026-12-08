@@ -424,6 +424,7 @@ typedef struct {
     fn_cuvidUnmapVideoFrame64 p_unmapFrame;
     unsigned int width;
     unsigned int height;
+    int expected_codec;
     int seq_count;
     int dec_count;
     int disp_count;
@@ -437,6 +438,16 @@ static int cb_sequence(void *user, CUVIDEOFORMAT_L *fmt) {
     DecodeState *st = (DecodeState *)user;
     if (!st || !fmt || !st->p_createDec) return 0;
     st->seq_count++;
+    if (fmt->codec != st->expected_codec ||
+        fmt->coded_width != FRAME_W || fmt->coded_height != FRAME_H ||
+        fmt->chroma_format != CUDA_VIDEO_CHROMA_420 ||
+        fmt->bit_depth_luma_minus8 != 0 || fmt->bit_depth_chroma_minus8 != 0) {
+        fprintf(stderr, "Unexpected NVDEC sequence: codec=%d size=%ux%u chroma=%d depth=%u/%u\n",
+                fmt->codec, fmt->coded_width, fmt->coded_height, fmt->chroma_format,
+                8u + fmt->bit_depth_luma_minus8, 8u + fmt->bit_depth_chroma_minus8);
+        st->last_err = -5;
+        return 0;
+    }
     st->width = fmt->coded_width;
     st->height = fmt->coded_height;
     if (!st->dec) {
@@ -728,7 +739,7 @@ int main(int argc, char **argv) {
             if (enc_open_rc == 0 && enc) {
                 NV_ENC_PRESET_CONFIG_L pc;
                 memset(&pc, 0, sizeof(pc));
-                pc.version = NVENC_STRUCT_VER(4);
+                pc.version = NVENC_STRUCT_VER(4) | (1u << 31); /* NV_ENC_PRESET_CONFIG_VER */
                 pc.presetCfg.version = NVENC_STRUCT_VER(7) | (1u << 31);
                 NV_GUID chosen_preset = GUID_PRESET_P4;
                 if (p_presetEx) {
@@ -867,6 +878,7 @@ int main(int argc, char **argv) {
     void *libcuvid = dlopen("libnvcuvid.so.1", RTLD_NOW);
     DecodeState dst;
     memset(&dst, 0, sizeof(dst));
+    dst.expected_codec = cuvid_codec;
     dst.yuv_hash = fnv1a_init();
     int parser_create_rc = -1, parse_rc = -1, parse_eos_rc = -1;
 

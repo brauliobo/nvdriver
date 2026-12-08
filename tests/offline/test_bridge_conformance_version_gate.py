@@ -84,13 +84,14 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 mock.patch.object(uvm, "BRIDGE_KO", tmp / "bridge.ko"),
                 mock.patch.object(uvm, "BRIDGE_SYMVERS", tmp / "bridge.symvers"),
                 mock.patch.object(uvm, "REPORT_OUT", report_path),
+                mock.patch.object(uvm, "find_tool", side_effect=lambda name: name),
                 mock.patch.object(uvm, "run", side_effect=fake_run),
                 mock.patch.object(uvm, "parse_elf_symbols", side_effect=fake_elf),
                 mock.patch.object(uvm, "parse_modversions", side_effect=fake_modvers),
                 mock.patch.object(uvm, "parse_symvers", side_effect=fake_symvers),
-                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(sys, "argv", ["check_uvm_symbol_conformance.py"]),
+                mock.patch.dict(os.environ, {}, clear=True),
             ):
-                os.environ.pop("NV_RS_STRICT_CONFORMANCE", None)
                 rc = uvm.main()
                 self.assertEqual(rc, 0)
                 report = json.loads(report_path.read_text())
@@ -165,13 +166,14 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 mock.patch.object(ms, "UVM_BRIDGE_KO", tmp / "missing-uvm.ko"),
                 mock.patch.object(ms, "UVM_BRIDGE_SYMVERS", tmp / "missing-uvm.symvers"),
                 mock.patch.object(ms, "REPORT_OUT", report_path),
+                mock.patch.object(ms, "find_tool", side_effect=lambda name: name),
                 mock.patch.object(ms, "run", side_effect=fake_run),
                 mock.patch.object(ms, "parse_elf_symbols", side_effect=fake_elf),
                 mock.patch.object(ms, "parse_modversions", side_effect=fake_modvers),
                 mock.patch.object(ms, "parse_symvers", side_effect=fake_symvers),
-                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(sys, "argv", ["check_modeset_symbol_conformance.py"]),
+                mock.patch.dict(os.environ, {}, clear=True),
             ):
-                os.environ.pop("NV_RS_STRICT_CONFORMANCE", None)
                 rc = ms.main()
                 self.assertEqual(rc, 0)
                 report = json.loads(report_path.read_text())
@@ -180,6 +182,9 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 self.assertEqual(report["reference_driver_version"], "580.178.04")
                 self.assertEqual(report["stock_nvidia_version"], "580.196.07")
                 self.assertFalse(report["checks"]["all_stock_modeset_drm_nvidia_symbols_exported_by_bridge"])
+
+                with mock.patch.dict(os.environ, {"NV_RS_STRICT_CONFORMANCE": "1"}):
+                    self.assertEqual(ms.main(), 1)
 
 
 if __name__ == "__main__":

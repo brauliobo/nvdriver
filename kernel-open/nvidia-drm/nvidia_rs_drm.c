@@ -2776,6 +2776,13 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
 #endif
+	} else {
+		/* A connected output may have lost its EDID since the previous probe. */
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+		drm_edid_connector_update(connector, NULL);
+#else
+		drm_connector_update_edid_property(connector, NULL);
+#endif
 	}
 	kfree(edid_buf);
 
@@ -2808,6 +2815,9 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						break;
 					}
 				}
+				/* A full snapshot may have more displays than fit in conns. */
+				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+					nv_conn->info.connected = 0;
 			}
 			kfree(conns);
 		}

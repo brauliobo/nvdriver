@@ -6,6 +6,7 @@ Input is a caller-supplied JSON manifest. This checks internal consistency,
 not the authenticity of hardware observations or correctness attestations.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -78,6 +79,7 @@ def compare(manifest):
         raise ValueError("at least five paired captures required")
     metadata = None
     versions = None
+    features_by_driver = {}
     ids = set()
     artifacts = set()
     orders = []
@@ -125,6 +127,10 @@ def compare(manifest):
             features = capture.get("features")
             if not isinstance(features, list) or not features or not all(nonempty(x) for x in features) or len(set(features)) != len(features):
                 raise ValueError("explicit unique tested features required")
+            driver = capture["driver"]
+            exercised = set(features)
+            if features_by_driver.setdefault(driver, exercised) != exercised:
+                blockers.append(f"{ident}: tested features changed across {driver} runs")
         if not set(stock["features"]) <= set(cand["features"]):
             blockers.append(f"{ident}: candidate missing tested stock capabilities")
         # Failures may have no metrics. Keep those pairs and prohibit qualification.
@@ -169,12 +175,38 @@ def compare(manifest):
             "scope": "Caller-attested evidence consistency only; no authenticity, significance or whole-driver qualification claim. Investigate individual adverse pairs."}
 
 
+def verify_artifacts(manifest, directory):
+    root = directory.resolve(strict=True)
+    verified = 0
+    for pair in manifest["pairs"]:
+        for role in ("stock", "candidate"):
+            capture = pair[role]
+            name = capture.get("artifact_path")
+            if not nonempty(name) or Path(name).is_absolute():
+                raise ValueError(f"{pair['id']} {role}: expected a relative artifact_path")
+            path = (root / name).resolve(strict=True)
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError(f"{name}: expected an artifact file inside {root}")
+            with path.open("rb") as stream:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != capture["artifact_sha256"]:
+                raise ValueError(f"{name}: artifact digest differs from the manifest")
+            verified += 1
+    return verified
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--artifact-dir", type=Path, help="verify each capture's artifact_path and SHA256 under this directory")
     args = parser.parse_args()
     try:
-        result = compare(json.loads(args.manifest.read_text()))
+        manifest = json.loads(args.manifest.read_text())
+        result = compare(manifest)
+        if args.artifact_dir is not None:
+            result["verified_artifact_count"] = verify_artifacts(manifest, args.artifact_dir)
         serialized = json.dumps(result, indent=2, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))

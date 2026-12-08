@@ -756,6 +756,17 @@ pub mod mmu_v2_pascal {
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     pub const NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB: u32 = 0x0010_0cec;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_SPACE` (23:16): room for a new invalidate.
+    pub const MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (15): 1 once the invalidates sent are done. An
+    /// idle P100 reads `0x0020_8001` (space 0x20, empty set).
+    pub const MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+
+    /// A TLB invalidate may be sent: the PRI FIFO has space (as nouveau's
+    /// `gf100_vmm_invalidate` and NVIDIA's open RM wait before the writes).
+    pub const fn invalidate_space(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_SPACE != 0
+    }
 
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
@@ -1192,7 +1203,10 @@ pub mod mmu_v2_pascal {
 
     /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
     /// Writes BOTH `0x100cb8` (`INVALIDATE_PDB`) and `0x100cec` (`INVALIDATE_UPPER_PDB`).
-    pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 4] {
+    pub fn encode_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+        wait_for_fifo_empty: bool,
+    ) -> [MmioOp; 4] {
         let pdb_lo = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
         let pdb_hi = ((p.pdb_phys >> 40) as u32) & 0x000f_ffff;
         let mut inv_val: u32 = 1u32 << 31; // TRIGGER
@@ -1223,8 +1237,12 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 1 << 15,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: if wait_for_fifo_empty {
+                    MMU_CTRL_PRI_FIFO_EMPTY
+                } else {
+                    0
+                },
             },
         ]
     }
@@ -2323,7 +2341,7 @@ mod tests {
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x0000_0501_2345_6000,
             pdb_is_sysmem: true,
             all_va: true,
@@ -2332,7 +2350,8 @@ mod tests {
             sys_membar: true,
             ack_type: 1,
             cache_level: 0,
-        });
+        };
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(params, true);
         assert_eq!(
             ops[0],
             MmioOp::Write32 {
@@ -2654,5 +2673,32 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+    }
+
+    #[test]
+    fn pascal_invalidate_ack_modes_match_fifo_state() {
+        use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_space};
+        let idle = 0x0020_8001;
+        assert!(invalidate_space(idle));
+        assert!(!invalidate_space(0x0000_8001));
+        assert!(!invalidate_space(u32::MAX));
+        let params = mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: 0x1000,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: true,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        };
+        for wait_for_fifo_empty in [true, false] {
+            let ops = encode_tlb_invalidate_mmio(params, wait_for_fifo_empty);
+            let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
+                panic!("the fourth op is the poll");
+            };
+            assert_eq!(idle & mask == expect, wait_for_fifo_empty);
+            assert_ne!(0x0020_0001 & mask == expect, wait_for_fifo_empty);
+        }
     }
 }

@@ -41,6 +41,12 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     return bin_path, model_path, ":".join(ld_parts)
 
 
+def has_cuda_model_offload(log: str) -> bool:
+    offloaded = re.search(r"\boffloaded [1-9]\d*/\d+ layers to GPU\b", log)
+    cuda_buffers = re.findall(r"\bCUDA\d+ model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", log)
+    return offloaded is not None and any(float(size) > 0 for size in cuda_buffers)
+
+
 def main() -> int:
     bin_path, model_path, ld = resolve_llama_paths()
     if not bin_path.is_file():
@@ -79,10 +85,7 @@ def main() -> int:
         if re.search(r"\bCUDA\d+\b", ln)
         or any(k in ln for k in ("Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
     ]
-    offloaded = re.search(r"\boffloaded [1-9]\d*/\d+ layers to GPU\b", proc.stderr)
-    cuda_buffers = re.findall(r"\bCUDA\d+ model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", proc.stderr)
-    passed = (proc.returncode == 0 and len(out_text) > 20 and offloaded is not None
-              and any(float(size) > 0 for size in cuda_buffers))
+    passed = proc.returncode == 0 and len(out_text) > 20 and has_cuda_model_offload(proc.stderr)
     result = {
         "passed": passed,
         "rc": proc.returncode,

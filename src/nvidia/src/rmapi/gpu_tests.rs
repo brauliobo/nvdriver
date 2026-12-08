@@ -10958,6 +10958,82 @@ fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
     }
 }
 
+/// `0x208001a4` on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints "GPU Part Number
+/// 15F8-892-A1", the chip SKU "892" being the VBIOS BIT `'i'` string at +0x30 [O]. Read through
+/// the PROM window; a blank or unreadable field gives no SKU. Every other chip, and a P100
+/// without a SKU, keeps "<device>-896-A1".
+#[test]
+fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
+    // A PROM image with a BIT header at 0x100 and one `'i'` v2 token whose data is at 0x200.
+    let mut rom = std::vec![0u8; 0x1000];
+    rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
+    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    rom[0x230..0x23c].copy_from_slice(b"892\0\0\0\0\0\0\0\0\0");
+    let read = |rom: &[u8]| {
+        crate::rmapi::nvml_ctrl::read_prom_chip_sku(|addr: u64| {
+            let off = (addr - 0x30_0000) as usize;
+            rom.get(off..off + 4)
+                .map_or(0xbadf_1100, |w| u32::from_le_bytes(w.try_into().unwrap()))
+        })
+    };
+    assert_eq!(read(&rom), Some(*b"892\0"));
+    let mut blank = rom.clone();
+    blank[0x230..0x233].fill(0xff);
+    assert_eq!(read(&blank), None);
+    let mut short = rom.clone();
+    short[0x10e] = 0x32;
+    assert_eq!(read(&short), None);
+    let mut v1 = rom.clone();
+    v1[0x10d] = 1;
+    assert_eq!(read(&v1), None);
+    assert_eq!(read(&[]), None);
+    // A short version-2 `'i'` token before the full one is passed over.
+    let mut two = rom.clone();
+    two[0x10a] = 2;
+    two[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x20, 0, 0x00, 0x03]);
+    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    assert_eq!(read(&two), Some(*b"892\0"));
+    // 8-byte tokens: a field that ends on the last PROM byte is read, one byte further is not.
+    let mut end = std::vec![0u8; 0x10_0000];
+    end[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    end[0x108..0x10b].copy_from_slice(&[12, 8, 1]);
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x33, 0, 0xcd, 0xff, 0x0f, 0]);
+    end[0xf_fffd..].copy_from_slice(b"892");
+    assert_eq!(read(&end), Some(*b"892\0"));
+    end[0x110] = 0xce;
+    assert_eq!(read(&end), None);
+
+    let part = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 16];
+        assert_eq!(sub.control(CMD_GPU_GET_PART_NUMBER, &mut params), 0);
+        params
+    };
+    let answer = |device: u32, sku: &[u8; 4]| {
+        let mut want = std::vec![0u8; 16];
+        want[0..4].copy_from_slice(&device.to_le_bytes());
+        want[4..8].copy_from_slice(sku);
+        want[8] = 0xa;
+        want[12] = 1;
+        want
+    };
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().vbios_chip_sku = read(&rom).unwrap();
+    assert_eq!(part(&mut p100), answer(0x15f8, b"892\0"));
+    let mut unread = Gp100Subdevice::new();
+    assert_eq!(part(&mut unread), answer(0x15f8, b"896\0"), "SKU not read");
+    // Another P100 board, GV100 and GP102 keep the GV100 SKU, even with a SKU set.
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f7_10de),
+        (0x1400_00a1, 0x1db5_10de),
+        (0x1320_00a1, 0x1b06_10de),
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().vbios_chip_sku = *b"892\0";
+        assert_eq!(part(&mut other), answer(pci >> 16, b"896\0"), "{pci:#x}");
+    }
+}
+
 /// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX

@@ -2729,6 +2729,9 @@ pub struct GpuFacts {
     /// (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation. `None` elsewhere or
     /// when not read, which keeps the UUID-derived PDI of `0x20800102`.
     pub gp100_pdi: Option<u64>,
+    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the chip SKU from the VBIOS (BIT `'i'` data +
+    /// 0x30, `nvml_ctrl::read_prom_chip_sku`), NUL-terminated; all zero while unknown.
+    pub vbios_chip_sku: [u8; 4],
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2996,6 +2999,7 @@ impl GpuFacts {
             vbios_clocks: None,
             vbios_ecc_capable: None,
             gp100_pdi: None,
+            vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
@@ -10515,6 +10519,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_GET_FABRIC_PROBE_STATE => {
                 clear(params);
                 status::OK
+            }
+            // Tesla P100 PCIe 16 GB: the chip SKU from its VBIOS ("15F8-892-A1"), not GV100's
+            // "896". Other chips, and a P100 whose SKU was not read, keep the answer below.
+            CMD_GPU_GET_PART_NUMBER
+                if gpu.is_gp100()
+                    && gpu.pci_device_id >> 16 == 0x15f8
+                    && gpu.vbios_chip_sku[0] != 0 =>
+            {
+                crate::rmapi::nvml_ctrl::gpu_part_number_with_sku(
+                    0x15f8,
+                    gpu.vbios_chip_sku,
+                    params,
+                )
             }
             CMD_GPU_GET_PART_NUMBER => {
                 let dev_id = (gpu.pci_device_id >> 16) as u16;

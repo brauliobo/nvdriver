@@ -55,6 +55,16 @@ class GuestReportTests(unittest.TestCase):
         errors = self.run_fixture(lambda *args, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
 
+    def test_tcg_uses_a_software_cpu_without_the_kvm_group_helper(self):
+        def launch(command, **kwargs):
+            self.assertEqual(command[0], "qemu-system-x86_64")
+            self.assertEqual(command[command.index("-machine") + 1], "q35,accel=tcg")
+            self.assertEqual(command[command.index("-cpu") + 1], "max")
+            raise OSError("fixture stopped after checking the command")
+
+        with patch.dict(os.environ, NV_RS_VM_ACCEL="tcg"):
+            self.run_fixture(launch)
+
     def test_launch_failure_writes_a_failed_report(self):
         def no_qemu(*args, **kwargs):
             raise FileNotFoundError("synthetic qemu command unavailable")

@@ -29,10 +29,13 @@ def normalize_top(data, kind, mapping):
     return buf
 
 
-def normalize_payload(data, kind, mapping):
+def normalize_payload(data, command, mapping, *, success_reply=False):
     buf = bytearray.fromhex(data or "")
-    if kind == 0x2a and len(buf) >= 4:
+    # NV0000_CTRL_CLIENT_{GET_ADDR_SPACE_TYPE,GET_HANDLE_INFO} start with hObject.
+    if command in (0xd01, 0xd02):
         _mapped(buf, 0, mapping)
+    if command == 0xd02 and success_reply and word(buf, 4) == 1:  # INDEX_PARENT returns hResult
+        _mapped(buf, 8, mapping)
     return buf
 
 
@@ -69,6 +72,7 @@ def compare_records(original, rust):
         if req != int(new["request"], 16):
             issues.append("request ioctl differs")
         inp = normalize_top(old["input_top"], kind, mapping)
+        command = word(inp, 8) if kind == 0x2a else None
         actual_input = bytearray.fromhex(new["input_top"])
         ptr_offset = 16 if kind in (0x2a, 0x2b) else None
         # Only known Python-backed non-null parameter pointers are normalized. NULL and
@@ -88,7 +92,7 @@ def compare_records(original, rust):
                 inp[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
         if inp != actual_input:
             issues.append("normalized request wrapper differs")
-        if normalize_payload(old.get("input_payload"), kind, mapping) != bytearray.fromhex(
+        if normalize_payload(old.get("input_payload"), command, mapping) != bytearray.fromhex(
             new.get("input_payload") or ""
         ):
             issues.append("normalized input payload differs")
@@ -122,13 +126,20 @@ def compare_records(original, rust):
                 out[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
         if out != actual_out:
             issues.append("normalized response wrapper differs")
-        if normalize_payload(old.get("payload"), kind, mapping) != bytearray.fromhex(
+        if normalize_payload(old.get("payload"), command, mapping, success_reply=old["status"] == 0) != bytearray.fromhex(
             new.get("payload") or ""
         ):
             issues.append("normalized output payload differs")
         label = normalize_label(old["label"], mapping)
         if label != new["label"]:
             issues.append("case identity/order differs after handle normalization")
+        # A successfully freed root can be assigned a different opaque handle
+        # on the next allocation. Child frees leave their client's mapping live.
+        if kind == 0x29 and not issues and old["linux_errno"] == 0 and old["status"] == 0:
+            free_input = bytes.fromhex(old["input_top"])
+            client = word(free_input, 0)
+            if len(free_input) >= 12 and client == word(free_input, 8):
+                mapping.pop(client, None)
         cases.append({
             "original_label": old["label"],
             "rust_label": new["label"],

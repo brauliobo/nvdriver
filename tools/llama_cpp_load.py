@@ -121,7 +121,7 @@ def read_header(path, *, allow_empty_tensors=False):
                     raise ValueError("invalid GGUF metadata key length")
                 key = reader.read(length).decode("ascii")
                 kind = reader.number(U32)
-                keep = key in ("general.architecture", "split.no", "split.count") or key.endswith(MOE_SUFFIXES)
+                keep = key in ("general.architecture", "split.no", "split.count", "split.tensors.count") or key.endswith(MOE_SUFFIXES)
                 value = reader.value(kind, keep)
                 if keep:
                     if key in values:
@@ -129,7 +129,7 @@ def read_header(path, *, allow_empty_tensors=False):
                     values[key] = value
             if reader.remaining() < tensors * 24:
                 raise ValueError("truncated GGUF tensor directory")
-            return info, values
+            return info, values, tensors
     except (OSError, ValueError) as error:
         raise ValueError(f"{path}: {error}") from error
 
@@ -161,7 +161,7 @@ def identity_digest(identities):
 def inspect_model(path):
     shards = model_shards(path)
     # llama.cpp can put only metadata in the first file of a multipart model.
-    first, primary = read_header(shards[0], allow_empty_tensors=len(shards) > 1)
+    first, primary, tensor_count = read_header(shards[0], allow_empty_tensors=len(shards) > 1)
     weight_bytes = first.st_size
     identities = [file_identity(first)]
     architecture = primary.get("general.architecture")
@@ -178,13 +178,18 @@ def inspect_model(path):
     if primary.get("split.no", 0) != 0 or primary.get("split.count", 1) not in expected_counts:
         raise ValueError("GGUF split metadata does not match the first shard")
     for index, shard in enumerate(shards[1:], 1):
-        info, values = read_header(shard)
+        info, values, shard_tensors = read_header(shard)
         if values.get("split.no") != index or values.get("split.count") != len(shards):
             raise ValueError(f"{shard}: split metadata does not match the shard filename")
         if values.get("general.architecture", architecture) != architecture:
             raise ValueError(f"{shard}: architecture differs from the first shard")
+        tensor_count += shard_tensors
         weight_bytes += info.st_size
         identities.append(file_identity(info))
+    if len(shards) > 1:
+        declared = primary.get("split.tensors.count")
+        if type(declared) is not int or declared != tensor_count:
+            raise ValueError(f"GGUF split.tensors.count is {declared!r}, but the shard headers contain {tensor_count} tensors")
     return {
         "model": str(shards[0]), "shards": len(shards), "model_bytes": weight_bytes,
         "architecture": architecture, "expert_count": experts, "active_experts": active,
@@ -291,9 +296,8 @@ def run_profile(cmd, timeout, options, generate):
     if not cuda:
         errors.append("runtime reported no CUDA model buffers")
     report = {
-        "passed": not errors, "returncode": result.returncode, "elapsed_ms": elapsed,
+        "returncode": result.returncode, "elapsed_ms": elapsed,
         "runtime_load_ms": float(load[1]) if load else None, "cuda_model_mib": cuda,
-        "errors": errors, "stderr_tail": result.stderr[-2000:] if errors else None,
     }
     if generate:
         rates = {}
@@ -304,8 +308,12 @@ def run_profile(cmd, timeout, options, generate):
             else:
                 # llama.cpp can print a clamped count for a fully cached prompt.
                 rates[stage] = {"count": None, "reported_count": int(count), "tokens_per_second": None}
-        report.update(prompt_eval=rates.get("prompt eval"), decode_eval=rates.get("eval"),
-                      output_text=result.stdout.strip())
+        output = result.stdout.strip()
+        measured = any(stage["count"] and stage["tokens_per_second"] > 0 for stage in rates.values())
+        if not output and not measured:
+            errors.append("runtime reported no inference output or measured token evaluation")
+        report.update(prompt_eval=rates.get("prompt eval"), decode_eval=rates.get("eval"), output_text=output)
+    report.update(passed=not errors, errors=errors, stderr_tail=result.stderr[-2000:] if errors else None)
     return report
 
 

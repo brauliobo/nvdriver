@@ -37,6 +37,13 @@ def _parse_hex32(value):
     return int(stripped, 16)
 
 
+def _register_value(text):
+    value = _parse_hex32(text)
+    if value is None or value == BUS_ERROR_WORD or value >> 20 == 0xbad:
+        return None
+    return value
+
+
 def outcome(notes, completed):
     """`completed`, `refused`, `not run`, `failed`, `unload only`, `missing`, `invalid` or `unknown`."""
     if not notes or "stage" not in notes:
@@ -88,8 +95,8 @@ def failures(level, acr, pmu, regions_cleared_after_unload):
         found.append(f"LEVEL 8: SYSTEM MEMORY LEFT ALLOCATED ({acr['system_memory_leaked']}: "
                      "bit 0 image, bit 1 flush page, bit 2 DMA context with its PCI reference)")
     if "sec2_stop" in acr:
-        sec2_stop = _parse_hex32(acr["sec2_stop"])
-        if sec2_stop is None or sec2_stop == BUS_ERROR_WORD or (sec2_stop & 5) != 5:
+        sec2_stop = _register_value(acr["sec2_stop"])
+        if sec2_stop is None or (sec2_stop & 5) != 5:
             found.append(f"LEVEL 8: SEC2 NOT CONFIRMED STOPPED AFTER A FAILED LOAD "
                          f"(sec2_stop {acr['sec2_stop']})")
     if level >= 9:
@@ -139,11 +146,11 @@ def bar1_failures(requested, bar1):
     if bar1.get("init_status") != "00000000":
         found.append(f"BAR1: BRING-UP STATUS {bar1.get('init_status')}")
     block = bar1.get("block_1704_after_bind")
-    block_val = _parse_hex32(block)
-    if block_val is None or block_val == BUS_ERROR_WORD or not (block_val & 0x80000000):
+    block_val = _register_value(block)
+    if block_val is None or not (block_val & 0x80000000):
         found.append(f"BAR1: 0x1704 AFTER THE BIND IS {block}")
     status = bar1.get("bind_status_1710")
-    status_val = _parse_hex32(status)
+    status_val = _register_value(status)
     if status_val is None or (status_val & 3):
         found.append(f"BAR1: BIND STATUS 0x1710 IS {status}")
     if bar1.get("written_through_bar1_read_through_bar2") != BAR1_WORD_BAR1:
@@ -156,7 +163,7 @@ def bar1_failures(requested, bar1):
         if bar1.get(name) != "00000000":
             found.append(f"BAR1: {name.upper()} IS {bar1.get(name)}")
     after = bar1.get("block_1704_after_unbind")
-    after_val = _parse_hex32(after)
+    after_val = _register_value(after)
     if after_val is None or (after_val & 0x80000000):
         found.append(f"BAR1: 0x1704 AFTER THE UNBIND IS {after} (BAR1 MAY STILL BE BOUND TO "
                      "A DESTROYED ADDRESS SPACE)")

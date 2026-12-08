@@ -90,9 +90,12 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
         end = clock()
         observed = [link["current_encoded_ceiling_GBps"] for link in links]
         known = [rate for rate in observed if rate is not None]
+        ceiling = min(known, default=None)
         samples.append({"elapsed_s": start - t0,
                         "monotonic_start_s": start, "monotonic_end_s": end,
-                        "known_path_ceiling_GBps": min(known) if known else None,
+                        "known_path_ceiling_GBps": ceiling,
+                        "known_ceiling_bdfs": [link["bdf"] for link, rate in zip(links, observed)
+                                               if rate is not None and rate == ceiling],
                         "all_path_links_known": len(known) == len(observed),
                         "links": links})
     return {
@@ -105,6 +108,7 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
                  "using benchmark timing; sampling can miss link transitions. "
                  "The minimum known path ceiling is an upper bound from observed links, "
                  "not a complete path estimate when any link is unknown. "
+                 "known_ceiling_bdfs lists every observation tied at that minimum, endpoint first. "
                  "Use bracketed sample times and the same GPU identity for comparisons.",
     }
 

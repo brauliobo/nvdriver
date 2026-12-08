@@ -286,7 +286,8 @@ struct nv_rs_nvkms_mode_timing {
 	u32 height_mm;
 	u32 refresh_mhz;
 	u8  preferred;
-	u8  pad[3];
+	u8  source;
+	u8  pad[2];
 };
 
 /* Matches Rust #[repr(C)] nv_rs_core::nvkms::state::NvkmsAttrValidValues. */
@@ -1605,16 +1606,16 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c = &out_conns[count];
 		memset(c, 0, sizeof(*c));
 		c->dpy_id = dpy_id;
-		c->physical_index = count;
+		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
 		c->possible_heads = head_mask;
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
 		memset(&tp, 0, sizeof(tp));
 		tp.display_id = dpy_id;
-		(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				     NV0073_CMD_SPECIFIC_GET_TYPE,
-				     &tp, sizeof(tp));
+		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+				   NV0073_CMD_SPECIFIC_GET_TYPE, &tp, sizeof(tp)) == 0)
+			c->display_type = (u8)tp.display_type;
 
 		memset(&cd, 0, sizeof(cd));
 		cd.display_id = dpy_id;
@@ -1648,6 +1649,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		out_conns[0].sor_index = 0;
 		out_conns[0].possible_heads = head_mask;
 		out_conns[0].type = NV_RS_KMS_CONN_DP;
+		out_conns[0].display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 		out_conns[0].connected = 1;
 		count = 1;
 	}
@@ -5785,6 +5787,65 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+struct nv_rs_connector_class {
+	u32 type;
+	u32 signal;
+	const char *name;
+};
+
+static struct nv_rs_connector_class nv_rs_connector_class(u32 type)
+{
+	/* NvKmsConnectorType and NvKmsConnectorSignalFormat from nvkms-api-types.h. */
+	switch (type) {
+	case NV_RS_KMS_CONN_DP:
+	case NV_RS_KMS_CONN_EDP:
+		return (struct nv_rs_connector_class){ 0, 3, "DP" };
+	case NV_RS_KMS_CONN_VGA:
+		return (struct nv_rs_connector_class){ 1, 0, "VGA" };
+	case NV_RS_KMS_CONN_DVI:
+		return (struct nv_rs_connector_class){ 3, 2, "DVI-D" };
+	case NV_RS_KMS_CONN_HDMI:
+		return (struct nv_rs_connector_class){ 6, 2, "HDMI" };
+	default:
+		return (struct nv_rs_connector_class){ 10, 5, "Unknown" };
+	}
+}
+
+static u32 nv_rs_connector_group(u32 type, bool legacy)
+{
+	u32 connector_type = nv_rs_connector_class(type).type;
+
+	/* The legacy namespace numbers CRT and DFP connectors independently. */
+	return legacy ? (connector_type == 1) : connector_type;
+}
+
+static u32 nv_rs_connector_index(const struct nv_rs_kms_device_slot *dev, u32 index, bool legacy)
+{
+	const struct nv_rs_kms_connector_info *target = &dev->conns[index];
+	u32 group = nv_rs_connector_group(target->type, legacy);
+	u32 i, j, ordinal = 0;
+
+	for (i = 0; i < index; i++) {
+		const struct nv_rs_kms_connector_info *ci = &dev->conns[i];
+
+		if (nv_rs_connector_group(ci->type, legacy) != group)
+			continue;
+		if (ci->physical_index != U32_MAX) {
+			if (ci->physical_index == target->physical_index)
+				break;
+			/* Count only the first display ID on this port within the group. */
+			for (j = 0; j < i; j++)
+				if (dev->conns[j].physical_index == ci->physical_index &&
+				    nv_rs_connector_group(dev->conns[j].type, legacy) == group)
+					break;
+			if (j != i)
+				continue;
+		}
+		ordinal++;
+	}
+	return ordinal;
+}
+
 static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file *f,
 						      const struct nv_rs_kms_ioctl_params *p)
 {
@@ -5793,8 +5854,8 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	struct nv_rs_kms_connector_info ci;
 	bool found = false;
 	u8 reply[32];
-	u32 signal_fmt = 3u; /* DP */
-	u32 conn_type = 3u;  /* NVKMS_CONNECTOR_TYPE_DP */
+	struct nv_rs_connector_class cls;
+	u32 type_index = 0, legacy_index = 0;
 	int rc;
 
 	if (!p->address || p->size != 44u)
@@ -5811,35 +5872,17 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	if (dev && req[1] >= 1u && req[1] <= dev->num_disps &&
 	    req[2] >= 1u && req[2] <= dev->num_conns) {
 		ci = dev->conns[req[2] - 1u];
+		type_index = nv_rs_connector_index(dev, req[2] - 1u, false);
+		legacy_index = nv_rs_connector_index(dev, req[2] - 1u, true);
+		if (ci.physical_index == U32_MAX)
+			ci.physical_index = req[2] - 1u; /* Public fallback for this handle. */
 		found = true;
 	}
 	mutex_unlock(&f->lock);
 	if (!found)
 		return -EINVAL;
 
-	/* Exact 580 nvkms-api-types.h enums:
-	 * NvKmsConnectorType: DP=0, VGA=1, DVI_I=2, DVI_D=3, LVDS=5, HDMI=6, UNKNOWN=10.
-	 * NvKmsConnectorSignalFormat: VGA=0, LVDS=1, TMDS=2, DP=3, DSI=4, UNKNOWN=5. */
-	switch (ci.type) {
-	case NV_RS_KMS_CONN_HDMI:
-		conn_type = 6u;  /* NVKMS_CONNECTOR_TYPE_HDMI */
-		signal_fmt = 2u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS */
-		break;
-	case NV_RS_KMS_CONN_DVI:
-		conn_type = 3u;  /* NVKMS_CONNECTOR_TYPE_DVI_D */
-		signal_fmt = 2u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS */
-		break;
-	case NV_RS_KMS_CONN_VGA:
-		conn_type = 1u;  /* NVKMS_CONNECTOR_TYPE_VGA */
-		signal_fmt = 0u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA */
-		break;
-	case NV_RS_KMS_CONN_EDP:
-	case NV_RS_KMS_CONN_DP:
-	default:
-		conn_type = 0u;  /* NVKMS_CONNECTOR_TYPE_DP */
-		signal_fmt = 3u; /* NVKMS_CONNECTOR_SIGNAL_FORMAT_DP */
-		break;
-	}
+	cls = nv_rs_connector_class(ci.type);
 
 	/* Exact 580 NvKmsQueryConnectorStaticDataReply at +0x0c (32 bytes):
 	 * dpyId(+0), isDP(+4), isLvds(+5), locationOnChip(+6), legacyTypeIndex(+8),
@@ -5850,10 +5893,10 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	reply[4] = (ci.type == NV_RS_KMS_CONN_DP || ci.type == NV_RS_KMS_CONN_EDP) ? 1u : 0u;
 	reply[5] = 0u; /* isLvds: false for DP/eDP/HDMI/DVI/VGA */
 	reply[6] = 1u; /* locationOnChip */
-	memcpy(reply + 8u, &ci.physical_index, 4);  /* legacyTypeIndex */
-	memcpy(reply + 12u, &conn_type, 4);         /* type */
-	memcpy(reply + 16u, &ci.physical_index, 4); /* typeIndex */
-	memcpy(reply + 20u, &signal_fmt, 4);        /* signalFormat */
+	memcpy(reply + 8u, &legacy_index, 4);        /* legacyTypeIndex */
+	memcpy(reply + 12u, &cls.type, 4);         /* type */
+	memcpy(reply + 16u, &type_index, 4);         /* typeIndex */
+	memcpy(reply + 20u, &cls.signal, 4);        /* signalFormat */
 	memcpy(reply + 24u, &ci.physical_index, 4); /* physicalIndex */
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
 		return -EFAULT;
@@ -5898,11 +5941,19 @@ static long nv_rs_modeset_query_dpy_static_data(struct nv_rs_modeset_file *f,
 {
 	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, dpyId */
 	struct nv_rs_kms_device_slot *dev;
-	u32 conn_handle = 0;
+	/* Stock NvKmsQueryDpyStaticDataReply (nvkms-api.h). */
+	struct {
+		u32 connector_handle;
+		u32 type;
+		char dp_address[64];
+		u8 mobile_internal;
+		u8 is_dp_mst;
+		u32 head_mask;
+	} reply = { 0 };
 	u32 i;
-	u8 reply[80];
 	int rc;
 
+	static_assert(sizeof(reply) == 80);
 	if (!p->address || p->size != 92u)
 		return -EINVAL;
 	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
@@ -5916,19 +5967,23 @@ static long nv_rs_modeset_query_dpy_static_data(struct nv_rs_modeset_file *f,
 	dev = nv_rs_modeset_find_device_locked(f, req[0]);
 	if (dev && req[1] >= 1u && req[1] <= dev->num_disps) {
 		for (i = 0; i < dev->num_conns; i++) {
-			if (dev->conns[i].dpy_id == req[2]) {
-				conn_handle = i + 1u;
+			const struct nv_rs_kms_connector_info *ci = &dev->conns[i];
+
+			if (ci->dpy_id == req[2]) {
+				reply.connector_handle = i + 1u;
+				reply.type = ci->display_type;
+				reply.mobile_internal = ci->internal;
+				reply.is_dp_mst = ci->is_dp_mst;
+				reply.head_mask = ci->possible_heads;
 				break;
 			}
 		}
 	}
 	mutex_unlock(&f->lock);
-	if (conn_handle == 0)
+	if (!reply.connector_handle)
 		return -EINVAL;
 
-	memset(reply, 0, sizeof(reply));
-	memcpy(reply + 0u, &conn_handle, sizeof(conn_handle));
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, &reply, sizeof(reply)))
 		return -EFAULT;
 	return 0;
 }
@@ -5949,6 +6004,9 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 	u32 edid_len = 0;
 	u32 max_pclk_khz = 1620000u; /* 1.62 GHz display max pixel clock */
 	u8 connected;
+	u8 monitor_name[14] = { 0 }; /* E-EDID monitor name is at most 13 bytes. */
+	u32 type_index = 0;
+	struct nv_rs_connector_class cls;
 	u32 i;
 	int rc;
 
@@ -5979,6 +6037,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 		for (i = 0; i < dev->num_conns; i++) {
 			if (dev->conns[i].dpy_id == dpy_id) {
 				ci = dev->conns[i];
+				type_index = nv_rs_connector_index(dev, i, false);
 				found = true;
 				break;
 			}
@@ -6049,23 +6108,26 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 			csum += edid_buf[b];
 		if (base_valid && csum == 0u) {
 			u16 bsz = (u16)edid_len;
-			u32 nlen = nv_rs_nvkms_edid_name(edid_buf, edid_len, reply, 127u);
 
-			if (nlen == 0)
-				strscpy((char *)reply, "NVDRIVER DP", 128);
+			(void)nv_rs_nvkms_edid_name(edid_buf, edid_len, monitor_name,
+						    sizeof(monitor_name));
 			reply[0x086u] = edid_buf[22]; /* heightInCM */
 			reply[0x087u] = edid_buf[21]; /* widthInCM */
 			memcpy(reply + 0x0ceu, &bsz, sizeof(bsz));
 			reply[0x0d0u] = 1u; /* edid.valid */
 			memcpy(reply + 0x0d1u, edid_buf, edid_len);
-		} else {
-			strscpy((char *)reply, "NVDRIVER DP", 128);
 		}
-	} else {
-		strscpy((char *)reply, "NVDRIVER DP", 128);
 	}
+	cls = nv_rs_connector_class(ci.type);
+	if (monitor_name[0])
+		snprintf((char *)reply, 128, "%s (%s-%u)", monitor_name, cls.name, type_index);
+	else
+		snprintf((char *)reply, 128, "%s-%u", cls.name, type_index);
 	memcpy(reply + 0x080u, &max_pclk_khz, sizeof(max_pclk_khz));
 	reply[0x084u] = connected;
+	/* E-EDID 1.4 Table 3.12 requires both values for a physical size. */
+	if (!reply[0x086u] || !reply[0x087u])
+		memset(reply + 0x086u, 0, 2);
 
 	rc = copy_to_user((u8 __user *)(uintptr_t)p->address + 0x818u, reply, 0x8910u) ? -EFAULT : 0;
 	kvfree(reply);
@@ -6075,11 +6137,33 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 
 /* Validate stock 580 NvKmsModeValidationParams (176 bytes at req+12) against a candidate timing.
  * Returns true if the mode satisfies all supplied constraints, false otherwise. */
+static bool nv_rs_frequency_in_ranges(const u8 *ranges, u64 frequency)
+{
+	u32 count, i;
+
+	memcpy(&count, ranges + 4u, sizeof(count));
+	if (!count)
+		return true;
+	if (count > 8u)
+		return false;
+	for (i = 0; i < count; i++) {
+		u32 high, low;
+
+		memcpy(&high, ranges + 8u + i * 8u, sizeof(high));
+		memcpy(&low, ranges + 12u + i * 8u, sizeof(low));
+		/* ValidateMode uses strict bounds and a rounded one-percent tolerance. */
+		if (frequency > div_u64((u64)low * 99u + 50u, 100u) &&
+		    frequency < div_u64((u64)high * 101u + 50u, 100u))
+			return true;
+	}
+	return false;
+}
+
 static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 						const struct nv_rs_nvkms_mode_timing *mt)
 {
-	u32 stereo_mode = 0, dsc_mode = 0, dsc_bpp = 0;
-	u32 h_num = 0, v_num = 0, i;
+	u32 stereo_mode, dsc_mode, dsc_bpp, overrides;
+	u64 hsync_hz;
 
 	if (!mv || !mt || mt->htotal == 0 || mt->vtotal == 0)
 		return false;
@@ -6090,6 +6174,7 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 	 * +4 stereoMode(u32), +12 validSyncs { +0 ignoreEdid(u8), +4 horizSyncHz(72 B),
 	 * +76 vertRefreshHz1k(72 B) }, +160 dscMode(u32), +164 dscOverrideBitsPerPixelX16(u32). */
 	memcpy(&stereo_mode, mv + 4u, 4);
+	memcpy(&overrides, mv + 8u, 4);
 	memcpy(&dsc_mode, mv + 160u, 4);
 	memcpy(&dsc_bpp, mv + 164u, 4);
 	if (stereo_mode != 0u || dsc_mode > 2u)
@@ -6097,56 +6182,12 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 	if (dsc_bpp != 0u && (dsc_bpp < 128u || dsc_bpp > 512u))
 		return false;
 
-	/* horizSyncHz at mv + 16: +4 numRanges(u32), +8 range[8]{ high(u32), low(u32) }. */
-	memcpy(&h_num, mv + 16u + 4u, 4);
-	if (h_num > 8u)
-		return false;
-	if (h_num > 0u) {
-		u64 pclk_hz = (u64)mt->pixel_clock_khz * 1000ULL;
-		u64 hsync_hz = div_u64(pclk_hz, mt->htotal);
-		bool in_range = false;
-
-		for (i = 0; i < h_num; i++) {
-			u32 hi = 0, lo = 0;
-
-			memcpy(&hi, mv + 16u + 8u + i * 8u, 4);
-			memcpy(&lo, mv + 16u + 8u + i * 8u + 4u, 4);
-			if (hsync_hz >= (u64)lo && hsync_hz <= (u64)hi) {
-				in_range = true;
-				break;
-			}
-		}
-		if (!in_range)
-			return false;
-	}
-
-	/* vertRefreshHz1k at mv + 88: +4 numRanges(u32), +8 range[8]{ high(u32), low(u32) }. */
-	memcpy(&v_num, mv + 88u + 4u, 4);
-	if (v_num > 8u)
-		return false;
-	if (v_num > 0u) {
-		u64 denom = (u64)mt->htotal * (u64)mt->vtotal;
-		u64 num = (u64)mt->pixel_clock_khz * 1000000ULL;
-		u64 vrefresh_mhz;
-		bool in_range = false;
-
-		if (mt->flags & 0x10u) /* interlaced: two fields per frame */
-			num *= 2ULL;
-		vrefresh_mhz = div64_u64(num + denom / 2ULL, denom);
-		for (i = 0; i < v_num; i++) {
-			u32 hi = 0, lo = 0;
-
-			memcpy(&hi, mv + 88u + 8u + i * 8u, 4);
-			memcpy(&lo, mv + 88u + 8u + i * 8u + 4u, 4);
-			if (vrefresh_mhz >= (u64)lo && vrefresh_mhz <= (u64)hi) {
-				in_range = true;
-				break;
-			}
-		}
-		if (!in_range)
-			return false;
-	}
-	return true;
+	/* Clock per horizontal period, rounded as in the stock axb_div_c().
+	 * RRx1k already represents the field rate for interlace and the frame
+	 * rate for doublescan. Both VALIDATE_MODE entry points supply it. */
+	hsync_hz = div_u64((u64)mt->pixel_clock_khz * 1000u + mt->htotal / 2u, mt->htotal);
+	return ((overrides & (1u << 2)) || nv_rs_frequency_in_ranges(mv + 16u, hsync_hz)) &&
+	       ((overrides & (1u << 3)) || nv_rs_frequency_in_ranges(mv + 88u, mt->refresh_mhz));
 }
 
 /* Encode nv_rs_nvkms_mode_timing into stock 580 48-byte NvModeTimings layout. */
@@ -6247,21 +6288,21 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 
 	/* Exact 580 NvKmsValidateModeIndexReply at +0xd0 (512 bytes):
 	 * +0 end(u8), +1 valid(u8), +8 NvKmsMode { timings(48 B), name[32] },
-	 * +236 preferredMode(u8), +237 description[64], +304 source(u32: 1=EDID). */
+	 * +236 preferredMode(u8), +237 description[64], +304 source(u32: NvKmsModeSource). */
 	if (mrc == 0) {
-		u32 src_edid = 1u;
+		u32 source = mt.source;
 
 		reply[0] = 0u; /* end = FALSE */
+		reply[236] = mt.preferred ? 1u : 0u;
+		memcpy(reply + 304u, &source, sizeof(source));
 		if (nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt)) {
 			reply[1] = 1u; /* valid = TRUE */
 			nv_rs_modeset_encode_nv_mode_timings(reply + 8u, &mt);
 			scnprintf((char *)(reply + 8u + 48u), 32, "%ux%u",
 				  mt.hdisplay, mt.vdisplay);
-			reply[236] = mt.preferred ? 1u : 0u;
 			scnprintf((char *)(reply + 237u), 64, "%ux%u@%u.%03uHz",
 				  mt.hdisplay, mt.vdisplay,
 				  mt.refresh_mhz / 1000u, mt.refresh_mhz % 1000u);
-			memcpy(reply + 304u, &src_edid, sizeof(src_edid));
 		} else {
 			reply[1] = 0u; /* candidate exists, but failed validation constraints */
 		}

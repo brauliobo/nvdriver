@@ -101,21 +101,105 @@ def pci_slot_prefix(bdf: str) -> str:
     return bdf.rsplit(".", 1)[0]
 
 
-def validate_iommu_group(bdf: str, members: Sequence[str]) -> List[str]:
+# PCI class code for a PCI-to-PCI bridge (base class 0x06, sub-class 0x04), top 16 bits of
+# the 24-bit class code sysfs exposes as e.g. "0x060400".
+PCI_CLASS_BRIDGE_PCI_TO_PCI = 0x0604
+
+
+def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
+    """24-bit PCI class code for `bdf` (e.g. `0x060400` for a PCI-to-PCI bridge), or None
+    if it cannot be read.
+
+    `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
+    path = sys_root / "bus/pci/devices" / bdf / "class"
+    try:
+        return int(path.read_text().strip(), 16)
+    except (OSError, ValueError):
+        return None
+
+
+_BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
+    """BDF of `bdf`'s upstream bridge/root port, resolved from the sysfs device-tree
+    symlink (`/sys/bus/pci/devices/<bdf>` -> `.../devices/pci.../<parent>/<bdf>`), or None
+    if the link is missing or its parent directory name isn't a BDF (e.g. a PCI root bus).
+
+    `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
+    link = sys_root / "bus/pci/devices" / bdf
+    try:
+        resolved = link.resolve(strict=True)
+    except OSError:
+        return None
+    parent_name = resolved.parent.name
+    return parent_name if _BDF_RE.fullmatch(parent_name) else None
+
+
+def bridge_driver_ok(bdf: str, sys_root: Path = Path("/sys")) -> bool:
+    """True if `bdf` (an accepted-upstream-bridge candidate) is unbound or bound to
+    `pcieport`, read directly via `os.readlink()` on its own driver symlink -- never
+    inferred. `FileNotFoundError` (no `driver` symlink at all) means unbound: True. Any
+    other `OSError` reading the link fails closed: False. Otherwise the last path
+    component of the link's target is compared to `pcieport`.
+
+    `ensure_vfio_bound()` never rebinds the accepted bridge, so `pcieport`'s own
+    `driver_managed_dma = true` (the kernel-side exemption documented in this PR's
+    description) is what keeps a VFIO ownership claim from blocking on it -- a different
+    driver gives no such guarantee.
+
+    `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
+    link = sys_root / "bus/pci/devices" / bdf / "driver"
+    try:
+        target = os.readlink(link)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return os.path.basename(target) == "pcieport"
+
+
+def bindable_members(bdf: str, members: Sequence[str]) -> List[str]:
+    """The members of an already-`validate_iommu_group`-checked group that should be
+    bound to `vfio-pci`: those sharing `bdf`'s own `domain:bus:slot`. Never includes an
+    accepted upstream bridge on a different slot -- passthrough only needs the GPU's own
+    slot; the bridge stays on its own driver (normally `pcieport`).
+    """
+    slot = pci_slot_prefix(bdf)
+    return [m for m in members if pci_slot_prefix(m) == slot]
+
+
+def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = Path("/sys")) -> List[str]:
     """Validates an IOMMU group for VFIO passthrough.
 
-    Accepts either a single-device group (`[bdf]`) or a consumer multifunction GPU
-    group where every member shares the exact same `domain:bus:slot` prefix (e.g.,
-    `.0` GPU + `.1` HDA audio + `.2` USB-C + `.3` UCSI). Rejects any group containing
-    unrelated PCI devices.
+    Accepts a single-device group (`[bdf]`), a consumer multifunction GPU group where
+    every member shares the exact same `domain:bus:slot` prefix (e.g., `.0` GPU + `.1`
+    HDA audio + `.2` USB-C + `.3` UCSI), or either of those plus `bdf`'s own upstream
+    PCI-to-PCI bridge (class `0x0604`, verified via sysfs to be `bdf`'s actual parent
+    device, not merely some other bridge sharing the group, and currently unbound or
+    bound to `pcieport` -- see `bridge_driver_ok()`) -- the root port a desktop/laptop
+    chipset commonly places in the same IOMMU group as the GPU behind it. Rejects any
+    group containing a device on an unrelated slot that is not that specific, safely-owned
+    bridge.
     """
     ordered = sorted(set(members))
     if bdf not in ordered:
         raise RuntimeError(f"{bdf} not present in IOMMU group members: {ordered}")
     slot = pci_slot_prefix(bdf)
     foreign = [m for m in ordered if pci_slot_prefix(m) != slot]
-    if foreign:
-        raise RuntimeError(f"{bdf} IOMMU group is not isolated (unrelated devices: {foreign}, all: {ordered})")
+    upstream = parent_bdf(bdf, sys_root=sys_root)
+    bad_foreign = [
+        m for m in foreign
+        if not (
+            m == upstream
+            and (pci_class(m, sys_root=sys_root) or 0) >> 8 == PCI_CLASS_BRIDGE_PCI_TO_PCI
+            and bridge_driver_ok(m, sys_root=sys_root)
+        )
+    ]
+    if bad_foreign:
+        raise RuntimeError(
+            f"{bdf} IOMMU group is not isolated (unrelated devices: {bad_foreign}, all: {ordered})"
+        )
     return ordered
 
 
@@ -328,14 +412,19 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
     members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
 
+    # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
+    # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
+    # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
+    bindable = bindable_members(bdf, members)
+
     # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
     if not force_unbind:
-        for dev in members:
+        for dev in bindable:
             if bound_driver(dev) == "nvidia":
                 check_no_active_gpu_clients(dev)
 
-    # Bind every member of the same-slot IOMMU group to vfio-pci so VFIO group ownership succeeds.
-    for dev in members:
+    # Bind every same-slot member to vfio-pci so VFIO group ownership succeeds.
+    for dev in bindable:
         drv = bound_driver(dev)
         if drv == "vfio-pci":
             continue
@@ -365,9 +454,15 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
     `src` is overridable so the staging behaviour is unit-testable without touching the
     host's own busybox."""
     if src is None:
-        src = Path("/usr/bin/busybox")
-        if not src.exists():
-            src = Path("/bin/busybox")
+        search_path = os.pathsep.join((os.environ.get("PATH", os.defpath), os.defpath))
+        configured = (
+            os.environ.get("BUSYBOX")
+            or shutil.which("busybox.static", path=search_path)
+            or shutil.which("busybox", path=search_path)
+        )
+        if not configured:
+            raise FileNotFoundError("BusyBox not found (set BUSYBOX to its executable)")
+        src = Path(configured)
     src = Path(src)
     (fs / "bin").mkdir(parents=True, exist_ok=True)
     dst = fs / "bin/busybox"
@@ -799,6 +894,69 @@ def run_self_check() -> int:
         raise AssertionError("expected unrelated PCI device in IOMMU group to fail")
     except RuntimeError:
         pass
+
+    # 1b. The GPU's own upstream PCI-to-PCI bridge (the root port, found as the parent of
+    # the GPU's BDF in sysfs) sharing the group is accepted; a non-bridge device, and a
+    # bridge that is NOT that specific parent, on a different slot are both still refused.
+    # bindable_members() must never include the accepted bridge.
+    with tempfile.TemporaryDirectory() as td:
+        sys_root = Path(td)
+        pci_root = sys_root / "devices/pci0000:00"
+        real_parent = pci_root / "0000:00:01.0"
+        gpu_dir = real_parent / "0000:01:00.0"
+        gpu_dir.mkdir(parents=True)
+        (real_parent / "class").write_text("0x060400\n")
+        bus_devices = sys_root / "bus/pci/devices"
+        bus_devices.mkdir(parents=True)
+        gpu_fn1_dir = real_parent / "0000:01:00.1"
+        gpu_fn1_dir.mkdir()
+        (bus_devices / "0000:00:01.0").symlink_to(real_parent)
+        (bus_devices / "0000:01:00.0").symlink_to(gpu_dir)
+        (bus_devices / "0000:01:00.1").symlink_to(gpu_fn1_dir)
+
+        _check(
+            validate_iommu_group(
+                "0000:01:00.0",
+                ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                sys_root=sys_root,
+            ) == ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+            "GPU's own upstream root-port bridge accepted alongside its slot",
+        )
+        _check(
+            bindable_members(
+                "0000:01:00.0", ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"]
+            ) == ["0000:01:00.0", "0000:01:00.1"],
+            "bindable_members never includes the accepted bridge",
+        )
+
+        # A different bridge, same class, elsewhere on the bus -- NOT 0000:01:00.0's parent.
+        other_bridge = pci_root / "0000:00:03.0"
+        other_bridge.mkdir(parents=True)
+        (other_bridge / "class").write_text("0x060400\n")
+        (bus_devices / "0000:00:03.0").symlink_to(other_bridge)
+        try:
+            validate_iommu_group(
+                "0000:01:00.0",
+                ["0000:00:03.0", "0000:01:00.0", "0000:01:00.1"],
+                sys_root=sys_root,
+            )
+            raise AssertionError("expected an unrelated bridge (not the GPU's parent) to still fail")
+        except RuntimeError:
+            pass
+
+        other = pci_root / "0000:02:00.0"
+        other.mkdir(parents=True)
+        (other / "class").write_text("0x020000\n")  # Ethernet controller, not a bridge
+        (bus_devices / "0000:02:00.0").symlink_to(other)
+        try:
+            validate_iommu_group(
+                "0000:01:00.0",
+                ["0000:00:01.0", "0000:01:00.0", "0000:02:00.0"],
+                sys_root=sys_root,
+            )
+            raise AssertionError("expected non-bridge unrelated device to still fail")
+        except RuntimeError:
+            pass
 
     # 2. QEMU vfio-pci device argument generation with --rombar-off and --romfile.
     _check(build_vfio_device_arg("0000:01:00.0", "rp0") == "vfio-pci,host=0000:01:00.0,bus=rp0", "basic vfio arg")

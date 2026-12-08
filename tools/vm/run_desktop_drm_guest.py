@@ -7,7 +7,6 @@ and verify clean module unload with zero kernel oops/warnings.
 from pathlib import Path
 import json
 import os
-import pwd
 import re
 import shutil
 import subprocess
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target" / "vm-desktop"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from emulated_qemu import qemu_command
 from run_vfio_guest import stage_busybox  # noqa: E402
 
 PROJECT_MODULES = ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
@@ -107,22 +107,46 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
 
 def validate_desktop_serial(serial: str) -> list[str]:
     errors = []
+    # On a shared ttyS0, printk can insert a full timestamped line in the
+    # middle of a guest marker. Keep the raw stream for diagnostics as well.
+    guest_text = re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
     for marker in (
         "NV_RS_DESKTOP_VM_START",
         "NV_RS_DESKTOP_MODULES_LOADED",
         "NV_RS_DESKTOP_SMOKE_OK",
         "NV_RS_DESKTOP_CLEAN_UNLOAD",
     ):
-        if marker not in serial:
+        if marker not in serial and marker not in guest_text:
             errors.append(f"missing marker: {marker}")
     for bad in (
         "BUG:", "Oops:", "WARNING: CPU:", "Kernel panic", "checksum is invalid",
         "NV_RS_MOD_FAIL", "NV_RS_DESKTOP_SMOKE_FAIL", "NV_RS_DESKTOP_UNLOAD_FAIL",
         "NV_RS_DESKTOP_POWEROFF_FAIL",
     ):
-        if bad in serial:
+        if bad in serial or bad in guest_text:
             errors.append(f"found error pattern: {bad}")
     return errors
+
+
+def write_initramfs(fs: Path, initrd: Path) -> None:
+    with (
+        initrd.open("wb") as output,
+        subprocess.Popen(["find", ".", "-print0"], cwd=fs, stdout=subprocess.PIPE) as find_p,
+        subprocess.Popen(
+            ["cpio", "--null", "-o", "-H", "newc"],
+            cwd=fs,
+            stdin=find_p.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as cpio_p,
+    ):
+        assert find_p.stdout is not None
+        find_p.stdout.close()
+        subprocess.run(["gzip", "-n", "-1"], stdin=cpio_p.stdout, stdout=output, check=True)
+
+    for writer in (cpio_p, find_p):
+        if writer.returncode:
+            raise subprocess.CalledProcessError(writer.returncode, writer.args)
 
 
 def main() -> int:
@@ -160,8 +184,7 @@ def main() -> int:
         fs = Path(tmp)
         for d in ("bin", "dev", "proc", "sys", "tmp", "mods"):
             (fs / d).mkdir(parents=True, exist_ok=True)
-        busybox_env = os.environ.get("BUSYBOX")
-        stage_busybox(fs, Path(busybox_env) if busybox_env else None)
+        stage_busybox(fs)
         shutil.copy2(smoke_bin, fs / "desktop-drm-smoke")
 
         project_ko_paths = [ROOT / "kernel-open" / ko for ko in PROJECT_MODULES]
@@ -216,33 +239,9 @@ shutdown_guest
         init_path.chmod(0o755)
 
         initrd = OUT / "initramfs.cpio.gz"
-        find_p = subprocess.Popen(["find", ".", "-print0"], cwd=fs, stdout=subprocess.PIPE)
-        cpio_p = subprocess.Popen(
-            ["cpio", "--null", "-o", "-H", "newc"],
-            cwd=fs,
-            stdin=find_p.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        assert find_p.stdout is not None
-        find_p.stdout.close()
-        with initrd.open("wb") as out_f:
-            gzip_p = subprocess.Popen(["gzip", "-n", "-1"], stdin=cpio_p.stdout, stdout=out_f)
-            assert cpio_p.stdout is not None
-            cpio_p.stdout.close()
-            assert gzip_p.wait() == 0
-        assert cpio_p.wait() == 0
-        assert find_p.wait() == 0
+        write_initramfs(fs, initrd)
 
-    user = pwd.getpwuid(os.getuid()).pw_name
-    qemu = (
-        ["qemu-system-x86_64"]
-        if os.access("/dev/kvm", os.R_OK | os.W_OK)
-        else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
-    )
-    args = qemu + [
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host",
+    args = qemu_command() + [
         "-m", "1024",
         "-smp", "2",
         "-nodefaults",
@@ -281,23 +280,34 @@ shutdown_guest
     log_path.write_text(out)
     errors.extend(validate_desktop_serial(out))
 
-    smoke_json = None
-    for line in out.splitlines():
-        line = line.strip()
-        if line.startswith("NV_RS_DESKTOP_JSON "):
-            try:
-                smoke_json = json.loads(line[len("NV_RS_DESKTOP_JSON "):])
-            except json.JSONDecodeError:
-                pass
+    smoke_json = read_smoke_result(out, errors)
 
     report = {
-        "passed": len(errors) == 0 and exit_code == 0 and bool(smoke_json and smoke_json.get("passed")),
+        "passed": not errors and exit_code == 0 and smoke_json is not None and smoke_json["passed"],
         "errors": errors,
         "exit_code": exit_code,
         "smoke_result": smoke_json,
     }
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
+
+
+def read_smoke_result(serial: str, errors: list[str]) -> dict | None:
+    prefix = "NV_RS_DESKTOP_JSON "
+    lines = (line.strip() for line in serial.splitlines())
+    payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(payloads) != 1:
+        errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
+        return None
+    try:
+        result = json.loads(payloads[0])
+    except json.JSONDecodeError:
+        errors.append("invalid desktop smoke JSON")
+        return None
+    if not isinstance(result, dict) or type(result.get("passed")) is not bool:
+        errors.append("desktop smoke result must contain a boolean passed field")
+        return None
+    return result
 
 
 if __name__ == "__main__":

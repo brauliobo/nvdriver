@@ -25,8 +25,20 @@ def validate_oracle(proof):
  if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) != 32768:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 
+def base_fixture(revision, modes_source):
+    embedded = re.search(rb"const VIRTUAL_EDID: \[u8; 128\] = \[(.*?)\];", modes_source, re.S)
+    if embedded:
+        text = embedded.group(1)
+    else:
+        path = 'kernel-open/nvidia-modeset/virtual_edid.inc'
+        text = subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT)
+    data = bytes(int(byte, 16) for byte in re.findall(rb'\b0x([0-9a-fA-F]{2})\b', text))
+    if len(data) != 128 or sum(data) % 256:
+        raise ValueError(f'{revision}: expected a checksummed 128-byte virtual EDID')
+    return list(data)
+
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT);new=(ROOT/SRC).read_bytes();fixture=re.search(r'const VIRTUAL_EDID: \[u8; 128\] = (\[.*?\]);',old.decode(),re.S).group(1);cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={};proof={}
   for name,src in [('baseline',old),('candidate',new)]:

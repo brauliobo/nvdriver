@@ -41,12 +41,23 @@ class GuestModuleBuildTests(unittest.TestCase):
                 "modules:\n"
                 '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n'
             )
-            result = subprocess.run(
-                ["sh", str(script)], capture_output=True, text=True,
-                env=dict(os.environ, KERNEL_OUTPUT=str(kernel), RUSTC="true",
-                         PATH=f"{bin_dir}:{os.environ['PATH']}"),
+            # Keep failures inside the fixture even if a selector is ignored.
+            make = bin_dir / "make"
+            make.write_text(
+                '#!/bin/sh\n[ "$1" = -C ] && [ "$2" = "$EXPECTED_TREE" ] || '
+                '{ echo "unexpected kernel tree: $2" >&2; exit 98; }\n'
+                f'exec "{shutil.which("make")}" "$@"\n'
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            make.chmod(0o755)
+            for selector in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
+                with self.subTest(selector=selector):
+                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                               PATH=f"{bin_dir}:{os.environ['PATH']}")
+                    for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
+                        env.pop(name, None)
+                    env[selector] = str(kernel)
+                    result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

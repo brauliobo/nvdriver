@@ -4,8 +4,8 @@
  *   1. 4.5 GiB Multi-Buffer VRAM Allocation (3 x 1.5 GiB) + SM70 full-range
  *      pattern fill + 512 MiB cuMemcpyDtoD_v2 + sampled 64 KiB window digest
  *      at logical offsets 0, 512 MiB, 1.5 GiB, 3.0 GiB, 4.4 GiB.
- *   2. 2048x2048x2048 FP16->FP32 Tensor Core cublasGemmEx via libcublas.so.11.
- *   3. 64x64x64 3D C2C cufftPlan3d forward + inverse round-trip via libcufft.so.10.
+ *   2. 2048x2048x2048 FP16->FP32 Tensor Core cublasGemmEx via cuBLAS.
+ *   3. 64x64x64 3D C2C cufftPlan3d forward + inverse round-trip via cuFFT.
  *   4. 512-Node chained kernel + D2D memcpy CUDA Graph.
  *
  * Build:
@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_parity_math_libs.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -191,6 +192,17 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    void *cublas = open_parity_cublas();
+    if (!cublas) {
+        fprintf(stderr, "dlopen cuBLAS failed: %s\n", dlerror());
+        return 2;
+    }
+    void *cufft = open_toolkit_library("libcufft.so.10", "libcufft.so.11", "libcufft.so.12", NULL);
+    if (!cufft) {
+        fprintf(stderr, "dlopen cuFFT failed: %s\n", dlerror());
+        return 2;
+    }
+
     CUresult (*cuInit)(unsigned int) = must_sym(libcuda, "cuInit");
     CUresult (*cuDeviceGet)(CUdevice *, int) = must_sym(libcuda, "cuDeviceGet");
     CUresult (*cuCtxCreate)(CUcontext *, unsigned int, CUdevice) = must_sym(libcuda, "cuCtxCreate_v2");
@@ -319,11 +331,6 @@ int main(int argc, char **argv) {
     /* =========================================================================
      * Test 2: 2048x2048x2048 FP16->FP32 Tensor Core cublasGemmEx
      * ========================================================================= */
-    void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
-    if (!cublas) {
-        fprintf(stderr, "dlopen(libcublas.so.11) failed: %s\n", dlerror());
-        return 2;
-    }
     typedef void *cublasHandle_t;
     int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
     int (*cublasDestroy)(cublasHandle_t) = must_sym(cublas, "cublasDestroy_v2");
@@ -431,11 +438,6 @@ int main(int argc, char **argv) {
     /* =========================================================================
      * Test 3: 64x64x64 3D C2C cufftPlan3d Forward + Inverse Round-Trip
      * ========================================================================= */
-    void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
-    if (!cufft) {
-        fprintf(stderr, "dlopen(libcufft.so.10) failed: %s\n", dlerror());
-        return 2;
-    }
     typedef int cufftHandle;
     int (*cufftPlan3d)(cufftHandle *, int, int, int, int) = must_sym(cufft, "cufftPlan3d");
     int (*cufftExecC2C)(cufftHandle, void *, void *, int) = must_sym(cufft, "cufftExecC2C");

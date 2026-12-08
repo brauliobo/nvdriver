@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
@@ -6056,7 +6057,7 @@ impl LiveEngine {
                     if v == u32::MAX || v >> 20 == 0xbad {
                         return Err(status::INVALID_STATE);
                     }
-                    if v & 0x00ff_0000 != 0 {
+                    if mmu_v2_pascal::invalidate_space(v) {
                         ready = true;
                         break;
                     }
@@ -6064,8 +6065,8 @@ impl LiveEngine {
                 if !ready {
                     return Err(status::TIMEOUT);
                 }
-                let ops =
-                    mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+                let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
+                    mmu_v2_pascal::TlbInvalidateParams {
                         pdb_phys,
                         pdb_is_sysmem,
                         all_va: true,
@@ -6074,7 +6075,9 @@ impl LiveEngine {
                         sys_membar: true,
                         ack_type: 1,
                         cache_level: 0,
-                    });
+                    },
+                    unsafe { nv_rs_pascal_tlb_ack() != 0 },
+                );
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;
                 }
@@ -6319,17 +6322,20 @@ impl LiveEngine {
     /// Publish this BAR's new, VRAM-backed root to the HUB TLB before CPU access.
     #[inline(never)]
     fn invalidate_pascal_bar1(&self, table: u64) -> Result<(), i32> {
-        self.wait_pascal_mmu(0x00ff_0000)?;
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
-            pdb_phys: table,
-            pdb_is_sysmem: false,
-            all_va: true,
-            all_pdb: false,
-            replay_mode: 0,
-            sys_membar: true,
-            ack_type: 1,
-            cache_level: 0,
-        });
+        self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_SPACE)?;
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
+            mmu_v2_pascal::TlbInvalidateParams {
+                pdb_phys: table,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: false,
+                replay_mode: 0,
+                sys_membar: true,
+                ack_type: 1,
+                cache_level: 0,
+            },
+            true,
+        );
         for op in &ops[..3] {
             let MmioOp::Write32 { reg, mut val } = *op else {
                 return Err(-22);
@@ -6342,7 +6348,7 @@ impl LiveEngine {
                 return Err(rc);
             }
         }
-        self.wait_pascal_mmu(1 << 15)?;
+        self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_EMPTY)?;
         self.flush_pascal_bar1()
     }
 

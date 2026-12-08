@@ -77,6 +77,37 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
         self.assertFalse(cases[0]["passed"])
         self.assertTrue(any("unsupported ioctl kind" in issue for issue in cases[0]["issues"]))
 
+    def test_numeric_gpu_ids_are_not_renamed_as_client_handles(self):
+        mod = _load("tools/compare_software_controls.py", "compare_software_controls")
+
+        def case(client, command):
+            def wrap(*words):
+                return b"".join(w.to_bytes(4, "little") for w in words).hex()
+            alloc = dict(request="0x2b", label="client", linux_errno=0, status=0,
+                         input_top=wrap(0, 0, 0, 0x41), response=wrap(0, 0, client, 0x41))
+            payload = wrap(client)
+            ctrl = dict(request="0x2a", label="query", linux_errno=0, status=0,
+                        input_top=wrap(client, client, command), response=wrap(client, client, command),
+                        input_payload=payload, payload=payload)
+            return {"records": [alloc, ctrl]}
+
+        # CLIENT_GET_HANDLE_INFO starts with hObject. GPU_GET_ATTACHED_IDS returns GPU IDs.
+        for command, expected in ((0xd02, True), (0x201, False)):
+            with self.subTest(command=hex(command)):
+                rows = mod.compare_records(case(0xc1, command), case(0xc2, command))
+                self.assertTrue(rows[0]["passed"])
+                self.assertEqual(rows[1]["passed"], expected)
+                if not expected:
+                    self.assertIn("normalized output payload differs", rows[1]["issues"])
+
+        for index, expected in ((1, True), (2, False)):
+            old, new = case(0xc1, 0xd02), case(0xc2, 0xd02)
+            for run, client in ((old, 0xc1), (new, 0xc2)):
+                ctrl = run["records"][1]
+                ctrl["input_payload"] += index.to_bytes(4, "little").hex() + "00" * 8
+                ctrl["payload"] += index.to_bytes(4, "little").hex() + client.to_bytes(8, "little").hex()
+            self.assertEqual(mod.compare_records(old, new)[1]["passed"], expected)
+
     def test_cuda_basic_binds_64bit_argtypes(self):
         mod = _load("tools/ioctl_capture/cuda_basic.py", "ioctl_capture_cuda_basic")
 

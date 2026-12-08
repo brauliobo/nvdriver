@@ -84,6 +84,18 @@ class LinkProfileTest(unittest.TestCase):
         self.assertIsNone(third["known_path_ceiling_GBps"])
         self.assertFalse(third["all_path_links_known"])
 
+    def test_identifies_each_observation_limiting_the_known_path(self):
+        def limiting():
+            return probe.profile(self.gpu.name, 1, .25, self.root)["samples"][0]["known_ceiling_bdfs"]
+
+        self.assertEqual(limiting(), [self.bridge.name])
+        self.write(self.gpu, "8.0 GT/s PCIe", "4")
+        self.assertEqual(limiting(), [self.gpu.name, self.bridge.name])
+        (self.bridge / "current_link_speed").unlink()
+        self.assertEqual(limiting(), [self.gpu.name])
+        (self.gpu / "current_link_width").unlink()
+        self.assertEqual(limiting(), [])
+
     def test_sampling_brackets_and_clock_domain(self):
         ticks = iter([100.0, 100.1, 100.12])
         out = probe.profile(self.gpu.name, 1, .25, self.root,

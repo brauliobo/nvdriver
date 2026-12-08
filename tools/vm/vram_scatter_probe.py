@@ -49,7 +49,7 @@ def fill_pattern(buf, seed, count_u32):
 
 def main():
     cuda = load_lib(["libcuda.so.1", "libcuda.so"])
-    cublas = load_lib(["libcublas.so.12", "libcublas.so.11", "libcublas.so"])
+    cublas = load_lib(["libcublas.so.12", "libcublas.so.11", "libcublas.so.13", "libcublas.so"])
 
     cuda.cuInit.argtypes = [ctypes.c_uint]
     cuda.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]

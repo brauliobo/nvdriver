@@ -3,6 +3,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import ctypes
 import io
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,37 @@ class LlamaBenchResults(unittest.TestCase):
 
 
 class NativeTraining(unittest.TestCase):
+    def test_scatter_probe_accepts_versioned_cuda_13_runtime(self):
+        driver = Mock()
+        driver.cuInit.return_value = 37
+        libraries = {"libcuda.so.1": driver, "libcublas.so.13": Mock()}
+        def load(name):
+            if name in libraries:
+                return libraries[name]
+            raise OSError(name)
+        probe = runpy.run_path(str(ROOT / "tools/vm/vram_scatter_probe.py"))
+        with patch("ctypes.CDLL", side_effect=load), self.assertRaisesRegex(RuntimeError, "cuInit.*37"):
+            probe["main"]()
+
+    def test_parity_probes_find_runtime_only_math_libraries(self):
+        fixture = Path(__file__).with_name("parity_math_loader.c")
+        with tempfile.TemporaryDirectory() as directory:
+            for probe in ("cuda_ddp_training_parity", "cuda_ml_training_parity", "cuda_large_vram_parity"):
+                executable = Path(directory) / probe
+                subprocess.run(["cc", "-O2", str(ROOT / "tools" / (probe + ".c")), str(fixture),
+                                "-Wl,--wrap=dlopen,--wrap=dlsym", "-ldl", "-lm", "-o", str(executable)], check=True)
+                for toolkit in (11, 12, 13):
+                    names = ["libcuda.so.1", f"libcublas.so.{toolkit}"]
+                    if probe == "cuda_large_vram_parity":
+                        names.append(f"libcufft.so.{toolkit - 1}")
+                    else:
+                        names += ["libnvrtc.so.11.2" if toolkit == 11 else f"libnvrtc.so.{toolkit}", "libcurand.so.10"]
+                    with self.subTest(probe=probe, toolkit=toolkit):
+                        result = subprocess.run([str(executable)], env={"FIXTURE_LIBS": ":" + ":".join(names) + ":"},
+                                                text=True, capture_output=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(set(result.stdout.splitlines()), set(names))
+
     def test_each_training_step_launches_into_a_distinct_loss_slot(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "loss-slots"

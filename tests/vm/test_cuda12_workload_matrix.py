@@ -1,6 +1,7 @@
 """Exercise CUDA matrix verdicts in both Python modes with CPU-only libraries."""
 
 import contextlib
+import ctypes
 import io
 from pathlib import Path
 from queue import Queue
@@ -12,20 +13,84 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools/vm/cuda12_workload_matrix.
 
 
 class FakeLibrary:
-    def __init__(self, status=0, product=0.0):
+    def __init__(self, status=0, product=0.0, bad_word=None):
         self.status = status
         self.product = product
+        self.bad_word = bad_word
         self.calls = []
 
     def __getattr__(self, name):
         def call(*args):
             self.calls.append(name)
             if name == "cudaMemcpy" and args[-1] == 2:
-                args[0][0] = self.product
+                args[0][:] = [self.product] * len(args[0])
+                if self.bad_word is not None:
+                    args[0][len(args[0]) // 2] = self.bad_word
             return self.status
 
         call.__name__ = name
         return call
+
+
+class PitchedRuntime(FakeLibrary):
+    def __init__(self, copy_mode):
+        super().__init__(status=37)
+        self.copy_mode = copy_mode
+        self.buffers = {}
+
+    def cudaMalloc(self, out, size):
+        buf = ctypes.create_string_buffer(size)
+        addr = ctypes.addressof(buf)
+        self.buffers[addr] = buf
+        out._obj.value = addr
+        return 0
+
+    def cudaMallocPitch(self, out, pitch, width, height):
+        pitch._obj.value = (width + 127) // 128 * 128
+        return self.cudaMalloc(out, pitch._obj.value * height)
+
+    def cudaMemcpy2D(self, dst, dpitch, src, spitch, width, height, kind):
+        dpitch = getattr(dpitch, "value", dpitch)
+        spitch = getattr(spitch, "value", spitch)
+        if self.copy_mode == "flat":
+            dpitch = spitch = width
+        if self.copy_mode == "packed_device":
+            if kind == 1:
+                dpitch = width
+            else:
+                spitch = width
+        dst_addr = ctypes.cast(dst, ctypes.c_void_p).value
+        src_addr = ctypes.cast(src, ctypes.c_void_p).value
+        for row in range(height):
+            ctypes.memmove(dst_addr + row * dpitch, src_addr + row * spitch, width)
+            if self.copy_mode == f"overwrite_padding_{kind}" and dpitch > width:
+                ctypes.memset(dst_addr + row * dpitch + width, 0x55, 1)
+        return 0
+
+    def cudaMemcpy(self, dst, src, size, kind):
+        ctypes.memmove(dst, src, size)
+        return 0
+
+    def cudaMemset(self, ptr, value, size):
+        ctypes.memset(ptr, value, size)
+        return 0
+
+    def cudaFree(self, ptr):
+        del self.buffers[ptr.value]
+        return 0
+
+    def cudaHostGetDevicePointer(self, out, host, flags):
+        out._obj.value = ctypes.addressof(host)
+        return 0
+
+    def cudaSetDevice(self, device):
+        return 0
+
+    def cudaHostRegister(self, host, size, flags):
+        return 0
+
+    def cudaHostUnregister(self, host):
+        return 0
 
 
 def load_matrix(optimization):
@@ -39,6 +104,23 @@ class CudaMatrixTests(unittest.TestCase):
         loader = patch("ctypes.CDLL")
         self.load_library = loader.start()
         self.addCleanup(loader.stop)
+
+    def test_pitched_copy_exercises_distinct_host_and_device_strides(self):
+        for optimization in (0, 1):
+            for mode in ("strided", "flat", "packed_device", "overwrite_padding_1", "overwrite_padding_2"):
+                with self.subTest(optimization=optimization, mode=mode):
+                    lib = PitchedRuntime(mode)
+                    matrix = load_matrix(optimization)
+                    output = io.StringIO()
+                    with (
+                        patch.object(matrix, "_find_lib", return_value=lib),
+                        patch.object(matrix.multiprocessing, "get_context"),
+                        contextlib.redirect_stdout(output),
+                    ):
+                        matrix.main()
+                    verdict = "PASS" if mode == "strided" else "FAIL"
+                    self.assertIn(f"WORKLOAD_{verdict} memcpy2d_and_host_register", output.getvalue())
+                    self.assertFalse(lib.buffers)
 
     def test_child_workers_stop_at_failed_cuda_calls(self):
         for optimization in (0, 1):
@@ -95,6 +177,72 @@ class CudaMatrixTests(unittest.TestCase):
                 self.assertIn("WORKLOAD_FAIL multiprocess_4x_cublas worker 0: ERR:worker failed", report)
                 self.assertIn("WORKLOAD_FAIL ggml_cuda_and_nvml", report)
                 self.assertNotIn("WORKLOAD_PASS", report)
+
+    def test_failed_gemm_cases_release_their_allocations_and_descriptors(self):
+        matrix = load_matrix(0)
+        lib = FakeLibrary()
+        self.load_library.return_value = lib
+        managed = []
+
+        def malloc_managed(out, size, flags):
+            managed.append(ctypes.create_string_buffer(size))
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(managed[-1])
+            return 0
+
+        lib.cudaMallocManaged = malloc_managed
+        for name in ("cudaMallocHost", "cudaMallocPitch", "cuInit"):
+            fail = Mock(return_value=37)
+            fail.__name__ = name
+            setattr(lib, name, fail)
+        processes = Mock()
+        processes.Process.return_value.is_alive.return_value = False
+        processes.Process.return_value.exitcode = 0
+        processes.Queue.return_value.get.return_value = (0, "ERR", 0.0)
+        results = {}
+
+        def record(line, **kwargs):
+            if line.startswith("WORKLOAD_"):
+                status, name, detail = line.split(" ", 2)
+                results[name] = (status, detail, list(lib.calls))
+                lib.calls.clear()
+
+        with patch.object(matrix.multiprocessing, "get_context", return_value=processes), patch("builtins.print", record):
+            self.assertEqual(matrix.main(), 1)
+        for name, releases in (
+            ("cublas_f32_fp16_bf16_tc", {"cublasDestroy_v2": 1, "cudaFree": 5}),
+            ("cublaslt_matmul", {"cublasLtDestroy": 1, "cublasLtMatrixLayoutDestroy": 3,
+                                "cublasLtMatmulDescDestroy": 1, "cudaFree": 3}),
+            ("managed_attach_policy_kernel", {"cublasDestroy_v2": 1, "cudaStreamDestroy": 1, "cudaFree": 3}),
+        ):
+            with self.subTest(name=name):
+                status, detail, calls = results[name]
+                self.assertEqual(status, "WORKLOAD_FAIL")
+                self.assertIn("expected", detail)
+                for operation, count in releases.items():
+                    self.assertEqual(calls.count(operation), count, operation)
+
+    def test_worker_releases_resources_on_partial_setup_and_validation_error(self):
+        for fail_allocation in (False, True):
+            with self.subTest(fail_allocation=fail_allocation):
+                lib = FakeLibrary(product=255.0)
+                if fail_allocation:
+                    lib.cudaMalloc = Mock(side_effect=[0, 37])
+                    lib.cudaMalloc.__name__ = "cudaMalloc"
+                self.load_library.return_value = lib
+                q = Queue()
+                load_matrix(0)._mp_worker(0, q)
+                self.assertIn("ERR", q.get_nowait()[1])
+                self.assertEqual(lib.calls.count("cudaFree"), 1 if fail_allocation else 3)
+                self.assertEqual(lib.calls.count("cublasDestroy_v2"), 1)
+
+    def test_worker_rejects_an_interior_wrong_or_nan_result(self):
+        for optimization in (0, 1):
+            for bad_word in (255.0, float("nan")):
+                with self.subTest(optimization=optimization, bad_word=bad_word):
+                    self.load_library.return_value = FakeLibrary(product=256.0, bad_word=bad_word)
+                    q = Queue()
+                    load_matrix(optimization)._mp_worker(0, q)
+                    self.assertIn("ERR", q.get_nowait()[1])
 
 
 class IpcDriver:

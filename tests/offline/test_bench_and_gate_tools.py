@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import subprocess
@@ -42,6 +44,21 @@ class TestArchGate(unittest.TestCase):
         res = self.mod.from_inventory({"000a00": 123})
         self.assertFalse(res["passed"])
 
+    def test_cli_can_require_one_implementation_within_a_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "inventory.json"
+            # The A4500 field report records this GA102 word.
+            report.write_text(json.dumps({"inventory": {"000a00": "172a1000"}}))
+            for expected, rc in (("0x2", 0), ("0x4", 1), ("0", 1)):
+                with self.subTest(expected=expected):
+                    command = [sys.executable, REPO / "tools/arch_gate.py", report,
+                               "--expect-arch", "0x17", "--expect-impl", expected]
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, rc, result.stderr)
+                    verdict = json.loads(result.stdout)
+                    self.assertEqual(verdict["passed"], rc == 0)
+                    self.assertEqual(verdict["implementation"], 2)
+
     def test_cli_handles_missing_and_corrupt_report(self):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/arch_gate.py"), "/nonexistent/report.json"],
@@ -54,6 +71,30 @@ class TestArchGate(unittest.TestCase):
 
 
 class TestLlamaAndPerfBench(unittest.TestCase):
+    def test_perf_bench_rejects_unusable_cuda_event_times(self):
+        torch = mock.MagicMock()
+        torch.__version__ = "fixture"
+        torch.cuda.device_count.return_value = 1
+        torch.cuda.get_device_name.return_value = "fixture"
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            mod = _load_tool("perf_bench")
+            with (
+                mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}),
+                mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+            ):
+                for elapsed_ms in (0.0, -1.0, float("nan"), float("inf"), 25.0):
+                    with self.subTest(elapsed_ms=elapsed_ms), redirect_stdout(io.StringIO()) as output:
+                        torch.cuda.Event.return_value.elapsed_time.return_value = elapsed_ms
+                        valid = elapsed_ms == 25.0
+                        self.assertEqual(mod.main([]), 0 if valid else 1)
+                        report = json.loads(output.getvalue())
+                        self.assertEqual(report["passed"], valid)
+                        if valid:
+                            self.assertEqual(report["stream_triad_gbps"], 1610.61)
+                        else:
+                            self.assertIn("CUDA event", report["error"])
+                            self.assertNotIn("stream_triad_gbps", report)
+
     def test_perf_bench_skips_missing_llama_cleanly(self):
         mod = _load_tool("perf_bench")
         with tempfile.TemporaryDirectory() as td:
@@ -76,6 +117,8 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         with mock.patch.object(mod, "resolve_llama_paths", return_value=(asset, asset, "")), \
              mock.patch.object(mod.subprocess, "run") as run:
             run.return_value.returncode = 0
+            run.return_value.stderr = ("load_tensors: offloaded 31/31 layers to GPU\n"
+                                       "load_tensors: CUDA0 model buffer size = 1856.50 MiB\n")
             run.return_value.stdout = json.dumps([generation, prompt, short_prompt, short_generation])
             self.assertEqual(mod.bench_llama_cpp(), {"llama_pp512_tps": 123.46, "llama_tg128_tps": 45.68})
             for rows in ([], [prompt], [generation], [short_prompt, short_generation]):
@@ -83,6 +126,24 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     run.return_value.stdout = json.dumps(rows)
                     with self.assertRaisesRegex(RuntimeError, "missing"):
                         mod.bench_llama_cpp()
+
+    def test_perf_bench_rejects_cpu_llama_throughput(self):
+        mod = _load_tool("perf_bench")
+        rows = [{"n_prompt": 512, "n_gen": 0, "avg_ts": 123.4},
+                {"n_prompt": 0, "n_gen": 128, "avg_ts": 45.6}]
+        asset = Path(__file__)
+        with mock.patch.object(mod, "resolve_llama_paths", return_value=(asset, asset, "")), \
+             mock.patch.object(mod.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps(rows)
+            for log in ("", "load_tensors: CPU_Mapped model buffer size = 1.12 MiB",
+                        "load_tensors: offloaded 31/31 layers to GPU\n"
+                        "load_tensors: Vulkan0 model buffer size = 1856.50 MiB"):
+                with self.subTest(log=log):
+                    run.return_value.stderr = log
+                    with self.assertRaisesRegex(RuntimeError, "CUDA.*offload"):
+                        mod.bench_llama_cpp()
+            self.assertIn("--verbose", run.call_args.args[0])
 
     def test_perf_bench_resolves_relative_override_paths(self):
         mod = _load_tool("perf_bench")

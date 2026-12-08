@@ -16,6 +16,7 @@ import atexit
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -1802,6 +1803,11 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
                 bandwidth_gbps[metric] = val
     return {
         "device": selected_device or listed_device,
+        "measured": any(
+            math.isfinite(value) and value > 0
+            for metrics in (gflops, giops, bandwidth_gbps)
+            for value in metrics.values()
+        ),
         "gflops": gflops,
         "giops": giops,
         "bandwidth_gbps": bandwidth_gbps,
@@ -1965,6 +1971,10 @@ def parse_glmark2(section_text: str) -> dict[str, object]:
         "nvidia_drm_missing": parse_kv_int(section_text, "GLMARK2_NVIDIA_DRM_MISSING") == 1,
         "gl_vendor": gl_vendor,
         "gl_renderer": gl_renderer,
+        "nvidia_renderer": bool(gl_renderer) and (
+            (gl_vendor or "").lower() in ("nvidia", "nvidia corporation", "nouveau")
+            or "nvidia" in gl_renderer.lower()
+        ),
         "gl_version": gl_version,
         "score": score,
         "scenes": scenes,
@@ -2014,6 +2024,9 @@ def parse_vkmark(section_text: str) -> dict[str, object]:
         "supported": (parse_kv_int(section_text, "VKMARK_SUPPORTED") == 1) and bool(scenes),
         "unsupported": parse_kv_int(section_text, "VKMARK_UNSUPPORTED") == 1,
         "vendor_id": vendor_id,
+        "nvidia_renderer": (
+            vendor_id.lower() == "0x10de" if vendor_id else "nvidia" in (device_name or "").lower()
+        ),
         "device_id": device_id,
         "device_name": device_name,
         "driver_version": driver_version,
@@ -2895,6 +2908,7 @@ def main() -> int:
                 (eglinfo_rc == 0)
                 and (glmark2_rc == 0)
                 and not glmark2_parsed.get("nvidia_drm_missing")
+                and glmark2_parsed["nvidia_renderer"]
                 and glmark2_has_scenes
             )
 
@@ -2905,7 +2919,7 @@ def main() -> int:
             vkmark_rc = parse_kv_int(serial, "VKMARK_RC")
             vkmark_parsed = parse_vkmark(sections.get("VKMARK", ""))
             vkmark_has_scenes = bool(vkmark_parsed.get("scenes"))
-            if vkmark_rc == 0 and vkmark_has_scenes:
+            if vkmark_rc == 0 and vkmark_has_scenes and vkmark_parsed["nvidia_renderer"]:
                 vkmark_ok = True
             elif vkmark_rc != 0 and vkmark_parsed.get("unsupported") and not args.require_vkmark:
                 vkmark_ok = True
@@ -2922,6 +2936,7 @@ def main() -> int:
             and smi_rc == 0
             and vkinfo_rc == 0
             and vkpeak_rc == 0
+            and vkpeak_parsed["measured"]
             and vulkan_nvidia_ok
             and gl_ok
             and vkmark_ok
