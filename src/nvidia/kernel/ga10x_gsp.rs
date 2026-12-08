@@ -834,10 +834,14 @@ impl Ga10xGsp {
         g.regs = Regs(pci);
     }
 
+    fn is_boot_slot_cancelled(&self) -> bool {
+        self.boot_generation != 0
+            && !crate::ga10x::is_boot_slot_live(self.gpu_id, self.boot_generation)
+    }
+
     #[inline(never)]
     fn is_boot_cancelled(&self) -> bool {
-        (self.boot_generation != 0
-            && !crate::ga10x::is_boot_slot_live(self.gpu_id, self.boot_generation))
+        self.is_boot_slot_cancelled()
             || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
     }
 
@@ -4351,9 +4355,11 @@ impl Ga10xGsp {
         let mut quiesced = true;
         self.tearing_down = true;
         if dma_exposed || self.bus_master.may_be_enabled() {
-            let invalidated = self.is_boot_cancelled();
+            let dma_pci_invalidated = unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) };
             if firmware_exposed || self.ga100_hbm_baseline != 0 {
-                quiesced = !invalidated && self.unload();
+                quiesced = !dma_pci_invalidated
+                    && (!firmware_exposed || !self.is_boot_slot_cancelled())
+                    && self.unload();
             }
             let disabled = if !firmware_exposed
                 && flush_exposed
@@ -4381,8 +4387,10 @@ impl Ga10xGsp {
                     0,
                 );
             }
-            if quiesced && !invalidated && flush_exposed {
-                quiesced = self.rd(0) != u32::MAX && self.clear_sysmem_flush().is_ok();
+            if quiesced && flush_exposed {
+                quiesced = !dma_pci_invalidated
+                    && pci_read32(self.pci, 0).is_ok_and(|boot| boot != u32::MAX)
+                    && self.clear_sysmem_flush().is_ok();
             }
             quiesced &= !self.teardown_write_failed.get()
                 && (!dma_exposed
@@ -4405,14 +4413,18 @@ impl Ga10xGsp {
     #[inline(never)]
     fn clear_sysmem_flush(&self) -> Result<(), i32> {
         if fsp::boots_through_fsp(self.fw_family) {
-            return fsp::program_sysmem_flush(&mut RevocationCheckedPciRegIo::new(self.pci), 0)
-                .map_err(|_| EIO);
+            fsp::program_sysmem_flush(&mut RevocationCheckedPciRegIo::new(self.pci), 0)
+                .map_err(|_| EIO)?;
+        } else {
+            self.regs.wr_unless_revoked(0x10_0c10, 0)?;
+            if !self.turing() {
+                self.regs.wr_unless_revoked(0x10_0c40, 0)?;
+            }
         }
-        self.regs.wr_unless_revoked(0x10_0c10, 0)?;
-        if !self.turing() {
-            self.regs.wr_unless_revoked(0x10_0c40, 0)?;
+        match pci_read32(self.pci, 0)? {
+            u32::MAX => Err(EIO),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) fn abandon_dma_pci(&mut self) -> bool {
@@ -5572,6 +5584,60 @@ pub(crate) fn boot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_boot_retains_flush_dma_until_the_register_is_cleared() {
+        use crate::ga10x::{reset_slots_for_test, test_lose_boot_slot};
+        use crate::gsp_bringup::{
+            test_clear_pci_suspend_revoked, test_quarantine_lock, test_revoke_pci_for_suspend,
+            test_with_pci_registers,
+        };
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x103;
+        for (programmed, revoked, boot) in [
+            (true, false, 0x1700_00a1),
+            (true, true, 0x1700_00a1),
+            (true, false, u32::MAX),
+            (false, true, 0x1700_00a1),
+        ] {
+            reset_slots_for_test();
+            let pci = unsafe { fixture_pci_create() };
+            let mut state = alloc_state().unwrap();
+            let gsp = state.get();
+            Ga10xGsp::new_into(gsp, pci, gpu_id);
+            gsp.boot_generation = test_lose_boot_slot(pci, gpu_id);
+            gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 40) }.unwrap();
+            gsp.dma_open = true;
+            gsp.sysmem_flush.alloc_into(&mut gsp.dma, GSP_PAGE).unwrap();
+            gsp.sysmem_flush_programmed = programmed;
+            if revoked {
+                test_revoke_pci_for_suspend(pci);
+            }
+
+            let cleared = programmed && !revoked && boot != u32::MAX;
+            let freed = !programmed || cleared;
+            let write = test_with_pci_registers(pci, [(0, boot)], None, || {
+                assert_eq!(gsp.fini().dma_closed, freed);
+            });
+            assert_eq!(write, cleared.then_some((0x10_0c40, 0)));
+            assert_eq!(gsp.sysmem_flush.live, !freed);
+            if revoked {
+                test_clear_pci_suspend_revoked(pci);
+            }
+            if !freed {
+                gsp.sysmem_flush.free(&mut gsp.dma);
+                gsp.dma.close_in_place().unwrap();
+            }
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+        reset_slots_for_test();
+    }
 
     #[test]
     fn revoked_fsp_polls_return_on_the_first_probe() {

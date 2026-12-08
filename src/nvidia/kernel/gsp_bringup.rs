@@ -2927,6 +2927,16 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void) -> u32 {
+    if NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id) {
+        return PM_QUARANTINE_PERMANENT;
+    }
+    crate::ga10x::quarantine_state_for_pci(gpu_id, pci)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool {
     #[cfg(test)]
     if TEST_REVOKED_PCI.with(|slot| slot.get() == Some(pci)) {

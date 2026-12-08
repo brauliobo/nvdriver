@@ -39,6 +39,7 @@ extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
+extern u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
@@ -638,13 +639,6 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
-    if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
-        dev_err(dev,
-                "PM resume quarantine verification failed (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
-                gpu_id);
-        nv_rs_pm_return_to_d3hot(pdev, true);
-        return -EIO;
-    }
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease) {
         dev_err(dev,
@@ -653,16 +647,15 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
-    if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
-        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
-            nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
-            nv_rs_pci_put(lease);
-            dev_err(dev,
-                    "PM resume cannot clear suspend DMA revocation (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
-                    gpu_id);
-            nv_rs_pm_return_to_d3hot(pdev, true);
-            return -EIO;
-        }
+    if ((nv_rs_pci_is_suspend_dma_revoked(lease) &&
+         !nv_rs_gpu_owner_runtime_stop_bounded(owner, 0)) ||
+        nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, lease) != NV_RS_PM_QUARANTINE_NONE) {
+        nv_rs_pci_put(lease);
+        dev_err(dev,
+                "PM resume cannot restore Bus Master (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id);
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return -EIO;
     }
     was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
     error = nv_rs_pci_bus_master(lease, true);
@@ -1129,23 +1122,23 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             return PCI_ERS_RESULT_DISCONNECT;
         }
         {
+            bool revoked = nv_rs_pci_is_suspend_dma_revoked(lease);
             bool was_revoked = false;
             int bm_err;
 
-            if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
-                if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
-                    nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
-                    nv_rs_pci_put(lease);
-                    pci_clear_master(pdev);
-                    if (pci_is_enabled(pdev))
-                        pci_disable_device(pdev);
-                    dev_err(&pdev->dev,
-                            "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
-                            gpu_id);
-                    return PCI_ERS_RESULT_DISCONNECT;
-                }
-                was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+            if ((revoked && !nv_rs_gpu_owner_runtime_stop_bounded(owner, 0)) ||
+                nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, lease) != NV_RS_PM_QUARANTINE_NONE) {
+                nv_rs_pci_put(lease);
+                pci_clear_master(pdev);
+                if (pci_is_enabled(pdev))
+                    pci_disable_device(pdev);
+                dev_err(&pdev->dev,
+                        "nvidia_rs: AER slot_reset cannot restore Bus Master (gpu_id=0x%08x); disconnecting device\n",
+                        gpu_id);
+                return PCI_ERS_RESULT_DISCONNECT;
             }
+            if (revoked)
+                was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
             bm_err = nv_rs_pci_bus_master(lease, true);
             if (bm_err) {
                 if (was_revoked)
