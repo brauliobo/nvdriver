@@ -635,16 +635,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
         }
         let _guard = LockGuard::acquire();
         match iface_mut().get_ecc_info(device) {
-            Ok(mut info) => {
+            Ok(info) => {
                 #[cfg(not(test))]
-                {
+                let info = {
+                    let mut info = info;
                     unsafe extern "C" {
                         fn nv_rs_disable_ecc() -> bool;
                     }
                     if nv_rs_disable_ecc() {
                         info.b_ecc_enabled = 0;
                     }
-                }
+                    info
+                };
                 *out_info = info;
                 NvStatus::OK.0
             }

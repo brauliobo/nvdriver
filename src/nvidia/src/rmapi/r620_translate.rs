@@ -13,7 +13,7 @@
 //! `gpu.rs` and live stock `620.73.04` captures (`[O]`).
 
 use crate::gpu::ga10x_gsp::{copy, zero};
-use crate::le::idx;
+use crate::le::idx::{self, u32 as rd32};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
@@ -503,7 +503,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0, 1);
             copy(&mut r620_out[4..8], &v580_in[4..8]);
             copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
-            if idx::u32(v580_in, 4) != 0 {
+            if rd32(v580_in, 4) != 0 {
                 wr32(r620_out, 0x14, 1);
             }
             let mut i = 0usize;
@@ -1318,15 +1318,15 @@ mod tests {
 
         let mut r620_info = vec![0u8; SIZE_620_FAN_COOLER_INFO];
         decode_single_reply(CMD_FAN_COOLER_GET_INFO, &v580_info, &mut r620_info).unwrap();
-        assert_eq!(idx::u32(&r620_info, 0), 1);
-        assert_eq!(idx::u32(&r620_info, 4), 0x3);
-        assert_eq!(idx::u32(&r620_info, 0x0c), 0x3);
-        assert_eq!(idx::u32(&r620_info, 0x10), 0xffff_0100);
-        assert_eq!(idx::u32(&r620_info, 0x14), 1);
-        assert_eq!(idx::u32(&r620_info, 0x18), 2);
-        assert_eq!(idx::u32(&r620_info, 0x30), 27_000);
-        assert_eq!(idx::u32(&r620_info, 0x70), 2);
-        assert_eq!(idx::u32(&r620_info, 0x88), 27_000);
+        assert_eq!(rd32(&r620_info, 0), 1);
+        assert_eq!(rd32(&r620_info, 4), 0x3);
+        assert_eq!(rd32(&r620_info, 0x0c), 0x3);
+        assert_eq!(rd32(&r620_info, 0x10), 0xffff_0100);
+        assert_eq!(rd32(&r620_info, 0x14), 1);
+        assert_eq!(rd32(&r620_info, 0x18), 2);
+        assert_eq!(rd32(&r620_info, 0x30), 27_000);
+        assert_eq!(rd32(&r620_info, 0x70), 2);
+        assert_eq!(rd32(&r620_info, 0x88), 27_000);
 
         let mut r620_status_req = vec![0u8; SIZE_620_FAN_COOLER_STATUS];
         wr32(&mut r620_status_req, 4, 0x3);
@@ -1337,7 +1337,7 @@ mod tests {
             &mut v580_status,
         )
         .unwrap();
-        assert_eq!(idx::u32(&v580_status, 4), 0x3);
+        assert_eq!(rd32(&v580_status, 4), 0x3);
 
         wr32(&mut v580_status, 8, 0x202);
         wr32(&mut v580_status, 0x0c, 1098);
@@ -1347,13 +1347,13 @@ mod tests {
 
         let mut r620_status = vec![0u8; SIZE_620_FAN_COOLER_STATUS];
         decode_single_reply(CMD_FAN_COOLER_GET_STATUS, &v580_status, &mut r620_status).unwrap();
-        assert_eq!(idx::u32(&r620_status, 0), 1);
-        assert_eq!(idx::u32(&r620_status, 4), 0x3);
-        assert_eq!(idx::u32(&r620_status, 0x0c), 0x202);
-        assert_eq!(idx::u32(&r620_status, 0x14), 1098);
-        assert_eq!(idx::u32(&r620_status, 0x18), 0x4ccd);
-        assert_eq!(idx::u32(&r620_status, 0x40), 0x202);
-        assert_eq!(idx::u32(&r620_status, 0x48), 1171);
+        assert_eq!(rd32(&r620_status, 0), 1);
+        assert_eq!(rd32(&r620_status, 4), 0x3);
+        assert_eq!(rd32(&r620_status, 0x0c), 0x202);
+        assert_eq!(rd32(&r620_status, 0x14), 1098);
+        assert_eq!(rd32(&r620_status, 0x18), 0x4ccd);
+        assert_eq!(rd32(&r620_status, 0x40), 0x202);
+        assert_eq!(rd32(&r620_status, 0x48), 1171);
     }
 
     #[test]
@@ -1386,22 +1386,22 @@ mod tests {
 
         let mut r620 = vec![0u8; SIZE_620_PMGR_PWR_POLICY_INFO];
         decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
-        assert_eq!(idx::u32(&r620, 0x00), 0x140);
-        assert_eq!(idx::u32(&r620, 0x04), 0x3ffff);
-        assert_eq!(idx::u32(&r620, 0x2c), 0x28186);
-        assert_eq!(idx::u32(&r620, 0x78), 0x200);
-        assert_eq!(idx::u32(&r620, 0x98), 0x00ff_ff08);
+        assert_eq!(rd32(&r620, 0x00), 0x140);
+        assert_eq!(rd32(&r620, 0x04), 0x3ffff);
+        assert_eq!(rd32(&r620, 0x2c), 0x28186);
+        assert_eq!(rd32(&r620, 0x78), 0x200);
+        assert_eq!(rd32(&r620, 0x98), 0x00ff_ff08);
         // Policy 2 (@ 0x00c0 + 2 * 260 = 0x02c8)
-        assert_eq!(idx::u32(&r620, 0x02c8), 1);
-        assert_eq!(idx::u32(&r620, 0x02e0), 300_000);
-        assert_eq!(idx::u32(&r620, 0x02f6), 0x0c00_072b);
-        assert_eq!(idx::u32(&r620, 0x0344), 0x100);
-        assert_eq!(idx::u32(&r620, 0x41cc), 0x7bff);
-        assert_eq!(idx::u32(&r620, 0x41d4), 0x1000_0000);
-        assert_eq!(idx::u32(&r620, 0x4f50), 0xff);
-        assert_eq!(idx::u32(&r620, 0x4f70), 0x7fff_ffff);
-        assert_eq!(idx::u32(&r620, 0x4fa0), 0x3ffff);
-        assert_eq!(idx::u32(&r620, 0x5000), 0x7bff);
+        assert_eq!(rd32(&r620, 0x02c8), 1);
+        assert_eq!(rd32(&r620, 0x02e0), 300_000);
+        assert_eq!(rd32(&r620, 0x02f6), 0x0c00_072b);
+        assert_eq!(rd32(&r620, 0x0344), 0x100);
+        assert_eq!(rd32(&r620, 0x41cc), 0x7bff);
+        assert_eq!(rd32(&r620, 0x41d4), 0x1000_0000);
+        assert_eq!(rd32(&r620, 0x4f50), 0xff);
+        assert_eq!(rd32(&r620, 0x4f70), 0x7fff_ffff);
+        assert_eq!(rd32(&r620, 0x4fa0), 0x3ffff);
+        assert_eq!(rd32(&r620, 0x5000), 0x7bff);
     }
 
     #[test]
@@ -1435,19 +1435,19 @@ mod tests {
 
         let mut r620 = vec![0u8; SIZE_620_PMGR_PWR_MONITOR_INFO];
         decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_INFO, &v580, &mut r620).unwrap();
-        assert_eq!(idx::u32(&r620, 0x00), 1);
-        assert_eq!(idx::u32(&r620, 0x08), 0x7abf);
-        assert_eq!(idx::u32(&r620, 0x14), 0xff00_ffff);
-        assert_eq!(idx::u32(&r620, 0x18), 0x0064_00ff);
-        assert_eq!(idx::u32(&r620, 0x001c), 0xf501);
-        assert_eq!(idx::u32(&r620, 0x002c), 0x1000);
-        assert_eq!(idx::u32(&r620, 0x0048), 0x0002_0100);
-        assert_eq!(idx::u32(&r620, 0x0164), 0xff05);
-        assert_eq!(idx::u32(&r620, 0x0184), 40);
-        assert_eq!(idx::u32(&r620, 0xa41c), 0x301f);
-        assert_eq!(idx::u32(&r620, 0xa420), 0x300);
-        assert_eq!(idx::u32(&r620, 0xd3f0), 1);
-        assert_eq!(idx::u32(&r620, 0xd410), 0x7abf);
-        assert_eq!(idx::u32(&r620, 0xd430), 0x301f);
+        assert_eq!(rd32(&r620, 0x00), 1);
+        assert_eq!(rd32(&r620, 0x08), 0x7abf);
+        assert_eq!(rd32(&r620, 0x14), 0xff00_ffff);
+        assert_eq!(rd32(&r620, 0x18), 0x0064_00ff);
+        assert_eq!(rd32(&r620, 0x001c), 0xf501);
+        assert_eq!(rd32(&r620, 0x002c), 0x1000);
+        assert_eq!(rd32(&r620, 0x0048), 0x0002_0100);
+        assert_eq!(rd32(&r620, 0x0164), 0xff05);
+        assert_eq!(rd32(&r620, 0x0184), 40);
+        assert_eq!(rd32(&r620, 0xa41c), 0x301f);
+        assert_eq!(rd32(&r620, 0xa420), 0x300);
+        assert_eq!(rd32(&r620, 0xd3f0), 1);
+        assert_eq!(rd32(&r620, 0xd410), 0x7abf);
+        assert_eq!(rd32(&r620, 0xd430), 0x301f);
     }
 }

@@ -1373,6 +1373,7 @@ impl GspRpcEngine {
     /// so callers can verify that GSP-RM returned the full parameter block before reading output words.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     pub fn rm_control_with_copyback<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1448,6 +1449,7 @@ impl GspRpcEngine {
     /// so callers can verify the reply parameter length before reading output metadata.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     pub fn rm_alloc_with_copyback<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -2405,6 +2407,7 @@ pub fn has_session_for(gpu_id: u32) -> bool {
 /// R620 `MMU_VIDMEM_ACCESS_BIT_BUFFER` class ID for Ampere/Ada (`0xc763`) and
 /// Hopper/Blackwell/Rubin (`0xc863`). Returns `None` on pre-Ampere architectures.
 #[inline]
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const fn access_bits_buf_class(family: ArchFamily) -> Option<u32> {
     match family {
         ArchFamily::Ampere | ArchFamily::Ada => Some(0xc763),
@@ -2417,16 +2420,20 @@ const fn access_bits_buf_class(family: ArchFamily) -> Option<u32> {
 }
 
 /// `NV_ERR_INVALID_STATE` (`0x40`).
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
 
 /// `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`ctrlc763.h`): 536-byte parameter block.
 /// Layout: `+0x00 bMetadata (u8 + 3 pad)`, `+0x04 op_enum (u32)`, `+0x08 accessBits[64] (512 B)`,
 /// `+0x208 gpcDisable (u64)`, `+0x210 hubDisable (u32)`, `+0x214 hsceDisable (u16)`, `+0x216 linkDisable (u8)`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const CMD_NVC763_ACCESS_BIT_DUMP: u32 = 0xc763_0103;
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const NVC763_ACCESS_BIT_DUMP_BYTES: usize = 536;
 /// `NV_VIDMEM_ACCESS_BIT_ALLOCATION_PARAMS` (`nvos.h:3312-3325`): 528-byte parameter block.
 /// Layout: `+0x00 bDirtyTracking (u8 + 3 pad)`, `+0x04 granularity (u32)`,
 /// `+0x08 accessBitMask[64] (512 B)`, `+0x208 noOfEntries (u32)`, `+0x20c addrSpace (u32)`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES: usize = 528;
 
 /// Lock-guarded scratch buffer for `NVC763` alloc/dump so the kernel call frame stays

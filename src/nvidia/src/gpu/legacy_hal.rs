@@ -768,6 +768,12 @@ pub mod mmu_v2_pascal {
         ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_SPACE != 0
     }
 
+    /// The invalidates sent are done: the PRI FIFO is empty again (`PRI_FIFO_EMPTY` set, as
+    /// nouveau waits for after the trigger).
+    pub const fn invalidate_done(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_EMPTY != 0
+    }
+
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
     pub const NV_PMC_INTR_EN_SET_0: u32 = 0x0000_0160;
@@ -1234,8 +1240,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: MMU_CTRL_PRI_FIFO_EMPTY,
-                expect: MMU_CTRL_PRI_FIFO_EMPTY,
+                mask: 1 << 15,
+                expect: 0,
             },
         ]
     }
@@ -2364,7 +2370,7 @@ mod tests {
             MmioOp::Poll32 {
                 reg: 0x100c80,
                 mask: 1 << 15,
-                expect: 1 << 15,
+                expect: 0,
             }
         );
 
@@ -2670,7 +2676,7 @@ mod tests {
 
     #[test]
     fn pascal_invalidate_requires_fifo_empty() {
-        use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_space};
+        use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};
         let idle = 0x0020_8001;
         assert!(invalidate_space(idle));
         assert!(!invalidate_space(0x0000_8001));
@@ -2689,7 +2695,10 @@ mod tests {
         let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
             panic!("the fourth op is the poll");
         };
-        assert_eq!(0x0000_8000 & mask, expect);
-        assert_ne!(0x0001_0000 & mask, expect);
+        assert!(invalidate_done(idle));
+        assert!(!invalidate_done(0x0001_0000));
+        assert!(!invalidate_done(u32::MAX));
+        assert_ne!(idle & mask, expect);
+        assert_eq!(0x0001_0000 & mask, expect);
     }
 }

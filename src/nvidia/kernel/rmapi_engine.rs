@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_os_schedule_tick();
@@ -4601,7 +4602,7 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        let _ = self.flush_tlb(pde3);
+        self.flush_tlb_diagnostic(pde3);
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -6045,6 +6046,13 @@ impl LiveEngine {
         self.wr32(0x13_9064 + off, 0x7_ffff);
     }
 
+    fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
+        let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
+            && pdb_phys >= self.vram_floor
+            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
+    }
+
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
     /// - Maxwell (`GM107`–`GM206`): `_nv040940rm` + `_nv040663rm` (`0x100cb8` only, never `0x100cec`).
     /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`).
@@ -6053,10 +6061,20 @@ impl LiveEngine {
     /// bus-flush, or hardware acknowledgement timeout error.
     #[inline(never)]
     pub fn flush_tlb_checked(&mut self, pdb_phys: u64) -> Result<(), NvStatus> {
-        let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
-            && pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
-        self.flush_tlb_for_root_checked(UvmPageDirectoryRoot { phys: pdb_phys, vidmem })
+        self.flush_tlb_for_root_checked(self.tlb_root(pdb_phys))
+    }
+
+    fn pascal_tlb_invalidate_ops(pdb: UvmPageDirectoryRoot) -> [MmioOp; 4] {
+        mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: pdb.phys,
+            pdb_is_sysmem: !pdb.vidmem,
+            all_va: true,
+            all_pdb: true,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        })
     }
 
     #[inline(never)]
@@ -6084,36 +6102,12 @@ impl LiveEngine {
                 return Ok(());
             }
             EngineArchMode::Pascal(_) => {
-                // Wait for PRI FIFO space before issuing the Pascal MMU invalidate,
-                // matching `gp106_sec2_tlb.rs`, `invalidate_pascal_bar1`, and Volta.
-                let mut ready = false;
-                for _ in 0..10_000 {
-                    let v =
-                        self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
-                    if v == u32::MAX || v >> 20 == 0xbad {
-                        return Err(status::INVALID_STATE);
-                    }
-                    if mmu_v2_pascal::invalidate_space(v) {
-                        ready = true;
-                        break;
-                    }
+                let ops = Self::pascal_tlb_invalidate_ops(pdb);
+                self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
+                for op in &ops[..3] {
+                    self.exec_legacy_mmio_checked(*op)?;
                 }
-                if !ready {
-                    return Err(status::TIMEOUT);
-                }
-                let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
-                    pdb_phys,
-                    pdb_is_sysmem,
-                    all_va: true,
-                    all_pdb: true,
-                    replay_mode: 0,
-                    sys_membar: true,
-                    ack_type: 1,
-                    cache_level: 0,
-                });
-                for op in ops {
-                    self.exec_legacy_mmio_checked(op)?;
-                }
+                self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
                 self.flush_bus_checked()?;
                 return Ok(());
             }
@@ -6138,6 +6132,25 @@ impl LiveEngine {
     #[must_use]
     pub fn flush_tlb(&mut self, pdb_phys: u64) -> bool {
         self.flush_tlb_checked(pdb_phys).is_ok()
+    }
+
+    fn flush_tlb_diagnostic(&mut self, pdb_phys: u64) {
+        if !self.arch_mode.is_pascal() || unsafe { nv_rs_pascal_tlb_ack() } != 0 {
+            let _ = self.flush_tlb_checked(pdb_phys);
+            return;
+        }
+        if !self.active || self.pci.is_null() || pdb_phys == 0 {
+            return;
+        }
+        let ops = Self::pascal_tlb_invalidate_ops(self.tlb_root(pdb_phys));
+        for op in &ops[..3] {
+            if self.exec_legacy_mmio_checked(*op).is_err() {
+                return;
+            }
+        }
+        if self.poll_mmu_ctrl(|v| !mmu_v2_pascal::invalidate_done(v)) {
+            self.flush_bus();
+        }
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space with checked PCI I/O.
@@ -6168,6 +6181,26 @@ impl LiveEngine {
                 Err(status::TIMEOUT)
             }
         }
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads), propagating PCI
+    /// errors, bus loss, and PRI errors as distinct statuses from `TIMEOUT`.
+    fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
+        for _ in 0..10_000 {
+            let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
+            if v == u32::MAX || v >> 20 == 0xbad {
+                return Err(status::INVALID_STATE);
+            }
+            if ready(v) {
+                return Ok(());
+            }
+        }
+        Err(status::TIMEOUT)
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+        self.poll_mmu_ctrl_checked(ready).is_ok()
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.
@@ -10061,6 +10094,11 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_os_schedule_tick() {}
 
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pascal_tlb_ack() -> u32 {
+        MOCK_PRAMIN.with(|m| m.borrow().as_ref().map_or(1, |p| p.pascal_tlb_ack))
+    }
+
     struct MockPramin {
         win: u32,
         removed: bool,
@@ -10068,6 +10106,7 @@ mod tests {
         bar1_bytes: Option<u64>,
         bar1_block: u32,
         mmu_ctrl_val: u32,
+        pascal_tlb_ack: u32,
         mmu_ctrl_post_trigger_val: Option<u32>,
         tlb_flushes: usize,
         tlb_pdb_low: u32,
@@ -10123,6 +10162,7 @@ mod tests {
                 bar1_bytes: None,
                 bar1_block: 0,
                 mmu_ctrl_val: 0x0001_8000,
+                pascal_tlb_ack: 1,
                 mmu_ctrl_post_trigger_val: None,
                 tlb_flushes: 0,
                 tlb_pdb_low: 0,
@@ -13729,6 +13769,30 @@ mod tests {
     }
 
     #[test]
+    fn pascal_legacy_ack_only_applies_to_diagnostic_flush() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        let pdb = 0x1000;
+
+        mock.with(|m| {
+            m.pascal_tlb_ack = 0;
+            m.mmu_ctrl_val = 0x0001_0000;
+        });
+        eng.flush_tlb_diagnostic(pdb);
+        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (1, 1));
+
+        assert!(!eng.flush_tlb(pdb));
+        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (2, 1));
+
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
+        assert_eq!(eng.flush_tlb_checked(pdb), Ok(()));
+        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (3, 2));
+    }
+
+    #[test]
     fn pascal_flush_tlb_checked_requires_mmu_ctrl_bit15_set() {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(0x1_0000_0000);
@@ -14066,7 +14130,7 @@ mod tests {
 
         // Valid FIFO-space read (`0x0001_0000`) passes the pre-trigger poll and submits the
         // trigger, then the post-trigger acknowledgement read returns a PRI error-class word
-        // with bit 15 set (`0xbadf_8000`). `exec_legacy_mmio_checked` must reject it with
+        // with bit 15 set (`0xbadf_8000`). `poll_mmu_ctrl_checked` must reject it with
         // `INVALID_STATE` rather than accepting bit 15 as a valid acknowledgement.
         let flushes_before = mock.with(|m| {
             m.mmu_ctrl_val = 0x0001_0000;

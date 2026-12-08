@@ -309,12 +309,6 @@ impl Regs {
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
-
-    pub fn mask(&self, a: u32, m: u32, v: u32) -> u32 {
-        let o = self.rd(a);
-        self.wr(a, (o & !m) | v);
-        o
-    }
 }
 
 // ---- heap ----

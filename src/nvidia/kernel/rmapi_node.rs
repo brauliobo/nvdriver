@@ -4971,9 +4971,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         for index in 0..ATTACH_REGISTERS.len() {
             dst.add(index).write_volatile(values.add(index).read());
         }
-        let mut words = words.assume_init();
+        let words = words.assume_init();
         #[cfg(not(test))]
-        {
+        let words = {
+            let mut words = words;
             unsafe extern "C" {
                 fn nv_rs_disable_ecc() -> bool;
             }
@@ -4982,7 +4983,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 // without flashing InfoROM so RMAPI / NVML reports ECC off.
                 words[22] &= !1;
             }
-        }
+            words
+        };
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
