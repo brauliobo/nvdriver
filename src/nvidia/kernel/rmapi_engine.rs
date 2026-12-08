@@ -7709,6 +7709,8 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    /// Propagates checked bus-flush, PCI-write and completion-wait errors.
+    /// The UVM caller restores its active entry list on any non-OK status.
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus {
         let rl = runlist as usize;
         if rl >= MAX_RUNLISTS {
@@ -8254,6 +8256,17 @@ impl LiveEnginePool {
         self.engines.iter().any(|e| {
             e.gpu_id == gpu_id && !e.active && (e.pt_quiescence_unconfirmed() || e.has_pascal_userd_bar1())
         })
+    }
+
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn with_test_unmap_recovery(&mut self, gpu_id: u32, check: impl FnOnce(&Self)) {
+        let engine = &mut self.engines[0];
+        engine.gpu_id = gpu_id;
+        engine.record_pending_unmap_invalidation(0x1000);
+        assert!(!engine.deactivate());
+        check(self);
+        self.engines[0].clear_and_free();
+        self.engines[0] = LiveEngine::new();
     }
 
     #[cfg(not(nv_rs_edu_guest))]

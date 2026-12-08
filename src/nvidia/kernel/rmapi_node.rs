@@ -1929,14 +1929,39 @@ unsafe fn populate_live_inforom(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn check_gv100_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+pub(crate) unsafe fn check_gv100_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    with_uvm_backing(|engines, _| {
-        if engines.has_retained_recovery(gpu_id) { Err(-16) } else { Ok(()) }
-    })
+    with_uvm_backing(|engines, _| check_gv100_runtime_recovery(engines, gpu_id))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn check_gv100_runtime_recovery(engines: &LiveEnginePool, gpu_id: u32) -> Result<(), i32> {
+    if engines.has_retained_recovery(gpu_id) {
+        Err(-16)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod recovery_tests {
+    use super::{LiveEnginePool, check_gv100_runtime_recovery};
+
+    #[test]
+    fn gv100_runtime_recovery_blocks_only_the_gpu_with_retained_state() {
+        let mut engines = LiveEnginePool::new();
+        let gpu = 7;
+
+        assert_eq!(check_gv100_runtime_recovery(&engines, gpu), Ok(()));
+        engines.with_test_unmap_recovery(gpu, |engines| {
+            assert_eq!(check_gv100_runtime_recovery(engines, gpu), Err(-16));
+            assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1), Ok(()));
+        });
+        assert_eq!(check_gv100_runtime_recovery(&engines, gpu), Ok(()));
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

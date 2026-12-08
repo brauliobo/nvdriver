@@ -991,7 +991,7 @@ fn bar2_setup_run(
     outcome
 }
 
-fn bar1_diagnostic_status(
+pub(super) fn bar1_diagnostic_status(
     bar2_setup: Result<(), bar2_setup::Error>,
     runtime_retirement: Result<(), i32>,
 ) -> Result<(), i32> {
@@ -1741,7 +1741,7 @@ fn run_first_open_stages(
 ) -> Result<(), i32> {
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
-        unsafe { crate::rmapi_node::check_gv100_runtime_recovery(lease.pci_token()) }?;
+        unsafe { crate::rmapi_node::check_gv100_pci_runtime_recovery(lease.pci_token()) }?;
     }
     if inventory {
         log_inventory(lease)?;

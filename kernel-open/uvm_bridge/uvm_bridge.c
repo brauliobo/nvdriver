@@ -1815,6 +1815,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
+	bridge_chan_reclaim_unregistered();
 	mutex_lock(&g_bridge_lock);
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
 		if (g_bridge_mems[i].used && g_bridge_mems[i].cpu_ptr) {
@@ -1826,8 +1827,14 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 			g_bridge_mems[i].used = false;
 		}
 	}
-	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++)
-		bridge_chan_free_pages(bridge_chan_detach_locked(&g_bridge_chans[i]));
+	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
+		struct nv_rs_bridge_chan *bc = &g_bridge_chans[i];
+		bool published = bc->used && bc->handle != 0;
+		struct nv_rs_bridge_chan_pages pages = bridge_chan_detach_locked(bc);
+
+		if (!published)
+			bridge_chan_free_pages(pages);
+	}
 	memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
 	memset(g_bridge_devs, 0, sizeof(g_bridge_devs));
 	memset(g_bridge_vas, 0, sizeof(g_bridge_vas));

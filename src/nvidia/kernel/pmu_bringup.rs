@@ -48,6 +48,7 @@
 //! "command failed" path); PMU PostUnload is not run.
 use crate::{
     acr_bringup::{self, AcrIo, Placed, Prepared, WhileLoaded},
+    bar1_bringup::RuntimeHoldError,
     device_software,
     dma::LinuxDma,
     fifo_bringup::Between,
@@ -1918,7 +1919,7 @@ impl WhileLoaded for Inner<'_> {
         let mut steps = 0;
         let graphics;
         let unloaded;
-        let runtime_result;
+        let runtime_hold;
         {
             let mut parts = Parts {
                 notes: Notes(notes.0),
@@ -1953,15 +1954,7 @@ impl WhileLoaded for Inner<'_> {
             level.while_loaded = Some(&mut start);
             graphics = gr_bringup::run(&mut level, registers, io.records);
             steps = start.steps;
-            use crate::bar1_bringup::RuntimeHoldError;
-            runtime_result = match start.runtime_result {
-                Ok(()) => Ok(()),
-                Err(RuntimeHoldError::Startup(error)) => Err(error),
-                Err(RuntimeHoldError::Retirement { startup, error }) => {
-                    self.runtime_retirement = Err(error);
-                    startup.and(Err(error))
-                }
-            };
+            runtime_hold = start.runtime_result;
             self.falcons_started = start.ran;
             notes.note(
                 NOTE_GRAPHICS,
@@ -2032,16 +2025,42 @@ impl WhileLoaded for Inner<'_> {
         }
         notes.note(NOTE_STEPS, steps);
         log_registers(io.registers, &notes, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
-        self.result = Some(if let Err(err) = runtime_result {
-            notes.note(NOTE_STAGE, STAGE_FAILED);
-            Err(err)
-        } else if steps == STEPS_ALL {
-            notes.note(NOTE_STAGE, STAGE_COMPLETED);
-            Ok(())
-        } else {
-            notes.note(NOTE_STAGE, STAGE_FAILED);
-            Err(-5)
-        });
+        let (result, retirement) = level_status(steps, runtime_hold);
+        self.result = Some(result);
+        self.runtime_retirement = retirement;
+        notes.note(NOTE_STAGE, if result.is_ok() { STAGE_COMPLETED } else { STAGE_FAILED });
+    }
+}
+
+fn level_status(
+    steps: u32,
+    runtime_hold: Result<(), RuntimeHoldError>,
+) -> (Result<(), i32>, Result<(), i32>) {
+    match runtime_hold {
+        Err(RuntimeHoldError::Startup(error)) => (Err(error), Ok(())),
+        Err(RuntimeHoldError::Retirement { startup, error }) => (startup.and(Err(error)), Err(error)),
+        Ok(()) if steps == STEPS_ALL => (Ok(()), Ok(())),
+        Ok(()) => (Err(-5), Ok(())),
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::{RuntimeHoldError, STEPS_ALL, level_status};
+    use crate::adapter_start::bar1_diagnostic_status;
+
+    #[test]
+    fn runtime_retirement_failure_blocks_bar1_after_graphics_success() {
+        assert_eq!(level_status(STEPS_ALL, Ok(())), (Ok(()), Ok(())));
+        let error = -16;
+        for (startup, expected) in [(Ok(()), Err(-16)), (Err(-19), Err(-19))] {
+            let runtime_hold = Err(RuntimeHoldError::Retirement { startup, error });
+            let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
+
+            assert_eq!(result, expected);
+            assert_eq!(runtime_retirement, Err(error));
+            assert_eq!(bar1_diagnostic_status(Ok(()), runtime_retirement), Err(error));
+        }
     }
 }
 
@@ -2132,7 +2151,7 @@ struct Start<'a, 'b> {
     steps: u32,
     /// A Falcon start was attempted.
     ran: bool,
-    runtime_result: Result<(), crate::bar1_bringup::RuntimeHoldError>,
+    runtime_result: Result<(), RuntimeHoldError>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
