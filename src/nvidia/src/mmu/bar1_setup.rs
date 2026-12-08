@@ -370,6 +370,7 @@ pub struct Space {
     bound: bool,
     failed: bool,
     checked_invalidation_pending: bool,
+    destroying: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -514,6 +515,7 @@ impl Space {
             bound: false,
             failed: false,
             checked_invalidation_pending: false,
+            destroying: false,
         }
     }
 
@@ -1573,6 +1575,9 @@ impl Space {
         mapping: Mapping,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         self.usable()?;
+        if self.destroying {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         let page = mapping.page.bytes();
         let alignment = page.max(GROUP);
         if mapping.bytes == 0
@@ -1915,6 +1920,7 @@ impl Space {
         if matches!(policy, Invalidate::Stock) && self.stock_teardown_blocked() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        self.destroying = true;
         if let Some(entry) = self
             .ranges
             .iter()
@@ -1973,6 +1979,7 @@ impl Space {
             tables.present = false;
         }
         self.checked_invalidation_pending = false;
+        self.destroying = false;
         self.created = false;
         Ok(())
     }

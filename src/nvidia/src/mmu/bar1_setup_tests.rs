@@ -1877,11 +1877,53 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
     );
     assert_eq!(io.released.len(), 2);
 
-    // 4) Remaining upper parent clears commit and all levels (`small`, directory, 3 uppers) free.
+    // New mappings must be rejected once checked destruction is incomplete, while checked destroy retry proceeds.
     io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        ),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+
+    // 4) Remaining upper parent clears commit and all levels (`small`, directory, 3 uppers) free.
     space.destroy_checked(&mut io, &plan).unwrap();
     assert_eq!(io.released.len(), 5);
     assert_eq!(space.root(), None);
     let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+
+    // Empty 256 MiB mailbox space: mailbox commit succeeds, directory clear commit times out.
+    let (mut empty_space, _) = huge_space_fixture(&mut io, &plan);
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        empty_space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        empty_space.map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        ),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    empty_space.destroy_checked(&mut io, &plan).unwrap();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }
