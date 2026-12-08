@@ -115,6 +115,7 @@ struct DetachedUnconfirmedStop {
     key: AtomicU64,
     dsn: AtomicU64,
     pci_identity: AtomicU64,
+    pending_hbm_baseline: AtomicU32,
 }
 
 // The RM API node lock serializes recording and checking detached stops. Key zero means empty.
@@ -124,6 +125,7 @@ static DETACHED_UNCONFIRMED_STOPS: [DetachedUnconfirmedStop; MAX_DETACHED_UNCONF
             key: AtomicU64::new(0),
             dsn: AtomicU64::new(0),
             pci_identity: AtomicU64::new(0),
+            pending_hbm_baseline: AtomicU32::new(0),
         }
     }; MAX_DETACHED_UNCONFIRMED_STOPS];
 
@@ -262,9 +264,7 @@ impl Slot {
     }
 
     fn reclaim_drained_detached_stop(&self, gpu_id: u32) {
-        if !self.detached_unconfirmed_stop.load(Ordering::Relaxed)
-            || self.pending_hbm_baseline.load(Ordering::Relaxed) != 0
-        {
+        if !self.detached_unconfirmed_stop.load(Ordering::Relaxed) {
             return;
         }
         if let Some(record) = DETACHED_UNCONFIRMED_STOPS
@@ -274,6 +274,9 @@ impl Slot {
             record.dsn.store(self.dsn.load(Ordering::Relaxed), Ordering::Relaxed);
             record.pci_identity
                 .store(self.pci_identity.load(Ordering::Relaxed), Ordering::Relaxed);
+            record
+                .pending_hbm_baseline
+                .store(self.pending_hbm_baseline.load(Ordering::Relaxed), Ordering::Relaxed);
             record.key.store(u64::from(gpu_id) + 1, Ordering::Relaxed);
             self.release();
         }
@@ -2594,7 +2597,23 @@ pub(crate) fn reset_slots_for_test() {
         record.key.store(0, Ordering::Relaxed);
         record.dsn.store(0, Ordering::Relaxed);
         record.pci_identity.store(0, Ordering::Relaxed);
+        record.pending_hbm_baseline.store(0, Ordering::Relaxed);
     }
+}
+
+#[cfg(test)]
+fn detached_unconfirmed_hbm_baseline(gpu_id: u32, dsn: u64, identity: u64) -> Option<u32> {
+    let key = u64::from(gpu_id) + 1;
+    DETACHED_UNCONFIRMED_STOPS.iter().find_map(|record| {
+        (record.key.load(Ordering::Relaxed) == key
+            && !is_different_device(
+                record.dsn.load(Ordering::Relaxed),
+                record.pci_identity.load(Ordering::Relaxed),
+                dsn,
+                identity,
+            ))
+        .then(|| record.pending_hbm_baseline.load(Ordering::Relaxed))
+    })
 }
 
 #[cfg(test)]
@@ -3166,18 +3185,20 @@ mod tests {
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());
 
         finish_remove(gpu_id);
-        assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
-        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
-        assert!(slot.detached_unconfirmed_stop.load(Ordering::Relaxed));
+        assert_slot_released(slot);
+        assert_eq!(detached_unconfirmed_hbm_baseline(gpu_id, 11, 1), Some(baseline));
 
-        // A replacement device at the same GPU ID still opens while the slot preserves the HBM
-        // coefficient and the original card remains blocked.
+        // Even with seven other GPU slots active, a replacement device with a different DSN
+        // reuses the reclaimed eighth slot while the original card remains blocked and its HBM
+        // baseline stays preserved in detached recovery storage.
+        for other in 1..MAX_GPUS {
+            SLOTS[other].reserve(ptr::without_provenance_mut(other + 10), gpu_id + other as u32, 100 + other as u64, 1);
+        }
         let (replacement, _) = reserve_boot_slot(pci_b, gpu_id, 22, 1).unwrap();
-        assert_ne!(replacement as *const Slot, slot as *const Slot);
+        assert_eq!(replacement as *const Slot, slot as *const Slot);
         replacement.finish_teardown(gpu_id, false, 0);
         assert_eq!(reserve_boot_slot(pci_a, gpu_id, 11, 1).err(), Some(EBUSY));
-        assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
-        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+        assert_eq!(detached_unconfirmed_hbm_baseline(gpu_id, 11, 1), Some(baseline));
 
         assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
         reset_slots_for_test();
