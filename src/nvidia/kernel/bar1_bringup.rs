@@ -723,6 +723,7 @@ struct RuntimeHoldState {
     pages: [u64; BAR2_SLOTS as usize],
     pool: Bar1LevelPool,
     mapped_va: Option<u64>,
+    saved_pramin_window: Option<u32>,
     default_us: u32,
     flush: Option<RuntimeFlush>,
 }
@@ -740,6 +741,7 @@ impl DeferredRuntimeHold {
         unsafe {
             addr_of_mut!((*state).plan).write(*plan);
             addr_of_mut!((*state).mapped_va).write(None);
+            addr_of_mut!((*state).saved_pramin_window).write(None);
             addr_of_mut!((*state).default_us).write(default_us);
             addr_of_mut!((*state).flush).write(None);
         }
@@ -758,7 +760,7 @@ impl DeferredRuntimeHold {
     ) -> Result<(), i32> {
         let state = self.state();
         state.retire_flush(pci)?;
-        if !state.space.is_bound() {
+        if !state.space.is_bound() && state.space.root().is_none() {
             return Ok(());
         }
         let flush = state.flush.insert(RuntimeFlush::new(pci)?);
@@ -766,21 +768,25 @@ impl DeferredRuntimeHold {
             pci,
             pages: &state.pages,
             pool: &mut state.pool,
+            saved_window: &mut state.saved_pramin_window,
             default_us: state.default_us,
             deadline_ns: 0,
         };
         let result = flush.program(pci).and_then(|()| {
+            io.restore_window().map_err(|_| -5)?;
             if !retire_engine() {
                 return Err(-16);
             }
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
-                .and_then(|()| bar1_setup::unbind(&mut io))
-                .map_err(|_| -5)?;
-            state.space.unbound();
-            Ok(())
+                .map_err(|_| -5)
         });
         state.retire_flush(pci)?;
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapped_va_for_test(&mut self) -> Option<u64> {
+        self.state().mapped_va
     }
 
     pub(crate) fn retire_removed(&mut self) {
@@ -909,19 +915,31 @@ struct PraminBar1Io<'a> {
     pci: *mut c_void,
     pages: &'a [u64; BAR2_SLOTS as usize],
     pool: &'a mut Bar1LevelPool,
+    saved_window: &'a mut Option<u32>,
     default_us: u32,
     deadline_ns: u64,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 impl PraminBar1Io<'_> {
+    fn restore_window(&mut self) -> Result<(), NvStatus> {
+        if let Some(saved) = *self.saved_window {
+            pci_write32_checked(self.pci, u64::from(PRAMIN_WINDOW_REGISTER), saved)?;
+            *self.saved_window = None;
+        }
+        Ok(())
+    }
+
     fn write_words(&mut self, offset: u32, words: impl Iterator<Item = u32>) -> Result<(), NvStatus> {
         let relative = offset.checked_sub(BAR2_BASE_RUNTIME).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let page = self.pages.get((u64::from(relative) / PAGE) as usize).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let window = u64::from(PRAMIN_WINDOW_REGISTER);
-        let saved = pci_read32_checked(self.pci, window)?;
-        if saved == u32::MAX {
-            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        if self.saved_window.is_none() {
+            let saved = pci_read32_checked(self.pci, window)?;
+            if saved == u32::MAX {
+                return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+            }
+            *self.saved_window = Some(saved);
         }
         let address = page + (u64::from(relative) % PAGE);
         let start = u64::from(PRAMIN) + (address & 0xffff);
@@ -932,8 +950,7 @@ impl PraminBar1Io<'_> {
             }
             Ok(())
         })();
-        let restored = pci_write32_checked(self.pci, window, saved);
-        written.and(restored)
+        written.and(self.restore_window())
     }
 }
 
@@ -1022,11 +1039,15 @@ fn release_runtime_space(
     io: &mut impl bar1_setup::Io,
 ) -> Result<(), NvStatus> {
     if let Some(va) = *mapped_va {
-        space.unmap(io, plan, va)?;
+        space.unmap_checked(io, plan, va)?;
         *mapped_va = None;
     }
     if space.root().is_some() {
-        space.destroy(io, plan)?;
+        space.destroy_checked(io, plan)?;
+    }
+    if space.is_bound() {
+        bar1_setup::unbind(io)?;
+        space.unbound();
     }
     Ok(())
 }
@@ -1099,6 +1120,7 @@ pub(crate) fn run_runtime_hold(
     if inputs.is_err() {
         return Err(RuntimeHoldError::Startup(-5));
     }
+    let slot = unsafe { crate::rmapi_node::reserve_runtime_bar1(pci) }.map_err(RuntimeHoldError::Startup)?;
     let (started, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
@@ -1158,33 +1180,34 @@ pub(crate) fn run_runtime_hold(
                 }
             }
         });
-        for i in 0..POOL {
-            state.pool.pages[i] = io.pool.pages[i];
-            state.pool.used[i] = io.pool.used[i];
-        }
         state.mapped_va = mapped;
         (true, startup)
     } else {
         (false, Err(-5))
     };
     let mut io = Bar1Io { pages: None, ..io };
-    if started {
-        let mut guard = Some(hold);
-        if let Err(error) = unsafe { crate::rmapi_node::deactivate_runtime_with_bar1(pci, &mut guard) } {
-            io.note(NOTE_RUNTIME_DEACTIVATE, error as u32);
-            if let Err(status) = clear_runtime_bar2_slots(&mut io, plan) {
-                io.note(NOTE_DESTROY, failure(status));
-            }
-            return Err(RuntimeHoldError::Retirement { startup, error });
-        }
-        hold = guard.expect("retirement leaves the BAR1 hold with its caller");
+    let retirement = if started {
+        unsafe { crate::rmapi_node::deactivate_runtime(pci) }
+    } else {
+        Ok(())
+    };
+    let cleanup = retirement.and_then(|()| {
+        release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io).map_err(|_| -5)
+    });
+    for i in 0..POOL {
+        state.pool.pages[i] = io.pool.pages[i];
+        state.pool.used[i] = io.pool.used[i];
     }
-    let state = hold.state();
-    let cleanup = release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io);
-    let unbound = bar1_setup::unbind(&mut io);
-    state.space.unbound();
     let slots = clear_runtime_bar2_slots(&mut io, plan);
-    startup.and(cleanup.and(unbound).and(slots).map_err(|_| -5)).map_err(RuntimeHoldError::Startup)
+    unsafe { crate::rmapi_node::complete_runtime_bar1(slot, cleanup.is_err().then_some(hold)) };
+    if let Err(error) = cleanup {
+        io.note(NOTE_RUNTIME_DEACTIVATE, error as u32);
+        if let Err(status) = slots {
+            io.note(NOTE_DESTROY, failure(status));
+        }
+        return Err(RuntimeHoldError::Retirement { startup, error });
+    }
+    startup.and(slots.map_err(|_| -5)).map_err(RuntimeHoldError::Startup)
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

@@ -648,6 +648,7 @@ pub struct LiveEngine {
     pci_generation: u64,
     #[cfg(not(nv_rs_edu_guest))]
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
+    runtime_bar1_reserved: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -785,6 +786,7 @@ impl LiveEngine {
             pci_generation: 0,
             #[cfg(not(nv_rs_edu_guest))]
             deferred_bar1: None,
+            runtime_bar1_reserved: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -5677,6 +5679,10 @@ impl LiveEngine {
         clean
     }
 
+    fn available(&self) -> bool {
+        !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
+    }
+
     fn has_retirement_work(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         if self.deferred_bar1.is_some() {
@@ -6048,7 +6054,7 @@ impl LiveEngine {
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.has_retirement_work() {
+        if !self.runtime_bar1_reserved && !self.has_retirement_work() {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
@@ -8339,12 +8345,8 @@ impl LiveEnginePool {
         let slot = self
             .engines
             .iter()
-            .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| {
-                self.engines.iter().position(|e| {
-                    !e.active && !e.has_retirement_work()
-                })
-            })
+            .position(|e| (e.active || e.runtime_bar1_reserved) && e.gpu_id == gpu_id)
+            .or_else(|| self.engines.iter().position(LiveEngine::available))
             .ok_or(-28)?;
         self.engines[slot].activate(
             gpu_id,
@@ -8399,7 +8401,7 @@ impl LiveEnginePool {
         let engine = self
             .engines
             .iter_mut()
-            .find(|e| !e.active && !e.has_retirement_work())
+            .find(|e| e.available())
             .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
@@ -8511,13 +8513,32 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn retain_deferred_bar1(
+    pub(crate) fn reserve_runtime_bar1(&mut self, gpu_id: u32, generation: u64) -> Result<usize, i32> {
+        if self.has_retained_recovery(gpu_id) {
+            return Err(-16);
+        }
+        let slot = self.engines.iter()
+            .position(|engine| engine.active && engine.gpu_id == gpu_id && engine.pci_generation == generation)
+            .or_else(|| self.engines.iter().position(LiveEngine::available))
+            .ok_or(-28)?;
+        let engine = &mut self.engines[slot];
+        engine.gpu_id = gpu_id;
+        engine.pci_generation = generation;
+        engine.runtime_bar1_reserved = true;
+        Ok(slot)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn complete_runtime_bar1(
         &mut self,
-        gpu_id: u32,
-        hold: &mut Option<crate::bar1_bringup::DeferredRuntimeHold>,
+        slot: usize,
+        deferred: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     ) {
-        if let Some(engine) = self.engines.iter_mut().find(|engine| Self::retains_recovery(engine, gpu_id)) {
-            engine.deferred_bar1 = hold.take();
+        let engine = &mut self.engines[slot];
+        engine.deferred_bar1 = deferred;
+        engine.runtime_bar1_reserved = false;
+        if !engine.active && !engine.has_retirement_work() {
+            engine.gpu_id = 0;
         }
     }
 
@@ -10238,6 +10259,8 @@ mod tests {
         vram: BTreeMap<u64, u32>,
         bar1_bytes: Option<u64>,
         bar1_block: u32,
+        fail_bar1_read: bool,
+        fail_bar1_write: bool,
         sysmem_flush_addr: u32,
         require_sysmem_flush: bool,
         mmu_ctrl_val: u32,
@@ -10296,6 +10319,8 @@ mod tests {
                 vram: BTreeMap::new(),
                 bar1_bytes: None,
                 bar1_block: 0,
+                fail_bar1_read: false,
+                fail_bar1_write: false,
                 sysmem_flush_addr: 0,
                 require_sysmem_flush: false,
                 mmu_ctrl_val: 0x0001_8000,
@@ -10360,7 +10385,10 @@ mod tests {
                 }
                 return Ok(self.win);
             }
-            if offset == 0x1704 && self.bar1_block != 0 {
+            if offset == 0x1704 {
+                if self.fail_bar1_read {
+                    return Err(status::INVALID_STATE);
+                }
                 return Ok(self.bar1_block);
             }
             if offset == 0x10_0c10 {
@@ -10507,6 +10535,9 @@ mod tests {
                 return Err(status::INVALID_STATE);
             }
             if offset == 0x1704 {
+                if self.fail_bar1_write {
+                    return Err(status::INVALID_STATE);
+                }
                 self.bar1_block = val;
             }
             if offset == 0x10_0c10 {
@@ -10656,10 +10687,9 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
-        let engine = &mut pool.engines[0];
+        let slot = pool.reserve_runtime_bar1(gpu, generation).unwrap();
+        let engine = &mut pool.engines[slot];
         engine.active = true;
-        engine.gpu_id = gpu;
-        engine.pci_generation = generation;
         engine.pci = pci;
         engine.record_pending_unmap_invalidation(0x1000);
         let bound = 0x8000_0100;
@@ -10673,9 +10703,7 @@ mod tests {
         });
 
         assert!(!pool.deactivate_gpu(gpu));
-        let mut hold = Some(hold);
-        pool.retain_deferred_bar1(gpu, &mut hold);
-        assert!(hold.is_none());
+        pool.complete_runtime_bar1(slot, Some(hold));
         mock.with(|m| m.require_sysmem_flush = true);
         let recover = |pool: &mut LiveEnginePool| {
             crate::rmapi_node::check_gv100_runtime_recovery(pool, gpu, pci, generation)
@@ -10699,6 +10727,114 @@ mod tests {
         assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root), m.win, m.sysmem_flush_addr)), (0x100, 0, 7, 0x1234));
         assert!(mock.with(|m| m.tlb_commands.contains(&(((root >> 12) as u32) << 4, 0, 0x8000_00c5))));
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn with_deferred_bar1(
+        check: impl FnOnce(&MockPraminGuard, &mut LiveEnginePool, usize, u64, u64),
+    ) {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_live_dma() -> u32;
+        }
+
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let mock = MockPraminGuard::install_for(pci);
+        let mut pool = LiveEnginePool::new();
+        let slot = pool.reserve_runtime_bar1(7, 1).unwrap();
+        let engine = &mut pool.engines[slot];
+        engine.active = true;
+        engine.pci = pci;
+        assert!(pool.deactivate_gpu(7));
+        assert_eq!(pool.engines[slot].gpu_id, 7);
+        assert!(!pool.engines[slot].available());
+
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot, Some(hold));
+        mock.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+        });
+
+        check(&mock, &mut pool, slot, pte, root);
+        assert!(!pool.has_retained_recovery(7));
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn deferred_bar1_waits_for_mmu_queue_and_ack() {
+        with_deferred_bar1(|mock, pool, slot, pte, root| {
+            let recover = |pool: &mut LiveEnginePool| {
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, mock.pci(), 1)
+            };
+            let va = pool.engines[slot].deferred_bar1.as_mut().unwrap().mapped_va_for_test();
+            assert!(va.is_some());
+            for (control, submitted) in [(0x8000, false), (0x1_0000, true)] {
+                mock.with(|m| {
+                    m.mmu_ctrl_val = control;
+                    m.tlb_commands.clear();
+                });
+                assert_eq!(recover(pool), Err(-16));
+                let hold = pool.engines[slot].deferred_bar1.as_mut().unwrap();
+                assert_eq!(hold.mapped_va_for_test(), va);
+                mock.with(|m| {
+                    assert_eq!(m.bar1_block, 0x8000_0100);
+                    assert_eq!(m.read64(root), 0x8002);
+                    assert_eq!(m.read64(pte), nv_rs_core::mmu::bar2_setup::SPARSE_PTE);
+                    assert_eq!(!m.tlb_commands.is_empty(), submitted);
+                });
+            }
+            mock.with(|m| m.mmu_ctrl_val = 0x1_8000);
+            assert_eq!(recover(pool), Ok(true));
+            assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root))), (0x100, 0));
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn clean_engine_retirement_keeps_bar1_pending_until_unbind_succeeds() {
+        with_deferred_bar1(|mock, pool, slot, _, root| {
+            let recover = |pool: &mut LiveEnginePool, generation| {
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, mock.pci(), generation)
+            };
+            assert_eq!(recover(pool, 2), Err(-16));
+            assert_eq!(mock.with(|m| m.read64(root)), 0x8002);
+            for (read, write) in [(true, false), (false, true)] {
+                mock.with(|m| {
+                    m.fail_bar1_read = read;
+                    m.fail_bar1_write = write;
+                });
+                assert_eq!(recover(pool, 1), Err(-16));
+                let hold = pool.engines[slot].deferred_bar1.as_mut().unwrap();
+                assert!(hold.mapped_va_for_test().is_none());
+                assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root))), (0x8000_0100, 0));
+            }
+            mock.with(|m| m.fail_bar1_write = false);
+            assert_eq!(recover(pool, 1), Ok(true));
+            assert_eq!(recover(pool, 1), Ok(false));
+            assert_eq!(mock.with(|m| m.bar1_block), 0x100);
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn deferred_bar1_retry_restores_the_original_pramin_selector() {
+        with_deferred_bar1(|mock, pool, _, _, root| {
+            let recover = |pool: &mut LiveEnginePool| {
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, mock.pci(), 1)
+            };
+            mock.with(|m| m.fail_window_restore_after_zeroing = Some(root));
+            assert_eq!(recover(pool), Err(-16));
+            assert_eq!(mock.with(|m| m.win), (root >> 16) as u32);
+            assert_eq!(recover(pool), Ok(true));
+            assert_eq!(mock.with(|m| (m.win, m.bar1_block)), (7, 0x100));
+        });
     }
 
     #[cfg(not(nv_rs_edu_guest))]

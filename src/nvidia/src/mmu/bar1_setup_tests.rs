@@ -587,11 +587,27 @@ struct Recorder {
     bar2: Vec<String>,
     levels: Vec<u64>,
     next_bar2: u32,
+    mmu_control: u32,
+    fail_commit: bool,
+}
+
+impl Recorder {
+    fn new(heap: placement::InternalHeap<4>) -> Self {
+        Self {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+            mmu_control: 0x20_8001,
+            fail_commit: false,
+        }
+    }
 }
 impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
-            0x10_0c80 => 0x20_8001,
+            0x10_0c80 => self.mmu_control,
             _ => 0,
         };
         self.bar0.push(format!("R {offset:x} {value:x}"));
@@ -599,6 +615,9 @@ impl bar2_setup::Io for Recorder {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.bar0.push(format!("W {offset:x} {value:x}"));
+        if self.fail_commit && offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(())
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -612,7 +631,7 @@ impl bar2_setup::Io for Recorder {
     fn write_combine_flush(&mut self) {}
     fn timeout_start(&mut self, _: Wait) {}
     fn timeout_check(&mut self, _: Wait) -> NvStatus {
-        NvStatus::OK
+        bar2_setup::TIMEOUT
     }
     fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
         panic!()
@@ -685,16 +704,7 @@ fn items(text: &str) -> Vec<String> {
 #[test]
 fn traced_setup_is_reproduced() {
     let (plan, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        // The instance block is the first mapping the bus cache makes after
-        // the BAR2 test (offset 0); at PostLoad its lowest free offset is
-        // 0x250000 on the traced boot.
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     let mut space = Space::new(Inputs {
         aperture: aperture_bytes(32 << 30, None),
         instance_block: plan.bar1_instance_block(),
@@ -779,13 +789,7 @@ fn inputs_and_refusals() {
         mailbox: true,
     };
     let (_, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     // An aperture beyond one page of 512 MiB entries.
     assert_eq!(
         Space::new(inputs).init(&mut io, &plan),
@@ -850,13 +854,7 @@ fn the_space_fits_kernel_storage() {
     space.set_inputs(inputs).unwrap();
     assert_eq!(format!("{space:?}"), format!("{:?}", Space::new(inputs)));
     let (_, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
     assert_eq!(space.set_inputs(inputs), Err(NvStatus::INVALID_ARGUMENT));
     let res = space.map(
@@ -886,13 +884,7 @@ fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
         mailbox: true,
     };
     let (_, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     let mut space = Space::new(inputs);
     space.instance_block_zero(&mut io, &plan).unwrap();
     assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
@@ -943,13 +935,7 @@ fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 
     // Sub-2MiB apertures are still refused cleanly before any register access.
-    let mut bad_io = Recorder {
-        heap: untouched,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut bad_io = Recorder::new(untouched);
     assert_eq!(
         Space::new(Inputs {
             aperture: 0x10_0000,
@@ -1050,13 +1036,7 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
 
     // Measure how many bar2_copy_to and bar2_fill calls occur during a successful 256 MiB init.
     let mut baseline = FailBar2 {
-        inner: Recorder {
-            heap: untouched,
-            bar0: Vec::new(),
-            bar2: Vec::new(),
-            levels: Vec::new(),
-            next_bar2: 0,
-        },
+        inner: Recorder::new(untouched),
         live_bar2: BTreeMap::new(),
         copy_calls: 0,
         fill_calls: 0,
@@ -1080,13 +1060,7 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
     // upper PDE pointers, partial PDE1 pointer, and partial PDE0 sparse entries).
     for fail_at in base_copy_before..(base_copy_before + total_init_copies) {
         let mut io = FailBar2 {
-            inner: Recorder {
-                heap: untouched,
-                bar0: Vec::new(),
-                bar2: Vec::new(),
-                levels: Vec::new(),
-                next_bar2: 0,
-            },
+            inner: Recorder::new(untouched),
             live_bar2: BTreeMap::new(),
             copy_calls: 0,
             fill_calls: 0,
@@ -1116,13 +1090,7 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
     // Fail at EVERY bar2_fill inside init_levels (root/upper/partial-PDE0 zeroing + root clear).
     for fail_at in base_fill_before..(base_fill_before + total_init_fills) {
         let mut io = FailBar2 {
-            inner: Recorder {
-                heap: untouched,
-                bar0: Vec::new(),
-                bar2: Vec::new(),
-                levels: Vec::new(),
-                next_bar2: 0,
-            },
+            inner: Recorder::new(untouched),
             live_bar2: BTreeMap::new(),
             copy_calls: 0,
             fill_calls: 0,
@@ -1269,4 +1237,85 @@ fn bar1_identity_offset_checked_enforces_mapped_extent_on_256mib_bar1() {
         Some(253 * mib)
     );
     assert_eq!(bar1_identity_offset_checked(u64::MAX, 1, 0, 0), None);
+}
+
+fn huge_space_fixture(io: &mut Recorder, plan: &Plan) -> (Space, Mapping) {
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(io, plan).unwrap();
+    assert_eq!(space.init(io, plan), Ok(NvStatus::OK));
+    let mapping = Mapping {
+        address: 0,
+        bytes: 2 * SLOT,
+        page: PageSize::Huge,
+        downward: false,
+        read_only: false,
+    };
+    (space, mapping)
+}
+
+#[test]
+fn checked_bar1_teardown_waits_for_queue_and_ack() {
+    for (mmu_control, submitted) in [(0x8000, false), (0x1_0000, true)] {
+        let plan = v100_plan();
+        let (_, heap) = heap_at_post_load();
+        let mut io = Recorder::new(heap);
+        let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+        let va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+        let root = space.root();
+        io.bar0.clear();
+        io.mmu_control = mmu_control;
+
+        assert_eq!(
+            space.unmap_checked(&mut io, &plan, va),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert!(space.in_use());
+        assert_eq!(
+            io.bar0.iter().any(|event| event == "W 100cbc 800000c5"),
+            submitted
+        );
+        assert_eq!(
+            space.destroy_checked(&mut io, &plan),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert_eq!(space.root(), root);
+        assert!(space.in_use());
+
+        io.mmu_control = 0x20_8001;
+        assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+        assert!(!space.in_use());
+        space.destroy_checked(&mut io, &plan).unwrap();
+        assert_eq!(space.root(), None);
+    }
+}
+
+#[test]
+fn destroy_clears_huge_entries_after_a_failed_map_commit() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    io.fail_commit = true;
+    assert_eq!(
+        space.map(&mut io, &plan, mapping),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(!space.in_use());
+    let directory = space.directory_at(0).unwrap();
+    assert_eq!(space.slot(directory, 1), Slot::Huge);
+    assert_eq!(space.slot(directory, 2), Slot::Huge);
+    assert_eq!(
+        space.unmap(&mut io, &plan, SLOT),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+
+    io.fail_commit = false;
+    space.destroy(&mut io, &plan).unwrap();
+    assert_eq!(space.root(), None);
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }

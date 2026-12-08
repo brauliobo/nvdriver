@@ -461,14 +461,14 @@ impl Ga10xGpu {
         Ok(st)
     }
 
-    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): staged variant returning `Err((errno, published))`.
     #[inline(never)]
-    pub fn rm_control_with_copyback_staged(
+    fn rm_control_with_reply(
         &mut self,
         client: u32,
         object: u32,
         cmd: u32,
         params: &mut [u8],
+        header: ControlHeader,
     ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
@@ -481,7 +481,7 @@ impl Ga10xGpu {
         fw::copy(&mut b[h..], params);
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], params)
+        rm_control_reply(res, &b[..n.min(b.len())], params, header)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
@@ -496,8 +496,19 @@ impl Ga10xGpu {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<(u32, bool), i32> {
-        self.rm_control_with_copyback_staged(client, object, cmd, params)
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Optional)
             .map_err(|(e, _)| e)
+    }
+
+    #[inline(never)]
+    pub fn rm_control_with_copyback_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Required)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): staged variant returning `Err((errno, published))`.
@@ -551,13 +562,7 @@ impl Ga10xGpu {
         }
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else if n >= h {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        } else {
-            0x40
-        };
+        let st = rm_control_status(res, &b[..n.min(b.len())]).unwrap_or(0x40);
         if st == 0 && len > 0 && n >= h + len {
             Ok((0, Some(&b[h..h + len])))
         } else {
@@ -2311,16 +2316,36 @@ pub(crate) fn status_to_errno(st: u32) -> i32 {
     }
 }
 
-fn rm_control_reply(res: u32, reply: &[u8], params: &mut [u8]) -> Result<(u32, bool), (i32, bool)> {
+#[derive(Clone, Copy)]
+enum ControlHeader {
+    Optional,
+    Required,
+}
+
+fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     if res != 0 {
-        return Ok((res, false));
+        return Some(res);
     }
-    let payload = reply.get(RM_CONTROL_HEADER_BYTES..).ok_or((EIO, true))?;
-    let status = fw::rd32(reply, 12).map_err(|_| (EIO, true))?;
+    reply.get(..RM_CONTROL_HEADER_BYTES).and_then(|header| fw::rd32(header, 12).ok())
+}
+
+fn rm_control_reply(
+    res: u32,
+    reply: &[u8],
+    params: &mut [u8],
+    header: ControlHeader,
+) -> Result<(u32, bool), (i32, bool)> {
+    let status = match rm_control_status(res, reply) {
+        Some(status) => status,
+        None => return match header {
+            ControlHeader::Optional => Ok((0x40, false)),
+            ControlHeader::Required => Err((EIO, true)),
+        },
+    };
     let len = params.len();
-    let copied_back = status == 0 && len != 0 && payload.len() >= len;
+    let copied_back = status == 0 && len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
     if copied_back {
-        fw::copy(params, &payload[..len]);
+        fw::copy(params, &reply[RM_CONTROL_HEADER_BYTES..][..len]);
     }
     Ok((status, copied_back))
 }
@@ -2348,6 +2373,15 @@ mod tests {
     };
 
     #[test]
+    fn gr_header_probe_keeps_default_for_a_short_success_reply() {
+        let mut reply = [0; RM_CONTROL_HEADER_BYTES - 1];
+        fw::wr32(&mut reply, 8, 0x2080_0a48).unwrap();
+        let mut params = [0; 8];
+        assert_eq!(rm_control_reply(0, &reply, &mut params, ControlHeader::Optional), Ok((0x40, false)));
+        assert_eq!(params, [0; 8]);
+    }
+
+    #[test]
     fn page_directory_controls_require_a_complete_status_header() {
         use crate::rmapi_node::PageDirectoryUpdate;
 
@@ -2357,17 +2391,17 @@ mod tests {
             fw::wr32(&mut reply, 12, 0x40).unwrap();
             fw::wr32(&mut reply, 16, len as u32).unwrap();
             let mut params = [0xa5; 0x20];
-            let mut update = |status, bytes| {
-                PageDirectoryUpdate::from_gsp(
-                    rm_control_reply(status, &reply[..bytes], &mut params[..len]).map(|(st, _)| st),
-                )
+            let mut control = |status, bytes| {
+                rm_control_reply(status, &reply[..bytes], &mut params[..len], ControlHeader::Required)
+                    .map(|(st, _)| st)
             };
             for bytes in 0..RM_CONTROL_HEADER_BYTES {
-                assert_eq!(update(0, bytes), PageDirectoryUpdate::Unconfirmed, "{cmd:#x}");
+                let result = control(0, bytes);
+                assert_eq!(result, Err((EIO, true)), "{cmd:#x}");
+                assert_eq!(PageDirectoryUpdate::from_gsp(result), PageDirectoryUpdate::Unconfirmed);
             }
-            let rejected = PageDirectoryUpdate::Confirmed(nv_rs_abi::NvStatus(0x40));
-            assert_eq!(update(0, RM_CONTROL_HEADER_BYTES), rejected);
-            assert_eq!(update(0x40, 0), rejected);
+            assert_eq!(control(0, RM_CONTROL_HEADER_BYTES), Ok(0x40));
+            assert_eq!(control(0x40, 0), Ok(0x40));
             assert_eq!(params, [0xa5; 0x20]);
         }
     }

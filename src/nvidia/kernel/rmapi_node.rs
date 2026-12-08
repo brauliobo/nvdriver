@@ -2443,6 +2443,36 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> T) -> T {
+    unsafe extern "C" {
+        fn nv_rs_rm_api_lock();
+        fn nv_rs_rm_api_unlock();
+    }
+    unsafe { nv_rs_rm_api_unlock() };
+    let result = with_uvm_backing(|engines, _| run(engines));
+    unsafe { nv_rs_rm_api_lock() };
+    result
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result<usize, i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX {
+        return Err(-19);
+    }
+    let generation = crate::gpu_registry::generation_for_pci(pci).ok_or(-19)?;
+    unsafe { with_runtime_bar1_engines(|engines| engines.reserve_runtime_bar1(gpu_id, generation)) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn complete_runtime_bar1(slot: usize, deferred: Option<crate::bar1_bringup::DeferredRuntimeHold>) {
+    unsafe { with_runtime_bar1_engines(|engines| engines.complete_runtime_bar1(slot, deferred)) };
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
@@ -2450,16 +2480,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
-    unsafe { deactivate_runtime_with_bar1(pci, &mut None) }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn deactivate_runtime_with_bar1(
-    pci: *mut core::ffi::c_void,
-    bar1: &mut Option<crate::bar1_bringup::DeferredRuntimeHold>,
-) -> Result<(), i32> {
+pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2490,9 +2512,6 @@ pub(crate) unsafe fn deactivate_runtime_with_bar1(
             }
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let retired = engines.deactivate_gpu(gpu_id);
-            if !retired && bar1.is_some() {
-                engines.retain_deferred_bar1(gpu_id, bar1);
-            }
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {

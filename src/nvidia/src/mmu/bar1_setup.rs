@@ -76,11 +76,9 @@
 //! bind wait [A] and its flushes and invalidates change too [E]), more than `DIRECTORIES` lowest directories, `TABLES` slots with
 //! tables, `MAPPINGS` mappings or sixteen tables of 64 KiB pages; memory
 //! that is not aligned to its page size; system memory; `destroy` with a
-//! mapping of a kind above. An allocation
-//! failure inside `map` is passed on and the space refuses everything but
-//! `unbind` afterwards: the original's partial release was read but is not
-//! reproduced. The console mapping, a virtual function and the reuse
-//! database of _nv039502rm (a second mapping of the same range returns the
+//! mapping of a kind above. After a small- or big-page map allocation fails,
+//! the space only accepts `unbind`. The console mapping, a virtual function and
+//! the reuse database of _nv039502rm (a second mapping of the same range returns the
 //! first one's address and counts) have no counterpart.
 #![allow(clippy::needless_range_loop)]
 use super::bar2_setup::{self, status, Plan};
@@ -324,18 +322,24 @@ struct Pieces {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RangeKind {
+    Vacant = 0,
+    Mailbox,
+    PendingHuge,
+    Mapped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Range {
-    present: bool,
-    /// False for the mailbox reservation.
-    mapped: bool,
+    kind: RangeKind,
     /// 0, 1, 2: 4 KiB, 64 KiB, 2 MiB pages.
     page: u8,
     va: u64,
     bytes: u64,
 }
 const NO_RANGE: Range = Range {
-    present: false,
-    mapped: false,
+    kind: RangeKind::Vacant,
     page: 0,
     va: 0,
     bytes: 0,
@@ -359,6 +363,12 @@ pub struct Space {
     created: bool,
     bound: bool,
     failed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Invalidate {
+    Stock,
+    Checked,
 }
 
 /// The original does not look at the status of a flush or of an invalidate
@@ -515,7 +525,7 @@ impl Space {
     pub fn in_use(&self) -> bool {
         self.ranges
             .iter()
-            .any(|range| range.present && range.mapped)
+            .any(|range| range.kind == RangeKind::Mapped)
     }
     /// The last address the address heap gives out.
     pub const fn heap_limit(&self) -> u64 {
@@ -623,16 +633,25 @@ impl Space {
         unmap_kept(io, plan)
     }
 
-    fn invalidate<I: Io>(&self, io: &mut I, command: u32) -> Result<(), NvStatus> {
+    fn invalidate<I: Io>(
+        &self,
+        io: &mut I,
+        command: u32,
+        policy: Invalidate,
+    ) -> Result<(), NvStatus> {
         let root = self.root().ok_or(NvStatus::INVALID_ARGUMENT)?;
-        ignore_waits(bar2_setup::invalidate_space(io, root, command))
+        let outcome = bar2_setup::invalidate_space(io, root, command);
+        match policy {
+            Invalidate::Stock => ignore_waits(outcome),
+            Invalidate::Checked => outcome.map_err(status),
+        }
     }
 
     /// The end of every change of entries: flush read, invalidate, two bus
     /// flushes.
-    fn commit<I: Io>(&self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+    fn commit<I: Io>(&self, io: &mut I, plan: &Plan, policy: Invalidate) -> Result<(), NvStatus> {
         flush_read(io, plan)?;
-        self.invalidate(io, INVALIDATE_ENTRIES)?;
+        self.invalidate(io, INVALIDATE_ENTRIES, policy)?;
         bus_flush(io)?;
         bus_flush(io)
     }
@@ -790,14 +809,13 @@ impl Space {
                 .place(MAILBOX_BYTES, GROUP, false, limit)
                 .ok_or(NvStatus::NOT_SUPPORTED)?;
             self.record(Range {
-                present: true,
-                mapped: false,
+                kind: RangeKind::Mailbox,
                 page: 1,
                 va,
                 bytes: MAILBOX_BYTES,
             })?;
             flush_read(io, plan)?;
-            self.invalidate(io, INVALIDATE_RESERVE)?;
+            self.invalidate(io, INVALIDATE_RESERVE, Invalidate::Stock)?;
         }
         // _nv039293rm: kgmmuInstBlkInit, KernelBus+4a8(1), _nv039553rm, bind.
         let block = self.block_offset(io, plan)?;
@@ -824,14 +842,14 @@ impl Space {
         Ok(NvStatus::OK)
     }
 
-    fn record(&mut self, range: Range) -> Result<(), NvStatus> {
+    fn record(&mut self, range: Range) -> Result<usize, NvStatus> {
         let slot = self
             .ranges
             .iter()
-            .position(|entry| !entry.present)
+            .position(|entry| entry.kind == RangeKind::Vacant)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         self.ranges[slot] = range;
-        Ok(())
+        Ok(slot)
     }
 
     /// The address heap: the lowest free range (the highest when
@@ -842,7 +860,11 @@ impl Space {
         let clash = |va: u64| {
             self.ranges
                 .iter()
-                .find(|range| range.present && va < range.va + range.bytes && range.va < va + bytes)
+                .find(|range| {
+                    range.kind != RangeKind::Vacant
+                        && va < range.va + range.bytes
+                        && range.va < va + bytes
+                })
                 .map(|range| (range.va, range.va + range.bytes))
         };
         if bytes == 0 || bytes - 1 > limit {
@@ -1134,7 +1156,7 @@ impl Space {
             }
         }
         flush_read(io, plan)?;
-        self.invalidate(io, INVALIDATE_RESERVE)
+        self.invalidate(io, INVALIDATE_RESERVE, Invalidate::Stock)
     }
 
     /// Tables for slot `slot` of directory entry `at`.
@@ -1249,13 +1271,6 @@ impl Space {
             Ok(level) => level,
             Err(status) => return Ok(Err(status)),
         };
-        Self::copy_run(
-            io,
-            plan,
-            lowest.bar2 + u32::from(span.directory) * 8,
-            &bar2_setup::directory_pointer(level.address).to_le_bytes(),
-            1,
-        )?;
         let at = self
             .directories
             .iter()
@@ -1272,6 +1287,13 @@ impl Space {
                 directory.tabled[word] = 0;
             }
         }
+        Self::copy_run(
+            io,
+            plan,
+            lowest.bar2 + u32::from(span.directory) * 8,
+            &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+            1,
+        )?;
         Self::copy_run(io, plan, level.bar2, &wide(SPARSE), span.first_slot)?;
         for slot in 0..SLOTS {
             if slot < span.first_slot || slot > span.last_slot {
@@ -1329,8 +1351,8 @@ impl Space {
             for slot in span.first_slot..=span.last_slot {
                 let base = (u64::from(span.directory) << 29) + ((slot as u64) << 21);
                 let entry = page_entry(mapping.address + (base - start), mapping.read_only)?;
-                io.bar2_copy_to(level.bar2 + (slot * 16) as u32, &wide(entry))?;
                 self.set_slot(at, slot, false, true, false);
+                io.bar2_copy_to(level.bar2 + (slot * 16) as u32, &wide(entry))?;
             }
             unmap_kept(io, plan)?;
             return Ok(Ok(()));
@@ -1481,8 +1503,8 @@ impl Space {
     }
 
     /// _nv039501rm / _nv039502rm for framebuffer memory. Returns the
-    /// address in the space, or the allocator's status; after such a status
-    /// the space only accepts `unbind`.
+    /// address in the space or the allocator's status. A partial huge mapping
+    /// stays reserved for teardown until its entries have been removed.
     pub fn map<I: Io>(
         &mut self,
         io: &mut I,
@@ -1495,7 +1517,10 @@ impl Space {
         if mapping.bytes == 0
             || mapping.address & (page - 1) != 0
             || mapping.address.checked_add(mapping.bytes).is_none()
-            || self.ranges.iter().all(|range| range.present)
+            || self
+                .ranges
+                .iter()
+                .all(|range| range.kind != RangeKind::Vacant)
         {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -1511,65 +1536,95 @@ impl Space {
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         self.mappable(va, bytes, mapping.page)?;
         self.reserve(io, plan, va, bytes)?;
+        let page = match mapping.page {
+            PageSize::Small => 0,
+            PageSize::Big => 1,
+            PageSize::Huge => 2,
+        };
+        let pending = if mapping.page == PageSize::Huge {
+            Some(self.record(Range {
+                kind: RangeKind::PendingHuge,
+                page,
+                va,
+                bytes,
+            })?)
+        } else {
+            None
+        };
         for span in Self::spans(va, bytes) {
             if let Err(status) = self.map_span(io, plan, span, mapping, va)? {
-                self.failed = true;
+                self.failed = pending.is_none();
                 return Ok(Err(status));
             }
         }
-        self.commit(io, plan)?;
-        self.record(Range {
-            present: true,
-            mapped: true,
-            page: match mapping.page {
-                PageSize::Small => 0,
-                PageSize::Big => 1,
-                PageSize::Huge => 2,
-            },
-            va,
-            bytes,
-        })?;
+        self.commit(io, plan, Invalidate::Stock)?;
+        if let Some(entry) = pending {
+            self.ranges[entry].kind = RangeKind::Mapped;
+        } else {
+            self.record(Range {
+                kind: RangeKind::Mapped,
+                page,
+                va,
+                bytes,
+            })?;
+        }
         Ok(Ok(va))
     }
 
     /// _nv039629rm / _nv039630rm for the mapping `map` returned at `va`.
     pub fn unmap<I: Io>(&mut self, io: &mut I, plan: &Plan, va: u64) -> Result<NvStatus, NvStatus> {
+        self.unmap_with(io, plan, va, Invalidate::Stock)
+    }
+
+    pub fn unmap_checked<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        va: u64,
+    ) -> Result<NvStatus, NvStatus> {
+        self.unmap_with(io, plan, va, Invalidate::Checked)
+    }
+
+    fn unmap_with<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        va: u64,
+        policy: Invalidate,
+    ) -> Result<NvStatus, NvStatus> {
         self.usable()?;
         let at = self
             .ranges
             .iter()
-            .position(|range| range.present && range.mapped && range.va == va)
+            .position(|range| range.kind == RangeKind::Mapped && range.va == va)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         // _nv043703rm before dmaFreeMapping.
         io.write_combine_flush();
-        self.remove(io, plan, at)?;
+        self.remove(io, plan, at, policy)?;
         Ok(NvStatus::OK)
     }
 
     /// dmaFreeMapping _nv026107rm for the range in entry `entry`.
-    fn remove<I: Io>(&mut self, io: &mut I, plan: &Plan, entry: usize) -> Result<(), NvStatus> {
-        let range = match self.ranges.get(entry) {
-            Some(range) if range.present => *range,
-            _ => return Err(NvStatus::INVALID_ARGUMENT),
-        };
+    fn remove<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        entry: usize,
+        policy: Invalidate,
+    ) -> Result<(), NvStatus> {
+        let range = self.ranges[entry];
+        let pending = range.kind == RangeKind::PendingHuge;
         flush_read(io, plan)?;
         for span in Self::spans(range.va, range.bytes) {
-            let at = self
-                .directory_at(span.directory)
-                .ok_or(NvStatus::INVALID_ARGUMENT)?;
+            let Some(at) = self.directory_at(span.directory) else {
+                if pending {
+                    continue;
+                }
+                return Err(NvStatus::INVALID_ARGUMENT);
+            };
             let level = self.directory_level(at)?;
             if range.page == 2 {
-                let count = span.last_slot - span.first_slot + 1;
-                Self::copy_run(
-                    io,
-                    plan,
-                    level.bar2 + (span.first_slot * 16) as u32,
-                    &wide(SPARSE),
-                    count,
-                )?;
-                for slot in span.first_slot..=span.last_slot {
-                    self.set_slot(at, slot, true, false, false);
-                }
+                self.remove_huge(io, plan, at, level, span, pending)?;
                 continue;
             }
             for slot in span.first_slot..=span.last_slot {
@@ -1630,8 +1685,42 @@ impl Space {
                 self.put_tables(number, tables);
             }
         }
-        self.commit(io, plan)?;
-        self.ranges[entry].present = false;
+        self.commit(io, plan, policy)?;
+        self.ranges[entry].kind = RangeKind::Vacant;
+        Ok(())
+    }
+
+    fn remove_huge<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        at: usize,
+        level: Level,
+        span: Span,
+        pending: bool,
+    ) -> Result<(), NvStatus> {
+        let mut slot = span.first_slot;
+        while slot <= span.last_slot {
+            if pending && self.slot(at, slot) != Slot::Huge {
+                slot += 1;
+                continue;
+            }
+            let first = slot;
+            slot += 1;
+            while slot <= span.last_slot && (!pending || self.slot(at, slot) == Slot::Huge) {
+                slot += 1;
+            }
+            Self::copy_run(
+                io,
+                plan,
+                level.bar2 + (first * 16) as u32,
+                &wide(SPARSE),
+                slot - first,
+            )?;
+            for entry in first..slot {
+                self.set_slot(at, entry, true, false, false);
+            }
+        }
         Ok(())
     }
 
@@ -1690,26 +1779,42 @@ impl Space {
     /// Mappings that still exist are removed first, lowest address first,
     /// as the destructor does (it logs each one).
     pub fn destroy<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+        self.destroy_with(io, plan, Invalidate::Stock)
+    }
+
+    pub fn destroy_checked<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+        self.destroy_with(io, plan, Invalidate::Checked)
+    }
+
+    fn destroy_with<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        policy: Invalidate,
+    ) -> Result<(), NvStatus> {
         if !self.created || self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if self
+        if let Some(entry) = self
             .ranges
             .iter()
-            .any(|range| range.present && !range.mapped)
+            .position(|range| range.kind == RangeKind::Mailbox)
         {
             flush_read(io, plan)?;
-            self.commit(io, plan)?;
+            self.commit(io, plan, policy)?;
+            self.ranges[entry].kind = RangeKind::Vacant;
         }
         loop {
             let mut next: Option<(u64, usize)> = None;
             for (entry, range) in self.ranges.iter().enumerate() {
-                if range.present && range.mapped && next.is_none_or(|(va, _)| range.va < va) {
+                if matches!(range.kind, RangeKind::Mapped | RangeKind::PendingHuge)
+                    && next.is_none_or(|(va, _)| range.va < va)
+                {
                     next = Some((range.va, entry));
                 }
             }
             let Some((_, entry)) = next else { break };
-            self.remove(io, plan, entry)?;
+            self.remove(io, plan, entry, policy)?;
         }
         if self.upper_count == 3 {
             self.destroy_directories(io, plan)?;
@@ -1740,9 +1845,6 @@ impl Space {
             io.release_level(self.pieces.address)?;
             self.pieces.present = false;
             self.pieces.mapped = 0;
-        }
-        for range in self.ranges.iter_mut() {
-            range.present = false;
         }
         for tables in self.tables.iter_mut() {
             tables.present = false;
