@@ -2334,7 +2334,11 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
-            if tree.active {
+            #[cfg(not(nv_rs_edu_guest))]
+            let retained = rmapi_node::pci_dma_retained_on_exit(tree.gpu_id);
+            #[cfg(nv_rs_edu_guest)]
+            let retained = false;
+            if tree.active && !retained {
                 tree.destroy();
             } else {
                 for page in tree.pages.iter() {

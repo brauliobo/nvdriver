@@ -6968,7 +6968,7 @@ pub(crate) fn ga10x_page_directory(
     vas: u32,
     root: Option<u64>,
     sysmem: bool,
-) -> Option<u32> {
+) -> Option<Result<u32, (i32, bool)>> {
     let (gpu, device) = ga10x_page_directory_target(client, vas)?;
     let g = ga10x::get(gpu)?;
     let r = match root {
@@ -6980,9 +6980,9 @@ pub(crate) fn ga10x_page_directory(
         vas,
         u32::from(root.is_some()),
         (root.unwrap_or(0) >> 12) as u32,
-        err(r),
+        err(r.map_err(|(errno, _)| errno)),
     );
-    Some(status(r))
+    Some(r)
 }
 
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with

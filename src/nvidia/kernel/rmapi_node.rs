@@ -14,6 +14,8 @@ pub(crate) mod memory_os;
 use crate::rmapi_engine::LiveEnginePool;
 use core::{mem, ptr, slice};
 use memory_os::KernelOs;
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
@@ -1578,8 +1580,31 @@ pub(crate) unsafe fn vaspace_page_directory(
     unsafe { RMAPI_NODE_PTR.as_ref() }?.classes.page_directory(client, handle)
 }
 
-/// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
-/// entry count and aperture (`sysmem = true` for coherent system memory, `false` for vidmem).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PageDirectoryUpdate {
+    Confirmed(NvStatus),
+    Unconfirmed,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PageDirectoryUpdate {
+    pub(crate) fn from_gsp(reply: Result<u32, (i32, bool)>) -> Self {
+        match reply {
+            Ok(status) => Self::Confirmed(NvStatus(status)),
+            Err((_, false)) => Self::Confirmed(nv_rs_core::rmapi::status::INVALID_STATE),
+            Err((_, true)) => Self::Unconfirmed,
+        }
+    }
+
+    pub(crate) fn status(self) -> NvStatus {
+        match self {
+            Self::Confirmed(status) => status,
+            Self::Unconfirmed => nv_rs_core::rmapi::status::INVALID_STATE,
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_vaspace_page_directory_full(
     client: u32,
@@ -1587,42 +1612,46 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     root_phys: Option<u64>,
     entries: u32,
     sysmem: bool,
-) -> nv_rs_abi::NvStatus {
+) -> NvStatus {
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem) }.status()
+}
+
+/// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
+/// entry count and aperture (`sysmem = true` for coherent system memory, `false` for vidmem).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_vaspace_page_directory_staged(
+    client: u32,
+    handle: u32,
+    root_phys: Option<u64>,
+    entries: u32,
+    sysmem: bool,
+) -> PageDirectoryUpdate {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return nv_rs_core::rmapi::status::INVALID_STATE;
+            return PageDirectoryUpdate::Confirmed(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
-            address,
-            entries,
-            sysmem,
-        });
-        // on a GA10x GPU GSP-RM binds channels to the directory: an UNSET there first (the tree stays while GSP-RM may
-        // still use it), a SET after the local commit
-        if root_phys.is_none() {
-            if let Some(st) = crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
-                if st != 0 {
-                    return nv_rs_abi::NvStatus(st);
+        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir { address, entries, sysmem });
+        if dir.is_none() {
+            if let Some(reply) = crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
+                let update = PageDirectoryUpdate::from_gsp(reply);
+                if update.status() != NvStatus::OK {
+                    return update;
                 }
             }
         }
         let previous = (&*ptr).classes.page_directory(client, handle);
         let st = (&mut *ptr).classes.set_page_directory(client, handle, dir);
-        if st == nv_rs_core::rmapi::status::OK && root_phys.is_some() {
-            if let Some(gsp) =
-                crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem)
-            {
-                if gsp != 0 {
-                    // GSP-RM did not bind it: the space keeps what it had, and the caller sends no UNSET for it
-                    let _ = (&mut *ptr)
-                        .classes
-                        .set_page_directory(client, handle, previous);
+        if st == NvStatus::OK && dir.is_some() {
+            if let Some(reply) = crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem) {
+                let update = PageDirectoryUpdate::from_gsp(reply);
+                if update.status() != NvStatus::OK {
+                    let _ = (&mut *ptr).classes.set_page_directory(client, handle, previous);
                 }
-                return nv_rs_abi::NvStatus(gsp);
+                return update;
             }
         }
-        st
+        PageDirectoryUpdate::Confirmed(st)
     }
 }
 
@@ -1797,7 +1826,7 @@ pub(crate) unsafe fn stop_channel_context(
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-        fn nv_rs_pci_track_removed_dma(pci: *mut core::ffi::c_void);
+        fn nv_rs_pci_retain_removed_dma(pci: *mut core::ffi::c_void);
     }
     let _guard = unsafe { RmapiNodeLockGuard::acquire() };
     let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
@@ -1808,21 +1837,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
     if !engines.defer_pci_removal(gpu_id, generation, pci) {
         return false;
     }
-    // The owner keeps the lease until its post-removal DMA retry succeeds.
-    unsafe { nv_rs_pci_track_removed_dma(pci) };
+    unsafe { nv_rs_pci_retain_removed_dma(pci) };
     true
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
+pub(crate) fn retire_removed_pci_engine(gpu_id: u32, stopping: bool) -> bool {
     unsafe extern "C" {
         fn nv_rs_pci_drain_removed_dma(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_rmapi_unmap_pci_dma(pci: *mut core::ffi::c_void);
+        fn nv_rs_rmapi_abandon_pci_dma(pci: *mut core::ffi::c_void);
+        fn nv_rs_pci_put(pci: *mut core::ffi::c_void);
     }
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     engines.retire_removed_pci(gpu_id, |pci| {
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
+            if stopping {
+                unsafe { nv_rs_rmapi_abandon_pci_dma(pci) };
+            }
             return false;
         }
         unsafe { nv_rs_rmapi_unmap_pci_dma(pci) };
@@ -1831,8 +1864,14 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         }
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::queue_backing_reclaim();
+        unsafe { nv_rs_pci_put(pci) };
         true
     })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_dma_retained_on_exit(gpu_id: u32) -> bool {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).has_removed_pci(gpu_id) }
 }
 
 /// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when

@@ -2968,7 +2968,6 @@ impl LiveEngine {
     #[inline(never)]
     fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
         self.failed_pte_restores.retain_unordered(|restore| !restore.cleared);
-        self.release_empty_pte_restore_capacity();
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
         self.pending_unmap_invalidation_pdbs.clear_len();
@@ -4194,6 +4193,7 @@ impl LiveEngine {
             for _ in 0..3 {
                 if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
                     self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
+                    self.release_empty_pte_restore_capacity();
                     break;
                 }
             }
@@ -8530,6 +8530,11 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn has_removed_pci(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| engine.gpu_id == gpu_id && !engine.removing_pci.is_null())
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retire_removed_pci(
         &mut self,
@@ -10712,6 +10717,38 @@ mod tests {
             ]);
             assert_eq!(m.read64(0x4_0018) as u32 & 0xfff, RM_CHID);
         });
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn map_preflight_keeps_rollback_journal_reserved_after_detach_confirmation() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x2000_0000;
+        let old_va = va + 0x20_0000;
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x40_0000, 0x1000, 0), status::OK);
+        assert_eq!(eng.map_vram_in_pdb(pdb, old_va, 0x50_0000, 0x1000, 0), status::OK);
+        let (slot, leaf) = eng.walk_v2_pte4k_with_slot_checked(pdb, old_va).unwrap().unwrap();
+        eng.pramin_write64_checked(slot, 0).unwrap();
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.record_unresolved_pt_detach(pdb, 0, slot, leaf, 0x1000, true, true, false);
+
+        assert!(eng.failed_pte_restores.reserve_one());
+        let reserved = eng.failed_pte_restores.cap();
+        let mut created = AutoKernelVec::new();
+        assert_eq!(eng.prepare_v2_tables_tracked(pdb, va, 1, &mut created.0), Ok(()));
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&leaf));
+        assert_eq!(eng.failed_pte_restores.cap(), reserved);
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x60_0000, 0x1000, 0), status::OK);
+        assert_eq!(eng.failed_pte_restores.cap(), 0);
         eng.clear_and_free();
     }
 

@@ -1196,8 +1196,9 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
     return nv_rs_pci_quiesce_dma_context(p, true);
 }
 
-void nv_rs_pci_track_removed_dma(struct nv_rs_pci *p)
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
 {
+    kref_get(&p->refs);
     mutex_lock(&p->access);
     nv_rs_pci_track_retained_dma_locked(p);
     mutex_unlock(&p->access);

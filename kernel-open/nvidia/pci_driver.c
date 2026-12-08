@@ -1243,6 +1243,7 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
+        nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
@@ -1254,6 +1255,7 @@ int nv_rs_pci_driver_register(void)
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     nv_rs_acpi_power_exit();
@@ -1264,7 +1266,7 @@ void nv_rs_pci_driver_unregister(void)
      * pin THIS_MODULE so rmmod returns -EBUSY until the same die rebinds with
      * verified restoration or completes a verified cold reset (a permanently
      * removed die keeps the pin until host reboot). Base-only removal may still
-     * queue cleanup during exit; the owner queue waits for every pending
-     * timer/worker owner. */
+     * queue cleanup during exit; a final failed DMA drain leaves its PCI
+     * reference and backing pinned independently of the GPU owner. */
     nv_rs_gpu_owner_queue_destroy();
 }

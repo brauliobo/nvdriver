@@ -233,6 +233,30 @@ int main(void){
  nv_rs_pci_put(lease);
  clean(&p);
 
+ /* LiveEngine keeps its own reference when the GPU owner releases its base
+  * at unload. Neither a failed final read nor owner release drops BAR0. */
+ for (unsigned int recover = 0; recover < 2; recover++) {
+     p=initial();p.pcie=true;p.command_read_error=-EIO;
+     CHECK(!nv_rs_pci_open(&p,&lease));
+     nv_rs_pci_retain_removed_dma(lease);
+     nv_rs_pci_mark_removed(lease);
+     p.driver=NULL;
+     CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
+     nv_rs_pci_put(lease);
+     CHECK(p.region==1&&p.references==2&&p.mappings==1&&fixture_pci_module_refs==0);
+     if (recover) {
+         p.command_read_error=0;
+         CHECK(!nv_rs_pci_drain_removed_dma(lease));
+     } else {
+         CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
+         CHECK(p.region==1&&p.mappings==1);
+         p.disconnected=true;
+         CHECK(!nv_rs_pci_drain_removed_dma(lease));
+     }
+     nv_rs_pci_put(lease);
+     clean(&p);
+ }
+
  /* A permanent config error must keep the pin and mappings until disconnect. */
  p=initial();p.pcie=true;p.command_read_error=-EIO;
  CHECK(!nv_rs_pci_open(&p,&lease));

@@ -2447,16 +2447,16 @@ pub(crate) fn set_page_directory(
     vas: u32,
     root: u64,
     sysmem: bool,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 0x20];
-    let e = |_| EINVAL;
+    let e = |_| (EINVAL, false);
     fw::wr64(&mut p, 0, root).map_err(e)?;
     fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;
     fw::wr32(&mut p, 0x1c, u32::MAX).map_err(e)?;
-    g.rm_control(client, device, 0x0080_1813, &mut p)
+    g.rm_control_staged(client, device, 0x0080_1813, &mut p)
 }
 
 /// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (0x00801814: hVASpace, subDeviceId).
@@ -2466,11 +2466,11 @@ pub(crate) fn unset_page_directory(
     client: u32,
     device: u32,
     vas: u32,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 8];
-    fw::wr32(&mut p, 0, vas).map_err(|_| EINVAL)?;
-    fw::wr32(&mut p, 4, 1).map_err(|_| EINVAL)?;
-    g.rm_control(client, device, 0x0080_1814, &mut p)
+    fw::wr32(&mut p, 0, vas).map_err(|_| (EINVAL, false))?;
+    fw::wr32(&mut p, 4, 1).map_err(|_| (EINVAL, false))?;
+    g.rm_control_staged(client, device, 0x0080_1814, &mut p)
 }
 
 /// `NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO` for the CPU clocks, as NVIDIA's kernel side

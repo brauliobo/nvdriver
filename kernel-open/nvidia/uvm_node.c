@@ -394,7 +394,7 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+static void nv_rs_uvm_retire_gpu_dev_dma(struct device *dev, bool drained)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
     u32 dead_head;
@@ -412,10 +412,22 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!found)
             break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+        if (drained) {
+            dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(rec.page);
+            put_device(rec.dev);
+        }
     }
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    nv_rs_uvm_retire_gpu_dev_dma(dev, true);
+}
+
+void nv_rs_uvm_abandon_gpu_dev(struct device *dev)
+{
+    nv_rs_uvm_retire_gpu_dev_dma(dev, false);
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)

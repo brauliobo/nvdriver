@@ -2363,7 +2363,7 @@ impl DerefMut for NativeDma {
     }
 }
 
-fn retry_dma_leases(gpu_id: u32) -> bool {
+fn retry_dma_leases(gpu_id: u32, _stopping: bool) -> bool {
     let mut drained = true;
     for slot in &NATIVE_DMA_RETIREMENTS {
         drained &= slot.retry(gpu_id, |dma| dma.abandon_pci().is_ok());
@@ -2371,16 +2371,16 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     {
         drained &= crate::ga10x::retry_retained_dma(gpu_id);
-        drained &= crate::rmapi_node::retire_removed_pci_engine(gpu_id);
+        drained &= crate::rmapi_node::retire_removed_pci_engine(gpu_id, _stopping);
     }
     drained
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
+pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32, stopping: bool) -> bool {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
-    retry_dma_leases(gpu_id)
+    retry_dma_leases(gpu_id, stopping)
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
@@ -2912,7 +2912,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
-    nv_rs_gpu_pm_retry_dma_leases(gpu_id);
+    nv_rs_gpu_pm_retry_dma_leases(gpu_id, false);
     if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
         0
     } else {
@@ -2939,7 +2939,7 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     let ga10x_err = 0i32;
     let native_ok = teardown_gsp_rm(gpu_id);
     if removing {
-        retry_dma_leases(gpu_id);
+        retry_dma_leases(gpu_id, false);
     }
     if ga10x_err != 0 {
         ga10x_err

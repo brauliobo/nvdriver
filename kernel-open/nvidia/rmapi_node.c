@@ -232,14 +232,19 @@ static void nv_rs_uvm_backing_reclaim_workfn(struct work_struct *work)
     nv_rs_uvm_reclaim_backings();
 }
 
-static DECLARE_WORK(nv_rs_uvm_backing_reclaim_work, nv_rs_uvm_backing_reclaim_workfn);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_backing_reclaim_work, nv_rs_uvm_backing_reclaim_workfn);
+static DEFINE_SPINLOCK(nv_rs_uvm_backing_reclaim_lock);
 static bool nv_rs_uvm_backing_reclaim_stopping;
 
-void nv_rs_uvm_queue_backing_reclaim(void);
-void nv_rs_uvm_queue_backing_reclaim(void)
+void nv_rs_uvm_queue_backing_reclaim(bool retry);
+void nv_rs_uvm_queue_backing_reclaim(bool retry)
 {
-    if (!READ_ONCE(nv_rs_uvm_backing_reclaim_stopping))
-        schedule_work(&nv_rs_uvm_backing_reclaim_work);
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_uvm_backing_reclaim_lock, flags);
+    if (!nv_rs_uvm_backing_reclaim_stopping)
+        schedule_delayed_work(&nv_rs_uvm_backing_reclaim_work, retry ? msecs_to_jiffies(100) : 0);
+    spin_unlock_irqrestore(&nv_rs_uvm_backing_reclaim_lock, flags);
 }
 #endif
 
@@ -3837,22 +3842,26 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
 }
 
-void nv_rs_rmapi_os_abandon_pages(u64 token)
+static void nv_rs_rmapi_abandon_pages_locked(u64 token)
 {
-    void *alloc;
+    void *alloc = nv_rs_alloc_reg_abandon(token);
     u64 maps = 0;
 
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_alloc_reg_abandon(token);
     /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
      * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
      * buffers while the GPU may still write through them. */
     while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
         maps++;
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (alloc)
         pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
                 token, maps);
+}
+
+void nv_rs_rmapi_os_abandon_pages(u64 token)
+{
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_abandon_pages_locked(token);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 void nv_rs_rmapi_os_release_retained(u64 token)
@@ -9547,6 +9556,21 @@ void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
     nv_rs_uvm_unmap_gpu_dev(dev);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_abandon_pci_dma(struct nv_rs_pci *pci)
+{
+    struct device *dev = nv_rs_pci_device(pci);
+    struct nv_rs_rmapi_dma_map *map;
+
+    dev_warn(dev, "PCI DMA drain unconfirmed at unload, retaining mappings and backing until reboot\n");
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    while ((map = nv_rs_dma_reg_pop_for_dev(dev)) != NULL)
+        nv_rs_rmapi_abandon_pages_locked(map->alloc_token);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_uvm_abandon_gpu_dev(dev);
+}
+#endif
+
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
 {
     nv_rs_rmapi_node_gpu_remove_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
@@ -9911,6 +9935,18 @@ bool nv_rs_rmapi_owns_standard_nodes(void)
            (nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered);
 }
 
+void nv_rs_rmapi_stop_backing_reclaim(void)
+{
+#ifndef NV_RS_PCI_TEST_EDU
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_uvm_backing_reclaim_lock, flags);
+    nv_rs_uvm_backing_reclaim_stopping = true;
+    spin_unlock_irqrestore(&nv_rs_uvm_backing_reclaim_lock, flags);
+    cancel_delayed_work_sync(&nv_rs_uvm_backing_reclaim_work);
+#endif
+}
+
 void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
@@ -9920,8 +9956,10 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
-    WRITE_ONCE(nv_rs_uvm_backing_reclaim_stopping, true);
-    cancel_work_sync(&nv_rs_uvm_backing_reclaim_work);
+#endif
+    nv_rs_rmapi_stop_backing_reclaim();
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_uvm_reclaim_backings();
 #endif
     {
         unsigned long flags;
