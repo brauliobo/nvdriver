@@ -2529,6 +2529,7 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .by_gpu_mut(gpu_id)?
             .uvm_create_vas()
@@ -2549,8 +2550,9 @@ pub(crate) unsafe fn uvm_hw_map_range(
     phys_base: u64,
     bytes: u64,
     is_video: bool,
-) -> Option<()> {
+) -> Option<Result<(), nv_rs_abi::NvStatus>> {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .by_gpu_mut(gpu_id)?
             .uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
@@ -2566,8 +2568,38 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _phys_base: u64,
     _bytes: u64,
     _is_video: bool,
-) -> Option<()> {
+) -> Option<Result<(), nv_rs_abi::NvStatus>> {
     None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_unmap_range(
+    gpu_id: u32,
+    pde3: u64,
+    pde0: u64,
+    va_base: u64,
+    bytes: u64,
+    extra_tlb_pde3: u64,
+) -> nv_rs_abi::NvStatus {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_unmap_range(pde3, pde0, va_base, bytes, extra_tlb_pde3),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_unmap_range(
+    _gpu_id: u32,
+    _pde3: u64,
+    _pde0: u64,
+    _va_base: u64,
+    _bytes: u64,
+    _extra_tlb_pde3: u64,
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2579,6 +2611,7 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     page_phys: &[u64],
 ) -> Option<()> {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .by_gpu_mut(gpu_id)?
             .uvm_map_pages(pde3, pde0, va_base, page_phys)
@@ -2606,6 +2639,7 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     userd_phys: u64,
 ) -> Option<u64> {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .by_gpu_mut(gpu_id)?
             .uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
@@ -2862,6 +2896,7 @@ pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             eng.uvm_map_global_ctx_in_pde3(pde3);
         }

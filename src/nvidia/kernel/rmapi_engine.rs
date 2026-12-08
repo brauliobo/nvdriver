@@ -1217,23 +1217,31 @@ impl LiveEngine {
     }
 
     fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
+        self.pramin_write_pair_checked((phys, val as u32), (phys + 4, (val >> 32) as u32))
+    }
+
+    fn pramin_write_pair_checked(
+        &self,
+        first: (u64, u32),
+        second: (u64, u32),
+    ) -> Result<(), (NvStatus, bool)> {
         let saved = self
             .pci_read32_checked(PRAMIN_WIN_REG)
             .map_err(|st| (st, false))?;
         if saved == u32::MAX {
             return Err((status::INVALID_STATE, false));
         }
-        let win_lo = (phys >> 16) as u32;
-        let win_hi = ((phys + 4) >> 16) as u32;
+        let win_first  = (first.0 >> 16) as u32;
+        let win_second = (second.0 >> 16) as u32;
         let mut may_have_stored = false;
         let res = (|| {
-            self.pci_write32_checked(PRAMIN_WIN_REG, win_lo)?;
+            self.pci_write32_checked(PRAMIN_WIN_REG, win_first)?;
             may_have_stored = true;
-            self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), val as u32)?;
-            if win_hi != win_lo {
-                self.pci_write32_checked(PRAMIN_WIN_REG, win_hi)?;
+            self.pci_write32_checked(PRAMIN_BASE + (first.0 & 0xffff), first.1)?;
+            if win_second != win_first {
+                self.pci_write32_checked(PRAMIN_WIN_REG, win_second)?;
             }
-            self.pci_write32_checked(PRAMIN_BASE + ((phys + 4) & 0xffff), (val >> 32) as u32)
+            self.pci_write32_checked(PRAMIN_BASE + (second.0 & 0xffff), second.1)
         })();
         let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
         if let Err(st) = res {
@@ -1419,6 +1427,7 @@ impl LiveEngine {
 
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
+    /// An attempted map retains ownership of its range even when it returns an error.
     #[inline(never)]
     pub fn uvm_map_range(
         &mut self,
@@ -1428,18 +1437,55 @@ impl LiveEngine {
         phys_base: u64,
         bytes: u64,
         is_video: bool,
-    ) -> Option<()> {
+    ) -> Option<Result<(), NvStatus>> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || bytes == 0 {
             return None;
         }
+        let total_pages = Self::uvm_range_page_count(va_base, bytes).ok()?;
+        Some(self.uvm_map_range_checked(pde3, pde0, va_base, phys_base, total_pages, is_video))
+    }
+
+    fn uvm_range_page_count(va_base: u64, bytes: u64) -> Result<u64, NvStatus> {
+        let pages = bytes.div_ceil(0x1000);
+        if va_base & 0xfff != 0 || pages.checked_mul(0x1000).and_then(|span| va_base.checked_add(span)).is_none() {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        Ok(pages)
+    }
+
+    fn uvm_read_pde_checked(&self, addr: u64) -> Result<u64, NvStatus> {
+        let entry = self.pramin_read64_checked(addr)?;
+        if Self::mmu_entry_half_all_ones(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(entry)
+    }
+
+    fn uvm_v2_small_pt_checked(&self, pde_addr: u64) -> Result<u64, NvStatus> {
+        let pde = self.uvm_read_pde_checked(pde_addr)?;
+        match pde as u32 {
+            0 => Ok(0),
+            lo if (lo & 0x7) == 2 && pde >> 8 != 0 => Ok((pde >> 8) << 12),
+            _ => Err(status::INVALID_STATE),
+        }
+    }
+
+    #[inline(never)]
+    fn uvm_map_range_checked(
+        &mut self,
+        pde3: u64,
+        pde0: u64,
+        va_base: u64,
+        phys_base: u64,
+        total_pages: u64,
+        is_video: bool,
+    ) -> Result<(), NvStatus> {
         if self.arch_mode.is_maxwell() {
-            let total_pages = bytes.div_ceil(0x1000);
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16).ok()?;
+                let walk = mmu_v1::walk_va(va, 16)?;
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
-                let raw_pde = u64::from(self.pramin_read32(pde_addr))
-                    | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                let raw_pde = self.uvm_read_pde_checked(pde_addr)?;
                 let dec = mmu_v1::decode_pde_multi(raw_pde);
                 let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
                     && dec.addr_small != 0
@@ -1447,13 +1493,14 @@ impl LiveEngine {
                     dec.addr_small
                 } else {
                     // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
-                    self.pramin_zero(pt, 0x2_0000);
+                    let pt = self.alloc_vram(0x2_0000, 0x1000).ok_or(status::NO_MEMORY)?;
+                    self.pramin_zero_checked(pt, 0x2_0000)?;
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
                     next.addr_small = pt;
                     next.vol_small = false;
-                    self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+                    self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next))
+                        .map_err(|(st, _)| st)?;
                     pt
                 };
                 let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
@@ -1475,17 +1522,14 @@ impl LiveEngine {
                     read_disable: false,
                     write_disable: false,
                 });
-                self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
+                self.pramin_write64_checked(pt_small + u64::from(walk.small_pte_index) * 8, pte)
+                    .map_err(|(st, _)| st)?;
             }
-            self.flush_bus();
-            if !self.flush_tlb(pde3) {
-                return None;
-            }
-            return Some(());
+            self.flush_bus_checked()?;
+            return self.flush_tlb_checked(pde3);
         }
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
         let pte_flags: u64 = if is_video { 0x01 } else { 0x0d };
-        let total_pages = bytes.div_ceil(0x1000);
         let mut mapped = 0u64;
         while mapped < total_pages {
             let va = va_base + mapped * 0x1000;
@@ -1493,45 +1537,75 @@ impl LiveEngine {
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(total_pages - mapped);
             let pde0_entry_addr = pde0 + slot * 16 + 8;
-            let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-            let pte4k = if (existing & 0x3) == 2 {
-                (existing >> 8) << 12
-            } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
-                self.pramin_zero(page, 0x1000);
-                self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
-                page
-            };
+            let mut pte4k = self.uvm_v2_small_pt_checked(pde0_entry_addr)?;
+            if pte4k == 0 {
+                pte4k = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+                self.pramin_zero_checked(pte4k, 0x1000)?;
+                let pde = ((pte4k >> 12) << 8) | 2;
+                self.pramin_write_pair_checked(
+                    (pde0_entry_addr + 4, (pde >> 32) as u32),
+                    (pde0_entry_addr, pde as u32),
+                ).map_err(|(st, _)| st)?;
+            }
             for i in 0..chunk {
                 let phys = phys_base + (mapped + i) * 0x1000;
-                self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags);
+                self.pramin_write64_checked(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags)
+                    .map_err(|(st, _)| st)?;
             }
             mapped += chunk;
         }
-        self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
-            let mut cleared = 0u64;
-            while cleared < total_pages {
+        self.flush_bus_checked()?;
+        self.flush_tlb_checked(pde3)
+    }
+
+    #[inline(never)]
+    pub fn uvm_unmap_range(
+        &mut self,
+        pde3: u64,
+        pde0: u64,
+        va_base: u64,
+        bytes: u64,
+        extra_tlb_pde3: u64,
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || bytes == 0 {
+            return status::INVALID_STATE;
+        }
+        let ret = (|| {
+            let pages = Self::uvm_range_page_count(va_base, bytes)?;
+            let mut cleared = 0;
+            while cleared < pages {
                 let va = va_base + cleared * 0x1000;
-                let slot = (va >> 21) & 0xff;
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(total_pages - cleared);
-                let pde0_entry_addr = pde0 + slot * 16 + 8;
-                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-                if (existing & 0x3) == 2 {
-                    let pte4k = (existing >> 8) << 12;
-                    for i in 0..chunk {
-                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                let (table, first, entries) = if self.arch_mode.is_maxwell() {
+                    let walk = mmu_v1::walk_va(va, 16)?;
+                    let pde = self.uvm_read_pde_checked(pde3 + u64::from(walk.pde_index) * 8)?;
+                    let pde = mmu_v1::decode_pde_multi(pde);
+                    let table = match pde.aperture_small {
+                        mmu_v1::PdeAperture::Invalid => 0,
+                        mmu_v1::PdeAperture::VideoMemory if pde.addr_small != 0 => pde.addr_small,
+                        _ => return Err(status::INVALID_STATE),
+                    };
+                    (table, u64::from(walk.small_pte_index), 0x4000)
+                } else {
+                    let slot = (va >> 21) & 0xff;
+                    let table = self.uvm_v2_small_pt_checked(pde0 + slot * 16 + 8)?;
+                    (table, (va >> 12) & 0x1ff, 512)
+                };
+                let count = (entries - first).min(pages - cleared);
+                if table != 0 {
+                    for i in first..first + count {
+                        self.pramin_write64_checked(table + i * 8, 0).map_err(|(st, _)| st)?;
                     }
                 }
-                cleared += chunk;
+                cleared += count;
             }
-            return None;
-        }
-        Some(())
+            self.flush_bus_checked()?;
+            self.flush_tlb_checked(pde3)?;
+            if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
+                self.flush_tlb_checked(extra_tlb_pde3)?;
+            }
+            Ok(())
+        })();
+        ret.map_or_else(|st| st, |()| status::OK)
     }
 
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
@@ -10930,6 +11004,45 @@ mod tests {
     }
 
     #[test]
+    fn maxwell_uvm_unmap_retries_failed_pte_clear_across_pde_boundary() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.mmu_ctrl_val = 0);
+        let mut eng = LiveEngine::new();
+        eng.active      = true;
+        eng.pci         = mock.pci();
+        eng.arch_mode   = EngineArchMode::Maxwell(ChipId::Gm204);
+        eng.vram_floor  = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+        let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+        let va = (1 << 26) - 0x1000;
+        assert_eq!(eng.uvm_map_range(pde3, pde0, va, 0x8000, 0x3000, false), Some(Ok(())));
+        let (last, first, adjacent) = mock.with(|m| {
+            let last = mmu_v1::decode_pde_multi(m.read64(pde3)).addr_small + 0x3fff * 8;
+            let first = mmu_v1::decode_pde_multi(m.read64(pde3 + 8)).addr_small;
+            let adjacent = m.read64(first + 8);
+            assert_ne!(m.read64(last), 0);
+            assert_ne!(m.read64(first), 0);
+            assert_ne!(adjacent, 0);
+            m.fail_write_phys = Some(first);
+            m.tlb_commands.clear();
+            (last, first, adjacent)
+        });
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x2000, pde3), status::INVALID_STATE);
+        mock.with(|m| {
+            assert_eq!(m.read64(last), 0);
+            assert_ne!(m.read64(first), 0);
+            assert!(m.tlb_commands.is_empty());
+            m.fail_write_phys = None;
+        });
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x2000, pde3), status::OK);
+        mock.with(|m| {
+            assert_eq!((m.read64(last), m.read64(first)), (0, 0));
+            assert_eq!(m.read64(first + 8), adjacent);
+            assert_eq!(m.tlb_commands.len(), 1);
+        });
+    }
+
+    #[test]
     fn uses_mmu_v2_and_unconfirmed_map_tracking_match_arch() {
         let mut eng = LiveEngine::new();
         assert!(eng.uses_mmu_v2());
@@ -15299,6 +15412,170 @@ mod tests {
         mock.with(|m| m.fail_runlist_write = None);
         assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
         assert_eq!(live_channels(), [0, 0]);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_channel_ffi_retires_gpfifo_mapping_before_releasing_channel() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_channel_destroy,
+            nv_rs_uvm_iface_filter_live_channels, nv_rs_uvm_iface_set_page_directory,
+            nv_rs_uvm_iface_tsg_destroy, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        for fail_invalidation in [false, true] {
+            let mock = MockPraminGuard::install();
+            let fixture = UvmFfiFixture::new();
+            let (pde3, pde0, current_pde3) = unsafe {
+                let eng = &mut (*fixture.pool).engines[0];
+                let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+                eng.active = true;
+                eng.gpu_id = UvmFfiFixture::GPU_ID;
+                eng.pci = mock.pci();
+                eng.arch_mode = EngineArchMode::VoltaGv100;
+                eng.vram_floor = floor;
+                eng.vram_cursor = cursor;
+                eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+                let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+                let current_pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+                (pde3, pde0, current_pde3)
+            };
+            let vas = UvmFfiFixture::create_vas(pde3, pde0);
+            let tsg = unsafe {
+                test_iface_registry()
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                    .unwrap()
+            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+            let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+            assert_eq!(
+                unsafe {
+                    nv_rs_uvm_iface_channel_allocate(
+                        tsg, &params, 0x4000, 0x8000, 0x2000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
+                    )
+                },
+                status::OK.0
+            );
+            assert_eq!((runlist, chid), (0, 64));
+
+            let pte4k = mock.with(|m| {
+                let pte4k = (m.read64(pde0 + 8) >> 8) << 12;
+                assert_eq!(m.read64(pte4k), 0x80d);
+                assert_eq!(m.read64(pte4k + 8), 0x90d);
+                pte4k
+            });
+            let mut dma = 0;
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_set_page_directory(vas, current_pde3, 4, true, 0, &mut dma) },
+                status::OK.0
+            );
+            assert_eq!(dma, current_pde3);
+            let live = || {
+                let mut live = u8::MAX;
+                assert_eq!(
+                    unsafe { nv_rs_uvm_iface_filter_live_channels(&channel, 1, &mut live) },
+                    status::OK.0
+                );
+                live
+            };
+            assert_eq!(live(), 1);
+
+            let mapped_cmd = ((pde3 >> 8) as u32 | 2, 0, 0x8000_00c3);
+            let active_cmd = ((current_pde3 >> 8) as u32 | 2, 0, 0x8000_00c3);
+            mock.with(|m| m.tlb_commands.clear());
+            if fail_invalidation {
+                mock.with(|m| m.fail_tlb_after = Some(m.tlb_flushes + 1));
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_STATE.0);
+                assert_eq!(live(), 1);
+                assert_eq!(unsafe { test_iface_registry().channel_hw_info(channel) }, None);
+                let runlist_writes = mock.with(|m| {
+                    assert_eq!(m.tlb_commands, [mapped_cmd, active_cmd]);
+                    assert_eq!((m.read64(pte4k), m.read64(pte4k + 8)), (0, 0));
+                    m.tlb_commands.clear();
+                    m.runlist_writes.len()
+                });
+                unsafe { (*fixture.pool).engines[0].active = false };
+                assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::INVALID_STATE.0);
+                assert_eq!(live(), 1);
+                unsafe { (*fixture.pool).engines[0].active = true };
+                mock.with(|m| m.fail_tlb_after = None);
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
+                assert_eq!(mock.with(|m| m.runlist_writes.len()), runlist_writes);
+            } else {
+                assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::OK.0);
+            }
+            mock.with(|m| {
+                assert_eq!((m.read64(pte4k), m.read64(pte4k + 8)), (0, 0));
+                assert_eq!(m.tlb_commands, [mapped_cmd, active_cmd]);
+            });
+            assert_eq!(live(), 0);
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_channel_ffi_retains_failed_allocation_mapping_until_invalidation_succeeds() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_tsg_destroy, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        for fail_bind in [false, true] {
+            let mock = MockPraminGuard::install();
+            let fixture = UvmFfiFixture::new();
+            let (pde3, pde0) = unsafe {
+                let eng = &mut (*fixture.pool).engines[0];
+                eng.active      = true;
+                eng.gpu_id      = UvmFfiFixture::GPU_ID;
+                eng.pci         = mock.pci();
+                eng.arch_mode   = EngineArchMode::VoltaGv100;
+                eng.vram_floor  = 0x1000_0000;
+                eng.vram_cursor = 0x1200_0000;
+                let roots = eng.uvm_create_vas().unwrap();
+                if fail_bind {
+                    eng.vram_floor = eng.vram_cursor - 0x1000;
+                }
+                roots
+            };
+            mock.with(|m| m.fail_tlb_after = Some(m.tlb_flushes + usize::from(fail_bind)));
+            let vas = UvmFfiFixture::create_vas(pde3, pde0);
+            let tsg = unsafe {
+                test_iface_registry()
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                    .unwrap()
+            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+            let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+            assert_eq!(
+                unsafe {
+                    nv_rs_uvm_iface_channel_allocate(
+                        tsg, &params, 0x4000, 0x8000, 0x2000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
+                    )
+                },
+                status::OK.0
+            );
+
+            let reg = unsafe { test_iface_registry() };
+            assert_eq!(reg.channel_hw_info(channel), None);
+            assert_eq!(
+                reg.channel_gpfifo_mapping(channel),
+                Some((UvmFfiFixture::GPU_ID, pde3, pde3, pde0, 0x1_0000_0000, 0x2000))
+            );
+            assert_eq!(reg.channel_destroy(channel), NvStatus::STATE_IN_USE);
+            assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_STATE.0);
+            assert!(unsafe { test_iface_registry() }.has_channel(channel));
+            mock.with(|m| {
+                let pte4k = (m.read64(pde0 + 8) >> 8) << 12;
+                assert_eq!((m.read64(pte4k), m.read64(pte4k + 8)), (0, 0));
+                assert!(m.runlist_writes.is_empty());
+                m.fail_tlb_after = None;
+            });
+            assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
+            assert!(!unsafe { test_iface_registry() }.has_channel(channel));
+        }
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

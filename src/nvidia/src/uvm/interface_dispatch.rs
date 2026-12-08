@@ -297,6 +297,16 @@ struct ChannelSlot {
     hw_chid: u16,
     hw_inst_phys: u64,
     hw_userd_phys: u64,
+    hw_gpfifo_pde3: u64,
+    hw_gpfifo_pde0: u64,
+    hw_gpfifo_va: u64,
+    hw_gpfifo_bytes: u64,
+}
+
+impl ChannelSlot {
+    fn has_hw_resources(&self) -> bool {
+        self.hw_inst_phys != 0 || self.hw_gpfifo_bytes != 0
+    }
 }
 
 #[allow(dead_code)]
@@ -932,7 +942,7 @@ impl UvmInterfaceRegistry {
             if let Some(t) = *tsg {
                 if t.va_space_handle == va_space {
                     for ch in self.channels.iter_mut() {
-                        if ch.is_some_and(|c| c.tsg_handle == t.handle && c.hw_inst_phys == 0) {
+                        if ch.is_some_and(|c| c.tsg_handle == t.handle && !c.has_hw_resources()) {
                             *ch = None;
                         }
                     }
@@ -1124,7 +1134,7 @@ impl UvmInterfaceRegistry {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         for ch in self.channels.iter_mut() {
-            if ch.is_some_and(|c| c.tsg_handle == tsg && c.hw_inst_phys == 0) {
+            if ch.is_some_and(|c| c.tsg_handle == tsg && !c.has_hw_resources()) {
                 *ch = None;
             }
         }
@@ -1154,6 +1164,10 @@ impl UvmInterfaceRegistry {
                     hw_chid: 0,
                     hw_inst_phys: 0,
                     hw_userd_phys: 0,
+                    hw_gpfifo_pde3: 0,
+                    hw_gpfifo_pde0: 0,
+                    hw_gpfifo_va: 0,
+                    hw_gpfifo_bytes: 0,
                 });
                 return Ok(handle);
             }
@@ -1168,7 +1182,10 @@ impl UvmInterfaceRegistry {
     /// `nvUvmInterfaceChannelDestroy` (`nv_uvm_interface.c:611-617`).
     pub fn channel_destroy(&mut self, channel: u64) -> NvStatus {
         for slot in self.channels.iter_mut() {
-            if slot.is_some_and(|c| c.handle == channel) {
+            if let Some(c) = slot.filter(|c| c.handle == channel) {
+                if c.hw_gpfifo_bytes != 0 {
+                    return NvStatus::STATE_IN_USE;
+                }
                 *slot = None;
                 return NvStatus::OK;
             }
@@ -2072,6 +2089,81 @@ impl UvmInterfaceRegistry {
             }
         }
         None
+    }
+
+    pub fn channel_set_gpfifo_mapping(
+        &mut self,
+        channel: u64,
+        gpu_id: u32,
+        pde3: u64,
+        pde0: u64,
+        va_base: u64,
+        bytes: u64,
+    ) {
+        if let Some(c) = self
+            .channels
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == channel)
+        {
+            c.hw_gpu_id = gpu_id;
+            c.hw_gpfifo_pde3 = pde3;
+            c.hw_gpfifo_pde0 = pde0;
+            c.hw_gpfifo_va = va_base;
+            c.hw_gpfifo_bytes = bytes;
+        }
+    }
+
+    pub fn channel_clear_hw_bind(&mut self, channel: u64) {
+        if let Some(c) = self
+            .channels
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == channel)
+        {
+            c.hw_inst_phys = 0;
+            c.hw_userd_phys = 0;
+            c.hw_runlist = 0;
+            c.hw_tsg_id = 0;
+            c.hw_chid = 0;
+        }
+    }
+
+    pub fn channel_gpfifo_mapping(&self, channel: u64) -> Option<(u32, u64, u64, u64, u64, u64)> {
+        let c = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == channel && c.hw_gpfifo_bytes != 0)?;
+        let active_pde3 = self
+            .tsgs
+            .iter()
+            .flatten()
+            .find(|t| t.handle == c.tsg_handle)
+            .and_then(|t| self.address_space_slot(t.va_space_handle))
+            .map_or(0, AddressSpaceSlot::active_vidmem_pde3);
+        Some((
+            c.hw_gpu_id,
+            c.hw_gpfifo_pde3,
+            active_pde3,
+            c.hw_gpfifo_pde0,
+            c.hw_gpfifo_va,
+            c.hw_gpfifo_bytes,
+        ))
+    }
+
+    pub fn channel_clear_gpfifo_mapping(&mut self, channel: u64) {
+        if let Some(c) = self
+            .channels
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == channel)
+        {
+            c.hw_gpfifo_pde3 = 0;
+            c.hw_gpfifo_pde0 = 0;
+            c.hw_gpfifo_va = 0;
+            c.hw_gpfifo_bytes = 0;
+        }
     }
 
     /// Returns the deterministic `hw_chid` (`64 + slot_idx`) for a channel handle.
