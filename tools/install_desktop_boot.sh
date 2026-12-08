@@ -71,15 +71,29 @@ for tok in \$(cat /proc/cmdline); do
     esac
 done
 
-if [ -z "\$STAGE" ]; then
-    exit 0
-fi
+case "\$STAGE" in
+    "") exit 0 ;;
+    stage1|stage2) ;;
+    *) echo "nvidia-rs-boot: unknown stage '\$STAGE'" >&2; exit 1 ;;
+esac
 
 KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"
 STOCK_DIR="/lib/modules/\${KVER}/kernel/nvidia-580-open"
 PCI_BDF="${PCI_BDF}"
-DRIVER_VER="\$(modinfo -F version "\${STOCK_DIR}/nvidia-modeset.ko" 2>/dev/null || echo 580.178.04)"
+stock_module() {
+    local base="\${STOCK_DIR}/\$1.ko" path
+    for path in "\$base"{,.zst,.xz,.gz}; do
+        if [ -f "\$path" ]; then
+            printf '%s\n' "\$path"
+            return
+        fi
+    done
+    # Keep the canonical path in diagnostics if no form is installed.
+    printf '%s\n' "\$base"
+}
+STOCK_MODESET="\$(stock_module nvidia-modeset)"
+DRIVER_VER="\$(modinfo -F version "\$STOCK_MODESET" 2>/dev/null || echo 580.178.04)"
 
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
@@ -149,13 +163,13 @@ fi
 
 if [ "\$STAGE" = "stage1" ]; then
     insmod "\${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-    insmod "\${STOCK_DIR}/nvidia-modeset.ko"
+    insmod "\$STOCK_MODESET"
     if [ ! -e /dev/nvidia-modeset ]; then
         mknod -m 0666 /dev/nvidia-modeset c 195 254
     else
         chmod 0666 /dev/nvidia-modeset
     fi
-    insmod "\${STOCK_DIR}/nvidia-drm.ko" modeset=1
+    insmod "\$(stock_module nvidia-drm)" modeset=1
 elif [ "\$STAGE" = "stage2" ]; then
     insmod "\${MOD_DIR}/nvidia_rs_modeset.ko"
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
@@ -211,8 +225,16 @@ if [ "${BOOT_MNT}" = "/boot" ]; then
 else
     BOOT_PREFIX="/boot"
 fi
-BASE_CMDLINE="$(sed -nE '/^GRUB_CMDLINE_LINUX_DEFAULT=/{ s/^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$/\1/; p; q; }' /etc/default/grub)"
-EXTRA_CMDLINE="$(sed -nE '/^GRUB_CMDLINE_LINUX=/{ s/^GRUB_CMDLINE_LINUX="(.*)"$/\1/; p; q; }' /etc/default/grub)"
+# GRUB defaults are shell configuration. Evaluate local overrides in the same
+# order as grub-mkconfig, keeping their assignments inside this subshell.
+KERNEL_CMDLINE="$(
+    set +u
+    . /etc/default/grub >&2
+    for config in /etc/default/grub.d/*.cfg; do
+        if [ -f "$config" ]; then . "$config" >&2; fi
+    done
+    printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
+)"
 
 cat > /etc/grub.d/42_nvidia_rs <<EOF
 #!/bin/sh
@@ -227,7 +249,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 1)' --class ubuntu --class gnu-li
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage1
+	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage1
 	initrd	${BOOT_PREFIX}/initrd.img-${KVER}
 }
 
@@ -240,7 +262,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' --class ubuntu --class gnu-li
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage2
+	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage2
 	initrd	${BOOT_PREFIX}/initrd.img-${KVER}
 }
 EOF

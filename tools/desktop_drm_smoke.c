@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -325,6 +326,7 @@ struct smoke_result {
 	uint32_t count_encoders;
 	uint32_t count_modes;
 	uint32_t first_crtc_id;
+	uint32_t crtc_mask;
 	uint32_t first_connector_id;
 	struct drm_mode_modeinfo first_mode;
 	uint32_t dpy_id;
@@ -424,91 +426,128 @@ static int check_client_caps(int fd)
 	return 1;
 }
 
-static int check_resources_and_connector(int fd, struct smoke_result *r)
+static int pick_encoder_crtc(int fd, uint32_t encoder_id, const uint32_t *crtcs,
+			     uint32_t ncrtcs, struct smoke_result *r)
 {
-	struct drm_mode_card_res res;
-	uint32_t fb_ids[32];
-	uint32_t crtc_ids[32];
-	uint32_t conn_ids[32];
-	uint32_t enc_ids[32];
-	struct drm_mode_get_connector conn;
-	struct drm_mode_modeinfo modes[64];
-	uint32_t conn_props[32];
-	uint64_t conn_prop_vals[32];
-	uint32_t conn_encs[16];
+	struct drm_mode_get_encoder enc = { .encoder_id = encoder_id };
+	uint32_t i, selected = ncrtcs;
 
-	memset(&res, 0, sizeof(res));
+	if (!encoder_id || ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0)
+		return 0;
+	for (i = 0; i < ncrtcs && i < 32; i++) {
+		if (!(enc.possible_crtcs & (1u << i)))
+			continue;
+		if (crtcs[i] == enc.crtc_id) {
+			selected = i;
+			break;
+		}
+		if (selected == ncrtcs)
+			selected = i;
+	}
+	if (selected == ncrtcs)
+		return 0;
+	r->first_crtc_id = crtcs[selected];
+	r->crtc_mask = 1u << selected;
+	return 1;
+}
+
+static int probe_output(int fd, uint32_t id, const uint32_t *crtcs,
+			uint32_t ncrtcs, struct smoke_result *r)
+{
+	struct drm_mode_get_connector conn = { .connector_id = id };
+	struct drm_mode_modeinfo *modes;
+	uint32_t *encoders, i, nmodes, nencoders;
+	int found = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 ||
+	    conn.connection != 1 /* DRM_MODE_CONNECTED */ || !conn.count_modes)
+		return 0;
+	nmodes = conn.count_modes;
+	nencoders = conn.count_encoders;
+	modes = calloc(nmodes, sizeof(*modes));
+	encoders = calloc(nencoders, sizeof(*encoders));
+	if (!modes || (nencoders && !encoders))
+		goto out;
+	conn.count_props = 0;
+	conn.modes_ptr = (uintptr_t)modes;
+	conn.encoders_ptr = (uintptr_t)encoders;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 || conn.connection != 1)
+		goto out;
+	if (conn.count_modes > nmodes || conn.count_encoders > nencoders) {
+		found = -EAGAIN;
+		goto out;
+	}
+	if (!conn.count_modes || !modes[0].hdisplay || !modes[0].vdisplay)
+		goto out;
+	found = pick_encoder_crtc(fd, conn.encoder_id, crtcs, ncrtcs, r);
+	for (i = 0; !found && i < conn.count_encoders; i++) {
+		if (encoders[i] != conn.encoder_id)
+			found = pick_encoder_crtc(fd, encoders[i], crtcs, ncrtcs, r);
+	}
+	if (found) {
+		r->first_connector_id = id;
+		r->first_mode = modes[0];
+		r->count_modes = conn.count_modes;
+		r->connector = 1;
+	}
+out:
+	free(encoders);
+	free(modes);
+	return found;
+}
+
+static int probe_output_routes(int fd, struct smoke_result *r)
+{
+	struct drm_mode_card_res res = { 0 };
+	uint32_t *crtcs, *conns, i;
+	int found = 0;
+
 	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
 		return 0;
-
 	r->count_crtcs = res.count_crtcs;
 	r->count_connectors = res.count_connectors;
 	r->count_encoders = res.count_encoders;
-
-	if (res.count_crtcs < 1 || res.count_connectors < 1 || res.count_encoders < 1)
+	if (!res.count_crtcs || !res.count_connectors || !res.count_encoders)
 		return 0;
-
-	memset(fb_ids, 0, sizeof(fb_ids));
-	memset(crtc_ids, 0, sizeof(crtc_ids));
-	memset(conn_ids, 0, sizeof(conn_ids));
-	memset(enc_ids, 0, sizeof(enc_ids));
-
-	res.fb_id_ptr = (uint64_t)(uintptr_t)fb_ids;
-	res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
-	res.connector_id_ptr = (uint64_t)(uintptr_t)conn_ids;
-	res.encoder_id_ptr = (uint64_t)(uintptr_t)enc_ids;
-	if (res.count_fbs > 32)
-		res.count_fbs = 32;
-	if (res.count_crtcs > 32)
-		res.count_crtcs = 32;
-	if (res.count_connectors > 32)
-		res.count_connectors = 32;
-	if (res.count_encoders > 32)
-		res.count_encoders = 32;
-
-	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
-		return 0;
-	if (crtc_ids[0] == 0 || conn_ids[0] == 0)
-		return 0;
-
-	r->first_crtc_id = crtc_ids[0];
-	r->first_connector_id = conn_ids[0];
+	crtcs = calloc(res.count_crtcs, sizeof(*crtcs));
+	conns = calloc(res.count_connectors, sizeof(*conns));
+	if (!crtcs || !conns)
+		goto out;
+	res.crtc_id_ptr = (uintptr_t)crtcs;
+	res.connector_id_ptr = (uintptr_t)conns;
+	res.count_fbs = res.count_encoders = 0;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 ||
+	    !res.count_crtcs || !res.count_connectors)
+		goto out;
+	if (res.count_crtcs > r->count_crtcs || res.count_connectors > r->count_connectors) {
+		found = -EAGAIN;
+		goto out;
+	}
+	r->count_crtcs = res.count_crtcs;
+	r->count_connectors = res.count_connectors;
+	r->count_encoders = res.count_encoders;
 	r->resources = 1;
+	r->first_crtc_id = crtcs[0];
+	r->first_connector_id = conns[0];
+	for (i = 0; !found && i < res.count_connectors; i++)
+		found = probe_output(fd, conns[i], crtcs, res.count_crtcs, r);
+out:
+	free(conns);
+	free(crtcs);
+	return found;
+}
 
-	/* Probe connector modes. */
-	memset(&conn, 0, sizeof(conn));
-	conn.connector_id = r->first_connector_id;
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
-		return 0;
+static int check_resources_and_connector(int fd, struct smoke_result *r)
+{
+	int attempt;
 
-	r->count_modes = conn.count_modes;
-	if (conn.count_modes < 1)
-		return 0;
+	for (attempt = 0; attempt < 3; attempt++) {
+		int result = probe_output_routes(fd, r);
 
-	memset(modes, 0, sizeof(modes));
-	memset(conn_props, 0, sizeof(conn_props));
-	memset(conn_prop_vals, 0, sizeof(conn_prop_vals));
-	memset(conn_encs, 0, sizeof(conn_encs));
-
-	conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-	conn.props_ptr = (uint64_t)(uintptr_t)conn_props;
-	conn.prop_values_ptr = (uint64_t)(uintptr_t)conn_prop_vals;
-	conn.encoders_ptr = (uint64_t)(uintptr_t)conn_encs;
-	if (conn.count_modes > 64)
-		conn.count_modes = 64;
-	if (conn.count_props > 32)
-		conn.count_props = 32;
-	if (conn.count_encoders > 16)
-		conn.count_encoders = 16;
-
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
-		return 0;
-	if (conn.count_modes < 1 || modes[0].hdisplay == 0 || modes[0].vdisplay == 0)
-		return 0;
-
-	r->first_mode = modes[0];
-	r->connector = 1;
-	return 1;
+		if (result != -EAGAIN)
+			return result;
+	}
+	return 0;
 }
 
 static int check_dumb_fb(int fd)
@@ -1009,103 +1048,128 @@ out:
 	return ok;
 }
 
-static uint32_t find_drm_prop_id(int fd, uint32_t obj_id, uint32_t obj_type,
-				 const char *name)
+static uint32_t drm_object_property(int fd, uint32_t obj_id, uint32_t obj_type,
+				    const char *name, uint64_t *value)
 {
-	struct drm_mode_obj_get_properties props;
-	uint32_t ids[32];
-	uint64_t vals[32];
-	uint32_t i;
+	struct drm_mode_obj_get_properties props = { .obj_id = obj_id, .obj_type = obj_type };
+	uint32_t *ids, capacity, i, found = 0;
+	uint64_t *values;
 
-	memset(&props, 0, sizeof(props));
-	props.obj_id = obj_id;
-	props.obj_type = obj_type;
-	props.props_ptr = (uint64_t)(uintptr_t)ids;
-	props.prop_values_ptr = (uint64_t)(uintptr_t)vals;
-	props.count_props = 32;
-	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 || !props.count_props)
 		return 0;
-	if (props.count_props > 32)
-		props.count_props = 32;
+	capacity = props.count_props;
+	ids = calloc(capacity, sizeof(*ids));
+	values = calloc(capacity, sizeof(*values));
+	if (!ids || !values)
+		goto out;
+	props.props_ptr = (uintptr_t)ids;
+	props.prop_values_ptr = (uintptr_t)values;
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 || props.count_props > capacity)
+		goto out;
 	for (i = 0; i < props.count_props; i++) {
-		struct drm_mode_get_property gp;
+		struct drm_mode_get_property gp = { .prop_id = ids[i] };
 
-		memset(&gp, 0, sizeof(gp));
-		gp.prop_id = ids[i];
-		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 &&
-		    strcmp(gp.name, name) == 0)
-			return ids[i];
-	}
-	return 0;
-}
-
-static uint32_t find_primary_plane_id(int fd)
-{
-	struct drm_mode_get_plane_res pres;
-	uint32_t plane_ids[16];
-	uint32_t i;
-
-	memset(&pres, 0, sizeof(pres));
-	pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
-	pres.count_planes = 16;
-	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0 ||
-	    pres.count_planes == 0)
-		return 0;
-	if (pres.count_planes > 16)
-		pres.count_planes = 16;
-	for (i = 0; i < pres.count_planes; i++) {
-		struct drm_mode_obj_get_properties props;
-		uint32_t ids[32];
-		uint64_t vals[32];
-		uint32_t j;
-
-		memset(&props, 0, sizeof(props));
-		props.obj_id = plane_ids[i];
-		props.obj_type = DRM_MODE_OBJECT_PLANE;
-		props.props_ptr = (uint64_t)(uintptr_t)ids;
-		props.prop_values_ptr = (uint64_t)(uintptr_t)vals;
-		props.count_props = 32;
-		if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
-			continue;
-		if (props.count_props > 32)
-			props.count_props = 32;
-		for (j = 0; j < props.count_props; j++) {
-			struct drm_mode_get_property gp;
-
-			memset(&gp, 0, sizeof(gp));
-			gp.prop_id = ids[j];
-			if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 &&
-			    strcmp(gp.name, "type") == 0 &&
-			    vals[j] == DRM_PLANE_TYPE_PRIMARY)
-				return plane_ids[i];
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && strcmp(gp.name, name) == 0) {
+			found = ids[i];
+			if (value)
+				*value = values[i];
+			break;
 		}
 	}
-	return 0;
+out:
+	free(values);
+	free(ids);
+	return found;
+}
+
+static uint32_t find_drm_prop_id(int fd, uint32_t obj_id, uint32_t obj_type, const char *name)
+{
+	return drm_object_property(fd, obj_id, obj_type, name, NULL);
+}
+
+static uint32_t find_primary_plane_id(int fd, uint32_t crtc_mask)
+{
+	struct drm_mode_get_plane_res pres = { 0 };
+	uint32_t *ids, capacity, i, found = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0 || !pres.count_planes)
+		return 0;
+	capacity = pres.count_planes;
+	ids = calloc(capacity, sizeof(*ids));
+	if (!ids)
+		return 0;
+	pres.plane_id_ptr = (uintptr_t)ids;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) == 0 && pres.count_planes <= capacity) {
+		for (i = 0; i < pres.count_planes; i++) {
+			struct drm_mode_get_plane plane = { .plane_id = ids[i] };
+			uint64_t type;
+
+			if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) == 0 &&
+			    (plane.possible_crtcs & crtc_mask) &&
+			    drm_object_property(fd, ids[i], DRM_MODE_OBJECT_PLANE, "type", &type) &&
+			    type == DRM_PLANE_TYPE_PRIMARY) {
+				found = ids[i];
+				break;
+			}
+		}
+	}
+	free(ids);
+	return found;
+}
+
+static int64_t monotonic_ms(void)
+{
+	struct timespec t;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
+		return -1;
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 {
-	struct pollfd pfd;
-	uint8_t evbuf[256];
-	ssize_t n;
-	struct drm_event *ev;
-	struct drm_event_vblank *vbl;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint8_t evbuf[4096]; /* DRM's per-file event space. */
+	int64_t start = monotonic_ms();
+	int64_t deadline = start + timeout_ms;
 
-	pfd.fd = fd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN))
+	if (start < 0)
 		return 0;
-	n = read(fd, evbuf, sizeof(evbuf));
-	if (n < (ssize_t)sizeof(struct drm_event_vblank))
-		return 0;
-	ev = (struct drm_event *)evbuf;
-	if (ev->type != DRM_EVENT_FLIP_COMPLETE ||
-	    ev->length < sizeof(struct drm_event_vblank) ||
-	    (ssize_t)ev->length > n)
-		return 0;
-	vbl = (struct drm_event_vblank *)evbuf;
-	return (vbl->user_data == expected_cookie);
+	for (;;) {
+		int64_t now = monotonic_ms();
+		size_t offset = 0;
+		ssize_t n;
+		int ready;
+
+		if (now < 0 || now > deadline)
+			return 0;
+		ready = poll(&pfd, 1, (int)(deadline - now));
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 || !(pfd.revents & POLLIN))
+			return 0;
+		n = read(fd, evbuf, sizeof(evbuf));
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (n <= 0)
+			return 0;
+		while (offset + sizeof(struct drm_event) <= (size_t)n) {
+			struct drm_event ev;
+
+			memcpy(&ev, evbuf + offset, sizeof(ev));
+			if (ev.length < sizeof(ev) || ev.length > (size_t)n - offset)
+				return 0;
+			if (ev.type == DRM_EVENT_FLIP_COMPLETE &&
+			    ev.length >= sizeof(struct drm_event_vblank)) {
+				struct drm_event_vblank flip;
+
+				memcpy(&flip, evbuf + offset, sizeof(flip));
+				if (flip.user_data == expected_cookie)
+					return 1;
+			}
+			offset += ev.length;
+		}
+	}
 }
 
 static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
@@ -1129,7 +1193,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	    r->first_mode.hdisplay == 0 || r->first_mode.vdisplay == 0)
 		return 0;
 
-	plane_id = find_primary_plane_id(fd);
+	plane_id = find_primary_plane_id(fd, r->crtc_mask);
 	if (!plane_id)
 		return 0;
 

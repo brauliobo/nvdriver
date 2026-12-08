@@ -2151,11 +2151,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         // UVM_UNREGISTER_CHANNEL_PARAMS: 580 { gpuUuid, hClient +0x10, hChannel +0x14 }, 615 { hClient, hChannel }
         // (the UUID was never read); the handler is the same in both (uvm_unregister_channel)
-        let at = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc {
-            0
-        } else {
-            0x10
-        };
+        let at =
+            if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc || self.r615_uvm_free {
+                0
+            } else {
+                0x10
+            };
         let (client, object) = (get32(block, at), get32(block, at + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel

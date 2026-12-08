@@ -1213,9 +1213,12 @@ mod tests {
         );
     }
 
-    /// Tesla P40 (GP102GL, 10de:1b38): 24 GiB GDDR5X encodes in `0x100ce0` as magnitude 24
-    /// (`[9:4]`) and scale 10 (`[3:0]`) = `0x18a`; bit 30 marks ECC. Expected sizes are the stock
-    /// `memory.total` of the physical board ([O] 23040 MiB with ECC enabled) and its raw capacity.
+    /// Tesla P40 (GP102GL, 10de:1b38): 24 GiB GDDR5X.
+    /// - `[O]` Observed BAR0 `0x100ce0` in stock `580.178.04` mmiotrace (`#631` / `#970`):
+    ///   `0x4000_0309` (magnitude `48` in `[9:4]`, scale `9` = 512 MiB units, bit 30 ECC set
+    ///   -> 23,040 MiB; `0x0000_0309` ECC off -> 24,576 MiB).
+    /// - `[D]` Algebraically equivalent 1 GiB-scale encoding (`24 x 1 GiB` = `0x4000_018a` /
+    ///   `0x0000_018a`) decoding to the same stock `memory.total` (23,040 MiB / 24,576 MiB).
     #[test]
     fn tesla_p40_golden_vram_vectors_match_stock() {
         use crate::gpu::chip_arch::ArchFamily;
@@ -1224,8 +1227,17 @@ mod tests {
                 (reg == LOCAL_MEMORY_RANGE).then_some(raw)
             })
         };
-        assert_eq!(p40(0x4000_018a), Some(23_040u64 << 20), "ECC enabled");
-        assert_eq!(p40(0x0000_018a), Some(24_576u64 << 20), "ECC disabled");
+        // [O] Observed stock 0x100ce0 register encoding (48 x 512 MiB)
+        assert_eq!(p40(0x4000_0309), Some(23_040u64 << 20), "[O] ECC enabled");
+        assert_eq!(p40(0x0000_0309), Some(24_576u64 << 20), "[O] ECC disabled");
+        assert_eq!(usable_bytes(0x4000_0309), (24u64 << 30) / 16 * 15);
+        assert_eq!(
+            read_usable_bytes(|_| Ok::<_, NvStatus>(0x4000_0309)),
+            Ok(23_040u64 << 20)
+        );
+        // [D] Equivalent 1 GiB-scale encoding (24 x 1 GiB)
+        assert_eq!(p40(0x4000_018a), Some(23_040u64 << 20), "[D] ECC enabled");
+        assert_eq!(p40(0x0000_018a), Some(24_576u64 << 20), "[D] ECC disabled");
         assert_eq!(usable_bytes(0x4000_018a), (24u64 << 30) / 16 * 15);
         assert_eq!(
             read_usable_bytes(|_| Ok::<_, NvStatus>(0x4000_018a)),

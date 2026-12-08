@@ -235,6 +235,172 @@ class BoundDriverTests(unittest.TestCase):
             self.assertEqual(vfio.bound_driver("0000:01:00.0", sys_root=root), "vfio-pci")
 
 
+class IommuGroupValidationTests(unittest.TestCase):
+    """Desktop/laptop Intel chipsets commonly put the GPU's root port (`00:01.0`) in the
+    same IOMMU group as the GPU's own slot (`01:00.x`). That root port is a different
+    `domain:bus:slot` from the GPU, so it must be told apart from a genuinely unrelated
+    device on another slot sharing the group by misconfiguration or a missing ACS quirk --
+    including another bridge that happens to share the group but is NOT the GPU's own
+    parent (e.g. a second GPU's root port swept into the same group).
+    """
+
+    def _stage_tree(self, sys_root: Path):
+        """Builds a sysfs-like tree: pci0000:00/0000:00:01.0/{0000:01:00.0,0000:01:00.1}
+        with 0000:00:01.0 as a real PCI-to-PCI bridge and 0000:00:01.0 as the GPU's actual
+        sysfs parent (resolved by parent_bdf() via the bus/pci/devices symlinks)."""
+        pci_root = sys_root / "devices/pci0000:00"
+        real_parent = pci_root / "0000:00:01.0"
+        gpu_dir = real_parent / "0000:01:00.0"
+        gpu_fn1_dir = real_parent / "0000:01:00.1"
+        gpu_dir.mkdir(parents=True)
+        gpu_fn1_dir.mkdir()
+        (real_parent / "class").write_text("0x060400\n")
+        bus_devices = sys_root / "bus/pci/devices"
+        bus_devices.mkdir(parents=True)
+        (bus_devices / "0000:00:01.0").symlink_to(real_parent)
+        (bus_devices / "0000:01:00.0").symlink_to(gpu_dir)
+        (bus_devices / "0000:01:00.1").symlink_to(gpu_fn1_dir)
+        return pci_root, bus_devices
+
+    def test_same_slot_multifunction_group_has_no_foreign_members(self) -> None:
+        self.assertEqual(
+            vfio.validate_iommu_group(
+                "0000:01:00.0",
+                ["0000:01:00.1", "0000:01:00.0", "0000:01:00.2", "0000:01:00.3"],
+            ),
+            ["0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3"],
+        )
+
+    def test_upstream_pci_bridge_that_is_the_gpus_actual_parent_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            self._stage_tree(sys_root)
+            result = vfio.validate_iommu_group(
+                "0000:01:00.0",
+                ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                sys_root=sys_root,
+            )
+            self.assertEqual(result, ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"])
+
+    def test_bindable_members_never_includes_the_accepted_bridge(self) -> None:
+        self.assertEqual(
+            vfio.bindable_members(
+                "0000:01:00.0", ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"]
+            ),
+            ["0000:01:00.0", "0000:01:00.1"],
+        )
+
+    def test_a_bridge_that_is_not_the_gpus_own_parent_is_still_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, bus_devices = self._stage_tree(sys_root)
+            # Same bridge class, but a different BDF -- not 0000:01:00.0's sysfs parent.
+            other_bridge = pci_root / "0000:00:03.0"
+            other_bridge.mkdir()
+            (other_bridge / "class").write_text("0x060400\n")
+            (bus_devices / "0000:00:03.0").symlink_to(other_bridge)
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:03.0", "0000:01:00.0", "0000:01:00.1"],
+                    sys_root=sys_root,
+                )
+
+    def test_non_bridge_device_on_a_different_slot_is_still_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, bus_devices = self._stage_tree(sys_root)
+            other = pci_root / "0000:02:00.0"
+            other.mkdir()
+            (other / "class").write_text("0x020000\n")  # Ethernet controller, not a bridge
+            (bus_devices / "0000:02:00.0").symlink_to(other)
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:01.0", "0000:01:00.0", "0000:02:00.0"],
+                    sys_root=sys_root,
+                )
+
+    def test_parent_bridge_with_missing_class_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, _ = self._stage_tree(sys_root)
+            (pci_root / "0000:00:01.0" / "class").unlink()
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                    sys_root=sys_root,
+                )
+
+    def test_parent_bridge_with_malformed_class_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, _ = self._stage_tree(sys_root)
+            (pci_root / "0000:00:01.0" / "class").write_text("not-a-hex-value\n")
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                    sys_root=sys_root,
+                )
+
+    def test_parent_device_whose_class_is_not_a_bridge_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, _ = self._stage_tree(sys_root)
+            # Host bridge (0x0600), not a PCI-to-PCI bridge (0x0604) -- same parent BDF,
+            # wrong class.
+            (pci_root / "0000:00:01.0" / "class").write_text("0x060000\n")
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                    sys_root=sys_root,
+                )
+
+    def test_parent_bridge_bound_to_a_non_pcieport_driver_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, _ = self._stage_tree(sys_root)
+            other_driver_dir = sys_root / "bus/pci/drivers/some_other_driver"
+            other_driver_dir.mkdir(parents=True)
+            (pci_root / "0000:00:01.0" / "driver").symlink_to(other_driver_dir)
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                    sys_root=sys_root,
+                )
+
+    def test_parent_bridge_bound_to_pcieport_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            pci_root, _ = self._stage_tree(sys_root)
+            pcieport_dir = sys_root / "bus/pci/drivers/pcieport"
+            pcieport_dir.mkdir(parents=True)
+            (pci_root / "0000:00:01.0" / "driver").symlink_to(pcieport_dir)
+            result = vfio.validate_iommu_group(
+                "0000:01:00.0",
+                ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+                sys_root=sys_root,
+            )
+            self.assertEqual(result, ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"])
+
+    def test_unreadable_class_file_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            # No /class file and no parent symlink staged for 0000:00:01.0 at all:
+            # pci_class() and parent_bdf() both return None, which must NOT be mistaken
+            # for an accepted bridge.
+            with self.assertRaises(RuntimeError):
+                vfio.validate_iommu_group(
+                    "0000:01:00.0",
+                    ["0000:00:01.0", "0000:01:00.0"],
+                    sys_root=sys_root,
+                )
+
+
 class GuestCpuTests(unittest.TestCase):
     """The guest must clamp its physical address width to the host IOMMU aperture.
 
@@ -357,6 +523,20 @@ class StageBusyboxTests(unittest.TestCase):
 
     def _staged_libs(self) -> list[str]:
         return [p.name for p in (self.fs / "usr").rglob("*") if p.is_file()]
+
+    def test_discovers_static_busybox_and_respects_an_explicit_source(self) -> None:
+        tools = self.fs.parent / "bin"
+        tools.mkdir()
+        for name in ("busybox", "busybox.static"):
+            binary = tools / name
+            binary.write_text(f"#!/bin/sh\necho {name}\n")
+            binary.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", BUSYBOX=""):
+            vfio.stage_busybox(self.fs)
+            self.assertEqual((self.fs / "bin/busybox").read_bytes(), (tools / "busybox.static").read_bytes())
+            with mock.patch.dict(os.environ, BUSYBOX=str(tools / "busybox")):
+                vfio.stage_busybox(self.fs)
+                self.assertEqual((self.fs / "bin/busybox").read_bytes(), (tools / "busybox").read_bytes())
 
     def test_dynamic_binary_stages_elf_interpreter_and_libraries(self) -> None:
         src = Path(self.fs.parent) / "fake-busybox"

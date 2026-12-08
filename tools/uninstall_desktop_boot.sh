@@ -16,7 +16,12 @@ rm -f /usr/local/sbin/nvidia-rs-boot.sh
 rm -f /etc/udev/rules.d/72-nvidia-rs.rules
 rm -f /etc/grub.d/42_nvidia_rs
 rm -f /etc/default/grub.d/42-nvidia-rs-saved.cfg
-rm -rf "${DEST_DIR}"
+if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
+    for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
+        rm -f -- "$DEST_DIR/$module.ko"
+    done
+    rmdir --ignore-fail-on-non-empty -- "$DEST_DIR"
+fi
 
 depmod -a "${KVER}"
 udevadm control --reload-rules

@@ -120,6 +120,35 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "PCI device inventory unavailable"):
                 runner.bindings()
 
+    def test_perf_reports_normalize_microseconds_and_nanoseconds(self):
+        dispatch = _load("summarize_original_dispatch", "tools/summarize_original_dispatch.py")
+        live = _load("summarize_original_live_init", "tools/summarize_original_live_init.py")
+        times = ("12.345678", "12.345678901")
+        expected = [12_345_678_000, 12_345_678_901]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            syms, sites, regs, out = (root / name for name in ("syms", "sites", "regs", "out"))
+            syms.write_text("00000010 t _nv000001rm\n")
+            sites.write_text(json.dumps({"sites": [{"runtime_ip": "0x1", "stage": "Load"}]}))
+            regs.write_text("".join(
+                f"fixture 1/2 {t}: mem:0x1:x: 1 ABI:2 AX:0x10 DI:0x2 SI:0x8 DX:0x0\n"
+                for t in times
+            ))
+            dispatch.main([str(regs), "--kallsyms", str(syms), "--sites", str(sites), "--output", str(out)])
+            (root / "rea-evidence-bundle.json").write_text(json.dumps({"records": [{
+                "operation": "frida_session_status",
+                "normalized_result": {"messages": [], "messages_truncated": False},
+            }]}))
+            (root / "overflow-aware-init-calls.txt").write_text("".join(
+                f"fixture {t}: call 10 _nv000001rm+0x1 ([kernel]) => 20 callee+0x0\n"
+                for t in times
+            ))
+            live.main([str(root)])
+            for path, field in ((out, "perf_time_ns"),
+                                (root / "live-initialization-timeline.json", "time_perf_ns")):
+                with self.subTest(field=field):
+                    self.assertEqual([e[field] for e in json.loads(path.read_text())["events"]], expected)
+
     def test_summarize_live_init_reports_missing_frida_record_cleanly(self):
         mod = _load("summarize_original_live_init", "tools/summarize_original_live_init.py")
         with tempfile.TemporaryDirectory() as tmp:

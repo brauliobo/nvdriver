@@ -14,6 +14,8 @@
 //! - `+0x18`: `sequence` (`u32`)
 //! - `+0x1c`: `spare` / `cpuRmGfid` (`u32`)
 
+use crate::le::idx::put_u32;
+
 /// `NV_VGPU_MSG_HEADER_VERSION_MAJOR_3` (`0x03000000`).
 pub const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 /// `NV_VGPU_MSG_SIGNATURE_VALID` (`0x43505256` = ASCII `"VRPC"`).
@@ -2361,21 +2363,10 @@ pub fn lookup_event(id: u32) -> Option<&'static EventDescriptor> {
     None
 }
 
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
+/// A whole `u32` at `off`, or 0 when it does not lie inside `buf`.
 #[inline]
 fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    if off + 4 > buf.len() {
-        return 0;
-    }
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    crate::le::get::u32(buf, off).unwrap_or(0)
 }
 
 /// Encodes any registered `NV_VGPU_MSG_FUNCTION_*` RPC into `out` using the 32-byte
@@ -2402,14 +2393,14 @@ pub fn encode_rpc_message(
     if total > out.len() || total > u32::MAX as usize {
         return Err(CodecError::BufferTooSmall);
     }
-    wr_u32_le(out, 0x00, RPC_HEADER_VERSION);
-    wr_u32_le(out, 0x04, RPC_SIGNATURE);
-    wr_u32_le(out, 0x08, total as u32);
-    wr_u32_le(out, 0x0c, function_id);
-    wr_u32_le(out, 0x10, rpc_result);
-    wr_u32_le(out, 0x14, rpc_result_private);
-    wr_u32_le(out, 0x18, sequence);
-    wr_u32_le(out, 0x1c, spare);
+    put_u32(out, 0x00, RPC_HEADER_VERSION);
+    put_u32(out, 0x04, RPC_SIGNATURE);
+    put_u32(out, 0x08, total as u32);
+    put_u32(out, 0x0c, function_id);
+    put_u32(out, 0x10, rpc_result);
+    put_u32(out, 0x14, rpc_result_private);
+    put_u32(out, 0x18, sequence);
+    put_u32(out, 0x1c, spare);
     let mut i = 0;
     while i < payload.len() {
         out[RPC_HEADER_BYTES + i] = core::hint::black_box(payload[i]);

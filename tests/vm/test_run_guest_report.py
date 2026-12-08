@@ -55,12 +55,37 @@ class GuestReportTests(unittest.TestCase):
         errors = self.run_fixture(lambda *args, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
 
+    def test_tcg_uses_a_software_cpu_without_the_kvm_group_helper(self):
+        def launch(command, **kwargs):
+            self.assertEqual(command[0], "qemu-system-x86_64")
+            self.assertEqual(command[command.index("-machine") + 1], "q35,accel=tcg")
+            self.assertEqual(command[command.index("-cpu") + 1], "max")
+            raise OSError("fixture stopped after checking the command")
+
+        with patch.dict(os.environ, NV_RS_VM_ACCEL="tcg"):
+            self.run_fixture(launch)
+
     def test_launch_failure_writes_a_failed_report(self):
         def no_qemu(*args, **kwargs):
             raise FileNotFoundError("synthetic qemu command unavailable")
 
         errors = self.run_fixture(no_qemu)
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
+
+    def test_non_utf8_diagnostics_replace_the_previous_report(self):
+        run = subprocess.run
+
+        def noisy_guest(_args, **kwargs):
+            return run(
+                [sys.executable, "-c",
+                 r"import os; os.write(1, b'guest:\xff\n'); os.write(2, b'qemu:\xfe\n')"],
+                **kwargs,
+            )
+
+        self.run_fixture(noisy_guest)
+        serial = self.report.with_name("vm-adapter-serial.log").read_text(encoding="utf-8")
+        self.assertIn("guest:\ufffd", serial)
+        self.assertIn("qemu:\ufffd", serial)
 
     def test_missing_build_artifact_writes_a_failed_report(self):
         (self.root / "target/vm/vmlinuz").unlink()
@@ -70,6 +95,25 @@ class GuestReportTests(unittest.TestCase):
             error.startswith("cannot hash EDU guest input target/vm/vmlinuz:")
             for error in errors
         ))
+
+    def test_result_gate_reads_utf8_logs_in_an_ascii_locale(self):
+        gate = self.root / "tests/vm/test_result_gate.py"
+        gate.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "tests/vm/test_result_gate.py", gate)
+        shutil.copyfile(MODULE.with_name("guest_results.py"), self.runner.with_name("guest_results.py"))
+        for suffix in ("", "-iommu"):
+            stem = f"vm-adapter{suffix}"
+            saved = ROOT / "reports" / f"{stem}-serial.log"
+            serial = self.report.parent / saved.name
+            serial.write_bytes(saved.read_bytes() + "\ndiagnostic: \ufffd\n".encode("utf-8"))
+            report_name = f"{stem}-validation.json"
+            shutil.copyfile(ROOT / "reports" / report_name, self.report.parent / report_name)
+
+        result = subprocess.run(
+            [sys.executable, gate, "-q"], capture_output=True,
+            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

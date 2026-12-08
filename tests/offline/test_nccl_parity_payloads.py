@@ -31,6 +31,8 @@ def load_tool():
         nccl=types.SimpleNamespace(version=lambda: (2, 21, 0)),
     )
     torch.distributed = types.ModuleType("torch.distributed")
+    torch.distributed.is_available = lambda: True
+    torch.distributed.is_nccl_available = lambda: True
     torch.multiprocessing = types.ModuleType("torch.multiprocessing")
     torch.multiprocessing.Queue = object
     torch.nn = types.ModuleType("torch.nn")
@@ -85,6 +87,29 @@ class TestNcclParityPayloads(unittest.TestCase):
         self.assertEqual(report["passed"], expected_status == 0)
         self.assertEqual(report["nccl"]["all_synced"], expected_status == 0)
         return report["nccl"]
+
+    def test_nccl_is_optional_only_for_single_gpu(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                output = io.StringIO()
+                with (
+                    mock.patch.object(self.tool.torch.cuda, "device_count", return_value=count),
+                    mock.patch.object(self.tool.dist, "is_nccl_available", return_value=False),
+                    mock.patch.object(self.tool.torch.cuda.nccl, "version",
+                                      side_effect=AttributeError("NCCL is not compiled in")) as version,
+                    mock.patch.object(self.tool, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": True}) as single,
+                    contextlib.redirect_stdout(output),
+                ):
+                    self.assertEqual(self.tool.main(), 0 if count == 1 else 1)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["passed"], count == 1)
+                version.assert_not_called()
+                if count == 1:
+                    self.assertIsNone(result["nccl_version"])
+                    single.assert_called_once_with(0)
+                else:
+                    self.assertIn("NCCL", result["error"])
+                    single.assert_not_called()
 
     def test_accepts_expected_collective_payloads(self):
         report = self.run_gate(0)

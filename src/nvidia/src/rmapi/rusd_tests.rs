@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use std::vec;
 use std::vec::Vec;
 
 const GPU: u32 = 0x0100;
@@ -33,7 +34,7 @@ fn req(mask: u64, interval_ms: u32) -> PollRequest {
 
 fn table() -> Table {
     let mut t = Table::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     t
 }
 
@@ -88,13 +89,16 @@ fn control_sizes_and_flags_follow_the_615_tables() {
 #[test]
 fn the_default_interval_follows_the_tesla_branding() {
     let mut t: Table = Table::new();
-    t.add_buffer(GPU, 1, false).unwrap();
-    t.add_buffer(OTHER, 2, true).unwrap();
+    t.add_buffer(GPU, 1, false, false).unwrap();
+    t.add_buffer(OTHER, 2, true, false).unwrap();
     let mut gsp = Gsp::new();
     assert_eq!(t.link(GPU, gsp.send()), status::OK);
     assert_eq!(t.link(OTHER, gsp.send()), status::OK);
     assert_eq!(gsp.sent, [(GPU, req(0, 500)), (OTHER, req(0, 100))]);
-    assert_eq!(t.add_buffer(GPU, 3, false), Err(status::INVALID_STATE));
+    assert_eq!(
+        t.add_buffer(GPU, 3, false, false),
+        Err(status::INVALID_STATE)
+    );
     assert!(t.is_buffer(GPU, 1) && !t.is_buffer(GPU, 2) && !t.is_buffer(OTHER, 1));
 }
 
@@ -107,7 +111,7 @@ fn an_object_without_a_buffer_is_not_supported() {
 #[test]
 fn allocation_masks_are_united_per_gpu() {
     let mut t = table();
-    t.add_buffer(OTHER, 0x2000, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
     let mut gsp = Gsp::new();
     assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
     // an empty mask sends nothing
@@ -314,7 +318,7 @@ fn a_restarted_gsp_rm_is_linked_and_then_asked_for_the_union() {
 #[test]
 fn a_retired_buffer_stays_out_of_every_release_path() {
     let mut t: Table = Table::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     let b = t.take_buffer(GPU).unwrap();
     // taken: no longer the GPU's buffer, so the last object mapping it may release it (GSP-RM stopped)
     assert!(!t.is_buffer(GPU, b.pages));
@@ -324,14 +328,14 @@ fn a_retired_buffer_stays_out_of_every_release_path() {
     assert!(!t.is_buffer(OTHER, b.pages));
     assert_eq!(t.buffer(GPU), None);
     // a new buffer of the same GPU is a separate one
-    t.add_buffer(GPU, 0x2000, false).unwrap();
+    t.add_buffer(GPU, 0x2000, false, false).unwrap();
     assert!(t.is_buffer(GPU, 0x2000) && t.is_buffer(GPU, b.pages));
 }
 
 #[test]
 fn a_buffer_retired_while_gsp_runs_is_never_unprotected() {
     let mut t: Table = Table::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     assert!(t.retire_buffer(GPU));
     assert_eq!(t.buffer(GPU), None);
     assert!(t.is_buffer(GPU, 0x1000));
@@ -343,7 +347,7 @@ fn a_buffer_retired_while_gsp_runs_is_never_unprotected() {
 #[test]
 fn an_unconfirmed_poll_request_is_sent_again_even_when_it_matches() {
     let mut t: Table = Table::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
     let mut sent = std::vec::Vec::new();
     assert_eq!(
@@ -380,7 +384,7 @@ fn an_unconfirmed_poll_request_is_sent_again_even_when_it_matches() {
 #[test]
 fn an_unconfirmed_allocation_leaves_a_pending_update() {
     let mut t: Table = Table::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
     assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
     // the object is gone, but GSP-RM may poll 0x4: the GPU has an update pending without anyone's help
@@ -398,7 +402,7 @@ fn an_unconfirmed_allocation_leaves_a_pending_update() {
 #[test]
 fn a_failed_reconcile_stays_pending_for_a_few_tries() {
     let mut t: Table = Table::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
     assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| status::OK), status::OK);
     t.remove_object(1, 0x10);
@@ -428,7 +432,7 @@ fn a_failed_reconcile_stays_pending_for_a_few_tries() {
 fn a_dup_is_another_reference_to_the_same_object() {
     let mut t: Table = Table::new();
     let mut gsp = Gsp::new();
-    t.add_buffer(GPU, 0x1000, false).unwrap();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
     assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
     assert_eq!(t.add_alias(1, 0x10, 2, 0x20), status::OK);
     // the copy's controls act on the original's state
@@ -446,4 +450,154 @@ fn a_dup_is_another_reference_to_the_same_object() {
     // a source that is no RUSD object needs no alias
     assert_eq!(t.add_alias(3, 0x30, 4, 0x40), status::OK);
     assert_eq!(t.object_gpu(4, 0x40), None);
+}
+
+/// A shadow buffer in host memory: offset 0 the 620 shadow, offset 0x1000 what GSP-RM 580 writes.
+struct Pages(Vec<u64>);
+
+impl Pages {
+    fn new() -> Self {
+        Self(vec![0; (SHADOW_PAGES as usize) * 0x1000 / 8])
+    }
+    fn gsp(&mut self, offset: usize, value: u64) {
+        self.0[(0x1000 + offset) / 8] = value;
+    }
+    fn shadow(&self, offset: usize) -> u64 {
+        self.0[offset / 8]
+    }
+}
+
+impl ShadowIo for Pages {
+    fn load(&self, offset: usize) -> u64 {
+        self.0[offset / 8]
+    }
+    fn store(&mut self, offset: usize, value: u64) {
+        self.0[offset / 8] = value;
+    }
+}
+
+#[test]
+fn shadow_blocks_follow_the_580_and_620_headers() {
+    // ends of the last 580 block and the last copied 620 block, inside each release's `sizeof(NV00DE_SHARED_DATA)`
+    let last = SHADOW_BLOCKS[SHADOW_BLOCKS.len() - 1];
+    assert_eq!(last.0 + last.2, SHARED_DATA_BYTES_580);
+    assert!(last.1 + last.2 <= SHARED_DATA_BYTES_620);
+    assert_eq!(SHARED_DATA_BYTES_620 as u64, 0xc70); // the length stock 620.73.04 nvidia-smi maps
+    const { assert!(SHARED_DATA_BYTES_580 <= 0x1000 && SHARED_DATA_BYTES_620 <= 0x1000) };
+    for w in SHADOW_BLOCKS.windows(2) {
+        // ascending and disjoint in both layouts, 8-byte aligned
+        assert!(w[0].0 + w[0].2 <= w[1].0 && w[0].1 + w[0].2 <= w[1].1);
+    }
+    for (s, d, n) in SHADOW_BLOCKS {
+        assert_eq!((s % 8, d % 8, n % 8), (0, 0, 0));
+    }
+    // the fields nvidia-smi's power.draw, power.draw.instant and temperature.gpu read (620.73.04 offsets)
+    let dst = |src: usize| SHADOW_BLOCKS.iter().find(|b| b.0 == src).map(|b| b.1);
+    assert_eq!(dst(2280), Some(2296)); // powerLimitGpu
+    assert_eq!(dst(2296), Some(2312)); // temperatures[RUSD_TEMPERATURE_TYPE_GPU]
+    assert_eq!(dst(2424), Some(2472)); // avgPowerUsage
+    assert_eq!(dst(2448), Some(2496)); // instPowerUsage
+    assert_eq!(dst(2472), Some(2520)); // powerPolicyStatus
+                                       // clkPublicDomainInfos (580 +72, 620 +72) changed type: never copied
+    assert!(SHADOW_BLOCKS.iter().all(|b| b.0 != 72 && b.1 != 72));
+    assert_eq!((buffer_pages(true), object_bytes(true)), (2, 3184));
+}
+
+#[test]
+fn refresh_shadow_translates_published_blocks_only() {
+    let mut p = Pages::new();
+    let seq = SEQ_START + 2;
+    // avgPowerUsage, instPowerUsage, temperatures[GPU]: valid sequence numbers and sentinel data
+    p.gsp(2424, seq);
+    p.gsp(2432, 0x1111_2222_3333_4444);
+    p.gsp(2440, 0x5555);
+    p.gsp(2448, seq + 2);
+    p.gsp(2456, 0x0001_d4c0_0002_bf20);
+    p.gsp(2296, 1234); // a plain (pre-seq) timestamp is valid too
+    p.gsp(2304, 0x2e00);
+    // a write in progress (odd) and the clock block are not published
+    p.gsp(2472, seq + 1);
+    p.gsp(2480, 0x99);
+    p.gsp(72, seq);
+    p.gsp(80, 0x7777);
+    assert_eq!(refresh_shadow(&mut p), 3);
+    assert_eq!(
+        (p.shadow(2472), p.shadow(2480), p.shadow(2488)),
+        (seq, 0x1111_2222_3333_4444, 0x5555)
+    );
+    assert_eq!(
+        (p.shadow(2496), p.shadow(2504)),
+        (seq + 2, 0x0001_d4c0_0002_bf20)
+    );
+    assert_eq!((p.shadow(2312), p.shadow(2320)), (1234, 0x2e00));
+    assert_eq!((p.shadow(2520), p.shadow(2528)), (0, 0)); // powerPolicyStatus stays invalid
+    assert_eq!((p.shadow(72), p.shadow(80)), (0, 0)); // clkPublicDomainInfos stays invalid
+                                                      // nothing new: nothing copied; a new sequence number is copied again
+    assert_eq!(refresh_shadow(&mut p), 0);
+    p.gsp(2472, seq + 2);
+    p.gsp(2480, 0x42);
+    assert_eq!(refresh_shadow(&mut p), 1);
+    assert_eq!((p.shadow(2520), p.shadow(2528)), (seq + 2, 0x42));
+    // the 620-only blocks (memBankRemap at 2440, procUtil at 2656) are never written
+    assert!((2440..2472).step_by(8).all(|o| p.shadow(o) == 0));
+    assert!((2656..3184).step_by(8).all(|o| p.shadow(o) == 0));
+}
+
+/// GSP-RM rewrites a block while it is copied: the shadow is not published with the torn copy.
+struct Racing {
+    pages: Pages,
+    /// GSP page offset whose timestamp advances on every load of `trigger`.
+    seq_at: usize,
+    trigger: usize,
+}
+
+impl ShadowIo for Racing {
+    fn load(&self, offset: usize) -> u64 {
+        self.pages.load(offset)
+    }
+    fn store(&mut self, offset: usize, value: u64) {
+        self.pages.store(offset, value);
+        if offset == self.trigger {
+            let at = 0x1000 + self.seq_at;
+            self.pages.0[at / 8] += 2;
+        }
+    }
+}
+
+#[test]
+fn refresh_shadow_does_not_publish_a_torn_copy() {
+    let mut r = Racing {
+        pages: Pages::new(),
+        seq_at: 2448,
+        trigger: 2504, // the shadow's instPowerUsage data word: every copy races a GSP-RM update
+    };
+    r.pages.gsp(2448, SEQ_START);
+    r.pages.gsp(2456, 7);
+    assert_eq!(refresh_shadow(&mut r), 0);
+    assert_eq!(r.pages.shadow(2496), TIMESTAMP_WRITE_IN_PROGRESS);
+    assert!(!seq_valid(TIMESTAMP_WRITE_IN_PROGRESS));
+    // once GSP-RM leaves it alone, the next call publishes it
+    r.trigger = usize::MAX;
+    assert_eq!(refresh_shadow(&mut r), 1);
+    assert_eq!(r.pages.shadow(2496), r.pages.load(0x1000 + 2448));
+}
+
+/// GSP-RM writes the 580 layout where `rusd_link` points it and `refresh_shadow` reads it from there, whatever the
+/// kernel's page size: the buffer is `SHADOW_PAGES` native pages of one DMA range, and the kernel resolves page `i`
+/// to `base + (i << PAGE_SHIFT)` (`nv_rs_rmapi_os_page_dma`).
+#[test]
+fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
+    let base = 0x1_2340_0000u64;
+    // a 4 KiB-page kernel: page 1, the address GSP-RM was given before
+    assert_eq!(shadow_gsp_dma(base), base + (1 << 12));
+    for page_shift in [12u32, 16] {
+        let mut p = Pages(vec![0; ((SHADOW_PAGES as usize) << page_shift) / 8]);
+        let at = (shadow_gsp_dma(base) - base) as usize;
+        assert!(at + SHARED_DATA_BYTES_580 <= p.0.len() * 8);
+        // GSP-RM publishes temperatures[GPU] at its 580 offset
+        p.0[(at + 2296) / 8] = SEQ_START + 2;
+        p.0[(at + 2304) / 8] = 0x2e00;
+        assert_eq!(refresh_shadow(&mut p), 1, "page shift {page_shift}");
+        assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
+    }
 }

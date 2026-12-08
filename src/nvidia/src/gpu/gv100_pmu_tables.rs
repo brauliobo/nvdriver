@@ -1068,6 +1068,37 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u32(sub + 8, d.smask)
 }
 
+/// Reads the Total GPU Power (TGP) policy envelope `(min_mw, rated_mw, max_mw)` from the
+/// VBIOS Power Policy Table 3.x (BIT `'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
+/// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW).
+///
+/// Verified against stock 580.178.04 BAR2 super-surface capture on Tesla V100-PCIE-32GB
+/// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). Returns `None` if
+/// the table is absent, `tgpPolicyIdx` is unset/out-of-range, or limits fail sanity bounds.
+pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
+    let t = vb.table(0x2c)?;
+    let (hs, es, n) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+    );
+    if hs <= 0x0a || es < 14 || n > 32 {
+        return None;
+    }
+    let tgp_idx = usize::from(vb.b(t + 0x0a)?);
+    if tgp_idx >= n {
+        return None;
+    }
+    let v = t + hs + tgp_idx * es;
+    let min_mw = vb.u32(v + 2)?;
+    let rated_mw = vb.u32(v + 6)?;
+    let max_mw = vb.u32(v + 10)?;
+    if min_mw == 0 || min_mw > rated_mw || rated_mw > max_mw || max_mw > 1_000_000 {
+        return None;
+    }
+    Some((min_mw, rated_mw, max_mw))
+}
+
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (

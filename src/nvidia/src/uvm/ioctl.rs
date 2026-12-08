@@ -365,6 +365,10 @@ pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Ro
     }
 }
 
+/// R615+/R620+ `UVM_UNREGISTER_CHANNEL_PARAMS` (`{ hClient: u32, hChannel: u32, rmStatus: u32 }`, 12 bytes, `gpuUuid` removed).
+pub const UVM_UNREGISTER_CHANNEL_ROUTE_615: Route =
+    route(0x1c, "UVM_UNREGISTER_CHANNEL", 0x0c, 0x08, true, false);
+
 /// R615+/R620+ `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`, 16 bytes, `length` removed).
 pub const UVM_FREE_ROUTE_615: Route = route(0x22, "UVM_FREE", 0x10, 0x08, true, false);
 
@@ -373,11 +377,15 @@ pub fn route_active(command: u32) -> Option<&'static Route> {
     route_in(crate::rmapi::abi::current(), command)
 }
 
-/// [`route_active`] with per-file R615+/R620+ `UVM_FREE` layout selection latched at open (#849).
+/// [`route_active`] with per-file R615+/R620+ layout selection latched at open (#849).
 pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Route> {
     let abi = crate::rmapi::abi::current();
-    if abi == crate::rmapi::abi::Abi::R580 && command == UVM_FREE && r615_uvm_free {
-        return Some(&UVM_FREE_ROUTE_615);
+    if abi == crate::rmapi::abi::Abi::R580 && r615_uvm_free {
+        match command {
+            UVM_FREE => return Some(&UVM_FREE_ROUTE_615),
+            UVM_UNREGISTER_CHANNEL => return Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
+            _ => {}
+        }
     }
     route_in(abi, command)
 }

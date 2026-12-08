@@ -468,7 +468,21 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
 
 /// Decodes BIT `'C'` (`0x43`) CLOCK table pointers.
 pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClockPtrs, NvStatus> {
-    if tok.id != BitTokenId::Clock as u8 {
+    let [pll_info_ptr, vbe_mode_pclk_ptr, clocks_table_ptr, clock_programming_ptr] =
+        bit_four_ptrs(data, tok, BitTokenId::Clock)?;
+    Ok(BitClockPtrs {
+        pll_info_ptr,
+        vbe_mode_pclk_ptr,
+        clocks_table_ptr,
+        clock_programming_ptr,
+    })
+}
+
+/// The first four little-endian `u32` pointers of the record a `BIT` token of kind `id` points at: the token
+/// must be that kind (`0x40` otherwise) and its record inside `data` (`0x37` otherwise); a pointer past the
+/// record's end reads as zero.
+fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u32; 4], NvStatus> {
+    if tok.id != id as u8 {
         return Err(NvStatus(0x40));
     }
     let off = tok.data_ptr as usize;
@@ -481,34 +495,18 @@ pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClock
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
             .unwrap_or(0)
     };
-    Ok(BitClockPtrs {
-        pll_info_ptr: rd_u32(0),
-        vbe_mode_pclk_ptr: rd_u32(4),
-        clocks_table_ptr: rd_u32(8),
-        clock_programming_ptr: rd_u32(12),
-    })
+    Ok([rd_u32(0), rd_u32(4), rd_u32(8), rd_u32(12)])
 }
 
 /// Decodes BIT `'M'` (`0x4d`) MEMORY table pointers.
 pub fn parse_bit_memory_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitMemoryPtrs, NvStatus> {
-    if tok.id != BitTokenId::Memory as u8 {
-        return Err(NvStatus(0x40));
-    }
-    let off = tok.data_ptr as usize;
-    let sz = tok.data_size as usize;
-    let rec = data
-        .get(off..off.saturating_add(sz))
-        .ok_or(NvStatus(0x37))?;
-    let rd_u32 = |pos: usize| -> u32 {
-        rec.get(pos..pos + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-            .unwrap_or(0)
-    };
+    let [mem_strap_data_ptr, mem_strap_xlat_ptr, mem_info_table_ptr, mem_training_table_ptr] =
+        bit_four_ptrs(data, tok, BitTokenId::Memory)?;
     Ok(BitMemoryPtrs {
-        mem_strap_data_ptr: rd_u32(0),
-        mem_strap_xlat_ptr: rd_u32(4),
-        mem_info_table_ptr: rd_u32(8),
-        mem_training_table_ptr: rd_u32(12),
+        mem_strap_data_ptr,
+        mem_strap_xlat_ptr,
+        mem_info_table_ptr,
+        mem_training_table_ptr,
     })
 }
 

@@ -48,6 +48,9 @@ def block(offset):
 
 
 def bars(pci, *, resource_file=None):
+    # linux/ioport.h: the resource type lives in bits 8..12 of the flags.
+    type_mask, memory = 0x1f00, 0x0200
+    disabled, unset = 0x10000000, 0x20000000
     ranges = []
     path = resource_file if resource_file is not None else Path("/sys/bus/pci/devices") / pci / "resource"
     try:
@@ -59,10 +62,10 @@ def bars(pci, *, resource_file=None):
         if len(parts) < 3:
             continue
         try:
-            start, end, _flags = (int(field, 16) for field in parts[:3])
+            start, end, flags = (int(field, 16) for field in parts[:3])
         except ValueError:
             continue
-        if end > start:
+        if end > start and flags & type_mask == memory and not flags & (disabled | unset):
             ranges.append((index, start, end))
     return ranges
 
@@ -80,7 +83,12 @@ def parse(path, ranges):
             if not fields:
                 continue
             if fields[0] == "MARK":
-                phase = " ".join(fields[2:])
+                message = " ".join(fields[2:])
+                loss = re.fullmatch(r"Lost ([0-9]+) events\.", message)
+                if fields[1:2] == ["0.000000"] and loss:
+                    yield phase, "LOST", None, None, None, int(loss[1])
+                    continue
+                phase = message
                 yield phase, "MARK", None, None, None, None
             elif fields[0] in ("R", "W"):
                 if len(fields) < 5:
@@ -114,7 +122,11 @@ def parse(path, ranges):
 def summarize(path, pci, first_writes, *, resource_file=None):
     ranges = bars(pci, resource_file=resource_file)
     phases = OrderedDict()
+    lost_events = 0
     for phase, kind, bar, offset, _width, value in parse(path, ranges):
+        if kind == "LOST":
+            lost_events += value
+            continue
         if kind == "MALFORMED":
             continue
         entry = phases.setdefault(phase, {"reads": Counter(), "writes": Counter(),
@@ -133,7 +145,8 @@ def summarize(path, pci, first_writes, *, resource_file=None):
             kept = entry["first_writes"].setdefault(name, [])
             if len(kept) < first_writes:
                 kept.append(f"{offset:06x}={value:08x}")
-    return {"pci": pci, "trace": str(path), "bars": [f"BAR{i} {s:#x}-{e:#x}" for i, s, e in ranges],
+    return {"pci": pci, "trace": str(path), "reported_lost_events": lost_events,
+            "bars": [f"BAR{i} {s:#x}-{e:#x}" for i, s, e in ranges],
             "phases": {phase: {"reads": dict(entry["reads"]), "writes": dict(entry["writes"]),
                                "block_first_write_order": entry["write_order"],
                                "first_writes": entry["first_writes"],
@@ -154,7 +167,7 @@ def find(path, pci, pattern, *, resource_file=None):
         raise SystemExit("empty --find pattern")
     window, hits, position = [], [], 0
     for phase, kind, bar, offset, _width, value in parse(path, bars(pci, resource_file=resource_file)):
-        if kind == "MALFORMED":
+        if kind in ("MALFORMED", "LOST"):
             if bar in (None, 0):
                 window.clear()
             continue

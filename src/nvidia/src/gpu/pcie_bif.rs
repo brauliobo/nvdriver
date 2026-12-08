@@ -42,14 +42,10 @@ impl PcieSpeed {
     }
 
     pub const fn from_u32(raw: u32) -> Option<Self> {
-        match raw {
-            1 => Some(Self::Gen1),
-            2 => Some(Self::Gen2),
-            3 => Some(Self::Gen3),
-            4 => Some(Self::Gen4),
-            5 => Some(Self::Gen5),
-            _ => None,
+        if raw > u8::MAX as u32 {
+            return None;
         }
+        Self::from_raw(raw as u8)
     }
 
     pub const fn gts(self) -> u8 {

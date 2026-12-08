@@ -10,15 +10,21 @@ ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev
 export LLVM := 1
 endif
 endif
-ifeq ($(LLVM),1)
+ifneq ($(LLVM),)
+# Kbuild accepts LLVM=/path/to/bin/ and LLVM=-<version> as well as LLVM=1.
+ifneq ($(filter %/ -%,$(LLVM)),)
+nv_rs_llvm_tool = $(filter %/,$(LLVM))$(1)$(filter -%,$(LLVM))
+else
+nv_rs_llvm_tool = $(or $(shell command -v $(1) 2>/dev/null),$(2))
+endif
 ifeq ($(origin LD),default)
-LD := $(or $(shell command -v ld.lld 2>/dev/null),ld)
+LD := $(call nv_rs_llvm_tool,ld.lld,ld)
 endif
 ifeq ($(origin AR),default)
-AR := $(or $(shell command -v llvm-ar 2>/dev/null),ar)
+AR := $(call nv_rs_llvm_tool,llvm-ar,ar)
 endif
-NM ?= $(or $(shell command -v llvm-nm 2>/dev/null),nm)
-OBJCOPY ?= $(or $(shell command -v llvm-objcopy 2>/dev/null),objcopy)
+NM ?= $(call nv_rs_llvm_tool,llvm-nm,nm)
+OBJCOPY ?= $(call nv_rs_llvm_tool,llvm-objcopy,objcopy)
 else
 OBJCOPY ?= objcopy
 endif
@@ -126,15 +132,16 @@ ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEI
 $(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
 endif
 endif
-RUST_EXTRA_FLAGS_RECEIPT := $(ROOT)/target/build-product/extra-flags.txt
-ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,extra:$(RUST_KERNEL_EXTRA_FLAGS)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_EXTRA_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,extra:$(RUST_KERNEL_EXTRA_FLAGS)) > $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT)) && echo ok)),ok)
-$(error Cannot write Rust extra-flags receipt $(RUST_EXTRA_FLAGS_RECEIPT))
+RUST_FLAGS_RECEIPT := $(ROOT)/target/build-product/rust-flags.txt
+RUST_FLAGS_STATE := $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS)
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
+$(error Cannot write Rust flags receipt $(RUST_FLAGS_RECEIPT))
 endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
-# Changed receipts invalidate every Rust artifact using these cfgs, padding, or extra flags.
+# Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_EXTRA_FLAGS_RECEIPT)
+$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

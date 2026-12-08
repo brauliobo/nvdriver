@@ -1318,6 +1318,23 @@ pub unsafe extern "C" fn nv_rs_dma_reg_entry_at(
     true
 }
 
+/// Takes a record removed from the DMA map ledger off the live counters and returns its `dm_ptr`, or null when
+/// nothing was removed.
+fn retire_dma_record(rec: Option<DmaMapRecord>) -> *mut c_void {
+    match rec {
+        Some(rec) => {
+            unsafe {
+                DMA_MAP_COUNT -= 1;
+                if rec.needs_sync {
+                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
+                }
+            }
+            rec.dm_ptr as *mut c_void
+        }
+        None => ptr::null_mut(),
+    }
+}
+
 /// Removes the map registered for `(alloc_ptr, gpu_id, dev_ptr)`, for a map this call created and mapped no page.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_remove(
@@ -1326,57 +1343,24 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    match DmaMapLedger::remove_record(
+    retire_dma_record(DmaMapLedger::remove_record(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
-    ) {
-        Some(rec) => {
-            unsafe {
-                DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
-                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
-                }
-            }
-            rec.dm_ptr as *mut c_void
-        }
-        None => ptr::null_mut(),
-    }
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    match DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize) {
-        Some(rec) => {
-            unsafe {
-                DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
-                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
-                }
-            }
-            rec.dm_ptr as *mut c_void
-        }
-        None => ptr::null_mut(),
-    }
+    retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    match DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize) {
-        Some(rec) => {
-            unsafe {
-                DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
-                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
-                }
-            }
-            rec.dm_ptr as *mut c_void
-        }
-        None => ptr::null_mut(),
-    }
+    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
 }
 
 #[unsafe(no_mangle)]

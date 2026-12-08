@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rusd_schedule(ms: u32);
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
         token: u64,
@@ -139,6 +141,7 @@ fn is_gsp_gr_class(class: u32) -> bool {
         class,
         0x902d
             | 0xa140
+            | 0xcd40
             | 0xc5c0
             | 0xc6c0
             | 0xc7c0
@@ -2742,6 +2745,11 @@ pub(crate) fn post(
 ) {
     // RUSD objects freed by this escape (or before it) drop out of what GSP-RM polls
     rusd_reconcile(node);
+    // mapped 620 shadows of GSP-RM 580 buffers are kept current by the node's RUSD work
+    let ms = rusd_shadow_interval(node);
+    if ms != 0 {
+        unsafe { nv_rs_rusd_schedule(ms) };
+    }
     if value != 0 {
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         clear_pre_unmapped_dma();
@@ -4988,7 +4996,7 @@ fn post_alloc(
         }
         // `0xde` on a GPU with an RUSD buffer: the allocation's `polledDataMask` (`NV00DE_ALLOC_PARAMETERS`)
         rusd::CLASS => {
-            node.classes.rusd.object_gpu(client, object)?;
+            let gpu = node.classes.rusd.object_gpu(client, object)?;
             let mask = if params.len() >= 8 {
                 rd64(params, 0)
             } else {
@@ -5005,6 +5013,7 @@ fn post_alloc(
                 mask as u32,
                 st.0,
             );
+            rusd_refresh_gpu(node, gpu);
             Some(st.0)
         }
         c if gsp_only(c) => None,
@@ -7597,21 +7606,24 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
-/// `gpuCreateRusdMemory_IMPL` for a GA10x GPU just booted with GSP-RM 615: the RM API node's buffer for the GPU (made
-/// at the first boot, kept across GSP-RM restarts), handed to GSP-RM (`gpuRusdInitPhysical_KERNEL`, 0x2080_0afe with
-/// the page's DMA address, `memdescGetPhysAddr(AT_GPU)`), then the initial poll request. Failures are logged and
-/// leave the GPU without RUSD data, as the stock init path ignores them.
+/// `gpuCreateRusdMemory_IMPL` for a GA10x GPU just booted: the RM API node's buffer for the GPU (made at the first
+/// boot, kept across GSP-RM restarts), handed to GSP-RM (`gpuRusdInitPhysical_KERNEL`, 0x2080_0afe with the page's
+/// DMA address, `memdescGetPhysAddr(AT_GPU)`), then the initial poll request. Failures are logged and leave the GPU
+/// without RUSD data, as the stock init path ignores them. Under GSP-RM 580 the buffer is a shadow one
+/// (`rusd::SHADOW_PAGES`): GSP-RM gets the address `rusd::SHADOW_GSP_OFFSET` bytes in and writes the 580 layout
+/// there (`_gpushareddataInitGsp` and `_gpushareddataInitPollingFrequency` of 580.178.04, the same two controls).
 #[inline(never)]
 pub(crate) fn rusd_link(
     node: &mut Node,
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     g: &mut Ga10xGpu,
 ) {
-    if !g.gmc() || g.rusd_linked {
+    if g.rusd_linked {
         return;
     }
     let gpu = g.gpu_id;
-    let b = match node.rusd_buffer(os, gpu, g.mem.info.is_tesla) {
+    let shadow = !g.gmc();
+    let b = match node.rusd_buffer(os, gpu, g.mem.info.is_tesla, shadow) {
         Ok(b) => b,
         Err(st) => {
             trace(b"RUSD buffer not made (status)\0", st.0, 0, 0, 0);
@@ -7623,25 +7635,35 @@ pub(crate) fn rusd_link(
         trace(b"RUSD buffer has no DMA address\0", 0, 0, 0, 0);
         return;
     }
+    // a byte offset, not page 1: on a 64 KiB-page kernel page 1 is not where `rusd::refresh_shadow` reads
+    if shadow {
+        dma = rusd::shadow_gsp_dma(dma);
+    }
     let mut p = rusd::init_params(true, dma);
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
     let r = g.rm_control(c, s, rusd::cmd_init_user_shared_data(), &mut p);
     g.rusd_linked = r == Ok(0);
     crate::ga10x_gsp::note(
         g.pci,
-        b"gmc: RUSD buffer linked (DMA address, status, default poll interval ms)\0",
+        b"RUSD buffer linked (DMA address, status, default poll interval ms, 620 shadow)\0",
         dma,
         u64::from(err(r)),
         u64::from(b.default_interval_ms),
-        0,
+        u64::from(shadow),
     );
     // a GSP-RM without the buffer gets no poll requests (nothing would be written for them); the buffer stays
     // reserved and the next boot links it again (rusd_linked stays false)
     if !g.rusd_linked {
         return;
     }
-    // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it
-    let _ = node.classes.rusd.link(gpu, |_, req| rusd_send_on(g, req));
+    // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
+    // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
+    let mut first = true;
+    let _ = node.classes.rusd.link(gpu, |_, req| {
+        let with_interval = core::mem::take(&mut first) || !shadow;
+        rusd_send_on(g, req, with_interval)
+    });
+    rusd_refresh_gpu(node, gpu);
 }
 
 /// The SET_DATA_POLL RPC of `rmapi::rusd` (`_gpushareddataSendDataPollRpc`) on GSP-RM's internal subdevice.
@@ -7649,24 +7671,30 @@ fn rusd_send(gpu: u32, req: rusd::PollRequest) -> nv_rs_abi::NvStatus {
     let Some(g) = ga10x::get(gpu) else {
         return nv_rs_abi::NvStatus(ST_INVALID_STATE);
     };
-    rusd_send_on(g, req)
+    let with_interval = g.gmc();
+    rusd_send_on(g, req, with_interval)
 }
 
-/// [`rusd_send`] on a GPU the caller already holds.
-fn rusd_send_on(g: &mut Ga10xGpu, req: rusd::PollRequest) -> nv_rs_abi::NvStatus {
+/// [`rusd_send`] on a GPU the caller already holds. Without `with_interval` the request carries `pollFrequencyMs`
+/// 0, as 580.178.04's `_gpushareddataSendDataPollRpc` sends every request after the first.
+fn rusd_send_on(g: &mut Ga10xGpu, req: rusd::PollRequest, with_interval: bool) -> nv_rs_abi::NvStatus {
     // a GSP-RM without the buffer (INIT refused, or not linked again yet) gets no poll requests: refused, so the
     // table's confirmed state stays as it was and the next `rusd_link` sends the objects' aggregate
     if !g.rusd_linked {
         return nv_rs_abi::NvStatus(ST_INVALID_STATE);
     }
-    let mut p = rusd::set_data_poll_params(req);
+    let sent = rusd::PollRequest {
+        mask: req.mask,
+        interval_ms: if with_interval { req.interval_ms } else { 0 },
+    };
+    let mut p = rusd::set_data_poll_params(sent);
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
     let r = g.rm_control(c, s, rusd::cmd_set_data_poll(), &mut p);
     trace(
         b"RUSD SET_DATA_POLL (mask lo, mask hi, interval ms, status)\0",
-        req.mask as u32,
-        (req.mask >> 32) as u32,
-        req.interval_ms,
+        sent.mask as u32,
+        (sent.mask >> 32) as u32,
+        sent.interval_ms,
         err(r),
     );
     match r {
@@ -7716,7 +7744,87 @@ fn rusd_control(
         rd(params, 0),
         st.0,
     );
+    rusd_refresh_gpu(node, gpu);
     Some(st.0)
+}
+
+/// The shadow buffer of `gpu`, if any, brought up to date with what GSP-RM 580 wrote (`rusd::refresh_shadow`).
+fn rusd_refresh_gpu(node: &mut Node, gpu: u32) {
+    let Some(b) = node.classes.rusd.buffer(gpu).filter(|b| b.shadow) else {
+        return;
+    };
+    let base = unsafe { nv_rs_rmapi_os_kernel_address(b.pages) } as usize;
+    if base == 0 {
+        return;
+    }
+    let mut io = ShadowPages(base);
+    let n = rusd::refresh_shadow(&mut io);
+    if n != 0 {
+        // what the power and thermal readers see: the shadow's avgPowerUsage, instPowerUsage, powerPolicyStatus and
+        // temperatures[GPU] timestamps after the copy
+        let ts = |offset| rusd::ShadowIo::load(&io, offset) as u32;
+        trace(
+            b"RUSD shadow refresh (gpu, blocks copied, gpu temp ts lo, power policy ts lo)\0",
+            gpu,
+            n,
+            ts(2312),
+            ts(2520),
+        );
+        trace(
+            b"RUSD shadow refresh (gpu, avg power ts lo, inst power ts lo)\0",
+            gpu,
+            ts(2472),
+            ts(2496),
+            0,
+        );
+    }
+}
+
+/// The shortest poll interval (ms) of the shadows some `0xde` object maps; 0 for none.
+fn rusd_shadow_interval(node: &Node) -> u32 {
+    node.classes
+        .rusd
+        .mapped_shadows()
+        .map(|b| b.interval_ms.max(1))
+        .min()
+        .unwrap_or(0)
+}
+
+/// [`rusd_refresh_gpu`] for every shadow some `0xde` object maps; returns when to call it again (ms), 0 when no
+/// shadow is mapped. The caller holds the RM API node's lock.
+pub(crate) fn rusd_refresh(node: &mut Node) -> u32 {
+    let mut i = 0;
+    loop {
+        let Some(b) = node.classes.rusd.mapped_shadows().nth(i) else {
+            break;
+        };
+        rusd_refresh_gpu(node, b.gpu);
+        i += 1;
+    }
+    rusd_shadow_interval(node)
+}
+
+/// A shadow buffer's kernel mapping (`rusd::SHADOW_PAGES` pages of one coherent DMA range, `alloc_shared_data`).
+struct ShadowPages(usize);
+
+const SHADOW_BYTES: usize = rusd::SHADOW_PAGES as usize * 0x1000;
+
+impl rusd::ShadowIo for ShadowPages {
+    fn load(&self, offset: usize) -> u64 {
+        if offset > SHADOW_BYTES - 8 || offset % 8 != 0 {
+            return 0;
+        }
+        // SAFETY: an aligned word of the buffer's kernel mapping, which lives while the buffer is in the table (the
+        // caller holds the RM API node's lock); GSP-RM writes the source concurrently, hence volatile
+        unsafe { core::ptr::read_volatile((self.0 + offset) as *const u64) }
+    }
+    fn store(&mut self, offset: usize, value: u64) {
+        if offset > SHADOW_BYTES - 8 || offset % 8 != 0 {
+            return;
+        }
+        // SAFETY: as for `load`; userspace reads the shadow concurrently, hence volatile
+        unsafe { core::ptr::write_volatile((self.0 + offset) as *mut u64, value) }
+    }
 }
 
 /// Turns a `rm_control_with_copyback` result into an RM status only when a `status == 0`

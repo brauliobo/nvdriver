@@ -23,6 +23,17 @@ def load_module(name: str, rel_path: str):
 
 
 class TestBringupVerdict(unittest.TestCase):
+    def test_pri_error_words_cannot_confirm_register_state(self):
+        mod = load_module("bringup_verdict", "tools/bringup_verdict.py")
+        # The low bits of these error words happen to match the success masks.
+        bar1 = {"result": "00000000", "block_1704_after_bind": "badf0000",
+                "bind_status_1710": "badf1000"}
+        reasons = mod.bar1_failures(True, bar1)
+        self.assertTrue(any("0x1704 AFTER THE BIND" in reason for reason in reasons))
+        self.assertTrue(any("BIND STATUS 0x1710" in reason for reason in reasons))
+        reasons = mod.failures(8, {"sec2_stop": "bad00005"}, {}, None)
+        self.assertTrue(any("SEC2 NOT CONFIRMED STOPPED" in reason for reason in reasons))
+
     def test_builtin_check_passes(self) -> None:
         res = subprocess.run(
             [sys.executable, str(ROOT / "tools/bringup_verdict.py"), "--check"],

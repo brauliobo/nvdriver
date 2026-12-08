@@ -505,19 +505,7 @@ pub enum Error {
     MissingShstrtab,
 }
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if core::hint::black_box(a[i]) != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+use crate::le::idx::eq as bytes_eq;
 
 /// Bounds-checked borrowed view over an ELF64 GSP-RM firmware image.
 #[derive(Clone, Copy, Debug)]
@@ -605,14 +593,26 @@ impl<'a> GspFirmware<'a> {
         self.shnum
     }
 
-    fn section_name(&self, sh_name: u32) -> Option<&'a [u8]> {
+    fn section_name_matches(&self, sh_name: u32, target: &[u8]) -> bool {
         let start = sh_name as usize;
         if start >= self.shstr_size {
-            return None;
+            return false;
         }
         let tail = &self.bytes[self.shstr_off + start..self.shstr_off + self.shstr_size];
-        let len = tail.iter().position(|&b| b == 0)?;
-        Some(&tail[..len])
+        // An exact name must have a NUL immediately after the target, with no
+        // earlier NUL. Never scan an arbitrarily long unrelated name.
+        if tail.get(target.len()) != Some(&0) {
+            return false;
+        }
+        let mut i = 0;
+        while i < target.len() {
+            let byte = core::hint::black_box(tail[i]);
+            if byte == 0 || byte != target[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Looks up a section by exact ASCII name (e.g. `".fwimage"`, `".fwsignature_tu10x"`).
@@ -625,12 +625,10 @@ impl<'a> GspFirmware<'a> {
                 continue;
             }
             let sh_name = idx::u32(self.bytes, hdr);
-            if let Some(sec_name) = self.section_name(sh_name) {
-                if bytes_eq(sec_name, target) {
-                    let off = idx::u64(self.bytes, hdr + 24) as usize;
-                    let sz = idx::u64(self.bytes, hdr + 32) as usize;
-                    return Some(&self.bytes[off..off + sz]);
-                }
+            if self.section_name_matches(sh_name, target) {
+                let off = idx::u64(self.bytes, hdr + 24) as usize;
+                let sz = idx::u64(self.bytes, hdr + 32) as usize;
+                return Some(&self.bytes[off..off + sz]);
             }
         }
         None
@@ -747,6 +745,38 @@ mod tests {
         push_shdr(&mut buf, 21, 1, off_sig, sig.len());
         push_shdr(&mut buf, 40, 3, off_str, shstrtab.len());
         buf
+    }
+
+    #[test]
+    fn section_names_match_only_exact_terminated_bytes() {
+        let raw = build_fake_gsp_elf();
+        let fw = GspFirmware::parse(&raw).unwrap();
+        assert_eq!(fw.section(".fwimage"), Some(&b"GSP_IMAGE_PAYLOAD"[..]));
+        for name in [
+            ".fw",
+            ".fwimage\0",
+            ".fwimage\0.fwversion",
+            ".fwimagex",
+            "\0",
+        ] {
+            assert_eq!(fw.section(name), None);
+        }
+        assert!(fw.section_name_matches(0, b""));
+        assert!(!fw.section_name_matches(u32::MAX, b""));
+        assert!(!fw.section_name_matches(fw.shstr_size as u32, b""));
+        // The last name cannot match if the terminating byte lies beyond the
+        // string table, even when the ELF contains a zero just after it.
+        let mut bad = raw.clone();
+        bad[fw.shstr_off + fw.shstr_size - 1] = b'x';
+        let bad = GspFirmware::parse(&bad).unwrap();
+        assert_eq!(bad.section(".shstrtab"), None);
+        assert_eq!(bad.fwimage(), fw.fwimage());
+        let mut names = raw.clone();
+        let off = fw.shstr_off;
+        names[off + 2] = 0;
+        let names = GspFirmware::parse(&names).unwrap();
+        assert!(!names.section_name_matches(1, b".\0wimage"));
+        assert!(names.section_name_matches(1, b"."));
     }
 
     #[test]

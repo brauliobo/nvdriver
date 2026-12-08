@@ -258,6 +258,11 @@ def main() -> int:
         print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
         return 1
 
+    nccl_available = dist.is_available() and dist.is_nccl_available()
+    if n_gpus > 1 and not nccl_available:
+        print(json.dumps({"passed": False, "error": "multi-GPU parity requires PyTorch with NCCL support"}))
+        return 1
+
     single = run_single_gpu_suite(0)
     nccl_results = None
     if n_gpus > 1:
@@ -288,7 +293,7 @@ def main() -> int:
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "cudnn_version": torch.backends.cudnn.version(),
-        "nccl_version": list(torch.cuda.nccl.version()),
+        "nccl_version": list(torch.cuda.nccl.version()) if nccl_available else None,
         "device_count": n_gpus,
         "device_name": torch.cuda.get_device_name(0),
         "single_gpu": single,

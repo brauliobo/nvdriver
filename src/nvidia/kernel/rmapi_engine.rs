@@ -49,6 +49,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
@@ -1393,61 +1394,20 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
-        self.last_map_unconfirmed = false;
-        self.last_map_touched_ptes = false;
-        let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        if page_count == 0 {
-            return Ok(());
-        }
-        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
-        // address space before any PTE is written, instead of an overflow trap.
-        let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
-        va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        let mut idx = 0u64;
-        let mut written = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let pte4k = match self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
-                Ok(p) => p,
-                Err(st) => {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(st);
-                }
-            };
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
+        let gpu_id = self.gpu_id;
+        self.map_rm_default_ptes(
+            va_base,
+            page_count,
+            restore_sparse,
+            |_| true,
+            |page| {
                 let mut phys = 0u64;
-                if unsafe {
-                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + idx + i, &mut phys)
-                } != 0
-                {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(status::NO_MEMORY);
+                if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + page, &mut phys) } != 0 {
+                    return None;
                 }
-                let pte = default_space_sysmem_pte(phys, read_only, volatile);
-                if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
-                {
-                    // Only include the current page in rollback if either 32-bit half may have
-                    // been stored; a failure before any store preserves an existing exact remap.
-                    let rollback_pages = written + u64::from(may_have_stored);
-                    self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
-                    return Err(st);
-                }
-                written += 1;
-            }
-            idx += chunk;
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        Ok(())
+                Some(default_space_sysmem_pte(phys, read_only, volatile))
+            },
+        )
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
@@ -1590,10 +1550,30 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
+        self.map_rm_default_ptes(
+            va_base,
+            size.div_ceil(0x1000),
+            restore_sparse,
+            |span| vram_phys.checked_add(span - 1).is_some(),
+            |page| Some(default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)),
+        )
+    }
+
+    /// The PTE loop of [`Self::map_rm_default_sysmem_with_flags`] and [`Self::map_rm_default_vram_with_flags`]:
+    /// after the range checks (`va_base` and `phys_span_ok(span)`, both `NV_ERR_NO_MEMORY`), writes `pte(page)` for
+    /// each of the `page_count` pages (`None`: `NV_ERR_NO_MEMORY`), then flushes the bus and invalidates the TLB.
+    /// Any failure rolls back the PTEs written so far (restoring `SPARSE_PTE` when `restore_sparse`).
+    fn map_rm_default_ptes(
+        &mut self,
+        va_base: u64,
+        page_count: u64,
+        restore_sparse: bool,
+        phys_span_ok: impl FnOnce(u64) -> bool,
+        mut pte: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        let page_count = size.div_ceil(0x1000);
         if page_count == 0 {
             return Ok(());
         }
@@ -1601,7 +1581,9 @@ impl LiveEngine {
         // address space before any PTE is written, instead of an overflow trap.
         let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
         va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        vram_phys.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
+        if !phys_span_ok(span) {
+            return Err(status::NO_MEMORY);
+        }
         let mut idx = 0u64;
         let mut written = 0u64;
         while idx < page_count {
@@ -1616,11 +1598,15 @@ impl LiveEngine {
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
-                let phys = vram_phys + (idx + i) * 0x1000;
-                let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
+                let Some(value) = pte(idx + i) else {
+                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
+                    return Err(status::NO_MEMORY);
+                };
                 if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
+                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, value)
                 {
+                    // Only include the current page in rollback if either 32-bit half may have
+                    // been stored; a failure before any store preserves an existing exact remap.
                     let rollback_pages = written + u64::from(may_have_stored);
                     self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
                     return Err(st);
@@ -2720,45 +2706,15 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
-        if self.scrub_ce.retire_pending {
-            return if self.stop_scrub_ce(runlists) {
-                ScrubCeOutcome::Unavailable
-            } else {
-                ScrubCeOutcome::RetirePending
-            };
-        }
-        if !self.scrub_ce.active || bytes == 0 {
-            return ScrubCeOutcome::Unavailable;
-        }
-        let mut cur = dst_phys;
-        let mut rem = bytes;
-        while rem > 0 {
-            let seq = self.scrub_ce.seq.wrapping_add(1).max(1);
-            let encoded = unsafe {
-                let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
-                nv_rs_core::gpu::gv100_ce_scrub::encode_memset_zero_push(
-                    cur,
-                    rem,
-                    SCRUB_SEM_VA,
-                    seq,
-                    scratch,
-                )
-            };
-            let Some((dwords, covered)) = encoded else {
-                return ScrubCeOutcome::Unavailable;
-            };
-            if dwords == 0 || covered == 0 {
-                break;
-            }
-            match self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
-                ScrubCeOutcome::Done => {}
-                other => return other,
-            }
-            self.scrub_ce.seq = seq;
-            cur = cur.wrapping_add(covered);
-            rem -= covered;
-        }
-        ScrubCeOutcome::Done
+        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
+            nv_rs_core::gpu::gv100_ce_scrub::encode_memset_zero_push(
+                dst_phys.wrapping_add(done),
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                scratch,
+            )
+        })
     }
 
     /// Hardware-copies `bytes` between physical VRAM addresses using GV100 CE `0xC3B5`.
@@ -2770,6 +2726,27 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
+        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
+            nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
+                dst_phys.wrapping_add(done),
+                src_phys.wrapping_add(done),
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                scratch,
+            )
+        })
+    }
+
+    /// The scrub CE's chunk loop for [`Self::scrub_ce_memset_zero`] and [`Self::scrub_ce_copy`]: `encode(done, rem,
+    /// seq, scratch)` builds the push for the bytes from offset `done` on (`rem` left) and returns its dword count and
+    /// the bytes it covers; each push is submitted and waited for before the next.
+    fn scrub_ce_chunks(
+        &mut self,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+        encode: impl Fn(u64, u64, u32, &mut [u32]) -> Option<(usize, u64)>,
+    ) -> ScrubCeOutcome {
         if self.scrub_ce.retire_pending {
             return if self.stop_scrub_ce(runlists) {
                 ScrubCeOutcome::Unavailable
@@ -2780,21 +2757,12 @@ impl LiveEngine {
         if !self.scrub_ce.active || bytes == 0 {
             return ScrubCeOutcome::Unavailable;
         }
-        let mut cur_dst = dst_phys;
-        let mut cur_src = src_phys;
         let mut rem = bytes;
         while rem > 0 {
             let seq = self.scrub_ce.seq.wrapping_add(1).max(1);
             let encoded = unsafe {
                 let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
-                nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
-                    cur_dst,
-                    cur_src,
-                    rem,
-                    SCRUB_SEM_VA,
-                    seq,
-                    scratch,
-                )
+                encode(bytes - rem, rem, seq, scratch)
             };
             let Some((dwords, covered)) = encoded else {
                 return ScrubCeOutcome::Unavailable;
@@ -2807,8 +2775,6 @@ impl LiveEngine {
                 other => return other,
             }
             self.scrub_ce.seq = seq;
-            cur_dst = cur_dst.wrapping_add(covered);
-            cur_src = cur_src.wrapping_add(covered);
             rem -= covered;
         }
         ScrubCeOutcome::Done
@@ -3152,6 +3118,18 @@ impl LiveEngine {
                         ack_type: 1,
                         cache_level: 0,
                     });
+                if unsafe { nv_rs_pascal_tlb_ack() } != 0 {
+                    // `pascal_tlb_ack`: the same three writes, with the waits nouveau and the
+                    // BAR1 invalidate here use (space before, PRI_FIFO_EMPTY set after); the
+                    // legacy poll below waits for bit 15 clear, which an idle MMU never shows.
+                    self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
+                    for op in &ops[..3] {
+                        self.exec_legacy_mmio_checked(*op)?;
+                    }
+                    self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
+                    self.flush_bus_checked()?;
+                    return Ok(());
+                }
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;
                 }
@@ -3233,6 +3211,26 @@ impl LiveEngine {
                 Err(status::TIMEOUT)
             }
         }
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads), propagating PCI
+    /// read errors and `u32::MAX` bus-loss reads as distinct statuses from `TIMEOUT`.
+    fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
+        for _ in 0..10_000 {
+            let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
+            if v == u32::MAX {
+                return Err(status::INVALID_STATE);
+            }
+            if ready(v) {
+                return Ok(());
+            }
+        }
+        Err(status::TIMEOUT)
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+        self.poll_mmu_ctrl_checked(ready).is_ok()
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.

@@ -2776,6 +2776,13 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
 #endif
+	} else {
+		/* A connected output may have lost its EDID since the previous probe. */
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+		drm_edid_connector_update(connector, NULL);
+#else
+		drm_connector_update_edid_property(connector, NULL);
+#endif
 	}
 	kfree(edid_buf);
 
@@ -2808,6 +2815,9 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						break;
 					}
 				}
+				/* A full snapshot may have more displays than fit in conns. */
+				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+					nv_conn->info.connected = 0;
 			}
 			kfree(conns);
 		}
@@ -3378,6 +3388,35 @@ static void __exit nv_rs_drm_exit(void)
 	mutex_lock(&nv_rs_drm_reg_lock);
 	nv_rs_drm_exiting = true;
 	mutex_unlock(&nv_rs_drm_reg_lock);
+
+	/*
+	 * Turn every head off while the KMS vblank callback is still connected.
+	 * drm_atomic_helper_shutdown() (and the fbdev framebuffer removal done by
+	 * drm_dev_unplug()) wait for vblank/flip_done on active CRTCs; once
+	 * set_drm_callbacks(NULL) runs, nv_rs_drm_cb_vblank() is no longer called,
+	 * the vblank counter freezes and every active CRTC costs a
+	 * drm_atomic_helper_wait_for_vblanks WARN plus a 10 s flip_done timeout.
+	 * Take DRM device references under the list lock and shut down without it:
+	 * nv_rs_drm_cb_vblank() needs nv_rs_drm_list_lock to deliver the vblanks
+	 * the shutdown commit is waiting for.
+	 */
+	if (modeset) {
+		struct drm_device *devs[NV_RS_KMS_MAX_GPUS];
+		unsigned int n = 0, i;
+
+		mutex_lock(&nv_rs_drm_list_lock);
+		list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
+			if (nv_dev->dev && n < ARRAY_SIZE(devs)) {
+				drm_dev_get(nv_dev->dev);
+				devs[n++] = nv_dev->dev;
+			}
+		}
+		mutex_unlock(&nv_rs_drm_list_lock);
+		for (i = 0; i < n; i++) {
+			drm_atomic_helper_shutdown(devs[i]);
+			drm_dev_put(devs[i]);
+		}
+	}
 
 	nv_kms.set_drm_callbacks(NULL);
 

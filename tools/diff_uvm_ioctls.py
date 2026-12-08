@@ -170,7 +170,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root580", default=os.environ.get("OPEN_GPU_ROOT_580", ""))
     ap.add_argument("--root615", default=os.environ.get("OPEN_GPU_ROOT_615", ""))
-    ap.add_argument("--show", nargs="*", default=[], help="print these ioctls' 615 layouts")
+    ap.add_argument("--show", nargs="*", default=[], help="print the 615 layout, or the 580 layout for removed ioctls")
     ap.add_argument("--check-rust", action="store_true")
     ap.add_argument("--profile", default="615.71.09", help="driver profile whose UVM routes --check-rust checks")
     args = ap.parse_args()
@@ -194,6 +194,9 @@ def main() -> int:
             diffs += 1
             where = "only580" if name not in n6 else "only615"
             print(f"{where:7s} {int(n5.get(name, n6.get(name))):#010x} {name}")
+            layout = (l5 if name not in n6 else l6).get(t)
+            if name in args.show and layout:
+                print("        " + layout.replace("\n", "\n        "))
             continue
         a, b = l5.get(t), l6.get(t)
         size = re.search(r"total size \(bytes\):\s*(\d+)", b or "")

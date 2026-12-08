@@ -89,7 +89,9 @@ mod kernel_alloc {
     /// `nv_rs_rmapi_kvzalloc`/`nv_rs_rmapi_kvfree`, which count the RM API
     /// node's live allocations.
     pub struct RmapiHeap;
-    impl Heap for RmapiHeap {
+    // SAFETY: `kvzalloc(GFP_KERNEL)` behind a live-allocation counter: exclusive
+    // zeroed memory or NULL, aligned to at least 8 bytes; `kvfree` from any thread.
+    unsafe impl Heap for RmapiHeap {
         const INITIAL_CAP: usize = 16;
         #[inline]
         fn alloc(bytes: usize) -> *mut c_void {
@@ -193,6 +195,17 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
+// hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
+unsafe extern "C" {
+    fn nv_rs_hwmon_update_sample(
+        gpu_id: u32,
+        sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+    );
+    fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
+    fn nv_rs_hwmon_mark_polled(gpu_id: u32);
+    fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -211,20 +224,6 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     temp_crit_c: u32,
 ) {
     unsafe {
-        #[cfg(not(test))]
-        unsafe extern "C" {
-            fn nv_rs_hwmon_update_sample(
-                gpu_id: u32,
-                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
-            );
-            fn nv_rs_hwmon_set_limits(
-                gpu_id: u32,
-                power_cap_mw: u32,
-                temp_max_c: u32,
-                temp_crit_c: u32,
-            );
-            fn nv_rs_hwmon_mark_polled(gpu_id: u32);
-        }
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
             #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
@@ -1260,6 +1259,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,
@@ -1786,6 +1786,36 @@ pub(crate) unsafe fn stop_channel_context(
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
 
+/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
+/// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
+/// only holds a reference, so the 300-byte object is not copied with the facts.
+/// One slot per GPU the node can hold (`MAX_GPUS`), not per runtime engine: a slot is never
+/// freed (a `GpuFacts` may still refer to it), and the GPU id is the PCI domain, bus and
+/// slot, so a GPU that comes back gets its own slot again.
+#[cfg(not(nv_rs_edu_guest))]
+const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
+    [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+    if gpu_id == 0 {
+        return None;
+    }
+    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    let slot = owners
+        .iter()
+        .position(|&o| o == gpu_id)
+        .or_else(|| owners.iter().position(|&o| o == 0))?;
+    owners[slot] = gpu_id;
+    Some(slot)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -1879,6 +1909,7 @@ pub(crate) unsafe fn activate_runtime(
             });
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
+            f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -2245,6 +2276,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 }
             }
+            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                // Set on every activation: an unreadable SKU must not keep the one an earlier
+                // activation of this record read, so it falls back to "896".
+                facts.vbios_chip_sku =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+                facts.gp100_inforom = None;
+                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
+                // and is only written here.
+                if let Some(slot) = gp100_inforom_slot(gpu_id) {
+                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
+                    // A failed PCI read gives a priv error word, which stops the reader,
+                    // instead of the zero `rd` would give.
+                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
+                        facts.gp100_inforom = Some(&*ir);
+                    }
+                }
+            }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
@@ -2329,6 +2378,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    facts.gv100_gr_static_info_loaded = false;
                     facts.video = None;
                     facts.gp104_topology = None;
                 }
@@ -2728,6 +2778,9 @@ struct PowerLimitSlot {
     gpu_id: AtomicU32,
     limit_mw: AtomicU32,
     activity_epoch: AtomicU32,
+    vbios_min_mw: AtomicU32,
+    vbios_default_mw: AtomicU32,
+    vbios_max_mw: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -2736,6 +2789,9 @@ impl PowerLimitSlot {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
+            vbios_min_mw: AtomicU32::new(0),
+            vbios_default_mw: AtomicU32::new(0),
+            vbios_max_mw: AtomicU32::new(0),
         }
     }
 }
@@ -2747,20 +2803,25 @@ fn power_limit_slot(gpu_id: u32, allocate: bool) -> Option<&'static PowerLimitSl
     if gpu_id == 0 {
         return None;
     }
+    // Pass 1: always search the entire table for an existing entry before claiming an
+    // empty slot, so a released slot earlier in the table cannot shadow a live GPU.
     for slot in &GPU_POWER_LIMITS {
-        let cur = slot.gpu_id.load(Ordering::Acquire);
-        if cur == gpu_id {
+        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
             return Some(slot);
         }
-        if cur == 0 && allocate {
-            if slot
-                .gpu_id
-                .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                || slot.gpu_id.load(Ordering::Acquire) == gpu_id
-            {
-                return Some(slot);
-            }
+    }
+    if !allocate {
+        return None;
+    }
+    // Pass 2: claim the first free slot.
+    for slot in &GPU_POWER_LIMITS {
+        if slot
+            .gpu_id
+            .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || slot.gpu_id.load(Ordering::Acquire) == gpu_id
+        {
+            return Some(slot);
         }
     }
     None
@@ -2778,6 +2839,143 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// Records VBIOS `PWR_POLICY` TGP limits `(min_mw, default_mw, max_mw)` for `gpu_id`
+/// and publishes `default_mw` to hwmon/rmapi when no user power limit has been set yet.
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+#[inline]
+pub(crate) fn set_gpu_vbios_power_limits(
+    gpu_id: u32,
+    min_mw: u32,
+    default_mw: u32,
+    max_mw: u32,
+) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        // Publish `min`/`default` before `max` (Release) so readers loading `max` first
+        // with Acquire observe a consistent triplet.
+        slot.vbios_min_mw.store(min_mw, Ordering::Relaxed);
+        slot.vbios_default_mw.store(default_mw, Ordering::Relaxed);
+        slot.vbios_max_mw.store(max_mw, Ordering::Release);
+        if let Some(cap_mw) = retarget_user_limit(slot, min_mw, max_mw, Some(default_mw)) {
+            publish_power_cap_mw(gpu_id, cap_mw);
+        }
+    }
+}
+
+/// The cap to publish once `slot`'s envelope became `[min_mw, max_mw]`: `default_mw` when no
+/// user limit is set (`limit_mw == 0`), else the user limit clamped into the envelope, stored
+/// and returned only when clamping changed it.
+fn retarget_user_limit(
+    slot: &PowerLimitSlot,
+    min_mw: u32,
+    max_mw: u32,
+    default_mw: Option<u32>,
+) -> Option<u32> {
+    let cur_user = slot.limit_mw.load(Ordering::Acquire);
+    if cur_user == 0 {
+        return default_mw;
+    }
+    let clamped = cur_user.clamp(min_mw, max_mw);
+    if clamped == cur_user {
+        return None;
+    }
+    slot.limit_mw.store(clamped, Ordering::Release);
+    Some(clamped)
+}
+
+/// Clears `slot`'s VBIOS `PWR_POLICY` limits; whether it had any.
+fn take_vbios_power_limits(slot: &PowerLimitSlot) -> bool {
+    let had = slot.vbios_max_mw.swap(0, Ordering::AcqRel) != 0;
+    slot.vbios_min_mw.store(0, Ordering::Relaxed);
+    slot.vbios_default_mw.store(0, Ordering::Relaxed);
+    had
+}
+
+/// Publishes `cap_mw` as `gpu_id`'s power cap to the RM API side and to hwmon (`power1_cap`).
+fn publish_power_cap_mw(gpu_id: u32, cap_mw: u32) {
+    // SAFETY: plain values; the C side looks the GPU up under its own lock.
+    unsafe {
+        nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw);
+        nv_rs_hwmon_set_limits(gpu_id, cap_mw, 0, 0);
+    }
+}
+
+#[inline]
+fn gpu_vbios_power_limits(gpu_id: u32) -> Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> {
+    let slot = power_limit_slot(gpu_id, false)?;
+    let max_mw = slot.vbios_max_mw.load(Ordering::Acquire);
+    if max_mw == 0 {
+        return None;
+    }
+    let limits = nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: slot.vbios_min_mw.load(Ordering::Relaxed),
+        default_mw: slot.vbios_default_mw.load(Ordering::Relaxed),
+        max_mw,
+    };
+    limits.is_ordered().then_some(limits)
+}
+
+/// Clears cached VBIOS `PWR_POLICY` limits for `gpu_id` without allocating a new slot,
+/// and reconciles the published cap with the board fallback envelope (publishing
+/// `fallback.default_mw` when no user override is set, or clamping an active override)
+/// so RMAPI, `PowerCapGovernor`, and hwmon stay in sync.
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+#[inline]
+pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) {
+    let fallback = nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id);
+    let Some(slot) = power_limit_slot(gpu_id, false) else {
+        return;
+    };
+    let had_vbios = take_vbios_power_limits(slot);
+    let default_mw = had_vbios.then_some(fallback.default_mw);
+    if let Some(cap_mw) = retarget_user_limit(slot, fallback.min_mw, fallback.max_mw, default_mw) {
+        publish_power_cap_mw(gpu_id, cap_mw);
+    }
+}
+
+/// Resets and releases an existing `PowerLimitSlot` on GPU removal without allocating a
+/// slot for a GPU that never had one.
+#[inline]
+fn reset_gpu_power_limit_slot(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, false) {
+        take_vbios_power_limits(slot);
+        slot.limit_mw.store(0, Ordering::Relaxed);
+        slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.gpu_id.store(0, Ordering::Release);
+    }
+}
+
+/// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
+/// when set, otherwise the captured VBIOS `PWR_POLICY` default or board fallback default.
+/// Preserves `limit_mw == 0` as the no-override sentinel.
+#[inline]
+pub(crate) fn gpu_reported_power_cap_mw(
+    gpu_id: u32,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) -> u32 {
+    let user_lim = gpu_power_limit_mw(gpu_id);
+    if user_lim != 0 {
+        user_lim
+    } else {
+        gpu_default_power_limit_mw(gpu_id, arch, pci_device_id)
+    }
+}
+
+/// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
+/// limit when available, otherwise the board-derived fallback (`pwr_limits_for_board`).
+#[inline]
+pub(crate) fn gpu_default_power_limit_mw(
+    gpu_id: u32,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) -> u32 {
+    gpu_vbios_power_limits(gpu_id)
+        .map(|l| l.default_mw)
+        .unwrap_or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id).default_mw
+        })
 }
 
 #[inline]
@@ -3104,6 +3302,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
+        reset_gpu_power_limit_slot(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
@@ -3257,7 +3456,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             escape,
             control_node,
         };
-        match (&*node).prepare_with_file_owner(&call, file_owner, block(top, top_length)) {
+        let build_major = if escape == nv_rs_core::rmapi::escape::RM_ALLOC {
+            current_build_major()
+        } else {
+            None
+        };
+        match (&*node).prepare_with_file_owner(
+            &call,
+            file_owner,
+            build_major,
+            block(top, top_length),
+        ) {
             Step::Finish(value) => {
                 ptr::write(result, value);
                 1
@@ -3942,6 +4151,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     nested_length: usize,
     writes: *mut RmapiWrite,
     write_count: *mut u32,
+    build_major: *mut u32,
 ) -> i32 {
     unsafe {
         if !valid(node)
@@ -3951,10 +4161,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             || (nested.is_null() && nested_length != 0)
             || writes.is_null()
             || write_count.is_null()
+            || build_major.is_null()
         {
             return EINVAL;
         }
         ptr::write(write_count, 0);
+        ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
         let caller_pid = {
@@ -4085,6 +4297,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 } else if let Some(target_gpu) =
                     (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {
+                    if matches!(
+                        cmd,
+                        0x2080_a618
+                            | 0x2080_a619
+                            | 0x2080_a61a
+                            | 0x2080_a61d
+                            | 0x2080_a61f
+                            | 0x2080_e61d
+                            | 0x2080_e61e
+                    ) {
+                        let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
+                        if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                            if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
+                                f.set_vbios_pwr_limits(limits, has_user_override);
+                            } else {
+                                f.clear_vbios_pwr_limits(has_user_override);
+                            }
+                        }
+                    }
                     if !crate::ga10x::is_ga10x(target_gpu)
                         && !crate::gsp_bringup::has_session_for(target_gpu)
                     {
@@ -4268,19 +4499,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_mw(gid, f.power_limit_mw);
-                                unsafe extern "C" {
-                                    fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
-                                    fn nv_rs_hwmon_set_limits(
-                                        gpu_id: u32,
-                                        power_cap_mw: u32,
-                                        temp_max_c: u32,
-                                        temp_crit_c: u32,
-                                    );
-                                }
-                                nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
                                 // GPUs without a live telemetry poll never refresh `power1_cap`, so
-                                // publish the accepted (or reset-to-default) limit here as well.
-                                nv_rs_hwmon_set_limits(gid, f.power_limit_mw, 0, 0);
+                                // publish the accepted (or reset-to-default) limit to hwmon as well.
+                                publish_power_cap_mw(gid, f.power_limit_mw);
                             }
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000
@@ -4464,6 +4685,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        if caller_pid != 0
+            && value == 0
+            && is_build_version_escape(escape, top)
+            && top.get(28..32) == Some(&[0; 4])
+        {
+            let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+            let major = nv_rs_core::rmapi::node::build_version_reply_major(
+                cmd,
+                block(params, params_length),
+                &pending,
+            );
+            ptr::write(build_major, major.unwrap_or(0));
+        }
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
             let mut out_write = RmapiWrite {
                 address: write.address,
@@ -4525,6 +4759,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
+                build_versions::clear();
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
             ptr::drop_in_place(node);
@@ -4631,6 +4866,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         }
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
+                // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
+                // register transcript. It has no FECS or physical graphics engine to start.
+                #[cfg(nv_rs_edu_guest)]
+                {
+                    let gpus = &mut (&mut *node).gpus;
+                    if let Some(f) = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts_mut(id)) {
+                        f.gv100_gr_static_info_loaded = f.is_gv100() && f.pci_device_id == 0x11e8_1234;
+                    }
+                }
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
                 // (not `words[0]`, which is `0x1373a0` JTAG).
@@ -4735,6 +4979,31 @@ fn auto_default_version_for_abi() -> &'static [u8] {
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if crate::ga10x::gsp_enabled() {
+            // When `driver_version=auto` runs on a host that only carries 580.196.07 GSP-RM
+            // firmware (e.g. distro security updates replacing 580.178.04), select 580.196.07
+            // up front so the very first CUDA client sees the matching release before GPU open
+            // and `gsprm_load` does not emit a spurious -ENOENT trying 580.178.04 first.
+            // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
+            // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
+            let has_178 = unsafe {
+                nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_tu10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
+            };
+            if !has_178 {
+                let has_196 = unsafe {
+                    nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                };
+                if has_196 {
+                    return b"580.196.07";
+                }
+            }
+        }
         nv_rs_core::rmapi::client::default_auto_driver_version(
             crate::ga10x::gsp_enabled(),
             crate::gsp_bringup::gsp_abi(),
@@ -4781,7 +5050,81 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
     }
 }
 
-/// Returns the unambiguous RM major version negotiated by open control fds of `pid`.
+#[cfg(not(nv_rs_edu_guest))]
+mod build_versions {
+    use core::{ffi::c_void, num::NonZeroU32, ptr};
+    use nv_rs_core::rmapi::build_versions::BuildVersions;
+
+    unsafe extern "C" {
+        fn nv_rs_rmapi_current_tgid(retain: bool) -> *mut c_void;
+        fn nv_rs_rmapi_tgid_alive(tgid: *mut c_void) -> bool;
+        fn put_pid(tgid: *mut c_void);
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct TgidRef(*mut c_void);
+
+    impl Drop for TgidRef {
+        fn drop(&mut self) {
+            unsafe { put_pid(self.0) };
+        }
+    }
+
+    // Lookups, reservations, and completion hold nv_rs_rmapi_lock. Shutdown
+    // runs after the device files have been drained.
+    static mut VERSIONS: BuildVersions<TgidRef, super::kernel_alloc::KernelAlloc> =
+        BuildVersions::new();
+
+    pub(super) unsafe fn lookup() -> Option<u32> {
+        let tgid = unsafe { nv_rs_rmapi_current_tgid(false) };
+        unsafe { (&*ptr::addr_of!(VERSIONS)).lookup(|process| process.0 == tgid) }
+    }
+
+    pub(super) unsafe fn reserve() -> Option<usize> {
+        let tgid = TgidRef(unsafe { nv_rs_rmapi_current_tgid(true) });
+        unsafe {
+            (&mut *ptr::addr_of_mut!(VERSIONS))
+                .reserve(tgid, |process| nv_rs_rmapi_tgid_alive(process.0))
+        }
+    }
+
+    pub(super) unsafe fn finish(reservation: usize, major: u32) {
+        unsafe { (&mut *ptr::addr_of_mut!(VERSIONS)).finish(reservation, NonZeroU32::new(major)) };
+    }
+
+    pub(super) unsafe fn clear() {
+        unsafe { (&mut *ptr::addr_of_mut!(VERSIONS)).clear() };
+    }
+}
+
+/// Reserve a slot before delivering a build-version reply. The caller holds the RM node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_reserve_build_version() -> usize {
+    #[cfg(not(nv_rs_edu_guest))]
+    return unsafe { build_versions::reserve() }.unwrap_or(usize::MAX);
+    #[cfg(nv_rs_edu_guest)]
+    usize::MAX
+}
+
+/// Commit or discard a reply under the RM node lock. Zero denotes a failed copyout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_finish_build_version(reservation: usize, major: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        build_versions::finish(reservation, major)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (reservation, major);
+}
+
+fn current_build_major() -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    return unsafe { build_versions::lookup() };
+    #[cfg(nv_rs_edu_guest)]
+    None
+}
+
+/// Returns the current process's unambiguous RM major version for UVM open.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock()`.
@@ -4796,7 +5139,7 @@ pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
             if node.is_null() {
                 return None;
             }
-            (&*node).negotiated_major_for_pid(pid)
+            (&*node).negotiated_major_for_pid(pid, current_build_major())
         }
     }
     #[cfg(nv_rs_edu_guest)]
@@ -5179,6 +5522,22 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_has_tracked(node: *mut Node) -> bool {
         }
         let tbl = &(&*node).gpu_nice;
         tbl.active_tsg_count() > 0 || tbl.active_pid_count() > 0
+    }
+}
+
+/// Copies what GSP-RM 580 wrote into the mapped 620-layout RUSD shadows (`gsp_route::rusd_refresh`); returns the
+/// delay in ms before the next call, 0 when no shadow is mapped.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rusd_refresh(node: *mut Node) -> u32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        crate::gsp_route::rusd_refresh(&mut *node)
     }
 }
 

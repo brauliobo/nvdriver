@@ -21,6 +21,14 @@ fi
 trap 'exit 1' HUP INT TERM
 exec 9>>"$OUT/.build.lock"
 lock_wait=${NV_RS_INITRAMFS_LOCK_WAIT:-600}
+# Some test builtins saturate an overflowing operand. printf reports overflow,
+# but reads leading zeros as octal, so pass it the decimal digits without padding.
+digits=${lock_wait#+}
+digits=${digits#"${digits%%[!0]*}"}
+if ! [ "$lock_wait" -ge 0 ] 2>/dev/null || ! printf '%d' "${digits:-0}" >/dev/null 2>&1; then
+    echo "error: NV_RS_INITRAMFS_LOCK_WAIT must be a nonnegative integer: $lock_wait" >&2
+    exit 1
+fi
 lock_waited=0
 while :; do
     if flock -n 9; then
@@ -152,19 +160,32 @@ cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
 
+stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
+trap 'rm -f "$stage/vmlinuz" "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
+
 # Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
 # world-readable), else /boot/vmlinuz-<release> directly if readable, else via sudo.
-if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
-elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
-elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
-else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
-if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
+if [ -n "${NV_RS_VMLINUZ:-}" ]; then
+    cat "$NV_RS_VMLINUZ"
+elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then
+    cat "/usr/lib/modules/$(uname -r)/vmlinuz"
+elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then
+    cat "/boot/vmlinuz-$(uname -r)"
+else
+    sudo -n cat "/boot/vmlinuz-$(uname -r)"
+fi > "$stage/vmlinuz"
+if [ ! -s "$stage/vmlinuz" ]; then
+    echo "error: empty kernel image" >&2
+    exit 1
+fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# devtmpfs provides the real console even when the host stages an unprivileged archive.
+exec </dev/console >/dev/console 2>&1
 echo NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
@@ -195,14 +216,13 @@ else
 fi
 INIT
 chmod +x "$FS/init"
-# Check each writer before publishing the archive. A POSIX pipeline only
+# Check each writer before publishing either boot file. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.
-stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
-trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
 (
     cd "$FS"
     find . -print0 > "$stage/files"
     cpio --null -o -H newc < "$stage/files" > "$stage/archive"
 )
 gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
+mv "$stage/vmlinuz" "$OUT/vmlinuz"
 mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"

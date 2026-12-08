@@ -30,6 +30,7 @@ class ArchiveBuildTests(unittest.TestCase):
             artifact.write_text("synthetic fixture\n", encoding="utf-8")
 
         self.output = self.root / "target/vm/initramfs.cpio.gz"
+        self.kernel_output = self.output.with_name("vmlinuz")
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
         self.stub("sudo", 'echo "unexpected sudo invocation" >&2\nexit 99')
@@ -39,34 +40,61 @@ class ArchiveBuildTests(unittest.TestCase):
         command.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
         command.chmod(0o755)
 
-    def build(self):
+    def build(self, kernel=None):
         env = dict(os.environ, BUSYBOX=str(self.root / "busybox"),
-                   NV_RS_VMLINUZ=str(self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
+                   NV_RS_VMLINUZ=str(kernel or self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         result = subprocess.run(["/bin/sh", str(self.script)], env=env,
                                 capture_output=True, text=True, check=False)
         self.assertNotIn("unexpected sudo invocation", result.stderr)
         self.assertFalse(list(self.output.parent.glob(".initramfs.*")))
         return result
 
-    def test_cpio_failure_does_not_replace_a_known_good_archive(self):
-        self.output.write_bytes(b"previous archive")
-        self.stub("cpio", 'cat >/dev/null\nprintf "partial archive"\nexit 1')
-        result = self.build()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.output.read_bytes(), b"previous archive")
+    def test_archive_writer_failure_preserves_previous_kernel_and_archive(self):
+        for writer in ("cpio", "gzip"):
+            with self.subTest(writer=writer):
+                self.kernel_output.write_bytes(b"previous kernel")
+                self.output.write_bytes(b"previous archive")
+                self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
+                self.stub(writer, 'cat >/dev/null\nprintf "partial archive"\nexit 1')
+                result = self.build()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output.read_bytes(), b"previous archive")
+                self.assertEqual(self.kernel_output.read_bytes(), b"previous kernel")
 
-    def test_find_failure_does_not_publish_an_archive(self):
+    def test_missing_or_empty_kernel_preserves_previous_kernel_and_archive(self):
+        self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
+        (self.root / "empty").touch()
+        for name in ("missing", "empty"):
+            with self.subTest(kernel=name):
+                self.kernel_output.write_bytes(b"previous kernel")
+                self.output.write_bytes(b"previous archive")
+                result = self.build(self.root / name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output.read_bytes(), b"previous archive")
+                self.assertEqual(self.kernel_output.read_bytes(), b"previous kernel")
+
+    def test_published_kernel_can_be_the_input(self):
+        self.kernel_output.write_bytes(b"reused kernel")
+        self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
+        result = self.build(self.kernel_output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.kernel_output.read_bytes(), b"reused kernel")
+        self.assertEqual(gzip.decompress(self.output.read_bytes()), b"new archive")
+
+    def test_find_failure_does_not_publish_either_boot_file(self):
         self.stub("find", "exit 1")
         self.stub("cpio", 'cat >/dev/null\nprintf "partial archive"')
         result = self.build()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.output.exists())
+        self.assertFalse(self.kernel_output.exists())
 
     def test_successful_writer_publishes_compressed_output(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "synthetic archive"')
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(gzip.decompress(self.output.read_bytes()), b"synthetic archive")
+        self.assertEqual(self.kernel_output.read_bytes(), (self.root / "kernel").read_bytes())
         init = (self.root / "target/vm/root/init").read_text(encoding="utf-8")
         # a busybox without the poweroff applet (Void Linux) still powers the guest off instead of panicking
         self.assertIn("poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger", init)
@@ -90,6 +118,16 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing shared library", result.stderr)
         self.assertEqual(self.output.read_bytes(), b"previous archive")
+
+    def test_archive_build_without_a_staged_console_needs_no_privileged_helper(self):
+        (self.root / "target/vm/root/dev/console").unlink()
+        self.stub("ldd", 'echo "statically linked"')
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with gzip.open(self.output) as archive:
+            members = subprocess.run(["cpio", "-it"], input=archive.read(), capture_output=True, check=True)
+        self.assertIn(b"init", members.stdout.splitlines())
+        self.assertNotIn(b"dev/console", members.stdout.splitlines())
 
     def test_dynamic_busybox_and_guest_elf_stage_loader_and_libraries(self):
         cc = shutil.which("cc")
@@ -175,6 +213,29 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertIn("another build_initramfs.sh", result.stderr)
         self.assertFalse(self.output.exists())
         self.assertFalse((self.root / "target/vm/root/init").exists())
+
+    def test_invalid_lock_wait_is_rejected_before_retrying(self):
+        lock = self.root / "target/vm/.build.lock"
+        self.stub("sleep", 'echo "unexpected lock retry" >&2; exit 85')
+        with lock.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for duration in ("forever", "-1", "1.5", "9223372036854775808", "999999999999999999999999"):
+                with self.subTest(duration=duration):
+                    env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
+                               PATH=f"{self.bin_dir}:/usr/bin:/bin")
+                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
+                                            capture_output=True, text=True, timeout=3)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("NV_RS_INITRAMFS_LOCK_WAIT", result.stderr)
+                    self.assertNotIn("unexpected lock retry", result.stderr)
+            for duration in ("0008", "2147483647"):
+                with self.subTest(valid_duration=duration):
+                    env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
+                               PATH=f"{self.bin_dir}:/usr/bin:/bin")
+                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
+                                            capture_output=True, text=True, timeout=3)
+                    self.assertEqual(result.returncode, 85, result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_a_lock_file_left_by_a_killed_build_does_not_block(self):
         # the kernel released the killed build's lock: its file alone holds nothing

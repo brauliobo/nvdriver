@@ -90,14 +90,14 @@ enum nv_rs_kms_connector_type {
 
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
-	u32 physical_index;
+	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
 	u32 sor_index;
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
 	u32 type;             /* enum nv_rs_kms_connector_type */
 	u8  connected;
 	u8  is_dp_mst;
 	u8  internal;
-	u8  pad;
+	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
 };
 
 struct nv_rs_kms_mode_timings {

@@ -1812,6 +1812,8 @@ pub(crate) fn gr_object_alloc(
             // (0, 1, 2) get unique TSG-slot-indexed VAs so multiple TSGs sharing one VA space never collide.
             const IDS: [u16; 10] = [0, 1, 2, 3, 4, 5, 6, 9, 10, 11];
             const STRIDE: u64 = 0x0200_0000;
+            // the attribute CB of a GB205 is 50 MiB, and must be aligned to its size
+            const GLOBAL_STRIDE: u64 = 0x1000_0000;
             const TSG_STRIDE: u64 = 0x0600_0000;
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
@@ -1855,7 +1857,7 @@ pub(crate) fn gr_object_alloc(
                 } else if id < 3 {
                     KERNEL_CTX_TSG_VA_BASE + (t as u64) * TSG_STRIDE + u64::from(id) * STRIDE
                 } else {
-                    KERNEL_CTX_VA_START + (slot_idx as u64) * STRIDE
+                    KERNEL_CTX_VA_START + (slot_idx as u64) * GLOBAL_STRIDE
                 };
                 if mapped {
                     // Kernel/shared GR context buffers must never be writable (or accessible) by

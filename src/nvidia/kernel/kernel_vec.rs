@@ -15,7 +15,18 @@ unsafe extern "C" {
 }
 
 /// The kernel allocator a [`KernelVec`] grows in.
-pub trait Heap {
+///
+/// # Safety
+/// [`KernelVec`] builds typed slices over what [`Heap::alloc`] returns and
+/// copies into it unchecked, and [`AutoKernelVec`] may be dropped on another
+/// thread than the one that allocated. An implementation must guarantee:
+/// - `alloc(bytes)` returns null or a block of `bytes` zero-filled bytes,
+///   aligned to at least 8 bytes, that nothing else uses until it is passed
+///   to [`Heap::free`] of the same heap;
+/// - `free` releases such a block from any thread.
+///
+/// [`KernelVec`] still refuses a block that is not aligned for its `T`.
+pub unsafe trait Heap {
     /// Capacity of the first allocation.
     const INITIAL_CAP: usize;
     /// Zeroed memory of `bytes` bytes, or null.
@@ -27,7 +38,10 @@ pub trait Heap {
 
 /// `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree`.
 pub struct UvmHeap;
-impl Heap for UvmHeap {
+// SAFETY: `kvzalloc(GFP_KERNEL)` returns exclusive zeroed memory or NULL,
+// aligned to at least `ARCH_KMALLOC_MINALIGN` (8) or a page; `kvfree` takes it
+// from any thread.
+unsafe impl Heap for UvmHeap {
     const INITIAL_CAP: usize = 8;
     #[inline]
     fn alloc(bytes: usize) -> *mut c_void {
@@ -140,6 +154,11 @@ impl<T, H: Heap> KernelVec<T, H> {
         };
         let new_raw = H::alloc(new_bytes);
         if new_raw.is_null() {
+            return false;
+        }
+        if !new_raw.cast::<T>().is_aligned() {
+            // SAFETY: `new_raw` came from `H::alloc` and is not used again.
+            unsafe { H::free(new_raw) };
             return false;
         }
         if !self.ptr.is_null() && self.len > 0 {
@@ -257,7 +276,8 @@ impl<T: Copy, H: Heap> KernelVec<T, H> {
 pub struct AutoKernelVec<T, H: Heap = UvmHeap>(pub KernelVec<T, H>);
 
 // SAFETY: the vector owns its allocation alone, as `Vec<T>` does; elements
-// are reached only through `&self`/`&mut self`.
+// are reached only through `&self`/`&mut self`, and the `Heap` contract lets
+// any thread free the block.
 unsafe impl<T: Send, H: Heap> Send for AutoKernelVec<T, H> {}
 unsafe impl<T: Sync, H: Heap> Sync for AutoKernelVec<T, H> {}
 

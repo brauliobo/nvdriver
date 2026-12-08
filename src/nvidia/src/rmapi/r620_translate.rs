@@ -13,7 +13,7 @@
 //! `gpu.rs` and live stock `620.73.04` captures (`[O]`).
 
 use crate::gpu::ga10x_gsp::{copy, zero};
-use crate::le::idx;
+use crate::le::idx::{self, u32 as rd32};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
@@ -255,14 +255,7 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     }
 }
 
-#[inline]
-fn wr32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    buf[off] = core::hint::black_box(b[0]);
-    buf[off + 1] = core::hint::black_box(b[1]);
-    buf[off + 2] = core::hint::black_box(b[2]);
-    buf[off + 3] = core::hint::black_box(b[3]);
-}
+use crate::le::idx::put_u32_opaque as wr32;
 
 #[inline(never)]
 fn all_zero(buf: &[u8]) -> bool {

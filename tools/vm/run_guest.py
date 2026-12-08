@@ -4,12 +4,12 @@ import argparse
 import hashlib
 import json
 import os
-import pwd
 import re
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from emulated_qemu import qemu_command
 from guest_results import validate_guest_results
 
 
@@ -37,16 +37,8 @@ def main(argv=None):
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
-    user = pwd.getpwuid(os.getuid()).pw_name
     ram_mb = _parse_ram_mb(os.environ.get("NV_RS_VM_RAM_MB", "1024"))
-    qemu = (
-        ["qemu-system-x86_64"]
-        if os.access("/dev/kvm", os.R_OK | os.W_OK)
-        else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
-    )
-    args = qemu + [
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host",
+    args = qemu_command() + [
         "-m", ram_mb,
         "-smp", "2",
         "-nodefaults",
@@ -75,7 +67,7 @@ def main(argv=None):
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=90)
+            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
             out = p.stdout + p.stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
@@ -89,7 +81,7 @@ def main(argv=None):
 
     reports = R / "reports"
     reports.mkdir(exist_ok=True)
-    (reports / f"vm-adapter{suffix}-serial.log").write_text(out)
+    (reports / f"vm-adapter{suffix}-serial.log").write_text(out, encoding="utf-8")
     results = []
     for match in re.findall(r"NV_RS_VM_PASS ([^\r\n]*)", out):
         try:

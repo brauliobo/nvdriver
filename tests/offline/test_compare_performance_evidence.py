@@ -1,5 +1,10 @@
 import copy
+import hashlib
 import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -34,6 +39,33 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(out["observed_median_improvement"])
         self.assertTrue(all(x["median_ratio"] == 1.25 for x in out["metrics"].values()))
 
+    def test_optional_artifact_verification_reads_the_raw_captures(self):
+        manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pair in manifest["pairs"]:
+                for role in ("stock", "candidate"):
+                    capture = pair[role]
+                    name = f"{pair['id']}-{role}.log"
+                    raw = f"{role} capture {pair['id']}\n".encode()
+                    (root / name).write_bytes(raw)
+                    capture.update(artifact_path=name, artifact_sha256=hashlib.sha256(raw).hexdigest())
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest))
+            cmd = [sys.executable, p.__file__, str(path), "--artifact-dir", str(root)]
+            good = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(json.loads(good.stdout)["verified_artifact_count"], 10)
+            (root / "2-stock.log").write_bytes(b"changed")
+            bad = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("2-stock.log", bad.stderr)
+            self.assertIn("digest", bad.stderr)
+            (root / "2-stock.log").unlink()
+            missing = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("2-stock.log", missing.stderr)
+
     def test_stutter_not_hidden_by_average(self):
         f = fixture()
         for pair in f["pairs"]:
@@ -52,6 +84,25 @@ class EvidenceTest(unittest.TestCase):
         self.assertFalse(out["passes_declared_checks"])
         self.assertEqual(len(out["pairs"]), 5)
         self.assertEqual(len(out["metrics"]["fps"]["pair_ratios"]), 4)
+
+    def test_feature_coverage_is_repeatable_for_each_driver(self):
+        for roles in (("stock", "candidate"), ("candidate",)):
+            with self.subTest(roles=roles):
+                f = fixture()
+                for role in roles:
+                    f["pairs"][2][role]["features"].append("different workload feature")
+                out = p.compare(f)
+                self.assertFalse(out["passes_declared_checks"])
+                self.assertEqual(len(out["pairs"]), 5)
+                self.assertTrue(any("features changed" in reason for reason in out["blockers"]))
+
+    def test_consistent_candidate_superset_and_feature_order_are_allowed(self):
+        f = fixture()
+        for pair in f["pairs"]:
+            pair["candidate"]["features"].append("mesh shaders")
+        f["pairs"][1]["stock"]["features"].reverse()
+        f["pairs"][2]["candidate"]["features"].reverse()
+        self.assertTrue(p.compare(f)["passes_declared_checks"])
 
     def test_no_physical_claim_for_mock_or_quality_failure(self):
         f = fixture()

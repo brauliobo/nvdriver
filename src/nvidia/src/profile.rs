@@ -359,20 +359,8 @@ pub fn request(value: &[u8]) -> Request {
     Request::Unknown
 }
 
-/// Byte-wise equality without `memcmp` (the kernel object may not call it).
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+// Byte-wise equality without `memcmp` (the kernel object may not call it).
+use crate::le::idx::eq as bytes_eq;
 
 fn trim(mut s: &[u8]) -> &[u8] {
     while let [b' ' | b'\n' | b'\t' | 0, rest @ ..] = s {

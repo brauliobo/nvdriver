@@ -1,0 +1,60 @@
+"""Boot-loader module selection in a private filesystem with recording commands."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_uninstall_unbind_order import sandbox_works
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
+class DesktopStockModulesTests(unittest.TestCase):
+    def test_stage1_loads_stock_modules_in_their_installed_format(self):
+        # Render the same here-document as the installer without installing its units or boot files.
+        installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
+        template = installer.split("cat > /usr/local/sbin/nvidia-rs-boot.sh <<EOF\n", 1)[1]
+        template = template.split("\nEOF\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            loader = subprocess.check_output(["bash", "-c", "cat <<EOF\n" + template + "\nEOF\n"],
+                                             env=dict(os.environ, PCI_BDF="0000:01:00.0"), text=True)
+            (work / "loader").write_text(loader)
+            (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
+            stock = work / "modules/test-kernel/kernel/nvidia-580-open"
+            stock.mkdir(parents=True)
+            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            (work / "hooks").write_text(
+                "uname() { echo test-kernel; }\nmodprobe() { :; }\nmodinfo() { echo 580; }\n"
+                "mknod() { :; }\nudevadm() { :; }\n"
+                "insmod() { case \"$1\" in */nvidia-580-open/*) "
+                "echo \"$1\" >> /work/loaded; test -f \"$1\" ;; *) : ;; esac; }\n"
+            )
+            for ext in (".zst", ".xz", ".gz", ""):
+                with self.subTest(ext=ext):
+                    files = [stock / (name + ".ko" + ext) for name in ("nvidia-modeset", "nvidia-drm")]
+                    for file in files:
+                        file.touch()
+                    (work / "loaded").unlink(missing_ok=True)
+                    proc = subprocess.run(
+                        ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                         "--dev", "/dev", "--tmpfs", "/run", "--bind", tmp, "/work",
+                         "--ro-bind", str(work / "sys"), "/sys",
+                         "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+                         "--ro-bind", str(work / "modules"), "/usr/lib/modules", "--clearenv",
+                         "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks",
+                         "/bin/bash", "/work/loader"], capture_output=True, text=True, timeout=5,
+                    )
+                    selected = [Path(line).name for line in (work / "loaded").read_text().splitlines()]
+                    self.assertEqual(selected, [file.name for file in files])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    for file in files:
+                        file.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

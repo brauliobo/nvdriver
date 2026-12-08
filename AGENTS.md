@@ -109,10 +109,20 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 
 ---
 
-## 4. No duplicate functions without a stated reason
+## 4. No duplicate code without a stated reason
 
-- **Search before writing a helper.** Before adding a function, look for one that already does the same job (`rg 'fn <name>'`, and by body shape). The common ones:
-  - Little-endian access in `nv_rs_core::le`: zero-fill readers (`le::u16/u32/u64`), `le::idx` (indexing, panics on a short buffer), `le::get` (`Option`, `None` when the value does not fit), `le::set` (stores nothing when the value does not fit).
+A duplicate is any second definition of the same logic: a function body, an inline block of a few statements with the
+same conditions and branches, a predicate open-coded at several callers, or a repeated `unsafe extern "C"` block. It
+counts whether the first copy is old code or was added in the same commit.
+
+- **Search before writing.** Before adding a function or a block of logic, look for one that already does the same
+  job (`rg 'fn <name>'`, and by body shape). The common ones:
+  - Little-endian access in `nv_rs_core::le`:
+    - zero-fill readers `le::u16/u32/u64`;
+    - `le::idx` (indexing, panics on a short buffer);
+    - `le::get` (`Option`, `None` when the value does not fit);
+    - `le::set` (stores nothing when the value does not fit).
+  - Byte copies, fills and compares that never become `memcpy`/`memset`/`memcmp` calls: `le::idx::{copy, zero, eq}`.
   - `kernel/bar2_io.rs` (BAR2 words and byte copies).
   - `mmu::bar2_setup::{status, entry_offset}`.
   - `Notes::registers`.
@@ -120,13 +130,54 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
   - `system_os::release`.
   - `firmware_pack::request_cstr` / `request_bytes`.
   - `core` slice methods such as `trim_ascii`, `first_chunk`.
-- **Share instead of copying.** Never copy a function body into another module. Move it to the closest common place and call it from both. When callers differ only in error type or naming, keep them unchanged with a thin adapter (`.ok_or(...)`, an aliased `use`) rather than a second body.
-- **Keep the contract.** When merging, keep each caller's observable behavior: panic vs. zero-fill vs. checked length handling, status values and their order, initial capacities, allocator accounting. If the shared function cannot express a caller's contract, parameterize it (a trait or argument) or leave that caller alone.
+- **Share instead of copying.**
+  - Never copy a function body into another module. Move it to the closest common place and call it from both.
+  - When callers differ only in error type or naming, keep them unchanged with a thin adapter (`.ok_or(...)`, an
+    aliased `use`) rather than a second body.
+- **Write a rule once.**
+  - A check or policy about one type goes on that type as a method and every caller uses it. Examples: "the
+    envelope is ordered", "the default unless an override is set, else clamped" (`PwrLimits::is_ordered` /
+    `retarget`).
+  - When two new functions in the same change would share a block (the same load, compare, store and publish), the
+    block becomes a private helper both call. Do not write the block twice and plan to merge it later.
+- **One declaration per foreign function.** Declare each C function a module calls once: one `unsafe extern "C"`
+  block, or a small safe wrapper that every caller in the file uses. Do not repeat the declaration inside each
+  function that calls it.
+- **Kernel-object code copies, fills and compares through `le::idx`.**
+  - This covers production code in `src/nvidia/src` and `src/nvidia/kernel`, but not `*_tests.rs`, `#[cfg(test)]`
+    modules or host-only tools.
+  - Do not use `copy_from_slice`, `clone_from_slice`, `fill`, `==` / `!=` on slices or `&str`, `starts_with` /
+    `ends_with` on slices, or `match` on string literals there.
+  - LLVM lowers these to `memcpy` / `memset` / `memcmp`. The kernel object must not call the first two, and the
+    `memcmp` libcall goes through the GOT, a relocation the module loader refuses (`make modules` fails the module
+    gate).
+  - Use `le::idx::copy` / `zero` / `eq` instead, and for names an `if` chain over `le::idx::eq` (or a table searched
+    with it).
+- **Renames leave no stale names.** When a helper, constant or command is renamed or removed, `rg -w '<old name>'`
+  over `src tools docs kernel-open tests` and update every hit, comments and docs included. The only exceptions are
+  recorded evidence and generated files.
+- **Keep the contract.**
+  - When merging, keep each caller's observable behavior: panic vs. zero-fill vs. checked length handling, status
+    values and their order, initial capacities, allocator accounting, and the order of stores and publications.
+  - If the shared function cannot express a caller's contract, parameterize it (a trait or argument) or leave that
+    caller alone.
 - **A duplicate needs a written reason.** It may stay only with a comment next to it saying why. Acceptable reasons:
   - the original 580 driver itself behaves differently at that point (stock parity wins, §1);
   - the copy is generated code or a recorded oracle/vector file;
   - a host fixture cannot include the shared module;
   - a kernel-object constraint (stack frame, inlining, no `memcpy`) that the shared function cannot meet.
 
-  "Same shape, different data" (tables, register lists) is not a duplicate. A call is not a duplicate; only definitions count.
+  "Same shape, different data" (tables, register lists) is not a duplicate. A call is not a duplicate; only
+  definitions and repeated logic count.
+- **Check your own diff before every commit.** Run the scan below and resolve or justify every hit in the non-test
+  code you added:
+
+  ```sh
+  git diff --cached -U0 -- 'src/nvidia/src/*.rs' 'src/nvidia/kernel/*.rs' ':!*_tests.rs' | grep '^+' \
+    | grep -nE 'copy_from_slice|clone_from_slice|\.fill\(|from_le_bytes|to_le_bytes|black_box|== "|"[^"]*" =>|starts_with|unsafe extern "C"'
+  ```
+
+  Then read the diff once for repeated blocks and rules (the same `if`/`clamp`/`store` sequence or the same
+  validity test in two places), and check each new `fn` name against the tree (`rg 'fn <name>'`). The scan cannot
+  tell a `#[cfg(test)]` module inside a production file from production code: judge those hits by where they are.
 - **Shared kernel files and fixtures.** A new shared file under `src/nvidia/kernel/` must be added to every `#[path]` include list that compiles one of its users (`tests/*/`, `tests/vm/rust_backing.rs`), and a new `#[no_mangle] nv_rs_*` export to the `-u` list in `src/nvidia/Makefile`.
