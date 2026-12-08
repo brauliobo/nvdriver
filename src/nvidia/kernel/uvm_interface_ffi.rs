@@ -702,7 +702,14 @@ unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u6
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
-    unsafe { destroy_channel_scope(UvmChannelScope::Parent(UvmDestroyParent::Session(session))).0 }
+    let st = unsafe { destroy_channel_scope(UvmChannelScope::Parent(UvmDestroyParent::Session(session))) };
+    if st == NvStatus::OK {
+        let _guard = unsafe { LockGuard::acquire() };
+        if unsafe { iface_mut() }.has_session(session) {
+            return nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        }
+    }
+    st.0
 }
 
 #[unsafe(no_mangle)]

@@ -16863,6 +16863,76 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn uvm_session_destroy_returns_busy_retry_when_deferred_beyond_batch_limit() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_session_destroy, nv_rs_uvm_reclaim_backings,
+            test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::UvmChannelState;
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let (pde3, pde0) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.gpu_id = UvmFfiFixture::GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = 0x1000_0000;
+            eng.vram_cursor = 0x1200_0000;
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            eng.uvm_create_vas().unwrap()
+        };
+        let (vas, _device, session) = fixture.create_vas_with_parents(pde3, pde0);
+        let tsg = unsafe { test_iface_registry() }
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+            .unwrap();
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+        let channels: [u64; 3] = core::array::from_fn(|i| {
+            let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+            let phys = 0x8000 + i as u64 * 0x3000;
+            assert_eq!(
+                unsafe {
+                    nv_rs_uvm_iface_channel_allocate(
+                        tsg,
+                        &params,
+                        phys,
+                        phys + 0x1000,
+                        0x2000,
+                        &mut channel,
+                        &mut runlist,
+                        &mut chid,
+                        &mut bar0,
+                    )
+                },
+                status::OK.0
+            );
+            channel
+        });
+
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(session) },
+            status::BUSY_RETRY.0
+        );
+        assert!(!unsafe { test_iface_registry() }.has_channel(channels[0]));
+        assert!(!unsafe { test_iface_registry() }.has_channel(channels[1]));
+        assert!(matches!(
+            unsafe { test_iface_registry() }.channel_state(channels[2]),
+            UvmChannelState::Retiring
+        ));
+
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(!unsafe { test_iface_registry() }.has_channel(channels[2]));
+        assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_none());
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(session) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_root_reclaim_retries_checked_invalidation_on_active_engine() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_reclaim_backings,

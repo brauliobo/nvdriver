@@ -651,6 +651,10 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
+    pub fn has_session(&self, session: u64) -> bool {
+        self.sessions.iter().flatten().any(|s| s.handle == session)
+    }
+
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
     pub fn session_destroy(&mut self, session: u64) -> NvStatus {
         for slot in &mut self.sessions {
