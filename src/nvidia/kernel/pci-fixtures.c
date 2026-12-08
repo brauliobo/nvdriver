@@ -133,7 +133,12 @@ int main(void){
  CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0x55aa1234));
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+ CHECK(nv_rs_pci_save_state_master_disabled(&p)==-EIO&&!p.state_saved&&p.saves==0);
  CHECK(!nv_rs_pci_quiesce_dma(lease) && !p.master);
+ CHECK(!nv_rs_pci_save_state_master_disabled(&p)&&p.state_saved&&p.saves==1);
+ p.command_read_error=-EIO;
+ CHECK(nv_rs_pci_save_state_master_disabled(&p)==-EIO&&!p.state_saved&&p.saves==1);
+ p.command_read_error=0;
  p.ignore_set_master = true;
  CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
  p.ignore_set_master = false;
@@ -205,6 +210,25 @@ int main(void){
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  CHECK(!nv_rs_pci_open(&p,&second_lease));
  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
+
+ p=initial();p.pcie=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ CHECK(nv_rs_pci_get(lease));
+ p.pending_timeout=true;
+ CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-ETIMEDOUT);
+ nv_rs_pci_mark_removed(lease);
+ nv_rs_pci_put(lease);
+ CHECK(nv_rs_pci_open(&p,&second_lease)==-ETIMEDOUT&&!second_lease);
+ CHECK(nv_rs_pci_quiesce_dma(lease)==-ENODEV);
+ p.driver=NULL;
+ CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-ETIMEDOUT);
+ CHECK(p.region==1&&p.references==2&&fixture_pci_module_refs==0);
+ p.pending_timeout=false;p.driver=&other;p.master=true;
+ CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-EBUSY&&p.master);
+ p.driver=NULL;
+ CHECK(!nv_rs_pci_quiesce_retained_dma(lease)&&!p.master);
+ nv_rs_pci_put(lease);
+ clean(&p);
 
  /* A permanent config error must keep the pin and mappings until disconnect. */
  p=initial();p.pcie=true;p.command_read_error=-EIO;

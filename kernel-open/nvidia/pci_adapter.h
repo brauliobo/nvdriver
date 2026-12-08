@@ -51,6 +51,8 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,

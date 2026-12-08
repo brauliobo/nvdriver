@@ -16,7 +16,10 @@ use crate::ga10x_gsp::{
 };
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
-use crate::pci::{boot_dma_invalidated_for, nv_rs_pci_is_suspend_dma_revoked, nv_rs_pci_suspend_dma_gen};
+use crate::pci::{
+    boot_dma_invalidated_for, nv_rs_pci_is_suspend_dma_revoked,
+    nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
+};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -27,9 +30,6 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_store_u32_release_for_gen(
-        pci: *mut c_void, dst: *mut u32, value: u32, generation: u64,
-    ) -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -2264,15 +2264,18 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
 }
 
 /// Caller holds the RM API node lock.
-pub(crate) fn retry_retained_dma(gpu_id: u32) {
+pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
+    let mut drained = true;
     for s in &SLOTS {
         if s.state.load(Ordering::Acquire) == QUARANTINED
             && s.gpu_id.load(Ordering::Relaxed) == gpu_id
             && s.dma_leaked.load(Ordering::Relaxed)
         {
             s.retire_gpu(s.gpu.load(Ordering::Relaxed));
+            drained &= s.gpu.load(Ordering::Relaxed).is_null();
         }
     }
+    drained
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.

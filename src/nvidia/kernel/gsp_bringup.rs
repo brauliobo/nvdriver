@@ -29,7 +29,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -1803,7 +1803,7 @@ impl GspRpcEngine {
 
 /// Persistent live GSP-RM RPC session for one Turing–Blackwell GPU.
 struct LiveGspSession {
-    active: bool,
+    active: AtomicU32,
     gpu_id: u32,
     pci: *mut c_void,
     family: ArchFamily,
@@ -1832,9 +1832,13 @@ struct LiveGspSession {
 }
 
 impl LiveGspSession {
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
     const fn empty() -> Self {
         Self {
-            active: false,
+            active: AtomicU32::new(0),
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Turing,
@@ -1952,7 +1956,7 @@ impl LiveGspSession {
 
     #[inline(never)]
     fn teardown(&mut self) -> bool {
-        let was_active = self.active;
+        let was_active = self.is_active();
         if was_active && !self.pci.is_null() && !self.workspace.is_null() {
             let queue = match (
                 self.dma.as_mut(),
@@ -2051,7 +2055,7 @@ impl LiveGspSession {
             }
             self.clear_subdevices();
         }
-        self.active = false;
+        self.active.store(0, Ordering::Release);
         self.gpu_id = 0;
         self.pci = ptr::null_mut();
         engine_stopped && dma_closed
@@ -2063,7 +2067,7 @@ impl LiveGspSession {
     /// native opens cannot reuse an unvalidated firmware session.
     #[inline(never)]
     fn quarantine_skipped(&mut self) {
-        let was_active = self.active;
+        let was_active = self.is_active();
         if let Some(dma) = self.dma.take() {
             dma.retire();
         }
@@ -2080,7 +2084,7 @@ impl LiveGspSession {
             }
             self.clear_subdevices();
         }
-        self.active = false;
+        self.active.store(0, Ordering::Release);
         self.gpu_id = 0;
         self.pci = ptr::null_mut();
     }
@@ -2127,22 +2131,22 @@ impl GspSessionPool {
     fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
         self.sessions
             .iter_mut()
-            .find(|s| s.active && s.gpu_id == gpu_id)
+            .find(|s| s.is_active() && s.gpu_id == gpu_id)
     }
 
     fn any_active(&self) -> bool {
-        self.sessions.iter().any(|s| s.active)
+        self.sessions.iter().any(|s| s.is_active())
     }
 
     fn has_active(&self, gpu_id: u32) -> bool {
         self.sessions
             .iter()
-            .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
+            .any(|s| s.is_active() && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
     /// Exact lookup: unlike [`Self::has_active`], `0` is a real GPU id and not a wildcard.
     fn has_session(&self, gpu_id: u32) -> bool {
-        self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
+        self.sessions.iter().any(|s| s.is_active() && s.gpu_id == gpu_id)
     }
 
     /// Caller must hold `nv_rs_rmapi_node_lock`.
@@ -2165,7 +2169,7 @@ impl GspSessionPool {
         if let Some(existing) = self
             .sessions
             .iter_mut()
-            .find(|s| s.active && s.gpu_id == gpu_id)
+            .find(|s| s.is_active() && s.gpu_id == gpu_id)
         {
             if !existing.teardown() {
                 NATIVE_DMA_QUARANTINE.record(gpu_id);
@@ -2175,7 +2179,7 @@ impl GspSessionPool {
         let slot_opt = if quarantined {
             None
         } else {
-            self.sessions.iter_mut().find(|s| !s.active)
+            self.sessions.iter_mut().find(|s| !s.is_active())
         };
         let Some(slot) = slot_opt else {
             // Either `gpu_id` is already DMA-quarantined or no slot will take these buffers.
@@ -2235,7 +2239,13 @@ impl GspSessionPool {
         slot.wpr_dma = Some(wpr_dma);
         slot.cmdq_dma = Some(cmdq_dma);
         slot.msgq_dma = Some(msgq_dma);
-        slot.active = true;
+        let error = unsafe {
+            crate::pci::nv_rs_pci_store_u32_release_for_gen(pci, slot.active.as_ptr(), 1, suspend_gen)
+        };
+        if error != 0 {
+            slot.quarantine_skipped();
+            return Err(error);
+        }
         Ok(())
     }
 }
@@ -2350,20 +2360,23 @@ impl<T> DmaRetirementSlot<T> {
         Some(DmaReservation { slot: self, key })
     }
 
-    fn retry(&self, gpu_id: u32, abandon: impl FnOnce(&mut T) -> bool) {
+    fn retry(&self, gpu_id: u32, abandon: impl FnOnce(&mut T) -> bool) -> bool {
         let key = u64::from(gpu_id) + 1;
         if self
             .key
             .compare_exchange(DMA_RETIRED | key, key, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+            .is_err()
         {
-            let dma = unsafe { &mut *self.dma.get() };
-            if dma.as_mut().is_some_and(abandon) {
-                *dma = None;
-                self.key.store(0, Ordering::Release);
-            } else {
-                self.key.store(DMA_RETIRED | key, Ordering::Release);
-            }
+            return true;
+        }
+        let dma = unsafe { &mut *self.dma.get() };
+        if dma.as_mut().is_some_and(abandon) {
+            *dma = None;
+            self.key.store(0, Ordering::Release);
+            true
+        } else {
+            self.key.store(DMA_RETIRED | key, Ordering::Release);
+            false
         }
     }
 }
@@ -2447,10 +2460,23 @@ impl DerefMut for NativeDma {
     }
 }
 
-fn retry_native_dma(gpu_id: u32) {
+fn retry_dma_leases(gpu_id: u32) -> bool {
+    let mut drained = true;
     for slot in &NATIVE_DMA_RETIREMENTS {
-        slot.retry(gpu_id, |dma| dma.abandon_pci().is_ok());
+        drained &= slot.retry(gpu_id, |dma| dma.abandon_pci().is_ok());
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        drained &= crate::ga10x::retry_retained_dma(gpu_id);
+    }
+    drained
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    retry_dma_leases(gpu_id)
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
@@ -2820,7 +2846,7 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu_id: u32) -> Option<u32> {
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     pool.sessions
         .iter()
-        .find(|s| s.active && s.gpu_id == gpu_id)
+        .find(|s| s.is_active() && s.gpu_id == gpu_id)
         .and_then(|s| s.subdevice_of(client))
 }
 
@@ -2831,7 +2857,7 @@ pub(crate) fn is_live_subdevice(client: u32, gpu_id: u32, handle: u32) -> bool {
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     pool.sessions
         .iter()
-        .any(|s| s.active && s.gpu_id == gpu_id && s.has_subdevice(client, handle))
+        .any(|s| s.is_active() && s.gpu_id == gpu_id && s.has_subdevice(client, handle))
 }
 
 /// Removes all legacy subdevice and object tracking entries owned by `client` across active
@@ -2843,7 +2869,7 @@ pub(crate) fn remove_client_tracking(client: u32) {
     }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
-        if !session.active {
+        if !session.is_active() {
             continue;
         }
         session.remove_client_subdevices(client);
@@ -2926,7 +2952,7 @@ pub fn teardown_gsp_rm(gpu_id: u32) -> bool {
 pub fn teardown_all_gsp_sessions() {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
-        if session.active {
+        if session.is_active() {
             let gpu_id = session.gpu_id;
             if !session.teardown() {
                 NATIVE_DMA_QUARANTINE.record(gpu_id);
@@ -2977,11 +3003,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
-    #[cfg(not(test))]
-    let _node_guard = NodeLockGuard::acquire();
-    retry_native_dma(gpu_id);
-    #[cfg(not(nv_rs_edu_guest))]
-    crate::ga10x::retry_retained_dma(gpu_id);
+    nv_rs_gpu_pm_retry_dma_leases(gpu_id);
     if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
         0
     } else {
@@ -3008,9 +3030,7 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     let ga10x_err = 0i32;
     let native_ok = teardown_gsp_rm(gpu_id);
     if removing {
-        retry_native_dma(gpu_id);
-        #[cfg(not(nv_rs_edu_guest))]
-        crate::ga10x::retry_retained_dma(gpu_id);
+        retry_dma_leases(gpu_id);
     }
     if ga10x_err != 0 {
         ga10x_err
@@ -3434,7 +3454,7 @@ pub(crate) fn apply_gpu_nice_sync(
             false,
         );
     };
-    if !session.active || session.pci.is_null() || session.workspace.is_null() {
+    if !session.is_active() || session.pci.is_null() || session.workspace.is_null() {
         return (
             SchedSyncOutcome::Applied,
             PreemptSyncOutcome::Applied,
@@ -3625,7 +3645,7 @@ pub fn forward_escape(
     }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let session = pool.by_gpu_mut(gpu_id)?;
-    if !session.active || session.pci.is_null() || session.workspace.is_null() {
+    if !session.is_active() || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
     let queue = match (
@@ -4534,7 +4554,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             if let Some(session) = pool
                 .sessions
                 .iter_mut()
-                .find(|s| s.active && s.gpu_id == gpu_id)
+                .find(|s| s.is_active() && s.gpu_id == gpu_id)
             {
                 if !session.workspace.is_null() {
                     let ws = unsafe { &mut *session.workspace };
@@ -4609,7 +4629,7 @@ pub(crate) fn reset_native_quarantine_for_test() {
     NATIVE_DMA_QUARANTINE.reset_for_test();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for s in pool.sessions.iter_mut() {
-        s.active = false;
+        s.active.store(0, Ordering::Relaxed);
         s.gpu_id = 0;
         s.pci = ptr::null_mut();
         s.workspace = ptr::null_mut();
@@ -5788,7 +5808,7 @@ mod tests {
         let gpu_b = 0x0001_0204u32;
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
-            pool.sessions[0].active = true;
+            pool.sessions[0].active.store(1, Ordering::Relaxed);
             pool.sessions[0].gpu_id = gpu_a;
             pool.sessions[0].pci = ptr::null_mut(); // forces Falcon reset to fail
             pool.sessions[0].family = ArchFamily::Turing;
@@ -5830,7 +5850,7 @@ mod tests {
         // Active native session with skipped teardown must be invalidated and quarantined.
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
-            pool.sessions[0].active = true;
+            pool.sessions[0].active.store(1, Ordering::Relaxed);
             pool.sessions[0].gpu_id = active_gpu;
             pool.sessions[0].pci = ptr::null_mut();
             pool.sessions[0].family = ArchFamily::Ampere;

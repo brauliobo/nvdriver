@@ -46,6 +46,12 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, expected_gen: u64) -> i32;
     pub(crate) fn nv_rs_pci_suspend_dma_gen(pci: *mut c_void) -> u64;
+    pub(crate) fn nv_rs_pci_store_u32_release_for_gen(
+        pci: *mut c_void,
+        dst: *mut u32,
+        value: u32,
+        generation: u64,
+    ) -> i32;
     pub(crate) fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_pci_function_present(
         pci: *mut c_void,

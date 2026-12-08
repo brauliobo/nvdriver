@@ -26,12 +26,15 @@
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
+extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
     struct mutex operation;
     struct mutex diagnostic_open;
+    wait_queue_head_t diagnostic_wait;
+    bool retiring_dma;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
@@ -1226,8 +1229,16 @@ static void schedule_retry(void *opaque)
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
-    /* This call may destroy owner and work; no access after handoff. */
-    nv_rs_gpu_retry_cleanup(owner->gpu);
+    if (owner->retiring_dma) {
+        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+            schedule_retry(owner);
+            return;
+        }
+        owner->retiring_dma = false;
+        nv_rs_gpu_release_driver(owner->gpu);
+    } else {
+        nv_rs_gpu_retry_cleanup(owner->gpu);
+    }
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
@@ -1264,6 +1275,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner->pci = pci;
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
+    init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
@@ -1307,6 +1319,17 @@ bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 {
     mutex_unlock(&owner->diagnostic_open);
+    wake_up_all(&owner->diagnostic_wait);
+}
+
+bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+{
+    if (!wait_event_timeout(owner->diagnostic_wait,
+                            nv_rs_gpu_owner_trylock_diagnostic_open(owner),
+                            msecs_to_jiffies(timeout_ms)))
+        return false;
+    nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    return true;
 }
 
 static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
@@ -1443,5 +1466,10 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
-    nv_rs_gpu_release_driver(owner->gpu);
+    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+        owner->retiring_dma = true;
+        schedule_retry(owner);
+    } else {
+        nv_rs_gpu_release_driver(owner->gpu);
+    }
 }
