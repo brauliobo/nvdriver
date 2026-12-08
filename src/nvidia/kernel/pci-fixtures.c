@@ -104,9 +104,13 @@ int main(void){
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(NULL, &shared_wptr, 7) == -EINVAL && shared_wptr == 0x11223344u);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, NULL, 7) == -EINVAL);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, &shared_wptr, 7) == -EIO && shared_wptr == 0x11223344u);
+ u32 slot_state = 1;
+ CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation + 1) == -EIO && slot_state == 1);
  CHECK(!nv_rs_pci_clear_suspend_dma_revoked(NULL));
  CHECK(nv_rs_pci_clear_suspend_dma_revoked(lease));
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 2);
+ CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation) == -ESTALE && slot_state == 1);
+ CHECK(!nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation + 2) && slot_state == 2);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  unsigned int master_clears = p.master_clears;
  CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE);

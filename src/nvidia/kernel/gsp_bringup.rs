@@ -80,8 +80,6 @@ const MAX_QUARANTINED_GPUS: usize = 16;
 
 /// PM/AER DMA quarantine levels shared with `kernel-open/nvidia/pci_driver.c`.
 pub(crate) const PM_QUARANTINE_NONE: u32 = 0;
-#[allow(dead_code)]
-pub(crate) const PM_QUARANTINE_RETRYABLE_NATIVE: u32 = 1;
 pub(crate) const PM_QUARANTINE_PERMANENT: u32 = 2;
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const PM_QUARANTINE_BOOT_IN_PROGRESS: u32 = 3;

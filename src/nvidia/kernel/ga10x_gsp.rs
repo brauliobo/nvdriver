@@ -2795,9 +2795,8 @@ impl Ga10xGsp {
         } else {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
-        if !self.bus_master.may_be_enabled() {
-            unsafe { self.bus_master.enable(self.pci) }?;
-            self.program_sysmem_flush()?;
+        if self.turing() {
+            self.setup_sysmem_flush()?;
         }
         self.frts_started = true;
         self.launch_reached = true;
@@ -3100,24 +3099,30 @@ impl Ga10xGsp {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
     }
 
-    /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// Allocates and programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
     /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
     /// address) so `SYS_MEMBAR` and GSP boot flushes never trigger strict-IOMMU `IO_PAGE_FAULT`.
     #[inline(never)]
-    fn program_sysmem_flush(&mut self) -> Result<(), i32> {
+    fn setup_sysmem_flush(&mut self) -> Result<(), i32> {
         self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
         let addr = self.sysmem_flush.addr();
         let turing = self.turing();
-        if turing && addr >> 40 != 0 {
-            self.error(
-                b"Turing sysmem flush DMA address exceeds 40 bits (dma)\0",
-                addr,
-                0,
-                0,
-                0,
-            );
-            return Err(EINVAL);
+        if turing {
+            if addr >> 40 != 0 {
+                self.error(
+                    b"Turing sysmem flush DMA address exceeds 40 bits (dma)\0",
+                    addr,
+                    0,
+                    0,
+                    0,
+                );
+                return Err(EINVAL);
+            }
+            if let Err(error) = unsafe { self.bus_master.enable(self.pci) } {
+                self.sysmem_flush.free(&mut self.dma);
+                return Err(error);
+            }
         }
         self.sysmem_flush_programmed = true;
         if turing {
@@ -3310,7 +3315,7 @@ impl Ga10xGsp {
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
         if !self.turing() {
-            self.program_sysmem_flush()?;
+            self.setup_sysmem_flush()?;
         }
         self.bootloader_load()?;
         self.gsprm_load()?;

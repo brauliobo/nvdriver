@@ -657,7 +657,7 @@ static int runtime_kthread_fn(void *data)
         }
     }
     mutex_unlock(&runtime_owner_lock);
-    complete(&owner->runtime_stopped);
+    complete_all(&owner->runtime_stopped);
     return err;
 }
 
@@ -932,7 +932,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
-    init_completion(&owner->runtime_stopped);
+    reinit_completion(&owner->runtime_stopped);
     init_completion(&owner->runtime_gr_reset_done);
     init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
@@ -1262,6 +1262,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
     mutex_init(&owner->runtime_lock);
+    init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
@@ -1305,6 +1306,12 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
     mutex_unlock(&owner->diagnostic_open);
 }
 
+static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
+{
+    return smp_load_acquire(&owner->runtime_stopping) &&
+           !completion_done(&owner->runtime_stopped);
+}
+
 static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
 {
     if (smp_load_acquire(&owner->open_removing))
@@ -1315,19 +1322,20 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
      * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
-    if (smp_load_acquire(&owner->runtime_stopping) ||
+    if (nv_rs_runtime_stop_pending(owner) ||
         smp_load_acquire(&owner->aer_recovering) ||
         (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
          !nv_rs_gpu_pm_has_resume_failed(owner->gpu)))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
-        if (smp_load_acquire(&owner->runtime_stopping) ||
+        if (nv_rs_runtime_stop_pending(owner) ||
             smp_load_acquire(&owner->aer_recovering))
             return -EBUSY;
         return 0;
     }
-    if (READ_ONCE(owner->runtime_task) != NULL ||
-        smp_load_acquire(&owner->runtime_stopping) ||
+    if ((READ_ONCE(owner->runtime_task) && !completion_done(&owner->runtime_stopped)) ||
+        atomic_read(&owner->runtime_starting) > 0 ||
+        nv_rs_runtime_stop_pending(owner) ||
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
 

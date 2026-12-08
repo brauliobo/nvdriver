@@ -95,6 +95,9 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
 int nv_rs_pci_store_u32_release_unless_suspend_revoked(struct nv_rs_pci *pci,
                                                        u32 *dst,
                                                        u32 value);
+/* Publish session state under p->access only for the current live DMA generation. */
+int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *pci, u32 *dst,
+                                       u32 value, u64 generation);
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *pci, u64 offset, u64 *value);
 int nv_rs_pci_bar0_write64(struct nv_rs_pci *pci, u64 offset, u64 value);
 int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *pci, u64 offset, u32 count, bool *all_zero);
