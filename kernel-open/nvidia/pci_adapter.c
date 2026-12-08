@@ -1140,6 +1140,8 @@ int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
     if (!pci_read_config_word(pdev, PCI_COMMAND, &command) &&
         command != U16_MAX && !(command & PCI_COMMAND_MASTER))
         error = pci_save_state(pdev);
+    if (!error && (pdev->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER))
+        error = -EIO;
     if (error)
         pdev->state_saved = false;
     return error;

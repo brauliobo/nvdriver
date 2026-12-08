@@ -139,6 +139,9 @@ int main(void){
  p.command_read_error=-EIO;
  CHECK(nv_rs_pci_save_state_master_disabled(&p)==-EIO&&!p.state_saved&&p.saves==1);
  p.command_read_error=0;
+ p.save_corrupts_command = true;
+ CHECK(nv_rs_pci_save_state_master_disabled(&p) == -EIO && !p.state_saved && p.saves == 2);
+ p.save_corrupts_command = false;
  p.ignore_set_master = true;
  CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
  p.ignore_set_master = false;
