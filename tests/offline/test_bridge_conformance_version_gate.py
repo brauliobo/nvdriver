@@ -40,7 +40,7 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
             report_path = tmp / "report.json"
 
             ffi_syms = {f"nv_rs_uvm_iface_fn{i}" for i in range(76)}
-            ffi_syms.add("nv_rs_uvm_iface_filter_live_channels")
+            ffi_syms.update(("nv_rs_uvm_iface_filter_live_channels", "nv_rs_uvm_iface_retain_channel_pages"))
             symvers_map = {s: "0x11111111" for s in ffi_syms}
 
             def fake_run(*args: str) -> str:

@@ -23,7 +23,7 @@ class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
         uvm_syms = [f"nvUvmInterfaceSym{i:02d}" for i in range(76)]
         rust_syms = [f"nv_rs_uvm_iface_sym{i:02d}" for i in range(76)]
-        rust_syms.append("nv_rs_uvm_iface_filter_live_channels")
+        rust_syms += ["nv_rs_uvm_iface_filter_live_channels", "nv_rs_uvm_iface_retain_channel_pages"]
         crc = "0x12345678" if modversions else "0x00000000"
         return {
             "stock_uvm_ko": "/fake/nvidia-uvm.ko",
@@ -98,17 +98,18 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertTrue(report["checks"]["r620_access_bits_handlers_wired"])
 
     def test_uvm_rejects_wrong_bridge_helper_with_correct_import_count(self) -> None:
-        inputs = self._uvm_base_inputs(modversions=False)
-        helper = "nv_rs_uvm_iface_filter_live_channels"
-        replacement = "nv_rs_uvm_iface_unrelated"
-        inputs["bridge_und"].remove(helper)
-        inputs["bridge_und"].add(replacement)
-        inputs["rust_def"].add(replacement)
-        inputs["nv_rs_symvers"][replacement] = "0x00000000"
+        for helper in ("nv_rs_uvm_iface_filter_live_channels", "nv_rs_uvm_iface_retain_channel_pages"):
+            with self.subTest(helper=helper):
+                inputs = self._uvm_base_inputs(modversions=False)
+                replacement = "nv_rs_uvm_iface_unrelated"
+                inputs["bridge_und"].remove(helper)
+                inputs["bridge_und"].add(replacement)
+                inputs["rust_def"].add(replacement)
+                inputs["nv_rs_symvers"][replacement] = "0x00000000"
 
-        report = uvm_check.evaluate_conformance(**inputs)
-        self.assertFalse(report["passed"])
-        self.assertEqual(report["missing_bridge_helpers"], [helper])
+                report = uvm_check.evaluate_conformance(**inputs)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["missing_bridge_helpers"], [helper])
 
     def test_uvm_fails_without_modversions_when_export_missing(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)

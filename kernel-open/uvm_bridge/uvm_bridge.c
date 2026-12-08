@@ -49,6 +49,8 @@ extern u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg);
 extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out);
 extern u32 nv_rs_uvm_iface_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out);
+extern u32 nv_rs_uvm_iface_retain_channel_pages(u64 channel, size_t userd_cpu, size_t userd_size,
+					       size_t gpfifo_cpu, size_t gpfifo_size);
 extern u32 nv_rs_uvm_iface_paging_channel_allocate(u64 device, const void *params, u64 *channel_out);
 extern u32 nv_rs_uvm_iface_paging_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_toggle_prefetch_faults(u64 device, bool enable);
@@ -981,10 +983,21 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	st = nv_rs_uvm_iface_channel_allocate(h2u(tsg), allocParams, userd_phys, gpfifo_phys,
 					      gpfifo_sz, &h, &hw_runlist, &hw_chid, &bar0_vaddr);
 	if (st != NV_OK) {
+		u8 live = 0;
+
+		if (h && nv_rs_uvm_iface_filter_live_channels(&h, 1, &live) != NV_OK)
+			live = 1;
 		mutex_lock(&g_bridge_lock);
-		bc->used = false;
+		if (live) {
+			bc->pages  = pages;
+			bc->handle = h;
+		} else {
+			bc->used = false;
+		}
 		mutex_unlock(&g_bridge_lock);
 		mutex_unlock(&g_bridge_chan_publish_lock);
+		if (live)
+			return st;
 		goto free_pages;
 	}
 	memset(channelInfo, 0, sizeof(*channelInfo));
@@ -1827,19 +1840,41 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 			g_bridge_mems[i].used = false;
 		}
 	}
-	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i++) {
-		struct nv_rs_bridge_chan *bc = &g_bridge_chans[i];
-		bool published = bc->used && bc->handle != 0;
-		struct nv_rs_bridge_chan_pages pages = bridge_chan_detach_locked(bc);
-
-		if (!published)
-			bridge_chan_free_pages(pages);
-	}
 	memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
 	memset(g_bridge_devs, 0, sizeof(g_bridge_devs));
 	memset(g_bridge_vas, 0, sizeof(g_bridge_vas));
 	memset(g_bridge_tsgs, 0, sizeof(g_bridge_tsgs));
 	mutex_unlock(&g_bridge_lock);
+
+	for (i = 0; i < NV_RS_BRIDGE_MAX_CHANNELS; i += 16) {
+		struct {
+			u64 handle;
+			struct nv_rs_bridge_chan_pages pages;
+		} detached[16];
+		unsigned int count = 0, k;
+
+		mutex_lock(&g_bridge_lock);
+		for (k = 0; k < ARRAY_SIZE(detached) && i + k < NV_RS_BRIDGE_MAX_CHANNELS; k++) {
+			struct nv_rs_bridge_chan *bc = &g_bridge_chans[i + k];
+
+			if (bc->used) {
+				detached[count].handle = bc->handle;
+				detached[count].pages  = bridge_chan_detach_locked(bc);
+				count++;
+			}
+		}
+		mutex_unlock(&g_bridge_lock);
+		for (k = 0; k < count; k++) {
+			struct nv_rs_bridge_chan_pages pages = detached[k].pages;
+			u64 handle = detached[k].handle;
+
+			if (handle)
+				nv_rs_uvm_iface_retain_channel_pages(handle, (size_t)pages.userd_cpu, pages.userd_size,
+								   (size_t)pages.gpfifo_cpu, pages.gpfifo_size);
+			else
+				bridge_chan_free_pages(pages);
+		}
+	}
 }
 
 static int __init nv_rs_uvm_bridge_init(void)

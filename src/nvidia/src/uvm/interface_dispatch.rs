@@ -33,6 +33,8 @@ pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
 pub const MAX_UVM_TSGS: usize = 128;
 pub const MAX_UVM_CHANNELS: usize = 256;
+pub const UVM_HW_PDE0_WINDOW_BASE: u64 = 0x1_0000_0000;
+pub const UVM_HW_PDE0_WINDOW_END: u64 = 0x1_2000_0000;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
 pub const MAX_UVM_ALLOCS: usize = 1024;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
@@ -478,7 +480,7 @@ impl UvmInterfaceRegistry {
             conf_computing_enabled,
             fatal_error: NvStatus::OK,
             next_handle: 0x1000,
-            next_gpu_va: 0x1_0000_0000,
+            next_gpu_va: UVM_HW_PDE0_WINDOW_BASE,
         }
     }
 
@@ -1176,7 +1178,13 @@ impl UvmInterfaceRegistry {
     }
 
     pub fn has_channel(&self, channel: u64) -> bool {
-        channel != 0 && self.channels.iter().flatten().any(|c| c.handle == channel)
+        self.channel_slot_index(channel).is_some()
+    }
+
+    pub fn channel_slot_index(&self, channel: u64) -> Option<usize> {
+        self.channels
+            .iter()
+            .position(|slot| slot.is_some_and(|c| c.handle == channel))
     }
 
     /// `nvUvmInterfaceChannelDestroy` (`nv_uvm_interface.c:611-617`).
@@ -2027,12 +2035,15 @@ impl UvmInterfaceRegistry {
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
     pub fn alloc_internal_gpu_va(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        if !align.is_power_of_two() {
+        if bytes == 0 || !align.is_power_of_two() {
             return None;
         }
         let va = self.next_gpu_va.checked_add(align - 1)? & !(align - 1);
         let aligned_bytes = bytes.checked_add(0xfff)? & !0xfff;
         let next = va.checked_add(aligned_bytes)?;
+        if va < UVM_HW_PDE0_WINDOW_BASE || next > UVM_HW_PDE0_WINDOW_END {
+            return None;
+        }
         self.next_gpu_va = next;
         Some(va)
     }
@@ -2168,10 +2179,7 @@ impl UvmInterfaceRegistry {
 
     /// Returns the deterministic `hw_chid` (`64 + slot_idx`) for a channel handle.
     pub fn channel_hw_chid(&self, channel: u64) -> Option<u16> {
-        self.channels
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| s.filter(|c| c.handle == channel).map(|_| (64 + i) as u16))
+        self.channel_slot_index(channel).map(|i| (64 + i) as u16)
     }
 
     /// Returns `(hw_gpu_id, hw_runlist, hw_tsg_id, hw_chid)` for a channel handle if hardware-bound.
@@ -3829,6 +3837,22 @@ mod tests {
             reg.get_fb_info(dev_v100).unwrap().max_allocatable_address,
             0
         );
+    }
+
+    #[test]
+    fn internal_gpu_va_stays_inside_pde0_window() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let window_size = UVM_HW_PDE0_WINDOW_END - UVM_HW_PDE0_WINDOW_BASE;
+        assert_eq!(
+            reg.alloc_internal_gpu_va(window_size - 0x1000, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE)
+        );
+        assert_eq!(
+            reg.alloc_internal_gpu_va(1, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_END - 0x1000)
+        );
+        assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x1000), None);
+        assert_eq!(reg.next_gpu_va, UVM_HW_PDE0_WINDOW_END);
     }
 
     #[test]

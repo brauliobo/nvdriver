@@ -41,7 +41,10 @@ NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
-REQUIRED_BRIDGE_HELPERS = frozenset({"nv_rs_uvm_iface_filter_live_channels"})
+REQUIRED_BRIDGE_HELPERS = frozenset({
+    "nv_rs_uvm_iface_filter_live_channels",
+    "nv_rs_uvm_iface_retain_channel_pages",
+})
 
 
 # Rust handlers behind the 620.73.04 access-bits entry points. They are not

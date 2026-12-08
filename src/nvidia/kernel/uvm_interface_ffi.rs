@@ -19,6 +19,7 @@ use core::{ptr, slice};
 use core::sync::atomic::{AtomicBool, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
+use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::interface_abi::{
     UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo, UvmGpuAddressSpaceInfo, UvmGpuAllocInfo,
     UvmGpuCaps, UvmGpuChannelAllocParams, UvmGpuClientInfo, UvmGpuCopyEnginesCaps, UvmGpuEccInfo,
@@ -26,7 +27,8 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
 use nv_rs_core::uvm::interface_dispatch::{
-    UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, UvmPageDirectoryRoot, NV_ERR_NOT_SUPPORTED,
+    UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, UvmPageDirectoryRoot,
+    NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_NOT_SUPPORTED,
 };
 
 unsafe extern "C" {
@@ -41,6 +43,46 @@ unsafe extern "C" {
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
     nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
+#[cfg(not(nv_rs_edu_guest))]
+static mut RETAINED_BRIDGE_CHAN_PAGES: [Option<RetainedBridgeChanPages>; UVM_INST_SCRATCH_LEN] =
+    [const { None }; UVM_INST_SCRATCH_LEN];
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RetainedBridgeChanPages {
+    channel: u64,
+    userd_cpu: usize,
+    userd_size: usize,
+    gpfifo_cpu: usize,
+    gpfifo_size: usize,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RetainedBridgeChanPages {
+    fn free(self) {
+        free_bridge_pages(self.userd_cpu, self.userd_size);
+        free_bridge_pages(self.gpfifo_cpu, self.gpfifo_size);
+    }
+}
+
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+fn free_bridge_pages(ptr: usize, size: usize) {
+    unsafe extern "C" {
+        fn nv_rs_uvm_free_pages_exact(ptr: usize, size: usize);
+    }
+    unsafe { nv_rs_uvm_free_pages_exact(ptr, size) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    pub(crate) static TEST_FREED_BRIDGE_PAGES: std::cell::RefCell<std::vec::Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+fn free_bridge_pages(ptr: usize, size: usize) {
+    TEST_FREED_BRIDGE_PAGES.with_borrow_mut(|pages| pages.push((ptr, size)));
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 static HAS_PENDING_BACKINGS: AtomicBool = AtomicBool::new(false);
 #[cfg(not(nv_rs_edu_guest))]
@@ -133,7 +175,8 @@ impl Drop for SystemRootBacking {
     }
 }
 
-static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
+static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); UVM_INST_SCRATCH_LEN] =
+    [(0, 0, 0, 0); UVM_INST_SCRATCH_LEN];
 static mut UVM_INST_SCRATCH: [u64; UVM_INST_SCRATCH_LEN] = [0; UVM_INST_SCRATCH_LEN];
 static mut UVM_VAS_SCRATCH: [(u32, u64, u64); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES] =
     [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_ADDRESS_SPACES];
@@ -174,8 +217,47 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_pages(
+    channel: u64,
+    userd_cpu: usize,
+    userd_size: usize,
+    gpfifo_cpu: usize,
+    gpfifo_size: usize,
+) -> u32 {
+    let _guard = unsafe { LockGuard::acquire() };
+    let pages = RetainedBridgeChanPages { channel, userd_cpu, userd_size, gpfifo_cpu, gpfifo_size };
+    unsafe {
+        if let Some(index) = iface_mut().channel_slot_index(channel) {
+            let retained = &mut (*ptr::addr_of_mut!(RETAINED_BRIDGE_CHAN_PAGES))[index];
+            if retained.is_none() {
+                *retained = Some(pages);
+            }
+        } else {
+            pages.free();
+        }
+    }
+    NvStatus::OK.0
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_retained_bridge_chan_pages(iface: &UvmInterfaceRegistry) {
+    let retained = unsafe { &mut *ptr::addr_of_mut!(RETAINED_BRIDGE_CHAN_PAGES) };
+    for slot in retained {
+        if slot.as_ref().is_some_and(|pages| !iface.has_channel(pages.channel))
+            && let Some(pages) = slot.take()
+        {
+            pages.free();
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn reclaim_backings(iface: &mut UvmInterfaceRegistry) {
+    reclaim_retained_bridge_chan_pages(iface);
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
         crate::rmapi_node::with_uvm_backing(|engines, node| {
             let pending = iface.reclaim_pending_fb_frees(|gpu, range| engines.uvm_fb_backing_in_use(gpu, range));
@@ -1053,9 +1135,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        *channel_out = 0;
         let p = *params;
-        if let Err(status) = p.validate_gpfifo_entries() {
-            return status.0;
+        if let Err(st) = p.validate_gpfifo_entries() {
+            return st.0;
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
@@ -1064,47 +1147,69 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         if bind && tsg_hw.is_some_and(|(vas, ..)| vas_has_live_system_root(iface, vas)) {
             return NV_ERR_NOT_SUPPORTED.0;
         }
-        match iface.channel_allocate(tsg, p) {
-            Ok(h) => {
-                let mut out_runlist = 1u32;
-                let mut out_chid = (h & 0xfff) as u32;
-                let mut out_bar0 = 0u64;
-                if bind
-                    && let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) = tsg_hw
-                    && gpu_id != 0 && pde3 != 0 && pde0 != 0
-                    && let (Some(gpfifo_va), Some(hw_chid)) = (
-                        iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000), iface.channel_hw_chid(h),
-                    )
-                    && let Some(mapped) = crate::rmapi_node::uvm_hw_map_range(
-                        gpu_id, pde3, pde0, gpfifo_va, gpfifo_phys, gpfifo_bytes, false,
-                    )
-                {
-                    iface.channel_set_gpfifo_mapping(h, gpu_id, pde3, pde0, gpfifo_va, gpfifo_bytes);
-                    let inst = mapped.ok().and_then(|()| {
-                        crate::rmapi_node::uvm_hw_bind_ce_channel(
-                            gpu_id, u32::from(hw_chid), pde3, gpfifo_va, p.num_gp_fifo_entries, userd_phys,
-                        )
-                    });
-                    if let Some(inst_phys) = inst {
-                        let _ = iface.channel_set_hw(h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys);
-                        let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                        let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
-                        let _ = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
-                        out_runlist = runlist;
-                        out_chid = u32::from(hw_chid);
-                        out_bar0 = bar0 as u64;
-                    } else {
-                        let _ = retire_channel_gpfifo_mapping(iface, h);
-                    }
-                }
-                *channel_out = h;
-                *hw_runlist_out = out_runlist;
-                *hw_chid_out = out_chid;
-                *bar0_vaddr_out = out_bar0;
-                NvStatus::OK.0
-            }
-            Err(st) => st.0,
+        let h = match iface.channel_allocate(tsg, p) {
+            Ok(h) => h,
+            Err(st) => return st.0,
+        };
+        let Some((_, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
+            tsg_hw.filter(|&(_, gpu_id, _, pde3, pde0, ..)| bind && gpu_id != 0 && pde3 != 0 && pde0 != 0)
+        else {
+            *channel_out = h;
+            *hw_runlist_out = 1;
+            *hw_chid_out = (h & 0xfff) as u32;
+            *bar0_vaddr_out = 0;
+            return NvStatus::OK.0;
+        };
+
+        if bar0 == 0 {
+            let _ = iface.channel_destroy(h);
+            return status::INVALID_STATE.0;
         }
+        let (Some(hw_chid), Some(gpfifo_va)) =
+            (iface.channel_hw_chid(h), iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000))
+        else {
+            let _ = iface.channel_destroy(h);
+            return NV_ERR_INSUFFICIENT_RESOURCES.0;
+        };
+        let Some(mapped) = crate::rmapi_node::uvm_hw_map_range(
+            gpu_id, pde3, pde0, gpfifo_va, gpfifo_phys, gpfifo_bytes, false,
+        ) else {
+            let _ = iface.channel_destroy(h);
+            return status::INVALID_STATE.0;
+        };
+        iface.channel_set_gpfifo_mapping(h, gpu_id, pde3, pde0, gpfifo_va, gpfifo_bytes);
+        if let Err(st) = mapped {
+            if destroy_channel_hw(iface, h) != NvStatus::OK.0 {
+                *channel_out = h;
+            }
+            return st.0;
+        }
+        let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
+            gpu_id, u32::from(hw_chid), pde3, gpfifo_va, p.num_gp_fifo_entries, userd_phys,
+        ) else {
+            let st = destroy_channel_hw(iface, h);
+            if st != NvStatus::OK.0 {
+                *channel_out = h;
+                return st;
+            }
+            return status::INVALID_STATE.0;
+        };
+
+        let _ = iface.channel_set_hw(h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys);
+        let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+        let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
+        let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
+        if st != NvStatus::OK {
+            if destroy_channel_hw(iface, h) != NvStatus::OK.0 {
+                *channel_out = h;
+            }
+            return st.0;
+        }
+        *channel_out = h;
+        *hw_runlist_out = runlist;
+        *hw_chid_out = u32::from(hw_chid);
+        *bar0_vaddr_out = bar0 as u64;
+        NvStatus::OK.0
     }
 }
 
@@ -1148,7 +1253,12 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
         if st != NvStatus::OK {
             return st.0;
         }
-        iface.channel_destroy(channel).0
+        let st = iface.channel_destroy(channel);
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK {
+            reclaim_retained_bridge_chan_pages(iface);
+        }
+        st.0
     }
 }
 
