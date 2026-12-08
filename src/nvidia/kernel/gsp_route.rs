@@ -17,7 +17,7 @@ use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::mem_mapper::{
-    classify_mm_map_result, MemMapperNode, MemMapperQueue,
+    classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperQueue,
 };
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::pid_info as pi;
@@ -380,6 +380,7 @@ static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_ME
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
 static mut MM_PENDING_COUNT: u32 = 0;
+static mut MM_PUMP_CURSOR: usize = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
@@ -4262,22 +4263,29 @@ fn pump_all_mem_mappers(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
-    let mut signaled_any = false;
-    let mut any_pending = false;
-    for i in 0..MAX_MEM_MAPPERS {
-        let mm = mem_mappers()[i];
+    let mut next_slot = match gpu_filter {
+        Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
+        None => unsafe { MM_PUMP_CURSOR },
+    };
+    let result = pump_mapper_slots(&mut next_slot, MAX_MEM_MAPPERS, remaining, |slot, remaining| {
+        let mm = mem_mappers()[slot];
         if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
-            continue;
+            return (false, false);
         }
         if gpu_filter.is_some_and(|id| id != mm.gpu) {
-            any_pending = true;
-            continue;
+            return (false, true);
         }
-        let (sig, pend) = pump_mem_mapper(node, engine, i, remaining);
-        signaled_any |= sig;
-        any_pending |= pend;
+        pump_mem_mapper(node, engine, slot, remaining)
+    });
+    match gpu_filter {
+        Some(id) => {
+            if let Some(gpu) = ga10x::get(id) {
+                gpu.mem_mapper_next_slot = next_slot;
+            }
+        }
+        None => unsafe { MM_PUMP_CURSOR = next_slot },
     }
-    (signaled_any, any_pending)
+    result
 }
 
 /// Handles host-side `NV_MEMORY_MAPPER` (`0x00fe`) controls:

@@ -1,4 +1,4 @@
-//! Pure FIFO queue state and result classification for host-side `NV_MEMORY_MAPPER` (`0x00fe`).
+//! FIFO queue state, pump scheduling, and result classification for `NV_MEMORY_MAPPER` (`0x00fe`).
 
 #![forbid(unsafe_code)]
 
@@ -280,6 +280,29 @@ pub fn verify_mm_op_identities(
     }
 }
 
+/// Visits each slot once, resuming the next pass after the last slot that spent budget.
+pub fn pump_mapper_slots(
+    next_slot: &mut usize,
+    slots: usize,
+    remaining: &mut usize,
+    mut pump: impl FnMut(usize, &mut usize) -> (bool, bool),
+) -> (bool, bool) {
+    let mut signaled_any = false;
+    let mut any_pending = false;
+    let start = *next_slot;
+    for offset in 0..slots {
+        let slot = (start + offset) % slots;
+        let before = *remaining;
+        let (signaled, pending) = pump(slot, remaining);
+        signaled_any |= signaled;
+        any_pending |= pending;
+        if *remaining < before {
+            *next_slot = (slot + 1) % slots;
+        }
+    }
+    (signaled_any, any_pending)
+}
+
 /// Classifies a checked `MAP` outcome for `exec_mm_op`:
 /// - `Ok(())` -> `Ok(true)` (map completed, advance FIFO)
 /// - `Err((BUSY_RETRY, true))` -> `Ok(false)` (transient DMA teardown guard with any partial
@@ -311,6 +334,23 @@ pub fn classify_mm_signal_result(res: Result<(), NvStatus>) -> Result<bool, u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapper_pump_gives_ready_slot_a_turn_after_budget_exhaustion() {
+        let mut next_slot = 0;
+        for expected_signal in [false, true] {
+            let mut remaining = 2;
+            let result = pump_mapper_slots(&mut next_slot, 3, &mut remaining, |slot, remaining| {
+                let cost = [1, 2, 1][slot];
+                let spent = cost.min(*remaining);
+                *remaining -= spent;
+                (slot == 2 && spent != 0, slot != 2 || spent == 0)
+            });
+            assert_eq!(result, (expected_signal, true));
+            assert_eq!(remaining, 0);
+        }
+        assert_eq!(next_slot, 1);
+    }
 
     #[test]
     fn queue_rejects_unrepresentable_pool_index() {
