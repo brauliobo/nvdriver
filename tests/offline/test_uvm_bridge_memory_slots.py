@@ -142,6 +142,7 @@ static bool g_bridge_lock;
 static u64 handed_handle[2];
 static size_t handed_pages[2][4];
 static u64 allocate_handle;
+static u32 allocate_status = NV_ERR_INVALID_STATE;
 
 static void *alloc_pages_exact(size_t size, unsigned flags)
 {
@@ -163,7 +164,7 @@ static u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const UvmGpuChannelAllocPar
     assert(tsg == 1 && params->numGpFifoEntries == 1024);
     assert(userd_phys && gpfifo_phys && gpfifo_bytes == 8192 && runlist && chid && bar0);
     *channel = allocate_handle;
-    return NV_ERR_INVALID_STATE;
+    return allocate_status;
 }
 
 static void kvfree(void *ptr) { free(ptr); }
@@ -209,6 +210,13 @@ static u32 retire_parent(u64 parent)
     assert(parent == 1);
     live_handle = 0;
     return NV_OK;
+}
+
+static void nv_rs_uvm_iface_memory_free(u64 vas, u64 va)
+{
+    (void)vas;
+    (void)va;
+    abort();
 }
 
 static u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg) { return retire_parent(tsg); }
@@ -303,6 +311,29 @@ int main(void)
         assert(page_frees == 2);
         assert_slot_cleared(bc);
     }
+
+    const UvmGpuChannelAllocParams params = { .numGpFifoEntries = 1024 };
+    UvmGpuChannelInfo info = {};
+    uvmGpuChannelHandle channel = NULL;
+    live_handle = 2;
+    struct nv_rs_bridge_chan *live_slot = publish_channel(live_handle);
+    struct nv_rs_bridge_chan *retired_slot = publish_channel(3);
+    for (size_t i = 2; i < ARRAY_SIZE(g_bridge_chans); ++i)
+        assert(bridge_chan_reserve() == &g_bridge_chans[i]);
+    assert(bridge_chan_reserve() == NULL);
+    allocate_handle = 4;
+    allocate_status = NV_OK;
+    page_frees = filter_calls = 0;
+    assert(nvUvmInterfaceChannelAllocate(parent, &params, &channel, &info) == NV_OK);
+    assert(channel == (void *)(uintptr_t)4);
+    assert(filter_calls == 1 && page_frees == 2);
+    assert(live_slot->used && live_slot->handle == live_handle);
+    assert(retired_slot->used && retired_slot->handle == 4);
+    for (size_t i = 2; i < ARRAY_SIZE(g_bridge_chans); ++i)
+        assert(g_bridge_chans[i].used && g_bridge_chans[i].handle == 0);
+    bridge_chan_free(live_handle);
+    bridge_chan_free(4);
+    memset(g_bridge_chans, 0, sizeof(g_bridge_chans));
 
     for (unsigned i = 0; i < 2; ++i) {
         live_handle = 2;

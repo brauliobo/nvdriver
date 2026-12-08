@@ -1630,7 +1630,7 @@ impl LiveEngine {
 
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn uvm_has_lifetime(&self, lifetime: u64) -> bool {
-        self.uvm_lifetime == lifetime
+        lifetime != 0 && self.uvm_lifetime == lifetime
     }
 
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
@@ -4060,9 +4060,21 @@ impl LiveEngine {
             } else {
                 self.pci_write32_checked(reg, cur | 0x800)?;
             }
-            let st = self.preempt_group(self.gpu_id, hw_tsg_id, true, None);
+            self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (hw_tsg_id & 0xfff))?;
+            let mut drained = false;
+            for _ in 0..50_000 {
+                let value = self.pci_read32_checked(TSG_PREEMPT_REG)?;
+                if value == u32::MAX || (value >> 20) == 0xbad {
+                    return Err(status::INVALID_STATE);
+                }
+                if value & (1 << 20) == 0 {
+                    drained = true;
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
             self.flush_bus_checked()?;
-            Ok(st)
+            Ok(if drained { status::OK } else { status::TIMEOUT })
         })();
         retire.unwrap_or_else(|st| st)
     }
@@ -6210,9 +6222,7 @@ impl LiveEngine {
     }
 
     fn read_pci_checked(&self, reg: u64) -> Option<u32> {
-        let mut value = 0;
-        (!self.pci.is_null() && unsafe { nv_rs_pci_read32(self.pci, reg, &mut value) } == 0)
-            .then_some(value)
+        self.pci_read32_checked(reg).ok()
     }
 
     fn read_pascal_register(&self, reg: u32) -> Option<u32> {
@@ -6223,6 +6233,10 @@ impl LiveEngine {
     fn write_pascal_register(&self, reg: u64, value: u32) -> Result<(), i32> {
         if self.pci.is_null() {
             return Err(-19);
+        }
+        #[cfg(test)]
+        if let Some(result) = tests::mock_pci_write32(self.pci, reg, value) {
+            return result.map_err(|_| -5);
         }
         match unsafe { nv_rs_pci_write32(self.pci, reg, value) } {
             0 => Ok(()),
@@ -8135,6 +8149,25 @@ impl LiveEnginePool {
         self.engines.iter().all(|engine| engine.uvm_lifetime != lifetime)
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_engine_with_lifetime(&mut self, gpu_id: u32, lifetime: u64) -> Option<&mut LiveEngine> {
+        self.by_gpu_mut(gpu_id).filter(|engine| engine.uvm_has_lifetime(lifetime))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_retire_sysmem(
+        &mut self,
+        backing: nv_rs_core::uvm::interface_dispatch::UvmSysmemBacking,
+        va: u64,
+        bytes: u64,
+        active_pde3: u64,
+    ) -> bool {
+        self.uvm_lifetime_retired(backing.lifetime)
+            || self.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime).is_some_and(|engine| {
+                engine.uvm_unmap_range(backing.pde3, backing.pde0, va, bytes, active_pde3) == status::OK
+            })
+    }
+
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
         self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id)
     }
@@ -8258,6 +8291,10 @@ impl LiveEnginePool {
                 return Err(-16);
             }
             engine.pascal_userd_bar1 = None;
+            if core::mem::take(&mut engine.uvm_lifetime) != 0 {
+                #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+                crate::uvm_interface_ffi::queue_backing_reclaim();
+            }
             engine.gpu_id = 0;
         }
         let engine = self
@@ -8412,13 +8449,9 @@ impl LiveEnginePool {
                 })
                 || e.unresolved_pt_detaches.as_slice().iter().any(|d| phys.contains(&d.pde3))
                 || e.failed_pte_restores.as_slice().iter().any(|r| phys.contains(&r.pdb))
+                || (e.pending_unmap_invalidation
+                    && (e.pending_unmap_invalidation_overflow || phys.contains(&e.pending_unmap_invalidation_pdb)))
                 || e.pending_unmap_invalidation_pdbs.as_slice().iter().any(|pdb| phys.contains(pdb))
-        })
-    }
-
-    pub(crate) fn has_inactive_pd_migration(&self, gpu_id: u32, va_space: u64) -> bool {
-        self.engines.iter().any(|e| {
-            e.gpu_id == gpu_id && !e.active && e.unresolved_pd_migration_for_vas(va_space).is_some()
         })
     }
 
@@ -10042,6 +10075,8 @@ mod tests {
         runlist_status_reads: usize,
         runlist_preempt_val: u32,
         fail_runlist_preempt_write: bool,
+        tsg_preempt_read: Result<u32, NvStatus>,
+        fail_tsg_preempt_write: bool,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
         gr_busy_forever: bool,
@@ -10093,6 +10128,8 @@ mod tests {
                 runlist_status_reads: 0,
                 runlist_preempt_val: 0,
                 fail_runlist_preempt_write: false,
+                tsg_preempt_read: Ok(0),
+                fail_tsg_preempt_write: false,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
                 gr_busy_forever: false,
@@ -10140,6 +10177,9 @@ mod tests {
             }
             if offset == RUNLIST_PREEMPT_REG {
                 return Ok(self.runlist_preempt_val);
+            }
+            if offset == TSG_PREEMPT_REG {
+                return self.tsg_preempt_read;
             }
             if offset == 0x10_0e60 {
                 return Ok(self.hub_fault_status);
@@ -10245,6 +10285,9 @@ mod tests {
                 }
             }
             if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
+                return Err(status::INVALID_STATE);
+            }
+            if offset == TSG_PREEMPT_REG && core::mem::take(&mut self.fail_tsg_preempt_write) {
                 return Err(status::INVALID_STATE);
             }
             if offset == BUS_FLUSH_REG {
@@ -12731,6 +12774,67 @@ mod tests {
         assert_eq!(eng.free_pt_8k.as_slice(), &[predicted_pde0_1]);
         assert_eq!(eng.walk_v2_pte4k_checked(pde3, 0x201f_f000).unwrap(), None);
         eng.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pending_unmap_invalidation_pins_framebuffer_backing_on_its_gpu() {
+        let mut pool = LiveEnginePool::new();
+        let engine = &mut pool.engines[0];
+        engine.gpu_id = 7;
+        engine.pending_unmap_invalidation = true;
+        engine.pending_unmap_invalidation_pdb = 0x1000;
+        engine.pending_unmap_invalidation_pdbs.push(0x2000).unwrap();
+        assert!(pool.uvm_fb_backing_in_use(7, 0x1000..0x2000));
+        assert!(pool.uvm_fb_backing_in_use(7, 0x2000..0x3000));
+        assert!(!pool.uvm_fb_backing_in_use(7, 0x3000..0x4000));
+        assert!(!pool.uvm_fb_backing_in_use(8, 0x1000..0x2000));
+        pool.engines[0].pending_unmap_invalidation_overflow = true;
+        assert!(pool.uvm_fb_backing_in_use(7, 0x3000..0x4000));
+        assert!(!pool.uvm_fb_backing_in_use(8, 0x3000..0x4000));
+        pool.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_bar1_recovery_retires_lifetime_after_confirmed_restore() {
+        const GPU: u32 = 7;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let engine = &mut pool.engines[0];
+        engine.gpu_id = GPU;
+        engine.active = true;
+        let (old_lifetime, engine) = pool.uvm_engine(GPU).unwrap();
+        engine.active = false;
+        engine.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data: 0x4000,
+            bytes: 0x1000,
+            previous_block: 0,
+            previous_userd: 0,
+            programmed_block: 0x8000_0004,
+            programmed_userd: 1,
+            ready: false,
+        });
+
+        mock.with(|m| m.bar1_block = 0x8000_0004);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false);
+        assert_eq!(activate(&mut pool), Err(-16));
+        assert_eq!(pool.engines[0].gpu_id, GPU);
+        assert!(!pool.uvm_lifetime_retired(old_lifetime));
+
+        mock.with(|m| {
+            m.bar1_block = 0;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(activate(&mut pool), Err(-16));
+        assert!(!pool.uvm_lifetime_retired(old_lifetime));
+
+        mock.with(|m| m.fail_bus_flush_after = None);
+        assert_eq!(activate(&mut pool), Ok(()));
+        assert!(pool.uvm_lifetime_retired(old_lifetime));
+        assert_ne!(pool.uvm_engine(GPU).unwrap().0, old_lifetime);
+        pool.clear_and_free();
     }
 
     #[test]
@@ -15235,7 +15339,7 @@ mod tests {
             Self { pool: crate::rmapi_node::test_engine_pool(), _lock: LOCK.lock().unwrap() }
         }
 
-        fn create_vas(default: u64, pde0: u64) -> u64 {
+        fn create_vas(&self, default: u64, pde0: u64) -> u64 {
             use crate::uvm_interface_ffi::test_iface_registry;
             use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
 
@@ -15249,7 +15353,8 @@ mod tests {
                 let (sess, _) = reg.session_create().unwrap();
                 let dev = reg.device_create(sess, &uuid).unwrap();
                 let (vas, _) = reg.address_space_create(dev, 0, 1 << 49, false).unwrap();
-                reg.set_vas_hw_pdb(vas, default, pde0);
+                let lifetime = (*self.pool).uvm_engine(Self::GPU_ID).map_or(0, |(lifetime, _)| lifetime);
+                reg.set_vas_hw_pdb(vas, default, pde0, lifetime);
                 vas
             }
         }
@@ -15283,7 +15388,6 @@ mod tests {
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
         let default = 0x2000_0000;
-        let vas = UvmFfiFixture::create_vas(default, default + 0x1000);
         unsafe {
             let eng = &mut (*fixture.pool).engines[0];
             eng.active = true;
@@ -15291,6 +15395,7 @@ mod tests {
             eng.pci = mock.pci();
             eng.arch_mode = EngineArchMode::VoltaGv100;
         }
+        let vas = fixture.create_vas(default, default + 0x1000);
         test_after_next_node_unlock(|| {
             assert!(unsafe { (*test_engine_pool()).deactivate_gpu(UvmFfiFixture::GPU_ID) });
         });
@@ -15448,8 +15553,8 @@ mod tests {
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;
 
-        let _fixture = UvmFfiFixture::new();
-        let vas = UvmFfiFixture::create_vas(0x2000_0000, 0x2000_1000);
+        let fixture = UvmFfiFixture::new();
+        let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let tsg = unsafe {
             let reg = test_iface_registry();
             reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
@@ -15483,8 +15588,7 @@ mod tests {
 
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
-        let vas = UvmFfiFixture::create_vas(0x2000_0000, 0x2000_1000);
-        let (tsg, channel) = unsafe {
+        unsafe {
             let eng = &mut (*fixture.pool).engines[0];
             eng.active = true;
             eng.gpu_id = UvmFfiFixture::GPU_ID;
@@ -15492,12 +15596,17 @@ mod tests {
             eng.arch_mode = EngineArchMode::VoltaGv100;
             eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
 
+        }
+        let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
+        let (tsg, channel) = unsafe {
             let reg = test_iface_registry();
             let tsg = reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
             let channel = reg.channel_allocate(tsg, UvmGpuChannelAllocParams {
                 num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1,
             }).unwrap();
-            reg.channel_set_hw(channel, eng.gpu_id, 0, 1, 0x1000, 0x2000).unwrap();
+            let lifetime = reg.vas_hw_lifetime(vas);
+            reg.channel_set_gpfifo_mapping(channel, UvmFfiFixture::GPU_ID, lifetime, 0x2000_0000, 0x2000_1000, 0x1_0000_0000, 0x1000);
+            reg.channel_set_hw(channel, UvmFfiFixture::GPU_ID, 0, 1, 0x1000, 0x2000).unwrap();
             (tsg, channel)
         };
 
@@ -15510,6 +15619,23 @@ mod tests {
             );
             live
         };
+
+        for (read, fail_write, expected) in [
+            (Ok(0), true, status::INVALID_STATE),
+            (Err(status::INVALID_STATE), false, status::INVALID_STATE),
+            (Ok(u32::MAX), false, status::INVALID_STATE),
+            (Ok(0xbad0_0000), false, status::INVALID_STATE),
+            (Ok(1 << 20), false, status::TIMEOUT),
+        ] {
+            mock.with(|m| {
+                m.tsg_preempt_read = read;
+                m.fail_tsg_preempt_write = fail_write;
+            });
+            assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, expected.0);
+            assert_eq!(live_channels(), [0, 1]);
+            assert!(mock.with(|m| m.runlist_writes.is_empty()));
+        }
+        mock.with(|m| m.tsg_preempt_read = Ok(0));
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::INVALID_STATE.0);
@@ -15550,7 +15676,7 @@ mod tests {
                 let current_pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
                 (pde3, pde0, current_pde3)
             };
-            let vas = UvmFfiFixture::create_vas(pde3, pde0);
+            let vas = fixture.create_vas(pde3, pde0);
             let tsg = unsafe {
                 test_iface_registry()
                     .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
@@ -15658,7 +15784,7 @@ mod tests {
                     m.fail_tlb_remaining = 1;
                 }
             });
-            let vas = UvmFfiFixture::create_vas(pde3, pde0);
+            let vas = fixture.create_vas(pde3, pde0);
             let tsg = unsafe {
                 test_iface_registry()
                     .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
@@ -15752,7 +15878,7 @@ mod tests {
             eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
             eng.uvm_create_vas().unwrap()
         };
-        let vas = UvmFfiFixture::create_vas(pde3, pde0);
+        let vas = fixture.create_vas(pde3, pde0);
         let tsg = unsafe {
             test_iface_registry()
                 .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
@@ -15801,6 +15927,74 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn uvm_native_va_space_rejects_operations_after_engine_restart() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_memory_alloc_sys,
+            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_iface_unset_page_directory, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        const GPU: u32 = UvmFfiFixture::GPU_ID;
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let start = || unsafe {
+            let engine = &mut (*fixture.pool).engines[0];
+            engine.active = true;
+            engine.gpu_id = GPU;
+            engine.pci = mock.pci();
+            engine.arch_mode = EngineArchMode::VoltaGv100;
+            engine.vram_floor = 0x1000_0000;
+            engine.vram_cursor = 0x1200_0000;
+            crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap()
+        };
+        let (pde3, pde0, first_lifetime) = start();
+        let vas = fixture.create_vas(pde3, pde0);
+        let tsg = unsafe {
+            test_iface_registry()
+                .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                .unwrap()
+        };
+        let check_stale = || unsafe {
+            let mut alloc_info: UvmGpuAllocInfo = core::mem::zeroed();
+            let mut va = u64::MAX;
+            assert_eq!(
+                nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, &0x8000, 1, &mut va, &mut alloc_info, 0),
+                status::INVALID_STATE.0
+            );
+            assert_eq!(va, 0);
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+            let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, 0);
+            assert_eq!(
+                nv_rs_uvm_iface_channel_allocate(
+                    tsg, &params, 0x4000, 0x8000, 0x2000, &mut channel, &mut runlist, &mut chid, &mut bar0,
+                ),
+                status::INVALID_STATE.0
+            );
+            assert_eq!((channel, runlist, chid, bar0), (0, 0, 0, 0));
+            assert_eq!(
+                crate::rmapi_node::uvm_hw_bind_ce_channel(GPU, first_lifetime, 64, pde3, 0x1_0000_0000, 1024, 0x4000),
+                Err((status::INVALID_STATE, None))
+            );
+            let mut dma = 0;
+            assert_eq!(nv_rs_uvm_iface_set_page_directory(vas, 0x9000, 4, true, 0, &mut dma), status::INVALID_STATE.0);
+            assert_eq!(nv_rs_uvm_iface_unset_page_directory(vas), status::INVALID_STATE.0);
+            assert_eq!(dma, 0);
+        };
+
+        assert!(unsafe { (*fixture.pool).deactivate_gpu(GPU) });
+        check_stale();
+        let (new_pde3, new_pde0, second_lifetime) = start();
+        assert_eq!((new_pde3, new_pde0), (pde3, pde0));
+        assert_ne!(first_lifetime, second_lifetime);
+        let before = mock.with(|m| (m.vram.clone(), m.tlb_commands.len(), m.runlist_writes.len()));
+        let cursor = unsafe { (*fixture.pool).engines[0].vram_cursor };
+        check_stale();
+        assert_eq!(mock.with(|m| (m.vram.clone(), m.tlb_commands.len(), m.runlist_writes.len())), before);
+        assert_eq!(unsafe { (*fixture.pool).engines[0].vram_cursor }, cursor);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_sysmem_ffi_holds_the_va_until_a_failed_map_retires() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_memory_alloc_sys, nv_rs_uvm_iface_memory_free, nv_rs_uvm_reclaim_backings,
@@ -15821,7 +16015,7 @@ mod tests {
             eng.vram_cursor = 0x1200_0000;
             eng.uvm_create_vas().unwrap()
         };
-        let vas = UvmFfiFixture::create_vas(pde3, pde0);
+        let vas = fixture.create_vas(pde3, pde0);
         let alloc = || {
             let mut va = u64::MAX;
             let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
@@ -15840,12 +16034,21 @@ mod tests {
         assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
-        mock.with(|m| m.fail_tlb_after = None);
-        unsafe {
-            assert!((*fixture.pool).deactivate_gpu(UvmFfiFixture::GPU_ID));
-            nv_rs_uvm_reclaim_backings();
+        for retire_engine in [false, true] {
+            mock.with(|m| m.fail_tlb_after = None);
+            unsafe {
+                if retire_engine {
+                    assert!((*fixture.pool).deactivate_gpu(UvmFfiFixture::GPU_ID));
+                }
+                nv_rs_uvm_reclaim_backings();
+            }
+            assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE));
+            if !retire_engine {
+                mock.with(|m| m.fail_tlb_after = Some(m.tlb_flushes));
+                assert_eq!(alloc(), (status::INVALID_STATE.0, 0));
+                assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
+            }
         }
-        assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE));
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -15854,8 +16057,8 @@ mod tests {
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_bind_channel_resources, test_iface_registry};
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;
 
-        let _fixture = UvmFfiFixture::new();
-        let vas = UvmFfiFixture::create_vas(0x2000_0000, 0x2000_1000);
+        let fixture = UvmFfiFixture::new();
+        let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let channel = unsafe {
             let reg = test_iface_registry();
             reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
@@ -15906,7 +16109,7 @@ mod tests {
             }
             (default, target, inst, pde0)
         };
-        let vas = UvmFfiFixture::create_vas(default, pde0);
+        let vas = fixture.create_vas(default, pde0);
         let channel = unsafe {
             let reg = test_iface_registry();
             let tsg = reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();

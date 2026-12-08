@@ -1074,6 +1074,7 @@ fn bar2_bringup(
             }
         });
     }
+    runtime_retirement?;
     let mut io = Bar2Io {
         registers: guard,
         default_us,
@@ -1089,7 +1090,6 @@ fn bar2_bringup(
     );
     unsafe { nv_rs_pci_bar2_unmap(pci) };
     guard.write(PRAMIN_WINDOW_REGISTER, saved_window)?;
-    runtime_retirement?;
     match (outcome, torn_down) {
         (Ok(()), Ok(())) => Ok(computed.heap_after_test().ok()),
         _ => Err(-5),

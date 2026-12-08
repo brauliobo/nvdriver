@@ -17,6 +17,7 @@ use crate::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
     UVM_GPU_NAME_LENGTH,
 };
+use core::num::NonZeroU64;
 use core::ptr;
 use nv_rs_abi::NvStatus;
 
@@ -234,6 +235,7 @@ struct AddressSpaceSlot {
     default_hw_pde3: u64,
     last_vidmem_pde3: u64,
     hw_pde0: u64,
+    hw_engine_lifetime: u64,
     user_client: u32,
     user_va_space: u32,
 }
@@ -329,6 +331,7 @@ struct MemoryAllocSlot {
     is_vidmem: bool,
     pending_free: bool,
     sysmem: Option<UvmSysmemBacking>,
+    sysmem_unmap_pde3: u64,
     fb_backing: Option<(u32, u64)>,
     phys_handle: u32,
 }
@@ -345,6 +348,15 @@ pub struct UvmSysmemBacking {
 impl MemoryAllocSlot {
     fn matches_handle(&self, va_space: u64, gpu_va: u64) -> bool {
         !self.pending_free && self.va_space_handle == va_space && self.gpu_va == gpu_va
+    }
+
+    fn sysmem_unmap_root(&self, spaces: &[Option<AddressSpaceSlot>]) -> u64 {
+        spaces
+            .iter()
+            .flatten()
+            .find(|vas| vas.handle == self.va_space_handle)
+            .and_then(|vas| NonZeroU64::new(vas.active_vidmem_pde3()))
+            .map_or(self.sysmem_unmap_pde3, NonZeroU64::get)
     }
 
     fn fb_memory_backing(&self) -> Option<(u32, core::ops::Range<u64>)> {
@@ -905,6 +917,7 @@ impl UvmInterfaceRegistry {
                     default_hw_pde3: 0,
                     last_vidmem_pde3: 0,
                     hw_pde0: 0,
+                    hw_engine_lifetime: 0,
                     user_client: 0,
                     user_va_space: 0,
                 });
@@ -1447,6 +1460,7 @@ impl UvmInterfaceRegistry {
                     is_vidmem,
                     pending_free: false,
                     sysmem,
+                    sysmem_unmap_pde3: 0,
                     fb_backing,
                     phys_handle,
                 });
@@ -1497,7 +1511,7 @@ impl UvmInterfaceRegistry {
         &mut self,
         va_space: u64,
         gpu_va: u64,
-        retire: impl FnOnce(UvmSysmemBacking, u64) -> bool,
+        retire: impl FnOnce(UvmSysmemBacking, u64, u64) -> bool,
     ) -> bool {
         let Some(slot) = self.allocs.iter_mut().find(|slot| {
             slot.is_some_and(|alloc| {
@@ -1509,20 +1523,28 @@ impl UvmInterfaceRegistry {
             return false;
         };
         let alloc = slot.as_mut().unwrap();
-        if retire(alloc.sysmem.unwrap(), alloc.length) {
+        let unmap_pde3 = alloc.sysmem_unmap_root(&self.address_spaces);
+        if retire(alloc.sysmem.unwrap(), alloc.length, unmap_pde3) {
             *slot = None;
         } else {
             alloc.pending_free = true;
+            alloc.sysmem_unmap_pde3 = unmap_pde3;
         }
         true
     }
 
-    pub fn reclaim_sysmem(&mut self, mut release: impl FnMut(UvmSysmemBacking) -> bool) {
+    pub fn reclaim_sysmem(
+        &mut self,
+        mut release: impl FnMut(UvmSysmemBacking, u64, u64, u64) -> bool,
+    ) {
         for slot in &mut self.allocs {
-            if slot
-                .is_some_and(|alloc| alloc.pending_free && alloc.sysmem.is_some_and(&mut release))
+            if let Some(alloc) = slot.filter(|alloc| alloc.pending_free)
+                && let Some(backing) = alloc.sysmem
             {
-                *slot = None;
+                let unmap_pde3 = alloc.sysmem_unmap_root(&self.address_spaces);
+                if release(backing, alloc.gpu_va, alloc.length, unmap_pde3) {
+                    *slot = None;
+                }
             }
         }
     }
@@ -2066,11 +2088,12 @@ impl UvmInterfaceRegistry {
     }
 
     /// Associates a live GV100 V2 page directory `(pde3, pde0)` with a UVM VA space.
-    pub fn set_vas_hw_pdb(&mut self, va_space: u64, pde3: u64, pde0: u64) {
+    pub fn set_vas_hw_pdb(&mut self, va_space: u64, pde3: u64, pde0: u64, lifetime: u64) {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.default_hw_pde3 = pde3;
                 slot.hw_pde0 = pde0;
+                slot.hw_engine_lifetime = lifetime;
                 return;
             }
         }
@@ -2081,6 +2104,11 @@ impl UvmInterfaceRegistry {
             .iter()
             .flatten()
             .find(|s| s.handle == va_space)
+    }
+
+    pub fn vas_hw_lifetime(&self, va_space: u64) -> u64 {
+        self.address_space_slot(va_space)
+            .map_or(0, |vas| vas.hw_engine_lifetime)
     }
 
     /// Returns the GPU ID, default vidmem root, and currently installed root.
@@ -2250,6 +2278,12 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    pub fn channel_hw_lifetime(&self, channel: u64) -> u64 {
+        self.channel_slot_index(channel)
+            .and_then(|idx| self.channels[idx])
+            .map_or(0, |c| c.hw_lifetime)
+    }
+
     pub fn channel_gpfifo_mapping(&self, channel: u64) -> Option<(u32, u64, u64, u64, u64, u64)> {
         let c = self
             .channels
@@ -2339,22 +2373,24 @@ impl UvmInterfaceRegistry {
             .find_map(|d| self.next_channel_in_device(d.handle))
     }
 
-    /// Collects all hardware-bound channels on `(gpu_id, runlist)` into `out`.
+    /// Collects all hardware-bound channels on `(gpu_id, lifetime, runlist)` into `out`.
     pub fn collect_runlist_channels(
         &self,
         gpu_id: u32,
+        lifetime: u64,
         runlist: u32,
         out: &mut [(u16, u16, u64, u64)],
     ) -> usize {
-        self.collect_runlist_channels_excluding(gpu_id, runlist, 0, out)
+        self.collect_runlist_channels_excluding(gpu_id, lifetime, runlist, 0, out)
     }
 
-    /// Collects all hardware-bound channels on `(gpu_id, runlist)` except `exclude_channel`
+    /// Collects all hardware-bound channels on `(gpu_id, lifetime, runlist)` except `exclude_channel`
     /// (`0` excludes none), allowing hardware runlist removal before the channel's registry
     /// entry is dropped.
     pub fn collect_runlist_channels_excluding(
         &self,
         gpu_id: u32,
+        lifetime: u64,
         runlist: u32,
         exclude_channel: u64,
         out: &mut [(u16, u16, u64, u64)],
@@ -2364,6 +2400,7 @@ impl UvmInterfaceRegistry {
             if c.handle != exclude_channel
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
+                && c.hw_lifetime == lifetime
                 && c.hw_runlist == runlist
                 && n < out.len()
             {
@@ -3042,7 +3079,7 @@ mod tests {
             phys: 0x3000,
             vidmem: true,
         };
-        reg.set_vas_hw_pdb(vas, default.phys, 0x4000);
+        reg.set_vas_hw_pdb(vas, default.phys, 0x4000, 1);
         assert_eq!(reg.vas_hw_roots(vas), Some((GPU_ID, default, default)));
 
         assert_eq!(
@@ -3855,9 +3892,10 @@ mod tests {
             .unwrap();
 
         let mut scratch = [(0u16, 0u16, 0u64, 0u64); 8];
-        let n_all = reg.collect_runlist_channels(1, 2, &mut scratch);
+        let n_all = reg.collect_runlist_channels(1, 0, 2, &mut scratch);
         assert_eq!(n_all, 2);
-        let n_excl = reg.collect_runlist_channels_excluding(1, 2, ch1, &mut scratch);
+        assert_eq!(reg.collect_runlist_channels(1, 1, 2, &mut scratch), 0);
+        let n_excl = reg.collect_runlist_channels_excluding(1, 0, 2, ch1, &mut scratch);
         assert_eq!(n_excl, 1);
         assert_eq!(scratch[0].1, chid2);
         assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
@@ -3987,9 +4025,9 @@ mod tests {
             Some(UVM_HW_PDE0_WINDOW_END - 0x1000)
         );
         assert_eq!(reg.alloc_internal_gpu_va(0x2000, 0x1000), None);
-        assert!(reg.retire_owned_sysmem(vas, va, |_, _| false));
+        assert!(reg.retire_owned_sysmem(vas, va, |_, _, _| false));
         assert_eq!(reg.alloc_internal_gpu_va(0x2000, 0x1000), None);
-        reg.reclaim_sysmem(|backing| backing.lifetime == 1);
+        reg.reclaim_sysmem(|backing, _, _, _| backing.lifetime == 1);
         assert_eq!(
             reg.alloc_internal_gpu_va(window_size, 0x1000),
             Some(UVM_HW_PDE0_WINDOW_BASE)

@@ -2528,54 +2528,57 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64)> {
+pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64, u64)> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_create_vas()
+        let (lifetime, engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id)?;
+        let (pde3, pde0) = engine.uvm_create_vas()?;
+        Some((pde3, pde0, lifetime))
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
+pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64, u64)> {
     None
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_range(
     gpu_id: u32,
+    lifetime: u64,
     pde3: u64,
     pde0: u64,
     va_base: u64,
     phys_base: u64,
     bytes: u64,
     is_video: bool,
-) -> Option<(u64, Result<(), nv_rs_abi::NvStatus>)> {
+) -> Option<Result<(), nv_rs_abi::NvStatus>> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let (lifetime, engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id)?;
-        let result = engine.uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)?;
-        Some((lifetime, result))
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .uvm_engine_with_lifetime(gpu_id, lifetime)?
+            .uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_map_range(
     _gpu_id: u32,
+    _lifetime: u64,
     _pde3: u64,
     _pde0: u64,
     _va_base: u64,
     _phys_base: u64,
     _bytes: u64,
     _is_video: bool,
-) -> Option<(u64, Result<(), nv_rs_abi::NvStatus>)> {
+) -> Option<Result<(), nv_rs_abi::NvStatus>> {
     None
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_unmap_range(
     gpu_id: u32,
+    lifetime: u64,
     pde3: u64,
     pde0: u64,
     va_base: u64,
@@ -2584,7 +2587,7 @@ pub(crate) unsafe fn uvm_hw_unmap_range(
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
             Some(eng) => eng.uvm_unmap_range(pde3, pde0, va_base, bytes, extra_tlb_pde3),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
@@ -2594,6 +2597,7 @@ pub(crate) unsafe fn uvm_hw_unmap_range(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_unmap_range(
     _gpu_id: u32,
+    _lifetime: u64,
     _pde3: u64,
     _pde0: u64,
     _va_base: u64,
@@ -2604,20 +2608,6 @@ pub(crate) unsafe fn uvm_hw_unmap_range(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn uvm_current_lifetime(gpu_id: u32) -> Option<u64> {
-    unsafe {
-        let _node_guard = RmapiNodeLockGuard::acquire();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id).map(|(lifetime, _)| lifetime)
-    }
-}
-
-#[cfg(nv_rs_edu_guest)]
-pub(crate) fn uvm_current_lifetime(_gpu_id: u32) -> Option<u64> {
-    None
-}
-
-
-#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn uvm_hw_map_pages(
     backing: UvmSysmemBacking,
     va_base: u64,
@@ -2625,11 +2615,9 @@ pub(crate) fn uvm_hw_map_pages(
 ) -> Option<Result<(), nv_rs_abi::NvStatus>> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let (lifetime, engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(backing.gpu_id)?;
-        if lifetime != backing.lifetime {
-            return None;
-        }
-        engine.uvm_map_pages(backing.pde3, backing.pde0, va_base, page_phys)
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)?
+            .uvm_map_pages(backing.pde3, backing.pde0, va_base, page_phys)
     }
 }
 
@@ -2646,14 +2634,7 @@ pub(crate) fn uvm_hw_map_pages(
 pub(crate) fn uvm_retire_sysmem(backing: UvmSysmemBacking, va: u64, bytes: u64, active_pde3: u64) -> bool {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        if engines.uvm_lifetime_retired(backing.lifetime) {
-            return true;
-        }
-        engines.by_gpu_mut(backing.gpu_id).is_some_and(|engine| {
-            engine.uvm_has_lifetime(backing.lifetime)
-                && engine.uvm_unmap_range(backing.pde3, backing.pde0, va, bytes, active_pde3) == nv_rs_abi::NvStatus::OK
-        })
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_retire_sysmem(backing, va, bytes, active_pde3)
     }
 }
 
@@ -2665,6 +2646,7 @@ pub(crate) fn uvm_retire_sysmem(_backing: UvmSysmemBacking, _va: u64, _bytes: u6
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     gpu_id: u32,
+    lifetime: u64,
     hw_chid: u32,
     pde3: u64,
     gpfifo_va: u64,
@@ -2674,7 +2656,7 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)
+            .uvm_engine_with_lifetime(gpu_id, lifetime)
             .ok_or((nv_rs_core::rmapi::status::INVALID_STATE, None))?
             .uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
     }
@@ -2683,6 +2665,7 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     _gpu_id: u32,
+    _lifetime: u64,
     _hw_chid: u32,
     _pde3: u64,
     _gpfifo_va: u64,
@@ -2695,12 +2678,13 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     gpu_id: u32,
+    lifetime: u64,
     runlist: u32,
     entries: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
             Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
@@ -2710,6 +2694,7 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     _gpu_id: u32,
+    _lifetime: u64,
     _runlist: u32,
     _entries: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
@@ -2719,12 +2704,13 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     gpu_id: u32,
+    lifetime: u64,
     hw_tsg_id: u32,
     hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
             Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
@@ -2734,6 +2720,7 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     _gpu_id: u32,
+    _lifetime: u64,
     _hw_tsg_id: u32,
     _hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
@@ -2743,11 +2730,12 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     gpu_id: u32,
+    lifetime: u64,
     hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
             Some(eng) => eng.uvm_finish_unbind_ce_channel(hw_chid),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
@@ -2757,6 +2745,7 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     _gpu_id: u32,
+    _lifetime: u64,
     _hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
@@ -2809,10 +2798,10 @@ pub(crate) fn test_after_next_node_unlock(hook: fn()) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&LiveEnginePool, Option<&Node>) -> T) -> T {
+pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&mut LiveEnginePool, Option<&Node>) -> T) -> T {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        inspect(&*ptr::addr_of!(LIVE_ENGINES), RMAPI_NODE_PTR.as_ref())
+        inspect(&mut *ptr::addr_of_mut!(LIVE_ENGINES), RMAPI_NODE_PTR.as_ref())
     }
 }
 
@@ -2825,6 +2814,7 @@ pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     gpu_id: u32,
+    lifetime: u64,
     va_space: u64,
     old: UvmPageDirectoryRoot,
     new: UvmPageDirectoryRoot,
@@ -2834,7 +2824,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
             Some(eng) => {
                 eng.uvm_set_registered_page_directory(va_space, old, new, default, recovery_pde3, channel_insts)
             }
@@ -2846,6 +2836,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
     _gpu_id: u32,
+    _lifetime: u64,
     _va_space: u64,
     _old: UvmPageDirectoryRoot,
     _new: UvmPageDirectoryRoot,
@@ -2859,6 +2850,7 @@ pub(crate) unsafe fn uvm_hw_set_page_directory(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_unset_page_directory(
     gpu_id: u32,
+    lifetime: u64,
     va_space: u64,
     old: UvmPageDirectoryRoot,
     default: UvmPageDirectoryRoot,
@@ -2868,19 +2860,17 @@ pub(crate) unsafe fn uvm_hw_unset_page_directory(
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        if let Some(eng) = engines.by_gpu_mut(gpu_id) {
-            return eng.uvm_unset_page_directory(va_space, old, default, recovery_pde3, channel_insts);
+        match engines.uvm_engine_with_lifetime(gpu_id, lifetime) {
+            Some(eng) => eng.uvm_unset_page_directory(va_space, old, default, recovery_pde3, channel_insts),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
-        if old != default || engines.has_inactive_pd_migration(gpu_id, va_space) {
-            return nv_rs_core::rmapi::status::INVALID_STATE;
-        }
-        nv_rs_core::rmapi::status::OK
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_unset_page_directory(
     _gpu_id: u32,
+    _lifetime: u64,
     _va_space: u64,
     _old: UvmPageDirectoryRoot,
     _default: UvmPageDirectoryRoot,
@@ -2928,17 +2918,36 @@ pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) {
+pub(crate) unsafe fn uvm_bind_channel_resources(
+    client: u32,
+    channel: u32,
+    resources: &[(u32, u64)],
+    lifetime: u64,
+    pde3: Option<u64>,
+) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::rmapi::status;
+
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_map_global_ctx_in_pde3(pde3);
+        if lifetime != 0 {
+            let gpu_id = match channel_gpu_id(client, channel) {
+                Ok(gpu_id) => gpu_id,
+                Err(st) => return st,
+            };
+            if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime).is_none() {
+                return status::INVALID_STATE;
+            }
         }
+        let (st, gpu_id) = bind_channel_context(client, channel, resources);
+        if st == status::OK && gpu_id != 0
+            && let Some(pde3) = pde3
+            && let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
+        {
+            engine.uvm_map_global_ctx_in_pde3(pde3);
+        }
+        st
     }
 }
-
-#[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {

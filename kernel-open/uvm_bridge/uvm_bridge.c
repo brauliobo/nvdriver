@@ -976,8 +976,12 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	gpfifo_phys = (u64)virt_to_phys(pages.gpfifo_cpu);
 
 	bc = bridge_chan_reserve();
-	if (!bc)
-		goto free_pages;
+	if (!bc) {
+		bridge_chan_reclaim_unregistered();
+		bc = bridge_chan_reserve();
+		if (!bc)
+			goto free_pages;
+	}
 
 	mutex_lock(&g_bridge_chan_publish_lock);
 	st = nv_rs_uvm_iface_channel_allocate(h2u(tsg), allocParams, userd_phys, gpfifo_phys,
