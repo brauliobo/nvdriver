@@ -15,16 +15,27 @@ KVER="$(uname -r)"
 DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 
+KERNEL_OPEN="${REPO_ROOT}/kernel-open"
+desktop_modules=(
+    "${KERNEL_OPEN}/nvidia_rs.ko"
+    "${KERNEL_OPEN}/nvidia_rs_modeset.ko"
+    "${KERNEL_OPEN}/nvidia_rs_drm.ko"
+    "${KERNEL_OPEN}/nvidia_rs_peermem.ko"
+    "${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
+)
+for module in "${desktop_modules[@]}"; do
+    if [[ ! -f "$module" || ! -r "$module" ]]; then
+        echo "error: missing or unreadable desktop module: $module (run 'make modeset-bridge' first)" >&2
+        exit 1
+    fi
+done
+
 echo "=== 1. MOK-signing all 5 nvidia_rs modules ==="
-bash "${REPO_ROOT}/tools/sign_modules.sh"
+bash "${REPO_ROOT}/tools/sign_modules.sh" "${desktop_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock kernel/nvidia-580-open untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
-install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs.ko" "${DEST_DIR}/nvidia_rs.ko"
-install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs_modeset.ko" "${DEST_DIR}/nvidia_rs_modeset.ko"
-install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs_drm.ko" "${DEST_DIR}/nvidia_rs_drm.ko"
-install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs_peermem.ko" "${DEST_DIR}/nvidia_rs_peermem.ko"
-install -m 0644 "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" "${DEST_DIR}/nvidia_rs_modeset_bridge.ko"
+install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="

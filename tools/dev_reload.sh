@@ -11,7 +11,7 @@
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
 # unbinds the GPU from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
 # Only pci_target and runtime_engines are defaulted (modprobe.d is not read); pass overrides as
-# arguments, with or without a leading module path.
+# arguments, with or without a leading module path. An enabled UVM sysfs alias is carried over.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 set -u
@@ -52,6 +52,9 @@ read_bool_param() {
         esac
     fi
 }
+
+v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
+[ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
 
 if [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
@@ -117,7 +120,9 @@ if [ -e /sys/module/nvidia_rs ]; then
         exit 1
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
-    mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
+    if mountpoint -q /dev/nvidiactl 2>/dev/null || mountpoint -q /dev/nvidia-uvm 2>/dev/null; then
+        REBIND=1
+    fi
     if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
         exit 1

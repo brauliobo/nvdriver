@@ -39,13 +39,6 @@ unsafe extern "C" {
     fn nv_rs_clock_monotonic_ns() -> u64;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
-    fn nv_rs_firmware_request(
-        pci: *mut c_void,
-        name: *const u8,
-        data: *mut *const u8,
-        size: *mut usize,
-        handle: *mut *mut c_void,
-    ) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
@@ -1379,32 +1372,9 @@ impl Ga10xGsp {
     /// `request_fw_path` for a path given as bytes (a driver profile's firmware name; `core::str::from_utf8` is not
     /// built with the kernel's return thunks).
     fn request_fw_bytes(&mut self, raw: &[u8]) -> Result<(*const u8, usize, *mut c_void), i32> {
-        if raw.is_empty() || raw.len() >= 96 {
-            return Err(EINVAL);
-        }
-        let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
-        let dst = buf.as_mut_ptr().cast::<u8>();
-        for (i, &b) in raw.iter().enumerate() {
-            unsafe { ptr::write_volatile(dst.add(i), b) };
-        }
-        unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
-        let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
-        let rc = unsafe {
-            nv_rs_firmware_request(
-                self.pci,
-                dst.cast_const(),
-                &mut data,
-                &mut size,
-                &mut handle,
-            )
-        };
-        if rc != 0 || data.is_null() {
-            if !handle.is_null() {
-                unsafe { nv_rs_firmware_release(handle) };
-            }
-            return Err(if rc != 0 { rc } else { EIO });
-        }
-        Ok((data, size, handle))
+        let fw = unsafe { crate::firmware_pack::request_bytes(self.pci, raw) }
+            .map_err(crate::firmware_pack::RequestError::errno)?;
+        Ok((fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()))
     }
 
     /// Builds an unpatched Booter image into an empty slot.
@@ -1567,23 +1537,18 @@ impl Ga10xGsp {
                 );
                 return Err(EOPNOTSUPP);
             };
-            let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
-            let rc = unsafe {
-                nv_rs_firmware_request(self.pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+            let failure = match unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) }
+            {
+                Ok(fw) => break (fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()),
+                Err(failure) => failure,
             };
-            if rc == 0 && !data.is_null() && !handle.is_null() {
-                break (data, size, handle);
-            }
-            if !handle.is_null() {
-                unsafe { nv_rs_firmware_release(handle) };
-            }
-            if rc == ENOENT {
+            if failure == crate::firmware_pack::RequestError::Loader(ENOENT) {
                 if let Some(next) = fallback.take() {
                     active_release = next;
                     continue;
                 }
             }
-            let err = if rc != 0 { rc } else { EIO };
+            let err = failure.errno();
             self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
             return Err(err);
         };

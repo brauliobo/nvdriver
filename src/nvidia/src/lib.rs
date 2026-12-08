@@ -17,7 +17,7 @@
 #![allow(clippy::manual_memcpy)]
 
 mod discard;
-mod le;
+pub mod le;
 mod note;
 
 pub mod channels;

@@ -266,6 +266,9 @@ def main():
     class CUmemAccessDesc(ctypes.Structure):
         _fields_ = [("location", CUmemLocation), ("flags", ctypes.c_int)]
 
+    cuda.cuMemGetAllocationGranularity.argtypes = [
+        ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(CUmemAllocationProp), ctypes.c_int,
+    ]
     cuda.cuMemCreate.argtypes = [
         ctypes.POINTER(ctypes.c_uint64),
         ctypes.c_size_t,
@@ -300,14 +303,26 @@ def main():
     prop.type = 1  # CU_MEM_ALLOCATION_TYPE_PINNED
     prop.requestedHandleTypes = 0
     prop.location = CUmemLocation(1, dev.value)  # CU_MEM_LOCATION_TYPE_DEVICE
+    gran = ctypes.c_size_t()
+    check_cu(cuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0),
+             "cuMemGetAllocationGranularity")
+    if not gran.value:
+        raise RuntimeError("CUDA reported a zero VMM allocation granularity")
+    # Keep B and D pinned. The VMM request must fit the remaining free bytes,
+    # yet exceed both an individual hole and the space after the four blocks.
+    available = free_bytes - 2 * chunk
+    units = min((scatter_size + gran.value - 1) // gran.value, available // gran.value)
+    vmm_size = units * gran.value
+    if vmm_size <= max(chunk, free_bytes - 4 * chunk):
+        raise RuntimeError("VMM allocation granularity leaves no suitable scatter size")
     vmm_handle = ctypes.c_uint64(0)
-    check_cu(cuda.cuMemCreate(ctypes.byref(vmm_handle), scatter_size, ctypes.byref(prop), 0), "cuMemCreate scatter")
+    check_cu(cuda.cuMemCreate(ctypes.byref(vmm_handle), vmm_size, ctypes.byref(prop), 0), "cuMemCreate scatter")
     vmm_va = ctypes.c_uint64(0)
-    check_cu(cuda.cuMemAddressReserve(ctypes.byref(vmm_va), scatter_size, 2 * 1024 * 1024, 0, 0), "cuMemAddressReserve")
-    check_cu(cuda.cuMemMap(vmm_va.value, scatter_size, 0, vmm_handle.value, 0), "cuMemMap scatter")
+    check_cu(cuda.cuMemAddressReserve(ctypes.byref(vmm_va), vmm_size, gran.value, 0, 0), "cuMemAddressReserve")
+    check_cu(cuda.cuMemMap(vmm_va.value, vmm_size, 0, vmm_handle.value, 0), "cuMemMap scatter")
     access = CUmemAccessDesc(CUmemLocation(1, dev.value), 3)  # PROT_READWRITE
-    check_cu(cuda.cuMemSetAccess(vmm_va.value, scatter_size, ctypes.byref(access), 1), "cuMemSetAccess")
-    print(f"VMM_SCATTER_ALLOC_OK va=0x{vmm_va.value:x} size={scatter_size // (1024 * 1024)}MiB")
+    check_cu(cuda.cuMemSetAccess(vmm_va.value, vmm_size, ctypes.byref(access), 1), "cuMemSetAccess")
+    print(f"VMM_SCATTER_ALLOC_OK va=0x{vmm_va.value:x} size={vmm_size // (1024 * 1024)}MiB")
 
     # Verify H2D/D2H straddling segment boundary + cuBLAS SGEMM on single-handle VMM scatter!
     vmm_tx = ctypes.create_string_buffer(probe_bytes)
@@ -353,8 +368,8 @@ def main():
             raise RuntimeError(f"blocker {label} corrupted by VMM scatter allocation!")
     print("VMM_BLOCKERS_INTACT_OK")
 
-    check_cu(cuda.cuMemUnmap(vmm_va.value, scatter_size), "cuMemUnmap")
-    check_cu(cuda.cuMemAddressFree(vmm_va.value, scatter_size), "cuMemAddressFree")
+    check_cu(cuda.cuMemUnmap(vmm_va.value, vmm_size), "cuMemUnmap")
+    check_cu(cuda.cuMemAddressFree(vmm_va.value, vmm_size), "cuMemAddressFree")
     check_cu(cuda.cuMemRelease(vmm_handle.value), "cuMemRelease")
 
     # Free blockers, verify free VRAM stays within the 8 MiB post-warmup reclamation

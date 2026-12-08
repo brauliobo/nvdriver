@@ -21,6 +21,7 @@ use crate::gpu::gsp_rpc::{
 };
 use crate::gpu::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use crate::gpu::registers::RegisterIo;
+use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 /// Default queue index (`0`, primary CPU↔GSP RPC channel).
@@ -81,12 +82,6 @@ impl RingIndices {
     }
 }
 
-fn copy_bytes(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
-    }
-}
-
 /// Writes `bytes` into a page-ring buffer starting at `start_page` with wrap-around.
 pub fn write_ring_pages(
     ring: &mut [u8],
@@ -109,7 +104,7 @@ pub fn write_ring_pages(
     while !rem.is_empty() {
         let base = (page as usize) * MSG_PAGE_BYTES;
         let chunk = rem.len().min(MSG_PAGE_BYTES);
-        copy_bytes(&mut ring[base..base + chunk], &rem[..chunk]);
+        idx::copy(&mut ring[base..base + chunk], &rem[..chunk]);
         if chunk < MSG_PAGE_BYTES {
             for b in &mut ring[base + chunk..base + MSG_PAGE_BYTES] {
                 *b = core::hint::black_box(0);
@@ -142,7 +137,7 @@ pub fn read_ring_pages(
         if src_base + MSG_PAGE_BYTES > ring.len() {
             return Err(Error::BufferTooSmall);
         }
-        copy_bytes(
+        idx::copy(
             &mut out[dst_base..dst_base + MSG_PAGE_BYTES],
             &ring[src_base..src_base + MSG_PAGE_BYTES],
         );

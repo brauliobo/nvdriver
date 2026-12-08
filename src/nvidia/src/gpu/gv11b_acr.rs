@@ -12,6 +12,7 @@
 use super::gv11b_bringup::{GV11B_DMA_BITS, GV11B_WPR_ALIGN_BYTES};
 use super::gv11b_fw::{self, read_u32_le, AcrHeader, FalconCtxswDesc};
 use super::registers::RegisterIo;
+use crate::le::idx::{put_u32, put_u64};
 use nv_rs_abi::NvStatus;
 
 /// `fuse_opt_priv_sec_en_r`.
@@ -380,14 +381,6 @@ fn check_load_layout(img: &HsAcrImage) -> Result<(), Error> {
         return Err(Error::InvalidBounds);
     }
     Ok(())
-}
-
-fn put_u32(buf: &mut [u8], off: usize, value: u32) {
-    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(buf: &mut [u8], off: usize, value: u64) {
-    buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn zero(buf: &mut [u8]) {

@@ -4,6 +4,7 @@
 //! Pure bounds-checked parsing only: no firmware bytes are embedded, signed, or
 //! authenticated by this module.
 use super::gr_netlist::{self, Limits, Netlist};
+pub(crate) use crate::le::get::u32 as read_u32_le;
 
 /// NVIDIA Tegra/nvgpu firmware binary header magic (`nvfw_bin_hdr::bin_magic`).
 pub const NVFW_BIN_MAGIC: u32 = 0x10de;
@@ -267,11 +268,6 @@ impl PmuUcodeDesc {
     }
 }
 
-pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
 /// Parses and bounds-checks a `GV11B` GR netlist (`NETA_img.bin`..`NETD_img.bin`).
 pub fn parse_netlist(bytes: &[u8]) -> Result<Netlist<'_>, gr_netlist::Error> {
     Netlist::parse(bytes, GV11B_NETLIST_LIMITS)
@@ -447,10 +443,7 @@ pub fn parse_pmu_desc(bytes: &[u8]) -> Result<PmuUcodeDesc, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn put_u32(buf: &mut [u8], offset: usize, value: u32) {
-        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    use crate::le::idx::put_u32;
 
     #[test]
     fn gv11b_policy_constants() {

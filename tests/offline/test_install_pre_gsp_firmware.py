@@ -1,4 +1,4 @@
-"""Exercise the installer's pre-GSP firmware staging in a private namespace."""
+"""Exercise installer configuration and pre-GSP firmware staging in a private namespace."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,7 +20,15 @@ modinfo() { echo fixture; }
 sudo() {
     case "$1:${!#}" in
         install:/lib/firmware/*) "$@" ;;
-        install:*|systemctl:*|depmod:*|modprobe:*) return 0 ;;
+        modprobe:*)
+            if [ "$2" = nvidia_rs ]; then
+                shift 2
+                printf '%s\n' "$@" > /work/modprobe-args
+            fi ;;
+        tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
+        tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
+            cat >/dev/null ;;
+        install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
 }
@@ -42,7 +50,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1"):
+    def exercise(self, staged, extract="1", **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
@@ -70,25 +78,32 @@ stage.mkdir(parents=True, exist_ok=True)
 for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     (stage / name).write_bytes(b"extracted")
 """)
+            options = []
+            for name, value in {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", **settings}.items():
+                if value is not None:
+                    options.extend(["--setenv", name, value])
             proc = subprocess.run([
                 *self.sandbox, "--dev", "/dev", "--ro-bind", str(work / "sys"), "/sys",
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
-                "--setenv", "BUILD_BRIDGES", "0", "--setenv", "BIND_DEV_NODES", "0",
-                "--setenv", "CONFIGURE_MODPROBE", "0", "--setenv", "CONFIGURE_UDEV", "0",
+                "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
+                *options,
                 "/bin/bash", "/work/install.sh",
             ], capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
-            return args.read_text().splitlines() if args.exists() else [], installed
+            config = work / "modprobe.conf"
+            return (args.read_text().splitlines() if args.exists() else [], installed,
+                    (work / "modprobe-args").read_text().splitlines(),
+                    config.read_text() if config.exists() else None)
 
     def assert_extracts_missing_packs(self, staged, families):
-        args, installed = self.exercise(staged)
+        args, installed, _, _ = self.exercise(staged)
         self.assertEqual(args, [
             f"--rm-object /usr/src/{RM_OBJECT} --family {family}" for family in families
         ])
@@ -110,14 +125,38 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assert_extracts_missing_packs([], ["all"])
 
     def test_skips_extraction_when_all_packs_are_staged(self):
-        args, installed = self.exercise(PACKS)
+        args, installed, _, _ = self.exercise(PACKS)
         self.assertEqual(args, [])
         self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
 
     def test_extraction_opt_out_still_installs_staged_packs(self):
-        args, installed = self.exercise(["gv100.fw"], extract="0")
+        args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
+
+    def test_uvm_sysfs_compat_install_options(self):
+        cases = (
+            ("standalone defaults", None, None, {}, ["uvm_sysfs_compat=1"]),
+            ("side by side", "0", "0", {}, []),
+            ("without node binding", "0", "1", {}, []),
+            ("without modprobe configuration", "1", "0", {}, []),
+            ("keep stock loaded", "1", "1", {"UNLOAD_STOCK": "0"}, []),
+            ("explicit override", "1", "1", {"MODPROBE_ARGS": "runtime_engines=1 uvm_sysfs_compat=0"},
+             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"]),
+        )
+        for name, bind_nodes, configure_modprobe, settings, expected in cases:
+            with self.subTest(name=name):
+                _, _, loaded, config = self.exercise(
+                    PACKS, BIND_DEV_NODES=bind_nodes, CONFIGURE_MODPROBE=configure_modprobe, **settings,
+                )
+                self.assertEqual([arg for arg in loaded if arg.startswith("uvm_sysfs_compat=")], expected)
+                if configure_modprobe == "0":
+                    self.assertIsNone(config)
+                else:
+                    self.assertIsNotNone(config)
+                    directives = [line.split() for line in config.splitlines()]
+                    saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
+                    self.assertEqual(saved, [loaded])
 
 
 if __name__ == "__main__":

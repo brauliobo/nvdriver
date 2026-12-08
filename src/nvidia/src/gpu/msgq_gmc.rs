@@ -399,6 +399,7 @@ pub const ELEMENT_SIZE_MIN: u32 = 0x1000;
 pub const ELEMENT_SIZE_MAX: u32 = 0x10000;
 
 use crate::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MAGIC_SEEN, MCTP_MSG_HEADER_VENDOR_ID_NV};
+use crate::le::idx;
 
 /// The queue backing stores as the CPU sees them: the command queue (written by us) and the status queue
 /// (written by GSP). Offsets are the ones `Msgq` returns, relative to the start of each store.
@@ -451,14 +452,6 @@ pub const fn bytes_to_elements(bytes: u32) -> u32 {
     bytes.div_ceil(ELEMENT_SIZE_MIN)
 }
 
-fn le32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-fn put32(b: &mut [u8], off: usize, v: u32) {
-    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
 /// `GspMsgQueueSendCommand` (`message_queue_cpu.c:483`). `staging` is the working copy of the command queue
 /// element (`pCmdQueueElement`, `ELEMENT_SIZE_MAX` bytes) whose payload, `size` bytes at `ELEMENT_HDR_BYTES`,
 /// the caller has filled. The element header is written here; whole elements are copied, as the reference
@@ -478,13 +471,13 @@ pub fn send_command(
         return Err(QueueError::InvalidParamStruct);
     }
     let total = ELEMENT_HDR_BYTES + size;
-    put32(staging, 0, MCTP_MAGIC);
-    put32(staging, 4, total);
-    put32(staging, 8, mctp_create_transport_header(1, 1, 0, 0, 0));
-    put32(staging, 12, mctp_create_nvdm_header(nvdm_type));
+    idx::put_u32(staging, 0, MCTP_MAGIC);
+    idx::put_u32(staging, 4, total);
+    idx::put_u32(staging, 8, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(staging, 12, mctp_create_nvdm_header(nvdm_type));
     let n = bytes_to_elements(total);
-    put32(staging, 16, size); // noEncryption.nvdmPayloadSize
-    put32(staging, 20, 0); // noEncryption.reserved
+    idx::put_u32(staging, 16, size); // noEncryption.nvdmPayloadSize
+    idx::put_u32(staging, 20, 0); // noEncryption.reserved
     for i in 0..n {
         let off = loop {
             // one at a time: consecutive elements may wrap
@@ -555,7 +548,7 @@ pub fn receive_status(
                 return Err(QueueError::Memory);
             }
             if i == 0 {
-                let payload = le32(staging, 4);
+                let payload = idx::u32(staging, 4);
                 if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
                     status = Err(QueueError::InvalidParamStruct);
                     break;
@@ -569,9 +562,9 @@ pub fn receive_status(
             retries += 1;
             continue;
         }
-        let magic = le32(staging, 0);
-        let mctp_header = le32(staging, 8);
-        let nvdm_header = le32(staging, 12);
+        let magic = idx::u32(staging, 0);
+        let mctp_header = idx::u32(staging, 8);
+        let nvdm_header = idx::u32(staging, 12);
         if mctp_header & 0xf != 1                                       // MCTP_HEADER_VERSION 3:0
             || (nvdm_header >> 8) & 0xffff != MCTP_MSG_HEADER_VENDOR_ID_NV // MCTP_MSG_HEADER_VENDOR_ID 23:8
             || (magic != MCTP_MAGIC && magic != MCTP_MAGIC_SEEN)
@@ -638,7 +631,7 @@ pub fn peek_status(
     if !mem.read_status(off, &mut hdr) {
         return Err(QueueError::Memory);
     }
-    let payload = le32(&hdr, 4);
+    let payload = idx::u32(&hdr, 4);
     if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
         return Ok(StatusPeek::Ready);
     }
@@ -647,7 +640,8 @@ pub fn peek_status(
         return Ok(StatusPeek::Incomplete);
     }
     // the reference's header checks, then its stale-record test
-    let (magic, mctp_header, nvdm_header) = (le32(&hdr, 0), le32(&hdr, 8), le32(&hdr, 12));
+    let (magic, mctp_header, nvdm_header) =
+        (idx::u32(&hdr, 0), idx::u32(&hdr, 8), idx::u32(&hdr, 12));
     if magic == MCTP_MAGIC_SEEN
         && mctp_header & 0xf == 1
         && (nvdm_header >> 8) & 0xffff == MCTP_MSG_HEADER_VENDOR_ID_NV

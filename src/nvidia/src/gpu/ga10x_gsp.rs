@@ -113,20 +113,15 @@ pub fn rd8(b: &[u8], off: usize) -> Result<u8> {
 }
 
 pub fn rd16(b: &[u8], off: usize) -> Result<u16> {
-    let end = off.checked_add(2).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    crate::le::get::u16(b, off).ok_or(Error::Truncated)
 }
 
 pub fn rd32(b: &[u8], off: usize) -> Result<u32> {
-    let end = off.checked_add(4).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
 pub fn rd64(b: &[u8], off: usize) -> Result<u64> {
-    Ok(u64::from(rd32(b, off)?)
-        | u64::from(rd32(b, off.checked_add(4).ok_or(Error::Truncated)?)?) << 32)
+    crate::le::get::u64(b, off).ok_or(Error::Truncated)
 }
 
 pub fn wr8(b: &mut [u8], off: usize, v: u8) -> Result<()> {
@@ -210,6 +205,43 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
         return None;
     }
     Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
+}
+
+pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
+
+pub enum VfTlbInvalidate {
+    AllPdbs,
+    VideoPdb(u64),
+    TuringBar1(u64),
+}
+
+impl VfTlbInvalidate {
+    /// Turing sets the VRAM PDB before triggering a BAR1 downgrade invalidate
+    /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm, _nv040664rm).
+    pub fn issue<E>(
+        self,
+        wait: impl Fn() -> core::result::Result<(), E>,
+        mut write: impl FnMut(u32, u32),
+    ) -> core::result::Result<(), E> {
+        const PDB: u32 = 0xb8_30a0;
+        const UPPER_PDB: u32 = 0xb8_30a4;
+        const TRIGGER_ALL_VA: u32 = 0x8000_0001;
+        const ALL_PDBS: u32 = 1 << 1;
+
+        let (pdb, command) = match self {
+            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
+            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
+            Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+        };
+        wait()?;
+        if let Some(pdb) = pdb {
+            // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
+            write(PDB, ((pdb >> 12) as u32) << 4);
+            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
+        }
+        write(VF_MMU_INVALIDATE, command);
+        wait()
+    }
 }
 
 /// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
@@ -3526,6 +3558,79 @@ mod tests {
                 |_, _| Ok(())
             ),
             Err(-22)
+        );
+    }
+
+    #[test]
+    fn turing_bar1_invalidate_matches_stock_register_order() {
+        use core::cell::RefCell;
+
+        // The VRAM root reported by the RTX 2080 Ti in #771. Expected order
+        // from the closed R580 TU102 invalidate path in the instruction oracle.
+        let trace = RefCell::new(std::vec::Vec::new());
+        VfTlbInvalidate::TuringBar1(0x2_b735_1000)
+            .issue(
+                || {
+                    trace.borrow_mut().push((0xb8_30b0, None));
+                    Ok::<(), ()>(())
+                },
+                |reg, value| trace.borrow_mut().push((reg, Some(value))),
+            )
+            .unwrap();
+        assert_eq!(
+            trace.into_inner(),
+            [
+                (0xb8_30b0, None),
+                (0xb8_30a0, Some(0x02b7_3510)),
+                (0xb8_30a4, Some(0)),
+                (0xb8_30b0, Some(0x8000_00c5)),
+                (0xb8_30b0, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn vf_tlb_invalidate_preserves_normal_commands_and_wait_errors() {
+        use core::cell::Cell;
+
+        let mut writes = std::vec::Vec::new();
+        VfTlbInvalidate::AllPdbs
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
+        writes.clear();
+
+        let waits = Cell::new(0);
+        assert_eq!(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+                || {
+                    waits.set(waits.get() + 1);
+                    if waits.get() == 1 {
+                        Ok(())
+                    } else {
+                        Err(-110)
+                    }
+                },
+                |reg, value| writes.push((reg, value)),
+            ),
+            Err(-110)
+        );
+        assert_eq!(
+            writes,
+            [
+                (0xb8_30a0, 0x3456_7890),
+                (0xb8_30a4, 0x12),
+                (0xb8_30b0, 0x8000_0001)
+            ]
+        );
+        assert_eq!(
+            VfTlbInvalidate::TuringBar1(0x2_b735_1000).issue(
+                || Err(-110),
+                |_, _| {
+                    panic!("unexpected write before the invalidate register was idle");
+                }
+            ),
+            Err(-110)
         );
     }
 

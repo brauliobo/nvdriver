@@ -422,22 +422,42 @@ fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     );
 }
 
+/// PCI device ID of the Tesla M60 (GM204GL, 8192 MiB per GPU; [O] stock `memory.total` 8192 MiB, ECC off).
+pub const TESLA_M60_PCI_DEVICE: u16 = 0x13f2;
+/// PCI device ID of the Tesla P40 (GP102GL, 24576 MiB raw; [O] stock `memory.total` 23040 MiB with ECC on).
+pub const TESLA_P40_PCI_DEVICE: u16 = 0x1b38;
+
+/// Boards whose physical framebuffer differs from the synthetic 16 GiB fallback and therefore must
+/// never be admitted on that fallback: GP100 (cold CSTATUS), Tesla M60 (8 GiB: the fallback would
+/// publish 2x the physical DRAM, so the allocator would hand out addresses with nothing behind them)
+/// and Tesla P40 (24 GiB: the fallback would silently drop a third of the board).
+pub const fn legacy_requires_physical_probe(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    pci_device: u16,
+) -> bool {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    matches!(chip, ChipId::Gp100)
+        || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
+        || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
+}
+
 /// Admit a measured legacy capacity before applying an administrative limit.
 ///
 /// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
 /// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
-/// admitted only with a physical probe of at least 256 MiB. The configured
+/// admitted only with a physical probe of at least 256 MiB. The same gate applies
+/// to the Tesla M60 and Tesla P40 ([`legacy_requires_physical_probe`]). The configured
 /// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
 /// probed 16 GiB board with a small administrative limit stays admitted and
-/// is clamped, never rejected. Non-GP100 chips keep the historical fallback.
+/// is clamped, never rejected. Other chips keep the historical fallback.
 pub fn legacy_runtime_capacity(
     chip: crate::gpu::legacy_hal::chip::ChipId,
+    pci_device: u16,
     probed: bool,
     bytes: u64,
     limit_mb: u32,
 ) -> Option<u64> {
-    use crate::gpu::legacy_hal::chip::ChipId;
-    if chip == ChipId::Gp100 && (!probed || bytes < 256 << 20) {
+    if legacy_requires_physical_probe(chip, pci_device) && (!probed || bytes < 256 << 20) {
         return None;
     }
     let raw = if bytes < 256 << 20 { 16 << 30 } else { bytes };
@@ -447,20 +467,84 @@ pub fn legacy_runtime_capacity(
 #[test]
 fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
-    assert_eq!(legacy_runtime_capacity(Gp100, false, 16 << 30, 0), None);
-    assert_eq!(legacy_runtime_capacity(Gp100, true, 0, 0), None);
-    assert_eq!(legacy_runtime_capacity(Gp100, true, 128 << 20, 0), None);
     assert_eq!(
-        legacy_runtime_capacity(Gp100, true, 16 << 30, 128),
+        legacy_runtime_capacity(Gp100, 0x15f8, false, 16 << 30, 0),
+        None
+    );
+    assert_eq!(legacy_runtime_capacity(Gp100, 0x15f8, true, 0, 0), None);
+    assert_eq!(
+        legacy_runtime_capacity(Gp100, 0x15f8, true, 128 << 20, 0),
+        None
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp100, 0x15f8, true, 16 << 30, 128),
         Some(128 << 20)
     );
     for chip in [Gm200, Gp102, Gp106] {
-        assert_eq!(legacy_runtime_capacity(chip, false, 0, 0), Some(16 << 30));
         assert_eq!(
-            legacy_runtime_capacity(chip, true, 8 << 30, 0),
+            legacy_runtime_capacity(chip, 0, false, 0, 0),
+            Some(16 << 30)
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, 0, true, 8 << 30, 0),
             Some(8 << 30)
         );
     }
+}
+
+#[test]
+fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    let (m60, p40) = (TESLA_M60_PCI_DEVICE, TESLA_P40_PCI_DEVICE);
+    // Unprobed or implausibly small probe: refused (the 16 GiB fallback is 2x an M60, 2/3 of a P40).
+    for (chip, dev) in [(Gm204, m60), (Gp102, p40)] {
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, false, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, false, 16 << 30, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, true, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, true, 128 << 20, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert!(legacy_requires_physical_probe(chip, dev));
+    }
+    // Probed: admitted at the measured size ([O] stock memory.total), limit clamps after admission.
+    assert_eq!(
+        legacy_runtime_capacity(Gm204, m60, true, 8192 << 20, 0),
+        Some(8192 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 0),
+        Some(23040 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 4096),
+        Some(4096 << 20)
+    );
+    // Same chips with other device IDs (GTX 970/980, TITAN X Pascal / 1080 Ti) keep the historical fallback.
+    assert_eq!(
+        legacy_runtime_capacity(Gm204, 0x13c2, false, 0, 0),
+        Some(16 << 30)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b06, false, 0, 0),
+        Some(16 << 30)
+    );
+    // The device match is tied to the chip: a mismatched pair is not gated.
+    assert!(!legacy_requires_physical_probe(Gp104, m60));
+    assert!(!legacy_requires_physical_probe(Gm200, p40));
 }
 
 /// Select the raw framebuffer size published to the RM node and UVM.
@@ -1126,6 +1210,62 @@ mod tests {
         assert_eq!(
             read_vram_bytes_for_family(ArchFamily::Maxwell2, maxwell_regs(UNDERSIZED)),
             Some(4096u64 << 20)
+        );
+    }
+
+    /// Tesla P40 (GP102GL, 10de:1b38): 24 GiB GDDR5X encodes in `0x100ce0` as magnitude 24
+    /// (`[9:4]`) and scale 10 (`[3:0]`) = `0x18a`; bit 30 marks ECC. Expected sizes are the stock
+    /// `memory.total` of the physical board ([O] 23040 MiB with ECC enabled) and its raw capacity.
+    #[test]
+    fn tesla_p40_golden_vram_vectors_match_stock() {
+        use crate::gpu::chip_arch::ArchFamily;
+        let p40 = |raw: u32| {
+            read_vram_bytes_for_family(ArchFamily::Pascal, move |reg| {
+                (reg == LOCAL_MEMORY_RANGE).then_some(raw)
+            })
+        };
+        assert_eq!(p40(0x4000_018a), Some(23_040u64 << 20), "ECC enabled");
+        assert_eq!(p40(0x0000_018a), Some(24_576u64 << 20), "ECC disabled");
+        assert_eq!(usable_bytes(0x4000_018a), (24u64 << 30) / 16 * 15);
+        assert_eq!(
+            read_usable_bytes(|_| Ok::<_, NvStatus>(0x4000_018a)),
+            Ok(23_040u64 << 20)
+        );
+    }
+
+    /// Tesla M60 (GM204GL, 10de:13f2): the GM204 topology of the GTX 970 vector above (4 FBP x 1 FBPA,
+    /// 2 LTC per FBP), with each FBPA `CSTATUS` at 2048 MiB ([D] derived; the per-FBPA registers of the
+    /// M60 itself were not captured). The sum must equal the stock `memory.total` of the physical
+    /// board ([O] 8192 MiB, ECC disabled). Maxwell ECC carve-out is out of scope until its register is
+    /// disassembled.
+    const TESLA_M60: &[(u32, u32)] = &[
+        (0x0002_2438, 0x4),
+        (0x0002_243c, 0x4),
+        (0x0002_2458, 0x1),
+        (0x0002_2450, 0x2),
+        (0x0002_1d70, 0x0),
+        (0x0002_1d74, 0x0),
+        (0x0002_1d78, 0x0),
+        (0x0002_1d7c, 0x0),
+        (0x0002_1c14, 0x0),
+        (0x0002_1d38, 0x0),
+        (0x0010_f20c, 0x800),
+        (0x0011_020c, 0x800),
+        (0x0011_120c, 0x800),
+        (0x0011_220c, 0x800),
+        (0x0011_320c, 0x800),
+    ];
+
+    #[test]
+    fn tesla_m60_golden_vram_vector_sums_four_fbpas_to_8192_mib() {
+        use crate::gpu::chip_arch::ArchFamily;
+        assert_eq!(
+            read_maxwell_fb_bytes(true, maxwell_regs(TESLA_M60)),
+            Some(8_192u64 << 20)
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Maxwell2, maxwell_regs(TESLA_M60)),
+            Some(8_192u64 << 20)
         );
     }
 

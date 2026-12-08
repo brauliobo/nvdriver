@@ -1276,10 +1276,11 @@ impl Ga10xGpu {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
-        self.mem.v3 = self.boot_id().arch_family().map(|f| f.mmu_format())
-            == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
+        let arch = self.boot_id().arch_family();
+        self.mem.v3 =
+            arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
         self.mem.ce_class_db = matches!(
-            self.boot_id().arch_family(),
+            arch,
             Some(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Turing
                     | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
@@ -1294,7 +1295,8 @@ impl Ga10xGpu {
             self.mem.int_top,
             self.mem.info.pma_total,
         );
-        self.mem.bar1_identity()?;
+        self.mem
+            .bar1_identity(arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing))?;
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;

@@ -64,8 +64,6 @@ use nv_rs_core::{
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
-    fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
 }
 
@@ -467,21 +465,10 @@ impl AcrIo<'_> {
         RegisterIo::write32(self.registers, offset, value)
     }
     pub(crate) fn bar2_word(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut value = 0;
-        match unsafe {
-            nv_rs_pci_bar2_read32(self.registers.pci_token(), u64::from(offset), &mut value)
-        } {
-            0 => Ok(value),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::read32(self.registers.pci_token(), offset)
     }
     pub(crate) fn bar2_store(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        match unsafe {
-            nv_rs_pci_bar2_write32(self.registers.pci_token(), u64::from(offset), value)
-        } {
-            0 => Ok(()),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::write32(self.registers.pci_token(), offset, value)
     }
     /// The original stores bytes (`rep movsb`); framebuffer memory holds the
     /// same bytes after whole-word stores, with the bytes outside the range
@@ -490,25 +477,9 @@ impl AcrIo<'_> {
         &mut self,
         offset: u32,
         count: usize,
-        mut byte: impl FnMut(usize) -> u8,
+        byte: impl FnMut(usize) -> u8,
     ) -> Result<(), NvStatus> {
-        let mut done = 0;
-        while done < count {
-            let at = offset + done as u32;
-            let lead = (at & 3) as usize;
-            let take = (4 - lead).min(count - done);
-            let mut word = if take == 4 {
-                [0; 4]
-            } else {
-                self.bar2_word(at & !3)?.to_le_bytes()
-            };
-            for index in 0..take {
-                word[lead + index] = byte(done + index);
-            }
-            self.bar2_store(at & !3, u32::from_le_bytes(word))?;
-            done += take;
-        }
-        Ok(())
+        crate::bar2_io::store_bytes(self.registers.pci_token(), offset, count, byte)
     }
     /// The deadline of a wait. The clock advances in ticks (4 ms on this
     /// kernel), so a deadline computed from it can fall up to one tick early.
@@ -653,18 +624,7 @@ impl acr_load_bar2::Io for AcrIo<'_> {
         self.bar2_bytes(offset, bytes.len(), |index| bytes[index])
     }
     fn bar2_copy_from(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), NvStatus> {
-        let mut done = 0;
-        while done < bytes.len() {
-            let at = offset + done as u32;
-            let lead = (at & 3) as usize;
-            let take = (4 - lead).min(bytes.len() - done);
-            let word = self.bar2_word(at & !3)?.to_le_bytes();
-            for index in 0..take {
-                bytes[done + index] = word[lead + index];
-            }
-            done += take;
-        }
-        Ok(())
+        crate::bar2_io::load_bytes(self.registers.pci_token(), offset, bytes)
     }
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
         self.bar2_bytes(offset, bytes as usize, |_| black_box(value))

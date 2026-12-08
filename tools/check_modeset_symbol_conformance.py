@@ -38,6 +38,9 @@ import tempfile
 from pathlib import Path
 from typing import Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
@@ -121,18 +124,6 @@ _SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 # struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
 _MODULE_NAME_LEN = 64
 _ULONG_SIZE = struct.calcsize("N")
-# GNU readelf pads the bracketed index ("[ 5]"), so match the row instead of splitting it.
-_SECTION_ROW_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+(\S+)")
-
-
-def read_section_bytes(ko: Path, section: str) -> bytes | None:
-    """Raw bytes of an ELF section, or None when the section is absent."""
-    for line in run("readelf", "-SW", str(ko)).splitlines():
-        match = _SECTION_ROW_RE.match(line)
-        if match and match.group(1) == section:
-            offset, size = int(match.group(2), 16), int(match.group(3), 16)
-            return ko.read_bytes()[offset : offset + size]
-    return None
 
 
 def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
@@ -178,10 +169,14 @@ def parse_versions_section(data: bytes) -> dict[str, str]:
 
 
 def parse_modversions(path: Path) -> dict[str, str] | None:
-    """Return symbol -> CRC mapping from __versions, or None if CONFIG_MODVERSIONS is off."""
+    """Return imported symbol CRCs, or None if CONFIG_MODVERSIONS is off."""
     out: dict[str, str] = {}
     modprobe_bin = find_tool("modprobe")
     with uncompressed_ko(path) as ko:
+        # Basic records omit long names even when kmod reports a successful dump.
+        extended = read_extended_modversions(ko)
+        if extended is not None:
+            return extended
         proc = subprocess.run(
             [modprobe_bin, "--dump-modversions", str(ko)],
             capture_output=True,

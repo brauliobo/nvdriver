@@ -36,6 +36,11 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+# Only standalone installs reserve the stock UVM sysfs name. A supplied
+# uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
+if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
+  MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
+fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}

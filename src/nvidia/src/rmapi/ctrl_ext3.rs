@@ -6,6 +6,7 @@
 //! cross-checked bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u32, put_u64, u32 as get_u32, u64 as get_u64};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -289,45 +290,6 @@ pub const CMD_BIF3B_3B02: u32 = 0x2080_3b02;
 pub const CMD_HSHUB_3D01: u32 = 0x2080_3d01;
 /// `_nv058347rm` (4 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_HSHUB_3D02: u32 = 0x2080_3d02;
-
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn get_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(always)]
-fn put_u64(buf: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
 
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {

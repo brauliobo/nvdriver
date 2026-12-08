@@ -482,6 +482,35 @@ static int cb_decode(void *user, void *pic_params) {
     return 1;
 }
 
+static uint8_t synthetic_luma(uint32_t x, uint32_t y, uint32_t width, uint32_t frame) {
+    uint32_t block = (((x + frame * 16u) >> 4) ^ ((y + frame * 8u) >> 4)) & 1u;
+    uint32_t value = 32u + (x * 120u) / width + (block ? 64u : 0u);
+    return (uint8_t)(value > 235u ? 235u : value);
+}
+
+/* A lossy decoder can change individual pixels. Identify the moving pattern
+ * by its nearest input frame over the active luma plane, ignoring pitch padding. */
+static int closest_synthetic_frame(const uint8_t *image, unsigned int pitch) {
+    uint64_t best_error = UINT64_MAX;
+    int best_frame = -1;
+    for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
+        uint64_t error = 0;
+        for (unsigned int y = 0; y < FRAME_H; ++y) {
+            for (unsigned int x = 0; x < FRAME_W; ++x) {
+                int diff = (int)image[(size_t)y * pitch + x] - synthetic_luma(x, y, FRAME_W, frame);
+                error += (unsigned int)(diff * diff);
+            }
+        }
+        if (error < best_error) {
+            best_error = error;
+            best_frame = (int)frame;
+        } else if (error == best_error) {
+            best_frame = -1;
+        }
+    }
+    return best_frame;
+}
+
 static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
     DecodeState *st = (DecodeState *)user;
     if (!st || !st->dec || !disp) return 1;
@@ -521,6 +550,13 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         st->last_err = r;
         return 0;
     }
+    int nearest = st->width == FRAME_W && st->height == FRAME_H ? closest_synthetic_frame(host, pitch) : -1;
+    if (nearest != st->disp_count) {
+        fprintf(stderr, "NVDEC display slot %d does not match its input frame (nearest=%d)\n", st->disp_count, nearest);
+        free(host);
+        st->last_err = -6;
+        return 0;
+    }
     /* Hash only the active W x (H * 3 / 2) NV12 pixels (row-by-row, pitch-independent) */
     for (unsigned int y = 0; y < st->height; y++) {
         st->yuv_hash = fnv1a_update(st->yuv_hash, host + (size_t)y * pitch, st->width);
@@ -543,9 +579,7 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
     for (uint32_t y = 0; y < h; y++) {
         uint8_t *row = dst + (size_t)y * pitch;
         for (uint32_t x = 0; x < w; x++) {
-            uint32_t blk = (((x + frame_idx * 16u) >> 4) ^ ((y + frame_idx * 8u) >> 4)) & 1u;
-            uint32_t v = 32u + ((x * 120u) / w) + (blk ? 64u : 0u);
-            row[x] = (uint8_t)(v > 235u ? 235u : v);
+            row[x] = synthetic_luma(x, y, w, frame_idx);
         }
     }
     uint8_t *uv = dst + (size_t)h * pitch;

@@ -2258,17 +2258,7 @@ impl LibosLogCursor {
     }
 
     fn rd_qword(buf: &[u8], qidx: usize) -> u64 {
-        let off = qidx * 8;
-        u64::from_le_bytes([
-            buf[off],
-            buf[off + 1],
-            buf[off + 2],
-            buf[off + 3],
-            buf[off + 4],
-            buf[off + 5],
-            buf[off + 6],
-            buf[off + 7],
-        ])
+        crate::le::idx::u64(buf, qidx * 8)
     }
 
     /// Reads the monotonic `put` qword pointer at `+0x00` of a `LIBOS_LOG` buffer.

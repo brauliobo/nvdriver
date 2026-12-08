@@ -128,6 +128,30 @@ pub enum Error {
     /// The level-2 cache service failed; the test mapping was removed again.
     Cache(NvStatus),
 }
+/// The status the BAR1/BAR2 users of this module return for `error`: the
+/// status a register, wait or cache step carried, [`TIMEOUT`] for an expired
+/// loop, and an invalid argument for everything else.
+pub fn status(error: Error) -> NvStatus {
+    match error {
+        Error::Register(status) | Error::Wait(_, status) | Error::Cache(status) => status,
+        Error::Timeout(_) => TIMEOUT,
+        _ => NvStatus::INVALID_ARGUMENT,
+    }
+}
+
+/// Byte offset of the entry of `va` in page level `level`: 0 the root with
+/// four entries, 1 and 2 the directories of 8-byte entries, 3 the dual
+/// directory of 16-byte entries, 4 a page table.
+pub fn entry_offset(level: usize, va: u64) -> u32 {
+    (match level {
+        0 => (va >> 47 & 3) * 8,
+        1 => (va >> 38 & 0x1ff) * 8,
+        2 => (va >> 29 & 0x1ff) * 8,
+        3 => (va >> 21 & 0xff) * 16,
+        _ => (va >> 12 & 0x1ff) * 8,
+    }) as u32
+}
+
 impl From<pramin::Error> for Error {
     fn from(error: pramin::Error) -> Self {
         Self::Window(error)

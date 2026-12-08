@@ -45,9 +45,54 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
+    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools"
+            tools.mkdir()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (root / "dev").mkdir()
+            bdf = "0000:01:00.0"
+            (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            params = root / "sys/module/nvidia_rs/parameters"
+            params.mkdir(parents=True)
+            (params / "uvm_sysfs_compat").write_text("Y\n")
+            (root / "driver.ko").touch()
+            (tools / "dev_health.sh").write_text("exit 0\n")
+            source = (REPO / "tools/dev_reload.sh").read_text()
+            for name in ("sys", "proc", "dev"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            script = tools / "dev_reload.sh"
+            script.write_text(source)
+            commands = {
+                "sudo": 'case "$1" in\n'
+                'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
+                'insmod|bash) printf "%s\\n" "$*" ;;\n'
+                'esac\n',
+                "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
+                "systemctl": "exit 1\n",
+                "ls": "exit 0\n",
+            }
+            for name, body in commands.items():
+                command = bin_dir / name
+                command.write_text("#!/bin/sh\n" + body)
+                command.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
+                       NV_RS_DEV_RELOAD_BDF=bdf)
+            proc = subprocess.run(
+                ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
+            self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+            self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+
 
 class TestBindDevNodesArguments(unittest.TestCase):
-    def run_script(self, args):
+    def run_script(self, args, uvm_entry=None):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -55,6 +100,13 @@ class TestBindDevNodesArguments(unittest.TestCase):
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
                 (root / name).mkdir()
+            modules = root / "sys/module"
+            (modules / "nvidia_rs").mkdir(parents=True)
+            if uvm_entry == "stock":
+                (modules / "nvidia_uvm").mkdir()
+            elif uvm_entry:
+                (modules / uvm_entry).mkdir(exist_ok=True)
+                (modules / "nvidia_uvm").symlink_to(uvm_entry)
             # Redirect fixed device paths and trap commands so regressions cannot
             # touch host devices. The stub makes an accidental --unbind observable.
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
@@ -107,6 +159,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 proc, calls = self.run_script(args)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_builtin_uvm_sysfs_alias_allows_binding(self):
+        proc, calls = self.run_script(["--bind"], uvm_entry="nvidia_rs")
+        self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
+        self.assertEqual(calls, "")
+
+    def test_stock_or_foreign_uvm_entry_blocks_binding(self):
+        for entry in ("stock", "other_module"):
+            with self.subTest(entry=entry):
+                proc, calls = self.run_script(["--bind"], uvm_entry=entry)
+                self.assertIn("stock NVIDIA kernel module", proc.stderr)
                 self.assertEqual(calls, "")
 
 

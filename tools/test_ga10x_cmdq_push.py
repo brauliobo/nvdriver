@@ -24,6 +24,10 @@ const ETIMEDOUT: i32 = -110;
 enum Abi { R580 }
 const RPC_ABI: Abi = Abi::R580;
 
+mod le {
+    @LE_GET@
+}
+
 mod fw {
     use super::{Abi, GSP_PAGE};
     pub enum Error { Unsupported, NotFound, BadLayout, Truncated }
@@ -215,6 +219,8 @@ def main():
     harness = FIXTURE
     for marker, item in {
         "@HELPERS@": "\n".join(helpers),
+        "@LE_GET@": extract_item(args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8"),
+                                 r"^pub\(crate\) mod get\b"),
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),

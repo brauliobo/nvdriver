@@ -1169,24 +1169,6 @@ impl HbmSession {
     }
 }
 
-fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 fn parse_dec_u32(s: &[u8]) -> Option<u32> {
     if s.is_empty() {
         return None;
@@ -1241,13 +1223,13 @@ fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
 }
 
 fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
-    let entry = trim_ascii_bytes(entry_raw);
+    let entry = entry_raw.trim_ascii();
     if entry.is_empty() {
         return None;
     }
     let eq_pos = find_byte(entry, b'=')?;
-    let bdf = trim_ascii_bytes(&entry[..eq_pos]);
-    let val = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..]))?;
+    let bdf = entry[..eq_pos].trim_ascii();
+    let val = parse_dec_u32(entry[eq_pos + 1..].trim_ascii())?;
     let dot_pos = rfind_byte(bdf, b'.')?;
     let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
     let dev_part = &bdf[..dot_pos];
@@ -1962,7 +1944,7 @@ pub fn hash_bdf_clock_map_bytes_for_domain(spec: &[u8], default_domain: u16) -> 
             None => (rest, &[][..]),
         };
         rest = next;
-        let entry = trim_ascii_bytes(entry_raw);
+        let entry = entry_raw.trim_ascii();
         if entry.is_empty() {
             continue;
         }

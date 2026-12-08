@@ -1,10 +1,11 @@
-//! Reusable `no_std` growable kernel slab (`KernelVec<T>`) backed by
-//! `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree`.
+//! Reusable `no_std` growable kernel slab (`KernelVec<T>`) backed by a kernel
+//! [`Heap`]: `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree` unless named otherwise.
 //!
 //! Growth and insertion copy bytes using byte-wise volatile reads/writes on
 //! `MaybeUninit<u8>` so LLVM never emits `memcpy`/`memset`/`memmove` GOT
 //! relocations or SIMD vector instructions in `nvidia_rs.ko`.
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::mem::{self, MaybeUninit};
 use core::{ptr, slice};
 
@@ -13,21 +14,53 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
 }
 
-const INITIAL_CAP: usize = 8;
+/// The kernel allocator a [`KernelVec`] grows in.
+pub trait Heap {
+    /// Capacity of the first allocation.
+    const INITIAL_CAP: usize;
+    /// Zeroed memory of `bytes` bytes, or null.
+    fn alloc(bytes: usize) -> *mut c_void;
+    /// # Safety
+    /// `pointer` came from [`Heap::alloc`] of the same heap and is not used again.
+    unsafe fn free(pointer: *mut c_void);
+}
+
+/// `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree`.
+pub struct UvmHeap;
+impl Heap for UvmHeap {
+    const INITIAL_CAP: usize = 8;
+    #[inline]
+    fn alloc(bytes: usize) -> *mut c_void {
+        // SAFETY: returns zeroed `kvzalloc` memory or NULL on OOM.
+        unsafe { nv_rs_uvm_kvzalloc(bytes) }
+    }
+    #[inline]
+    unsafe fn free(pointer: *mut c_void) {
+        unsafe { nv_rs_uvm_kvfree(pointer) }
+    }
+}
 
 /// Growable kernel-heap array with zero static BSS footprint.
-pub struct KernelVec<T> {
+pub struct KernelVec<T, H: Heap = UvmHeap> {
     ptr: *mut T,
     len: usize,
     cap: usize,
+    heap: PhantomData<H>,
 }
 
 impl<T> KernelVec<T> {
     pub const fn new() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T, H: Heap> KernelVec<T, H> {
+    pub const fn empty() -> Self {
         Self {
             ptr: ptr::null_mut(),
             len: 0,
             cap: 0,
+            heap: PhantomData,
         }
     }
 
@@ -54,7 +87,7 @@ impl<T> KernelVec<T> {
             &[]
         } else {
             // SAFETY: `self.ptr` points to `self.cap >= self.len` initialized elements
-            // allocated via `nv_rs_uvm_kvzalloc`.
+            // allocated via `H::alloc`.
             unsafe { slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -80,7 +113,7 @@ impl<T> KernelVec<T> {
     }
 
     /// Grows the backing buffer until `self.cap >= required`, doubling capacity each step
-    /// (starting from `INITIAL_CAP`) and copying existing elements byte-wise.
+    /// (starting from `H::INITIAL_CAP`) and copying existing elements byte-wise.
     /// Returns `false` if allocation fails, `size_of::<T>() == 0`, or size arithmetic overflows.
     #[inline(never)]
     fn grow_to(&mut self, required: usize) -> bool {
@@ -91,7 +124,11 @@ impl<T> KernelVec<T> {
         if elem_size == 0 {
             return false;
         }
-        let mut new_cap = if self.cap == 0 { INITIAL_CAP } else { self.cap };
+        let mut new_cap = if self.cap == 0 {
+            H::INITIAL_CAP
+        } else {
+            self.cap
+        };
         while new_cap < required {
             new_cap = match new_cap.checked_mul(2) {
                 Some(c) => c,
@@ -101,8 +138,7 @@ impl<T> KernelVec<T> {
         let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
             return false;
         };
-        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed `kvzalloc` memory or NULL on OOM.
-        let new_raw = unsafe { nv_rs_uvm_kvzalloc(new_bytes) };
+        let new_raw = H::alloc(new_bytes);
         if new_raw.is_null() {
             return false;
         }
@@ -121,8 +157,8 @@ impl<T> KernelVec<T> {
             }
         }
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `nv_rs_uvm_kvzalloc`.
-            unsafe { nv_rs_uvm_kvfree(self.ptr.cast()) };
+            // SAFETY: `self.ptr` was allocated by `H::alloc`.
+            unsafe { H::free(self.ptr.cast()) };
         }
         self.ptr = new_raw.cast::<T>();
         self.cap = new_cap;
@@ -184,8 +220,8 @@ impl<T> KernelVec<T> {
     /// Caller is responsible for releasing any resources owned by elements first.
     pub fn clear_and_free(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `nv_rs_uvm_kvzalloc`.
-            unsafe { nv_rs_uvm_kvfree(self.ptr.cast()) };
+            // SAFETY: `self.ptr` was allocated by `H::alloc`.
+            unsafe { H::free(self.ptr.cast()) };
         }
         self.ptr = ptr::null_mut();
         self.len = 0;
@@ -201,46 +237,7 @@ impl<T> KernelVec<T> {
     /// Ensures capacity for at least `min_cap` elements without modifying `len`.
     #[inline(never)]
     pub fn reserve_total(&mut self, min_cap: usize) -> bool {
-        if self.cap >= min_cap {
-            return true;
-        }
-        let elem_size = mem::size_of::<T>();
-        if elem_size == 0 {
-            return false;
-        }
-        let mut new_cap = if self.cap == 0 { INITIAL_CAP } else { self.cap };
-        while new_cap < min_cap {
-            new_cap = match new_cap.checked_mul(2) {
-                Some(c) => c,
-                None => min_cap,
-            };
-            if new_cap == min_cap {
-                break;
-            }
-        }
-        let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
-            return false;
-        };
-        let new_raw = unsafe { nv_rs_uvm_kvzalloc(new_bytes) };
-        if new_raw.is_null() {
-            return false;
-        }
-        if !self.ptr.is_null() && self.len > 0 {
-            let old_bytes = self.len * elem_size;
-            let src = self.ptr.cast::<MaybeUninit<u8>>();
-            let dst = new_raw.cast::<MaybeUninit<u8>>();
-            for i in 0..old_bytes {
-                unsafe {
-                    ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                }
-            }
-        }
-        if !self.ptr.is_null() {
-            unsafe { nv_rs_uvm_kvfree(self.ptr.cast()) };
-        }
-        self.ptr = new_raw.cast::<T>();
-        self.cap = new_cap;
-        true
+        self.grow_to(min_cap)
     }
 
     #[inline(never)]
@@ -268,7 +265,7 @@ impl<T> KernelVec<T> {
     }
 }
 
-impl<T: Copy> KernelVec<T> {
+impl<T: Copy, H: Heap> KernelVec<T, H> {
     /// Pops and returns the last element, if non-empty.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
@@ -314,17 +311,35 @@ impl<T: Copy> KernelVec<T> {
 }
 
 /// Scope-guarded [`KernelVec`] that frees its kernel allocation when dropped.
-pub struct AutoKernelVec<T>(pub KernelVec<T>);
+pub struct AutoKernelVec<T, H: Heap = UvmHeap>(pub KernelVec<T, H>);
+
+// SAFETY: the vector owns its allocation alone, as `Vec<T>` does; elements
+// are reached only through `&self`/`&mut self`.
+unsafe impl<T: Send, H: Heap> Send for AutoKernelVec<T, H> {}
+unsafe impl<T: Sync, H: Heap> Sync for AutoKernelVec<T, H> {}
 
 impl<T> AutoKernelVec<T> {
     pub const fn new() -> Self {
-        Self(KernelVec::new())
+        Self::empty()
     }
 }
 
-impl<T> Drop for AutoKernelVec<T> {
+impl<T, H: Heap> AutoKernelVec<T, H> {
+    pub const fn empty() -> Self {
+        Self(KernelVec::empty())
+    }
+
+    pub fn clear(&mut self) {
+        let len = mem::take(&mut self.0.len);
+        if len != 0 && mem::needs_drop::<T>() {
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.0.ptr, len)) };
+        }
+    }
+}
+
+impl<T, H: Heap> Drop for AutoKernelVec<T, H> {
     fn drop(&mut self) {
-        unsafe { ptr::drop_in_place(self.0.as_mut_slice()) };
+        self.clear();
         self.0.clear_and_free();
     }
 }
@@ -338,8 +353,8 @@ impl KernelVec<usize> {
             return None;
         }
         let bytes = count.checked_mul(mem::size_of::<usize>())?;
-        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed memory or NULL on OOM, and `0usize` is valid.
-        let raw = unsafe { nv_rs_uvm_kvzalloc(bytes) };
+        // Zeroed memory or NULL on OOM, and `0usize` is valid.
+        let raw = UvmHeap::alloc(bytes);
         if raw.is_null() {
             return None;
         }
@@ -347,6 +362,7 @@ impl KernelVec<usize> {
             ptr: raw.cast::<usize>(),
             len: count,
             cap: count,
+            heap: PhantomData,
         })
     }
 }
@@ -394,6 +410,7 @@ mod tests {
     use std::alloc::{Layout, alloc_zeroed, dealloc};
 
     const HDR: usize = mem::size_of::<usize>() * 2;
+    const INITIAL_CAP: usize = UvmHeap::INITIAL_CAP;
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
@@ -463,6 +480,31 @@ mod tests {
         v.clear_and_free();
         assert_eq!(v.len(), 0);
         assert_eq!(v.cap(), 0);
+    }
+
+    #[test]
+    fn auto_vec_clear_drops_entries_and_keeps_capacity() {
+        struct Tracked<'a>(&'a std::cell::Cell<u8>);
+
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = std::cell::Cell::new(0);
+        let mut entries = AutoKernelVec::new();
+        assert_eq!(entries.0.push(Tracked(&drops)), Some(0));
+        let cap = entries.0.cap();
+
+        entries.clear();
+        assert_eq!(drops.get(), 1);
+        assert!(entries.0.is_empty());
+        assert_eq!(entries.0.cap(), cap);
+
+        assert_eq!(entries.0.push(Tracked(&drops)), Some(0));
+        drop(entries);
+        assert_eq!(drops.get(), 2);
     }
 
     #[test]

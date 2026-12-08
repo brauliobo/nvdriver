@@ -5,6 +5,7 @@
 //! against the original GV100 object state in Unicorn. All handlers and [`dispatch`] are
 //! `#[inline(never)]` so kernel stack usage stays well below the 1,024-byte limit, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u16, put_u32, put_u64, u16 as get_u16, u32 as get_u32};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -232,42 +233,6 @@ pub const CMD_MISC_GET_STATS_E805: u32 = 0x2080_e805;
 // ---------------------------------------------------------------------------
 // Low-level helpers (no memcpy/memset/SIMD)
 // ---------------------------------------------------------------------------
-#[inline(always)]
-fn get_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn put_u16(buf: &mut [u8], off: usize, v: u16) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline(always)]
-fn put_u64(buf: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
     for b in buf.iter_mut() {

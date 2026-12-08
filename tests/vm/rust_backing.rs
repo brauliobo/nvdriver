@@ -7,6 +7,8 @@ mod acr_bringup;
 mod adapter_start;
 #[path = "../../src/nvidia/kernel/bar1_bringup.rs"]
 mod bar1_bringup;
+#[path = "../../src/nvidia/kernel/bar2_io.rs"]
+mod bar2_io;
 #[path = "../../src/nvidia/kernel/clock.rs"]
 mod clock;
 #[path = "../../src/nvidia/kernel/device_software.rs"]

@@ -20,7 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
-use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -82,9 +82,6 @@ const VF_DOORBELL_PAGE: u64 = 0x3_0000;
 const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
 /// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
 const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
-const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
-const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
-const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 
 /// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
 /// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
@@ -558,8 +555,9 @@ impl Ga10xMem {
     // ---- TLB ----
 
     fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(VF_MMU_INVALIDATE) & (1 << 31) == 0)
-        {
+        if crate::ga10x_gsp::poll_busy(200_000, || {
+            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
+        }) {
             Ok(())
         } else {
             Err(ETIMEDOUT)
@@ -569,19 +567,32 @@ impl Ga10xMem {
     /// TLB invalidate of `pdb` (0 = every PDB).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let mut v = (1u32 << 31) | 1; // TRIGGER, ALL_VA
-        self.invalidate_wait()?;
-        if pdb != 0 {
-            // PDB ADDR 31:4 = address >> 12, aperture 1:1 = video memory; upper bits 19:0
-            self.regs
-                .wr(VF_MMU_INVALIDATE_PDB, ((pdb >> 12) as u32) << 4);
-            self.regs
-                .wr(VF_MMU_INVALIDATE_UPDB, ((pdb >> 40) as u32) & 0xf_ffff);
+        let command = if pdb == 0 {
+            VfTlbInvalidate::AllPdbs
         } else {
-            v |= 1 << 1; // ALL_PDB
+            VfTlbInvalidate::VideoPdb(pdb)
+        };
+        command.issue(
+            || self.invalidate_wait(),
+            |reg, value| self.regs.wr(reg, value),
+        )
+    }
+
+    fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
+        self.wr64(root, entry);
+        if !turing {
+            let _ = self.rd32(root);
+            return self.tlb_invalidate(0);
         }
-        self.regs.wr(VF_MMU_INVALIDATE, v);
-        self.invalidate_wait()
+
+        // Drain the PRAMIN writes and verify the root before invalidating BAR1.
+        if self.rd64(root) != entry {
+            return Err(EIO);
+        }
+        VfTlbInvalidate::TuringBar1(root).issue(
+            || self.invalidate_wait(),
+            |reg, value| self.regs.wr(reg, value),
+        )
     }
 
     // ---- page-table entries ----
@@ -650,7 +661,7 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self) -> Result<(), i32> {
+    pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -670,6 +681,17 @@ impl Ga10xMem {
         };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
+        if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"BAR1 root: unreadable entry (root, entry)\0",
+                root,
+                old,
+                0,
+                0,
+            );
+            return Err(EIO);
+        }
         // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3
         let uppers: u64 = if self.v3 { 3 } else { 2 };
         let Some(pd1) = self.alloc(uppers << 12, 0x1000) else {
@@ -716,13 +738,14 @@ impl Ga10xMem {
             self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
             small = Some(pt);
         }
-        self.wr64(root, self.pde(pd1 + ((uppers - 1) << 12)));
-        let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
+        let entry = self.pde(pd1 + ((uppers - 1) << 12));
+        let r = self
+            .update_bar1_root(root, entry, turing)
+            .and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
-            self.wr64(root, old);
+            let rollback = self.update_bar1_root(root, old, turing);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if self.tlb_invalidate(0).is_ok() {
+            if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -731,9 +754,9 @@ impl Ga10xMem {
             }
             crate::ga10x_gsp::error(
                 self.regs.0,
-                b"BAR1 window: check failed, taken back (error)\0",
+                b"BAR1 window: setup failed (error, rollback error)\0",
                 e as u64,
-                0,
+                rollback.err().unwrap_or(0) as u64,
                 0,
                 0,
             );

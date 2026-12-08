@@ -11,6 +11,7 @@
 //!   `rpcRmApiAlloc_GSP`, `rpcRmApiControl_GSP`, `rpcRmApiDupObject_GSP`, `rpcRmApiFree_GSP`)
 
 use crate::gpu::gsp_rpc::{self, RpcHeader, RPC_HEADER_BYTES};
+use crate::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u32 as rd_u32, u64 as rd_u64};
 
 /// Default guest `NV_PMC_BOOT_1` for a vGPU VF (`NV_PMC_BOOT_1_VGPU = _VF`, `0x2 << 16`).
 pub const NV_PMC_BOOT_1_VGPU_VF: u32 = 0x0002_0000;
@@ -3265,43 +3266,6 @@ fn zero_bytes(buf: &mut [u8]) {
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = core::hint::black_box(s);
-    }
-}
-
-#[inline]
-fn rd_u32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-#[inline]
-fn rd_u64(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
-}
-
-#[inline]
-fn wr_u32(out: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    out[off] = b[0];
-    out[off + 1] = b[1];
-    out[off + 2] = b[2];
-    out[off + 3] = b[3];
-}
-
-#[inline]
-#[allow(clippy::manual_memcpy)]
-fn wr_u64(out: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    for i in 0..8 {
-        out[off + i] = b[i];
     }
 }
 

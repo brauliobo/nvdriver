@@ -71,6 +71,24 @@ class UpdateScheduling(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
 class TorchMath(unittest.TestCase):
+    def test_ddp_digest_covers_every_parameter(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import ddp_parameter_digests
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 4))
+        baseline = ddp_parameter_digests(model)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                with self.subTest(parameter=name):
+                    original = parameter.clone()
+                    parameter.view(-1)[-1] += 1
+                    changed = ddp_parameter_digests(model)
+                    self.assertNotEqual(changed["ddp_parameters_digest"], baseline["ddp_parameters_digest"])
+                    self.assertEqual(changed["ddp_weight_digest"] == baseline["ddp_weight_digest"],
+                                     name != "0.weight")
+                    parameter.copy_(original)
+        self.assertEqual(ddp_parameter_digests(model), baseline)
+
     def test_two_rank_cpu_reduction_count(self):
         import torch.distributed as dist
 
@@ -132,6 +150,20 @@ class TorchMath(unittest.TestCase):
         for actual, expected in zip(model.parameters(), reference.parameters()):
             torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
+    def test_tensor_digest_without_numpy_matches_raw_tensor_bytes(self):
+        import hashlib
+        import struct
+        import torch
+        from pytorch_nccl_cudnn_parity import tensor_digest
+
+        with patch.object(torch.Tensor, "numpy", side_effect=RuntimeError("Numpy is not available")):
+            for dtype, fmt in ((torch.float16, "e"), (torch.float32, "f"), (torch.int32, "i")):
+                values = torch.tensor([1, 2, 3, 4], dtype=dtype)
+                for tensor, expected in ((values[1:3], (2, 3)), (values[::2], (1, 3)), (values[:0], ())):
+                    with self.subTest(dtype=dtype, expected=expected):
+                        raw = struct.pack(f"={len(expected)}{fmt}", *expected)
+                        self.assertEqual(tensor_digest(tensor), hashlib.sha256(raw).hexdigest()[:16])
+
     def test_nccl_parity_rejects_reduce_scatter_mismatch(self):
         import pytorch_nccl_cudnn_parity as parity
 
@@ -152,6 +184,7 @@ class TorchMath(unittest.TestCase):
                 "all_gather_digest": digest([3] * parity.ALL_GATHER_CHUNK_SIZE
                                             + [13] * parity.ALL_GATHER_CHUNK_SIZE),
                 "ddp_weight_digest": "fixture",
+                "ddp_parameters_digest": "all-fixture-parameters",
             }
             results.get.side_effect = [
                 dict(common, rank=0, reduce_scatter_val=3.0,
