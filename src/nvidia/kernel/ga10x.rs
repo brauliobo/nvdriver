@@ -262,7 +262,9 @@ impl Slot {
     }
 
     fn reclaim_drained_detached_stop(&self, gpu_id: u32) {
-        if !self.detached_unconfirmed_stop.load(Ordering::Relaxed) {
+        if !self.detached_unconfirmed_stop.load(Ordering::Relaxed)
+            || self.pending_hbm_baseline.load(Ordering::Relaxed) != 0
+        {
             return;
         }
         if let Some(record) = DETACHED_UNCONFIRMED_STOPS
@@ -2524,8 +2526,8 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
 
 /// Retries releasing retained PCI DMA leases under the RM API node lock.
 /// A successful drain leaves an attached permanent quarantine in place because falcon stop
-/// went unconfirmed. A detached permanent quarantine releases its slot when the leases drain
-/// and its device identity can be recorded separately.
+/// went unconfirmed. A detached permanent quarantine releases its slot when the leases drain,
+/// `pending_hbm_baseline` is zero, and its device identity can be recorded separately.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
     let mut drained = true;
     for s in &SLOTS {
@@ -3135,6 +3137,49 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id), PM_QUARANTINE_NONE);
         assert_eq!(end(gpu_id, false), Err(EIO));
 
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn drained_detached_permanent_quarantine_preserves_pending_hbm_baseline() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        let gpu_id = 0x10a;
+        let baseline = 0x0001_3c01;
+        let pci_a = unsafe { fixture_pci_create() };
+        let pci_b = ptr::without_provenance_mut(2);
+        let slot = &SLOTS[0];
+        slot.reserve(pci_a, gpu_id, 11, 1);
+
+        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu.get().gpu_id = gpu_id;
+        gpu.get().pci = pci_a;
+        gpu.get().sys.open(pci_a).unwrap();
+        slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+        slot.finish_teardown(gpu_id, true, baseline);
+
+        assert_eq!(slot.snapshot().kind(), QUARANTINED_PERMANENT);
+        assert!(retry_retained_dma(gpu_id));
+        assert!(slot.gpu.load(Ordering::Relaxed).is_null());
+
+        finish_remove(gpu_id);
+        assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+        assert!(slot.detached_unconfirmed_stop.load(Ordering::Relaxed));
+
+        // A replacement device at the same GPU ID still opens while the slot preserves the HBM
+        // coefficient and the original card remains blocked.
+        let (replacement, _) = reserve_boot_slot(pci_b, gpu_id, 22, 1).unwrap();
+        assert_ne!(replacement as *const Slot, slot as *const Slot);
+        replacement.finish_teardown(gpu_id, false, 0);
+        assert_eq!(reserve_boot_slot(pci_a, gpu_id, 11, 1).err(), Some(EBUSY));
+        assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
+        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+
+        assert_eq!(unsafe { fixture_pci_close(pci_a) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
