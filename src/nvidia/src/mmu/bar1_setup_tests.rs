@@ -586,8 +586,11 @@ struct Recorder {
     bar0: Vec<String>,
     bar2: Vec<String>,
     levels: Vec<u64>,
+    released: Vec<u64>,
     next_bar2: u32,
     mmu_control: u32,
+    mmu_control_after_invalidate: Option<u32>,
+    flush_busy: bool,
     fail_commit: bool,
 }
 
@@ -598,8 +601,11 @@ impl Recorder {
             bar0: Vec::new(),
             bar2: Vec::new(),
             levels: Vec::new(),
+            released: Vec::new(),
             next_bar2: 0,
             mmu_control: 0x20_8001,
+            mmu_control_after_invalidate: None,
+            flush_busy: false,
             fail_commit: false,
         }
     }
@@ -608,6 +614,7 @@ impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
             0x10_0c80 => self.mmu_control,
+            FLUSH if self.flush_busy => 3,
             _ => 0,
         };
         self.bar0.push(format!("R {offset:x} {value:x}"));
@@ -617,6 +624,11 @@ impl bar2_setup::Io for Recorder {
         self.bar0.push(format!("W {offset:x} {value:x}"));
         if self.fail_commit && offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
             return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
+            if let Some(next) = self.mmu_control_after_invalidate.take() {
+                self.mmu_control = next;
+            }
         }
         Ok(())
     }
@@ -665,6 +677,7 @@ impl Io for Recorder {
         Ok(Ok(level.address))
     }
     fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+        self.released.push(address);
         self.heap
             .release(placement::Allocation {
                 address,
@@ -1316,6 +1329,157 @@ fn destroy_clears_huge_entries_after_a_failed_map_commit() {
     io.fail_commit = false;
     space.destroy(&mut io, &plan).unwrap();
     assert_eq!(space.root(), None);
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_bar1_teardown_propagates_post_invalidate_flush_timeout() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let root = space.root();
+
+    // Checked unmap/destroy propagate post-invalidate bus_flush timeouts; stock unmap still
+    // preserves parity behavior and ignores the timeout.
+    io.flush_busy = true;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(space.in_use());
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(space.root(), root);
+    assert!(space.in_use());
+
+    io.flush_busy = false;
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert!(!space.in_use());
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(space.root(), None);
+
+    // Stock unmap preserves timeout-ignoring behavior.
+    let mut stock_io = Recorder::new(heap_at_post_load().1);
+    let (mut stock_space, mapping) = huge_space_fixture(&mut stock_io, &plan);
+    let va = stock_space
+        .map(&mut stock_io, &plan, mapping)
+        .unwrap()
+        .unwrap();
+    stock_io.flush_busy = true;
+    assert_eq!(
+        stock_space.unmap(&mut stock_io, &plan, va),
+        Ok(NvStatus::OK)
+    );
+    assert!(!stock_space.in_use());
+    stock_io.flush_busy = false;
+    stock_space.destroy(&mut stock_io, &plan).unwrap();
+}
+
+#[test]
+fn destroy_checked_waits_for_mapping_invalidate_after_mailbox_commit() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let _va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let root = space.root();
+
+    // Mailbox commit sees 0x20_8001, then switches MMU_CONTROL to busy before mapping invalidate.
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(space.in_use());
+    assert_eq!(space.root(), root);
+
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert!(!space.in_use());
+    assert_eq!(space.root(), None);
+}
+
+#[test]
+fn checked_unmap_retains_detached_small_page_table_until_invalidate_succeeds() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(big_va, MAILBOX_BYTES);
+    assert_eq!(small_va, MAILBOX_BYTES + GROUP);
+
+    io.released.clear();
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(
+        io.released.is_empty(),
+        "detached small-page table must stay allocated across invalidate timeout: {:?}",
+        io.released
+    );
+    assert!(space.in_use());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        io.released.len(),
+        1,
+        "retry must release detached small-page table once: {:?}",
+        io.released
+    );
+    let released_small = io.released[0];
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, big_va),
+        Ok(NvStatus::OK)
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(
+        io.released
+            .iter()
+            .filter(|&&addr| addr == released_small)
+            .count(),
+        1,
+        "small-page table must not be double-released across destroy: {:?}",
+        io.released
+    );
     let (_, untouched) = heap_at_post_load();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }

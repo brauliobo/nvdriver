@@ -2,9 +2,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-out=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-kernel-unit.XXXXXXXX")
-trap 'rm -rf -- "$out"' EXIT
-export TMPDIR="$out"
+mkdir -p target
+out=$(mktemp -d target/kernel-unit.XXXXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-kernel-unit.XXXXXXXX")
+trap 'rm -rf -- "$out" "$tmp"' EXIT
+export TMPDIR="$tmp"
 
 cc=${CC:-cc}
 rustc=${RUSTC:-rustc}

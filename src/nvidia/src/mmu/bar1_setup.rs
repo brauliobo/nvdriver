@@ -267,6 +267,7 @@ struct Tables {
     /// Piece number of the table of 64 KiB pages.
     big: u8,
     has_small: bool,
+    small_detached: bool,
     small: Level,
     big_sparse: u32,
     big_mapped: u32,
@@ -278,7 +279,7 @@ impl Tables {
         self.has_big.then_some(self.big)
     }
     fn small(&self) -> Option<Level> {
-        self.has_small.then_some(self.small)
+        (self.has_small && !self.small_detached).then_some(self.small)
     }
     /// The table of 4 KiB pages holds nothing but zeros.
     fn small_empty(&self) -> bool {
@@ -292,6 +293,7 @@ const NO_TABLES: Tables = Tables {
     has_big: false,
     big: 0,
     has_small: false,
+    small_detached: false,
     small: NO_LEVEL,
     big_sparse: 0,
     big_mapped: 0,
@@ -394,7 +396,7 @@ fn unmap_kept<I: Io>(io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
 /// polled until bits 1:0 are clear. After an expired timeout check with the
 /// bits still set the original reads the register twice more for its two
 /// diagnostics and goes on; its callers here ignore the status [E].
-fn bus_flush<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+fn bus_flush<I: Io>(io: &mut I, policy: Invalidate) -> Result<(), NvStatus> {
     io.timeout_start(bar2_setup::Wait::Flush);
     io.write32(FLUSH, 1)?;
     let mut last = NvStatus::OK;
@@ -402,6 +404,9 @@ fn bus_flush<I: Io>(io: &mut I) -> Result<(), NvStatus> {
         if last == bar2_setup::TIMEOUT {
             io.read32(FLUSH)?;
             io.read32(FLUSH)?;
+            if matches!(policy, Invalidate::Checked) {
+                return Err(bar2_setup::TIMEOUT);
+            }
             break;
         }
         last = io.timeout_check(bar2_setup::Wait::Flush);
@@ -652,8 +657,8 @@ impl Space {
     fn commit<I: Io>(&self, io: &mut I, plan: &Plan, policy: Invalidate) -> Result<(), NvStatus> {
         flush_read(io, plan)?;
         self.invalidate(io, INVALIDATE_ENTRIES, policy)?;
-        bus_flush(io)?;
-        bus_flush(io)
+        bus_flush(io, policy)?;
+        bus_flush(io, policy)
     }
 
     /// The allocation of a level failed while the bring-up built the
@@ -825,7 +830,7 @@ impl Space {
         unmap_kept(io, plan)?;
         flush_read(io, plan)?;
         flush_read(io, plan)?;
-        bus_flush(io)?;
+        bus_flush(io, Invalidate::Stock)?;
         io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
         io.write_combine_flush();
         self.bound = true;
@@ -1249,9 +1254,9 @@ impl Space {
         if let Some(piece) = tables.big() {
             self.piece_release(piece)?;
         }
-        if let Some(small) = tables.small() {
-            io.release_level(small.address)?;
-            io.bar2_drop(small.bar2, PAGE as u32)?;
+        if tables.has_small {
+            io.release_level(tables.small.address)?;
+            io.bar2_drop(tables.small.bar2, PAGE as u32)?;
         }
         self.drop_tables(number);
         Ok(())
@@ -1431,6 +1436,9 @@ impl Space {
             let small = match tables.small() {
                 Some(small) => small,
                 None => {
+                    if tables.has_small && tables.small_detached {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
                     let small = match Self::level(io, plan)? {
                         Ok(small) => small,
                         Err(status) => {
@@ -1664,9 +1672,14 @@ impl Space {
                                 &dual_entry(Some(big.address), None),
                                 1,
                             )?;
-                            io.release_level(small.address)?;
-                            io.bar2_drop(small.bar2, PAGE as u32)?;
-                            tables.has_small = false;
+                            if matches!(policy, Invalidate::Checked) {
+                                tables.small_detached = true;
+                            } else {
+                                io.release_level(small.address)?;
+                                io.bar2_drop(small.bar2, PAGE as u32)?;
+                                tables.has_small = false;
+                                tables.small_detached = false;
+                            }
                         }
                     }
                     (None, Some(small)) => {
@@ -1680,13 +1693,31 @@ impl Space {
                         tables.small_mapped &= !set;
                         tables.small_sparse |= set;
                     }
+                    (None, None)
+                        if range.page != 2 && tables.has_small && tables.small_detached => {}
                     (None, None) => return Err(NvStatus::INVALID_ARGUMENT),
                 }
                 self.put_tables(number, tables);
             }
         }
         self.commit(io, plan, policy)?;
+        if matches!(policy, Invalidate::Checked) {
+            self.release_detached_small_tables(io)?;
+        }
         self.ranges[entry].kind = RangeKind::Vacant;
+        Ok(())
+    }
+
+    fn release_detached_small_tables<I: Io>(&mut self, io: &mut I) -> Result<(), NvStatus> {
+        for tables in self.tables.iter_mut() {
+            if tables.present && tables.has_small && tables.small_detached {
+                io.release_level(tables.small.address)?;
+                io.bar2_drop(tables.small.bar2, PAGE as u32)?;
+                tables.has_small = false;
+                tables.small_detached = false;
+                tables.small = NO_LEVEL;
+            }
+        }
         Ok(())
     }
 
