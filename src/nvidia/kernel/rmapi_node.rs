@@ -1832,6 +1832,17 @@ unsafe fn populate_live_inforom(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn check_gv100_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    with_uvm_backing(|engines, _| {
+        if engines.has_retained_recovery(gpu_id) { Err(-16) } else { Ok(()) }
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
@@ -1839,7 +1850,7 @@ pub(crate) unsafe fn activate_runtime(
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
-) {
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -1847,19 +1858,19 @@ pub(crate) unsafe fn activate_runtime(
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
         let clamped_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
             vram_usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        let activation = engines.activate(
+        engines.activate(
             gpu_id,
             pci,
             main_ctx_size,
@@ -1867,10 +1878,7 @@ pub(crate) unsafe fn activate_runtime(
             clamped_vram,
             golden,
             &node.classes.channels,
-        );
-        if activation.is_err() {
-            return;
-        }
+        )?;
         let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.vram_total_bytes = clamped_vram;
@@ -1947,6 +1955,7 @@ pub(crate) unsafe fn activate_runtime(
             node.cache.flush(instance as u8);
         }
     }
+    Ok(())
 }
 
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
@@ -2579,19 +2588,37 @@ impl Drop for RmapiNodeLockGuard {
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod test_locks {
+    std::thread_local! {
+        pub(super) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_lock() {}
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_node_unlock() {}
+    extern "C" fn nv_rs_rmapi_node_unlock() {
+        if let Some(hook) = AFTER_UNLOCK.take() {
+            hook();
+        }
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_after_next_node_unlock(hook: fn()) {
+    test_locks::AFTER_UNLOCK.set(Some(hook));
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&LiveEnginePool) -> T) -> T {
+pub(crate) fn with_uvm_backing<T>(inspect: impl FnOnce(&LiveEnginePool, Option<&Node>) -> T) -> T {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        inspect(&*ptr::addr_of!(LIVE_ENGINES))
+        inspect(&*ptr::addr_of!(LIVE_ENGINES), RMAPI_NODE_PTR.as_ref())
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
+    unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
 }
 
 /// Serializes the hardware root update against runtime deactivation.
@@ -3085,6 +3112,30 @@ pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node) -> i32 {
             RMAPI_NODE_PTR = node;
         }
         0
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn test_rmapi_node() -> TestRmapiNode {
+    let node = std::boxed::Box::into_raw(std::boxed::Box::<Node>::new_uninit()).cast::<Node>();
+    let previous = unsafe { RMAPI_NODE_PTR };
+    assert_eq!(unsafe { nv_rs_rmapi_init(node) }, 0);
+    TestRmapiNode { node, previous }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) struct TestRmapiNode {
+    pub(crate) node: *mut Node,
+    previous: *mut Node,
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+impl Drop for TestRmapiNode {
+    fn drop(&mut self) {
+        unsafe {
+            RMAPI_NODE_PTR = self.previous;
+            drop(std::boxed::Box::from_raw(self.node));
+        }
     }
 }
 
@@ -4080,6 +4131,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         {
             return EINVAL;
         }
+        #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+        if escape == nv_rs_core::rmapi::escape::RM_FREE {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
         ptr::write(write_count, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
@@ -4669,6 +4724,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             ) as i32;
             // the RUSD objects of the closed clients drop out of what GSP-RM polls
             crate::gsp_route::rusd_reconcile(&mut *node);
+            #[cfg(not(feature = "host"))]
+            crate::uvm_interface_ffi::notify_backing_retirement();
             freed
         }
         #[cfg(nv_rs_edu_guest)]
@@ -5068,6 +5125,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 {
                 crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 crate::gsp_route::rusd_reconcile(&mut *node);
+                #[cfg(not(feature = "host"))]
+                crate::uvm_interface_ffi::notify_backing_retirement();
             }
         }
         freed

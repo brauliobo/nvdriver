@@ -49,6 +49,8 @@ static mut SYSTEM_ROOT_BACKINGS: KernelVec<SystemRootBacking> = KernelVec::new()
 #[cfg(not(nv_rs_edu_guest))]
 struct SystemRootBacking {
     va_space: u64,
+    rm_space_id: u64,
+    gsp_pending: bool,
     gpu_id: u32,
     phys: u64,
     root: UvmPageDirectoryRoot,
@@ -58,9 +60,9 @@ struct SystemRootBacking {
 #[cfg(not(nv_rs_edu_guest))]
 impl SystemRootBacking {
     #[inline(never)]
-    fn pin(va_space: u64, gpu_id: u32, phys: u64) -> Result<UvmPageDirectoryRoot, NvStatus> {
+    fn pin(va_space: u64, rm_space_id: u64, gpu_id: u32, phys: u64) -> Result<UvmPageDirectoryRoot, NvStatus> {
         let backings = unsafe { &mut *ptr::addr_of_mut!(SYSTEM_ROOT_BACKINGS) };
-        if let Some(backing) = backings.iter().find(|b| b.va_space == va_space && b.phys == phys) {
+        if let Some(backing) = backings.iter().find(|b| b.va_space == va_space && b.gpu_id == gpu_id && b.phys == phys) {
             return Ok(backing.root);
         }
         if !backings.reserve_one() {
@@ -84,9 +86,23 @@ impl SystemRootBacking {
         #[cfg(feature = "host")]
         let (dev, dma) = (ptr::without_provenance_mut(1), test_system_root_dma(phys));
         let root = UvmPageDirectoryRoot { phys: dma, vidmem: false };
-        let _ = backings.push(Self { va_space, gpu_id, phys, root, dev });
+        let _ = backings.push(Self { va_space, rm_space_id, gsp_pending: false, gpu_id, phys, root, dev });
         HAS_PENDING_BACKINGS.store(true, Ordering::Relaxed);
         Ok(root)
+    }
+
+    fn record_rm_update(space_id: u64, dma: Option<u64>, status: NvStatus) {
+        let backings = unsafe { &mut *ptr::addr_of_mut!(SYSTEM_ROOT_BACKINGS) };
+        for backing in backings.iter_mut().filter(|b| b.rm_space_id == space_id) {
+            if status == NvStatus::OK {
+                backing.gsp_pending = false;
+            } else if dma == Some(backing.root.phys)
+                && matches!(status, nv_rs_core::rmapi::status::INVALID_STATE | nv_rs_core::rmapi::status::TIMEOUT)
+                && crate::ga10x::get(backing.gpu_id).is_some()
+            {
+                backing.gsp_pending = true;
+            }
+        }
     }
 }
 
@@ -161,10 +177,21 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
 #[inline(never)]
 fn reclaim_backings(iface: &mut UvmInterfaceRegistry) {
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
-        crate::rmapi_node::with_uvm_backing(|engines| {
+        crate::rmapi_node::with_uvm_backing(|engines, node| {
             let pending = iface.reclaim_pending_fb_frees(|gpu, range| engines.uvm_fb_backing_in_use(gpu, range));
             let backings = unsafe { &mut *ptr::addr_of_mut!(SYSTEM_ROOT_BACKINGS) };
-            backings.retain_unordered(|b| engines.uvm_system_root_in_use(b.gpu_id, b.root));
+            backings.retain_unordered(|b| {
+                let registered = iface.vas_hw_roots(b.va_space)
+                    .is_some_and(|(gpu, _, root)| gpu == b.gpu_id && root == b.root);
+                let rm_in_use = b.rm_space_id != 0
+                    && (engines.pt_quiescence_unconfirmed(b.gpu_id)
+                        || crate::ga10x::dma_quarantined(b.gpu_id)
+                        || (b.gsp_pending && crate::ga10x::get(b.gpu_id).is_some())
+                        || node.is_some_and(|node| {
+                            node.classes.system_root_in_use(b.rm_space_id, b.gpu_id, b.root.phys)
+                        }));
+                registered || rm_in_use || engines.uvm_system_root_in_use(b.gpu_id, b.root)
+            });
             let system_pending = !backings.is_empty();
             if !system_pending {
                 backings.clear_and_free();
@@ -597,6 +624,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
     }
 }
 
+fn vas_has_live_system_root(iface: &UvmInterfaceRegistry, va_space: u64) -> bool {
+    iface.vas_hw_roots(va_space).is_some_and(|(gpu_id, _, root)| gpu_id != 0 && !root.vidmem)
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
@@ -620,11 +651,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
         };
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        if page_count_usize != 0
-            && iface
-                .vas_hw_roots(va_space)
-                .is_some_and(|(gpu_id, _, root)| gpu_id != 0 && !root.vidmem)
-        {
+        if page_count_usize != 0 && vas_has_live_system_root(iface, va_space) {
             return NV_ERR_NOT_SUPPORTED.0;
         }
         match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
@@ -660,7 +687,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64)
                 if gpu == 0 {
                     return false;
                 }
-                crate::rmapi_node::with_uvm_backing(|engines| {
+                crate::rmapi_node::with_uvm_backing(|engines, _| {
                     let pinned = engines.uvm_fb_backing_in_use(gpu, range);
                     if pinned {
                         HAS_PENDING_BACKINGS.store(true, Ordering::Relaxed);
@@ -785,21 +812,51 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let roots = iface.vas_hw_roots(va_space);
         let mut root_address = phys_address;
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
+            #[cfg(not(nv_rs_edu_guest))]
+            let node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
+            #[cfg(not(nv_rs_edu_guest))]
+            let rm_space_id = crate::rmapi_node::uvm_rm_space_id(user_client, user_va_space);
+            #[cfg(not(nv_rs_edu_guest))]
+            if !vidmem_aperture {
+                if let Some((gpu_id, _, _)) = roots.filter(|(gpu, ..)| *gpu != 0) {
+                    if rm_space_id == 0 {
+                        return nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0;
+                    }
+                    if crate::rmapi_node::query_object_gpu_id(user_client, user_va_space) != Some(gpu_id)
+                        || num_entries > 512
+                    {
+                        return NvStatus::INVALID_ARGUMENT.0;
+                    }
+                    root_address = match SystemRootBacking::pin(va_space, rm_space_id, gpu_id, phys_address) {
+                        Ok(root) => root.phys,
+                        Err(st) => return st.0,
+                    };
+                }
+            }
             let st = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
                 user_va_space,
-                Some(phys_address),
+                Some(root_address),
                 num_entries,
                 !vidmem_aperture,
             );
-            if st != NvStatus::OK {
-                return st.0;
+            #[cfg(not(nv_rs_edu_guest))]
+            if st == NvStatus::OK {
+                if let Some((gpu_id, _, _)) = roots.filter(|(gpu, ..)| *gpu != 0) {
+                    crate::rmapi_node::flush_gpu_tlb(gpu_id, root_address);
+                }
             }
             #[cfg(not(nv_rs_edu_guest))]
-            if let Some((gpu_id, _, _)) = roots {
-                if gpu_id != 0 {
-                    crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
+            {
+                if rm_space_id != 0 {
+                    SystemRootBacking::record_rm_update(rm_space_id, (!vidmem_aperture).then_some(root_address), st);
                 }
+                drop(node_guard);
+            }
+            if st != NvStatus::OK {
+                #[cfg(not(nv_rs_edu_guest))]
+                reclaim_backings(iface);
+                return st.0;
             }
         } else if let Some((gpu_id, default, old)) = roots {
             if gpu_id != 0 && default.phys != 0 {
@@ -809,7 +866,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     if num_entries > 512 {
                         return NvStatus::INVALID_ARGUMENT.0;
                     }
-                    new = match SystemRootBacking::pin(va_space, gpu_id, phys_address) {
+                    new = match SystemRootBacking::pin(va_space, 0, gpu_id, phys_address) {
                         Ok(root) => root,
                         Err(st) => return st.0,
                     };
@@ -821,14 +878,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                 let st = crate::rmapi_node::uvm_hw_set_page_directory(
                     gpu_id, va_space, old, new, default, recovery_pde3, insts,
                 );
-                #[cfg(not(nv_rs_edu_guest))]
-                reclaim_backings(iface);
                 if st != NvStatus::OK {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    reclaim_backings(iface);
                     return st.0;
                 }
             }
         }
-        match iface.set_page_directory(va_space, root_address, num_entries, vidmem_aperture, pasid) {
+        let committed = iface.set_page_directory(va_space, root_address, num_entries, vidmem_aperture, pasid);
+        #[cfg(not(nv_rs_edu_guest))]
+        reclaim_backings(iface);
+        match committed {
             Ok(addr) => {
                 *dma_addr_out = addr;
                 NvStatus::OK.0
@@ -845,6 +905,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
+            #[cfg(not(nv_rs_edu_guest))]
+            let _node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
+            #[cfg(not(nv_rs_edu_guest))]
+            let rm_space_id = crate::rmapi_node::uvm_rm_space_id(user_client, user_va_space);
             let st = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
                 user_va_space,
@@ -854,6 +918,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
             );
             if st != NvStatus::OK {
                 return st.0;
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if rm_space_id != 0 {
+                SystemRootBacking::record_rm_update(rm_space_id, None, st);
             }
         } else if let Some((gpu_id, default, old)) = iface.vas_hw_roots(va_space) {
             if gpu_id != 0 && default.phys != 0 {
@@ -988,14 +1056,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         let p = *params;
+        let bind = userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0;
+        let tsg_hw = iface.tsg_hw_info(tsg);
+        if bind && tsg_hw.is_some_and(|(vas, ..)| vas_has_live_system_root(iface, vas)) {
+            return NV_ERR_NOT_SUPPORTED.0;
+        }
         match iface.channel_allocate(tsg, p) {
             Ok(h) => {
                 let mut out_runlist = 1u32;
                 let mut out_chid = (h & 0xfff) as u32;
                 let mut out_bar0 = 0u64;
-                if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 {
+                if bind {
                     if let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
-                        iface.tsg_hw_info(tsg)
+                        tsg_hw
                     {
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
                             if let (Some(gpfifo_va), Some(hw_chid)) = (
@@ -1496,14 +1569,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        let channel = iface.retained_channel_info(retained_channel);
+        #[cfg(not(nv_rs_edu_guest))]
+        if count != 0 && channel.is_some_and(|(vas, ..)| vas_has_live_system_root(iface, vas)) {
+            return NV_ERR_NOT_SUPPORTED.0;
+        }
         let st = iface.bind_channel_resources(retained_channel, count);
         if st != NvStatus::OK {
             return st.0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some((va_space, user_client, user_channel)) =
-            iface.retained_channel_info(retained_channel)
-        {
+        if let Some((va_space, user_client, user_channel)) = channel {
             let mut res_pairs = [(0u32, 0u64); 4];
             let n = if !resource_ids.is_null() && !resource_vas.is_null() {
                 (count as usize).min(res_pairs.len())

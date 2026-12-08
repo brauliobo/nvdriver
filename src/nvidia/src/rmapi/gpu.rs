@@ -6297,6 +6297,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .find(|entry| entry.client == client && entry.handle == handle)
             .and_then(|entry| entry.directory)
     }
+    pub fn system_root_in_use(&self, space_id: u64, gpu: u32, address: u64) -> bool {
+        self.spaces.iter().flatten().any(|entry| {
+            entry.space_id == space_id
+                && entry
+                    .directory
+                    .is_some_and(|dir| dir.sysmem && dir.address == address)
+        }) || self.channels.system_root_in_use(gpu, address)
+    }
+
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space across every live handle sharing its `space_id`: what
     /// `gvaspaceExternalRootDirCommit` `_nv034568rm` and

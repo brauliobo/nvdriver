@@ -711,16 +711,16 @@ pub(crate) fn run_runtime_hold(
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
-) {
+) -> Result<(), i32> {
     const BAR2_BASE_RUNTIME: u32 = 0x10_0000;
     const IDENTITY_BYTES: u64 = 0x7fe0_0000; // 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000)
     let pci = guard.pci_token();
     let mut aperture = 0u64;
     if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } != 0 || aperture == 0 {
-        return;
+        return Err(-19);
     }
     let Some(pages) = pool(computed) else {
-        return;
+        return Err(-95);
     };
     let mut io = Bar1Io {
         registers: guard,
@@ -734,7 +734,7 @@ pub(crate) fn run_runtime_hold(
     let Some(storage) = Storage::zeroed(core::mem::size_of::<Space>())
         .filter(|storage| storage.aligned_for::<Space>())
     else {
-        return;
+        return Err(-12);
     };
     let space = unsafe { &mut *storage.pointer.cast::<Space>().as_ptr() };
     let inputs = space.set_inputs(bar1_setup::Inputs {
@@ -743,9 +743,9 @@ pub(crate) fn run_runtime_hold(
         mailbox: bar1_setup::mailbox_reserved(false, false, 0),
     });
     if inputs.is_err() {
-        return;
+        return Err(-5);
     }
-    let mapped_va = if space.instance_block_zero(&mut io, plan).is_ok()
+    let (mapped_va, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
         let map_bytes = IDENTITY_BYTES.min(aperture / 2) & !0x1f_ffff;
@@ -768,7 +768,7 @@ pub(crate) fn run_runtime_hold(
             None
         };
         io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
-        unsafe {
+        let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,
                 main_ctx_size,
@@ -776,32 +776,37 @@ pub(crate) fn run_runtime_hold(
                 computed.usable,
                 nvlink_ready,
                 golden,
-            );
-            loop {
-                match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
-                    1 => {
-                        let ok = on_gr_reset(io.registers);
-                        nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
-                    }
-                    3 => {
-                        let mut cfg = [0u32; 4];
-                        nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
-                        let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
-                        nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
-                    }
-                    _ => {
-                        on_tick(io.registers);
+            )
+        };
+        if startup.is_ok() {
+            unsafe {
+                loop {
+                    match nv_rs_runtime_park_wait(pci) {
+                        0 => break,
+                        1 => {
+                            let ok = on_gr_reset(io.registers);
+                            nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                        }
+                        3 => {
+                            let mut cfg = [0u32; 4];
+                            nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
+                            let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
+                            nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
+                        }
+                        _ => {
+                            on_tick(io.registers);
+                        }
                     }
                 }
             }
-            if let Err(err) = crate::rmapi_node::deactivate_runtime(pci) {
-                io.note(NOTE_RUNTIME_DEACTIVATE, err as u32);
-            }
         }
-        mapped
+        if let Err(err) = unsafe { crate::rmapi_node::deactivate_runtime(pci) } {
+            io.note(NOTE_RUNTIME_DEACTIVATE, err as u32);
+            return startup.and(Err(err));
+        }
+        (mapped, startup)
     } else {
-        None
+        (None, Err(-5))
     };
     if let Some(va) = mapped_va {
         let _ = space.unmap(&mut io, plan, va);
@@ -821,4 +826,5 @@ pub(crate) fn run_runtime_hold(
         let _ = bar2_setup::flush_page_read(&mut io, plan)
             .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
     }
+    startup
 }

@@ -1180,6 +1180,7 @@ pub struct Channel {
     pub share: u32,
     /// The address space object (0: default space of the device).
     pub space: u32,
+    system_root: Option<u64>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
@@ -2277,6 +2278,7 @@ impl<A: RmAlloc> Table<A> {
             veid,
             share: share_handle,
             space: space.handle,
+            system_root: directory.sysmem.then_some(directory.address),
             notifier,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -4498,6 +4500,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    pub(super) fn system_root_in_use(&self, gpu: u32, root: u64) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.system_root == Some(root))
+    }
+
     /// `kchannelDestruct_IMPL` `_nv039971rm` once the engine objects and the physical
     /// channel are gone: the instance memory, the group membership and the channel id.
     pub fn channel_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
@@ -4997,6 +5006,7 @@ mod unit_tests {
                 pascal_bar1_userd: false,
                 gpfifo: 0,
                 entries: 16,
+                system_root: None,
                 notifier: None,
                 pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5269,6 +5279,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
+            system_root: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5485,6 +5496,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
+            system_root: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5713,6 +5725,7 @@ mod unit_tests {
                 userd_pages: 0,
                 gpfifo: 0,
                 entries: 16,
+                system_root: None,
                 notifier: None,
                 pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5956,6 +5969,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
+            system_root: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6032,6 +6046,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
+            system_root: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6363,6 +6378,7 @@ mod unit_tests {
             userd_pages: 0x77,
             gpfifo: 0,
             entries: 16,
+            system_root: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6404,6 +6420,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
+            system_root: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,

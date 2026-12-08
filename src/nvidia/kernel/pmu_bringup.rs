@@ -1906,6 +1906,7 @@ impl WhileLoaded for Inner<'_> {
         let mut steps = 0;
         let graphics;
         let unloaded;
+        let runtime_result;
         {
             let mut parts = Parts {
                 notes: Notes(notes.0),
@@ -1932,6 +1933,7 @@ impl WhileLoaded for Inner<'_> {
                 nvdec_wpr_addr,
                 steps,
                 ran: false,
+                runtime_result: Ok(()),
             };
             // Without the fills the PMU has no memory to start in: the
             // Graphics level still runs, as level 7 does.
@@ -1939,6 +1941,7 @@ impl WhileLoaded for Inner<'_> {
             level.while_loaded = Some(&mut start);
             graphics = gr_bringup::run(&mut level, registers, io.records);
             steps = start.steps;
+            runtime_result = start.runtime_result;
             self.falcons_started = start.ran;
             notes.note(
                 NOTE_GRAPHICS,
@@ -2009,7 +2012,10 @@ impl WhileLoaded for Inner<'_> {
         }
         notes.note(NOTE_STEPS, steps);
         log_registers(io.registers, &notes, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
-        self.result = Some(if steps == STEPS_ALL {
+        self.result = Some(if let Err(err) = runtime_result {
+            notes.note(NOTE_STAGE, STAGE_FAILED);
+            Err(err)
+        } else if steps == STEPS_ALL {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
             Ok(())
         } else {
@@ -2106,6 +2112,7 @@ struct Start<'a, 'b> {
     steps: u32,
     /// A Falcon start was attempted.
     ran: bool,
+    runtime_result: Result<(), i32>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3251,7 +3258,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             .notes
                                             .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
                                     }
-                                    crate::bar1_bringup::run_runtime_hold(
+                                    self.runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
                                         computed,

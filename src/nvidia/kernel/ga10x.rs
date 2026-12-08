@@ -2090,6 +2090,8 @@ pub(crate) fn end(gpu_id: u32) {
                 if quarantine { QUARANTINED } else { FREE },
                 Ordering::Release,
             );
+            #[cfg(not(feature = "host"))]
+            crate::uvm_interface_ffi::notify_backing_retirement();
             continue;
         }
         // Also retry any previously quarantined HBM-only slot while `pci_token` is still live.
