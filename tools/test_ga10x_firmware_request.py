@@ -102,6 +102,20 @@ mod fw {
 
 @FW_ERRNO@
 
+mod le {
+    @LE_GET@
+}
+
+mod firmware_pack {
+    use super::{nv_rs_firmware_release, nv_rs_firmware_request};
+    use core::{ffi::c_void, ptr::NonNull};
+    @REQUESTED@
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    @REQUEST_ERROR@
+    @REQUEST_ERROR_IMPL@
+    @REQUEST_CSTR@
+}
+
 mod nv_rs_core {
     pub mod rmapi {
         pub mod client {
@@ -965,7 +979,7 @@ fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
 '''
 
 
-def make_harness(source: str, image: str, core: str, pci: str, ga10x: str) -> str:
+def make_harness(source: str, image: str, core: str, pci: str, ga10x: str, le: str, firmware: str) -> str:
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
@@ -995,6 +1009,11 @@ def make_harness(source: str, image: str, core: str, pci: str, ga10x: str) -> st
         "@FW_SPAN@": extract_item(core, r"^pub fn span\("),
         "@ALIGN_UP@": extract_item(core, r"^pub const fn align_up\("),
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
+        "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
+        "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
+        "@REQUEST_ERROR@": extract_item(firmware, r"^pub\(crate\) enum RequestError\b"),
+        "@REQUEST_ERROR_IMPL@": extract_item(firmware, r"^impl RequestError\b"),
+        "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
         "@DMA_FREE@": extract_item(source, r"^[ \t]*pub fn free\(&mut self, dma:"),
@@ -1036,6 +1055,7 @@ def main() -> int:
         harness = make_harness(
             source.read_text(), image.read_text(), core.read_text(),
             source.with_name("pci.rs").read_text(), source.with_name("ga10x.rs").read_text(),
+            core.parent.parent.joinpath("le.rs").read_text(), source.with_name("firmware_pack.rs").read_text(),
         )
         if args.emit_only:
             args.emit_only.write_text(harness)
@@ -1061,7 +1081,7 @@ class SourceTreeTest(unittest.TestCase):
         image = root / "src/nvidia/src/gpu/gsp_image.rs"
         with tempfile.TemporaryDirectory(prefix="ga10x-selected-source-") as directory:
             selected = Path(directory)
-            for name in ("ga10x_gsp.rs", "pci.rs", "ga10x.rs"):
+            for name in ("ga10x_gsp.rs", "pci.rs", "ga10x.rs", "firmware_pack.rs"):
                 (selected / name).write_text((kernel / name).read_text())
             ga10x = selected / "ga10x.rs"
             signature = "fn enable_while_boot_live("

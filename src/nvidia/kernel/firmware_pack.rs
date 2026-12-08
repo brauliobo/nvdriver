@@ -23,6 +23,84 @@ unsafe extern "C" {
     fn nv_rs_firmware_release(handle: *mut c_void);
 }
 
+/// A file held by the Linux firmware loader until `nv_rs_firmware_release(handle)`.
+pub(crate) struct Requested {
+    pub handle: NonNull<c_void>,
+    pub data: NonNull<u8>,
+    pub size: usize,
+}
+
+/// Why [`request_cstr`] holds nothing; any handle the loader returned was released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    /// The loader's errno (or -EINVAL from [`request_bytes`] for a bad path).
+    Loader(i32),
+    /// The loader reported success without data.
+    NoData,
+}
+
+impl RequestError {
+    /// The errno the callers report: the loader's own, or -EIO for [`Self::NoData`].
+    pub(crate) fn errno(self) -> i32 {
+        match self {
+            Self::Loader(error) => error,
+            Self::NoData => -5,
+        }
+    }
+}
+
+/// `nv_rs_firmware_request` for the NUL-terminated `name`.
+/// # Safety
+/// `pci` is the live adapter token of the calling owner, `name` points to a NUL-terminated
+/// string, and the caller is in sleepable process context without spinlocks held.
+#[inline(never)]
+pub(crate) unsafe fn request_cstr(
+    pci: *mut c_void,
+    name: *const u8,
+) -> Result<Requested, RequestError> {
+    let mut data = core::ptr::null();
+    let mut size = 0usize;
+    let mut handle = core::ptr::null_mut();
+    let error = unsafe { nv_rs_firmware_request(pci, name, &mut data, &mut size, &mut handle) };
+    if let (0, Some(handle), Some(data)) =
+        (error, NonNull::new(handle), NonNull::new(data.cast_mut()))
+    {
+        return Ok(Requested { handle, data, size });
+    }
+    // Whatever the loader handed back on a failure is released, also with an
+    // errno (the C loader sets no handle then; the GA10x path always did this).
+    if !handle.is_null() {
+        unsafe { nv_rs_firmware_release(handle) };
+    }
+    Err(if error != 0 {
+        RequestError::Loader(error)
+    } else {
+        RequestError::NoData
+    })
+}
+
+/// [`request_cstr`] for a path given without its NUL (a driver profile's firmware name):
+/// empty or 96 bytes and longer is `Loader(-EINVAL)`. The path is terminated in a stack buffer with
+/// volatile stores, which keep the copy from becoming a `memcpy` call.
+/// # Safety
+/// Same requirements as [`request_cstr`].
+#[inline(never)]
+pub(crate) unsafe fn request_bytes(
+    pci: *mut c_void,
+    raw: &[u8],
+) -> Result<Requested, RequestError> {
+    if raw.is_empty() || raw.len() >= 96 {
+        return Err(RequestError::Loader(-22));
+    }
+    let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
+    let dst = buf.as_mut_ptr().cast::<u8>();
+    for (i, &b) in raw.iter().enumerate() {
+        unsafe { core::ptr::write_volatile(dst.add(i), b) };
+    }
+    unsafe { core::ptr::write_volatile(dst.add(raw.len()), 0) };
+    unsafe { request_cstr(pci, dst.cast_const()) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The Linux firmware loader's errno; -2 when the file is not installed.
@@ -42,27 +120,12 @@ impl LoadedPack {
     /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
     /// and the caller is in sleepable process context without spinlocks held.
     pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
-        unsafe {
-            let mut data = core::ptr::null();
-            let mut size = 0;
-            let mut handle = core::ptr::null_mut();
-            let error =
-                nv_rs_firmware_request(pci, path_cstr.as_ptr(), &mut data, &mut size, &mut handle);
-            if error != 0 {
-                return Err(Error::Request(error));
-            }
-            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-            else {
-                if !handle.is_null() {
-                    nv_rs_firmware_release(handle);
-                }
-                return Err(Error::Request(-5));
-            };
-            let loaded = Self { handle, data, size };
-            // Validate once here; `pack` relies on it.
-            Pack::parse(loaded.bytes()).map_err(Error::Format)?;
-            Ok(loaded)
-        }
+        let Requested { handle, data, size } =
+            unsafe { request_cstr(pci, path_cstr.as_ptr()) }.map_err(|e| Error::Request(e.errno()))?;
+        let loaded = Self { handle, data, size };
+        // Validate once here; `pack` relies on it.
+        Pack::parse(loaded.bytes()).map_err(Error::Format)?;
+        Ok(loaded)
     }
 
     /// Load and validate the GV100 container for this PCI function.

@@ -6,6 +6,7 @@
 use super::chip_arch::{ArchFamily, ChipProfile};
 use super::gsp_boot::GspFirmwareChipFamily;
 use super::gsp_rpc::GspAbiVersion;
+use crate::le::idx;
 
 /// Expected `.fwversion` string embedded in NVIDIA 580.178.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
@@ -518,27 +519,6 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn u16_le(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
-}
-
-fn u32_le(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-fn u64_le(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
-}
-
 /// Bounds-checked borrowed view over an ELF64 GSP-RM firmware image.
 #[derive(Clone, Copy, Debug)]
 pub struct GspFirmware<'a> {
@@ -561,10 +541,10 @@ impl<'a> GspFirmware<'a> {
         if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
             return Err(Error::UnsupportedElf);
         }
-        let shoff = usize::try_from(u64_le(bytes, 40)).map_err(|_| Error::BadSectionTable)?;
-        let shentsize = usize::from(u16_le(bytes, 58));
-        let shnum = usize::from(u16_le(bytes, 60));
-        let shstrndx = usize::from(u16_le(bytes, 62));
+        let shoff = usize::try_from(idx::u64(bytes, 40)).map_err(|_| Error::BadSectionTable)?;
+        let shentsize = usize::from(idx::u16(bytes, 58));
+        let shnum = usize::from(idx::u16(bytes, 60));
+        let shstrndx = usize::from(idx::u16(bytes, 62));
         if shentsize != ELF64_SHDR_BYTES || shnum == 0 || shnum > MAX_SECTIONS || shstrndx >= shnum
         {
             return Err(Error::BadSectionTable);
@@ -580,30 +560,30 @@ impl<'a> GspFirmware<'a> {
         }
         for i in 0..shnum {
             let hdr = shoff + i * ELF64_SHDR_BYTES;
-            let sh_type = u32_le(bytes, hdr + 4);
+            let sh_type = idx::u32(bytes, hdr + 4);
             // SHT_NULL (0) and SHT_NOBITS (8) have no file payload.
             if sh_type == 0 || sh_type == 8 {
                 continue;
             }
             let off =
-                usize::try_from(u64_le(bytes, hdr + 24)).map_err(|_| Error::BadSectionBounds)?;
+                usize::try_from(idx::u64(bytes, hdr + 24)).map_err(|_| Error::BadSectionBounds)?;
             let sz =
-                usize::try_from(u64_le(bytes, hdr + 32)).map_err(|_| Error::BadSectionBounds)?;
+                usize::try_from(idx::u64(bytes, hdr + 32)).map_err(|_| Error::BadSectionBounds)?;
             let end = off.checked_add(sz).ok_or(Error::BadSectionBounds)?;
             if end > bytes.len() {
                 return Err(Error::BadSectionBounds);
             }
         }
         let str_hdr = shoff + shstrndx * ELF64_SHDR_BYTES;
-        let shstr_type = u32_le(bytes, str_hdr + 4);
+        let shstr_type = idx::u32(bytes, str_hdr + 4);
         if shstr_type != 3 {
             // Must be SHT_STRTAB (3); reject SHT_NULL / SHT_NOBITS / other sections.
             return Err(Error::MissingShstrtab);
         }
         let shstr_off =
-            usize::try_from(u64_le(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
+            usize::try_from(idx::u64(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
         let shstr_size =
-            usize::try_from(u64_le(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
+            usize::try_from(idx::u64(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
         if shstr_size == 0
             || shstr_off
                 .checked_add(shstr_size)
@@ -640,15 +620,15 @@ impl<'a> GspFirmware<'a> {
         let target = name.as_bytes();
         for i in 0..self.shnum {
             let hdr = self.shoff + i * ELF64_SHDR_BYTES;
-            let sh_type = u32_le(self.bytes, hdr + 4);
+            let sh_type = idx::u32(self.bytes, hdr + 4);
             if sh_type == 0 || sh_type == 8 {
                 continue;
             }
-            let sh_name = u32_le(self.bytes, hdr);
+            let sh_name = idx::u32(self.bytes, hdr);
             if let Some(sec_name) = self.section_name(sh_name) {
                 if bytes_eq(sec_name, target) {
-                    let off = u64_le(self.bytes, hdr + 24) as usize;
-                    let sz = u64_le(self.bytes, hdr + 32) as usize;
+                    let off = idx::u64(self.bytes, hdr + 24) as usize;
+                    let sz = idx::u64(self.bytes, hdr + 32) as usize;
                     return Some(&self.bytes[off..off + sz]);
                 }
             }

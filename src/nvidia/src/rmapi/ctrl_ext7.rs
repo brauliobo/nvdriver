@@ -4,6 +4,7 @@
 //! cross-checked against the GV100 `OBJGPU` in Unicorn. All handlers and [`dispatch`]
 //! are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and buffer clears
 //! use `core::hint::black_box` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u16, put_u32, u32 as get_u32, u64 as get_u64};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -477,46 +478,6 @@ pub const CMD_SUBDEV_D02D: u32 = 0x2080_d02d;
 pub const CMD_SUBDEV_E09A: u32 = 0x2080_e09a;
 /// `_nv058560rm` (12 B): GV100 REA-verified [T4_GV100_GW] (`st0=0x40`).
 pub const CMD_SUBDEV_E627: u32 = 0x2080_e627;
-
-#[inline(never)]
-fn get_u32(params: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([
-        params[off],
-        params[off + 1],
-        params[off + 2],
-        params[off + 3],
-    ])
-}
-
-#[inline(never)]
-fn get_u64(params: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        params[off],
-        params[off + 1],
-        params[off + 2],
-        params[off + 3],
-        params[off + 4],
-        params[off + 5],
-        params[off + 6],
-        params[off + 7],
-    ])
-}
-
-#[inline(never)]
-fn put_u16(params: &mut [u8], off: usize, v: u16) {
-    let b = v.to_le_bytes();
-    params[off] = b[0];
-    params[off + 1] = b[1];
-}
-
-#[inline(never)]
-fn put_u32(params: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    params[off] = b[0];
-    params[off + 1] = b[1];
-    params[off + 2] = b[2];
-    params[off + 3] = b[3];
-}
 
 #[inline(never)]
 fn fill_slice(buf: &mut [u8], val: u8) {

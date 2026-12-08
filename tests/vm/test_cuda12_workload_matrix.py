@@ -97,5 +97,82 @@ class CudaMatrixTests(unittest.TestCase):
                 self.assertNotIn("WORKLOAD_PASS", report)
 
 
+class IpcDriver:
+    """CPU stand-in for a driver that stages both pageable HtoD transfers."""
+
+    def __init__(self, *, producer_ready=False, fail=None):
+        self.fail = fail
+        self.calls = []
+        self.producer = [0xBEEF0000 + i for i in range(1024)]
+        self.pending_input = not producer_ready
+        self.memory = self.producer.copy() if producer_ready else [0] * 1024
+        self.staged = None
+
+    def __getattr__(self, name):
+        def call(*args):
+            self.calls.append(name)
+            if name == self.fail:
+                return 37
+            if name in ("cuCtxCreate_v2", "cuIpcOpenMemHandle_v2", "cuIpcOpenEventHandle"):
+                args[0]._obj.value = 1
+            elif name == "cuEventSynchronize" and self.pending_input:
+                self.memory[:] = self.producer
+                self.pending_input = False
+            elif name == "cuMemcpyDtoH_v2":
+                args[0][:] = self.memory
+            elif name == "cuMemcpyHtoD_v2":
+                self.staged = list(args[1])
+            elif name == "cuCtxSynchronize":
+                self.memory[:] = self.staged
+                self.staged = None
+            return 0
+
+        call.__name__ = name
+        return call
+
+
+class CudaIpcOrderTests(unittest.TestCase):
+    def run_child(self, driver, optimization):
+        matrix = load_matrix(optimization)
+        q = Queue()
+        with patch.object(matrix, "_find_lib", return_value=driver):
+            matrix._ipc_child(bytes(64), bytes(64), q)
+        return q.get_nowait()
+
+    def test_round_trip_waits_for_both_pageable_uploads(self):
+        for optimization in (0, 1):
+            for producer_ready in (False, True):
+                with self.subTest(optimization=optimization, producer_ready=producer_ready):
+                    driver = IpcDriver(producer_ready=producer_ready)
+                    self.assertEqual(self.run_child(driver, optimization), ("OK", "mem_and_event_ipc_ok"))
+                    self.assertEqual(driver.memory, [0xFEED0000 + i for i in range(1024)])
+                    self.assertLess(
+                        driver.calls.index("cuCtxSynchronize"), driver.calls.index("cuIpcCloseMemHandle")
+                    )
+
+    def test_failed_wait_cannot_touch_shared_data_and_releases_imports(self):
+        for optimization in (0, 1):
+            for fail in ("cuIpcOpenEventHandle", "cuEventSynchronize"):
+                with self.subTest(optimization=optimization, fail=fail):
+                    driver = IpcDriver(producer_ready=True, fail=fail)
+                    self.assertEqual(self.run_child(driver, optimization), ("ERR", f"{fail}=37"))
+                    self.assertNotIn("cuMemcpyDtoH_v2", driver.calls)
+                    self.assertNotIn("cuMemcpyHtoD_v2", driver.calls)
+                    self.assertIn("cuIpcCloseMemHandle", driver.calls)
+                    self.assertEqual(
+                        driver.calls.count("cuEventDestroy_v2"), int(fail == "cuEventSynchronize")
+                    )
+                    self.assertEqual(driver.calls[-1], "cuCtxDestroy_v2")
+
+    def test_response_completion_error_reaches_parent(self):
+        for optimization in (0, 1):
+            with self.subTest(optimization=optimization):
+                driver = IpcDriver(producer_ready=True, fail="cuCtxSynchronize")
+                self.assertEqual(self.run_child(driver, optimization), ("ERR", "cuCtxSynchronize=37"))
+                self.assertIn("cuIpcCloseMemHandle", driver.calls)
+                self.assertIn("cuEventDestroy_v2", driver.calls)
+                self.assertEqual(driver.calls[-1], "cuCtxDestroy_v2")
+
+
 if __name__ == "__main__":
     unittest.main()

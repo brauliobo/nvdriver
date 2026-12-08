@@ -150,15 +150,11 @@ pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
 }
 
 fn rd16(b: &[u8], off: usize) -> Result<u16, Error> {
-    let end = off.checked_add(2).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    crate::le::get::u16(b, off).ok_or(Error::Truncated)
 }
 
 fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
-    let end = off.checked_add(4).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
 /// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).

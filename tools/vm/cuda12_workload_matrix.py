@@ -19,6 +19,7 @@ and optionally libggml-cuda / libnvidia-ml) against nvidia_rs.ko:
  12. Optional GGML CUDA (llama.cpp / Ollama) device & memory discovery + NVML telemetry
 """
 
+from contextlib import ExitStack
 import ctypes
 import multiprocessing
 import os
@@ -136,27 +137,31 @@ def _ipc_child(mbytes, ebytes, q):
         _checked_call(cu.cuInit, 0)
         dev = ctypes.c_int()
         _checked_call(cu.cuDeviceGet, ctypes.byref(dev), 0)
-        ctx = ctypes.c_void_p()
-        _checked_call(cu.cuCtxCreate_v2, ctypes.byref(ctx), 0, dev)
+        with ExitStack() as resources:
+            ctx = ctypes.c_void_p()
+            _checked_call(cu.cuCtxCreate_v2, ctypes.byref(ctx), 0, dev)
+            resources.callback(_checked_call, cu.cuCtxDestroy_v2, ctx)
 
-        mh = CUipcMemHandle()
-        ctypes.memmove(ctypes.byref(mh), mbytes, 64)
-        dptr = ctypes.c_uint64()
-        _checked_call(cu.cuIpcOpenMemHandle_v2, ctypes.byref(dptr), mh, 1)
-        out = (ctypes.c_uint32 * 1024)()
-        _checked_call(cu.cuMemcpyDtoH_v2, out, dptr, 4096)
-        _require(out[0] == 0xBEEF0000 and out[1023] == 0xBEEF03FF, f"ipc read={hex(out[0])}")
-        src = (ctypes.c_uint32 * 1024)(*[0xFEED0000 + i for i in range(1024)])
-        _checked_call(cu.cuMemcpyHtoD_v2, dptr, src, 4096)
-        _checked_call(cu.cuIpcCloseMemHandle, dptr)
+            mh = CUipcMemHandle()
+            ctypes.memmove(ctypes.byref(mh), mbytes, 64)
+            dptr = ctypes.c_uint64()
+            _checked_call(cu.cuIpcOpenMemHandle_v2, ctypes.byref(dptr), mh, 1)
+            resources.callback(_checked_call, cu.cuIpcCloseMemHandle, dptr)
 
-        eh = CUipcEventHandle()
-        ctypes.memmove(ctypes.byref(eh), ebytes, 64)
-        ev = ctypes.c_void_p()
-        _checked_call(cu.cuIpcOpenEventHandle, ctypes.byref(ev), eh)
-        _checked_call(cu.cuEventSynchronize, ev)
-        _checked_call(cu.cuEventDestroy_v2, ev)
-        _checked_call(cu.cuCtxDestroy_v2, ctx)
+            eh = CUipcEventHandle()
+            ctypes.memmove(ctypes.byref(eh), ebytes, 64)
+            ev = ctypes.c_void_p()
+            _checked_call(cu.cuIpcOpenEventHandle, ctypes.byref(ev), eh)
+            resources.callback(_checked_call, cu.cuEventDestroy_v2, ev)
+            _checked_call(cu.cuEventSynchronize, ev)
+
+            out = (ctypes.c_uint32 * 1024)()
+            _checked_call(cu.cuMemcpyDtoH_v2, out, dptr, 4096)
+            _require(out[0] == 0xBEEF0000 and out[1023] == 0xBEEF03FF, f"ipc read={hex(out[0])}")
+            src = (ctypes.c_uint32 * 1024)(*[0xFEED0000 + i for i in range(1024)])
+            _checked_call(cu.cuMemcpyHtoD_v2, dptr, src, 4096)
+            # A pageable upload may return after staging. Finish it before releasing the mapping.
+            _checked_call(cu.cuCtxSynchronize)
         q.put(("OK", "mem_and_event_ipc_ok"))
     except Exception as exc:
         q.put(("ERR", str(exc)))

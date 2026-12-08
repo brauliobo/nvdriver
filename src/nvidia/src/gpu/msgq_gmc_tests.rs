@@ -752,7 +752,7 @@ fn stale_record_before_an_incomplete_one_retires_only_the_stale_one() {
             );
             assert_eq!((cpu.rx_read_ptr, cpu.rx_avail), before);
             assert_eq!(tail_reg(&regs), 1);
-            assert_eq!(le32(&st.b, first), MCTP_MAGIC);
+            assert_eq!(idx::u32(&st.b, first), MCTP_MAGIC);
             regs.refuse = None;
         }
         let r = receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging);

@@ -136,18 +136,7 @@ impl HwmonSample {
     }
 }
 
-#[inline(always)]
-fn rd32(buf: &[u8], off: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-#[inline(always)]
-fn wr32(buf: &mut [u8], off: usize, val: u32) {
-    if let Some(dst) = buf.get_mut(off..off + 4) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
-}
+use crate::le::{get::u32 as rd32, set::u32 as wr32};
 
 /// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius in `i64`
 /// so callers can validate range before narrowing to `i32`.

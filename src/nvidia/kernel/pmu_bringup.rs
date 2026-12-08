@@ -81,8 +81,6 @@ use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, rom_descriptors, RuntimeVa
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
-    fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
@@ -704,21 +702,10 @@ impl PmuIo<'_, '_> {
         RegisterIo::write32(self.registers, offset, value)
     }
     fn bar2_word(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut value = 0;
-        match unsafe {
-            nv_rs_pci_bar2_read32(self.registers.pci_token(), u64::from(offset), &mut value)
-        } {
-            0 => Ok(value),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::read32(self.registers.pci_token(), offset)
     }
     fn bar2_store(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        match unsafe {
-            nv_rs_pci_bar2_write32(self.registers.pci_token(), u64::from(offset), value)
-        } {
-            0 => Ok(()),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::write32(self.registers.pci_token(), offset, value)
     }
     /// The original stores bytes; framebuffer memory holds the same bytes
     /// after whole-word stores, with the bytes outside the range read first.
@@ -726,39 +713,12 @@ impl PmuIo<'_, '_> {
         &mut self,
         offset: u32,
         count: usize,
-        mut byte: impl FnMut(usize) -> u8,
+        byte: impl FnMut(usize) -> u8,
     ) -> Result<(), NvStatus> {
-        let mut done = 0;
-        while done < count {
-            let at = offset + done as u32;
-            let lead = (at & 3) as usize;
-            let take = (4 - lead).min(count - done);
-            let mut word = if take == 4 {
-                [0; 4]
-            } else {
-                self.bar2_word(at & !3)?.to_le_bytes()
-            };
-            for index in 0..take {
-                word[lead + index] = byte(done + index);
-            }
-            self.bar2_store(at & !3, u32::from_le_bytes(word))?;
-            done += take;
-        }
-        Ok(())
+        crate::bar2_io::store_bytes(self.registers.pci_token(), offset, count, byte)
     }
     fn bar2_read_bytes(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), NvStatus> {
-        let mut done = 0;
-        while done < bytes.len() {
-            let at = offset + done as u32;
-            let lead = (at & 3) as usize;
-            let take = (4 - lead).min(bytes.len() - done);
-            let word = self.bar2_word(at & !3)?.to_le_bytes();
-            for index in 0..take {
-                bytes[done + index] = word[lead + index];
-            }
-            done += take;
-        }
-        Ok(())
+        crate::bar2_io::load_bytes(self.registers.pci_token(), offset, bytes)
     }
     fn deadline(&self, microseconds: u32) -> u64 {
         let duration = if microseconds == 0 {
@@ -1618,15 +1578,6 @@ fn system_release(dma: &mut LinuxDma, memory: (Backing, DeviceMapping)) -> bool 
     dma.release(&memory.0).is_ok() && unmapped
 }
 
-#[inline(never)]
-fn log_registers(guard: &mut LockedGpuRegisters, notes: &Notes, list: &[u32], code: u32) {
-    for (index, &offset) in list.iter().enumerate() {
-        if let Ok(value) = guard.read(offset) {
-            notes.note(code + index as u32, value);
-        }
-    }
-}
-
 /// A loader record of the container, decoded into `scratch`.
 #[inline(never)]
 fn loader_record<'a>(
@@ -2016,7 +1967,7 @@ impl WhileLoaded for Inner<'_> {
             notes.note(NOTE_SERVICE, service);
         }
         notes.note(NOTE_STEPS, steps);
-        log_registers(io.registers, &notes, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
+        notes.registers(io.registers, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
         self.result = Some(if steps == STEPS_ALL {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
             Ok(())
@@ -3686,7 +3637,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
             }
         }
         *field!(io, budget) = None;
-        log_registers(io.registers, &notes, &READBACK, NOTE_READBACK);
+        notes.registers(io.registers, &READBACK, NOTE_READBACK);
         // OBJSEC2 Unload precedes Graphics StateUnload in the original's
         // unload order (SEC2 is loaded after Graphics).
         if field!(io, sec2).started() || sec2_attempted {

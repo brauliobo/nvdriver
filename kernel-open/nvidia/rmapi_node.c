@@ -9777,6 +9777,12 @@ int nv_rs_rmapi_node_init(void)
     return result;
 }
 
+bool nv_rs_rmapi_owns_standard_nodes(void)
+{
+    return (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered) ||
+           (nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered);
+}
+
 void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)

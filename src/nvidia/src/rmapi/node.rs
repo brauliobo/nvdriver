@@ -259,6 +259,7 @@ impl<A: RmAlloc> ExportFdTable<A> {
 #[derive(Clone, Copy)]
 struct NegotiatedVersion {
     owner: u64,
+    pid: u32,
     len: u8,
     version: [u8; 64],
 }
@@ -553,9 +554,52 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     #[inline(never)]
+    fn copy_negotiated_version_for_pid(&self, pid: u32, out: &mut [u8; 64]) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+        let mut matched: Option<(u32, usize)> = None;
+        for entry in self.negotiated_versions.iter().flatten() {
+            if entry.pid == pid {
+                let len = usize::from(entry.len).min(63);
+                let Some(major) = parse_version_major(&entry.version[..len]) else {
+                    continue;
+                };
+                match matched {
+                    None => {
+                        let mut i = 0usize;
+                        while i < len {
+                            out[i] = core::hint::black_box(entry.version[i]);
+                            i += 1;
+                        }
+                        out[len] = 0;
+                        matched = Some((major, len));
+                    }
+                    Some((prev_major, _)) if prev_major == major => {}
+                    Some(_) => {
+                        // Conflicting versions negotiated on the same PID: refuse ambiguous fallback.
+                        out[0] = 0;
+                        return 0;
+                    }
+                }
+            }
+        }
+        matched.map_or(0, |(_, len)| len)
+    }
+
+    /// Returns the unambiguous major version explicitly negotiated by open control fds of `pid`
+    /// (`None` if `pid == 0`, no fd negotiated, or open fds of `pid` disagree on major version).
+    pub fn negotiated_major_for_pid(&self, pid: u32) -> Option<u32> {
+        let mut buf = [0u8; 64];
+        let len = self.copy_negotiated_version_for_pid(pid, &mut buf);
+        parse_version_major(&buf[..len])
+    }
+
+    #[inline(never)]
     fn set_negotiated_version_in(
         slots: &mut Slab<NegotiatedVersion, 0, A>,
         owner: u64,
+        pid: u32,
         version: &[u8],
     ) -> bool {
         let len = version.len().min(63);
@@ -564,6 +608,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         for entry in slots.iter_mut().flatten() {
             if entry.owner == owner {
+                if pid != 0 {
+                    entry.pid = pid;
+                }
                 entry.len = len as u8;
                 let mut i = 0usize;
                 while i < len {
@@ -577,6 +624,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(slot) = slots.ensure_slot() {
             let mut entry = NegotiatedVersion {
                 owner,
+                pid,
                 len: len as u8,
                 version: [0; 64],
             };
@@ -615,13 +663,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
     /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
     /// caller keeps the 368-byte R580 layout even on a host advertising R620.
-    pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
+    pub fn userspace_from_r620_for_caller(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        pid: u32,
+    ) -> bool {
         let mut buf = [0u8; 64];
         let mut len = self.copy_negotiated_version(file_owner, &mut buf);
         if len == 0 && file_owner != caller_owner {
             len = self.copy_negotiated_version(caller_owner, &mut buf);
         }
+        if len == 0 && pid != 0 {
+            len = self.copy_negotiated_version_for_pid(pid, &mut buf);
+        }
         parse_version_major(&buf[..len]).is_some_and(|major| major >= 620)
+    }
+
+    pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
+        self.userspace_from_r620_for_caller(file_owner, caller_owner, 0)
     }
 
     /// `true` when this file explicitly negotiated R620 or later (`620.x`, `630.x`, ...).
@@ -638,8 +698,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|facts| facts.uses_gsp_rm())
     }
 
-    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
-    pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
+    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner` belonging to `pid`.
+    pub fn check_version_str_for_pid(&mut self, owner: u64, pid: u32, bytes: &mut [u8]) -> i32 {
         let mut cur_buf = [0u8; 64];
         let cur_len = self.copy_negotiated_version(owner, &mut cur_buf);
         let cur_slice = (cur_len > 0).then_some(&cur_buf[..cur_len]);
@@ -652,8 +712,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let store = client::global_version_store();
         let slots = &mut self.negotiated_versions;
         store.perform_version_check(bytes, cur_slice, |negotiated| {
-            Self::set_negotiated_version_in(slots, owner, negotiated)
+            Self::set_negotiated_version_in(slots, owner, pid, negotiated)
         })
+    }
+
+    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
+    pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
+        self.check_version_str_for_pid(owner, 0, bytes)
     }
 
     /// The cache key of a request the cache may answer or keep: the command is cacheable
@@ -755,7 +820,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // the table size is already 376 and nothing is translated.
                         let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
                             && r620_translate::is_channel_alloc_class(class)
-                            && self.userspace_from_r620_for(file_owner, caller.owner)
+                            && self.userspace_from_r620_for_caller(
+                                file_owner,
+                                caller.owner,
+                                caller.pid,
+                            )
                             && self.alloc_parent_is_gsp(top)
                         {
                             r620_translate::SIZE_620_CHANNEL_ALLOC as u32
@@ -4363,7 +4432,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return system::wait_open_complete(top);
             }
             system::ESC_CHECK_VERSION_STR if control_node => {
-                return self.check_version_str(file_owner, top);
+                return self.check_version_str_for_pid(file_owner, caller.pid, top);
             }
             system::ESC_CARD_INFO
             | system::ESC_ATTACH_GPUS_TO_FD
@@ -6790,6 +6859,38 @@ mod version_negotiation_tests {
         // Unnegotiated standalone file keeps 368 B even when the host advertises 620.73.04.
         assert_eq!(prepare_channel(plain_fd, plain_fd, true), 368);
         assert!(!node.userspace_from_r620(plain_fd));
+    }
+
+    #[test]
+    fn second_nvidiactl_fd_same_pid_inherits_r620_channel_alloc_size() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.73.04");
+        let (fd1, fd2, r580_fd, fd3, other_pid_fd) =
+            (0x8101u64, 0x8102u64, 0x8103u64, 0x8104u64, 0x8105u64);
+        let mut req620 = [0u8; 72];
+        req620[8..17].copy_from_slice(b"620.73.04");
+        assert_eq!(node.check_version_str_for_pid(fd1, 4242, &mut req620), 0);
+
+        // Unambiguous R620 PID: unnegotiated second /dev/nvidiactl fd inherits R620 (#849).
+        assert_eq!(node.negotiated_major_for_pid(4242), Some(620));
+        assert!(node.userspace_from_r620_for_caller(fd2, fd2, 4242));
+        // A different PID or zero PID does not inherit R620.
+        assert!(!node.userspace_from_r620_for_caller(other_pid_fd, other_pid_fd, 9999));
+        assert!(!node.userspace_from_r620_for_caller(other_pid_fd, other_pid_fd, 0));
+
+        // If another fd on the same PID explicitly negotiates R580, conflicting records make
+        // PID-level inheritance ambiguous -> unnegotiated fd3 falls back to false, while explicit
+        // fds keep their own negotiated layout.
+        let mut req580 = [0u8; 72];
+        req580[8..18].copy_from_slice(b"580.178.04");
+        assert_eq!(
+            node.check_version_str_for_pid(r580_fd, 4242, &mut req580),
+            0
+        );
+        assert_eq!(node.negotiated_major_for_pid(4242), None);
+        assert!(node.userspace_from_r620_for_caller(fd1, fd1, 4242));
+        assert!(!node.userspace_from_r620_for_caller(r580_fd, r580_fd, 4242));
+        assert!(!node.userspace_from_r620_for_caller(fd3, fd3, 4242));
     }
 
     fn ga102_gpu() -> system::Gpu {

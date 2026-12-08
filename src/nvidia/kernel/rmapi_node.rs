@@ -77,9 +77,8 @@ fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
 }
 
 mod kernel_alloc {
+    use crate::kernel_vec::{AutoKernelVec, Heap};
     use core::ffi::c_void;
-    use core::mem::{self, MaybeUninit};
-    use core::{ptr, slice};
     use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
 
     unsafe extern "C" {
@@ -87,135 +86,39 @@ mod kernel_alloc {
         fn nv_rs_rmapi_kvfree(ptr: *mut c_void);
     }
 
-    const INITIAL_CAP: usize = 16;
-
-    /// Growable kernel-heap array backed by `nv_rs_rmapi_kvzalloc`/`nv_rs_rmapi_kvfree`.
-    /// Uses byte-wise volatile copies so LLVM never emits `memcpy`/`memset`/`memmove`
-    /// GOT relocations or SIMD instructions.
-    pub struct RmapiVec<T> {
-        ptr: *mut T,
-        len: usize,
-        cap: usize,
-    }
-
-    // SAFETY: `ControlNode` is serialized by `nv_rs_rmapi_lock`, and `EMPTY` is an
-    // immutable constant template with null pointers.
-    unsafe impl<T: Send> Send for RmapiVec<T> {}
-    unsafe impl<T: Sync> Sync for RmapiVec<T> {}
-
-    impl<T> RmapiVec<T> {
-        pub const fn new() -> Self {
-            Self {
-                ptr: ptr::null_mut(),
-                len: 0,
-                cap: 0,
-            }
-        }
-
+    /// `nv_rs_rmapi_kvzalloc`/`nv_rs_rmapi_kvfree`, which count the RM API
+    /// node's live allocations.
+    pub struct RmapiHeap;
+    impl Heap for RmapiHeap {
+        const INITIAL_CAP: usize = 16;
         #[inline]
-        fn as_slice(&self) -> &[T] {
-            if self.ptr.is_null() || self.len == 0 {
-                &[]
-            } else {
-                unsafe { slice::from_raw_parts(self.ptr, self.len) }
-            }
+        fn alloc(bytes: usize) -> *mut c_void {
+            unsafe { nv_rs_rmapi_kvzalloc(bytes) }
         }
-
         #[inline]
-        fn as_mut_slice(&mut self) -> &mut [T] {
-            if self.ptr.is_null() || self.len == 0 {
-                &mut []
-            } else {
-                unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
-            }
-        }
-
-        #[inline(never)]
-        fn reserve_one(&mut self) -> bool {
-            if self.len < self.cap {
-                return true;
-            }
-            let elem_size = mem::size_of::<T>();
-            if elem_size == 0 {
-                return false;
-            }
-            let new_cap = if self.cap == 0 {
-                INITIAL_CAP
-            } else {
-                match self.cap.checked_mul(2) {
-                    Some(c) => c,
-                    None => return false,
-                }
-            };
-            let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
-                return false;
-            };
-            let new_raw = unsafe { nv_rs_rmapi_kvzalloc(new_bytes) };
-            if new_raw.is_null() {
-                return false;
-            }
-            if !self.ptr.is_null() && self.len > 0 {
-                let old_bytes = self.len * elem_size;
-                let src = self.ptr.cast::<MaybeUninit<u8>>();
-                let dst = new_raw.cast::<MaybeUninit<u8>>();
-                for i in 0..old_bytes {
-                    unsafe {
-                        ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                    }
-                }
-            }
-            if !self.ptr.is_null() {
-                unsafe { nv_rs_rmapi_kvfree(self.ptr.cast()) };
-            }
-            self.ptr = new_raw.cast::<T>();
-            self.cap = new_cap;
-            true
-        }
-
-        #[inline(never)]
-        fn push_val(&mut self, value: T) -> Option<usize> {
-            if !self.reserve_one() {
-                return None;
-            }
-            let idx = self.len;
-            let elem_size = mem::size_of::<T>();
-            let src = ptr::addr_of!(value).cast::<MaybeUninit<u8>>();
-            let dst = unsafe { self.ptr.add(idx) }.cast::<MaybeUninit<u8>>();
-            for i in 0..elem_size {
-                unsafe {
-                    ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                }
-            }
-            mem::forget(value);
-            self.len += 1;
-            Some(idx)
+        unsafe fn free(pointer: *mut c_void) {
+            unsafe { nv_rs_rmapi_kvfree(pointer) }
         }
     }
 
-    impl<T> Drop for RmapiVec<T> {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() {
-                unsafe { nv_rs_rmapi_kvfree(self.ptr.cast()) };
-                self.ptr = ptr::null_mut();
-            }
-            self.len = 0;
-            self.cap = 0;
-        }
-    }
+    /// Growable kernel-heap array that frees itself when dropped. `ControlNode`
+    /// is serialized by `nv_rs_rmapi_lock`, and `EMPTY` is an immutable
+    /// constant template with null pointers.
+    pub type RmapiVec<T> = AutoKernelVec<T, RmapiHeap>;
 
     impl<T> SlotStorage<T> for RmapiVec<Option<T>> {
         const EMPTY: Self = Self::new();
         #[inline]
         fn as_slice(&self) -> &[Option<T>] {
-            RmapiVec::as_slice(self)
+            self.0.as_slice()
         }
         #[inline]
         fn as_mut_slice(&mut self) -> &mut [Option<T>] {
-            RmapiVec::as_mut_slice(self)
+            self.0.as_mut_slice()
         }
         #[inline]
         fn push_none(&mut self) -> Option<usize> {
-            self.push_val(None)
+            self.0.push(None)
         }
     }
 
@@ -223,19 +126,19 @@ mod kernel_alloc {
         const EMPTY: Self = Self::new();
         #[inline]
         fn as_slice(&self) -> &[T] {
-            RmapiVec::as_slice(self)
+            self.0.as_slice()
         }
         #[inline]
         fn as_mut_slice(&mut self) -> &mut [T] {
-            RmapiVec::as_mut_slice(self)
+            self.0.as_mut_slice()
         }
         #[inline]
         fn clear(&mut self) {
-            self.len = 0;
+            self.0.clear();
         }
         #[inline]
         fn try_push(&mut self, value: T) -> bool {
-            self.push_val(value).is_some()
+            self.0.push(value).is_some()
         }
     }
 
@@ -4073,7 +3976,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
                 let _ver_guard = VersionLockGuard::acquire();
-                (&mut *node).check_version_str(file_owner, top)
+                (&mut *node).check_version_str_for_pid(file_owner, caller_pid, top)
             } else {
                 EINVAL
             };
@@ -4875,6 +4778,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
         }
         ptr::write_volatile(out.add(copy_len), 0);
         copy_len
+    }
+}
+
+/// Returns the unambiguous RM major version negotiated by open control fds of `pid`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let node = RMAPI_NODE_PTR;
+            if node.is_null() {
+                return None;
+            }
+            (&*node).negotiated_major_for_pid(pid)
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = pid;
+        None
     }
 }
 

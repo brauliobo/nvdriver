@@ -63,6 +63,7 @@ class TestNcclParityPayloads(unittest.TestCase):
                 "reduce_scatter_val": float(value),
                 "reduce_scatter_digest": digest([value] * 64),
                 "ddp_weight_digest": "ddp-weight",
+                "ddp_parameters_digest": "all-ddp-parameters",
             }
             for rank, value in enumerate((3, 6))
         ]
@@ -106,6 +107,10 @@ class TestNcclParityPayloads(unittest.TestCase):
 
     def test_rejects_duplicate_rank(self):
         self.results[1] = self.results[0].copy()
+        self.run_gate(1)
+
+    def test_rejects_ddp_divergence_outside_first_weight(self):
+        self.results[1]["ddp_parameters_digest"] = "different-final-bias"
         self.run_gate(1)
 
     def test_rejects_ddp_weight_disagreement(self):

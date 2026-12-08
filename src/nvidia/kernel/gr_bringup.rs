@@ -753,15 +753,6 @@ fn non_ctx_load<'a>(
 /// container of this driver version).
 const NETLIST_BYTES: usize = 0x2_0000;
 
-#[inline(never)]
-fn log_registers(guard: &mut LockedGpuRegisters, notes: &Notes, list: &[u32], code: u32) {
-    for (index, &offset) in list.iter().enumerate() {
-        if let Ok(value) = guard.read(offset) {
-            notes.note(code + index as u32, value);
-        }
-    }
-}
-
 /// The core calls on their own frames.
 #[inline(never)]
 fn run_init(
@@ -1367,7 +1358,7 @@ fn sequence(
             notes.note(NOTE_REGISTER + index as u32, *value);
         }
     }
-    log_registers(io.registers, notes, &READBACK, NOTE_READBACK);
+    notes.registers(io.registers, &READBACK, NOTE_READBACK);
 
     // The level above, only with Graphics loaded as the original has it
     // when it starts the Falcons.
@@ -1436,7 +1427,7 @@ fn sequence(
     if io.observed.stop != 0 {
         notes.note(NOTE_STOP, io.observed.stop);
     }
-    log_registers(io.registers, notes, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
+    notes.registers(io.registers, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
     if unload_status.is_err() {
         notes.note(NOTE_ALARM, load_writes);
     }

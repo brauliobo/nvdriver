@@ -472,6 +472,7 @@ struct nv_rs_drm_fb {
 	struct drm_framebuffer base;
 	struct nv_rs_gem_object *nv_gem;
 	bool has_modifier;
+	bool has_unscannable_import;
 };
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
@@ -2309,6 +2310,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_gem_object *objs[4] = { NULL, NULL, NULL, NULL };
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
+	bool has_unscannable_import = false;
 	int ret;
 
 	if (!fmt_info || fmt_info->num_planes == 0 ||
@@ -2365,24 +2367,21 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
-		{
-			struct nv_rs_gem_object *plane_gem = to_nv_gem(objs[i]);
+		if (to_nv_gem(objs[i])->kind == NV_RS_GEM_DMABUF) {
+			struct sg_table *sgt = to_nv_gem(objs[i])->import_sgt;
 
-			/*
-			 * Imported DMA-BUF scanout passes a single physical/DMA base
-			 * address to the display engine; reject non-contiguous or
-			 * undersized scatterlists so scanout cannot read unrelated
-			 * host memory past the first segment.
-			 */
-			if (plane_gem->kind == NV_RS_GEM_DMABUF) {
-				if (!plane_gem->import_sgt ||
-				    plane_gem->import_sgt->nents != 1 ||
-				    !plane_gem->import_sgt->sgl ||
-				    (u64)sg_dma_len(plane_gem->import_sgt->sgl) < min_size) {
-					ret = -EINVAL;
-					goto err_put_objs;
-				}
+			if (!sgt || !sgt->nents || !sgt->sgl ||
+			    (sgt->nents == 1 && (u64)sg_dma_len(sgt->sgl) < min_size)) {
+				ret = -EINVAL;
+				goto err_put_objs;
 			}
+			/*
+			 * As in stock nv_drm_framebuffer_init(), a valid FB can
+			 * exist without a scanout surface. Our PRIME scanout
+			 * path supplies one DMA address for the entire plane.
+			 */
+			if (sgt->nents != 1)
+				has_unscannable_import = true;
 		}
 	}
 
@@ -2394,6 +2393,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
+	nv_fb->has_unscannable_import = has_unscannable_import;
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -2481,6 +2481,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
+	if (to_nv_fb(new_state->fb)->has_unscannable_import)
+		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;

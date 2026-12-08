@@ -83,7 +83,7 @@
 //! database of _nv039502rm (a second mapping of the same range returns the
 //! first one's address and counts) have no counterpart.
 #![allow(clippy::needless_range_loop)]
-use super::bar2_setup::{self, Plan};
+use super::bar2_setup::{self, status, Plan};
 use nv_rs_abi::NvStatus;
 
 const PAGE: u64 = 0x1000;
@@ -356,16 +356,6 @@ pub struct Space {
     created: bool,
     bound: bool,
     failed: bool,
-}
-
-fn status(error: bar2_setup::Error) -> NvStatus {
-    match error {
-        bar2_setup::Error::Register(status)
-        | bar2_setup::Error::Wait(_, status)
-        | bar2_setup::Error::Cache(status) => status,
-        bar2_setup::Error::Timeout(_) => bar2_setup::TIMEOUT,
-        _ => NvStatus::INVALID_ARGUMENT,
-    }
 }
 
 /// The original does not look at the status of a flush or of an invalidate

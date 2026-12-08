@@ -292,35 +292,44 @@ class TestSymbolConformance(unittest.TestCase):
                     },
                 )
 
-    def test_parse_modversions_detects_extended_modversions_sections_in_real_elf(self) -> None:
-        cases = (
-            (
-                "pair",
-                '.section __version_ext_crcs,"a"\n.long 0x12345678\n'
-                '.section __version_ext_names,"a"\n.asciz "nvUvmInterfaceSessionCreate"\n',
-            ),
-            (
-                "crcs_only",
-                '.section __version_ext_crcs,"a"\n.long 0x12345678\n',
-            ),
-            (
-                "names_only",
-                '.section __version_ext_names,"a"\n.asciz "nvUvmInterfaceSessionCreate"\n',
-            ),
-        )
-        with tempfile.TemporaryDirectory(prefix="nvrs-ext-modver-test-") as tmpdir:
-            for label, asm in cases:
-                src = Path(tmpdir) / f"{label}.s"
-                obj = Path(tmpdir) / f"{label}.ko"
-                src.write_text(f".text\n.globl dummy\ndummy:\n  ret\n{asm}")
-                subprocess.check_call(["as", "-o", str(obj), str(src)])
+    def test_parse_extended_versions_uses_the_full_symbol_names(self) -> None:
+        long_name = "nvdriver_fixture_" + "long_" * 13 + "symbol"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ko = Path(tmpdir) / "extended.ko"
+            source = (
+                '.section __versions,"a"\n.quad 0x12345678\n.asciz "short"\n.balign 64\n'
+                '.section __version_ext_crcs,"a"\n.long 0x12345678, 0xabcdef01\n'
+                f'.section __version_ext_names,"a"\n.asciz "short", "{long_name}"\n.byte 0\n'
+            )
+            subprocess.run(["as", "-o", str(ko)], input=source, text=True, check=True)
+            # kmod can return success but only list symbols from the basic table.
+            actual_run = subprocess.run
+
+            def basic_only(cmd, *args, **kwargs):
+                if Path(cmd[0]).name == "modprobe":
+                    return subprocess.CompletedProcess(cmd, 0, "0x12345678 short\n", "")
+                return actual_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(subprocess, "run", side_effect=basic_only):
                 for mod in (uvm_check, ms_check):
-                    self.assertTrue(
-                        mod.has_modversions_section(obj),
-                        f"{mod.__name__} failed to detect extended modversions for {label}",
-                    )
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        mod.parse_modversions(obj)
+                    with self.subTest(tool=mod.__name__):
+                        self.assertEqual(mod.parse_modversions(ko),
+                                         {"short": "0x12345678", long_name: "0xabcdef01"})
+
+    def test_incomplete_extended_versions_are_rejected(self) -> None:
+        crc = '.section __version_ext_crcs,"a"\n.long 0x12345678\n'
+        names = '.section __version_ext_names,"a"\n.asciz "name"\n'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ko = Path(tmpdir) / "invalid.ko"
+            for sections in (crc, names, crc + names + '.asciz "extra"\n',
+                             crc + '.byte 1\n' + names,
+                             crc + '.section __version_ext_names,"a"\n.ascii "unterminated"\n'):
+                subprocess.run(["as", "-o", str(ko)], input=sections, text=True, check=True)
+                for mod in (uvm_check, ms_check):
+                    with self.subTest(tool=mod.__name__, sections=sections):
+                        self.assertTrue(mod.has_modversions_section(ko))
+                        with self.assertRaisesRegex(ValueError, "extended module versions"):
+                            mod.parse_modversions(ko)
 
 
 if __name__ == "__main__":

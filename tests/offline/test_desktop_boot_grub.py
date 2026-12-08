@@ -9,6 +9,11 @@ from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 
+DESKTOP_MODULES = (
+    "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko", "nvidia_rs_peermem.ko",
+    "modeset_bridge/nvidia_rs_modeset_bridge.ko",
+)
+
 HOOKS = r'''
 install() { :; }
 depmod() { :; }
@@ -37,6 +42,10 @@ class DesktopBootGrubTests(unittest.TestCase):
                 "etc/systemd/system", "sbin", "boot/grub",
             ):
                 (work / directory).mkdir(parents=True)
+            for relative in DESKTOP_MODULES:
+                module = work / "kernel-open" / relative
+                module.parent.mkdir(parents=True, exist_ok=True)
+                module.touch()
             shutil.copyfile(ROOT / "tools/install_desktop_boot.sh",
                             work / "tools/install_desktop_boot.sh")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")

@@ -330,6 +330,7 @@ mod tests;
 // NVIDIA 620.73.04 GMCAPI header, NVKV codec, SystemInfo, and StaticConfig
 // ============================================================================
 
+use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
@@ -582,10 +583,10 @@ impl GmcApiHeader {
         if out.len() < GMCAPI_HEADER_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        wr_u32_le(out, 0x00, self.command);
-        wr_u32_le(out, 0x04, self.size);
-        wr_u64_le(out, 0x08, self.sequence);
-        wr_u32_le(out, 0x10, self.param);
+        idx::put_u32(out, 0x00, self.command);
+        idx::put_u32(out, 0x04, self.size);
+        idx::put_u64(out, 0x08, self.sequence);
+        idx::put_u32(out, 0x10, self.param);
         let mut i = 0x14;
         while i < GMCAPI_HEADER_BYTES {
             out[i] = core::hint::black_box(0);
@@ -599,10 +600,10 @@ impl GmcApiHeader {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         Ok(Self {
-            command: rd_u32_le(bytes, 0x00),
-            size: rd_u32_le(bytes, 0x04),
-            sequence: rd_u64_le(bytes, 0x08),
-            param: rd_u32_le(bytes, 0x10),
+            command: idx::u32(bytes, 0x00),
+            size: idx::u32(bytes, 0x04),
+            sequence: idx::u64(bytes, 0x08),
+            param: idx::u32(bytes, 0x10),
         })
     }
 }
@@ -626,7 +627,7 @@ impl<'a> NvkvWriter<'a> {
         if self.byte_pos + 8 > self.buf.len() {
             return Err(NvStatus(0x02));
         }
-        wr_u64_le(self.buf, self.byte_pos, word);
+        idx::put_u64(self.buf, self.byte_pos, word);
         self.byte_pos += 8;
         Ok(())
     }
@@ -807,7 +808,7 @@ where
     }
     let mut off = 0usize;
     while off + 8 <= bytes.len() {
-        let word = rd_u64_le(bytes, off);
+        let word = idx::u64(bytes, off);
         off += 8;
         let key = (word & 0xffff) as u16;
         let idx = ((word >> 16) & 0x0fff) as u16;
@@ -835,7 +836,7 @@ where
                     return Err(NV_ERR_INVALID_DATA);
                 }
                 for i in 0..n {
-                    let v = rd_u32_le(bytes, off + i * 4);
+                    let v = idx::u32(bytes, off + i * 4);
                     let cur_key = key + (i as u16);
                     if !handler(idx, cur_key, NvkvItem::U32(v)) {
                         return Ok(());
@@ -857,7 +858,7 @@ where
                     return Err(NV_ERR_INVALID_DATA);
                 }
                 for i in 0..n {
-                    let v = rd_u64_le(bytes, off + i * 8);
+                    let v = idx::u64(bytes, off + i * 8);
                     let cur_key = key + (i as u16);
                     if !handler(idx, cur_key, NvkvItem::U64(v)) {
                         return Ok(());
@@ -1145,7 +1146,7 @@ pub mod sc_present {
     pub const INTERNAL_SUBDEVICE: u32 = 1 << 16;
     pub const FB_REGION_COUNT: u32 = 1 << 17;
 
-    /// Minimum fields required before `gsp_msgq` / boot state installs a decoded static config.
+    /// Minimum fields required before boot state installs a decoded static config.
     pub const REQUIRED_FOR_INSTALL: u32 =
         FB_LENGTH | INTERNAL_CLIENT | INTERNAL_DEVICE | INTERNAL_SUBDEVICE | FB_REGION_COUNT;
 }
@@ -1224,7 +1225,7 @@ impl R620GspStaticConfig {
     }
 
     /// Validates that a sparsely decoded static configuration is complete enough to install
-    /// into live `gsp_msgq` / boot state without replacing an active configuration with
+    /// into live boot state without replacing an active configuration with
     /// omitted zero defaults or missing declared framebuffer region bounds.
     pub fn validate_for_install(&self) -> Result<(), NvStatus> {
         if !self.has_fields(sc_present::REQUIRED_FOR_INSTALL) {
@@ -1310,7 +1311,7 @@ impl R620GspStaticConfig {
             let ok = match key {
                 sc_key::GPU_GID_SHA1 => match (idx, item) {
                     (0, NvkvItem::Array8(b)) if b.len() == 16 => {
-                        copy_bytes_novec(&mut out.gpu_uuid, b);
+                        idx::copy(&mut out.gpu_uuid, b);
                         out.present_fields |= sc_present::GPU_UUID;
                         true
                     }
@@ -1550,48 +1551,10 @@ impl R620GspStaticConfig {
 }
 
 #[inline]
-fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline]
-fn rd_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline]
-fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
-    let b = val.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline]
 fn item_as_u64(item: NvkvItem<'_>) -> Option<u64> {
     match item {
         NvkvItem::U64(v) => Some(v),
-        NvkvItem::Array64(b) if b.len() == 8 => Some(rd_u64_le(b, 0)),
+        NvkvItem::Array64(b) if b.len() == 8 => Some(idx::u64(b, 0)),
         _ => None,
     }
 }
@@ -1600,18 +1563,8 @@ fn item_as_u64(item: NvkvItem<'_>) -> Option<u64> {
 fn item_as_u32(item: NvkvItem<'_>) -> Option<u32> {
     match item {
         NvkvItem::U32(v) => Some(v),
-        NvkvItem::Array32(b) if b.len() == 4 => Some(rd_u32_le(b, 0)),
+        NvkvItem::Array32(b) if b.len() == 4 => Some(idx::u32(b, 0)),
         _ => None,
-    }
-}
-
-#[inline]
-fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i < n {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
     }
 }
 

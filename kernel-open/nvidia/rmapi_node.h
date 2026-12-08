@@ -40,6 +40,8 @@ struct nv_rs_rmapi_gpu_desc {
  * names or major number. Process context only. */
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
+/* Query after RM node initialization, before publishing UVM compatibility names. */
+bool nv_rs_rmapi_owns_standard_nodes(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */

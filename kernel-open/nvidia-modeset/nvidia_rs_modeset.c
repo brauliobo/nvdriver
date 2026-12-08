@@ -37,6 +37,7 @@
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <uapi/drm/drm_mode.h>
 
 #include "nv_rs_kms_abi.h"
 
@@ -316,6 +317,7 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
+#define NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS   0x0073011eU
 #define NV0073_CMD_SPECIFIC_GET_TYPE          0x00730240U
 #define NV0073_CMD_SPECIFIC_GET_EDID_V2       0x00730245U
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
@@ -665,6 +667,7 @@ struct nv_rs_kms_device {
 	bool win_ready[NV_RS_KMS_MAX_HEADS];
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
 	u32 num_heads;
+	u32 boot_display_mask;
 	int hotplug_irq_slot;
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	struct list_head mem_list;
@@ -786,17 +789,26 @@ static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
 
 static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
 {
-	unsigned int ms = 16;
+	u64 clock_hz, ticks;
+	u32 htotal, vtotal, flags;
 
-	if (hs && hs->mode.pixel_clock_khz > 0 &&
-	    hs->mode.htotal > 0 && hs->mode.vtotal > 0) {
-		u64 total_px = (u64)hs->mode.htotal * (u64)hs->mode.vtotal;
-		u64 frame_ms = div_u64(total_px, hs->mode.pixel_clock_khz);
+	if (!hs)
+		return msecs_to_jiffies(16);
+	htotal = READ_ONCE(hs->mode.htotal);
+	vtotal = READ_ONCE(hs->mode.vtotal);
+	clock_hz = (u64)READ_ONCE(hs->mode.pixel_clock_khz) * 1000;
+	if (!htotal || !vtotal || !clock_hz)
+		return msecs_to_jiffies(16);
 
-		if (frame_ms >= 2 && frame_ms <= 33)
-			ms = (unsigned int)frame_ms;
-	}
-	return max_t(unsigned long, msecs_to_jiffies(ms), 1UL);
+	/* DRM supplies full-frame totals. An interlaced field takes half a
+	 * frame and double-scan repeats each line. Round only in timer ticks. */
+	flags = READ_ONCE(hs->mode.flags);
+	ticks = (u64)htotal * vtotal * HZ;
+	if (flags & DRM_MODE_FLAG_INTERLACE)
+		clock_hz *= 2;
+	if (flags & DRM_MODE_FLAG_DBLSCAN)
+		ticks *= 2;
+	return max_t(unsigned long, div64_u64(ticks + clock_hz / 2, clock_hz), 1UL);
 }
 
 static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp);
@@ -1021,6 +1033,19 @@ static u32 kms_find_device_instance(u32 gpu_id)
 	return inst;
 }
 
+static u32 kms_get_boot_displays(u32 h_client)
+{
+	struct {
+		u32 sub_device_instance;
+		u32 boot_display_mask;
+	} params = { 0 };
+
+	if (kms_rm_control(h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS, &params, sizeof(params)) != 0)
+		return 0;
+	return params.boot_display_mask;
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1074,6 +1099,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			    &heads_p, sizeof(heads_p));
 	if (st == 0 && heads_p.num_heads > 0 && heads_p.num_heads <= NV_RS_KMS_MAX_HEADS)
 		dev->num_heads = heads_p.num_heads;
+	dev->boot_display_mask = kms_get_boot_displays(h_client);
 
 	head_count = dev->num_heads ? dev->num_heads : dev->caps.max_heads;
 	if (head_count == 0 || head_count > NV_RS_KMS_MAX_HEADS)
@@ -2700,6 +2726,12 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 	}
 }
 
+static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
+{
+	/* C67D still validates FORMAT with ENABLE clear. */
+	return dev->caps.core_channel_class == 0xc67dU ? 0xcfU : 0U;
+}
+
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 				    const struct nv_rs_kms_head_commit *commit)
 {
@@ -2741,7 +2773,8 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 	}
 	if (!cur_valid) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, 0U);
+				hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
+				nvdisp_cursor_ctrl_disabled(dev));
 	}
 }
 
@@ -2777,7 +2810,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, 0U);
+				hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
+				nvdisp_cursor_ctrl_disabled(dev));
 		if (hs->crc_notifier_ready) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
@@ -2826,6 +2860,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * and DP/HDMI link training are active before the first Window channel flip. */
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
+		bool is_c67d = dev->caps.core_channel_class == 0xc67dU;
 		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
@@ -2864,8 +2899,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
 			    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
 				link_ok = false;
-		} else if (commit->connector_type == NV_RS_KMS_CONN_DP ||
-			   commit->connector_type == NV_RS_KMS_CONN_EDP) {
+		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
+			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
+			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
+			/* A passive dual-mode adapter carries TMDS over the physical DP port. */
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							pclk_hz, is_10bpc);
 		}
@@ -2882,12 +2919,16 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
+		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF +
-				win * 0x80U, 0x0003ffffU);
+				win * 0x80U, is_c67d ? 0x0eU : 0x0003ffffU);
+		/* C67D unscaled viewport: allow ILUT/TMO LUT and two input taps.
+		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
-				win * 0x80U, 0x00120000U);
+				win * 0x80U, is_c67d ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
+						     : 0x00120000U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U,
 				((sor_proto & 0xfU) << 8) | (1U << head));
@@ -2913,8 +2954,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_PCLK_MAX_HI, pclk_hi);
 		}
+		/* C67D: cursor up to 256x256, OLUT allowed, two output scaler taps. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, 0x00000004U);
+				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c67d ? 0x1014U : 0x4U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SIZE,
 				((m->vtotal & 0x7fffU) << 16) |
@@ -4409,6 +4451,7 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	if (kms_dev) {
 		int qrc = kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS, &num_conns);
 
+		boot_dpys = kms_dev->boot_display_mask;
 		kms_close_device(kms_dev);
 		kms_dev = NULL;
 		mutex_lock(&f->lock);
@@ -4442,8 +4485,6 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 		u32 conn_h = i + 1u;
 
 		valid_dpys |= conns[i].dpy_id;
-		if (conns[i].connected && boot_dpys == 0)
-			boot_dpys = conns[i].dpy_id;
 		memcpy(reply + 0x14u + i * 4u, &conn_h, sizeof(conn_h));
 	}
 	kfree(conns);
