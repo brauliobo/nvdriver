@@ -868,18 +868,21 @@ mod tests {
 
     #[test]
     fn impossible_indices_leave_output_untouched() {
+        let base_edid = virtual_edid();
         let sentinel = NvkmsModeTiming {
             pixel_clock_khz: 17,
             ..Default::default()
         };
-        let base = virtual_edid();
         for index in [15, 63, u32::MAX] {
             let mut out = sentinel;
-            assert_eq!(validate_mode_index_from_edid(&base, index, &mut out), 1);
+            assert_eq!(
+                validate_mode_index_from_edid(&base_edid, index, &mut out),
+                1
+            );
             assert_eq!(out.pixel_clock_khz, 17);
         }
         let mut edid = [0u8; 256];
-        edid[..128].copy_from_slice(&base);
+        edid[..128].copy_from_slice(&base_edid);
         edid[126] = 1;
         edid[127] = edid[127].wrapping_sub(1);
         edid[128] = 2;

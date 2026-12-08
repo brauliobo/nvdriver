@@ -64,6 +64,7 @@ pub(super) struct RecordingEngine {
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
+    pinned_userd_block_owner: Option<(u32, u64)>,
     instances: u64,
 }
 
@@ -93,6 +94,7 @@ impl Default for RecordingEngine {
             pascal_pool: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
+            pinned_userd_block_owner: None,
             instances: 0,
         }
     }
@@ -234,8 +236,17 @@ impl Engine for RecordingEngine {
         *word = *word & !clear | set;
         self.result("modify")
     }
-    fn userd_block_available(&self, _: u32, block: u32, _: u64) -> bool {
-        self.unavailable_userd_block != Some(block)
+    fn userd_block_available(&self, _: u32, block: u32, owner: u64) -> bool {
+        if self.unavailable_userd_block == Some(block) {
+            return false;
+        }
+        if let Some((pinned_block, pinned_owner)) = self.pinned_userd_block_owner
+            && pinned_block == block
+            && pinned_owner != owner
+        {
+            return false;
+        }
+        true
     }
 
     fn pascal_userd_slot(&self, _: u32, id: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -1329,7 +1340,8 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: false,
-                owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -2069,7 +2081,8 @@ fn work_submit_token_writes_the_notifier() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: false,
-                owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -5444,7 +5457,8 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: true,
-                owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -5886,4 +5900,44 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     assert!(channel::is_compute_mmio_class(0xc9c0));
     assert!(!channel::is_compute_mmio_class(0xc997));
     assert!(!channel::is_compute_mmio_class(0xc0c0));
+}
+
+#[test]
+fn pascal_userd_block_availability_uses_caller_file_owner() {
+    let mut world = World::bare();
+    // Create the client with a nonzero PID distinct from the RM control file owner so the
+    // server records `isolation_of(client) == Some(pid)` while `caller.owner` stays `0x1000`.
+    world.who.pid = 42;
+    let file_owner = world.who.owner;
+    assert_ne!(u64::from(world.who.pid), file_owner);
+    let client = world.root(file_owner);
+    world.client = client;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    // Pin block 0 to the caller's RM control file owner (distinct from the isolation/PID key).
+    // Before #833, allocate_channel_id passed the isolation id (PID 42) to userd_block_available,
+    // which mismatched `file_owner` (0x1000) and forced every channel into a fresh block of 8.
+    world.engine.pinned_userd_block_owner = Some((0, file_owner));
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let ids: Vec<u32> = world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![0, 1]);
 }

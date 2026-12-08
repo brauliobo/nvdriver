@@ -537,7 +537,13 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
             return Some(method);
         }
     }
-    if let Some(method) = t.methods.iter().find(|method| method.id == cmd) {
+    // The compile-time index is bound to the exact R580 method table. GMC
+    // uses the active versioned profile; keep its own table and precedence.
+    let global = match abi {
+        abi::Abi::R580 => crate::rmapi::control_lookup::first_by_id(cmd),
+        abi::Abi::Gmc => t.methods.iter().find(|method| method.id == cmd),
+    };
+    if let Some(method) = global {
         return Some(method);
     }
     if let Some(method) = t.extra.iter().find(|method| method.id == cmd) {

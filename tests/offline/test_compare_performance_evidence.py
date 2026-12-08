@@ -1,0 +1,117 @@
+import copy
+import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location("compare_performance_evidence", Path(__file__).resolve().parents[2] / "tools/compare_performance_evidence.py")
+p = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p)
+
+
+def fixture():
+    env = {k: "fixture-" + k for k in p.MATCH}
+    stock = {"driver": "nvidia-proprietary", "driver_version": "stock-1", "environment": env,
+             "evidence": "physical", "completed": True, "correctness_verified": True,
+             "visual_quality_verified": True, "errors": 0, "features": ["Vulkan", "RT"],
+             "artifact_sha256": "a" * 64, "frame_ms": [10.] * 100}
+    cand = copy.deepcopy(stock)
+    cand.update(driver="nvdriver", driver_version="candidate-1", artifact_sha256="b" * 64, frame_ms=[8.] * 100)
+    pairs = [copy.deepcopy({"id": str(i), "order": "stock-first" if i % 2 == 0 else "candidate-first", "stock": stock, "candidate": cand}) for i in range(5)]
+    for i, pair in enumerate(pairs):
+        pair["stock"]["artifact_sha256"] = f"{i*2:064x}"
+        pair["candidate"]["artifact_sha256"] = f"{i*2+1:064x}"
+    return {"schema": 1, "required_metrics": ["fps", "fps_1pct_low", "frame_p95_ms", "frame_p99_ms"], "pairs": pairs}
+
+
+class EvidenceTest(unittest.TestCase):
+    def test_frame_math_and_paired_directions(self):
+        f = p.frame_metrics([10.] * 99 + [100.])
+        self.assertAlmostEqual(f["fps"], 1000/10.9)
+        self.assertEqual(f["fps_1pct_low"], 10.)
+        self.assertEqual(f["frame_p99_ms"], 10.)
+        out = p.compare(fixture())
+        self.assertTrue(out["passes_declared_checks"])
+        self.assertTrue(out["observed_median_improvement"])
+        self.assertTrue(all(x["median_ratio"] == 1.25 for x in out["metrics"].values()))
+
+    def test_stutter_not_hidden_by_average(self):
+        f = fixture()
+        for pair in f["pairs"]:
+            pair["candidate"]["frame_ms"] = [5.] * 98 + [70., 90.]
+        out = p.compare(f)
+        self.assertFalse(out["passes_declared_checks"])
+        self.assertGreater(out["metrics"]["fps"]["median_ratio"], 1)
+        self.assertTrue(any("fps_1pct_low" in x for x in out["blockers"]))
+
+    def test_missing_feature_and_failure_not_ignored(self):
+        f = fixture()
+        f["pairs"][0]["candidate"]["features"] = ["Vulkan"]
+        f["pairs"][1]["candidate"].update(completed=False, errors=1)
+        del f["pairs"][1]["candidate"]["frame_ms"]
+        out = p.compare(f)
+        self.assertFalse(out["passes_declared_checks"])
+        self.assertEqual(len(out["pairs"]), 5)
+        self.assertEqual(len(out["metrics"]["fps"]["pair_ratios"]), 4)
+
+    def test_no_physical_claim_for_mock_or_quality_failure(self):
+        f = fixture()
+        f["pairs"][0]["candidate"].update(evidence="simulation", visual_quality_verified=False)
+        self.assertFalse(p.compare(f)["passes_declared_checks"])
+
+    def test_mismatch_and_malformed_rejected(self):
+        for key, value in [("gpu_id", "other"), ("settings", "lower quality"), ("firmware", "other")]:
+            f = fixture()
+            f["pairs"][0]["candidate"]["environment"][key] = value
+            with self.assertRaises(ValueError):
+                p.compare(f)
+        for value in (0, -1, True, float("nan"), float("inf")):
+            f = fixture()
+            f["pairs"][0]["candidate"]["frame_ms"][0] = value
+            with self.assertRaises(ValueError):
+                p.compare(f)
+        f = fixture()
+        f["required_metrics"] = ["fps"]
+        with self.assertRaises(ValueError):
+            p.compare(f)
+
+    def test_order_and_duplicates(self):
+        f = fixture()
+        f["pairs"][1]["order"] = "stock-first"
+        self.assertFalse(p.compare(f)["passes_declared_checks"])
+        f["pairs"][1]["id"] = f["pairs"][0]["id"]
+        with self.assertRaises(ValueError):
+            p.compare(f)
+
+    def test_reused_capture_and_changed_revision_rejected(self):
+        f = fixture()
+        f["pairs"][1]["stock"]["artifact_sha256"] = f["pairs"][0]["stock"]["artifact_sha256"]
+        with self.assertRaisesRegex(ValueError, "artifact reused"):
+            p.compare(f)
+        f = fixture()
+        f["pairs"][1]["candidate"]["driver_version"] = "different"
+        with self.assertRaisesRegex(ValueError, "revision mismatch"):
+            p.compare(f)
+
+    def test_even_count_median_remains_serializable(self):
+        import json
+        f = fixture()
+        extra = copy.deepcopy(f["pairs"][-1])
+        extra.update(id="5", order="candidate-first")
+        extra["stock"]["artifact_sha256"] = f"{10:064x}"
+        extra["candidate"]["artifact_sha256"] = f"{11:064x}"
+        f["pairs"].append(extra)
+        f["required_metrics"] = ["throughput"]
+        for pair in f["pairs"]:
+            pair["stock"]["metrics"] = {"throughput": 1.0}
+            pair["candidate"]["metrics"] = {"throughput": 1e308}
+        out = p.compare(f)
+        self.assertEqual(out["metrics"]["throughput"]["median_ratio"], 1e308)
+        json.dumps(out, allow_nan=False)
+
+    def test_general_workload(self):
+        f = fixture()
+        f["required_metrics"] = ["throughput", "energy_j"]
+        for pair in f["pairs"]:
+            pair["stock"]["metrics"] = {"throughput": 100, "energy_j": 10}
+            pair["candidate"]["metrics"] = {"throughput": 120, "energy_j": 9}
+        self.assertTrue(p.compare(f)["passes_declared_checks"])
