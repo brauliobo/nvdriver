@@ -7,6 +7,11 @@ static unsigned int checks;
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
+static void record_before_write(void *ctx)
+{
+    assert(mmio[1] == 0);
+    record_call_unless_revoked(ctx);
+}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
@@ -101,6 +106,7 @@ int main(void){
  u32 shared_wptr = 0x11223344u;
  CHECK(nv_rs_pci_call_unless_suspend_revoked(NULL, record_call_unless_revoked, &ready_calls) == -EINVAL && ready_calls == 0);
  CHECK(nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) == -EIO && ready_calls == 0);
+ CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 1, record_before_write, &ready_calls) == -EIO && ready_calls == 0);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(NULL, &shared_wptr, 7) == -EINVAL && shared_wptr == 0x11223344u);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, NULL, 7) == -EINVAL);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, &shared_wptr, 7) == -EIO && shared_wptr == 0x11223344u);
@@ -130,7 +136,9 @@ int main(void){
  CHECK(nv_rs_pci_pm_runtime_disabled_action(false, false, true) == NV_RS_PM_DISABLED_ENODEV);
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, true) == NV_RS_PM_DISABLED_EAGAIN);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef) == -ERANGE);
- CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0x55aa1234));
+ CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef, record_before_write, &ready_calls) == -ERANGE && ready_calls == 1);
+ CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0));
+ CHECK(!nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 0x55aa1234, record_before_write, &ready_calls) && ready_calls == 2);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  CHECK(nv_rs_pci_save_state_master_disabled(&p)==-EIO&&!p.state_saved&&p.saves==0);
@@ -167,7 +175,7 @@ int main(void){
  p.disconnected = true;
  CHECK(nv_rs_pci_quiesce_dma(lease) == 0);
  p.disconnected = false;
- CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==1);CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease,&shared_wptr,13)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
+ CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==2);CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease,&shared_wptr,13)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
  queries=lookup_calls;present=true;CHECK(nv_rs_pci_function_present(lease,0,0,0,0,&present)==-ENODEV&&!present&&lookup_calls==queries);
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);

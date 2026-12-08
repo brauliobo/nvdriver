@@ -2253,6 +2253,25 @@ impl GspSessionPool {
 #[cfg(not(test))]
 pub(crate) struct NodeLockGuard;
 
+#[cfg(test)]
+pub(crate) struct NodeLockGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+static TEST_NODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+impl NodeLockGuard {
+    pub(crate) fn acquire() -> Self {
+        Self { _guard: TEST_NODE_LOCK.lock().unwrap() }
+    }
+
+    pub(crate) fn test_available() -> bool {
+        TEST_NODE_LOCK.try_lock().is_ok()
+    }
+}
+
 #[cfg(not(test))]
 impl NodeLockGuard {
     #[inline]
@@ -3013,6 +3032,17 @@ pub(crate) fn test_revoke_at_queue_store() {
     TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.set(true));
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_queue_commit_gate(pci: *mut c_void) -> Result<(), i32> {
+    if TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.replace(false)) {
+        test_revoke_pci_for_suspend(pci);
+    }
+    if pci_is_suspend_dma_revoked(pci) {
+        return Err(-5);
+    }
+    Ok(())
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32) -> Result<(), i32> {
     #[cfg(not(test))]
@@ -3031,12 +3061,7 @@ pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32) 
     }
     #[cfg(test)]
     {
-        if TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.replace(false)) {
-            test_revoke_pci_for_suspend(pci);
-        }
-        if pci_is_suspend_dma_revoked(pci) {
-            return Err(-5);
-        }
+        test_queue_commit_gate(pci)?;
         core::sync::atomic::fence(Ordering::Release);
         unsafe { ptr::write_volatile(dst, value) };
         Ok(())

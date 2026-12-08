@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unittest
 
 
 def extract_item(source: str, pattern: str) -> str:
@@ -964,7 +965,7 @@ fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
 '''
 
 
-def make_harness(source: str, image: str, core: str, pci: str) -> str:
+def make_harness(source: str, image: str, core: str, pci: str, ga10x: str) -> str:
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
@@ -977,9 +978,7 @@ def make_harness(source: str, image: str, core: str, pci: str) -> str:
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
-        "@ENABLE_WHILE_BOOT_LIVE@": extract_item(
-            Path(__file__).resolve().parents[1].joinpath("src/nvidia/kernel/ga10x.rs").read_text(encoding="utf-8"),
-            r"^fn enable_while_boot_live\("),
+        "@ENABLE_WHILE_BOOT_LIVE@": extract_item(ga10x, r"^fn enable_while_boot_live\("),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),
         "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
@@ -1013,17 +1012,21 @@ def make_harness(source: str, image: str, core: str, pci: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="src/nvidia/kernel/ga10x_gsp.rs")
+    parser.add_argument("source", nargs="?", type=Path, help="src/nvidia/kernel/ga10x_gsp.rs")
+    parser.add_argument("--source", dest="source_option", type=Path, help="ga10x_gsp.rs in the source tree to test")
     parser.add_argument("image", type=Path, help="src/nvidia/src/gpu/gsp_image.rs")
     parser.add_argument("--core", type=Path, help="src/nvidia/src/gpu/ga10x_gsp.rs (defaults beside image)")
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--emit-only", type=Path)
     args = parser.parse_args()
+    source = args.source_option or args.source
+    if source is None or (args.source_option is not None and args.source is not None):
+        parser.error("specify the kernel source once, as a positional argument or with --source")
     try:
         core = args.core or args.image.with_name("ga10x_gsp.rs")
         harness = make_harness(
-            args.source.read_text(), args.image.read_text(), core.read_text(),
-            args.source.with_name("pci.rs").read_text(),
+            source.read_text(), args.image.read_text(), core.read_text(),
+            source.with_name("pci.rs").read_text(), source.with_name("ga10x.rs").read_text(),
         )
         if args.emit_only:
             args.emit_only.write_text(harness)
@@ -1040,6 +1043,27 @@ def main() -> int:
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
         print(f"production Rust firmware-request tests could not run: {error}", file=sys.stderr)
         return 1
+
+
+class SourceTreeTest(unittest.TestCase):
+    def test_extracts_boot_helper_from_selected_tree(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        kernel = root / "src/nvidia/kernel"
+        image = root / "src/nvidia/src/gpu/gsp_image.rs"
+        with tempfile.TemporaryDirectory(prefix="ga10x-selected-source-") as directory:
+            selected = Path(directory)
+            for name in ("ga10x_gsp.rs", "pci.rs", "ga10x.rs"):
+                (selected / name).write_text((kernel / name).read_text())
+            ga10x = selected / "ga10x.rs"
+            signature = "fn enable_while_boot_live("
+            ga10x.write_text(ga10x.read_text().replace(signature, signature + "/* selected fixture */", 1))
+            harness = selected / "harness.rs"
+            subprocess.run(
+                [sys.executable, __file__, "--source", str(selected / "ga10x_gsp.rs"),
+                 str(image), "--emit-only", str(harness)],
+                check=True, capture_output=True, timeout=10,
+            )
+            self.assertIn(signature + "/* selected fixture */", harness.read_text())
 
 
 if __name__ == "__main__":

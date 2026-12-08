@@ -1968,6 +1968,18 @@ pub(crate) fn is_boot_slot_live(gpu_id: u32, generation: u64) -> bool {
     is_boot_slot_live_in(&SLOTS, gpu_id, generation)
 }
 
+pub(crate) fn launch_while_boot_live(
+    gpu_id: u32,
+    generation: u64,
+    launch: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), i32> {
+    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    if !is_boot_slot_live(gpu_id, generation) {
+        return Err(EIO);
+    }
+    launch()
+}
+
 fn enable_while_boot_live(
     live: impl Fn() -> bool,
     enable: impl FnOnce() -> Result<(), i32>,
@@ -2397,7 +2409,7 @@ fn mark_slots_suspend_teardown_skipped(gpu_id: u32) {
             continue;
         }
         match state.kind() {
-            ACTIVE | QUARANTINED => {
+            ACTIVE => {
                 s.publish(gpu_id, QUARANTINED_PERMANENT);
                 s.clean_lost_gpu(gpu_id);
             }
@@ -2660,6 +2672,44 @@ mod tests {
     }
 
     #[test]
+    fn launch_and_remove_are_serialized_in_both_orders() {
+        use crate::gsp_bringup::NodeLockGuard;
+        use std::sync::mpsc::sync_channel;
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let slot = &SLOTS[0];
+        let id = 0x103;
+        let generation = slot.reserve(ptr::null_mut(), id, 0, 0);
+        std::thread::scope(|threads| {
+            let (entered, ready) = sync_channel(0);
+            let (checked, result) = sync_channel(0);
+            let remover = threads.spawn(move || {
+                ready.recv().unwrap();
+                assert!(!NodeLockGuard::test_available());
+                checked.send(()).unwrap();
+                let _node_guard = NodeLockGuard::acquire();
+                assert_eq!(end(id, true), Err(EIO));
+            });
+            assert_eq!(
+                launch_while_boot_live(id, generation, || {
+                    // The remover reaches the launch gate before this write can finish.
+                    // Its try-lock must fail, and BOOTING stays live through the write.
+                    entered.send(()).unwrap();
+                    result.recv().unwrap();
+                    assert_eq!(slot.snapshot().kind(), BOOTING);
+                    Ok(())
+                }),
+                Ok(())
+            );
+            remover.join().unwrap();
+        });
+        assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
+        assert_eq!(launch_while_boot_live(id, generation, || panic!("launched a lost slot")), Err(EIO));
+        reset_slots_for_test();
+    }
+
+    #[test]
     fn detached_quarantine_matches_device_identity_instead_of_address() {
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
@@ -2701,6 +2751,9 @@ mod tests {
         let baseline = 0x0001_3c01;
         slot.reserve(pci, gpu_id, 1, 1);
         slot.finish_teardown(gpu_id, false, baseline);
+        mark_suspend_teardown_skipped(gpu_id);
+        assert_eq!(slot.snapshot().kind(), QUARANTINED);
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
         let reads = || {
             [(0, 0x1700_00a1), (GA100_HBMPLL_PLM, GA100_PLM_WRITE_L0)]
                 .into_iter()

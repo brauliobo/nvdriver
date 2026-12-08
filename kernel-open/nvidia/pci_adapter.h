@@ -86,6 +86,9 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* The callback runs with the access mutex held, before publishing the MMIO write. */
+int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value,
+                                                   void (*before_write)(void *), void *ctx);
 /* Execute a non-sleeping callback under p->access iff the PCI lease is neither
  * removed (-ENODEV) nor suspend-DMA-revoked (-EIO). */
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,

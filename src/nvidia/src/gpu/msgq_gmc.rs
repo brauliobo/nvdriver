@@ -40,7 +40,13 @@ pub const fn gsp_msgq_tail(i: u32) -> u32 {
 /// `READ_REG` / `WRITE_REG` (`osGpuReadReg032` / `osGpuWriteReg032`).
 pub trait Regs {
     fn read(&mut self, reg: u32) -> u32;
-    fn write(&mut self, reg: u32, value: u32);
+    /// Runs `before_write` only after the write is authorized and before publishing the register.
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32>;
 }
 
 /// `msgqTxHeader`
@@ -194,8 +200,7 @@ impl Msgq {
         if !write_header(&self.tx.to_bytes()) {
             return -1;
         }
-        regs.write(reg_head, 0);
-        0
+        regs.write_checked(reg_head, 0, || {}).err().unwrap_or(0)
     }
 
     /// `msgqRxLink` with the peer's header already read from its backing store (`their`); 0 or the reference's
@@ -249,8 +254,7 @@ impl Msgq {
         self.reg_rx_head = reg_head;
         self.reg_rx_tail = reg_tail;
         self.rx_read_ptr = 0;
-        regs.write(reg_tail, 0);
-        0
+        regs.write_checked(reg_tail, 0, || {}).err().unwrap_or(0)
     }
 
     pub const fn tx_linked(&self) -> bool {
@@ -304,17 +308,16 @@ impl Msgq {
     }
 
     /// `msgqTxSubmitBuffers`
-    pub fn tx_submit(&mut self, regs: &mut impl Regs, n: u32) -> i32 {
-        if !self.tx_linked {
-            return -1;
+    pub fn tx_submit(&mut self, regs: &mut impl Regs, n: u32) -> Result<(), QueueError> {
+        if !self.tx_linked || (n > self.tx_free && n > self.tx_free_space(regs)) {
+            return Err(QueueError::InvalidState);
         }
-        if n > self.tx_free && n > self.tx_free_space(regs) {
-            return -1;
-        }
-        self.tx_write_ptr = self.tx_write_ptr.wrapping_add(n);
-        regs.write(self.reg_tx_head, self.tx_write_ptr);
+        let head = self.tx_write_ptr.wrapping_add(n);
+        regs.write_checked(self.reg_tx_head, head, || {})
+            .map_err(QueueError::Register)?;
+        self.tx_write_ptr = head;
         self.tx_free = self.tx_free.wrapping_sub(n);
-        0
+        Ok(())
     }
 
     /// `msgqTxGetPending`
@@ -376,17 +379,25 @@ impl Msgq {
     }
 
     /// `msgqRxMarkConsumed`
-    pub fn rx_mark_consumed(&mut self, regs: &mut impl Regs, n: u32) -> i32 {
-        if !self.rx_linked {
-            return -1;
+    pub fn rx_mark_consumed(&mut self, regs: &mut impl Regs, n: u32) -> Result<(), QueueError> {
+        self.rx_retire(regs, n, || {})
+    }
+
+    fn rx_retire(
+        &mut self,
+        regs: &mut impl Regs,
+        n: u32,
+        mark_seen: impl FnOnce(),
+    ) -> Result<(), QueueError> {
+        if !self.rx_linked || (n > self.rx_avail && n > self.rx_available(regs)) {
+            return Err(QueueError::Generic);
         }
-        if n > self.rx_avail && n > self.rx_available(regs) {
-            return -1;
-        }
-        self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n);
-        regs.write(self.reg_rx_tail, self.rx_read_ptr);
+        let tail = self.rx_read_ptr.wrapping_add(n);
+        regs.write_checked(self.reg_rx_tail, tail, mark_seen)
+            .map_err(QueueError::Register)?;
+        self.rx_read_ptr = tail;
         self.rx_avail = self.rx_avail.wrapping_sub(n);
-        0
+        Ok(())
     }
 }
 
@@ -431,6 +442,8 @@ pub enum QueueError {
     Generic,
     /// nvdriver only: a copy to or from the queue memory failed (`QueueMem`); nothing was published or consumed.
     Memory,
+    /// A register write was refused before publication.
+    Register(i32),
 }
 
 impl QueueError {
@@ -441,7 +454,7 @@ impl QueueError {
             QueueError::InvalidState => 0x40,
             QueueError::NotReady => 0x55,
             QueueError::InvalidData => 0x25,
-            QueueError::Generic | QueueError::Memory => 0xffff,
+            QueueError::Generic | QueueError::Memory | QueueError::Register(_) => 0xffff,
         }
     }
 }
@@ -504,10 +517,7 @@ pub fn send_command(
             return Err(QueueError::Memory);
         }
     }
-    if q.tx_submit(regs, n) != 0 {
-        return Err(QueueError::InvalidState);
-    }
-    Ok(())
+    q.tx_submit(regs, n)
 }
 
 /// `GspMsgQueueReceiveStatus` (`message_queue_cpu.c:634`): copies the next status record into `staging`
@@ -534,7 +544,6 @@ pub fn receive_status(
     let mut seen_ignores = 16u32;
     let mut n_elements = 1u32;
     let mut status: Result<(), QueueError> = Ok(());
-    let mut nvdm_type = 0u8;
     let mut retries = 0u32;
     'retry: while retries < max_retries {
         status = Ok(());
@@ -580,16 +589,19 @@ pub fn receive_status(
             retries += 1;
             continue;
         }
-        nvdm_type = (nvdm_header >> 24) as u8; // MCTP_MSG_HEADER_NVDM_TYPE 31:24
+        let nvdm_type = (nvdm_header >> 24) as u8; // MCTP_MSG_HEADER_NVDM_TYPE 31:24
         if magic == MCTP_MAGIC_SEEN {
             // a stale record: skip it
             status = Err(QueueError::InvalidData);
             if seen_ignores > 0 {
                 seen_ignores -= 1;
                 max_retries += 1;
-                if q.rx_mark_consumed(regs, n_elements) < 0 {
-                    status = Err(QueueError::Generic);
-                    break 'retry;
+                match q.rx_mark_consumed(regs, n_elements) {
+                    Err(QueueError::Generic) => {
+                        status = Err(QueueError::Generic);
+                        break 'retry;
+                    }
+                    result => result?,
                 }
             } else {
                 max_retries = 0;
@@ -598,14 +610,14 @@ pub fn receive_status(
             continue;
         }
         // the record was read whole; a failed seen-mark only loses the stale-record hint, as the tail moves past it
-        let _ = mem.write_status_u32(first_off, MCTP_MAGIC_SEEN);
-        break;
+        q.rx_retire(regs, n_elements, || {
+            let _ = mem.write_status_u32(first_off, MCTP_MAGIC_SEEN);
+        })?;
+        return Ok(Some(nvdm_type));
     }
     // exit:
-    if q.rx_mark_consumed(regs, n_elements) < 0 {
-        status = Err(QueueError::Generic);
-    }
-    status.map(|()| Some(nvdm_type))
+    q.rx_mark_consumed(regs, n_elements)?;
+    status.map(|()| None)
 }
 
 /// What [`peek_status`] found at the head of the status queue.
@@ -684,9 +696,7 @@ pub fn receive_status_whole(
             StatusPeek::Empty => return Ok(Received::Empty),
             StatusPeek::Incomplete => return Ok(Received::Incomplete),
             StatusPeek::Stale(n) => {
-                if q.rx_mark_consumed(regs, n) < 0 {
-                    return Err(QueueError::Generic);
-                }
+                q.rx_mark_consumed(regs, n)?;
                 if seen_ignores == 0 {
                     return Err(QueueError::InvalidData);
                 }
