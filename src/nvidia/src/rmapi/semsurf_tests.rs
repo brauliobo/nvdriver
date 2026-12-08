@@ -2526,6 +2526,7 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
         0
     );
     assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 10);
+    let cas_start = os.cmpxchg_log.len();
     os.race_before_cmpxchg_u64 = Some((tok_a, SEMSURF_STRIDE, 50));
     sv[8..16].copy_from_slice(&20u64.to_le_bytes());
     assert_eq!(
@@ -2541,6 +2542,17 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
             &mut sv,
         ),
         status::OK.0
+    );
+    assert!(
+        os.race_before_cmpxchg_u64.is_none(),
+        "64-bit SET_VALUE must observe and consume the CAS race hook"
+    );
+    assert_eq!(
+        os.cmpxchg_log[cas_start..],
+        [
+            (tok_a, SEMSURF_STRIDE, 8, 10, 20, false),
+            (tok_a, SEMSURF_STRIDE, 8, 50, 20, true),
+        ]
     );
     assert_eq!(os.read_u64(tok_a, SEMSURF_STRIDE), 20);
     // A subsequent decrease succeeds.
@@ -2565,6 +2577,7 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
     // before CAS of SET_VALUE(25). The low word changes while maxSubmitted stays at 40.
     os.write_u64(tok_split_sem, 0, 10);
     os.write_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF, 40);
+    let cas_start = os.cmpxchg_log.len();
     os.race_before_cmpxchg_u32 = Some((tok_split_sem, 0, 40));
     let mut sv_split = [0u8; 16];
     sv_split[8..16].copy_from_slice(&25u64.to_le_bytes());
@@ -2581,6 +2594,17 @@ fn sem_surf_round2_default_cas_auto_notify_shared_layout_and_atomic_set_value() 
             &mut sv_split,
         ),
         status::OK.0
+    );
+    assert!(
+        os.race_before_cmpxchg_u32.is_none(),
+        "split 32-bit SET_VALUE must observe and consume the CAS race hook"
+    );
+    assert_eq!(
+        os.cmpxchg_log[cas_start..],
+        [
+            (tok_split_sem, 0, 4, 10, 25, false),
+            (tok_split_sem, 0, 4, 40, 25, true),
+        ]
     );
     assert_eq!(os.read_u64(tok_split_sem, 0) & 0xffff_ffff, 25);
     assert_eq!(os.read_u64(tok_split_max1, SEMSURF_MAX_SUBMITTED_OFF), 40);
@@ -2701,13 +2725,14 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         0
     );
 
-    // 1) Equal SET_VALUE on a non-atomic/bounced backing returns NOT_SUPPORTED, while
-    //    supported backing writes the value again.
+    // 1) Bounced (`needs_sync`) backings fall back to the bounced-aware `kernel_write`
+    //    path for `SET_VALUE`, while supported coherent backings use host `cmpxchg`.
     os.write_u64(tok_64, 0, 10);
     os.non_atomic_tokens.push(tok_64);
     let mut sv_eq = [0u8; 16];
     sv_eq[8..16].copy_from_slice(&10u64.to_le_bytes());
-    let writes_before = os.write_calls;
+    let log_before = os.write_log.len();
+    let cas_before = os.cmpxchg_log.len();
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2720,14 +2745,48 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             0,
             &mut sv_eq,
         ),
-        status::NOT_SUPPORTED.0
+        status::OK.0
     );
-    assert_eq!(os.write_calls, writes_before);
+    assert_eq!(os.write_log[log_before..], [(tok_64, 0)]);
+    assert_eq!(os.cmpxchg_log.len(), cas_before);
+    assert_eq!(os.read_u64(tok_64, 0), 10);
 
-    // Also check split 32-bit equal SET_VALUE on bounced sem or bounced max backing.
+    // Split 32-bit `SET_VALUE` on bounced `max` backing raises `maxSubmitted` via
+    // `kernel_write` before writing the low word; a subsequent equal/lower write on bounced
+    // `sem` backing updates only the low word via `kernel_write`.
     os.write_u64(tok_x, 0, 10);
     os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
     os.non_atomic_tokens.push(tok_m1);
+    let mut sv_split_hi = [0u8; 16];
+    sv_split_hi[8..16].copy_from_slice(&0x1_0000_0025u64.to_le_bytes());
+    let log_before = os.write_log.len();
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            0xda41,
+            0x00da_0004,
+            0,
+            &mut sv_split_hi,
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        os.write_log[log_before..],
+        [(tok_m1, SEMSURF_MAX_SUBMITTED_OFF), (tok_x, 0)]
+    );
+    assert_eq!(
+        os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        0x1_0000_0025
+    );
+    assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 0x25);
+
+    os.non_atomic_tokens.clear();
+    os.non_atomic_tokens.push(tok_x);
+    let log_before = os.write_log.len();
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2740,12 +2799,23 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             0,
             &mut sv_eq,
         ),
-        status::NOT_SUPPORTED.0
+        status::OK.0
     );
-    assert_eq!(os.write_calls, writes_before);
+    assert_eq!(os.write_log[log_before..], [(tok_x, 0)]);
+    assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 10);
+    assert_eq!(
+        os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        0x1_0000_0025
+    );
     os.non_atomic_tokens.clear();
+    os.write_u64(tok_x, 0, 10);
+    os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
 
-    // Equal SET_VALUE writes once per payload on supported backing.
+    // Equal SET_VALUE writes once per payload on supported coherent backing: one native 8-byte
+    // payload CAS and one split 4-byte low-word CAS (without touching `maxSubmitted`).
+    let writes_before = os.write_calls;
+    let write_log_before = os.write_log.len();
+    let cas_before = os.cmpxchg_log.len();
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -2775,6 +2845,11 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         0
     );
     assert_eq!(os.write_calls, writes_before + 2);
+    assert_eq!(os.write_log.len(), write_log_before);
+    assert_eq!(
+        os.cmpxchg_log[cas_before..],
+        [(tok_64, 0, 8, 10, 10, true), (tok_x, 0, 4, 10, 10, true),]
+    );
 
     // 2) Auto-update REGISTER_WAITER on a non-atomic/bounced backing is rejected upfront
     //    with NOT_SUPPORTED and NOT enqueued.
@@ -10216,8 +10291,12 @@ fn threshold_rescan_keeps_forward_progress_with_a_busy_backing() {
             node.classes.flush_pending_semsurf_thresholds(&mut os);
         }
         assert!(!node.classes.has_pending_semsurf_thresholds());
-        assert_eq!(os.read_u64(busy, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
         for slot in 0..0x4000 / SEMSURF_STRIDE {
+            assert_eq!(
+                os.read_u64(busy, slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
+                u64::MAX,
+                "busy slot {slot} (unbuffered={unbuffered})"
+            );
             assert_eq!(
                 os.read_u64(healthy, slot * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
                 u64::MAX,

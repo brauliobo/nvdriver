@@ -11658,6 +11658,7 @@ pub(in crate::rmapi) mod pr10_tests {
         pub(in crate::rmapi) atomic_unpins: Vec<OsToken>,
         pub(in crate::rmapi) write_calls: usize,
         pub(in crate::rmapi) write_log: Vec<(OsToken, u64)>,
+        pub(in crate::rmapi) cmpxchg_log: Vec<(OsToken, u64, u8, u64, u64, bool)>,
         pub(in crate::rmapi) semsurf_work_wakes: usize,
         pub(in crate::rmapi) release_before_threshold_write: Option<(OsToken, u64, u64)>,
         pub(in crate::rmapi) race_before_cmpxchg_u64: Option<(OsToken, u64, u64)>,
@@ -11980,6 +11981,8 @@ pub(in crate::rmapi) mod pr10_tests {
                 self.write_calls += 1;
                 buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
             }
+            self.cmpxchg_log
+                .push((pages, offset, 8, expected, desired, prev == expected));
             Ok(prev)
         }
         fn kernel_cmpxchg_u32(
@@ -12020,6 +12023,14 @@ pub(in crate::rmapi) mod pr10_tests {
                 self.write_calls += 1;
                 buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
             }
+            self.cmpxchg_log.push((
+                pages,
+                offset,
+                4,
+                u64::from(expected),
+                u64::from(desired),
+                prev == expected,
+            ));
             Ok(prev)
         }
         fn signal_event(&mut self, notif_handle: u64) {
