@@ -30,6 +30,7 @@ pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub const MAX_UVM_GPUS: usize = 16;
 pub const MAX_UVM_SESSIONS: usize = 32;
+const MAX_COMPLETED_RETIRING_SESSIONS: usize = 64;
 pub const MAX_UVM_DEVICES: usize = 64;
 pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
@@ -484,6 +485,8 @@ struct CslContextSlot {
 pub struct UvmInterfaceRegistry {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
     sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
+    completed_retiring_sessions: [Option<u64>; MAX_COMPLETED_RETIRING_SESSIONS],
+    completed_retiring_session_cursor: usize,
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
     address_spaces: [Option<AddressSpaceSlot>; MAX_UVM_ADDRESS_SPACES],
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
@@ -519,6 +522,8 @@ impl UvmInterfaceRegistry {
         Self {
             gpus: [None; MAX_UVM_GPUS],
             sessions: [None; MAX_UVM_SESSIONS],
+            completed_retiring_sessions: [None; MAX_COMPLETED_RETIRING_SESSIONS],
+            completed_retiring_session_cursor: 0,
             devices: [None; MAX_UVM_DEVICES],
             address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
@@ -653,6 +658,19 @@ impl UvmInterfaceRegistry {
 
     pub fn has_session(&self, session: u64) -> bool {
         self.sessions.iter().flatten().any(|s| s.handle == session)
+    }
+
+    pub fn record_completed_retiring_session(&mut self, session: u64) {
+        let cursor = self.completed_retiring_session_cursor;
+        self.completed_retiring_sessions[cursor] = Some(session);
+        self.completed_retiring_session_cursor = (cursor + 1) % MAX_COMPLETED_RETIRING_SESSIONS;
+    }
+
+    pub fn take_completed_retiring_session(&mut self, session: u64) -> bool {
+        self.completed_retiring_sessions
+            .iter_mut()
+            .find(|slot| **slot == Some(session))
+            .is_some_and(|slot| slot.take().is_some())
     }
 
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
@@ -1097,15 +1115,17 @@ impl UvmInterfaceRegistry {
                     .filter(|slot| slot.retiring)
                     .map(|slot| UvmDestroyParent::Device(slot.handle)),
             );
-        parents.find(|parent| {
-            !self.devices.iter().flatten().any(|device| {
-                parent.owns_device(device)
-                    && self
-                        .address_spaces
-                        .iter()
-                        .flatten()
-                        .any(|vas| vas.device_handle == device.handle)
-            })
+        parents.find(|&parent| self.parent_ready_to_destroy(parent))
+    }
+
+    pub fn parent_ready_to_destroy(&self, parent: UvmDestroyParent) -> bool {
+        !self.devices.iter().flatten().any(|device| {
+            parent.owns_device(device)
+                && self
+                    .address_spaces
+                    .iter()
+                    .flatten()
+                    .any(|vas| vas.device_handle == device.handle)
         })
     }
 

@@ -14,7 +14,7 @@
 use crate::kernel_vec::KernelVec;
 #[cfg(not(nv_rs_edu_guest))]
 use core::ffi::c_void;
-use core::{ptr, slice};
+use core::{mem::MaybeUninit, ptr, slice};
 #[cfg(not(nv_rs_edu_guest))]
 use core::sync::atomic::{AtomicBool, Ordering};
 use nv_rs_abi::NvStatus;
@@ -702,13 +702,28 @@ unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u6
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
-    let st = unsafe { destroy_channel_scope(UvmChannelScope::Parent(UvmDestroyParent::Session(session))) };
-    if st == NvStatus::OK {
+    let parent = UvmDestroyParent::Session(session);
+    let scope = UvmChannelScope::Parent(parent);
+    let mut ab_bufs = [MaybeUninit::uninit(); MAX_UVM_ACCESS_BITS_BUFS];
+    let (st, count) = {
         let _guard = unsafe { LockGuard::acquire() };
-        if unsafe { iface_mut() }.has_session(session) {
-            return nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        let iface = unsafe { iface_mut() };
+        if let Err(st) = iface.begin_channel_scope_destroy(scope) {
+            return if iface.take_completed_retiring_session(session) {
+                NvStatus::OK.0
+            } else {
+                st.0
+            };
         }
-    }
+        let st = retire_channel_scope(iface, scope);
+        if iface.parent_ready_to_destroy(parent) {
+            (st, finish_retiring_parent(iface, parent, &mut ab_bufs))
+        } else {
+            (if st == NvStatus::OK { status::BUSY_RETRY } else { st }, 0)
+        }
+    };
+    unsafe { free_retired_access_bits_bufs(&ab_bufs[..count]) };
+    finish_retiring_parents();
     st.0
 }
 
@@ -1095,55 +1110,79 @@ unsafe fn destroy_channel_scope(scope: UvmChannelScope) -> NvStatus {
         if let Err(st) = iface.begin_channel_scope_destroy(scope) {
             return st;
         }
-        let mut first_error = retire_channel_batch(iface, Some(scope));
-        if let UvmChannelScope::AddressSpace(va_space) = scope
-            && iface.next_channel_in_va_space(va_space).is_none()
-        {
-            first_error = finish_address_space_destroy(iface, va_space);
-            finish_retiring_tsgs_and_address_spaces(iface);
-            #[cfg(not(nv_rs_edu_guest))]
-            reclaim_page_directory_backings(iface, false);
-        } else {
-            reclaim_finished_address_spaces(iface);
-        }
-        first_error
+        retire_channel_scope(iface, scope)
     };
     finish_retiring_parents();
     result
 }
 
 #[inline(never)]
+fn retire_channel_scope(iface: &mut UvmInterfaceRegistry, scope: UvmChannelScope) -> NvStatus {
+    let mut first_error = retire_channel_batch(iface, Some(scope));
+    if let UvmChannelScope::AddressSpace(va_space) = scope
+        && iface.next_channel_in_va_space(va_space).is_none()
+    {
+        first_error = finish_address_space_destroy(iface, va_space);
+        finish_retiring_tsgs_and_address_spaces(iface);
+        #[cfg(not(nv_rs_edu_guest))]
+        reclaim_page_directory_backings(iface, false);
+    } else {
+        reclaim_finished_address_spaces(iface);
+    }
+    first_error
+}
+
+#[inline(never)]
 fn finish_retiring_parents() {
     loop {
-        let mut ab_bufs = [core::mem::MaybeUninit::uninit(); MAX_UVM_ACCESS_BITS_BUFS];
+        let mut ab_bufs = [MaybeUninit::uninit(); MAX_UVM_ACCESS_BITS_BUFS];
         let count = unsafe {
             let _guard = LockGuard::acquire();
             let iface = iface_mut();
-            match iface.next_parent_ready_to_destroy() {
-                Some(UvmDestroyParent::Device(device)) => {
-                    while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
-                        teardown_p2p_devices(iface, dev1, dev2);
-                    }
-                    let count = iface.collect_access_bits_bufs_for_device(device, &mut ab_bufs);
-                    iface.device_destroy(device);
-                    count
-                }
-                Some(UvmDestroyParent::Session(session)) => {
-                    while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
-                        teardown_p2p_devices(iface, dev1, dev2);
-                    }
-                    let count = iface.collect_access_bits_bufs_for_session(session, &mut ab_bufs);
-                    iface.session_destroy(session);
-                    count
-                }
-                None => return,
+            let Some(parent) = iface.next_parent_ready_to_destroy() else {
+                return;
+            };
+            let count = finish_retiring_parent(iface, parent, &mut ab_bufs);
+            if let UvmDestroyParent::Session(session) = parent {
+                iface.record_completed_retiring_session(session);
             }
+            count
         };
-        for buffer in &ab_bufs[..count] {
-            let (gpu, handle) = unsafe { buffer.assume_init() };
-            if crate::gsp_bringup::has_session_for(gpu) {
-                let _ = crate::gsp_bringup::access_bits_buf_free(gpu, handle);
+        unsafe { free_retired_access_bits_bufs(&ab_bufs[..count]) };
+    }
+}
+
+#[inline(never)]
+fn finish_retiring_parent(
+    iface: &mut UvmInterfaceRegistry,
+    parent: UvmDestroyParent,
+    ab_bufs: &mut [MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+) -> usize {
+    match parent {
+        UvmDestroyParent::Device(device) => {
+            while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
+                unsafe { teardown_p2p_devices(iface, dev1, dev2) };
             }
+            let count = iface.collect_access_bits_bufs_for_device(device, ab_bufs);
+            iface.device_destroy(device);
+            count
+        }
+        UvmDestroyParent::Session(session) => {
+            while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
+                unsafe { teardown_p2p_devices(iface, dev1, dev2) };
+            }
+            let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);
+            iface.session_destroy(session);
+            count
+        }
+    }
+}
+
+unsafe fn free_retired_access_bits_bufs(ab_bufs: &[MaybeUninit<(u32, u32)>]) {
+    for buffer in ab_bufs {
+        let (gpu, handle) = unsafe { buffer.assume_init() };
+        if crate::gsp_bringup::has_session_for(gpu) {
+            let _ = crate::gsp_bringup::access_bits_buf_free(gpu, handle);
         }
     }
 }

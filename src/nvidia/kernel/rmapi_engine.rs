@@ -16925,6 +16925,16 @@ mod tests {
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(!unsafe { test_iface_registry() }.has_channel(channels[2]));
         assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_none());
+        assert!(!unsafe { test_iface_registry() }.has_session(session));
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session) }, status::OK.0);
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(session) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(0) }, status::INVALID_OBJECT_HANDLE.0);
+
+        let (session, _) = unsafe { test_iface_registry() }.session_create().unwrap();
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session) }, status::OK.0);
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(session) },
             status::INVALID_OBJECT_HANDLE.0
