@@ -3085,8 +3085,10 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
 }
 
-/// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
-/// A quarantined GPU still returns `-EIO` and must keep Bus Master disabled.
+/// Retries releasing retained PCI DMA leases while preserving their backing pages.
+/// Returns the PM admission status. An attached GA10x device whose falcon stop went unconfirmed
+/// returns `-EIO` even after its leases drain and must keep Bus Master disabled. Removal clears
+/// that device's PM refusal, and any remaining detached GA10x DMA is still eligible for cleanup.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
