@@ -16939,6 +16939,74 @@ mod tests {
             unsafe { nv_rs_uvm_iface_session_destroy(session) },
             status::INVALID_OBJECT_HANDLE.0
         );
+
+        // An unacknowledged completion record must survive >= 64 later acknowledged completions.
+        let alloc_3_and_defer = |base_phys: u64| {
+            let (vas_n, _dev_n, sess_n) = fixture.create_vas_with_parents(pde3, pde0);
+            let tsg_n = unsafe { test_iface_registry() }
+                .tsg_allocate(vas_n, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                .unwrap();
+            for i in 0..3u64 {
+                let (mut ch, mut rl, mut id, mut bar0) = (0, 0, 0, 0);
+                let phys = base_phys + i * 0x3000;
+                assert_eq!(
+                    unsafe {
+                        nv_rs_uvm_iface_channel_allocate(
+                            tsg_n,
+                            &params,
+                            phys,
+                            phys + 0x1000,
+                            0x2000,
+                            &mut ch,
+                            &mut rl,
+                            &mut id,
+                            &mut bar0,
+                        )
+                    },
+                    status::OK.0
+                );
+            }
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(sess_n) }, status::BUSY_RETRY.0);
+            unsafe { nv_rs_uvm_reclaim_backings() };
+            sess_n
+        };
+        let session_a = alloc_3_and_defer(0x20000);
+        assert!(!unsafe { test_iface_registry() }.has_session(session_a));
+        for round in 0..64u64 {
+            let session_b = alloc_3_and_defer(0x40000 + round * 0x10000);
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session_b) }, status::OK.0);
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_session_destroy(session_b) },
+                status::INVALID_OBJECT_HANDLE.0
+            );
+        }
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session_a) }, status::OK.0);
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(session_a) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
+
+        // When all 64 completion slots hold unconsumed records, another session stays retiring
+        // rather than discarding an existing completion until one slot is acknowledged.
+        let mut held = [0u64; 64];
+        for (i, slot) in held.iter_mut().enumerate() {
+            let handle = 0x1_0000_0000 + i as u64;
+            assert!(unsafe { test_iface_registry() }.record_completed_retiring_session(handle));
+            *slot = handle;
+        }
+        assert!(!unsafe { test_iface_registry() }.record_completed_retiring_session(0x2_0000_0000));
+        let deferred = alloc_3_and_defer(0x100_0000);
+        assert!(unsafe { test_iface_registry() }.has_session(deferred));
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
+        assert!(!unsafe { test_iface_registry() }.has_session(deferred));
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
+        for &handle in &held[1..] {
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
+        }
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(held[0]) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

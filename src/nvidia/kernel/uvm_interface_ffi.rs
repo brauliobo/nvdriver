@@ -709,11 +709,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         let _guard = unsafe { LockGuard::acquire() };
         let iface = unsafe { iface_mut() };
         if let Err(st) = iface.begin_channel_scope_destroy(scope) {
-            return if iface.take_completed_retiring_session(session) {
-                NvStatus::OK.0
-            } else {
-                st.0
-            };
+            let acked = iface.take_completed_retiring_session(session);
+            drop(_guard);
+            if acked {
+                finish_retiring_parents();
+                return NvStatus::OK.0;
+            }
+            return st.0;
         }
         let st = retire_channel_scope(iface, scope);
         if iface.parent_ready_to_destroy(parent) {
@@ -1144,7 +1146,8 @@ fn finish_retiring_parents() {
             };
             let count = finish_retiring_parent(iface, parent, &mut ab_bufs);
             if let UvmDestroyParent::Session(session) = parent {
-                iface.record_completed_retiring_session(session);
+                let recorded = iface.record_completed_retiring_session(session);
+                debug_assert!(recorded);
             }
             count
         };
