@@ -408,13 +408,24 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn reclaim_retired_engine_backings() {
-    unsafe { reclaim_engine_backings(iface_mut(), false) };
+    let iface = unsafe { iface_mut() };
+    reclaim_engine_backings(iface, false);
+    if finish_retiring_address_spaces(iface) {
+        reclaim_page_directory_backings(iface);
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn reclaim_backings(iface: &mut UvmInterfaceRegistry) {
     reclaim_engine_backings(iface, true);
+    finish_retiring_address_spaces(iface);
+    reclaim_page_directory_backings(iface);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry) {
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
         {
             let _node_guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
@@ -649,9 +660,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
             while let Some(ch) = iface.next_channel_in_session(session) {
                 let st = destroy_channel_hw(iface, ch);
                 if st != NvStatus::OK.0 {
+                    reclaim_finished_address_spaces(iface);
                     return st;
                 }
             }
+            reclaim_finished_address_spaces(iface);
             let vas_scratch = &mut *ptr::addr_of_mut!(UVM_VAS_SCRATCH);
             let vas_n = iface.collect_vas_for_session(session, vas_scratch);
             for &(gpu_id, vas_h, old_pde3) in &vas_scratch[..vas_n] {
@@ -710,9 +723,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
             let iface = iface_mut();
             while let Some(ch) = iface.next_channel_in_device(device) {
                 if destroy_channel_hw(iface, ch) != NvStatus::OK.0 {
+                    reclaim_finished_address_spaces(iface);
                     return;
                 }
             }
+            reclaim_finished_address_spaces(iface);
             let vas_scratch = &mut *ptr::addr_of_mut!(UVM_VAS_SCRATCH);
             let vas_n = iface.collect_vas_for_device(device, vas_scratch);
             for &(gpu_id, vas_h, old_pde3) in &vas_scratch[..vas_n] {
@@ -1085,39 +1100,60 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
     }
 }
 
-/// Removes the VA-space registry entry before returning any migration-retirement error.
+#[inline(never)]
+fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64) -> NvStatus {
+    let st = match iface.vas_hw_recovery(va_space) {
+        Some((gpu_id, old_pde3)) if gpu_id != 0 => unsafe {
+            crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(gpu_id, va_space, old_pde3)
+        },
+        _ => NvStatus::OK,
+    };
+    let destroy_st = iface.address_space_destroy(va_space);
+    if st != NvStatus::OK { st } else { destroy_st }
+}
+
+fn finish_retiring_address_spaces(iface: &mut UvmInterfaceRegistry) -> bool {
+    let mut finished = false;
+    while let Some(va_space) = iface.next_address_space_ready_to_destroy() {
+        let _ = finish_address_space_destroy(iface, va_space);
+        finished = true;
+    }
+    finished
+}
+
+#[inline(never)]
+fn reclaim_finished_address_spaces(iface: &mut UvmInterfaceRegistry) {
+    if finish_retiring_address_spaces(iface) {
+        #[cfg(not(nv_rs_edu_guest))]
+        reclaim_backings(iface);
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let vas_hw = iface.vas_hw_recovery(va_space);
-        while let Some(ch) = iface.next_channel_in_va_space(va_space) {
-            let st = destroy_channel_hw(iface, ch);
-            if st != NvStatus::OK.0 {
-                return st;
+        let begin_st = iface.begin_address_space_destroy(va_space);
+        if begin_st != NvStatus::OK {
+            return begin_st.0;
+        }
+        let mut first_error = NvStatus::OK.0;
+        let mut cursor = 0;
+        while let Some(channel) = iface.next_channel_in_va_space_from(va_space, &mut cursor) {
+            let st = destroy_channel_hw(iface, channel);
+            if first_error == NvStatus::OK.0 {
+                first_error = st;
             }
         }
-        let mut retire_st = nv_rs_core::rmapi::status::OK;
-        if let Some((gpu_id, old_pde3)) = vas_hw {
-            if gpu_id != 0 {
-                retire_st = crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(
-                    gpu_id, va_space, old_pde3,
-                );
-            }
+        if first_error != NvStatus::OK.0 {
+            return first_error;
         }
-        // `uvm_hw_retire_abandoned_pd_migrations` has already transferred ownership of any
-        // matching migration records to `LiveEngine` (`abandoned = true`) so subsequent confirmed
-        // invalidations or `deactivate()` will retry them even though `nvUvmInterfaceAddressSpaceDestroy`
-        // is `void`. Always destroy the registry entry to avoid leaking one of the 64 VA-space slots.
-        let destroy_st = iface.address_space_destroy(va_space).0;
+        let st = finish_address_space_destroy(iface, va_space);
         #[cfg(not(nv_rs_edu_guest))]
         reclaim_backings(iface);
-        if retire_st != nv_rs_core::rmapi::status::OK {
-            return retire_st.0;
-        }
-        destroy_st
+        st.0
     }
 }
 
@@ -1414,7 +1450,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_destroy(tsg: u64) -> u32 {
                 return st;
             }
         }
-        iface.tsg_destroy(tsg).0
+        let st = iface.tsg_destroy(tsg);
+        reclaim_finished_address_spaces(iface);
+        st.0
     }
 }
 
@@ -1539,6 +1577,7 @@ unsafe fn retire_channel_gpfifo_mapping(iface: &mut UvmInterfaceRegistry, channe
 
 #[inline(never)]
 unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u32 {
+    iface.mark_channel_retiring(channel);
     unsafe {
         if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = iface.channel_hw_info(channel) {
             let lifetime = iface.channel_hw_lifetime(channel);
@@ -1552,7 +1591,7 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
                 return st.0;
             }
             let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-            let n = iface.collect_runlist_channels_excluding(gpu_id, lifetime, runlist, channel, scratch);
+            let n = iface.collect_runlist_channels(gpu_id, lifetime, runlist, scratch);
             let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, lifetime, runlist, &scratch[..n]);
             if st != NvStatus::OK {
                 return st.0;
@@ -1581,7 +1620,12 @@ unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> 
 pub unsafe extern "C" fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        destroy_channel_hw(iface_mut(), channel)
+        let iface = iface_mut();
+        let st = destroy_channel_hw(iface, channel);
+        if st == NvStatus::OK.0 {
+            reclaim_finished_address_spaces(iface);
+        }
+        st
     }
 }
 

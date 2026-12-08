@@ -9,6 +9,7 @@ use super::va_space::GpuProperties;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::gv11b_gr::{GV11B_GPC_COUNT, GV11B_TPC_PER_GPC};
 use crate::gpu::multi_gpu::PeerLink;
+use crate::rmapi::status;
 use crate::uvm::interface_abi::{
     arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
@@ -229,6 +230,7 @@ struct AddressSpaceSlot {
     va_base: u64,
     va_size: u64,
     ats_enabled: bool,
+    retiring: bool,
     page_dir: Option<UvmPageDirectoryRoot>,
     page_dir_entries: u32,
     page_dir_pasid: u32,
@@ -299,6 +301,7 @@ struct ChannelSlot {
     hw_runlist: u32,
     hw_tsg_id: u16,
     hw_chid: u16,
+    hw_retiring: bool,
     hw_inst_phys: u64,
     hw_userd_phys: u64,
     hw_lifetime: u64,
@@ -911,6 +914,7 @@ impl UvmInterfaceRegistry {
                     va_base,
                     va_size,
                     ats_enabled: enable_ats,
+                    retiring: false,
                     page_dir: None,
                     page_dir_entries: 0,
                     page_dir_pasid: 0,
@@ -948,6 +952,27 @@ impl UvmInterfaceRegistry {
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    pub fn begin_address_space_destroy(&mut self, va_space: u64) -> NvStatus {
+        let Some(slot) = self
+            .address_spaces
+            .iter_mut()
+            .flatten()
+            .find(|vas| vas.handle == va_space)
+        else {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        };
+        slot.retiring = true;
+        NvStatus::OK
+    }
+
+    pub fn next_address_space_ready_to_destroy(&self) -> Option<u64> {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .find(|vas| vas.retiring && self.next_channel_in_va_space(vas.handle).is_none())
+            .map(|vas| vas.handle)
     }
 
     /// `nvUvmInterfaceAddressSpaceDestroy` (`nv_uvm_interface.c:322-331`).
@@ -1119,14 +1144,7 @@ impl UvmInterfaceRegistry {
         va_space: u64,
         params: UvmGpuTsgAllocParams,
     ) -> Result<u64, NvStatus> {
-        if !self
-            .address_spaces
-            .iter()
-            .flatten()
-            .any(|s| s.handle == va_space)
-        {
-            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
+        self.active_address_space_slot(va_space)?;
         let handle = self.alloc_handle();
         for slot in self.tsgs.iter_mut() {
             if slot.is_none() {
@@ -1163,9 +1181,8 @@ impl UvmInterfaceRegistry {
         params: UvmGpuChannelAllocParams,
     ) -> Result<u64, NvStatus> {
         params.validate_gpfifo_entries()?;
-        if !self.tsgs.iter().flatten().any(|t| t.handle == tsg) {
-            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
+        let (_, tsg_slot) = self.tsg_slot(tsg).ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        self.active_address_space_slot(tsg_slot.va_space_handle)?;
         let handle = self.alloc_handle();
         for slot in self.channels.iter_mut() {
             if slot.is_none() {
@@ -1177,6 +1194,7 @@ impl UvmInterfaceRegistry {
                     hw_runlist: 0,
                     hw_tsg_id: 0,
                     hw_chid: 0,
+                    hw_retiring: false,
                     hw_inst_phys: 0,
                     hw_userd_phys: 0,
                     hw_lifetime: 0,
@@ -1392,9 +1410,7 @@ impl UvmInterfaceRegistry {
         if length == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let vas = self
-            .address_space_slot(va_space)
-            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let vas = self.active_address_space_slot(va_space)?;
         let align = alloc_info.alignment.max(0x1000);
         if !align.is_power_of_two() {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1863,14 +1879,7 @@ impl UvmInterfaceRegistry {
         if user_client == 0 || user_channel == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if !self
-            .address_spaces
-            .iter()
-            .flatten()
-            .any(|s| s.handle == va_space)
-        {
-            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
+        self.active_address_space_slot(va_space)?;
         let handle = self.alloc_handle();
         for slot in self.retained_channels.iter_mut() {
             if slot.is_none() {
@@ -2072,6 +2081,16 @@ impl UvmInterfaceRegistry {
             .find(|s| s.handle == va_space)
     }
 
+    fn active_address_space_slot(&self, va_space: u64) -> Result<&AddressSpaceSlot, NvStatus> {
+        let vas = self
+            .address_space_slot(va_space)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if vas.retiring {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(vas)
+    }
+
     pub fn vas_hw_lifetime(&self, va_space: u64) -> u64 {
         self.address_space_slot(va_space)
             .map_or(0, |vas| vas.hw_engine_lifetime)
@@ -2149,14 +2168,18 @@ impl UvmInterfaceRegistry {
         }
     }
 
-    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
-    /// for a TSG handle.
-    pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
-        let (idx, t) = self
-            .tsgs
+    fn tsg_slot(&self, tsg: u64) -> Option<(usize, &TsgSlot)> {
+        self.tsgs
             .iter()
             .enumerate()
-            .find_map(|(i, s)| s.filter(|x| x.handle == tsg).map(|x| (i, x)))?;
+            .find_map(|(i, slot)| slot.as_ref().filter(|t| t.handle == tsg).map(|t| (i, t)))
+    }
+
+    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
+    /// for an allocating TSG.
+    pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
+        let (idx, t) = self.tsg_slot(tsg)?;
+        self.active_address_space_slot(t.va_space_handle).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
         // GV100: CE2..CE8 -> runlists 6..=12; CE0/1 -> runlist 0.
         let runlist = if t.engine_index >= 2 && t.engine_index <= 8 {
@@ -2226,6 +2249,17 @@ impl UvmInterfaceRegistry {
             c.hw_gpfifo_pde0 = pde0;
             c.hw_gpfifo_va = va_base;
             c.hw_gpfifo_bytes = bytes;
+        }
+    }
+
+    pub fn mark_channel_retiring(&mut self, channel: u64) {
+        if let Some(c) = self
+            .channels
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == channel)
+        {
+            c.hw_retiring = true;
         }
     }
 
@@ -2312,13 +2346,23 @@ impl UvmInterfaceRegistry {
             .map(|c| c.handle)
     }
 
-    /// Returns the next channel handle belonging to any TSG under `va_space`.
     pub fn next_channel_in_va_space(&self, va_space: u64) -> Option<u64> {
-        self.tsgs
-            .iter()
-            .flatten()
-            .filter(|t| t.va_space_handle == va_space)
-            .find_map(|t| self.next_channel_in_tsg(t.handle))
+        self.next_channel_in_va_space_from(va_space, &mut 0)
+    }
+
+    pub fn next_channel_in_va_space_from(&self, va_space: u64, cursor: &mut usize) -> Option<u64> {
+        let (index, channel) =
+            self.channels
+                .iter()
+                .enumerate()
+                .skip(*cursor)
+                .find_map(|(index, slot)| {
+                    let channel = slot.as_ref()?;
+                    let (_, tsg) = self.tsg_slot(channel.tsg_handle)?;
+                    (tsg.va_space_handle == va_space).then_some((index, channel))
+                })?;
+        *cursor = index + 1;
+        Some(channel.handle)
     }
 
     /// Returns the next channel handle belonging to any VA space under `device`.
@@ -2339,7 +2383,7 @@ impl UvmInterfaceRegistry {
             .find_map(|d| self.next_channel_in_device(d.handle))
     }
 
-    /// Collects all hardware-bound channels on `(gpu_id, lifetime, runlist)` into `out`.
+    /// Collects all non-retiring hardware-bound channels on `(gpu_id, lifetime, runlist)` into `out`.
     pub fn collect_runlist_channels(
         &self,
         gpu_id: u32,
@@ -2350,7 +2394,7 @@ impl UvmInterfaceRegistry {
         self.collect_runlist_channels_excluding(gpu_id, lifetime, runlist, 0, out)
     }
 
-    /// Collects all hardware-bound channels on `(gpu_id, lifetime, runlist)` except `exclude_channel`
+    /// Collects all non-retiring hardware-bound channels on `(gpu_id, lifetime, runlist)` except `exclude_channel`
     /// (`0` excludes none), allowing hardware runlist removal before the channel's registry
     /// entry is dropped.
     pub fn collect_runlist_channels_excluding(
@@ -2364,6 +2408,7 @@ impl UvmInterfaceRegistry {
         let mut n = 0usize;
         for c in self.channels.iter().flatten() {
             if c.handle != exclude_channel
+                && !c.hw_retiring
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_lifetime == lifetime
@@ -3869,6 +3914,15 @@ mod tests {
         let n_excl = reg.collect_runlist_channels_excluding(1, 0, 2, ch1, &mut scratch);
         assert_eq!(n_excl, 1);
         assert_eq!(scratch[0].1, chid2);
+        assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
+
+        reg.mark_channel_retiring(ch1);
+        assert_eq!(reg.collect_runlist_channels(1, 0, 2, &mut scratch), 1);
+        assert_eq!(scratch[0].1, chid2);
+        assert_eq!(
+            reg.collect_runlist_channels_excluding(1, 0, 2, ch2, &mut scratch),
+            0
+        );
         assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
 
         // P2P objects: two in sess1 on (dev1a, dev1b) plus one surviving object in sess2.

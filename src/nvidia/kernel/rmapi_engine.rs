@@ -16610,7 +16610,8 @@ mod tests {
     fn uvm_channel_ffi_rejects_unavailable_map_and_failed_runlist_submission() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_filter_live_channels,
-            nv_rs_uvm_iface_tsg_destroy, test_iface_registry,
+            nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_tsg_destroy,
+            test_iface_registry, TEST_FREED_BRIDGE_PAGES,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
@@ -16634,16 +16635,15 @@ mod tests {
                 .unwrap()
         };
         let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
-        let allocate = || {
+        let allocate = |userd, gpfifo| {
             let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, 0);
             let st = unsafe {
                 nv_rs_uvm_iface_channel_allocate(
-                    tsg, &params, 0x4000, 0x8000, 0x2000,
+                    tsg, &params, userd, gpfifo, 0x2000,
                     &mut channel, &mut runlist, &mut chid, &mut bar0,
                 )
             };
-            assert_eq!((st, runlist, chid, bar0), (status::INVALID_STATE.0, 0, 0, 0));
-            channel
+            (st, channel, runlist, chid, bar0)
         };
         let assert_live = |channel, expected| {
             let mut live = u8::MAX;
@@ -16655,23 +16655,156 @@ mod tests {
         };
 
         unsafe { (*fixture.pool).engines[0].active = false };
-        assert_eq!(allocate(), 0);
+        assert_eq!(allocate(0x4000, 0x8000), (status::INVALID_STATE.0, 0, 0, 0, 0));
         assert_live(tsg + 1, 0);
 
         unsafe { (*fixture.pool).engines[0].active = true };
         mock.with(|m| m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * 64));
-        assert_eq!(allocate(), 0);
+        assert_eq!(allocate(0x4000, 0x8000), (status::INVALID_STATE.0, 0, 0, 0, 0));
         assert_live(tsg + 2, 0);
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
-        let pending = allocate();
+        let (st, pending, runlist, chid, bar0) = allocate(0x4000, 0x8000);
+        assert_eq!((st, runlist, chid, bar0), (status::INVALID_STATE.0, 0, 0, 0));
         assert_ne!(pending, 0);
         assert_live(pending, 1);
+        let gpu = UvmFfiFixture::GPU_ID;
+        let lifetime = unsafe { test_iface_registry() }.vas_hw_lifetime(vas);
+        assert_eq!(unsafe { test_iface_registry() }.channel_hw_info(pending), Some((gpu, 0, 32, 64)));
         assert!(unsafe { test_iface_registry() }.channel_gpfifo_mapping(pending).is_some());
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_retain_channel_pages(pending, 0x4000, 0x1000, 0x8000, 0x2000) },
+            status::OK.0,
+        );
+        let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
+        assert!(take_freed().is_empty());
+
+        mock.with(|m| m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * 65));
+        let (st, partial_bind, runlist, chid, bar0) = allocate(0x5000, 0xa000);
+        assert_eq!((st, runlist, chid, bar0), (status::INVALID_STATE.0, 0, 0, 0));
+        assert_live(partial_bind, 1);
+        assert_eq!(unsafe { test_iface_registry() }.channel_hw_info(partial_bind), Some((gpu, 0, 32, 65)));
 
         mock.with(|m| m.fail_runlist_write = None);
+        let (st, survivor, runlist, chid, bar0) = allocate(0x6000, 0xc000);
+        assert_eq!((st, runlist, chid, bar0), (status::OK.0, 0, 66, 0x1000_0000));
+        assert_live(survivor, 1);
+        let mut runlist = [(0, 0, 0, 0); 3];
+        let mut insts = [0; 3];
+        let iface = unsafe { test_iface_registry() };
+        assert_eq!(iface.collect_vas_channel_insts(vas, &mut insts), 3);
+        assert_eq!(iface.collect_runlist_channels(gpu, lifetime, 0, &mut runlist), 1);
+        assert_eq!(runlist[0], (32, 66, insts[2], 0x6000));
+        assert_eq!(mock.with(|m| m.runlist_writes.last().copied()), Some((RUNLIST_SUBMIT_REG, 2)));
+        assert!(take_freed().is_empty());
+
         assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
         assert_live(pending, 0);
+        assert_live(partial_bind, 0);
+        assert_live(survivor, 0);
+        assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_va_space_finishes_teardown_when_the_last_channel_retires() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_channel_destroy,
+            nv_rs_uvm_iface_set_page_directory, reclaim_retired_engine_backings, test_iface_registry,
+            test_system_root_backings,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        const GPU: u32 = UvmFfiFixture::GPU_ID;
+        for retire_engine in [false, true] {
+            let mock = MockPraminGuard::install();
+            let fixture = UvmFfiFixture::new();
+            let (pde3, pde0) = unsafe {
+                let engine = &mut (*fixture.pool).engines[0];
+                engine.active = true;
+                engine.gpu_id = GPU;
+                engine.pci = mock.pci();
+                engine.arch_mode = EngineArchMode::VoltaGv100;
+                engine.vram_floor = 0x1000_0000;
+                engine.vram_cursor = 0x1200_0000;
+                engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+                crate::rmapi_node::uvm_hw_create_vas(GPU).map(|(pde3, pde0, _)| (pde3, pde0)).unwrap()
+            };
+            let vas = fixture.create_vas(pde3, pde0);
+            let tsg_params = UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 };
+            let tsg = unsafe { test_iface_registry() }.tsg_allocate(vas, tsg_params).unwrap();
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+            let allocate = |userd, gpfifo| {
+                let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+                assert_eq!(
+                    unsafe {
+                        nv_rs_uvm_iface_channel_allocate(
+                            tsg, &params, userd, gpfifo, 0x2000, &mut channel, &mut runlist, &mut chid, &mut bar0,
+                        )
+                    },
+                    status::OK.0,
+                );
+                channel
+            };
+            let pending = allocate(0x4000, 0x8000);
+            let sibling = allocate(0x5000, 0xa000);
+            let mut dma = 0;
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_set_page_directory(vas, 0x1000_0000, 4, false, 0, &mut dma) },
+                status::OK.0,
+            );
+            assert_eq!(test_system_root_backings(), 1);
+            unsafe {
+                let engine = &mut (*fixture.pool).engines[0];
+                assert!(engine.unresolved_pd_migrations.reserve_one());
+                engine.record_unresolved_pd_migration(UnresolvedPdMigration {
+                    va_space: vas,
+                    old: system_root(dma),
+                    new: video_root(pde3),
+                    copy_pde3_src: None,
+                    recovery_pde3: pde3,
+                    restore_new_pde3: None,
+                    abandoned: false,
+                });
+            }
+            let expected = mock.with(|m| {
+                if retire_engine {
+                    m.mmu_ctrl_post_trigger_val = Some(0x1_0000);
+                    status::TIMEOUT
+                } else {
+                    m.fail_tlb_remaining = 1;
+                    status::INVALID_STATE
+                }
+            });
+            assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(vas) }, expected.0);
+            let iface = unsafe { test_iface_registry() };
+            assert!(iface.vas_hw_roots(vas).is_some());
+            assert_eq!(iface.has_channel(sibling), retire_engine);
+            assert!(iface.channel_hw_info(sibling).is_none());
+            assert!(iface.has_channel(pending));
+            assert!(iface.channel_hw_info(pending).is_none());
+            assert!(iface.channel_gpfifo_mapping(pending).is_some());
+            assert_eq!(iface.tsg_allocate(vas, tsg_params), Err(status::INVALID_STATE));
+            assert_eq!(iface.channel_allocate(tsg, params), Err(status::INVALID_STATE));
+            assert_eq!(test_system_root_backings(), 1);
+            assert!(!unsafe { &(*fixture.pool).engines[0] }.unresolved_pd_migrations.as_slice()[0].abandoned);
+
+            if retire_engine {
+                mock.with(|m| m.mmu_ctrl_val = 0x1_8000);
+                unsafe {
+                    assert!((*fixture.pool).deactivate_gpu(GPU));
+                    reclaim_retired_engine_backings();
+                }
+            } else {
+                assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(pending) }, status::OK.0);
+            }
+            let iface = unsafe { test_iface_registry() };
+            assert!(!iface.has_channel(pending));
+            assert!(!iface.has_channel(sibling));
+            assert!(iface.vas_hw_roots(vas).is_none());
+            assert!(unsafe { &(*fixture.pool).engines[0] }.unresolved_pd_migrations.is_empty());
+            assert_eq!(test_system_root_backings(), 0);
+        }
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
