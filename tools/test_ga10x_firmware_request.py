@@ -1012,20 +1012,29 @@ def make_harness(source: str, image: str, core: str, pci: str, ga10x: str) -> st
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", nargs="?", type=Path, help="src/nvidia/kernel/ga10x_gsp.rs")
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="[src/nvidia/kernel/ga10x_gsp.rs] src/nvidia/src/gpu/gsp_image.rs",
+    )
     parser.add_argument("--source", dest="source_option", type=Path, help="ga10x_gsp.rs in the source tree to test")
-    parser.add_argument("image", type=Path, help="src/nvidia/src/gpu/gsp_image.rs")
     parser.add_argument("--core", type=Path, help="src/nvidia/src/gpu/ga10x_gsp.rs (defaults beside image)")
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--emit-only", type=Path)
-    args = parser.parse_args()
-    source = args.source_option or args.source
-    if source is None or (args.source_option is not None and args.source is not None):
-        parser.error("specify the kernel source once, as a positional argument or with --source")
+    args = parser.parse_intermixed_args()
+    if args.source_option is not None:
+        if len(args.paths) != 1:
+            parser.error("specify the image path and specify the kernel source once, as a positional argument or with --source")
+        source, image = args.source_option, args.paths[0]
+    elif len(args.paths) == 2:
+        source, image = args.paths
+    else:
+        parser.error("specify both kernel source and image paths (or pass --source with the image path)")
     try:
-        core = args.core or args.image.with_name("ga10x_gsp.rs")
+        core = args.core or image.with_name("ga10x_gsp.rs")
         harness = make_harness(
-            source.read_text(), args.image.read_text(), core.read_text(),
+            source.read_text(), image.read_text(), core.read_text(),
             source.with_name("pci.rs").read_text(), source.with_name("ga10x.rs").read_text(),
         )
         if args.emit_only:
@@ -1064,6 +1073,23 @@ class SourceTreeTest(unittest.TestCase):
                 check=True, capture_output=True, timeout=10,
             )
             self.assertIn(signature + "/* selected fixture */", harness.read_text())
+
+            harness_intermixed = selected / "harness-intermixed.rs"
+            subprocess.run(
+                [sys.executable, __file__, str(selected / "ga10x_gsp.rs"),
+                 "--core", str(image.with_name("ga10x_gsp.rs")),
+                 str(image), "--emit-only", str(harness_intermixed)],
+                check=True, capture_output=True, timeout=10,
+            )
+            self.assertIn(signature + "/* selected fixture */", harness_intermixed.read_text())
+
+            dup = subprocess.run(
+                [sys.executable, __file__, str(selected / "ga10x_gsp.rs"),
+                 "--source", str(selected / "ga10x_gsp.rs"), str(image),
+                 "--emit-only", str(harness_intermixed)],
+                check=False, capture_output=True, timeout=10,
+            )
+            self.assertNotEqual(dup.returncode, 0)
 
 
 if __name__ == "__main__":

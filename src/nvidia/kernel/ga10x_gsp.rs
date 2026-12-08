@@ -4632,7 +4632,7 @@ impl Ga10xGsp {
             nvdm_type,
             size,
             || {
-                if now_ns() > end {
+                if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) || now_ns() > end {
                     false
                 } else {
                     sleep_us(10);
@@ -4659,7 +4659,13 @@ impl Ga10xGsp {
                 );
             }
             return Err(match e {
-                msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
+                msgq_gmc::QueueError::BusyRetry => {
+                    if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+                        EIO
+                    } else {
+                        ETIMEDOUT
+                    }
+                }
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
                 msgq_gmc::QueueError::Register(rc) => rc,
@@ -5678,13 +5684,26 @@ mod tests {
         test_revoke_pci_for_suspend(pci);
         assert_eq!(gsp.rpc_gmc(function::UNLOADING_GUEST_DRIVER, &mut [], 0), Err((EIO, false)));
         test_clear_pci_suspend_revoked(pci);
-        let refused_head = test_with_pci_registers(pci, [(cmd_tail, 0)], None, || {
+        let msg_count = gsp.mq.tx.msg_count;
+        test_with_pci_registers(pci, [(cmd_tail, 0)], None, || {
+            assert_eq!(gsp.mq.tx_submit(&mut regs, msg_count), Ok(()));
+        });
+        let full_revoked_head = test_with_pci_registers(pci, [(cmd_tail, 0)], Some(cmd_tail), || {
+            assert_eq!(gsp.rpc_gmc(function::UNLOADING_GUEST_DRIVER, &mut [], 0), Err((EIO, false)));
+            test_clear_pci_suspend_revoked(pci);
+        });
+        assert_eq!(full_revoked_head, None);
+        let refused_head = test_with_pci_registers(pci, [(cmd_tail, msg_count)], None, || {
             test_revoke_at_queue_store();
             assert_eq!(gsp.rpc_gmc(function::UNLOADING_GUEST_DRIVER, &mut [], 0), Err((EIO, false)));
             assert_eq!(gsp.mq.tx_pending(&mut regs), 0);
             test_clear_pci_suspend_revoked(pci);
         });
         assert_eq!(refused_head, None);
+        let cmd_magic = test_with_pci_registers(pci, [(cmd_tail, msg_count)], None, || {
+            assert_eq!(gsp.mq.tx_free_space(&mut regs), msg_count);
+        });
+        assert_eq!(cmd_magic, None);
         let cmd_magic = gsp.shm.rd32(&gsp.dma, cmd + u64::from(gsp.mq.tx.entry_off));
         assert_eq!(cmd_magic, MCTP_MAGIC);
 
