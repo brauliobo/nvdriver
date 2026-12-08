@@ -229,6 +229,7 @@ struct ThresholdWriteFault<'a> {
     fail_token: OsToken,
     offsets: WriteOffsets,
     fail_status: NvStatus,
+    cmpxchg_u32_status: Option<NvStatus>,
 }
 
 impl ThresholdWriteFault<'_> {
@@ -288,7 +289,7 @@ impl OsMemory for ThresholdWriteFault<'_> {
     ) -> Result<u32, NvStatus> {
         if self.fails_at(pages, offset) {
             self.inner.cas_attempts += 1;
-            return Err(self.fail_status);
+            return Err(self.cmpxchg_u32_status.unwrap_or(self.fail_status));
         }
         self.inner
             .kernel_cmpxchg_u32(gpu, pages, offset, expected, desired)
@@ -2867,6 +2868,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         fail_token: tok_x,
         offsets: WriteOffsets::Exact(0),
         fail_status: status::BUSY_RETRY,
+        cmpxchg_u32_status: None,
     };
     let mut set_split = |node: &mut Node, os: &mut ThresholdWriteFault<'_>| {
         ctrl_with_flags(
@@ -2881,14 +2883,20 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
             &mut sv_retry,
         )
     };
+    let log_before = fault_os.inner.write_log.len();
     assert_eq!(set_split(&mut node, &mut fault_os), status::BUSY_RETRY.0);
-    assert_eq!(
-        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
-        Ok(10)
-    );
     assert_eq!(
         fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
         10
+    );
+    let max_write = (tok_m1, SEMSURF_MAX_SUBMITTED_OFF);
+    assert_eq!(
+        fault_os.inner.write_log[log_before..],
+        [max_write, max_write]
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
+        Ok(10)
     );
 
     fault_os.fail_status = status::OK;
@@ -2904,8 +2912,9 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         .inner
         .write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
 
-    fault_os.fail_status = status::NOT_SUPPORTED;
-    assert_eq!(set_split(&mut node, &mut fault_os), status::NOT_SUPPORTED.0);
+    fault_os.fail_status = status::BUSY_RETRY;
+    fault_os.cmpxchg_u32_status = Some(status::NOT_SUPPORTED);
+    assert_eq!(set_split(&mut node, &mut fault_os), status::BUSY_RETRY.0);
     assert_eq!(
         node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
         Ok(10)
@@ -4857,7 +4866,7 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
         );
     }
 
-    // 4) Slot 3: if deferred rollback later hits a permanent error (`NOT_SUPPORTED`), it
+    // 4) Slot 3: if deferred rollback later hits a permanent error (`INVALID_ARGUMENT`), it
     //    promotes `PendingRollback` -> permanent `Poisoned` (`INVALID_STATE`).
     {
         let mut br = BusyRollbackOs {
@@ -4870,12 +4879,17 @@ fn sem_surf_round6_pending_rollback_recovery_on_busy_retry() {
             Err(status::BUSY_RETRY)
         );
     }
-    os.non_atomic_tokens.push(tok_max);
+    let mut fault = ThresholdWriteFault {
+        inner: &mut os,
+        fail_token: tok_max,
+        offsets: WriteOffsets::Exact(3 * SEMSURF_STRIDE + SEMSURF_MAX_SUBMITTED_OFF),
+        fail_status: status::INVALID_ARGUMENT,
+        cmpxchg_u32_status: None,
+    };
     assert_eq!(
-        node.classes.read_semsurf_value(&rec, 3, &mut os),
+        node.classes.read_semsurf_value(&rec, 3, &mut fault),
         Err(status::INVALID_STATE)
     );
-    os.non_atomic_tokens.clear();
     assert_eq!(
         node.classes.peek_semsurf_value(&rec, 3, &os),
         Err(status::INVALID_STATE)
@@ -6582,8 +6596,8 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
         0x1_0000_0077
     );
 
-    // 5) If both payload write AND rollback CAS fail permanently (e.g. `NOT_SUPPORTED`),
-    //    `write_semsurf_value` must poison the slot so subsequent reads fail closed.
+    // 5) A permanent rollback error (`INVALID_ARGUMENT`) poisons the slot
+    //    so subsequent reads fail closed.
     let slot3_off = 3 * SEMSURF_STRIDE;
     os.write_u64(tok_sem, slot3_off, 10);
     os.write_u64(tok_max, slot3_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
@@ -6594,7 +6608,7 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
             fail_write_tok: Some((tok_sem, status::NO_MEMORY)),
             observe_max_on_fail: Some((tok_max, slot3_off + SEMSURF_MAX_SUBMITTED_OFF)),
             observed_max_at_fail: None,
-            cmpxchg_u64_override: Some(status::NOT_SUPPORTED),
+            cmpxchg_u64_override: Some(status::INVALID_ARGUMENT),
             u64_reads: 0,
             u32_reads: 0,
             ops: Vec::new(),
@@ -6624,6 +6638,44 @@ fn sem_surf_round8_typed_status_reads_and_mapper_signal_no_memory_retry() {
     assert_eq!(
         node.classes.read_semsurf_value(&rec_split, 3, &mut os),
         Err(status::INVALID_STATE)
+    );
+
+    let slot = 5;
+    let sem_off = slot * SEMSURF_STRIDE;
+    let max_off = sem_off + SEMSURF_MAX_SUBMITTED_OFF;
+    let desired = 0x1_0000_00bb;
+    os.write_u64(tok_sem, sem_off, 10);
+    os.write_u64(tok_max, max_off, 10);
+    os.non_atomic_tokens.push(tok_max);
+    let log_before = os.write_log.len();
+    let cas_before = os.cas_attempts;
+    let mut fault = ThresholdWriteFault {
+        inner: &mut os,
+        fail_token: tok_sem,
+        offsets: WriteOffsets::Exact(sem_off),
+        fail_status: status::BUSY_RETRY,
+        cmpxchg_u32_status: None,
+    };
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec_split, slot, desired, &mut fault),
+        Err(status::BUSY_RETRY)
+    );
+    assert_eq!(os.cas_attempts, cas_before + 1);
+    assert_eq!(os.read_u64(tok_max, max_off), 10);
+    assert_eq!(os.write_log[log_before..], [(tok_max, max_off); 2]);
+    assert_eq!(
+        node.classes.peek_semsurf_value(&rec_split, slot, &os),
+        Ok(10)
+    );
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec_split, slot, desired, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec_split, slot, &mut os),
+        Ok(desired)
     );
 }
 
@@ -8253,6 +8305,7 @@ fn round18_resumed_rescan_preserves_pending_threshold_for_earlier_skipped_slots(
                 fail_token: tok_sem,
                 offsets: WriteOffsets::Exact(SEMSURF_MONITORED_FENCE_OFF),
                 fail_status: status::BUSY_RETRY,
+                cmpxchg_u32_status: None,
             };
             let mut top = [0u8; 32];
             top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -8408,6 +8461,7 @@ fn round18_semsurf_lower_index_alias_and_construction_write_failure_preserve_thr
             fail_token: tok_p,
             offsets: WriteOffsets::Exact(slot100_off),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         };
         let mut top = [0u8; 32];
         top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -8449,6 +8503,7 @@ fn round18_semsurf_lower_index_alias_and_construction_write_failure_preserve_thr
             fail_token: tok_p,
             offsets: WriteOffsets::Exact(slot100_off),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         };
         let mut p = [0u8; 16];
         p[0..4].copy_from_slice(&h_mem_p.to_le_bytes());
@@ -8525,6 +8580,7 @@ fn round18_semsurf_lower_index_alias_and_construction_write_failure_preserve_thr
                 fail_token: tok_p,
                 offsets: WriteOffsets::Exact(slot5_off),
                 fail_status: status::NO_MEMORY,
+                cmpxchg_u32_status: None,
             };
             let mut p = [0u8; 16];
             p[0..4].copy_from_slice(&h_mem_p.to_le_bytes());
@@ -8662,6 +8718,7 @@ fn round18_semsurf_rescan_retries_earlier_failed_backing_after_later_backing_pau
             fail_token: tok_a,
             offsets: WriteOffsets::Suffix(0),
             fail_status: status::NO_MEMORY,
+            cmpxchg_u32_status: None,
         };
         let mut top = [0u8; 32];
         top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -8696,6 +8753,7 @@ fn round18_semsurf_rescan_retries_earlier_failed_backing_after_later_backing_pau
             fail_token: tok_a,
             offsets: WriteOffsets::Suffix(0),
             fail_status: status::NO_MEMORY,
+            cmpxchg_u32_status: None,
         };
         for _ in 0..2 {
             node.classes.flush_pending_semsurf_thresholds(&mut fos);
@@ -8774,6 +8832,7 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
             fail_token: tok,
             offsets: WriteOffsets::Exact(slot10_off),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         };
         let mut p = [0u8; 16];
         p[0..4].copy_from_slice(&h_mem.to_le_bytes());
@@ -8851,6 +8910,7 @@ fn round19_semsurf_construct_failure_arms_range_rescan_without_per_slot_queue() 
             fail_token: tok,
             offsets: WriteOffsets::Exact(slot10_off),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         });
     assert_eq!(os.read_u64(tok, slot20_off), 0x2222_0020);
     assert!(node.classes.has_pending_semsurf_thresholds());
@@ -8996,6 +9056,7 @@ fn round19_semsurf_failed_threshold_record_preserves_in_progress_rescan_forward_
                 fail_token: tok_b,
                 offsets: WriteOffsets::Exact(slot100_off),
                 fail_status: status::BUSY_RETRY,
+                cmpxchg_u32_status: None,
             };
             let mut top = [0u8; 32];
             top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -9045,6 +9106,7 @@ fn round19_semsurf_failed_threshold_record_preserves_in_progress_rescan_forward_
                 fail_token: tok_a,
                 offsets: WriteOffsets::Exact(slot0_off),
                 fail_status: status::NO_MEMORY,
+                cmpxchg_u32_status: None,
             };
             let mut top = [0u8; 32];
             top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -9585,6 +9647,7 @@ fn unregister_waiter_repairs_threshold_after_permanent_write_error() {
             fail_token: pages,
             offsets: WriteOffsets::Exact(threshold),
             fail_status: status::INVALID_STATE,
+            cmpxchg_u32_status: None,
         };
         assert_eq!(
             ctrl_with_flags(
@@ -10352,6 +10415,7 @@ fn threshold_rescan_keeps_forward_progress_with_a_busy_backing() {
                         WriteOffsets::Exact(SEMSURF_MONITORED_FENCE_OFF)
                     },
                     fail_status: status::BUSY_RETRY,
+                    cmpxchg_u32_status: None,
                 });
             let mut writes = &os.write_log[start..];
             let (pages, start_slot, end_slot) = if unbuffered {
@@ -10433,6 +10497,7 @@ fn unbuffered_threshold_rescan_repairs_slots_after_a_blocked_slot() {
                     fail_token: pages,
                     offsets: WriteOffsets::Exact(first),
                     fail_status,
+                    cmpxchg_u32_status: None,
                 });
             assert!(os.write_log.len() - start <= MAX_UNBUFFERED_RESCAN_SLOTS);
         }
@@ -10470,6 +10535,7 @@ fn unbuffered_threshold_rescan_retry_keeps_other_backings_bounded() {
                 fail_token: a,
                 offsets: WriteOffsets::Exact(a_failed),
                 fail_status: status::BUSY_RETRY,
+                cmpxchg_u32_status: None,
             });
         if os.read_u64(c, c_last) == u64::MAX {
             break;
@@ -10488,6 +10554,7 @@ fn unbuffered_threshold_rescan_retry_keeps_other_backings_bounded() {
             fail_token: b,
             offsets: WriteOffsets::Suffix(offset(0)),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         });
 
     assert_eq!(os.read_u64(a, a_failed), u64::MAX);
@@ -10537,6 +10604,7 @@ fn sparse_recorded_semsurf_threshold_retries_on_the_next_flush() {
             fail_token: pages,
             offsets: WriteOffsets::Exact(offset),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         });
     assert!(node.classes.has_pending_semsurf_threshold_entry(pages, 0));
     assert_eq!(os.read_u64(pages, offset), 17);
@@ -10569,6 +10637,7 @@ fn recorded_semsurf_thresholds_resume_after_the_service_budget() {
                 fail_token: pages,
                 offsets: WriteOffsets::Exact(offset(0)),
                 fail_status: status::BUSY_RETRY,
+                cmpxchg_u32_status: None,
             });
         assert_eq!(
             os.write_log[before..],
@@ -10610,6 +10679,7 @@ fn recorded_semsurf_thresholds_share_the_rescan_budget() {
             fail_token: pages,
             offsets: WriteOffsets::Exact(offset(budget)),
             fail_status: status::BUSY_RETRY,
+            cmpxchg_u32_status: None,
         });
     let half = budget / 2;
     let expected: Vec<_> = (budget + 1..budget + half)
