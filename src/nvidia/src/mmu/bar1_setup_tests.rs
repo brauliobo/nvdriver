@@ -587,11 +587,14 @@ struct Recorder {
     bar2: Vec<String>,
     levels: Vec<u64>,
     released: Vec<u64>,
+    bar2_drops: Vec<(u32, u32)>,
     next_bar2: u32,
     mmu_control: u32,
+    invalidate_ack_remaining: usize,
     mmu_control_after_invalidate: Option<u32>,
     flush_busy: bool,
     fail_commit: bool,
+    fail_bar2_drop: bool,
 }
 
 impl Recorder {
@@ -602,11 +605,14 @@ impl Recorder {
             bar2: Vec::new(),
             levels: Vec::new(),
             released: Vec::new(),
+            bar2_drops: Vec::new(),
             next_bar2: 0,
             mmu_control: 0x20_8001,
+            invalidate_ack_remaining: 0,
             mmu_control_after_invalidate: None,
             flush_busy: false,
             fail_commit: false,
+            fail_bar2_drop: false,
         }
     }
 }
@@ -626,7 +632,9 @@ impl bar2_setup::Io for Recorder {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         if offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
-            if let Some(next) = self.mmu_control_after_invalidate.take() {
+            if self.invalidate_ack_remaining > 0 {
+                self.invalidate_ack_remaining -= 1;
+            } else if let Some(next) = self.mmu_control_after_invalidate.take() {
                 self.mmu_control = next;
             }
         }
@@ -691,7 +699,11 @@ impl Io for Recorder {
         self.next_bar2 += bytes;
         Ok(offset)
     }
-    fn bar2_drop(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+    fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus> {
+        self.bar2_drops.push((offset, bytes));
+        if self.fail_bar2_drop {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(())
     }
     fn bind_timeout_start(&mut self) {}
@@ -1388,12 +1400,23 @@ fn destroy_checked_waits_for_mapping_invalidate_after_mailbox_commit() {
     let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
     let _va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
     let root = space.root();
+    io.bar0.clear();
 
-    // Mailbox commit sees 0x20_8001, then switches MMU_CONTROL to busy before mapping invalidate.
+    // Mailbox commit receives its ack, then mapping invalidate sees busy MMU_CONTROL.
+    io.invalidate_ack_remaining = 1;
     io.mmu_control_after_invalidate = Some(0x1_0000);
     assert_eq!(
         space.destroy_checked(&mut io, &plan),
         Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(
+        io.bar0
+            .iter()
+            .filter(|event| *event == "W 100cbc 800000c5")
+            .count(),
+        2,
+        "expected both mailbox and mapping invalidate commands: {:?}",
+        io.bar0
     );
     assert!(space.in_use());
     assert_eq!(space.root(), root);
@@ -1480,6 +1503,232 @@ fn checked_unmap_retains_detached_small_page_table_until_invalidate_succeeds() {
         "small-page table must not be double-released across destroy: {:?}",
         io.released
     );
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn stock_destroy_rejects_pending_checked_detached_small_table() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    io.released.clear();
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        space.unmap(&mut io, &plan, big_va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(io.released.is_empty());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(space.unmap(&mut io, &plan, big_va), Ok(NvStatus::OK));
+    space.destroy(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn small_map_rejects_pending_detached_table_across_slots_without_partial_ptes() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let filler = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT - MAILBOX_BYTES,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let big2 = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small2 = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(filler, MAILBOX_BYTES);
+    assert_eq!(big2, SLOT);
+    assert_eq!(small2, SLOT + GROUP);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, filler),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(space.unmap_checked(&mut io, &plan, big2), Ok(NvStatus::OK));
+
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small2),
+        Err(bar2_setup::TIMEOUT)
+    );
+
+    io.bar2.clear();
+    let span_request = Mapping {
+        address: 0,
+        bytes: SLOT - MAILBOX_BYTES + GROUP,
+        page: PageSize::Small,
+        downward: false,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, span_request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(
+        io.bar2.is_empty(),
+        "detached-table conflict must reject before writing any PTEs: {:?}",
+        io.bar2
+    );
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small2),
+        Ok(NvStatus::OK)
+    );
+    let span_va = space.map(&mut io, &plan, span_request).unwrap().unwrap();
+    assert_eq!(span_va, MAILBOX_BYTES);
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    io.released.clear();
+    io.bar2_drops.clear();
+    io.fail_bar2_drop = true;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released.len(), 1);
+    assert_eq!(io.bar2_drops.len(), 1);
+    let released_small = io.released[0];
+
+    io.fail_bar2_drop = false;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        io.released
+            .iter()
+            .filter(|&&addr| addr == released_small)
+            .count(),
+        1,
+        "retry must not release the already-freed small page level twice: {:?}",
+        io.released
+    );
+    assert_eq!(io.bar2_drops.len(), 2);
+
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, big_va),
+        Ok(NvStatus::OK)
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
     let (_, untouched) = heap_at_post_load();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }

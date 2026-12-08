@@ -268,6 +268,7 @@ struct Tables {
     big: u8,
     has_small: bool,
     small_detached: bool,
+    small_released: bool,
     small: Level,
     big_sparse: u32,
     big_mapped: u32,
@@ -279,7 +280,7 @@ impl Tables {
         self.has_big.then_some(self.big)
     }
     fn small(&self) -> Option<Level> {
-        (self.has_small && !self.small_detached).then_some(self.small)
+        (self.has_small && !self.small_detached && !self.small_released).then_some(self.small)
     }
     /// The table of 4 KiB pages holds nothing but zeros.
     fn small_empty(&self) -> bool {
@@ -294,6 +295,7 @@ const NO_TABLES: Tables = Tables {
     big: 0,
     has_small: false,
     small_detached: false,
+    small_released: false,
     small: NO_LEVEL,
     big_sparse: 0,
     big_mapped: 0,
@@ -1065,6 +1067,9 @@ impl Space {
                     Slot::Huge => return Err(NvStatus::INVALID_ARGUMENT),
                     Slot::Tables(number) => {
                         let tables = self.tables_at(number)?;
+                        if tables.has_small && tables.small_detached {
+                            return Err(NvStatus::INVALID_ARGUMENT);
+                        }
                         let (first, count) = span.groups(slot);
                         if (tables.big_mapped | tables.small_mapped) & groups(first, count) != 0 {
                             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1242,7 +1247,10 @@ impl Space {
         slot: usize,
         number: u8,
     ) -> Result<(), NvStatus> {
-        let tables = self.tables_at(number)?;
+        let mut tables = self.tables_at(number)?;
+        if tables.small_detached {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         if let Some(small) = tables.small() {
             Self::fill_run(io, plan, small.bar2, PAGE as u32)?;
         }
@@ -1253,9 +1261,15 @@ impl Space {
         Self::fill_run(io, plan, directory.bar2 + (slot * 16) as u32, 16)?;
         if let Some(piece) = tables.big() {
             self.piece_release(piece)?;
+            tables.has_big = false;
+            self.put_tables(number, tables);
         }
         if tables.has_small {
-            io.release_level(tables.small.address)?;
+            if !tables.small_released {
+                io.release_level(tables.small.address)?;
+                tables.small_released = true;
+                self.put_tables(number, tables);
+            }
             io.bar2_drop(tables.small.bar2, PAGE as u32)?;
         }
         self.drop_tables(number);
@@ -1593,6 +1607,12 @@ impl Space {
         self.unmap_with(io, plan, va, Invalidate::Checked)
     }
 
+    fn has_detached_small_tables(&self) -> bool {
+        self.tables
+            .iter()
+            .any(|tables| tables.present && tables.has_small && tables.small_detached)
+    }
+
     fn unmap_with<I: Io>(
         &mut self,
         io: &mut I,
@@ -1601,6 +1621,9 @@ impl Space {
         policy: Invalidate,
     ) -> Result<NvStatus, NvStatus> {
         self.usable()?;
+        if matches!(policy, Invalidate::Stock) && self.has_detached_small_tables() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let at = self
             .ranges
             .iter()
@@ -1711,10 +1734,14 @@ impl Space {
     fn release_detached_small_tables<I: Io>(&mut self, io: &mut I) -> Result<(), NvStatus> {
         for tables in self.tables.iter_mut() {
             if tables.present && tables.has_small && tables.small_detached {
-                io.release_level(tables.small.address)?;
+                if !tables.small_released {
+                    io.release_level(tables.small.address)?;
+                    tables.small_released = true;
+                }
                 io.bar2_drop(tables.small.bar2, PAGE as u32)?;
                 tables.has_small = false;
                 tables.small_detached = false;
+                tables.small_released = false;
                 tables.small = NO_LEVEL;
             }
         }
@@ -1825,6 +1852,9 @@ impl Space {
     ) -> Result<(), NvStatus> {
         if !self.created || self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if matches!(policy, Invalidate::Stock) && self.has_detached_small_tables() {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
         if let Some(entry) = self
             .ranges
