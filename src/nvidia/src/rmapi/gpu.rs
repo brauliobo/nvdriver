@@ -5932,13 +5932,13 @@ fn atomic_set_u64(
 
 /// Writes a split 32-bit semaphore payload through bounced-aware `kernel_write` calls when
 /// either backing reports `NOT_SUPPORTED` for host `cmpxchg`, raising `maxSubmitted` before
-/// writing the low word.
+/// writing the low word. Because host `cmpxchg` is unavailable on bounced ranges, this path
+/// does not open a CAS rollback journal/guard: if the low-word write fails transiently,
+/// `maxSubmitted` remains monotonically raised and the next `SET_VALUE` retries cleanly.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn write_split_32_bounced<A: RmAlloc>(
+fn write_split_32_bounced(
     os: &mut dyn OsMemory,
-    in_flight: &InFlightSplitGuard,
-    failures: &mut Slab<SplitSlotFailure, 0, A>,
     sem_gpu: u32,
     sem_pages: memory::OsToken,
     max_gpu: u32,
@@ -5948,52 +5948,15 @@ fn write_split_32_bounced<A: RmAlloc>(
 ) -> NvStatus {
     let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
     let desired_lo = desired as u32;
-    let (cur_max, expected_lo) = match read_split_consistent(
-        in_flight,
-        |mp, off| find_split_failure(failures.as_slice(), mp, off),
-        os,
-        sem_gpu,
-        sem_pages,
-        max_gpu,
-        max_pages,
-        slot_off,
-    ) {
-        SplitReadResult::Consistent(m, lo) => (m, lo),
-        SplitReadResult::Retry | SplitReadResult::InFlightPrior(_) => return status::BUSY_RETRY,
-        SplitReadResult::Poisoned => return status::INVALID_STATE,
-        SplitReadResult::Error(st) => return semsurf_set_error(st),
+    let cur_max = match GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off) {
+        Ok(v) => v,
+        Err(st) => return semsurf_set_error(st),
     };
     if desired > cur_max {
-        let failure_slot = match try_reserve_split_failure(
-            failures, in_flight, os, max_gpu, max_pages, slot_off,
-        ) {
-            Ok(idx) => Some(idx),
-            Err(st) => return st,
-        };
-        let prior_value = reconstruct_split_64(cur_max, expected_lo);
-        let mut guard = in_flight.begin(
-            sem_pages,
-            max_pages,
-            slot_off,
-            prior_value,
-            failures,
-            failure_slot,
-        );
         let st = os.kernel_write(max_gpu, max_pages, max_off, &desired.to_le_bytes());
         if st != status::OK {
             return semsurf_kernel_write_set_status(st);
         }
-        let st = os.kernel_write(sem_gpu, sem_pages, slot_off, &desired_lo.to_le_bytes());
-        if st != status::OK {
-            return match rollback_split_max(
-                os, &mut guard, max_gpu, max_pages, slot_off, cur_max, desired,
-            ) {
-                Ok(()) => semsurf_kernel_write_set_status(st),
-                Err(rb_st) if is_transient_semsurf_status(rb_st) => rb_st,
-                Err(_) => status::INVALID_STATE,
-            };
-        }
-        return status::OK;
     }
     semsurf_kernel_write_set_status(os.kernel_write(
         sem_gpu,
@@ -6051,8 +6014,7 @@ fn atomic_set_split_32<A: RmAlloc>(
                 Ok(()) => {}
                 Err(st) if st == status::NOT_SUPPORTED => {
                     return write_split_32_bounced(
-                        os, in_flight, failures, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
-                        desired,
+                        os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off, desired,
                     );
                 }
                 Err(st) => return semsurf_set_error(st),
@@ -6084,8 +6046,7 @@ fn atomic_set_split_32<A: RmAlloc>(
                 Err(st) if st == status::NOT_SUPPORTED => {
                     drop(guard);
                     return write_split_32_bounced(
-                        os, in_flight, failures, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
-                        desired,
+                        os, sem_gpu, sem_pages, max_gpu, max_pages, slot_off, desired,
                     );
                 }
                 Err(st) => return semsurf_set_error(st),
@@ -6098,13 +6059,12 @@ fn atomic_set_split_32<A: RmAlloc>(
                 Ok(observed) if observed == expected_lo => return status::OK,
                 Ok(observed) => expected_lo = observed,
                 Err(st) if st == status::NOT_SUPPORTED => {
-                    let w_st =
-                        os.kernel_write(sem_gpu, sem_pages, slot_off, &desired_lo.to_le_bytes());
-                    if w_st == status::OK {
-                        return status::OK;
-                    }
-                    failure = semsurf_kernel_write_set_status(w_st);
-                    break;
+                    return semsurf_kernel_write_set_status(os.kernel_write(
+                        sem_gpu,
+                        sem_pages,
+                        slot_off,
+                        &desired_lo.to_le_bytes(),
+                    ));
                 }
                 Err(st) => {
                     failure = semsurf_set_error(st);

@@ -2807,6 +2807,56 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
         0x1_0000_0025
     );
+
+    // A transient low-word write error on a bounced split backing must NOT enter the CAS rollback
+    // path or poison the slot (`maxSubmitted` stays monotonically raised and retry succeeds).
+    os.non_atomic_tokens.clear();
+    os.non_atomic_tokens.push(tok_m1);
+    os.write_u64(tok_x, 0, 10);
+    os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
+    let mut sv_retry = [0u8; 16];
+    sv_retry[8..16].copy_from_slice(&0x2_0000_0030u64.to_le_bytes());
+    {
+        let mut fault_os = ThresholdWriteFault {
+            inner: &mut os,
+            fail_token: tok_x,
+            offsets: WriteOffsets::Exact(0),
+            fail_status: status::BUSY_RETRY,
+        };
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut fault_os,
+                &mut eng,
+                who,
+                cl,
+                0xda41,
+                0x00da_0004,
+                0,
+                &mut sv_retry,
+            ),
+            status::BUSY_RETRY.0
+        );
+    }
+    assert_eq!(
+        os.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
+        0x2_0000_0030
+    );
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            0xda41,
+            0x00da_0004,
+            0,
+            &mut sv_retry,
+        ),
+        status::OK.0
+    );
+    assert_eq!(os.read_u64(tok_x, 0) & 0xffff_ffff, 0x30);
     os.non_atomic_tokens.clear();
     os.write_u64(tok_x, 0, 10);
     os.write_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF, 10);
