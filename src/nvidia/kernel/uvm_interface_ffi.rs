@@ -1053,9 +1053,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        let p = *params;
+        if let Err(status) = p.validate_gpfifo_entries() {
+            return status.0;
+        }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let p = *params;
         let bind = userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0;
         let tsg_hw = iface.tsg_hw_info(tsg);
         if bind && tsg_hw.is_some_and(|(vas, ..)| vas_has_live_system_root(iface, vas)) {
@@ -1555,6 +1558,24 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn channel_resource_mapping_root(
+    iface: &UvmInterfaceRegistry,
+    va_space: u64,
+    count: u32,
+) -> Result<Option<u64>, NvStatus> {
+    if count == 0 {
+        return Ok(None);
+    }
+    match iface.vas_hw_roots(va_space) {
+        Some((_, _, root)) if root.vidmem => Ok((root.phys != 0).then_some(root.phys)),
+        Some((gpu_id, _, _)) if gpu_id != 0 && iface.vas_user_handles(va_space).is_none() => {
+            Err(NV_ERR_NOT_SUPPORTED)
+        }
+        _ => Ok(None),
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
@@ -1572,21 +1593,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         #[cfg(not(nv_rs_edu_guest))]
         let channel = iface.retained_channel_info(retained_channel);
         #[cfg(not(nv_rs_edu_guest))]
-        if count != 0 && channel.is_some_and(|(vas, ..)| vas_has_live_system_root(iface, vas)) {
-            return NV_ERR_NOT_SUPPORTED.0;
-        }
+        let pde3 = match channel {
+            Some((vas, ..)) => match channel_resource_mapping_root(iface, vas, count) {
+                Ok(pde3) => pde3,
+                Err(status) => return status.0,
+            },
+            None => None,
+        };
         let st = iface.bind_channel_resources(retained_channel, count);
         if st != NvStatus::OK {
             return st.0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some((va_space, user_client, user_channel)) = channel {
+        if let Some((_, user_client, user_channel)) = channel {
             let mut res_pairs = [(0u32, 0u64); 4];
-            let n = if !resource_ids.is_null() && !resource_vas.is_null() {
-                (count as usize).min(res_pairs.len())
-            } else {
-                0
-            };
+            let n = (count as usize).min(res_pairs.len());
             for (i, slot) in res_pairs.iter_mut().take(n).enumerate() {
                 *slot = (*resource_ids.add(i), *resource_vas.add(i));
             }
@@ -1595,11 +1616,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             if bind_st != NvStatus::OK {
                 return bind_st.0;
             }
-            if n > 0 {
-                if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
-                    if gpu_id != 0 && pde3 != 0 {
-                        crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
-                    }
+            if let Some(pde3) = pde3 {
+                if gpu_id != 0 {
+                    crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
                 }
             }
         }

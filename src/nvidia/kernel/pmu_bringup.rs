@@ -1664,6 +1664,7 @@ pub(crate) struct Level<'a> {
     pub(crate) acr: Option<Result<(), i32>>,
     /// This level's own result; `None` when the ACR level did not call it.
     pub(crate) result: Option<Result<(), i32>>,
+    pub(crate) runtime_retirement: Result<(), i32>,
     /// Graphics+15ab, once the level read it.
     pub(crate) skip_reset: Option<bool>,
     /// The Graphics level completed its StateUnload after a Falcon start.
@@ -1684,6 +1685,7 @@ impl Between for Level<'_> {
             fixed: None,
             storage: None,
             result: None,
+            runtime_retirement: Ok(()),
             falcons_started: false,
         };
         self.acr = Some(acr_bringup::run(
@@ -1697,6 +1699,7 @@ impl Between for Level<'_> {
             Some(&mut inner),
         ));
         self.result = inner.result;
+        self.runtime_retirement = inner.runtime_retirement;
         self.falcons_started = inner.falcons_started;
         self.skip_reset = inner
             .fixed
@@ -1745,6 +1748,7 @@ struct Inner<'a> {
     /// Storage of the `Persist`.
     storage: Option<Storage>,
     result: Option<Result<(), i32>>,
+    runtime_retirement: Result<(), i32>,
     falcons_started: bool,
 }
 
@@ -1949,7 +1953,15 @@ impl WhileLoaded for Inner<'_> {
             level.while_loaded = Some(&mut start);
             graphics = gr_bringup::run(&mut level, registers, io.records);
             steps = start.steps;
-            runtime_result = start.runtime_result;
+            use crate::bar1_bringup::RuntimeHoldError;
+            runtime_result = match start.runtime_result {
+                Ok(()) => Ok(()),
+                Err(RuntimeHoldError::Startup(error)) => Err(error),
+                Err(RuntimeHoldError::Retirement { startup, error }) => {
+                    self.runtime_retirement = Err(error);
+                    startup.and(Err(error))
+                }
+            };
             self.falcons_started = start.ran;
             notes.note(
                 NOTE_GRAPHICS,
@@ -2120,7 +2132,7 @@ struct Start<'a, 'b> {
     steps: u32,
     /// A Falcon start was attempted.
     ran: bool,
-    runtime_result: Result<(), i32>,
+    runtime_result: Result<(), crate::bar1_bringup::RuntimeHoldError>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]

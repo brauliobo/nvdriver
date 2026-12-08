@@ -818,7 +818,7 @@ fn upper_levels(
     plan: &bar2_setup::Plan,
     computed: &placement::Placement,
     upper: &mut Upper<'_>,
-) {
+) -> Result<(), i32> {
     let pci = guard.pci_token();
     upper.ran = true;
     let acr = upper.level >= 8;
@@ -834,14 +834,14 @@ fn upper_levels(
     };
     let Some(firmware) = upper.firmware else {
         top_not_run(pci);
-        return;
+        return Ok(());
     };
     let nvdec = nvdec_bringup::run(lease, guard, firmware);
     upper.nvdec = Some(nvdec);
     if nvdec != Ok(()) {
         unsafe { nv_rs_bringup_note(pci, fifo_bringup::NOTE_STAGE, fifo_bringup::STAGE_NOT_RUN) };
         top_not_run(pci);
-        return;
+        return Ok(());
     }
     let mut heap = computed.heap_after_test().ok();
     if !acr {
@@ -853,7 +853,7 @@ fn upper_levels(
             gr_bringup::not_run(pci);
             Err(-95)
         }));
-        return;
+        return Ok(());
     }
     let mut placed = None;
     if let Some((after, first)) = heap
@@ -872,6 +872,7 @@ fn upper_levels(
             placed,
             acr: None,
             result: None,
+            runtime_retirement: Ok(()),
             skip_reset: None,
             falcons_started: false,
         };
@@ -887,7 +888,7 @@ fn upper_levels(
             pmu_bringup::not_run(pci);
             Err(-95)
         }));
-        return;
+        return level.runtime_retirement;
     }
     let fifo = fifo_bringup::run(lease, guard, heap, None);
     upper.fifo = Some(fifo.map(|_| ()));
@@ -906,6 +907,7 @@ fn upper_levels(
         }
         Err(_) => acr_bringup::not_run(pci),
     }
+    Ok(())
 }
 
 /// Bring-up level 4: the BAR2 part of the GV100 KernelBus InitLocked body
@@ -989,6 +991,13 @@ fn bar2_setup_run(
     outcome
 }
 
+fn bar1_diagnostic_status(
+    bar2_setup: Result<(), bar2_setup::Error>,
+    runtime_retirement: Result<(), i32>,
+) -> Result<(), i32> {
+    bar2_setup.map_err(|_| -95).and(runtime_retirement)
+}
+
 #[inline(never)]
 fn bar2_bringup(
     lease: &GpuLease,
@@ -1052,15 +1061,16 @@ fn bar2_bringup(
     if outcome.is_ok() {
         bar2_diag_verify(pci, &mut io, &mut window, &plan);
     }
-    if let (Some(upper), Ok(())) = (upper, &outcome) {
-        upper_levels(lease, guard, &plan, &computed, upper);
-    }
+    let runtime_retirement = match (upper, &outcome) {
+        (Some(upper), Ok(())) => upper_levels(lease, guard, &plan, &computed, upper),
+        _ => Ok(()),
+    };
     if let Some(bar1) = bar1 {
-        *bar1 = Some(match outcome {
+        *bar1 = Some(match bar1_diagnostic_status(outcome, runtime_retirement) {
             Ok(()) => bar1_bringup::run(guard, &plan, &computed, default_us),
-            Err(_) => {
+            Err(error) => {
                 bar1_bringup::not_run(pci);
-                Err(-95)
+                Err(error)
             }
         });
     }
@@ -3242,6 +3252,19 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 #[cfg(test)]
 mod pm_verify_tests {
     use super::verify_boot0_alive;
+
+    #[test]
+    fn bar1_diagnostic_requires_bar2_setup_and_confirmed_runtime_retirement() {
+        use super::{bar1_diagnostic_status, bar2_setup};
+        use nv_rs_abi::NvStatus;
+
+        assert_eq!(bar1_diagnostic_status(Ok(()), Err(-16)), Err(-16));
+        assert_eq!(bar1_diagnostic_status(Ok(()), Ok(())), Ok(()));
+        assert_eq!(
+            bar1_diagnostic_status(Err(bar2_setup::Error::Register(NvStatus(1))), Ok(())),
+            Err(-95)
+        );
+    }
 
     #[test]
     fn boot0_alive_accepts_exact_match_and_rejects_lost_gpu() {

@@ -131,6 +131,13 @@ mod kernel_alloc {
             }
         }
 
+        fn clear(&mut self) {
+            let len = mem::take(&mut self.len);
+            if len != 0 && mem::needs_drop::<T>() {
+                unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.ptr, len)) };
+            }
+        }
+
         #[inline(never)]
         fn reserve_one(&mut self) -> bool {
             if self.len < self.cap {
@@ -196,11 +203,9 @@ mod kernel_alloc {
     impl<T> Drop for RmapiVec<T> {
         fn drop(&mut self) {
             if !self.ptr.is_null() {
+                self.clear();
                 unsafe { nv_rs_rmapi_kvfree(self.ptr.cast()) };
-                self.ptr = ptr::null_mut();
             }
-            self.len = 0;
-            self.cap = 0;
         }
     }
 
@@ -232,7 +237,7 @@ mod kernel_alloc {
         }
         #[inline]
         fn clear(&mut self) {
-            self.len = 0;
+            RmapiVec::clear(self);
         }
         #[inline]
         fn try_push(&mut self, value: T) -> bool {

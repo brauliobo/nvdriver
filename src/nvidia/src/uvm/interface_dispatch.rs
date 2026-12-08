@@ -1137,9 +1137,7 @@ impl UvmInterfaceRegistry {
         tsg: u64,
         params: UvmGpuChannelAllocParams,
     ) -> Result<u64, NvStatus> {
-        if params.num_gp_fifo_entries == 0 || !params.num_gp_fifo_entries.is_power_of_two() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
+        params.validate_gpfifo_entries()?;
         if !self.tsgs.iter().flatten().any(|t| t.handle == tsg) {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
         }

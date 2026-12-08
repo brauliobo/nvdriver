@@ -694,6 +694,12 @@ pub(crate) fn run(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RuntimeHoldError {
+    Startup(i32),
+    Retirement { startup: Result<(), i32>, error: i32 },
+}
+
 /// Persistent BAR1 bring-up + runtime hold inside Level 9 (`runtime_engines=1`).
 /// Uses BAR2 offsets starting at `0x10_0000` (1 MiB) so PMU's low BAR2 mappings
 /// remain untouched. Maps a 128 MiB 1:1 identity window (`0..0x0800_0000`) with
@@ -711,16 +717,16 @@ pub(crate) fn run_runtime_hold(
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
-) -> Result<(), i32> {
+) -> Result<(), RuntimeHoldError> {
     const BAR2_BASE_RUNTIME: u32 = 0x10_0000;
     const IDENTITY_BYTES: u64 = 0x7fe0_0000; // 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000)
     let pci = guard.pci_token();
     let mut aperture = 0u64;
     if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } != 0 || aperture == 0 {
-        return Err(-19);
+        return Err(RuntimeHoldError::Startup(-19));
     }
     let Some(pages) = pool(computed) else {
-        return Err(-95);
+        return Err(RuntimeHoldError::Startup(-95));
     };
     let mut io = Bar1Io {
         registers: guard,
@@ -734,7 +740,7 @@ pub(crate) fn run_runtime_hold(
     let Some(storage) = Storage::zeroed(core::mem::size_of::<Space>())
         .filter(|storage| storage.aligned_for::<Space>())
     else {
-        return Err(-12);
+        return Err(RuntimeHoldError::Startup(-12));
     };
     let space = unsafe { &mut *storage.pointer.cast::<Space>().as_ptr() };
     let inputs = space.set_inputs(bar1_setup::Inputs {
@@ -743,7 +749,7 @@ pub(crate) fn run_runtime_hold(
         mailbox: bar1_setup::mailbox_reserved(false, false, 0),
     });
     if inputs.is_err() {
-        return Err(-5);
+        return Err(RuntimeHoldError::Startup(-5));
     }
     let (mapped_va, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
@@ -807,7 +813,7 @@ pub(crate) fn run_runtime_hold(
         }
         if let Err(err) = unsafe { crate::rmapi_node::deactivate_runtime(pci) } {
             io.note(NOTE_RUNTIME_DEACTIVATE, err as u32);
-            return startup.and(Err(err));
+            return Err(RuntimeHoldError::Retirement { startup, error: err });
         }
         (mapped, startup)
     } else {
@@ -831,5 +837,5 @@ pub(crate) fn run_runtime_hold(
         let _ = bar2_setup::flush_page_read(&mut io, plan)
             .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
     }
-    startup
+    startup.map_err(RuntimeHoldError::Startup)
 }

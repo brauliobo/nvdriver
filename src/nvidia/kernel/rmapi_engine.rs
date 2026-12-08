@@ -14977,21 +14977,23 @@ mod tests {
     #[test]
     fn uvm_duplicated_rm_space_pins_system_root_until_rm_revoke() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_set_page_directory,
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_bind_channel_resources,
+            nv_rs_uvm_iface_release_channel, nv_rs_uvm_iface_set_page_directory,
             nv_rs_uvm_iface_unset_page_directory, nv_rs_uvm_reclaim_backings, test_iface_registry,
             test_system_root_backings, test_system_root_dma,
         };
         use nv_rs_abi::{CardInfo, Wire};
         use nv_rs_core::rmapi::{
-            channel::{NoEngine, PageDir},
+            channel::{self, NoEngine, PageDir},
             gpu::{Bound, GpuFacts},
-            memory::NoOs,
+            memory::{self, NoOs},
             server::{Caller, ObjectRef, Objects, Scope},
             system::Gpu,
             vaspace::FLAG_EXTERNALLY_OWNED,
         };
 
-        let _fixture = UvmFfiFixture::new();
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
         let rm = crate::rmapi_node::test_rmapi_node();
         let node = unsafe { &mut *rm.node };
         let gpu_id = UvmFfiFixture::GPU_ID;
@@ -15040,6 +15042,59 @@ mod tests {
         assert_eq!(unsafe { nv_rs_uvm_iface_set_page_directory(uvm_vas, phys, 4, false, 0, &mut dma) }, status::OK.0);
         assert_eq!(dma, test_system_root_dma(phys));
         assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(PageDir { address: dma, entries: 4, sysmem: true }));
+        let (group, share, channel, userd) = (5u32, 6u32, 7u32, 8u32);
+        let inst = {
+            let node = unsafe { &mut *rm.node };
+            let eng = unsafe { &mut (*fixture.pool).engines[0] };
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            eng.active       = true;
+            eng.gpu_id       = gpu_id;
+            eng.pci          = mock.pci();
+            eng.arch_mode    = EngineArchMode::VoltaGv100;
+            eng.num_channels = 4096;
+            eng.vram_floor   = floor;
+            eng.vram_cursor  = cursor;
+            let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            node.classes.memory.insert(memory::Object {
+                client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, duped: false,
+                backing: memory::Backing::Video {
+                    offset: userd_address, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0,
+                },
+            }).unwrap();
+            let mut bound = Bound {
+                classes: &mut node.classes, gpus: &mut node.gpus,
+                os: &mut NoOs, engine: eng, nested: &mut [],
+            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope {
+                caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1),
+                internal: &|_, class| Some(0x100 + class),
+            };
+            let mut construct = |parent, handle, class, params: &mut [u8]| {
+                let object = ObjectRef { client, handle, parent, class, internal_class: class };
+                assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(class).unwrap(), params, &scope), status::OK);
+            };
+            let mut group_params = [0; channel::GROUP_PARAMS];
+            group_params[12..16].copy_from_slice(&1u32.to_le_bytes());
+            construct(dev, group, channel::CLASS_GROUP, &mut group_params);
+            let mut share_params = [0; channel::SHARE_PARAMS];
+            share_params[..4].copy_from_slice(&vas.to_le_bytes());
+            construct(group, share, channel::CLASS_SHARE, &mut share_params);
+            let mut channel_params = [0; channel::CHANNEL_PARAMS];
+            channel_params[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            channel_params[0x10..0x14].copy_from_slice(&1024u32.to_le_bytes());
+            channel_params[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
+            channel_params[0x20..0x24].copy_from_slice(&userd.to_le_bytes());
+            construct(group, channel, channel::CLASS_CHANNEL, &mut channel_params);
+            node.classes.channels.channel(client, channel).unwrap().instance.address
+        };
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, channel).unwrap() };
+        assert_eq!(unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) }, status::OK.0);
+        assert!(unsafe { (*rm.node).classes.channels.channel(client, channel).unwrap().context_bound });
+        assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0x40_0004);
+        assert_eq!(unsafe { nv_rs_uvm_iface_release_channel(retained) }, status::OK.0);
+        unsafe { (*rm.node).classes.channels.channel_free(&mut (*fixture.pool).engines[0], client, channel) };
+
         assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(uvm_vas) }, status::OK.0);
         unsafe { (*rm.node).classes.remove_space(client, vas) };
         unsafe { nv_rs_uvm_reclaim_backings() };
@@ -15064,8 +15119,8 @@ mod tests {
             reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
             reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap()
         };
-        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
-        let allocate = |userd_phys| {
+        let allocate = |num_gp_fifo_entries, userd_phys| {
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries, gp_fifo_loc: 1, gp_put_loc: 1 };
             let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
             let result = unsafe {
                 nv_rs_uvm_iface_channel_allocate(
@@ -15076,8 +15131,9 @@ mod tests {
             (result, channel)
         };
 
-        assert_eq!(allocate(0x3000), (NV_ERR_NOT_SUPPORTED.0, 0));
-        assert_eq!(allocate(0), (status::OK.0, tsg + 1));
+        assert_eq!(allocate(3, 0x3000), (status::INVALID_ARGUMENT.0, 0));
+        assert_eq!(allocate(1024, 0x3000), (NV_ERR_NOT_SUPPORTED.0, 0));
+        assert_eq!(allocate(1024, 0), (status::OK.0, tsg + 1));
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

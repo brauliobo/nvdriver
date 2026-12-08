@@ -1515,6 +1515,113 @@ fn compute_channel_image_carries_its_subcontext() {
 }
 
 #[test]
+fn channel_retains_every_installed_system_root_until_retirement() {
+    const SPACE_B: u32 = 0x5c00_0060;
+    const SHARE_B: u32 = 0x5c00_0061;
+    let mut world = World::new();
+    let client = world.client;
+    let mut params = [0; 0x38];
+    put(&mut params, 4, vaspace::FLAG_EXTERNALLY_OWNED);
+    assert_eq!(
+        world
+            .alloc(DEVICE, SPACE_B, vaspace::CLASS_VASPACE, &params)
+            .0,
+        0
+    );
+    let root_a = PageDir {
+        address: 0x1_0000_0000,
+        sysmem: true,
+        ..DIRECTORY
+    };
+    let root_b = PageDir {
+        address: 0x2_0000_0000,
+        ..root_a
+    };
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(root_a)),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(root_b)),
+        status::OK
+    );
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE_B,
+                channel::CLASS_SHARE,
+                &share_params(SPACE_B, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3f), Some(1));
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3e), Some(2));
+
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    for (space, root) in [(SPACE, root_a), (SPACE_B, root_b)] {
+        assert_eq!(
+            world.node.classes.set_page_directory(client, space, None),
+            status::OK
+        );
+        assert!(world.node.classes.system_root_in_use(
+            world.node.classes.space_id_of(client, space),
+            GPU,
+            root.address
+        ));
+    }
+    assert_eq!(world.free(SHARE_B), 0);
+    assert!(world
+        .node
+        .classes
+        .system_root_in_use(0, GPU, root_b.address));
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    for root in [root_a, root_b] {
+        assert!(world.node.classes.system_root_in_use(0, GPU, root.address));
+    }
+
+    world.engine.fail = None;
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    for root in [root_a, root_b] {
+        assert!(!world.node.classes.system_root_in_use(0, GPU, root.address));
+    }
+}
+
+#[test]
 fn legacy_and_subcontext_modes_do_not_mix() {
     let mut world = World::new();
     // A copy-style group: its own address space, channels without a context share.

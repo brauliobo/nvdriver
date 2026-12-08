@@ -155,6 +155,16 @@ pub struct UvmGpuChannelAllocParams {
     pub gp_put_loc: u32,
 }
 
+impl UvmGpuChannelAllocParams {
+    pub fn validate_gpfifo_entries(&self) -> Result<(), nv_rs_abi::NvStatus> {
+        if self.num_gp_fifo_entries.is_power_of_two() {
+            Ok(())
+        } else {
+            Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT)
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmGpuPagingChannelAllocParams {
