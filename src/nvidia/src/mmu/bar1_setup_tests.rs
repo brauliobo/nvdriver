@@ -595,6 +595,8 @@ struct Recorder {
     flush_busy: bool,
     fail_commit: bool,
     fail_bar2_drop: bool,
+    bar2_copy_calls: usize,
+    fail_bar2_copy_at: Option<usize>,
 }
 
 impl Recorder {
@@ -613,6 +615,8 @@ impl Recorder {
             flush_busy: false,
             fail_commit: false,
             fail_bar2_drop: false,
+            bar2_copy_calls: 0,
+            fail_bar2_copy_at: None,
         }
     }
 }
@@ -659,6 +663,11 @@ impl bar2_setup::Io for Recorder {
 }
 impl Io for Recorder {
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        let call = self.bar2_copy_calls;
+        self.bar2_copy_calls += 1;
+        if self.fail_bar2_copy_at == Some(call) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         // Copies that follow each other are one extent in the extract.
         if let Some(last) = self.bar2.last_mut() {
             let fields: Vec<&str> = last.split(' ').collect();
@@ -1729,6 +1738,150 @@ fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() 
         Ok(NvStatus::OK)
     );
     space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn unlinked_directory_cannot_be_reused_after_failed_parent_pointer_write() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 1 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    // In `new_directory`, `Self::level` performs 1 BAR2 page-table copy (`bar2_map`) before
+    // `Self::copy_run` writes the parent directory pointer into `lowest.bar2`.
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 1);
+    let request = Mapping {
+        address: 0,
+        bytes: SLOT,
+        page: PageSize::Huge,
+        downward: true,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space.directory_at(1).is_some());
+
+    io.fail_bar2_copy_at = None;
+    io.bar2.clear();
+    assert_eq!(
+        space.map(&mut io, &plan, request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(
+        io.bar2.is_empty(),
+        "unlinked directory must not be reused: {:?}",
+        io.bar2
+    );
+
+    space.destroy(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn stock_teardown_rejects_pending_huge_checked_invalidation() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let root = space.root();
+
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(
+        space.unmap(&mut io, &plan, va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space.in_use());
+    assert_eq!(space.root(), root);
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert!(!space.in_use());
+    space.destroy(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pages() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+
+    io.released.clear();
+    // 1) Mailbox commit acks, then `clear_tables` parent clear times out before releasing small PT.
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(io.released.is_empty());
+
+    // 2) `clear_tables` commits and releases small PT (1), then `destroy_directories` parent clear
+    // times out before releasing the lowest directory page.
+    io.mmu_control = 0x20_8001;
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.released.len(), 1);
+
+    // 3) `destroy_directories` commits and releases directory (2), then upper_count == 3 parent
+    // clear times out before releasing `upper[2]`.
+    io.mmu_control = 0x20_8001;
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.released.len(), 2);
+
+    // 4) Remaining upper parent clears commit and all levels (`small`, directory, 3 uppers) free.
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.released.len(), 5);
+    assert_eq!(space.root(), None);
     let (_, untouched) = heap_at_post_load();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }
