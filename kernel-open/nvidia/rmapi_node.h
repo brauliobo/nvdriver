@@ -66,6 +66,12 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_engine_events_later(void);
+#else
+static inline void nv_rs_rmapi_engine_events_later(void) {}
+#endif
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);

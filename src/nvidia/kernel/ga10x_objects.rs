@@ -371,9 +371,9 @@ impl SysPool {
         }
     }
     #[inline(never)]
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> bool {
         if !self.open {
-            return;
+            return true;
         }
         let (chunks, dma) = (&mut self.chunks, &mut self.dma);
         for c in chunks.iter_mut() {
@@ -382,6 +382,7 @@ impl SysPool {
         if self.dma.close_in_place().is_ok() {
             self.open = false;
         }
+        !self.open
     }
 }
 

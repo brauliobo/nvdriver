@@ -264,6 +264,11 @@ def verify_full_buffer_chunks(
     return mismatches
 
 
+def has_required_telemetry(sample: EccSample) -> bool:
+    return (sample.available and sample.sec_total is not None
+            and sample.ded_total is not None and sample.gpu_temp_c is not None)
+
+
 def exceeds_thermal_ceiling(sample: EccSample, max_temp_c: int) -> bool:
     """Returns True if any available temperature reading exceeds `max_temp_c`."""
     if sample.gpu_temp_c is not None and sample.gpu_temp_c > max_temp_c:
@@ -466,10 +471,7 @@ def evaluate_gate(
     peak_gpu: Optional[int] = max(gpu_temps) if gpu_temps else None
     peak_mem: Optional[int] = max(mem_temps) if mem_temps else None
 
-    telemetry_ok = all(
-        s.available and s.sec_total is not None and s.ded_total is not None and s.gpu_temp_c is not None
-        for s in all_samples
-    )
+    telemetry_ok = all(has_required_telemetry(s) for s in all_samples)
 
     # Track whether an initially working HBM temperature sensor stopped reporting mid-soak.
     mem_temp_lost = False
@@ -621,8 +623,8 @@ def select_highest_clean_rung(
 
     When `history` is provided by the caller, each completed outcome is appended before
     probing the next rung so partial progress is preserved if a subsequent probe raises.
-    Aborts immediately if `FAIL_THERMAL` or any recorded over-temperature (`thermal_exceeded`)
-    occurs so an overheated card is not stressed further.
+    Aborts immediately on missing telemetry or an over-temperature so the
+    caller can restore the baseline instead of leaving a trial clock active.
     """
     out_history: List[SweepOutcome] = history if history is not None else []
     for ndiv in sorted(set(ladder), reverse=True):
@@ -630,7 +632,7 @@ def select_highest_clean_rung(
         out_history.append(outcome)
         if outcome.verdict == "PASS":
             return ndiv, out_history
-        if outcome.verdict == "FAIL_THERMAL" or outcome.thermal_exceeded:
+        if outcome.verdict in ("FAIL_THERMAL", "FAIL_TELEMETRY_UNAVAILABLE") or outcome.thermal_exceeded:
             return None, out_history
     return None, out_history
 
@@ -1407,14 +1409,21 @@ def run_rung_probe(
     extra_notes: List[str] = []
     checks_run: List[str] = []
 
+    ecc_before = query_telemetry_fn()
     if not no_sysfs and ndiv is not None:
+        if not has_required_telemetry(ecc_before) or exceeds_thermal_ceiling(ecc_before, max_temp_c):
+            return evaluate_gate(
+                arch=arch, ndiv=ndiv, sweeps=0, max_temp_c=max_temp_c,
+                ecc_before=ecc_before, ecc_after=ecc_before, byte_mismatches=0,
+                extra_notes=["NDIV unchanged: pre-write telemetry or thermal check failed"],
+            )
         write_ndiv_fn(ndiv)
         sleep_fn(0.25)
+        ecc_before = query_telemetry_fn()
     else:
         extra_notes.append("--no-sysfs mode qualified current live clock; NDIV recommendation omitted")
 
-    ecc_before = query_telemetry_fn()
-    if not ecc_before.available:
+    if not has_required_telemetry(ecc_before):
         return evaluate_gate(
             arch=arch,
             ndiv=None if no_sysfs else ndiv,
@@ -2047,7 +2056,7 @@ def run_self_check() -> int:
     # 15. Mid-soak clock drop (1890 -> 1836 -> 1890) fails GA100 NDIV 70; steady (1890 -> 1890 -> 1890) passes.
     def _run_clock_seq_test(clocks: Sequence[float]) -> Optional[int]:
         samples = iter(
-            [EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=c) for c in clocks]
+            [EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=c) for c in (1890.0, *clocks)]
         )
 
         def _fake_sweep(
@@ -2093,6 +2102,7 @@ def run_self_check() -> int:
     ecc_seq = iter(
         [
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0),
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0),
             EccSample(sec_total=1, ded_total=0, gpu_temp_c=60, mem_temp_c=70, mem_clock_mhz=1890.0),
             EccSample(sec_total=1, ded_total=0, gpu_temp_c=60, mem_temp_c=70, mem_clock_mhz=1890.0),
         ]
@@ -2128,6 +2138,7 @@ def run_self_check() -> int:
     # 17. --workload-only executes external workload without invoking PyTorch sweep and records checks_run.
     wo_samples = iter(
         [
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=60, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=60, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=56, mem_temp_c=66, mem_clock_mhz=1890.0),
@@ -2416,6 +2427,7 @@ def run_self_check() -> int:
     # Supplemental workload path in run_rung_probe also receives live telemetry polling.
     supp_samples = iter(
         [
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=60, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=56, mem_temp_c=61, mem_clock_mhz=1890.0),
@@ -2960,7 +2972,11 @@ def main(argv: Sequence[str]) -> int:
             print("ERROR: --reference-text file is empty; record a reference first", file=sys.stderr)
             return 2
 
+    clock_write_attempted = False
+
     def _write_target_ndiv(n: int) -> None:
+        nonlocal clock_write_attempted
+        clock_write_attempted = True
         if use_per_gpu_map and map_path is not None and target_bdf is not None:
             current_map = baseline_map if baseline_map is not None else ""
             write_sysfs_ndiv_map(map_path, update_ndiv_map_entry(current_map, target_bdf, n))
@@ -3002,7 +3018,11 @@ def main(argv: Sequence[str]) -> int:
         if not args.no_sysfs:
             baseline_sample = query_ecc_and_temp_nvidia_smi(smi_id)
             baseline_mhz = baseline_sample.mem_clock_mhz if baseline_sample.available else None
-            if use_per_gpu_map and map_path is not None:
+            if baseline_mhz is None or not math.isfinite(baseline_mhz):
+                baseline_mhz = None
+                probe_error = "initial memory clock unavailable; cannot verify NDIV restoration"
+                print(f"ERROR: {probe_error}", file=sys.stderr)
+            elif use_per_gpu_map and map_path is not None:
                 baseline_map = read_sysfs_ndiv_map(map_path)
                 if baseline_map is None:
                     print(
@@ -3026,13 +3046,13 @@ def main(argv: Sequence[str]) -> int:
                 live_outcome = _probe(None)
                 best = None
                 history = [live_outcome]
-            else:
+            elif probe_error is None:
                 best, _ = select_highest_clean_rung(rungs, _probe, history=history)
         except Exception as exc:
             probe_error = f"{type(exc).__name__}: {exc}"
             print(f"ERROR: probe failed: {probe_error}", file=sys.stderr)
         finally:
-            if use_per_gpu_map and map_path is not None:
+            if clock_write_attempted and use_per_gpu_map and map_path is not None:
                 restore_error = restore_sysfs_ndiv_map(
                     map_path,
                     baseline_map,
@@ -3041,7 +3061,7 @@ def main(argv: Sequence[str]) -> int:
                     expected_baseline_mhz=baseline_mhz,
                     query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
                 )
-            else:
+            elif clock_write_attempted:
                 restore_error = restore_sysfs_ndiv(
                     param_path,
                     baseline_ndiv,
@@ -3080,7 +3100,8 @@ def main(argv: Sequence[str]) -> int:
         "workload_only": args.workload_only,
         "workload_gpu_verified": passing_outcome.workload_gpu_verified if (args.workload_only and passing_outcome is not None) else None,
         "probe_error": probe_error,
-        "restore_ok": restore_error is None,
+        # Null means no restore was needed or verified.
+        "restore_ok": (restore_error is None) if clock_write_attempted else None,
         "restore_error": restore_error,
         "history": [asdict(h) for h in history],
     }
@@ -3088,6 +3109,8 @@ def main(argv: Sequence[str]) -> int:
     if args.json_out:
         args.json_out.write_text(text + "\n")
     print(text)
+    if not args.no_sysfs and baseline_mhz is None:
+        return 2
     if probe_error is not None or restore_error is not None:
         return 1
     if args.no_sysfs:

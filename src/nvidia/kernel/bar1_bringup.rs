@@ -793,7 +793,7 @@ pub(crate) fn run_runtime_hold(
             unsafe {
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
-                        0 => break,
+                        rc if rc <= 0 => break,
                         1 => {
                             let ok = on_gr_reset(io.registers);
                             nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });

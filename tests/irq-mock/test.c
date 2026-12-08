@@ -159,5 +159,15 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 23 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ int masks = c.masks;
+ c.mask_error = -EIO;
+ assert(!nv_rs_irq_close_lost(irq));
+ assert(c.masks == masks && disables == 2 && syncs >= 2);
+ assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ tests++;
+
+ reset();
+ return tests == 24 ? 0 : 1;
 }

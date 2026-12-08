@@ -6,6 +6,7 @@
 #endif
 struct pci_dev;
 struct device;
+struct task_struct;
 struct nv_rs_pci;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
@@ -15,6 +16,7 @@ void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
@@ -24,15 +26,33 @@ int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *pci, struct task_struct *task);
+void nv_rs_pci_pm_runtime_err_schedule(struct nv_rs_pci *pci,
+                                       bool (*can_retry)(struct pci_dev *pdev));
+void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *pci);
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
+/* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
+int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen);
+/* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
+ * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
+void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci);
+bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci);
+u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
+void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
@@ -64,6 +84,22 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* Execute a non-sleeping callback under p->access iff the PCI lease is neither
+ * removed (-ENODEV) nor suspend-DMA-revoked (-EIO). */
+int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
+                                          void (*fn)(void *),
+                                          void *ctx);
+/* Perform a release store `*dst = value` under p->access iff the PCI lease is
+ * neither removed (-ENODEV) nor suspend-DMA-revoked (-EIO), serializing shared
+ * queue write-pointer commits against suspend DMA revocation. */
+int nv_rs_pci_store_u32_release_unless_suspend_revoked(struct nv_rs_pci *pci,
+                                                       u32 *dst,
+                                                       u32 value);
+/* Publish session state under p->access only for the current live DMA generation. */
+int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *pci, u32 *dst,
+                                       u32 value, u64 generation);
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *pci, u64 offset, u64 *value);
 int nv_rs_pci_bar0_write64(struct nv_rs_pci *pci, u64 offset, u64 value);
 int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *pci, u64 offset, u32 count, bool *all_zero);

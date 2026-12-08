@@ -73,8 +73,12 @@ struct resource {struct resource *child; resource_size_t start,len; unsigned lon
 struct pci_host_bridge {bool preserve_config;};
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
-bool pcie, pending_timeout;
+bool pcie, pending_timeout, state_saved, save_corrupts_command;
+u32 saved_config_space[16];
+unsigned int saves;
 int command_read_error, device_status_read_error;
+bool ignore_set_master;
+unsigned int master_clears;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
@@ -172,8 +176,16 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
-static void pci_set_master(struct pci_dev*p){p->master=true;}
-static void pci_clear_master(struct pci_dev*p){p->master=false;}
+static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
+static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}
+static int pci_save_state(struct pci_dev *p)
+{
+    p->saved_config_space[PCI_COMMAND / 4] =
+        p->save_corrupts_command ? UINT32_MAX : (p->master ? PCI_COMMAND_MASTER : 0);
+    p->state_saved = true;
+    p->saves++;
+    return 0;
+}
 static bool pci_is_pcie(struct pci_dev *p)
 {
     return p->pcie;
@@ -190,6 +202,7 @@ static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
     return !p->pending_timeout;
 }
+static void udelay(unsigned long us) { (void)us; }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
     assert(where == PCI_EXP_DEVSTA);

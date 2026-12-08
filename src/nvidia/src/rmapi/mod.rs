@@ -54,6 +54,8 @@ mod channel_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
+mod gp100_clock_stock_tests;
+#[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]
 mod memory_tests;

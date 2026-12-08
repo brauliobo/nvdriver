@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar0_info(
@@ -139,10 +140,15 @@ pub const PM_FLAG_SUSPENDED: u32 = 1 << 0;
 pub const PM_FLAG_HIBERNATED: u32 = 1 << 1;
 pub const PM_FLAG_RUNTIME_SUSPENDED: u32 = 1 << 2;
 pub const PM_FLAG_RUNTIME_ENGINES_SAVED: u32 = 1 << 3;
+/// System resume failed before restoring hardware to D0 (device remained in D3hot);
+/// preserves suspended state and `restart_runtime` intent so either a subsequent
+/// system resume or a runtime PM wakeup retries power-on cleanly.
+pub const PM_FLAG_RESUME_FAILED: u32 = 1 << 4;
 
 /// Resume output flag bits returned to the Linux PCI PM adapter.
 pub const PM_RESUME_FLAG_FROM_HIBERNATE: u32 = 1 << 0;
 pub const PM_RESUME_FLAG_RESTART_RUNTIME: u32 = 1 << 1;
+pub const PM_RESUME_FLAG_FROM_SYSTEM: u32 = 1 << 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspendDecision {
@@ -226,6 +232,10 @@ impl PmState {
         self.flags() & PM_FLAG_RUNTIME_SUSPENDED != 0
     }
 
+    pub fn has_resume_failed(&self) -> bool {
+        self.flags() & PM_FLAG_RESUME_FAILED != 0
+    }
+
     pub fn suspend_count(&self) -> u32 {
         self.suspend_count.load(Ordering::Acquire)
     }
@@ -245,6 +255,17 @@ impl PmState {
         }
         let cur = self.flags.load(Ordering::Acquire);
         if cur & PM_FLAG_SUSPENDED != 0 {
+            if cur & PM_FLAG_RESUME_FAILED != 0 && self.suspend_count.load(Ordering::Acquire) == 0 {
+                let mut next = cur & !PM_FLAG_RESUME_FAILED;
+                if matches!(action, PmAction::Hibernate) {
+                    next |= PM_FLAG_HIBERNATED;
+                }
+                if runtime_was_active {
+                    next |= PM_FLAG_RUNTIME_ENGINES_SAVED;
+                }
+                self.flags.store(next, Ordering::Release);
+                return Ok(SuspendDecision::Nested);
+            }
             let incremented =
                 self.suspend_count
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
@@ -294,6 +315,22 @@ impl PmState {
         self.transitions.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Records that a system resume failed before restoring hardware to D0 (leaving
+    /// the GPU in D3hot). Keeps `PM_FLAG_SUSPENDED`, `PM_FLAG_HIBERNATED`, and
+    /// `PM_FLAG_RUNTIME_ENGINES_SAVED` intact while setting `PM_FLAG_RESUME_FAILED`
+    /// so either a subsequent system resume or a runtime PM wakeup retries power-on.
+    pub fn fail_resume(&self) {
+        let _ = self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur & PM_FLAG_SUSPENDED != 0 {
+                    Some(cur | PM_FLAG_RESUME_FAILED)
+                } else {
+                    None
+                }
+            });
+    }
+
     /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=true)` (`0x6ee4ee0`)
     /// and `_nv000768rm`: returns `-EAGAIN` (`-11`) when active leases hold the GPU.
     pub fn runtime_suspend(
@@ -316,16 +353,59 @@ impl PmState {
         Ok(RuntimeSuspendDecision::Perform)
     }
 
-    /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
-    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+    /// Begins RTD3 dynamic runtime resume (`rm_transition_dynamic_power(enter=false)`).
+    /// Preserves `PM_FLAG_RUNTIME_SUSPENDED` (or failed system-resume
+    /// `PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED`) and `PM_FLAG_RUNTIME_ENGINES_SAVED`
+    /// until [`Self::finish_runtime_resume`] commits the transition after PCI power-on
+    /// and retained-DMA recovery succeed.
+    pub fn begin_runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
+        let failed_sys_resume = cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED)
+            == (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED)
+            && self.suspend_count.load(Ordering::Acquire) == 0;
+        if !failed_sys_resume
+            && (cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0)
+        {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
-        self.flags.store(0, Ordering::Release);
-        self.transitions.fetch_add(1, Ordering::AcqRel);
         RuntimeResumeDecision::Perform { restart_runtime }
+    }
+
+    /// Commits a runtime resume begun by [`Self::begin_runtime_resume`] after hardware
+    /// power-on and retained-DMA recovery have succeeded.
+    pub fn finish_runtime_resume(&self) {
+        let suspend_count_zero = self.suspend_count.load(Ordering::Acquire) == 0;
+        if self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let normal_rtd3 =
+                    cur & PM_FLAG_SUSPENDED == 0 && cur & PM_FLAG_RUNTIME_SUSPENDED != 0;
+                let failed_sys_resume = suspend_count_zero
+                    && cur & (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED)
+                        == (PM_FLAG_SUSPENDED | PM_FLAG_RESUME_FAILED);
+                if normal_rtd3 || failed_sys_resume {
+                    Some(0)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+        {
+            self.transitions.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
+    /// Commits the transition immediately; callers that can fail and leave the device
+    /// in D3hot (such as retained-DMA recovery in `nv_rs_pmops_runtime_resume`) must
+    /// use [`Self::begin_runtime_resume`] + [`Self::finish_runtime_resume`].
+    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
+        let decision = self.begin_runtime_resume();
+        if matches!(decision, RuntimeResumeDecision::Perform { .. }) {
+            self.finish_runtime_resume();
+        }
+        decision
     }
 }
 /// Linear private per-device CPU graph. Finish releases the instance only AFTER
@@ -897,6 +977,9 @@ impl LockedGpuRegisters {
     pub fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
         self.registers.write(offset, value)
     }
+    pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.registers.write_unless_suspend_revoked(offset, value)
+    }
 }
 impl Drop for LockedGpuRegisters {
     fn drop(&mut self) {
@@ -942,6 +1025,16 @@ impl GpuRegisters {
         }
         let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
         match unsafe { nv_rs_pci_write32(pci, u64::from(offset), value) } {
+            0 => Ok(()),
+            error => Err(error),
+        }
+    }
+    pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if self.gpu.removed() {
+            return Err(-19);
+        }
+        let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
+        match unsafe { nv_rs_pci_write32_unless_suspend_revoked(pci, u64::from(offset), value) } {
             0 => Ok(()),
             error => Err(error),
         }
@@ -2230,6 +2323,21 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_finish(storage: *mut KernelGpu) {
     }
 }
 
+/// Record a failed S3/S4 resume that left the device powered down in D3hot,
+/// preserving suspended / `restart_runtime` state so a subsequent system or
+/// runtime resume retries power-on cleanly.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).fail_resume();
+    }
+}
+
 /// RTD3 dynamic runtime suspend (`nv_pmops_runtime_suspend` -> `rm_transition_dynamic_power`).
 /// Returns `1` to perform D3hot transition, `0` for no-op, `-11` (`-EAGAIN`) if
 /// active leases hold the GPU, or negative errno.
@@ -2259,7 +2367,69 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     }
 }
 
-/// RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`).
+/// Begin RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`).
+/// Returns `1` when caller must restore D0, recover retained DMA, restart runtime
+/// engines if `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, and then call
+/// `nv_rs_gpu_pm_runtime_resume_finish`; `0` for no-op; or `< 0`.
+/// Preserves `PM_FLAG_RUNTIME_SUSPENDED` and `PM_FLAG_RUNTIME_ENGINES_SAVED` until
+/// `nv_rs_gpu_pm_runtime_resume_finish` is called so a failed power-on / retained-DMA
+/// recovery can be retried on a subsequent runtime resume.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_begin(
+    storage: *mut KernelGpu,
+    out_flags: *mut u32,
+) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
+        if state & (REMOVED | CLOSED) != 0 {
+            return -19;
+        }
+        let pm = &*ptr::addr_of!((*storage).pm);
+        let from_system = pm.flags() & PM_FLAG_RESUME_FAILED != 0;
+        match pm.begin_runtime_resume() {
+            RuntimeResumeDecision::Noop => {
+                if !out_flags.is_null() {
+                    ptr::write(out_flags, 0);
+                }
+                0
+            }
+            RuntimeResumeDecision::Perform { restart_runtime } => {
+                if !out_flags.is_null() {
+                    let mut flags = if restart_runtime {
+                        PM_RESUME_FLAG_RESTART_RUNTIME
+                    } else {
+                        0
+                    };
+                    if from_system {
+                        flags |= PM_RESUME_FLAG_FROM_SYSTEM;
+                    }
+                    ptr::write(out_flags, flags);
+                }
+                1
+            }
+        }
+    }
+}
+
+/// Complete RTD3 dynamic runtime resume after PCI power-on and retained-DMA recovery succeed.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_finish(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).finish_runtime_resume();
+    }
+}
+
+/// RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`), committing immediately.
 /// Returns `1` when caller must restore D0 and restart runtime engines if
 /// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, `0` for no-op, or `< 0`.
 /// # Safety
@@ -2309,6 +2479,34 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_is_suspended(storage: *const KernelGpu) ->
             return false;
         }
         (&*ptr::addr_of!((*storage).pm)).is_suspended()
+    }
+}
+
+/// Query whether the GPU is currently in RTD3 runtime suspend.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_is_runtime_suspended(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).is_runtime_suspended()
+    }
+}
+
+/// Query whether a prior system S3/S4 resume failed before restoring hardware to D0
+/// (`PM_FLAG_RESUME_FAILED`). Used by `nv_rs_pmops_prepare` with `DPM_FLAG_SMART_PREPARE`
+/// to disable `direct_complete` so the next system suspend/resume cycle retries resume.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_has_resume_failed(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).has_resume_failed()
     }
 }
 
@@ -2497,6 +2695,310 @@ mod pm_tests {
             assert!(!pm.is_suspended());
             assert_eq!(pm.transitions(), cycle);
         }
+    }
+
+    #[test]
+    fn rtd3_runtime_resume_preserves_state_and_restart_intent_across_failed_recovery() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.runtime_suspend(1, true),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 0);
+
+        // First runtime resume attempt begins, then fails retained-DMA recovery before commit.
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 0);
+
+        // Retry runtime resume must still observe runtime-suspended state AND restart_runtime.
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 0);
+
+        // Once recovery succeeds, finish_runtime_resume commits the transition once.
+        pm.finish_runtime_resume();
+        assert!(!pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 1);
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+        assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
+
+        // Extra finish call is a no-op and does not double-count transitions.
+        pm.finish_runtime_resume();
+        assert_eq!(pm.transitions(), 1);
+    }
+
+    #[test]
+    fn rtd3_failed_runtime_resume_preserves_restart_intent_for_system_suspend_and_idle_retry() {
+        // Case 1: System suspend after a failed runtime resume keeps saved restart_runtime intent.
+        let pm = PmState::new();
+        assert_eq!(
+            pm.runtime_suspend(1, true),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        // Recovery failed (no finish_runtime_resume). Entering S3 with runtime_was_active=false
+        // still preserves PM_FLAG_RUNTIME_ENGINES_SAVED.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::Perform)
+        );
+        // While system-suspended, finish_runtime_resume must NOT clear PM_FLAG_SUSPENDED.
+        pm.finish_runtime_resume();
+        assert!(pm.is_suspended());
+        assert_eq!(pm.transitions(), 0);
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+        assert!(!pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 1);
+
+        // Case 2: Idle GPU (runtime_was_active=false) failed runtime resume preserves restart=false.
+        let idle_pm = PmState::new();
+        assert_eq!(
+            idle_pm.runtime_suspend(1, false),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(
+            idle_pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: false,
+            }
+        );
+        assert!(idle_pm.is_runtime_suspended());
+        assert_eq!(
+            idle_pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: false,
+            }
+        );
+        idle_pm.finish_runtime_resume();
+        assert!(!idle_pm.is_runtime_suspended());
+        assert_eq!(idle_pm.transitions(), 1);
+    }
+
+    #[test]
+    fn failed_system_resume_retries_on_system_resume_next_s3_cycle_or_runtime_resume() {
+        // 1. Direct system-resume retry after PCI enable failure (quarantine == NONE).
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Hibernate, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        // PCI power-on failed -> fail_resume() instead of finish_resume().
+        pm.fail_resume();
+        assert!(pm.is_suspended());
+        assert_eq!(pm.transitions(), 0);
+        // Immediate system-resume retry still performs power-on with saved flags.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: true,
+                restart_runtime: true,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+        assert_eq!(pm.transitions(), 1);
+
+        // 2. Failed system resume followed by another S3 suspend + resume cycle does NOT
+        //    leak suspend_count into NestedRemaining; the next resume retries power-on.
+        let pm2 = PmState::new();
+        assert_eq!(
+            pm2.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm2.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm2.fail_resume();
+        assert_eq!(pm2.suspend_count(), 0);
+        // Next system suspend treats already-D3hot GPU as Nested without incrementing depth.
+        assert_eq!(
+            pm2.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::Nested)
+        );
+        assert_eq!(pm2.suspend_count(), 0);
+        assert!(pm2.is_suspended());
+        // Next system resume performs power-on and preserves restart_runtime.
+        assert_eq!(
+            pm2.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm2.finish_resume();
+        assert!(!pm2.is_suspended());
+        assert_eq!(pm2.transitions(), 1);
+
+        // 3. Failed system resume followed by runtime PM wakeup retries power-on cleanly
+        //    via begin_runtime_resume() + finish_runtime_resume().
+        let pm3 = PmState::new();
+        assert_eq!(
+            pm3.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        // While cleanly system-suspended (before resume failure), runtime resume is a Noop.
+        assert_eq!(pm3.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+        assert_eq!(
+            pm3.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm3.fail_resume();
+        // Runtime suspend stays Noop (device is already powered down in D3hot).
+        assert_eq!(pm3.runtime_suspend(1, false), Ok(RuntimeSuspendDecision::Noop));
+        // Runtime resume now retries power-on and preserves restart_runtime.
+        assert_eq!(
+            pm3.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        // If runtime resume also fails before commit, state remains retryable.
+        assert!(pm3.is_suspended());
+        assert_eq!(pm3.transitions(), 0);
+        assert_eq!(
+            pm3.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        pm3.finish_runtime_resume();
+        assert!(!pm3.is_suspended());
+        assert!(!pm3.is_runtime_suspended());
+        assert_eq!(pm3.transitions(), 1);
+        assert_eq!(pm3.begin_resume(), ResumeDecision::AlreadyRunning);
+        assert_eq!(pm3.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+    }
+
+    #[test]
+    fn has_resume_failed_tracks_failed_resume_until_recovery() {
+        let pm = PmState::new();
+        assert!(!pm.has_resume_failed());
+
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert!(!pm.has_resume_failed());
+
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.has_resume_failed());
+
+        // Subsequent system resume recovery clears PM_FLAG_RESUME_FAILED.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.has_resume_failed());
+        pm.finish_resume();
+        assert!(!pm.has_resume_failed());
+
+        // Runtime PM wakeup recovery after a failed system resume also clears it.
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.has_resume_failed());
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.has_resume_failed());
+        pm.finish_runtime_resume();
+        assert!(!pm.has_resume_failed());
+    }
+
+    #[test]
+    fn pm_failed_resume_preserves_retryable_restart_intent_across_worker_restart_rollback() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, true),
+            Ok(SuspendDecision::Perform)
+        );
+        // Simulate resume from a revoked suspend where power-on succeeded, worker restart failed,
+        // revocation was re-asserted, PCI rolled back to D3hot, and fail_resume() ran.
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: true,
+            }
+        );
+        pm.fail_resume();
+        assert!(pm.is_suspended());
+        assert!(pm.has_resume_failed());
+        assert_eq!(pm.transitions(), 0);
+
+        // Subsequent runtime-PM retry still sees restart_runtime=true and commits only on finish.
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true,
+            }
+        );
+        assert!(pm.is_suspended());
+        pm.finish_runtime_resume();
+        assert!(!pm.is_suspended());
+        assert!(!pm.has_resume_failed());
+        assert_eq!(pm.transitions(), 1);
     }
 
     #[test]

@@ -236,9 +236,11 @@ impl<'a, B: Pool> Tree<'a, B> {
             return Err(Error::Backend(error));
         }
         let page = &self.nodes[slot].node.as_ref().ok_or(Error::Conflict)?.page;
-        for offset in (0..K4).step_by(64) {
-            self.pool.write(CpuPage { page }, offset, &[0; 64])?;
-        }
+        // The new page remains unpublished and journal-owned until all edits
+        // commit. One full-page write uses the same backing bounds and ordering
+        // as 64 separate writes, without 63 extra adapter lock/barrier pairs.
+        self.pool
+            .write(CpuPage { page }, 0, &super::table_store::ZERO_PAGE)?;
         Ok(slot)
     }
     pub fn initialize(&mut self) -> Result<(), Error> {
@@ -635,8 +637,63 @@ mod tests {
         assert!(observed.borrow().pages.is_empty());
     }
     #[test]
+    fn full_page_clear_is_complete_and_root_failure_never_publishes() {
+        let observed = Rc::new(RefCell::new(Seen::default()));
+        let mut nodes = [const { NodeSlot::empty() }; 5];
+        let mut edits = [const { EditSlot::empty() }; 5];
+        let mut new = [const { NewSlot::empty() }; 5];
+        let mut tree = match Tree::new(
+            Memory(observed.clone()),
+            &mut nodes,
+            &mut edits,
+            &mut new,
+            Architecture::Volta,
+            false,
+        ) {
+            Ok(t) => t,
+            Err(_) => panic!("new"),
+        };
+        observed.borrow_mut().fail_write = 1;
+        assert!(tree.initialize().is_err());
+        assert_eq!(tree.state(), State::Uninitialized);
+        assert!(observed.borrow().pages.is_empty());
+        assert_eq!(tree.root_address(), Err(Error::State));
+        let before = observed.borrow().writes;
+        tree.initialize().unwrap();
+        assert_eq!(observed.borrow().writes - before, 1);
+        assert!(observed
+            .borrow()
+            .pages
+            .values()
+            .all(|p| p.iter().all(|&b| b == 0)));
+        let before = observed.borrow().writes;
+        tree.map_4k(0, pte()).unwrap();
+        assert_eq!(observed.borrow().writes - before, 9);
+        assert_eq!(tree.table_count(), 5);
+        // Every untouched entry in every newly cleared table is zero, not the
+        // mock allocator's dirty 0xab fill. Five entries were committed.
+        assert_eq!(
+            observed
+                .borrow()
+                .pages
+                .values()
+                .map(|p| p
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .filter(|w| w.iter().any(|&b| b != 0))
+                    .count())
+                .sum::<usize>(),
+            5
+        );
+        tree.drain().unwrap();
+        assert!(observed.borrow().pages.is_empty());
+    }
+
+    #[test]
     fn every_partial_child_leaf_or_parent_store_rolls_back_and_retains_free_failures() {
-        for relative in [1, 64, 65, 128, 129, 192, 193, 256, 257, 258, 259, 260, 261] {
+        // Four child-page clears, then the leaf and four parent stores.
+        for relative in 1..=9 {
             let observed = Rc::new(RefCell::new(Seen::default()));
             let mut nodes = [const { NodeSlot::empty() }; 5];
             let mut edits = [const { EditSlot::empty() }; 5];
@@ -682,7 +739,7 @@ mod tests {
         };
         tree.initialize().unwrap();
         let before = observed.borrow().writes;
-        observed.borrow_mut().fail_write = before + 257;
+        observed.borrow_mut().fail_write = before + 5;
         observed.borrow_mut().fail_release = true;
         assert!(tree.map_4k(0, pte()).is_err());
         assert_eq!(tree.state(), State::RecoveryRequired);

@@ -22,6 +22,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
+#include <linux/workqueue.h>
 #include <linux/vgaarb.h>
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
@@ -143,37 +144,59 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    bool suspend_dma_revoked;
+    u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
+    bool retained_dma;
     bool devinit_dma_retained;
-    bool devinit_dma_drained;
+    bool removed_dma_drained;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
 #ifndef NV_RS_PCI_HOST_FIXTURE
-    atomic_t pm_resuming;
+    struct task_struct *pm_resuming_task;
+    struct task_struct *pm_resuming_rt_task;
+#ifdef CONFIG_PM
+    struct work_struct pm_runtime_err_work;
+    struct mutex pm_runtime_err_lock;
+    atomic_t pm_runtime_err_stopping;
+    atomic_t pm_runtime_err_seq;
+    atomic_t pm_runtime_err_done_seq;
+    bool (*pm_runtime_err_can_retry)(struct pci_dev *pdev);
+#endif
 #endif
 };
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
 
-/* A failed Devinit owns at most one entry per PCI function. Keeping the
- * registry on the old lease requires no allocation on the failure path. */
+/* Track the old lease until its BAR0 claim is released. */
 static DEFINE_MUTEX(retained_lock);
 static struct nv_rs_pci *retained_pci;
+
+static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
+{
+    if (p->retained_dma)
+        return;
+    p->retained_dma = true;
+    mutex_lock(&retained_lock);
+    p->next_retained = retained_pci;
+    retained_pci = p;
+    mutex_unlock(&retained_lock);
+}
 
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    bool retained = p->devinit_dma_retained;
+    bool pinned = p->devinit_dma_retained;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
-    if (!retained)
+    if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
-    pci_release_region(p->pdev, 0);
     pci_disable_device(p->pdev);
-    if (retained) {
+    pci_release_region(p->pdev, 0);
+    if (p->retained_dma) {
         struct nv_rs_pci **link;
         mutex_lock(&retained_lock);
         for (link = &retained_pci; *link; link = &(*link)->next_retained) {
@@ -183,11 +206,12 @@ static void nv_rs_pci_release(struct kref *ref)
             }
         }
         mutex_unlock(&retained_lock);
-        dev_info(&p->pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
+        dev_info(&p->pdev->dev, "%s DMA cleanup complete; BAR0 released\n",
+                 pinned ? "Devinit" : "Retained");
     }
     pci_dev_put(p->pdev);
     kfree(p);
-    if (retained)
+    if (pinned)
         module_put(THIS_MODULE);
 }
 bool nv_rs_pci_get(struct nv_rs_pci *p)
@@ -219,25 +243,172 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     *bytes=p->length;
     return 0;
 }
+#if defined(CONFIG_PM) || defined(NV_RS_PCI_HOST_FIXTURE)
+enum nv_rs_pm_disabled_action {
+    NV_RS_PM_DISABLED_NORESUME = 0,
+    NV_RS_PM_DISABLED_RETRY = 1,
+    NV_RS_PM_DISABLED_EAGAIN = -EAGAIN,
+    NV_RS_PM_DISABLED_ENODEV = -ENODEV,
+};
+
+static inline int nv_rs_pci_pm_runtime_disabled_action(bool recovery_in_flight,
+                                                       bool retried,
+                                                       bool stopping)
+{
+    if (recovery_in_flight)
+        return retried ? NV_RS_PM_DISABLED_EAGAIN : NV_RS_PM_DISABLED_RETRY;
+    if (stopping)
+        return NV_RS_PM_DISABLED_ENODEV;
+    return NV_RS_PM_DISABLED_NORESUME;
+}
+#endif
 #ifndef NV_RS_PCI_HOST_FIXTURE
+bool nv_rs_pci_is_suspended(struct nv_rs_pci *p)
+{
+    if (nv_rs_pci_is_removed(p))
+        return true;
+    return READ_ONCE(p->pdev->current_state) != PCI_D0 ||
+           !pci_is_enabled(p->pdev);
+}
+
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
 {
-    if (p)
-        atomic_inc(&p->pm_resuming);
+    if (!p)
+        return;
+    smp_store_release(&p->pm_resuming_rt_task, NULL);
+    smp_store_release(&p->pm_resuming_task, current);
 }
 
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
 {
-    if (p)
-        atomic_dec(&p->pm_resuming);
+    if (!p)
+        return;
+    smp_store_release(&p->pm_resuming_rt_task, NULL);
+    smp_store_release(&p->pm_resuming_task, NULL);
 }
+
+bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *p)
+{
+    return p && smp_load_acquire(&p->pm_resuming_task) == current;
+}
+
+bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *p)
+{
+    if (!p)
+        return false;
+    return smp_load_acquire(&p->pm_resuming_task) == current ||
+           smp_load_acquire(&p->pm_resuming_rt_task) == current;
+}
+
+void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *p, struct task_struct *task)
+{
+    if (!p)
+        return;
+    smp_store_release(&p->pm_resuming_rt_task, task);
+}
+
+#ifdef CONFIG_PM
+static bool nv_rs_pci_pm_runtime_err_pending(struct nv_rs_pci *p)
+{
+    return !atomic_read(&p->pm_runtime_err_stopping) &&
+           atomic_read(&p->pm_runtime_err_seq) !=
+               atomic_read(&p->pm_runtime_err_done_seq);
+}
+
+static void nv_rs_pci_pm_runtime_err_work_fn(struct work_struct *work)
+{
+    struct nv_rs_pci *p =
+        container_of(work, struct nv_rs_pci, pm_runtime_err_work);
+    struct device *dev = &p->pdev->dev;
+    bool (*can_retry)(struct pci_dev *);
+
+    mutex_lock(&p->pm_runtime_err_lock);
+    while (!atomic_read(&p->pm_runtime_err_stopping) &&
+           !nv_rs_pci_is_removed(p)) {
+        int target = atomic_read(&p->pm_runtime_err_seq);
+        if (target == atomic_read(&p->pm_runtime_err_done_seq))
+            break;
+        /* Wait until nv_rs_pmops_runtime_resume() has returned and the PM core
+         * has recorded dev->power.runtime_error, then clear runtime_error while
+         * keeping RPM_SUSPENDED so the next runtime resume retries — even if the
+         * device refused D3hot and remained in D0 with Bus Master cleared and
+         * PCI disabled. */
+        pm_runtime_disable(dev);
+        can_retry = READ_ONCE(p->pm_runtime_err_can_retry);
+        if (!atomic_read(&p->pm_runtime_err_stopping) &&
+            !nv_rs_pci_is_removed(p) &&
+            (!can_retry || can_retry(p->pdev))) {
+            int err = pm_runtime_set_suspended(dev);
+            if (err)
+                dev_warn(dev,
+                         "failed to clear runtime PM error state (%d)\n",
+                         err);
+        }
+        pm_runtime_enable(dev);
+        /* Publish completion of `target` only after pm_runtime_enable() finishes
+         * so concurrent nv_rs_pci_power_get() callers flush this worker rather
+         * than observing the temporary pm_runtime_disable() window. */
+        smp_mb__before_atomic();
+        atomic_set(&p->pm_runtime_err_done_seq, target);
+    }
+    mutex_unlock(&p->pm_runtime_err_lock);
+}
+
+void nv_rs_pci_pm_runtime_err_schedule(struct nv_rs_pci *p,
+                                       bool (*can_retry)(struct pci_dev *pdev))
+{
+    if (!p || atomic_read(&p->pm_runtime_err_stopping) || nv_rs_pci_is_removed(p))
+        return;
+    WRITE_ONCE(p->pm_runtime_err_can_retry, can_retry);
+    smp_wmb();
+    atomic_inc(&p->pm_runtime_err_seq);
+    smp_mb__after_atomic();
+    if (atomic_read(&p->pm_runtime_err_stopping) || nv_rs_pci_is_removed(p))
+        return;
+    schedule_work(&p->pm_runtime_err_work);
+}
+
+void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    flush_work(&p->pm_runtime_err_work);
+}
+
+void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->pm_runtime_err_lock);
+    atomic_set(&p->pm_runtime_err_stopping, 1);
+    mutex_unlock(&p->pm_runtime_err_lock);
+    cancel_work_sync(&p->pm_runtime_err_work);
+}
+#else
+void nv_rs_pci_pm_runtime_err_schedule(struct nv_rs_pci *p,
+                                       bool (*can_retry)(struct pci_dev *pdev))
+{
+    (void)p;
+    (void)can_retry;
+}
+
+void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *p)
+{
+    (void)p;
+}
+
+void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
+{
+    (void)p;
+}
+#endif
 
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
- * may sleep, so it runs outside the BAR-access mutex. When called from the
- * runtime kthread spawned synchronously inside a PM/RTD3 resume callback
- * (`pm_resuming > 0`), take a non-blocking refcount so `pm_runtime_resume_and_get`
- * cannot deadlock waiting for the in-progress `RPM_RESUMING` callback. */
+ * may sleep, so it runs outside the BAR-access mutex. Only the active PM/RTD3
+ * resume task (or the runtime kthread it synchronously spawns while waiting on
+ * `runtime_ready`) may take the non-blocking refcount bypass; every concurrent
+ * caller waits in `pm_runtime_resume_and_get()` until resume finishes. */
 int nv_rs_pci_power_get(struct nv_rs_pci *p)
 {
     struct device *dev;
@@ -246,10 +417,61 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
     dev = &p->pdev->dev;
-    if (pm_runtime_enabled(dev) && atomic_read(&p->pm_resuming) == 0) {
-        error = pm_runtime_resume_and_get(dev);
-        if (error)
-            return error;
+    if (!nv_rs_pci_is_pm_resume_caller(p)) {
+#ifdef CONFIG_PM
+        bool retried = false;
+
+retry_power_get:
+        {
+            int err_seq = atomic_read(&p->pm_runtime_err_seq);
+            int done_seq;
+
+            if (nv_rs_pci_pm_runtime_err_pending(p))
+                flush_work(&p->pm_runtime_err_work);
+            done_seq = atomic_read(&p->pm_runtime_err_done_seq);
+            smp_rmb();
+            if (pm_runtime_enabled(dev)) {
+                error = pm_runtime_resume_and_get(dev);
+                if (error) {
+                    if (!retried &&
+                        (error == -EACCES || error == -EINVAL) &&
+                        (nv_rs_pci_pm_runtime_err_pending(p) ||
+                         atomic_read(&p->pm_runtime_err_seq) != err_seq)) {
+                        retried = true;
+                        goto retry_power_get;
+                    }
+                    return error;
+                }
+            } else {
+                bool recovery_in_flight;
+                int action;
+
+                smp_rmb();
+                recovery_in_flight =
+                    nv_rs_pci_pm_runtime_err_pending(p) ||
+                    atomic_read(&p->pm_runtime_err_seq) != err_seq ||
+                    atomic_read(&p->pm_runtime_err_done_seq) != done_seq;
+                action = nv_rs_pci_pm_runtime_disabled_action(
+                    recovery_in_flight, retried,
+                    atomic_read(&p->pm_runtime_err_stopping) != 0);
+                if (action == NV_RS_PM_DISABLED_RETRY) {
+                    retried = true;
+                    goto retry_power_get;
+                }
+                if (action < 0)
+                    return action;
+                pm_runtime_get_noresume(dev);
+            }
+        }
+#else
+        if (pm_runtime_enabled(dev)) {
+            error = pm_runtime_resume_and_get(dev);
+            if (error)
+                return error;
+        } else {
+            pm_runtime_get_noresume(dev);
+        }
+#endif
     } else {
         pm_runtime_get_noresume(dev);
     }
@@ -257,7 +479,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (READ_ONCE(p->pdev->current_state) != PCI_D0)
+    else if (READ_ONCE(p->pdev->current_state) != PCI_D0 || !pci_is_enabled(p->pdev))
         error = -EIO;
     mutex_unlock(&p->access);
 
@@ -280,14 +502,16 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
     /* Record quiescence while this binding still owns the function. */
-    if (p->devinit_dma_retained && !p->devinit_dma_drained &&
-        !pci_dev_is_disconnected(p->pdev)) {
+    if (p->retained_dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev)) {
         int error = nv_rs_pci_quiesce_dma_locked(p);
-        WRITE_ONCE(p->devinit_dma_drained, !error);
+        WRITE_ONCE(p->removed_dma_drained, !error);
         if (error)
-            dev_warn(&p->pdev->dev, "Devinit DMA drain failed (%d); see GP104 recovery in docs/INSTALL.md\n", error);
+            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
     }
     mutex_unlock(&p->access);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    nv_rs_pci_pm_runtime_err_stop(p);
+#endif
 }
 /* Probe holds the device lock and the PCI core has resumed the function.
  * Give an earlier binding its drain opportunity before taking BAR0 or
@@ -314,10 +538,10 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     mutex_lock(&old->access);
     if (!old->removed)
         error = -EBUSY;
-    else if (!old->devinit_dma_drained && !pci_dev_is_disconnected(pdev)) {
+    else if (!old->removed_dma_drained && !pci_dev_is_disconnected(pdev)) {
         error = nv_rs_pci_quiesce_dma_locked(old);
         if (!error)
-            WRITE_ONCE(old->devinit_dma_drained, true);
+            WRITE_ONCE(old->removed_dma_drained, true);
     }
     mutex_unlock(&old->access);
     nv_rs_pci_put(old);
@@ -704,6 +928,14 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
+    INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
+    mutex_init(&p->pm_runtime_err_lock);
+    atomic_set(&p->pm_runtime_err_stopping, 0);
+    atomic_set(&p->pm_runtime_err_seq, 0);
+    atomic_set(&p->pm_runtime_err_done_seq, 0);
+    p->pm_runtime_err_can_retry = NULL;
+#endif
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
     raw_spin_lock_init(&p->fifo_context_irq);
@@ -790,22 +1022,70 @@ void nv_rs_pci_dma_release(struct nv_rs_pci *p)
     if (!WARN_ON_ONCE(!p->dma_users)) p->dma_users--;
     mutex_unlock(&p->access);
 }
-int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
+void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->access);
+    p->suspend_dma_gen++;
+    mutex_unlock(&p->access);
+}
+
+void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    p->suspend_dma_gen++;
+    WRITE_ONCE(p->suspend_dma_revoked, true);
+    if (!READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+    mutex_unlock(&p->access);
+}
+bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
+{
+    bool was_revoked;
+    if (!p)
+        return false;
+    mutex_lock(&p->access);
+    was_revoked = p->suspend_dma_revoked;
+    p->suspend_dma_gen++;
+    WRITE_ONCE(p->suspend_dma_revoked, false);
+    mutex_unlock(&p->access);
+    return was_revoked;
+}
+bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->suspend_dma_revoked);
+}
+u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
+{
+    u64 generation;
+    if (!p)
+        return 0;
+    mutex_lock(&p->access);
+    generation = p->suspend_dma_gen;
+    mutex_unlock(&p->access);
+    return generation;
+}
+static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
 {
     int error = 0;
-    if (!p) return -EINVAL;
-    mutex_lock(&p->access);
+
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
+    } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
+        error = -EACCES;
     } else if (enable) {
+        u16 cmd;
         pci_set_master(p->pdev);
+        if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
+            cmd == U16_MAX || !(cmd & PCI_COMMAND_MASTER))
+            error = -EIO;
     } else {
         pci_clear_master(p->pdev);
-#ifndef NV_RS_PCI_HOST_FIXTURE
         {
             u16 cmd = 0;
             if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) != 0 ||
-                (cmd & PCI_COMMAND_MASTER) != 0) {
+                cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER) != 0) {
                 error = -EIO;
             } else if (pci_is_pcie(p->pdev)) {
                 u16 devsta = 0;
@@ -819,18 +1099,54 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
                     udelay(100);
                 }
                 rc = pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta);
-                if (rc != 0) {
+                if (rc != 0 || devsta == U16_MAX) {
                     error = -EIO;
                 } else if ((devsta & PCI_EXP_DEVSTA_TRPND) != 0) {
                     error = -EBUSY;
                 }
             }
         }
-#endif
     }
+    return error;
+}
+int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
+{
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bus_master_locked(p, enable);
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p, u64 expected_gen)
+{
+    int error = -ESTALE;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (p->suspend_dma_gen == expected_gen)
+        error = nv_rs_pci_bus_master_locked(p, false);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
+{
+    u16 command;
+    int error = -EIO;
+
+    if (!pci_read_config_word(pdev, PCI_COMMAND, &command) &&
+        command != U16_MAX && !(command & PCI_COMMAND_MASTER))
+        error = pci_save_state(pdev);
+    if (!error && (pdev->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER))
+        error = -EIO;
+    if (error)
+        pdev->state_saved = false;
+    return error;
+}
+
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;
@@ -849,16 +1165,35 @@ static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
     return 0;
 }
 
-int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+static int nv_rs_pci_quiesce_dma_context(struct nv_rs_pci *p, bool retained)
 {
     int error;
 
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
-    error = nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_pci_quiesce_dma_locked(p);
+    if (pci_dev_is_disconnected(p->pdev))
+        error = 0;
+    else if (p->removed) {
+        mutex_unlock(&p->access);
+        return retained ? nv_rs_pci_drain_removed_dma(p) : -ENODEV;
+    } else {
+        error = nv_rs_pci_quiesce_dma_locked(p);
+        if (error && retained)
+            nv_rs_pci_track_retained_dma_locked(p);
+    }
     mutex_unlock(&p->access);
     return error;
+}
+
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_quiesce_dma_context(p, false);
+}
+
+int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_quiesce_dma_context(p, true);
 }
 
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
@@ -870,10 +1205,9 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
      * pin to cleanup so rmmod reports busy before module_exit can wait. */
     __module_get(THIS_MODULE);
     p->devinit_dma_retained = true;
-    mutex_lock(&retained_lock);
-    p->next_retained = retained_pci;
-    retained_pci = p;
-    mutex_unlock(&retained_lock);
+    mutex_lock(&p->access);
+    nv_rs_pci_track_retained_dma_locked(p);
+    mutex_unlock(&p->access);
     dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
 }
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
@@ -882,7 +1216,7 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 
     if (!READ_ONCE(p->removed))
         return -EBUSY;
-    if (READ_ONCE(p->devinit_dma_drained) || pci_dev_is_disconnected(p->pdev))
+    if (READ_ONCE(p->removed_dma_drained) || pci_dev_is_disconnected(p->pdev))
         return 0;
 
     /* remove() can run under the device lock. Never wait for it here.
@@ -892,7 +1226,7 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
             mutex_lock(&p->access);
             error = nv_rs_pci_quiesce_dma_locked(p);
             if (!error)
-                WRITE_ONCE(p->devinit_dma_drained, true);
+                WRITE_ONCE(p->removed_dma_drained, true);
             mutex_unlock(&p->access);
         }
         device_unlock(&p->pdev->dev);
@@ -1340,6 +1674,71 @@ int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
+}
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    int error = 0;
+    if (!p || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->suspend_dma_revoked))
+        error = -EIO;
+    else if (p->length < 4 || offset > p->length - 4)
+        error = -ERANGE;
+    else
+        writel(value, p->bar0 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
+                                          void (*fn)(void *),
+                                          void *ctx)
+{
+    int error = 0;
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->suspend_dma_revoked))
+        error = -EIO;
+    else if (fn)
+        fn(ctx);
+    mutex_unlock(&p->access);
+    return error;
+}
+static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst,
+                                                   u32 value, const u64 *generation)
+{
+    int error = 0;
+    if (!p || !dst)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (p->suspend_dma_revoked)
+        error = -EIO;
+    else if (generation && *generation != p->suspend_dma_gen)
+        error = -ESTALE;
+    else
+#ifdef NV_RS_PCI_HOST_FIXTURE
+        __atomic_store_n(dst, value, __ATOMIC_RELEASE);
+#else
+        smp_store_release(dst, value);
+#endif
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_store_u32_release_unless_suspend_revoked(struct nv_rs_pci *p,
+                                                       u32 *dst, u32 value)
+{
+    return nv_rs_pci_store_u32_release_if_dma_live(p, dst, value, NULL);
+}
+int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *p, u32 *dst,
+                                       u32 value, u64 generation)
+{
+    return nv_rs_pci_store_u32_release_if_dma_live(p, dst, value, &generation);
 }
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *p, u64 offset, u64 *value)
 {

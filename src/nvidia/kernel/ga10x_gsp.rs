@@ -15,10 +15,12 @@
 //!
 //! The parsing and layouts are in `nv_rs_core::gpu::ga10x_gsp`; this file holds the register sequences and the
 //! memory. Every caller after boot holds the RM API node's lock (rmapi_node.c), which serializes the RPCs.
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
+use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
@@ -30,7 +32,7 @@ use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
-    fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -88,9 +90,24 @@ unsafe extern "C" {
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
-struct PciRegIo(*mut c_void);
+struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
 
-impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo {
+impl PciRegIo<'_> {
+    fn write(&self, offset: u32, value: u32) -> i32 {
+        let offset = u64::from(offset);
+        if let Some(failed) = self.1 {
+            let rc = unsafe { nv_rs_pci_write32_unless_suspend_revoked(self.0, offset, value) };
+            if rc != 0 {
+                failed.set(true);
+            }
+            rc
+        } else {
+            unsafe { nv_rs_pci_write32_irq(self.0, offset, value) }
+        }
+    }
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         let mut v = 0u32;
         if unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut v) } != 0 {
@@ -99,7 +116,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo {
         Ok(v)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) } != 0 {
+        if self.write(offset, value) != 0 {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(())
@@ -445,14 +462,12 @@ impl DmaBuf {
 }
 
 /// 615: `msgq.c`'s `READ_REG` / `WRITE_REG` on BAR0.
-struct BarRegs(Regs);
-
-impl msgq_gmc::Regs for BarRegs {
+impl msgq_gmc::Regs for PciRegIo<'_> {
     fn read(&mut self, reg: u32) -> u32 {
-        self.0.rd(reg)
+        Regs(self.0).rd(reg)
     }
     fn write(&mut self, reg: u32, value: u32) {
-        self.0.wr(reg, value)
+        PciRegIo::write(self, reg, value);
     }
 }
 
@@ -590,7 +605,10 @@ pub(crate) struct Ga10xGsp {
     frts_started: bool,
     dma: LinuxDma,
     dma_open: bool,
-    bus_master: bool,
+    bus_master: BootBusMaster,
+    suspend_gen: u64,
+    tearing_down: bool,
+    teardown_write_failed: Cell<bool>,
     /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
     /// preparation has succeeded: the FSP COT send, the FMC BootROM reset, the AD10x scrubber run, the FWSEC-FRTS
     /// run, or the GSP reset into RISC-V before booter-load. A failure before it (a firmware file missing or refused,
@@ -630,6 +648,7 @@ pub(crate) struct Ga10xGsp {
     /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
     sysmem_flush: DmaBuf,
+    sysmem_flush_programmed: bool,
     /// GB20x: the GSP-FMC image and its `GSP_FMC_BOOT_PARAMS`, both read by the FSP and the GSP at boot.
     fmc: DmaBuf,
     fmc_args: DmaBuf,
@@ -639,7 +658,7 @@ pub(crate) struct Ga10xGsp {
     rpc_seq: u32,
     seq_save: [u32; 8],
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
-    stale: [(u32, u32); 8],
+    stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
     pub running: bool,
     pub in_lockdown: bool,
@@ -689,12 +708,20 @@ impl Ga10xGsp {
         self.regs.rd(a)
     }
 
+    fn teardown_writes(&self) -> Option<&Cell<bool>> {
+        self.tearing_down.then_some(&self.teardown_write_failed)
+    }
+
     fn wr(&self, a: u32, v: u32) {
-        self.regs.wr(a, v)
+        PciRegIo(self.pci, self.teardown_writes()).write(a, v);
+    }
+
+    fn mask(&self, a: u32, m: u32, v: u32) {
+        self.wr(a, (self.rd(a) & !m) | v);
     }
 
     fn fwr(&self, b: u32, o: u32, v: u32) {
-        self.regs.wr(b + o, v)
+        self.wr(b + o, v)
     }
 
     fn frd(&self, b: u32, o: u32) -> u32 {
@@ -710,7 +737,7 @@ impl Ga10xGsp {
     }
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
-        self.regs.mask(b + o, m, v);
+        self.mask(b + o, m, v);
     }
 
     // ---- falcon (nouveau nvkm/falcon/{ga102,gm200}.c) ----
@@ -1801,7 +1828,7 @@ impl Ga10xGsp {
         let dma = &mut self.dma;
         // the command queue's header page (msgqTxHeader, the rest zero), stored before `regHead` is reset
         let r = self.mq.tx_create(
-            &mut BarRegs(self.regs),
+            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
             gsp_gmc::queue::command_queue_bytes() as u32,
             gsp_gmc::queue::element_size_min(),
             gsp_gmc::queue::header_align(),
@@ -2184,6 +2211,49 @@ impl Ga10xGsp {
             }
         }
     }
+}
+
+impl fw::LargeRpcIo for Ga10xGsp {
+    fn take_seq(&mut self) -> u32 {
+        let s = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        s
+    }
+
+    fn push_record(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        seq: u32,
+    ) -> core::result::Result<(), i32> {
+        Ga10xGsp::push(self, function, payload, seq)
+    }
+
+    fn wait_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+    ) -> core::result::Result<(u32, usize), i32> {
+        Ga10xGsp::wait(self, function, seq, rx, RPC_TIMEOUT_MS)
+    }
+
+    fn mark_stale_record(&mut self, function: u32, seq: u32) {
+        Ga10xGsp::mark_stale(self, function, seq);
+    }
+
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+        self.error(
+            b"rpc: large reply ended early (fn, len, tx_len)\0",
+            u64::from(function),
+            joined as u64,
+            tx_len as u64,
+            0,
+        );
+    }
+}
+
+impl Ga10xGsp {
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
         let n = m.payload_len();
@@ -2341,7 +2411,7 @@ impl Ga10xGsp {
             return false;
         }
         if self.gmc {
-            return self.mq.rx_maybe_available(&mut BarRegs(self.regs));
+            return self.mq.rx_maybe_available(&mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)));
         }
         self.msgq_used() >= 1
     }
@@ -2487,12 +2557,42 @@ impl Ga10xGsp {
         if self.gmc {
             return self.rpc_gmc(function, buf, tx_len);
         }
+        if tx_len > fw::max_rpc_payload(RPC_ABI) {
+            return self.rpc_large(function, buf, tx_len);
+        }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, &buf[..tx_len], seq)
             .map_err(|e| (e, false))?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
             .map_err(|e| (e, true))
+    }
+
+    /// A request longer than one element, sent as stock rpc.c `_issueRpcLarge` sends it: the first record
+    /// carries `function`, the rest are `CONTINUATION_RECORD`s, and each record takes its own sequence.
+    #[inline(never)]
+    fn rpc_large(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        let buf_len = buf.len();
+        fw::rpc_large(self, function, buf, tx_len, RPC_ABI).map_err(|e| match e {
+            fw::LargeRpcErr::TooLarge => (E2BIG, false),
+            fw::LargeRpcErr::Push(e, pushed) => (e, pushed),
+            fw::LargeRpcErr::Wait(e) => (e, true),
+            fw::LargeRpcErr::Overflow(len) => {
+                self.error(
+                    b"rpc: large reply does not fit the buffer (fn, len, buf)\0",
+                    u64::from(function),
+                    len as u64,
+                    buf_len as u64,
+                    0,
+                );
+                (EIO, true)
+            }
+        })
     }
 
     /// 615: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
@@ -2659,7 +2759,7 @@ impl Ga10xGsp {
                     counts[0] += 1;
                 }
                 Command::RegModify { addr, mask, val } => {
-                    self.regs.mask(addr, mask, val);
+                    self.mask(addr, mask, val);
                     counts[1] += 1;
                 }
                 Command::RegPoll {
@@ -2768,9 +2868,8 @@ impl Ga10xGsp {
         } else {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
-        if !self.bus_master {
-            unsafe { nv_rs_pci_bus_master(self.pci, true) };
-            self.bus_master = true;
+        if self.turing() {
+            self.setup_sysmem_flush()?;
         }
         self.frts_started = true;
         self.launch_reached = true;
@@ -3073,16 +3172,17 @@ impl Ga10xGsp {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
     }
 
-    /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// Allocates and programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
     /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
     /// address) so `SYS_MEMBAR` and GSP boot flushes never trigger strict-IOMMU `IO_PAGE_FAULT`.
     #[inline(never)]
-    fn program_sysmem_flush(&mut self) -> Result<(), i32> {
+    fn setup_sysmem_flush(&mut self) -> Result<(), i32> {
         self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
         let addr = self.sysmem_flush.addr();
-        if self.turing() {
-            if (addr >> 40) != 0 {
+        let turing = self.turing();
+        if turing {
+            if addr >> 40 != 0 {
                 self.error(
                     b"Turing sysmem flush DMA address exceeds 40 bits (dma)\0",
                     addr,
@@ -3092,9 +3192,16 @@ impl Ga10xGsp {
                 );
                 return Err(EINVAL);
             }
+            if let Err(error) = unsafe { self.bus_master.enable(self.pci) } {
+                self.sysmem_flush.free(&mut self.dma);
+                return Err(error);
+            }
+        }
+        self.sysmem_flush_programmed = true;
+        if turing {
             self.wr(0x10_0c10, (addr >> 8) as u32);
         } else if fsp::boots_through_fsp(self.fw_family) {
-            fsp::program_sysmem_flush(&mut PciRegIo(self.pci), addr).map_err(|_| EIO)?;
+            fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO)?;
         } else {
             self.wr(0x10_0c40, (addr >> 40) as u32);
             self.wr(0x10_0c10, (addr >> 8) as u32);
@@ -3117,7 +3224,7 @@ impl Ga10xGsp {
         if self.fw_family != GspFirmwareChipFamily::Ad10x {
             return Ok(());
         }
-        let mut io = PciRegIo(self.pci);
+        let mut io = PciRegIo(self.pci, None);
         if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
             return Ok(());
         }
@@ -3166,7 +3273,7 @@ impl Ga10xGsp {
     /// `kgspBootstrap_GH100` on GB20x: the FSP authenticates the GSP-FMC and starts it, and the FMC starts GSP-RM.
     #[inline(never)]
     fn fsp_boot(&mut self, wpr_meta_dma: u64) -> Result<(), i32> {
-        let mut io = PciRegIo(self.pci);
+        let mut io = PciRegIo(self.pci, None);
         // kfspWaitForSecureBoot_GB202
         if !poll_sleep(5_000_000, || fsp::boot_complete(&mut io) == Ok(true)) {
             self.error(b"FSP: its own boot did not complete\0", 0, 0, 0, 0);
@@ -3280,7 +3387,9 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
-        self.program_sysmem_flush()?;
+        if !self.turing() {
+            self.setup_sysmem_flush()?;
+        }
         self.bootloader_load()?;
         self.gsprm_load()?;
         self.libos_init()?;
@@ -3377,7 +3486,7 @@ impl Ga10xGsp {
                 probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
                 TensorFp32Rate,
             };
-            let mut io = PciRegIo(self.pci);
+            let mut io = PciRegIo(self.pci, None);
             let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
             let probe = probe_tensor_speed_select(&mut io);
             let mut final_rate = probe.rate;
@@ -3429,7 +3538,7 @@ impl Ga10xGsp {
         }
         // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
         {
-            let mut io = PciRegIo(self.pci);
+            let mut io = PciRegIo(self.pci, None);
             if let Some((before, target, after)) =
                 crate::adapter_start::apply_opt_in_pcie_gen_override(
                     self.pci,
@@ -3452,7 +3561,7 @@ impl Ga10xGsp {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
-            let mut io = PciRegIo(self.pci);
+            let mut io = PciRegIo(self.pci, None);
             self.launch_reached = true;
             nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).map_err(|_| EIO)?;
             let args = nv_rs_core::gpu::gsp_boot::GspRiscvBootstrapArgs {
@@ -3603,7 +3712,7 @@ impl Ga10xGsp {
         if target == 0 {
             return Ok(());
         }
-        let mut io = PciRegIo(self.pci);
+        let mut io = PciRegIo(self.pci, None);
         match set_hbm_ndiv_for_profile(&mut io, &PROFILE_GA100, target, busy_us) {
             HbmUnlockStatus::Unlocked { from, to, lock_us } => {
                 self.ga100_hbm_baseline = from.0;
@@ -3707,7 +3816,7 @@ impl Ga10xGsp {
             return true;
         }
         if self.ga100_hbm_baseline != 0 {
-            let mut io = PciRegIo(self.pci);
+            let mut io = PciRegIo(self.pci, self.teardown_writes());
             if nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
                 &mut io,
                 &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
@@ -3744,9 +3853,12 @@ impl Ga10xGsp {
             }
             self.running = false;
         }
-        // a Turing boot that stopped before FWSEC-FRTS, or a GB20x boot before its message to the FSP (no FMC file), gave
-        // no falcon an address and set up no WPR2
-        if (self.tu_falcons() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started {
+        // A boot that stopped before its first step that can start firmware on a falcon (for
+        // example, Bus Master enable rejected by suspend revocation, or a Turing/GB20x boot
+        // before FWSEC-FRTS / FSP FMC) gave no falcon an address and set up no WPR2.
+        if (!self.launch_reached && !self.running && !self.frts_started)
+            || ((self.tu_falcons() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started)
+        {
             return true;
         }
         let mut booter_unload_ok = true;
@@ -3834,7 +3946,7 @@ impl Ga10xGsp {
             let _ = poll_sleep(500_000, || {
                 self.frd(GSP, RV + 0x388) & 0x80 == 0 || self.frd(GSP, 0x040) == 0x8000_0000
             });
-            let mut io = PciRegIo(self.pci);
+            let mut io = PciRegIo(self.pci, self.teardown_writes());
             return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
         }
         // the falcons must not touch system memory any more: both reset and their state checked
@@ -3892,7 +4004,7 @@ impl Ga10xGsp {
         }
     }
 
-    fn release_os(&mut self) {
+    pub(crate) fn release_os(&mut self) {
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
             self.vbios = ptr::null_mut();
@@ -3910,29 +4022,32 @@ impl Ga10xGsp {
     /// than silently dropping an unrestored clock state.
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
-        let mut quiesced = self.unload();
-        if quiesced && self.bus_master {
-            let rc = unsafe { nv_rs_pci_bus_master(self.pci, false) };
-            if rc == 0 {
-                self.bus_master = false;
-            } else {
-                quiesced = false;
-                self.error(
-                    b"fini: PCI bus-master disable failed (errno): system memory kept\0",
-                    rc as u64,
-                    0,
-                    0,
-                    0,
-                );
+        let firmware_exposed = self.launch_reached || self.running || self.frts_started;
+        let flush_exposed = self.sysmem_flush.live && self.sysmem_flush_programmed;
+        let dma_exposed = firmware_exposed || flush_exposed;
+        let mut quiesced = true;
+        self.tearing_down = true;
+        if dma_exposed || self.bus_master.may_be_enabled() {
+            let invalidated = unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) };
+            if firmware_exposed || self.ga100_hbm_baseline != 0 {
+                quiesced = !invalidated && self.unload();
             }
-        }
-        if quiesced {
-            // the falcons are stopped and bus mastering is disabled with no pending PCIe
-            // transactions: point the flush registers away from the page before it is freed,
-            // so no stale IOVA is left for a later flush (a fault under a translating IOMMU)
-            if self.sysmem_flush.live && self.rd(0) != u32::MAX {
+            let disabled = unsafe { self.bus_master.confirm_disabled_for_gen(self.pci, self.suspend_gen) };
+            if let Err(rc) = disabled {
+                if rc != ESTALE || dma_exposed {
+                    quiesced = false;
+                    self.error(
+                        b"fini: PCI bus-master disable failed (errno): system memory kept\0",
+                        rc as u64,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+            if quiesced && !invalidated && disabled.is_ok() && flush_exposed && self.rd(0) != u32::MAX {
                 if fsp::boots_through_fsp(self.fw_family) {
-                    let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci), 0);
+                    let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci, self.teardown_writes()), 0);
                 } else {
                     self.wr(0x10_0c10, 0);
                     if !self.turing() {
@@ -3940,6 +4055,11 @@ impl Ga10xGsp {
                     }
                 }
             }
+            quiesced &= !self.teardown_write_failed.get()
+                && (!dma_exposed || !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) });
+        }
+        self.tearing_down = false;
+        if quiesced {
             self.free_all();
             if self.dma_open && self.dma.close_in_place().is_ok() {
                 self.dma_open = false;
@@ -3979,7 +4099,7 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
     if pci.is_null() || baseline == 0 {
         return false;
     }
-    let mut io = PciRegIo(pci);
+    let mut io = PciRegIo(pci, None);
     nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
         &mut io,
         &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
@@ -4118,7 +4238,7 @@ impl Ga10xGsp {
         };
         let r = msgq_gmc::send_command(
             &mut self.mq,
-            &mut BarRegs(self.regs),
+            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
             &mut mem,
             elem,
             nvdm_type,
@@ -4174,7 +4294,7 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut BarRegs(self.regs), &mut mem, elem);
+        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
         match r {
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
@@ -4661,7 +4781,7 @@ impl Ga10xGsp {
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
             let their = msgq_gmc::TxHeader::from_bytes(&hdr).unwrap_or_default();
             let r = self.mq.rx_link(
-                &mut BarRegs(self.regs),
+                &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
                 &their,
                 gsp_gmc::queue::status_queue_bytes() as u32,
                 gsp_gmc::queue::element_size_min(),
@@ -4936,19 +5056,38 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
     unsafe { Heap::<Ga10xGsp>::zeroed() }
 }
 
-/// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
-/// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
-/// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
-/// remains unrestored. `h` is the zeroed state from [`alloc_state`], allocated by the caller before the boot starts,
-/// so a failed allocation is told apart from a boot that touched the GPU.
-/// The error is `(errno, dma_leaked, pending_hbm_baseline, launch_reached)`: `launch_reached` false means the boot
-/// failed before its first step that can start firmware on a falcon, with nothing started there.
+#[cfg(test)]
+#[test]
+fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1;
+    assert!(gsp.fini().dma_closed);
+
+    gsp.sysmem_flush.live = true;
+    gsp.sysmem_flush_programmed = true;
+    assert!(!gsp.fini().dma_closed);
+    assert!(gsp.sysmem_flush.live);
+}
+
+pub(crate) struct BootFailure {
+    pub error: i32,
+    pub dma_leaked: bool,
+    pub pending_hbm: u32,
+    pub launch_reached: bool,
+    pub retained: Option<Heap<Ga10xGsp>>,
+}
+
+/// Boots GSP-RM using the zeroed state from [`alloc_state`]. On failure the caller
+/// retains any DMA owner still holding the PCI lease and any unrestored GA100 HBM baseline.
 pub(crate) fn boot(
     mut h: Heap<Ga10xGsp>,
     pci: *mut c_void,
-) -> Result<Heap<Ga10xGsp>, (i32, bool, u32, bool)> {
+    suspend_gen: u64,
+) -> Result<Heap<Ga10xGsp>, BootFailure> {
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
+    g.suspend_gen = suspend_gen;
     g.gmc = gmc_active();
     if g.gmc {
         note(
@@ -4984,7 +5123,13 @@ pub(crate) fn boot(
             0,
             0,
         );
-        return Err((EBUSY, false, 0, false));
+        return Err(BootFailure {
+            error: EBUSY,
+            dma_leaked: false,
+            pending_hbm: 0,
+            launch_reached: false,
+            retained: None,
+        });
     }
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
@@ -5008,28 +5153,39 @@ pub(crate) fn boot(
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        (e.0, false, 0, false)
+        BootFailure {
+            error: e.0,
+            dma_leaked: false,
+            pending_hbm: 0,
+            launch_reached: false,
+            retained: None,
+        }
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
-    if !fw::is_turing(family) {
-        unsafe { nv_rs_pci_bus_master(pci, true) };
-        g.bus_master = true;
+    let r = if !fw::is_turing(family) {
+        unsafe { g.bus_master.enable(pci) }
+    } else {
+        Ok(())
     }
-    let r = g.init().and_then(|()| g.boot());
+    .and_then(|()| g.init())
+    .and_then(|()| g.boot());
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;
+        #[cfg(not(test))]
+        let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
-        if dma_leaked {
-            // System memory kept on purpose (falcons were not confirmed stopped),
-            // but release the PCI lease so unbind/rmmod frees BAR0 (#739).
-            g.abandon_dma_pci();
-            let _ = h.into_raw();
-        }
-        return Err((e, dma_leaked, fini.pending_hbm_baseline, launch_reached));
+        let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);
+        return Err(BootFailure {
+            error: e,
+            dma_leaked,
+            pending_hbm: fini.pending_hbm_baseline,
+            launch_reached,
+            retained,
+        });
     }
     Ok(h)
 }

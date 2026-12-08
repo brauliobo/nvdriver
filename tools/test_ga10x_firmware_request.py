@@ -522,15 +522,26 @@ const P178: &str = "nvidia/580.178.04/gsp_ga10x.bin";
 const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 
 mod attach {
+    use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
                 EINVAL, EIO, GSP_PAGE};
 
+    const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
+    const ENOMEM: i32 = -12;
 
     fn gmc_active() -> bool { false }
 
     #[derive(Default)]
-    struct Device { wpr2_hi: u32, bus_master: Vec<bool>, flush_writes: Vec<(u32, u32)> }
+    struct Device {
+        wpr2_hi: u32,
+        dma_opens: u32,
+        bus_master: Vec<bool>,
+        bus_master_status: i32,
+        flush_addr: u64,
+        flush_error: i32,
+        flush_writes: Vec<(u32, u32)>,
+    }
     struct Regs(*mut c_void);
     impl Regs {
         fn rd(&self, reg: u32) -> u32 {
@@ -546,62 +557,125 @@ mod attach {
     unsafe fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32 {
         let dev = unsafe { &mut *pci.cast::<Device>() };
         dev.bus_master.push(enable);
-        0
+        dev.bus_master_status
     }
+    unsafe fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, _: u64) -> i32 {
+        unsafe { nv_rs_pci_bus_master(pci, false) }
+    }
+    @PCI_STATUS@
+    struct BootBusMaster(bool);
+    @BOOT_BUS_MASTER_IMPL@
     unsafe fn nv_rs_pci_widen_dma(_: *mut c_void, _: u32) -> i32 { 0 }
-    struct LinuxDma;
+    struct LinuxDma(*mut Device);
     impl LinuxDma {
-        unsafe fn from_owned_pci(_: *mut c_void, _: u32) -> Result<Self, DmaError> { Ok(Self) }
+        unsafe fn from_owned_pci(pci: *mut c_void, _: u32) -> Result<Self, DmaError> {
+            let dev = pci.cast::<Device>();
+            unsafe { (*dev).dma_opens += 1 };
+            Ok(Self(dev))
+        }
     }
     fn note(_: *mut c_void, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
     use note as error;
-    struct FlushPage;
+    struct FlushPage(u64);
     impl FlushPage {
-        fn alloc_into(&mut self, _: &mut LinuxDma, _: u64) -> Result<(), i32> { Ok(()) }
-        fn addr(&self) -> u64 { 0x1234_5678_9000 }
+        fn alloc_into(&mut self, dma: &mut LinuxDma, _: u64) -> Result<(), i32> {
+            let dev = unsafe { &*dma.0 };
+            if dev.flush_error != 0 { return Err(dev.flush_error); }
+            self.0 = if dev.flush_addr == 0 { 0x1234_5678_9000 } else { dev.flush_addr };
+            Ok(())
+        }
+        fn addr(&self) -> u64 { self.0 }
+        fn free(&mut self, _: &mut LinuxDma) { self.0 = 0; }
     }
-    struct PciRegIo(*mut c_void);
+    struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
     mod fsp {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
-        pub fn program_sysmem_flush(_: &mut super::PciRegIo, _: u64) -> Result<(), ()> { unreachable!() }
+        pub fn program_sysmem_flush(_: &mut super::PciRegIo<'_>, _: u64) -> Result<(), ()> { unreachable!() }
     }
     pub(crate) struct Ga10xGsp {
-        pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: bool,
-        fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage,
-        gmc: bool, launch_reached: bool,
+        pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
+        fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
+        gmc: bool, launch_reached: bool, suspend_gen: u64,
     }
     impl Ga10xGsp {
         @NEW_INTO@
         @READ_REG@
-        @PROGRAM_SYSMEM_FLUSH@
+        @SETUP_SYSMEM_FLUSH@
         fn wr(&self, reg: u32, value: u32) {
             let dev = unsafe { &mut *self.pci.cast::<Device>() };
+            assert_eq!(dev.bus_master.last(), Some(&true));
             dev.flush_writes.push((reg, value));
         }
         fn turing(&self) -> bool { fw::is_turing(self.fw_family) }
         fn note(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
         fn error(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
         fn init(&mut self) -> Result<(), i32> { self.fw_family = GspFirmwareChipFamily::Ga100; Ok(()) }
-        fn boot(&mut self) -> Result<(), i32> { self.program_sysmem_flush() }
+        fn boot(&mut self) -> Result<(), i32> { self.setup_sysmem_flush() }
         fn fini(&mut self) -> FiniStatus { FiniStatus { dma_closed: true, pending_hbm_baseline: 0 } }
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
+    @BOOT_FAILURE@
     @BOOT_ENTRY@
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
         let mut dev = Device { wpr2_hi: 0x10, ..Device::default() };
-        let result = boot(alloc_state().unwrap(), (&raw mut dev).cast());
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        assert_eq!(dev.dma_opens, 0);
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
-        assert_eq!(result.err(), Some((EBUSY, false, 0, false)));
+        assert_eq!(failure.error, EBUSY);
+        assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        assert_eq!(failure.pending_hbm, 0);
 
         dev.wpr2_hi = 0xf;
-        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast()).is_ok());
+        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+        assert_eq!(dev.dma_opens, 1);
         assert_eq!(dev.bus_master, [true]);
         assert_eq!(dev.flush_writes, [(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
+    }
+
+    #[test]
+    fn ga100_refuses_flush_programming_when_bus_master_enable_is_revoked() {
+        let mut dev = Device { bus_master_status: EACCES, ..Device::default() };
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        assert_eq!(failure.error, EACCES);
+        assert!(!failure.launch_reached);
+        assert_eq!(dev.bus_master, [true]);
+        assert!(dev.flush_writes.is_empty());
+    }
+
+    #[test]
+    fn turing_validates_the_flush_page_before_enabling_bus_master() {
+        for (addr, alloc_error, enable_error, result, enabled) in [
+            (0x1234_5678_9000, ENOMEM, 0, Err(ENOMEM), false),
+            (0x1234_5678_9000, 0, 0, Err(EINVAL), false),
+            (0x34_5678_9000, 0, EACCES, Err(EACCES), true),
+            (0x34_5678_9000, 0, 0, Ok(()), true),
+        ] {
+            let mut dev = Device {
+                flush_addr: addr, flush_error: alloc_error, bus_master_status: enable_error,
+                ..Device::default()
+            };
+            let mut h = alloc_state().unwrap();
+            let g = h.get();
+            g.pci = (&raw mut dev).cast();
+            g.dma = unsafe { LinuxDma::from_owned_pci(g.pci, 32).ok().unwrap() };
+            g.fw_family = GspFirmwareChipFamily::Tu10x;
+            assert_eq!(g.setup_sysmem_flush(), result);
+            assert_eq!(dev.bus_master.as_slice(), if enabled { &[true][..] } else { &[] });
+            assert_eq!(g.sysmem_flush_programmed, result.is_ok());
+            if result.is_ok() {
+                assert_eq!(dev.flush_writes, [(0x10_0c10, 0x3456_7890)]);
+            } else {
+                assert!(dev.flush_writes.is_empty());
+            }
+            if enable_error != 0 {
+                assert_eq!(g.sysmem_flush.addr(), 0);
+            }
+        }
     }
 }
 
@@ -859,7 +933,7 @@ fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
 '''
 
 
-def make_harness(source: str, image: str, core: str) -> str:
+def make_harness(source: str, image: str, core: str, pci: str) -> str:
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
@@ -868,10 +942,13 @@ def make_harness(source: str, image: str, core: str) -> str:
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
+        "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
+        "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
+        "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),
-        "@PROGRAM_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn program_sysmem_flush\("),
+        "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
         "@IS_TURING@": extract_item(core, r"^pub const fn is_turing\("),
         "@USES_TU_FALCONS@": extract_item(core, r"^pub const fn uses_tu_falcons\("),
         "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,
@@ -910,7 +987,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         core = args.core or args.image.with_name("ga10x_gsp.rs")
-        harness = make_harness(args.source.read_text(), args.image.read_text(), core.read_text())
+        harness = make_harness(
+            args.source.read_text(), args.image.read_text(), core.read_text(),
+            args.source.with_name("pci.rs").read_text(),
+        )
         if args.emit_only:
             args.emit_only.write_text(harness)
             print(f"Generated {args.emit_only}; Rust tests were not run.")

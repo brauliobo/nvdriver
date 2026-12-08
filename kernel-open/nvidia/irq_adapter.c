@@ -293,13 +293,13 @@ done:
     mutex_unlock(&owner->transition);
     return error;
 }
-int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
+static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
 {
     unsigned int i;
     int error = 0;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
-    if (owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
+    if (hardware_live && owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error) goto done;
     }
@@ -313,12 +313,16 @@ done:
     mutex_unlock(&owner->transition);
     return error;
 }
-int nv_rs_irq_close_notify(struct nv_rs_irq *owner, void (*retire)(void *))
+int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
+{
+    return irq_quiesce(owner, true);
+}
+static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)(void *))
 {
     int error;
     bool pinned_module;
     if (!owner) return -EINVAL;
-    error = nv_rs_irq_quiesce(owner);
+    error = irq_quiesce(owner, hardware_live);
     if (error) {
         bool forced_teardown = false;
         mutex_lock(&owner->transition);
@@ -359,10 +363,17 @@ int nv_rs_irq_close_notify(struct nv_rs_irq *owner, void (*retire)(void *))
         module_put(THIS_MODULE);
     return 0;
 }
-
+int nv_rs_irq_close_notify(struct nv_rs_irq *owner, void (*retire)(void *))
+{
+    return irq_close(owner, true, retire);
+}
 int nv_rs_irq_close(struct nv_rs_irq *owner)
 {
-    return nv_rs_irq_close_notify(owner, NULL);
+    return irq_close(owner, true, NULL);
+}
+int nv_rs_irq_close_lost(struct nv_rs_irq *owner)
+{
+    return irq_close(owner, false, NULL);
 }
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *owner) { return owner ? owner->count : 0; }
 unsigned int nv_rs_irq_mode(const struct nv_rs_irq *owner) { return owner ? owner->mode : 0; }

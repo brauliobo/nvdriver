@@ -9,7 +9,7 @@ use super::{
 use crate::dma::{self, CpuAccessBackend, Handle, Manager, Pin, PinKind};
 use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1);
-static ZERO_PAGE: [u8; 4096] = [0; 4096];
+pub(super) static ZERO_PAGE: [u8; 4096] = [0; 4096];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Mmu(MmuError),
