@@ -3146,6 +3146,11 @@ fn detached_unconfirmed_hbm_baseline(gpu_id: u32, dsn: u64, identity: u64) -> Op
 }
 
 #[cfg(test)]
+pub(crate) fn test_reserve_boot_slot(pci: *mut c_void, gpu_id: u32) -> u64 {
+    SLOTS[0].reserve(pci, gpu_id, 0, 0)
+}
+
+#[cfg(test)]
 pub(crate) fn test_lose_boot_slot(pci: *mut c_void, gpu_id: u32) -> u64 {
     let generation = SLOTS[0].reserve(pci, gpu_id, 0, 0);
     assert_eq!(end(gpu_id, true), Err(EIO));
