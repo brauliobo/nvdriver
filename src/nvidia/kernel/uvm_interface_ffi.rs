@@ -1,6 +1,6 @@
 //! Kernel C-ABI FFI bridge for RM-side `nvUvmInterface*` entry points (580.178.04).
 //!
-//! Backs the `nv_rs_uvm_iface_*` symbols with the zero-allocation, no-std
+//! Backs the `nv_rs_uvm_iface_*` symbols with the no-std
 //! `nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry` (76/76 handlers,
 //! 18/18 C-ABI structs verified against `/usr/src/nvidia-srv-580.178.04/common/inc/nv_uvm_types.h`).
 //!
@@ -10,6 +10,7 @@
 //! A standalone build without stock `nvidia.ko` can alias `nvUvmInterface*`
 //! directly to these entry points.
 
+use crate::kernel_vec::AutoKernelVec;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::kernel_vec::KernelVec;
 #[cfg(not(nv_rs_edu_guest))]
@@ -29,7 +30,7 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
 use nv_rs_core::uvm::interface_dispatch::{
-    UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, UvmPageDirectoryRoot,
+    PmaRange, PmaStorage, UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmPageDirectoryRoot,
     UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES,
     NV_ERR_NOT_SUPPORTED,
 };
@@ -45,7 +46,43 @@ unsafe extern "C" {
 
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
     nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
-static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
+pub(crate) type UvmInterfaceRegistry =
+    nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<AutoKernelVec<PmaRange>>;
+static mut UVM_IFACE: UvmInterfaceRegistry = new_iface_registry();
+
+pub(crate) const fn new_iface_registry() -> UvmInterfaceRegistry {
+    UvmInterfaceRegistry::with_pma_storage(false, false, AutoKernelVec::new())
+}
+
+impl PmaStorage for AutoKernelVec<PmaRange> {
+    fn entries(&self) -> &[PmaRange] {
+        self.0.as_slice()
+    }
+
+    fn entries_mut(&mut self) -> &mut [PmaRange] {
+        self.0.as_mut_slice()
+    }
+
+    fn grow_to(&mut self, len: usize) -> bool {
+        if !self.0.reserve_total(len) {
+            return false;
+        }
+        while self.0.len() < len {
+            if self.0.push(PmaRange::default()).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.0.clear_and_free();
+    }
+}
+
+pub(crate) unsafe fn clear_pma_storage() {
+    unsafe { iface_mut().clear_pma_storage() };
+}
 #[cfg(not(nv_rs_edu_guest))]
 static mut RETAINED_BRIDGE_CHAN_PAGES: [Option<RetainedBridgeChanPages>; UVM_INST_SCRATCH_LEN] =
     [const { None }; UVM_INST_SCRATCH_LEN];
@@ -90,7 +127,6 @@ fn free_bridge_pages(ptr: usize, size: usize) {
 static HAS_PENDING_BACKINGS: AtomicBool = AtomicBool::new(false);
 #[cfg(not(nv_rs_edu_guest))]
 static mut ROOT_BACKINGS: KernelVec<PageDirectoryBacking> = KernelVec::new();
-
 #[cfg(not(nv_rs_edu_guest))]
 struct PageDirectoryBacking {
     va_space: u64,
@@ -388,6 +424,7 @@ fn reclaim_retained_bridge_chan_pages(iface: &UvmInterfaceRegistry) {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) {
+    let mut retry_active_unmap = false;
     crate::rmapi_node::with_uvm_backing(|engines, _| {
         iface.retire_engine_channels(|lifetime| engines.uvm_lifetime_retired(lifetime));
         iface.reclaim_sysmem(|backing, va, bytes, active_pde3| {
@@ -398,10 +435,20 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
             };
             if retired {
                 free_owned_sysmem(backing.cpu_ptr);
+            } else if retry_unmap
+                && backing.lifetime != 0
+                && engines
+                    .uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
+                    .is_some()
+            {
+                retry_active_unmap = true;
             }
             retired
         });
     });
+    if retry_active_unmap {
+        schedule_retirement_retry(true);
+    }
     reclaim_retained_bridge_chan_pages(iface);
 }
 
@@ -532,12 +579,22 @@ fn schedule_backing_reclaim(retry: bool) {
     unsafe { nv_rs_uvm_queue_backing_reclaim(retry) };
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    pub(crate) static TEST_RETIREMENT_RETRY_COUNT: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
+}
+
 fn schedule_retirement_retry(pending: bool) {
     #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
     if pending {
         schedule_backing_reclaim(true);
     }
-    #[cfg(any(nv_rs_edu_guest, feature = "host"))]
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    if pending {
+        TEST_RETIREMENT_RETRY_COUNT.with(|count| count.set(count.get() + 1));
+    }
+    #[cfg(all(any(nv_rs_edu_guest, feature = "host"), not(all(test, not(nv_rs_edu_guest)))))]
     let _ = pending;
 }
 
@@ -548,6 +605,7 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         let _guard = LockGuard::acquire();
         reclaim_backings(iface_mut(), true);
     }
+    schedule_retirement_retry(crate::gsp_bringup::retry_access_bits_buf_frees());
     finish_retiring_parents();
 }
 
@@ -724,7 +782,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
             (if st == NvStatus::OK { status::BUSY_RETRY } else { st }, 0)
         }
     };
-    unsafe { free_retired_access_bits_bufs(&ab_bufs[..count]) };
+    free_retired_access_bits_bufs(&ab_bufs[..count]);
     finish_retiring_parents();
     st.0
 }
@@ -918,8 +976,16 @@ fn vas_has_live_system_root(iface: &UvmInterfaceRegistry, va_space: u64) -> bool
     iface.vas_hw_roots(va_space).is_some_and(|(gpu_id, _, root)| gpu_id != 0 && !root.vidmem)
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    pub(crate) static TEST_FREED_OWNED_SYSMEM: std::cell::RefCell<std::vec::Vec<usize>> =
+        const { std::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
 fn free_owned_sysmem(cpu_ptr: usize) {
     if cpu_ptr != 0 {
+        #[cfg(all(test, not(nv_rs_edu_guest)))]
+        TEST_FREED_OWNED_SYSMEM.with_borrow_mut(|freed| freed.push(cpu_ptr));
         unsafe extern "C" {
             fn nv_rs_uvm_kvfree(ptr: *mut core::ffi::c_void);
         }
@@ -1151,7 +1217,7 @@ fn finish_retiring_parents() {
             }
             count
         };
-        unsafe { free_retired_access_bits_bufs(&ab_bufs[..count]) };
+        free_retired_access_bits_bufs(&ab_bufs[..count]);
     }
 }
 
@@ -1159,7 +1225,7 @@ fn finish_retiring_parents() {
 fn finish_retiring_parent(
     iface: &mut UvmInterfaceRegistry,
     parent: UvmDestroyParent,
-    ab_bufs: &mut [MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ab_bufs: &mut [MaybeUninit<(u32, u64, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
 ) -> usize {
     match parent {
         UvmDestroyParent::Device(device) => {
@@ -1181,15 +1247,15 @@ fn finish_retiring_parent(
     }
 }
 
-unsafe fn free_retired_access_bits_bufs(ab_bufs: &[MaybeUninit<(u32, u32)>]) {
+fn free_retired_access_bits_bufs(ab_bufs: &[MaybeUninit<(u32, u64, u32)>]) {
+    let mut retry = false;
     for buffer in ab_bufs {
-        let (gpu, handle) = unsafe { buffer.assume_init() };
-        if crate::gsp_bringup::has_session_for(gpu) {
-            let _ = crate::gsp_bringup::access_bits_buf_free(gpu, handle);
-        }
+        let (gpu, generation, handle) = unsafe { buffer.assume_init() };
+        retry |= crate::gsp_bringup::access_bits_buf_free_for_session(gpu, generation, handle, true)
+            != NvStatus::OK;
     }
+    schedule_retirement_retry(retry);
 }
-
 #[inline(never)]
 fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64) -> NvStatus {
     let st = match iface.vas_hw_recovery(va_space) {
@@ -3971,10 +4037,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
                     Some(&mut gran),
                     mask_opt,
                 ) {
-                    Ok(()) => {
-                        {
+                    Ok(session_gen) => {
+                        let published = {
                             let _guard = LockGuard::acquire();
-                            iface_mut().access_bits_buf_set_gsp_backed(device, h, true);
+                            iface_mut().access_bits_buf_set_gsp_backed(device, h, session_gen)
+                        };
+                        if !published {
+                            let st = crate::gsp_bringup::access_bits_buf_free_for_session(
+                                gpu_id, session_gen, h as u32, true,
+                            );
+                            schedule_retirement_retry(st != NvStatus::OK);
+                            *handle_out = 0;
+                            return status::INVALID_STATE.0;
                         }
                         if !dirty_out.is_null() {
                             *dirty_out = u8::from(dirty);
@@ -4000,28 +4074,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
     unsafe {
-        let (gpu_id_opt, gsp_backed) = {
+        let gsp_owner = {
             let _guard = LockGuard::acquire();
             let iface = iface_mut();
             let chk = iface.access_bits_buf_has_slot(device, handle);
             if chk != NvStatus::OK {
                 return chk.0;
             }
-            (
-                iface.device_hw_ids(device).map(|(id, _)| id),
-                iface.access_bits_buf_is_gsp_backed(device, handle),
-            )
+            iface.access_bits_buf_gsp_owner(device, handle)
         };
-        // Free hardware GSP-RM object BEFORE removing registry slot so a failed
-        // transport free preserves the slot for retry/cleanup.
-        if gsp_backed {
-            if let Some(gpu_id) = gpu_id_opt {
-                if crate::gsp_bringup::has_session_for(gpu_id) {
-                    let gsp_st = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle as u32);
-                    if gsp_st != NvStatus::OK {
-                        return gsp_st.0;
-                    }
-                }
+        if let Some((gpu_id, generation)) = gsp_owner {
+            let st = crate::gsp_bringup::access_bits_buf_free_for_session(
+                gpu_id, generation, handle as u32, false,
+            );
+            if st != NvStatus::OK {
+                return st.0;
             }
         }
         let _guard = LockGuard::acquire();

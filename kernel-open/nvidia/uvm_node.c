@@ -19,6 +19,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
 #include "rmapi_node.h"
@@ -824,11 +825,13 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
+    nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    nv_rs_rm_api_unlock();
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
 }

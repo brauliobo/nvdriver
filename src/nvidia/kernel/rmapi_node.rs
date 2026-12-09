@@ -3076,22 +3076,26 @@ pub(crate) unsafe fn uvm_bind_channel_resources(
 
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        if lifetime != 0 {
-            let gpu_id = match channel_gpu_id(client, channel) {
-                Ok(gpu_id) => gpu_id,
-                Err(st) => return st,
-            };
-            if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime).is_none() {
-                return status::INVALID_STATE;
-            }
+        let gpu_id = match channel_gpu_id(client, channel) {
+            Ok(gpu_id) => gpu_id,
+            Err(st) => return st,
+        };
+        if lifetime != 0
+            && (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .uvm_engine_with_lifetime(gpu_id, lifetime)
+                .is_none()
+        {
+            return status::INVALID_STATE;
         }
-        let (st, gpu_id) = bind_channel_context(client, channel, resources);
-        if st == status::OK && gpu_id != 0
+        if gpu_id != 0
             && let Some(pde3) = pde3
             && let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
         {
-            engine.uvm_map_global_ctx_in_pde3(pde3);
+            if let Err(st) = engine.uvm_map_global_ctx_in_pde3(pde3) {
+                return st;
+            }
         }
+        let (st, _) = bind_channel_context(client, channel, resources);
         st
     }
 }

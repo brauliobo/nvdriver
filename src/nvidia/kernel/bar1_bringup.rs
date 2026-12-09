@@ -630,7 +630,7 @@ pub(crate) fn run(
     }
     // KernelBus PreUnload: the space, when one exists, then the unbind. The
     // unbind is attempted whatever happened before.
-    if space.root().is_some() {
+    if space.needs_destroy() {
         let destroyed = space.destroy(&mut io, plan);
         note(
             NOTE_DESTROY,
@@ -772,7 +772,7 @@ impl DeferredRuntimeHold {
             }
         }
         state.retire_flush(pci)?;
-        if !state.space.is_bound() && state.space.root().is_none() {
+        if !state.space.is_bound() && !state.space.needs_destroy() {
             return Ok(());
         }
         let flush = state.flush.insert(RuntimeFlush::new(pci)?);
@@ -906,14 +906,23 @@ impl RuntimeFlush {
         Ok(())
     }
 
+    fn disable_bus_master(pci: *mut c_void) -> i32 {
+        let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
+        #[cfg(all(test, not(nv_rs_edu_guest)))]
+        if rc == 0 && take_fail_bus_master_disable_after_clear() {
+            return -16;
+        }
+        rc
+    }
+
     #[inline(never)]
     fn retire(&mut self, pci: *mut c_void) -> Result<(), i32> {
         if self.programmed {
-            let error = unsafe { nv_rs_pci_bus_master(pci, false) };
+            self.retire_disabled_master = true;
+            let error = Self::disable_bus_master(pci);
             if error != 0 {
                 return Err(error);
             }
-            self.retire_disabled_master = true;
             let reg = u64::from(FLUSH_ADDRESS_REGISTER);
             pci_write32_checked(pci, reg, self.previous).map_err(|_| -5)?;
             if pci_read32_checked(pci, reg) != Ok(self.previous) {
@@ -1072,7 +1081,7 @@ fn release_runtime_space(
         space.unmap_checked(io, plan, va)?;
         *mapped_va = None;
     }
-    if space.root().is_some() {
+    if space.needs_destroy() {
         space.destroy_checked(io, plan)?;
     }
     if space.is_bound() {
@@ -1259,6 +1268,21 @@ fn compose_runtime_hold_result(
         return Err(RuntimeHoldError::Retirement { startup, error: -5 });
     }
     startup.map_err(RuntimeHoldError::Startup)
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    static TEST_FAIL_DISABLE_MASTER_AFTER_CLEAR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn set_fail_bus_master_disable_after_clear_for_test(fail: bool) {
+    TEST_FAIL_DISABLE_MASTER_AFTER_CLEAR.with(|cell| cell.set(fail));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+fn take_fail_bus_master_disable_after_clear() -> bool {
+    TEST_FAIL_DISABLE_MASTER_AFTER_CLEAR.with(|cell| cell.replace(false))
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

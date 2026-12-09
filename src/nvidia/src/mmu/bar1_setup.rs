@@ -247,7 +247,7 @@ enum Slot {
 #[derive(Debug)]
 struct Directory {
     present: bool,
-    linked: bool,
+    reusable: bool,
     released: bool,
     /// Index in the level above.
     index: u16,
@@ -361,15 +361,18 @@ pub struct Space {
     block: u32,
     /// Root and the two directories below it, as far as they exist.
     upper_count: u8,
+    top_level_released: bool,
     upper: [Level; 3],
     directories: [Directory; DIRECTORIES],
     tables: [Tables; TABLES],
     pieces: Pieces,
     ranges: [Range; MAPPINGS],
     created: bool,
+    init_confirmed: bool,
     bound: bool,
     failed: bool,
     checked_invalidation_pending: bool,
+    checked_teardown: bool,
     destroying: bool,
 }
 
@@ -483,7 +486,7 @@ impl Span {
 
 const NO_DIRECTORY: Directory = Directory {
     present: false,
-    linked: false,
+    reusable: false,
     released: false,
     index: 0,
     level: NO_LEVEL,
@@ -499,6 +502,7 @@ impl Space {
             block_mapped: false,
             block: 0,
             upper_count: 0,
+            top_level_released: false,
             upper: [NO_LEVEL; 3],
             directories: [NO_DIRECTORY; DIRECTORIES],
             tables: [NO_TABLES; TABLES],
@@ -512,9 +516,11 @@ impl Space {
             },
             ranges: [NO_RANGE; MAPPINGS],
             created: false,
+            init_confirmed: false,
             bound: false,
             failed: false,
             checked_invalidation_pending: false,
+            checked_teardown: false,
             destroying: false,
         }
     }
@@ -533,6 +539,10 @@ impl Space {
     pub fn root(&self) -> Option<u64> {
         (self.upper_count != 0).then_some(self.upper[0].address)
     }
+    pub const fn needs_destroy(&self) -> bool {
+        self.created
+    }
+
     pub const fn is_bound(&self) -> bool {
         self.bound
     }
@@ -787,7 +797,7 @@ impl Space {
             {
                 let directory = &mut self.directories[0];
                 directory.present = true;
-                directory.linked = true;
+                directory.reusable = true;
                 directory.released = false;
                 directory.index = full as u16;
                 directory.level = level;
@@ -836,8 +846,11 @@ impl Space {
         if self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if self.created {
+        if self.init_confirmed && self.bound && !self.destroying {
             return Ok(NvStatus::OK);
+        }
+        if self.created {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
         let root = match self.init_levels(io, plan) {
             Ok(Ok(root)) => root,
@@ -887,6 +900,7 @@ impl Space {
             }
             last = io.bind_timeout_check();
         }
+        self.init_confirmed = true;
         Ok(NvStatus::OK)
     }
 
@@ -1092,7 +1106,7 @@ impl Space {
 
     /// What `map` refuses, found before the first access.
     fn mappable(&self, va: u64, bytes: u64, page: PageSize) -> Result<(), NvStatus> {
-        if self.directories.iter().any(|d| d.present && !d.linked) {
+        if self.directories.iter().any(|d| d.present && !d.reusable) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let mut new_directories = 0;
@@ -1348,7 +1362,7 @@ impl Space {
         {
             let directory = &mut self.directories[at];
             directory.present = true;
-            directory.linked = false;
+            directory.reusable = false;
             directory.released = false;
             directory.index = span.directory;
             directory.level = level;
@@ -1365,7 +1379,6 @@ impl Space {
             &bar2_setup::directory_pointer(level.address).to_le_bytes(),
             1,
         )?;
-        self.directories[at].linked = true;
         Self::copy_run(io, plan, level.bar2, &wide(SPARSE), span.first_slot)?;
         for slot in 0..SLOTS {
             if slot < span.first_slot || slot > span.last_slot {
@@ -1388,6 +1401,7 @@ impl Space {
             &wide(SPARSE),
             SLOTS - 1 - span.last_slot,
         )?;
+        self.directories[at].reusable = true;
         Ok(Ok(at))
     }
 
@@ -1402,7 +1416,7 @@ impl Space {
     ) -> Result<Result<(), NvStatus>, NvStatus> {
         let at = match self.directory_at(span.directory) {
             Some(at) => {
-                if !self.directories[at].linked {
+                if !self.directories[at].reusable {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 at
@@ -1594,7 +1608,7 @@ impl Space {
         mapping: Mapping,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         self.usable()?;
-        if self.destroying {
+        if !self.init_confirmed || !self.bound || self.destroying {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let page = mapping.page.bytes();
@@ -1677,7 +1691,9 @@ impl Space {
     }
 
     fn stock_teardown_blocked(&self) -> bool {
-        self.checked_invalidation_pending || self.has_detached_small_tables()
+        self.checked_teardown
+            || self.checked_invalidation_pending
+            || self.has_detached_small_tables()
     }
 
     fn unmap_with<I: Io>(
@@ -1872,41 +1888,41 @@ impl Space {
                 continue;
             };
             let level = self.directory_level(at)?;
-            let mut slot = 0;
-            while slot < SLOTS {
-                match self.slot(at, slot) {
-                    Slot::Tables(number) => {
-                        self.clear_tables(io, plan, level, slot, number, policy)?;
-                        slot += 1;
-                    }
-                    Slot::Sparse => {
-                        let mut run = 1;
-                        while slot + run < SLOTS && self.slot(at, slot + run) == Slot::Sparse {
-                            run += 1;
-                        }
-                        Self::fill_run(
-                            io,
-                            plan,
-                            level.bar2 + (slot * 16) as u32,
-                            (run * 16) as u32,
-                        )?;
-                        slot += run;
-                    }
-                    Slot::Invalid => slot += 1,
-                    Slot::Huge => return Err(NvStatus::INVALID_ARGUMENT),
-                }
-            }
-            Self::fill_run(io, plan, lowest.bar2 + (index * 8) as u32, 8)?;
-            if matches!(policy, Invalidate::Checked) && !self.directories[at].released {
-                self.commit(io, plan, policy)?;
-            }
             if !self.directories[at].released {
+                let mut slot = 0;
+                while slot < SLOTS {
+                    match self.slot(at, slot) {
+                        Slot::Tables(number) => {
+                            self.clear_tables(io, plan, level, slot, number, policy)?;
+                            slot += 1;
+                        }
+                        Slot::Sparse => {
+                            let mut run = 1;
+                            while slot + run < SLOTS && self.slot(at, slot + run) == Slot::Sparse {
+                                run += 1;
+                            }
+                            Self::fill_run(
+                                io,
+                                plan,
+                                level.bar2 + (slot * 16) as u32,
+                                (run * 16) as u32,
+                            )?;
+                            slot += run;
+                        }
+                        Slot::Invalid => slot += 1,
+                        Slot::Huge => return Err(NvStatus::INVALID_ARGUMENT),
+                    }
+                }
+                Self::fill_run(io, plan, lowest.bar2 + (index * 8) as u32, 8)?;
+                if matches!(policy, Invalidate::Checked) {
+                    self.commit(io, plan, policy)?;
+                }
                 io.release_level(level.address)?;
                 self.directories[at].released = true;
             }
             io.bar2_drop(level.bar2, PAGE as u32)?;
             self.directories[at].present = false;
-            self.directories[at].linked = false;
+            self.directories[at].reusable = false;
             self.directories[at].released = false;
             index += 1;
         }
@@ -1940,6 +1956,9 @@ impl Space {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.destroying = true;
+        if matches!(policy, Invalidate::Checked) {
+            self.checked_teardown = true;
+        }
         if let Some(entry) = self
             .ranges
             .iter()
@@ -1961,34 +1980,43 @@ impl Space {
             let Some((_, entry)) = next else { break };
             self.remove(io, plan, entry, policy)?;
         }
-        if self.upper_count == 3 {
+        if self.upper_count == 3 && !self.top_level_released {
             self.destroy_directories(io, plan, policy)?;
         }
         while self.upper_count > 1 {
             let index = usize::from(self.upper_count) - 2;
+            let child_idx = index + 1;
             let parent = self.upper_level(index)?;
-            let child = self.upper_level(index + 1)?;
-            Self::fill_run(io, plan, parent.bar2, 8)?;
-            if matches!(policy, Invalidate::Checked) {
-                self.commit(io, plan, policy)?;
+            let child = self.upper_level(child_idx)?;
+            if !self.top_level_released {
+                Self::fill_run(io, plan, parent.bar2, 8)?;
+                if matches!(policy, Invalidate::Checked) {
+                    self.commit(io, plan, policy)?;
+                }
+                io.release_level(child.address)?;
+                self.top_level_released = true;
             }
-            io.release_level(child.address)?;
             io.bar2_drop(child.bar2, PAGE as u32)?;
+            self.top_level_released = false;
             self.upper_count = index as u8 + 1;
         }
         if self.upper_count != 0 {
             let root = self.upper_level(0)?;
-            io.release_level(root.address)?;
+            if !self.top_level_released {
+                io.release_level(root.address)?;
+                self.top_level_released = true;
+            }
             io.bar2_drop(root.bar2, PAGE as u32)?;
+            self.top_level_released = false;
             self.upper_count = 0;
         }
         if self.pieces.present {
             while self.pieces.free_count != 0 {
-                self.pieces.free_count -= 1;
-                let piece = self.pieces.free[usize::from(self.pieces.free_count)];
+                let piece = self.pieces.free[usize::from(self.pieces.free_count - 1)];
                 if self.pieces.mapped >> piece & 1 != 0 {
                     io.bar2_drop(self.pieces.bar2[usize::from(piece)], PAGE as u32)?;
                 }
+                self.pieces.free_count -= 1;
             }
             io.release_level(self.pieces.address)?;
             self.pieces.present = false;
@@ -1997,8 +2025,10 @@ impl Space {
         for tables in self.tables.iter_mut() {
             tables.present = false;
         }
+        self.checked_teardown = false;
         self.checked_invalidation_pending = false;
         self.destroying = false;
+        self.init_confirmed = false;
         self.created = false;
         Ok(())
     }

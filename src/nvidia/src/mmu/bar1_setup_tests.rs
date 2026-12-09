@@ -597,6 +597,11 @@ struct Recorder {
     fail_bar2_drop: bool,
     bar2_copy_calls: usize,
     fail_bar2_copy_at: Option<usize>,
+    bar2_fill_calls: usize,
+    fail_bar2_fill_at: Option<usize>,
+    bar2_drop_calls: usize,
+    fail_bar2_drop_at: Option<usize>,
+    fail_bar2_drop_offset: Option<u32>,
 }
 
 impl Recorder {
@@ -617,6 +622,11 @@ impl Recorder {
             fail_bar2_drop: false,
             bar2_copy_calls: 0,
             fail_bar2_copy_at: None,
+            bar2_fill_calls: 0,
+            fail_bar2_fill_at: None,
+            bar2_drop_calls: 0,
+            fail_bar2_drop_at: None,
+            fail_bar2_drop_offset: None,
         }
     }
 }
@@ -680,6 +690,11 @@ impl Io for Recorder {
         Ok(())
     }
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
+        let call = self.bar2_fill_calls;
+        self.bar2_fill_calls += 1;
+        if self.fail_bar2_fill_at == Some(call) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         assert_eq!(value, 0);
         self.bar2.push(format!("Z {offset:x} {bytes:x}"));
         Ok(())
@@ -709,8 +724,13 @@ impl Io for Recorder {
         Ok(offset)
     }
     fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus> {
+        let call = self.bar2_drop_calls;
+        self.bar2_drop_calls += 1;
         self.bar2_drops.push((offset, bytes));
-        if self.fail_bar2_drop {
+        if self.fail_bar2_drop
+            || self.fail_bar2_drop_at == Some(call)
+            || self.fail_bar2_drop_offset == Some(offset)
+        {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         Ok(())
@@ -2056,13 +2076,292 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
     );
     assert!(checked_space.root().is_some());
     assert!(checked_space.is_bound());
+    assert!(checked_io.bound);
+    assert_eq!(
+        checked_space.init_checked(&mut checked_io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        checked_space.map(
+            &mut checked_io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        ),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
     assert_eq!(
         checked_space.destroy_checked(&mut checked_io, &plan),
         Ok(())
     );
     unbind(&mut checked_io).unwrap();
+    assert!(!checked_io.bound);
     checked_space.unbound();
     assert_eq!(checked_space.root(), None);
     assert!(!checked_space.is_bound());
     assert_eq!(checked_io.inner.heap.free_ranges(), untouched.free_ranges());
+
+    // Confirmed `init_checked` preserves the fast path and permits `map`.
+    let mut ok_io = Recorder::new(untouched);
+    let mut ok_space = Space::new(inputs);
+    ok_space.instance_block_zero(&mut ok_io, &plan).unwrap();
+    assert_eq!(ok_space.init_checked(&mut ok_io, &plan), Ok(NvStatus::OK));
+    let levels_after_init = ok_io.levels.len();
+    assert_eq!(ok_space.init_checked(&mut ok_io, &plan), Ok(NvStatus::OK));
+    assert_eq!(ok_io.levels.len(), levels_after_init);
+    assert!(ok_space
+        .map(
+            &mut ok_io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .is_ok());
+    ok_space.destroy_checked(&mut ok_io, &plan).unwrap();
+    assert_eq!(ok_io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn incomplete_directory_after_sparse_suffix_failure_is_not_reused_and_tears_down() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 1 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+
+    // In `new_directory`, `Self::level` performs 1 `bar2_map` copy, then parent-pointer write
+    // performs 1 copy, then sparse-suffix initialization runs for `SLOTS - 1 - last_slot`.
+    // Fail on the first sparse-suffix copy AFTER the parent-pointer write succeeds.
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 2);
+    let request = Mapping {
+        address: 0,
+        bytes: SLOT,
+        page: PageSize::Huge,
+        downward: true,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    let dir_idx = space
+        .directory_at(1)
+        .expect("directory preserved for teardown");
+    assert!(!space.directories[dir_idx].reusable);
+
+    io.fail_bar2_copy_at = None;
+    io.bar2.clear();
+    assert_eq!(
+        space.map(
+            &mut io,
+            &plan,
+            Mapping {
+                bytes: 2 * SLOT,
+                ..request
+            }
+        ),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(
+        io.bar2.is_empty(),
+        "incomplete directory must not be reused: {:?}",
+        io.bar2
+    );
+
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_teardown_latch_blocks_stock_destroy_after_parent_write_failure_post_mailbox_commit() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+
+    // Let mailbox commit succeed (clearing `checked_invalidation_pending`), then fail
+    // `fill_run` when clearing the directory's parent pointer in `lowest.bar2`.
+    io.fail_bar2_fill_at = Some(io.bar2_fill_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    io.fail_bar2_fill_at = None;
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space.root().is_some());
+
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn destroy_directories_skips_slot_scan_and_bar2_writes_when_already_released() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let dir = space.directories[0].level;
+    let lowest = space.upper[2];
+
+    io.released.clear();
+    io.bar2_drops.clear();
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released, [dir.address]);
+    assert!(space.directories[0].present && space.directories[0].released);
+
+    io.bar2.clear();
+    io.released.clear();
+    io.bar2_drops.clear();
+    io.fail_bar2_drop_at = None;
+    space.destroy_checked(&mut io, &plan).unwrap();
+
+    // Retry must go straight to `bar2_drop(dir.bar2)` without scanning slots or touching `dir.bar2`
+    // or rewriting `lowest.bar2` for the already-released directory.
+    assert!(
+        !io.bar2
+            .iter()
+            .any(|op| op.starts_with(&format!("Z {:x} ", dir.bar2))),
+        "released directory must not be zero-filled through BAR2 on retry: {:?}",
+        io.bar2
+    );
+    assert!(
+        !io.bar2
+            .iter()
+            .any(|op| op.starts_with(&format!("Z {:x} ", lowest.bar2))),
+        "released directory must not re-clear parent slot in lowest.bar2 on retry: {:?}",
+        io.bar2
+    );
+    assert_eq!(io.bar2_drops[0], (dir.bar2, PAGE as u32));
+    assert!(!io.released.contains(&dir.address));
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn destroy_checked_records_upper_and_root_releases_before_retryable_bar2_drop() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let dir_addr = space.directories[0].level.address;
+    let upper2 = space.upper[2];
+    let upper1 = space.upper[1];
+    let upper0 = space.upper[0];
+
+    io.released.clear();
+    io.bar2_drops.clear();
+
+    // 1) Directory drops cleanly; fail on `upper[2]`'s `bar2_drop` after `release_level(upper[2])`.
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released, [dir_addr, upper2.address]);
+
+    // 2) Retry `upper[2]` drop (no duplicate `release_level` and no re-running `destroy_directories`);
+    //    then fail on `upper[1]`'s `bar2_drop` after `release_level(upper[1])`.
+    io.bar2.clear();
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released, [dir_addr, upper2.address, upper1.address]);
+    assert!(
+        !io.bar2
+            .iter()
+            .any(|op| op.starts_with(&format!("Z {:x} ", upper2.bar2))),
+        "released upper[2] must not be accessed by destroy_directories on retry: {:?}",
+        io.bar2
+    );
+
+    // 3) Retry `upper[1]` drop, then fail on root `upper[0]`'s `bar2_drop` after `release_level(upper[0])`.
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        io.released,
+        [dir_addr, upper2.address, upper1.address, upper0.address]
+    );
+    assert!(space.root().is_some());
+
+    // 4) Final retry drops root cleanly without releasing `upper[0]` a second time.
+    io.fail_bar2_drop_at = None;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(
+        io.released,
+        [dir_addr, upper2.address, upper1.address, upper0.address]
+    );
+    assert_eq!(space.root(), None);
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_teardown_keeps_ownership_until_piece_bar2_drop_succeeds() {
+    let plan = v100_plan();
+    let (_, untouched) = heap_at_post_load();
+    let mut io = Recorder::new(untouched);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert_ne!(space.pieces.mapped, 0);
+    let piece = space.pieces.mapped.trailing_zeros() as usize;
+    let offset = space.pieces.bar2[piece];
+    io.fail_bar2_drop_offset = Some(offset);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(space.root(), None);
+    assert!(space.needs_destroy());
+    assert_eq!(io.bar2_drops.last(), Some(&(offset, PAGE as u32)));
+
+    io.fail_bar2_drop_offset = None;
+    io.bar2_drops.clear();
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.bar2_drops, [(offset, PAGE as u32)]);
+    assert!(!space.needs_destroy());
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }

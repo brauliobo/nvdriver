@@ -371,6 +371,7 @@ struct JournaledPte {
 #[derive(Clone, Copy)]
 struct FailedPteRestore {
     pdb: u64,
+    pde0: u64,
     va: u64,
     pte_addr: u64,
     cleared: bool,
@@ -765,6 +766,7 @@ pub struct LiveEngine {
     pending_unmap_invalidation_pdbs: KernelVec<u64>,
     pending_unmap_invalidation_overflow: bool,
     failed_pte_restores: KernelVec<FailedPteRestore>,
+    failed_pte_restores_overflow: bool,
     unresolved_pd_migrations: KernelVec<UnresolvedPdMigration>,
     external_pd_roots: KernelVec<ExternalPdRoot>,
     /// True when `deactivate()` could not drain `unresolved_pt_detaches` (or left an active
@@ -868,6 +870,7 @@ impl LiveEngine {
             pending_unmap_invalidation_pdbs: KernelVec::new(),
             pending_unmap_invalidation_overflow: false,
             failed_pte_restores: KernelVec::new(),
+            failed_pte_restores_overflow: false,
             unresolved_pd_migrations: KernelVec::new(),
             external_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
@@ -931,6 +934,7 @@ impl LiveEngine {
         self.pending_unmap_invalidation_pdbs.clear_and_free();
         self.pending_unmap_invalidation_overflow = false;
         self.failed_pte_restores.clear_and_free();
+        self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
     }
@@ -1579,6 +1583,32 @@ impl LiveEngine {
         self.flush_tlb_checked(pde3)
     }
 
+    fn record_failed_unmap_pte(&mut self, pdb: u64, pde0: u64, va: u64, pte_addr: u64) {
+        if self.failed_pte_restores.push(FailedPteRestore {
+            pdb, pde0, va, pte_addr, cleared: false,
+        }).is_none() {
+            self.failed_pte_restores_overflow = true;
+        }
+    }
+
+    fn unmap_leaf_checked(&self, pdb: u64, pde0: u64, va: u64) -> Result<(u64, u64, u64), NvStatus> {
+        if self.arch_mode.is_maxwell() {
+            let walk = mmu_v1::walk_va(va, 16)?;
+            let pde = self.uvm_read_pde_checked(pdb + u64::from(walk.pde_index) * 8)?;
+            let pde = mmu_v1::decode_pde_multi(pde);
+            let table = match pde.aperture_small {
+                mmu_v1::PdeAperture::Invalid => 0,
+                mmu_v1::PdeAperture::VideoMemory if pde.addr_small != 0 => pde.addr_small,
+                _ => return Err(status::INVALID_STATE),
+            };
+            Ok((table, u64::from(walk.small_pte_index), 0x4000))
+        } else {
+            let slot = (va >> 21) & 0xff;
+            let table = self.uvm_v2_small_pt_checked(pde0 + slot * 16 + 8)?;
+            Ok((table, (va >> 12) & 0x1ff, 512))
+        }
+    }
+
     #[inline(never)]
     pub fn uvm_unmap_range(
         &mut self,
@@ -1595,40 +1625,59 @@ impl LiveEngine {
             Ok(pages) => pages,
             Err(st) => return st,
         };
-        let ret = (|| {
-            let mut cleared = 0;
-            while cleared < pages {
-                let va = va_base + cleared * 0x1000;
-                let (table, first, entries) = if self.arch_mode.is_maxwell() {
-                    let walk = mmu_v1::walk_va(va, 16)?;
-                    let pde = self.uvm_read_pde_checked(pde3 + u64::from(walk.pde_index) * 8)?;
-                    let pde = mmu_v1::decode_pde_multi(pde);
-                    let table = match pde.aperture_small {
-                        mmu_v1::PdeAperture::Invalid => 0,
-                        mmu_v1::PdeAperture::VideoMemory if pde.addr_small != 0 => pde.addr_small,
-                        _ => return Err(status::INVALID_STATE),
-                    };
-                    (table, u64::from(walk.small_pte_index), 0x4000)
-                } else {
-                    let slot = (va >> 21) & 0xff;
-                    let table = self.uvm_v2_small_pt_checked(pde0 + slot * 16 + 8)?;
-                    (table, (va >> 12) & 0x1ff, 512)
-                };
-                let count = (entries - first).min(pages - cleared);
-                if table != 0 {
-                    for i in first..first + count {
-                        self.pramin_write64_checked(table + i * 8, 0).map_err(|(st, _)| st)?;
+        let va_end = va_base + pages * 0x1000;
+        if self.arch_mode.is_maxwell() && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16) {
+            return st;
+        }
+        let prior_pte = |r: &FailedPteRestore| r.pdb == pde3 && (va_base..va_end).contains(&r.va);
+        let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
+        let Some(capacity) = other_ptes.checked_add(pages as usize) else {
+            return status::NO_MEMORY;
+        };
+        if !self.failed_pte_restores.reserve_total(capacity) {
+            return status::NO_MEMORY;
+        }
+        self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+        let mut processed = 0;
+        let mut clear_err = None;
+        while processed < pages {
+            let va = va_base + processed * 0x1000;
+            let (table, first, entries) = match self.unmap_leaf_checked(pde3, pde0, va) {
+                Ok(leaf) => leaf,
+                Err(st) => {
+                    clear_err.get_or_insert(st);
+                    for i in processed..pages {
+                        self.record_failed_unmap_pte(pde3, pde0, va_base + i * 0x1000, 0);
                     }
+                    break;
                 }
-                cleared += count;
+            };
+            let count = (entries - first).min(pages - processed);
+            if table != 0 {
+                for i in 0..count {
+                    let addr = table + (first + i) * 8;
+                    if clear_err.is_none() {
+                        match self.pramin_write64_checked(addr, 0) {
+                            Ok(()) => continue,
+                            Err((st, _)) => clear_err = Some(st),
+                        }
+                    }
+                    self.record_failed_unmap_pte(pde3, pde0, va + i * 0x1000, addr);
+                }
             }
-            self.flush_bus_checked()?;
-            self.flush_tlb_checked(pde3)?;
-            if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
-                self.flush_tlb_checked(extra_tlb_pde3)?;
-            }
-            Ok(())
-        })();
+            processed += count;
+        }
+        let ret = match clear_err {
+            Some(st) => Err(st),
+            None => (|| {
+                self.flush_bus_checked()?;
+                self.flush_tlb_checked(pde3)?;
+                if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
+                    self.flush_tlb_checked(extra_tlb_pde3)?;
+                }
+                Ok(())
+            })(),
+        };
         if let Err(st) = ret {
             self.record_pending_unmap_invalidation(pde3);
             if extra_tlb_pde3 != 0 && extra_tlb_pde3 != pde3 {
@@ -1637,6 +1686,7 @@ impl LiveEngine {
             return st;
         }
         self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        self.release_empty_pte_restore_capacity();
         status::OK
     }
 
@@ -2370,30 +2420,29 @@ impl LiveEngine {
         self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
     }
 
-    /// Preflights all intermediate MMU v2 page tables covering `[va_base, va_base + page_count*4K)`,
-    /// unwinding and reclaiming (or quarantining) only newly created links on any walk failure.
+    /// Prepares all intermediate page tables before writing any leaf PTE.
     #[inline(never)]
     fn prepare_v2_tables_tracked(
         &mut self,
         pde3: u64,
-        va_base: u64,
-        page_count: u64,
+        ranges: &[(u64, u64)],
         created_links: &mut KernelVec<CreatedPtLink>,
     ) -> Result<(), NvStatus> {
         self.retry_unresolved_pt_detaches_for_pdb(pde3);
         let mut ancestors = CreatedAncestorTracker::new();
-        let mut idx = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            if let Err(st) =
-                self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
-            {
-                self.retire_created_pt_links(pde3, created_links);
-                return Err(st);
+        for &(va_base, page_count) in ranges {
+            let mut idx = 0u64;
+            while idx < page_count {
+                let va = va_base + idx * 0x1000;
+                if let Err(st) =
+                    self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
+                {
+                    self.retire_created_pt_links(pde3, created_links);
+                    return Err(st);
+                }
+                let pte_start = (va >> 12) & 0x1ff;
+                idx += (512 - pte_start).min(page_count - idx);
             }
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            idx += chunk;
         }
         Ok(())
     }
@@ -2509,7 +2558,7 @@ impl LiveEngine {
         self.failed_pte_restores
             .as_slice()
             .iter()
-            .any(|restore| restore.pdb == pdb && (child..child + bytes).contains(&restore.pte_addr))
+            .any(|r| r.pdb == pdb && (r.pte_addr == 0 || (child..child + bytes).contains(&r.pte_addr)))
     }
 
     #[inline(never)]
@@ -2535,6 +2584,7 @@ impl LiveEngine {
                 restore_ok = false;
                 let _ = self.failed_pte_restores.push(FailedPteRestore {
                     pdb: pde3,
+                    pde0: 0,
                     va: entry.va,
                     pte_addr: entry.pte_addr,
                     cleared: false,
@@ -2639,7 +2689,7 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
-        self.map_ptes_in_pdb(pde3, va_base, page_count, pages_usize, restore_sparse, |page| {
+        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
             nv_rs_core::mmu::v2_map::encode_v2_pte(
                 dma_addrs.0.as_slice()[page as usize],
                 nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
@@ -2654,11 +2704,10 @@ impl LiveEngine {
     fn map_ptes_in_pdb(
         &mut self,
         pde3: u64,
-        va_base: u64,
-        page_count: u64,
+        ranges: &[(u64, u64)],
         pages_usize: usize,
         restore_sparse: bool,
-        pte: impl Fn(u64) -> u64,
+        pte: impl Fn(usize, u64) -> u64,
     ) -> NvStatus {
         // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
         // page-table tree so journal OOM never leaves newly published intermediate tables behind.
@@ -2676,50 +2725,20 @@ impl LiveEngine {
         // existing translations.
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
         if let Err(st) =
-            self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0)
+            self.prepare_v2_tables_tracked(pde3, ranges, &mut created_links.0)
         {
             self.release_empty_pte_restore_capacity();
             return st;
         }
         // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
         let mut created_leaf_cursor = 0usize;
-        let mut idx = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let (pde0_slot, pte4k) = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
-                    self.rollback_map_failure(
-                        pde3,
-                        &mut old_ptes.0,
-                        &mut created_links.0,
-                        restore_sparse,
-                    );
-                    return status::INVALID_STATE;
-                }
-                Err(st) => {
-                    self.rollback_map_failure(
-                        pde3,
-                        &mut old_ptes.0,
-                        &mut created_links.0,
-                        restore_sparse,
-                    );
-                    return st;
-                }
-            };
-            let created_leaf_idx = Self::advance_created_leaf_cursor(
-                created_links.0.as_slice(),
-                &mut created_leaf_cursor,
-                pde0_slot,
-                pte4k,
-            );
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
-                let pte_addr = pte4k + (pte_start + i) * 8;
-                let prev = match self.pramin_read64_checked(pte_addr) {
-                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-                    Ok(_) => {
+        for (range, &(va_base, page_count)) in ranges.iter().enumerate() {
+            let mut idx = 0u64;
+            while idx < page_count {
+                let va = va_base + idx * 0x1000;
+                let (pde0_slot, pte4k) = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
                         self.rollback_map_failure(
                             pde3,
                             &mut old_ptes.0,
@@ -2738,35 +2757,67 @@ impl LiveEngine {
                         return st;
                     }
                 };
-                if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte_addr, pte(idx + i))
-                {
-                    // Only include the current page in rollback if either 32-bit half may have
-                    // been stored; a failure before any store preserves an existing exact remap.
-                    if may_have_stored {
-                        let _ = old_ptes.0.push(JournaledPte {
-                            va: va + i * 0x1000,
-                            pte_addr,
-                            prev,
-                            created_leaf_idx,
-                        });
+                let created_leaf_idx = Self::advance_created_leaf_cursor(
+                    created_links.0.as_slice(),
+                    &mut created_leaf_cursor,
+                    pde0_slot,
+                    pte4k,
+                );
+                let pte_start = (va >> 12) & 0x1ff;
+                let chunk = (512 - pte_start).min(page_count - idx);
+                for i in 0..chunk {
+                    let pte_addr = pte4k + (pte_start + i) * 8;
+                    let prev = match self.pramin_read64_checked(pte_addr) {
+                        Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                        Ok(_) => {
+                            self.rollback_map_failure(
+                                pde3,
+                                &mut old_ptes.0,
+                                &mut created_links.0,
+                                restore_sparse,
+                            );
+                            return status::INVALID_STATE;
+                        }
+                        Err(st) => {
+                            self.rollback_map_failure(
+                                pde3,
+                                &mut old_ptes.0,
+                                &mut created_links.0,
+                                restore_sparse,
+                            );
+                            return st;
+                        }
+                    };
+                    if let Err((st, may_have_stored)) =
+                        self.pramin_write64_checked(pte_addr, pte(range, idx + i))
+                    {
+                        // Only include the current page in rollback if either 32-bit half may have
+                        // been stored; a failure before any store preserves an existing exact remap.
+                        if may_have_stored {
+                            let _ = old_ptes.0.push(JournaledPte {
+                                va: va + i * 0x1000,
+                                pte_addr,
+                                prev,
+                                created_leaf_idx,
+                            });
+                        }
+                        self.rollback_map_failure(
+                            pde3,
+                            &mut old_ptes.0,
+                            &mut created_links.0,
+                            restore_sparse,
+                        );
+                        return st;
                     }
-                    self.rollback_map_failure(
-                        pde3,
-                        &mut old_ptes.0,
-                        &mut created_links.0,
-                        restore_sparse,
-                    );
-                    return st;
+                    let _ = old_ptes.0.push(JournaledPte {
+                        va: va + i * 0x1000,
+                        pte_addr,
+                        prev,
+                        created_leaf_idx,
+                    });
                 }
-                let _ = old_ptes.0.push(JournaledPte {
-                    va: va + i * 0x1000,
-                    pte_addr,
-                    prev,
-                    created_leaf_idx,
-                });
+                idx += chunk;
             }
-            idx += chunk;
         }
         if let Err(st) = self.flush_bus_checked() {
             self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
@@ -3600,7 +3651,7 @@ impl LiveEngine {
             return status::OK;
         }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        match self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0) {
+        match self.prepare_v2_tables_tracked(pde3, &[(va_base, page_count)], &mut created_links.0) {
             Ok(()) => {
                 if !created_links.0.is_empty() {
                     self.prepared_map_pdb = pde3;
@@ -3663,7 +3714,7 @@ impl LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        match self.prepare_v2_tables_tracked(pde3, va_base, page_count, &mut created_links.0) {
+        match self.prepare_v2_tables_tracked(pde3, &[(va_base, page_count)], &mut created_links.0) {
             Ok(()) => status::OK,
             Err(st) => st,
         }
@@ -3755,7 +3806,7 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        self.map_ptes_in_pdb(pde3, va_base, page_count, pages_usize, restore_sparse, |page| {
+        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
             default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)
         })
     }
@@ -4101,8 +4152,22 @@ impl LiveEngine {
         if recover_ptes {
             for index in 0..self.failed_pte_restores.len() {
                 let restore = self.failed_pte_restores.as_slice()[index];
-                if !restore.cleared && self.pramin_write64_checked(restore.pte_addr, 0).is_ok() {
-                    self.failed_pte_restores.as_mut_slice()[index].cleared = true;
+                if restore.cleared {
+                    continue;
+                }
+                let addr = if restore.pte_addr != 0 {
+                    restore.pte_addr
+                } else {
+                    match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
+                        Ok((0, _, _)) => 0,
+                        Ok((table, first, _)) => table + first * 8,
+                        Err(_) => continue,
+                    }
+                };
+                if addr == 0 || self.pramin_write64_checked(addr, 0).is_ok() {
+                    let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
+                    slot.pte_addr = addr;
+                    slot.cleared = true;
                 }
             }
         }
@@ -4467,86 +4532,36 @@ impl LiveEngine {
     /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
     /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
     #[inline(never)]
-    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) {
+    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
         if !self.active || self.pci.is_null() || pde3 == 0 {
-            return;
+            return Err(status::INVALID_STATE);
         }
         let globals = self.global_ctx_buffers_phys();
-        for &(va_base, phys_base, size) in &globals {
-            if va_base == 0 || phys_base == 0 || size == 0 {
-                continue;
-            }
-            let pages = size / mmu_v2::PAGE_4K;
-            for p in 0..pages {
-                let va = va_base + p * mmu_v2::PAGE_4K;
-                let phys = phys_base + p * mmu_v2::PAGE_4K;
-                let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
-
-                let e3_addr = pde3 + u64::from(i3) * 8;
-                let e3 = u64::from(self.pramin_read32(e3_addr))
-                    | (u64::from(self.pramin_read32(e3_addr + 4)) << 32);
-                let pde2 = if (e3 & 0x6) == 0 {
-                    let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
-                    };
-                    self.pramin_zero(pg, 0x1000);
-                    self.pramin_write64(e3_addr, mmu_v2::make_single_pde(pg, true));
-                    pg
-                } else {
-                    ((e3 >> 8) & 0x01ff_ffff) << 12
-                };
-
-                let e2_addr = pde2 + u64::from(i2) * 8;
-                let e2 = u64::from(self.pramin_read32(e2_addr))
-                    | (u64::from(self.pramin_read32(e2_addr + 4)) << 32);
-                let pde1 = if (e2 & 0x6) == 0 {
-                    let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
-                    };
-                    self.pramin_zero(pg, 0x1000);
-                    self.pramin_write64(e2_addr, mmu_v2::make_single_pde(pg, true));
-                    pg
-                } else {
-                    ((e2 >> 8) & 0x01ff_ffff) << 12
-                };
-
-                let e1_addr = pde1 + u64::from(i1) * 8;
-                let e1 = u64::from(self.pramin_read32(e1_addr))
-                    | (u64::from(self.pramin_read32(e1_addr + 4)) << 32);
-                let pde0 = if (e1 & 0x6) == 0 {
-                    let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
-                    };
-                    self.pramin_zero(pg, 0x1000);
-                    self.pramin_write64(e1_addr, mmu_v2::make_single_pde(pg, true));
-                    pg
-                } else {
-                    ((e1 >> 8) & 0x01ff_ffff) << 12
-                };
-
-                let e0_small_addr = pde0 + u64::from(i0) * 16 + 8;
-                let e0 = u64::from(self.pramin_read32(e0_small_addr))
-                    | (u64::from(self.pramin_read32(e0_small_addr + 4)) << 32);
-                let pt = if (e0 & 0x6) == 0 {
-                    let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
-                    };
-                    self.pramin_zero(pg, 0x1000);
-                    self.pramin_write64(e0_small_addr, mmu_v2::make_dual_pde_small(pg, true));
-                    pg
-                } else {
-                    ((e0 >> 8) & 0x01ff_ffff) << 12
-                };
-
-                let pte = mmu_v2::make_pte_4k(phys, true, Protection::ReadWriteAtomic, true);
-                self.pramin_write64(pt + u64::from(ip) * 8, pte);
-            }
+        let ranges = globals.map(|(va, phys, size)| (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K }));
+        let pages = ranges.iter().map(|&(_, count)| count).sum::<u64>() as usize;
+        if pages == 0 {
+            return Ok(());
         }
-        self.flush_bus();
-        self.flush_tlb_diagnostic(pde3);
+        if !self.uses_mmu_v2() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
+            mmu_v2::make_pte_4k(
+                globals[range].1 + page * mmu_v2::PAGE_4K,
+                true,
+                Protection::ReadWriteAtomic,
+                true,
+            )
+        });
+        if st != status::OK {
+            return Err(st);
+        }
+        Ok(())
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -5929,6 +5944,7 @@ impl LiveEngine {
             && self.prepared_map_links.is_empty()
             && !self.pending_unmap_invalidation
             && self.failed_pte_restores.is_empty()
+            && !self.failed_pte_restores_overflow
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
@@ -10253,6 +10269,7 @@ mod tests {
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
         runlist_writes: Vec<(u64, u32)>,
+        ccsr_writes: Vec<(u64, u32)>,
         ccsr_unbinds: Vec<u64>,
         ccsr_disables: Vec<u64>,
         fail_ccsr_write: Option<u64>,
@@ -10316,6 +10333,7 @@ mod tests {
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
                 runlist_writes: Vec::new(),
+                ccsr_writes: Vec::new(),
                 ccsr_unbinds: Vec::new(),
                 ccsr_disables: Vec::new(),
                 fail_ccsr_write: None,
@@ -10481,6 +10499,9 @@ mod tests {
             if self.fail_ccsr_write == Some(offset) {
                 self.fail_ccsr_write = None;
                 return Err(status::INVALID_STATE);
+            }
+            if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) {
+                self.ccsr_writes.push((offset, val));
             }
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) && offset % 8 == 0 && val == 0 {
                 self.ccsr_unbinds.push(offset);
@@ -11064,7 +11085,7 @@ mod tests {
         assert!(eng.failed_pte_restores.reserve_one());
         let reserved = eng.failed_pte_restores.cap();
         let mut created = AutoKernelVec::new();
-        assert_eq!(eng.prepare_v2_tables_tracked(pdb, va, 1, &mut created.0), Ok(()));
+        assert_eq!(eng.prepare_v2_tables_tracked(pdb, &[(va, 1)], &mut created.0), Ok(()));
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&leaf));
         assert_eq!(eng.failed_pte_restores.cap(), reserved);
@@ -11090,7 +11111,7 @@ mod tests {
         assert_eq!(eng.failed_pte_restores.cap(), 0);
 
         let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
-        let restore = FailedPteRestore { pdb, va, pte_addr: pte, cleared: false };
+        let restore = FailedPteRestore { pdb, pde0: 0, va, pte_addr: pte, cleared: false };
         assert!(eng.failed_pte_restores.push(restore).is_some());
         let restore_capacity = eng.failed_pte_restores.cap();
         assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0), status::OK);
@@ -11421,14 +11442,16 @@ mod tests {
         let detach_cap = eng.unresolved_pt_detaches.cap();
         let prepared = eng.prepared_map_links.as_slice().to_vec();
         let pte_table = eng.walk_v2_pte4k_checked(pdb, PAGE).unwrap().unwrap();
-        eng.failed_pte_restores
+        assert!(eng
+            .failed_pte_restores
             .push(FailedPteRestore {
                 pdb,
+                pde0: 0,
                 va: PAGE,
                 pte_addr: pte_table + 8,
                 cleared: false,
             })
-            .unwrap();
+            .is_some());
         let failed_restores = eng.failed_pte_restores.as_slice().to_vec();
         let restore_cap = eng.failed_pte_restores.cap();
         let prepared_cap = eng.prepared_map_links.cap();
@@ -13596,7 +13619,7 @@ mod tests {
             assert_eq!(engine.pramin_write64_checked(leaf_b, 0), Ok(()));
             for offset in [0, 8] {
                 assert!(engine.failed_pte_restores.push(FailedPteRestore {
-                    pdb: pdb_a, va: va + offset / 8 * 0x1000, pte_addr: pte_a + offset, cleared: false,
+                    pdb: pdb_a, pde0: 0, va: va + offset / 8 * 0x1000, pte_addr: pte_a + offset, cleared: false,
                 }).is_some());
             }
             engine.record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
@@ -13627,6 +13650,100 @@ mod tests {
             }
             assert!(engine.failed_pte_restores.is_empty());
         }
+    }
+
+    #[test]
+    fn uvm_unmap_range_records_all_uncleared_ptes_across_failure_until_cleared() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut pool = LiveEnginePool::new();
+        let (lt, pde3, pde0, pte_addrs, va_base) = {
+            let eng = &mut pool.engines[0];
+            eng.active = true;
+            eng.gpu_id = 62;
+            eng.pci_generation = 1;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            let (lt, eng) = pool.uvm_engine(62).unwrap();
+            let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+            let va_base = 0x1_0000_0000u64;
+            // Map 4 pages across 2 PDE0 slots (pages 0..=1 at end of slot 0, pages 2..=3 at start of slot 1)
+            // or 4 contiguous pages starting at va_base + 510 * 0x1000.
+            let span_va = va_base + 510 * 0x1000;
+            assert_eq!(
+                eng.uvm_map_pages(pde3, pde0, span_va, &[0x20_0000, 0x21_0000, 0x22_0000, 0x23_0000]),
+                Some(Ok(()))
+            );
+            let pte_addrs: Vec<u64> = (0..4)
+                .map(|i| {
+                    let va = span_va + i * 0x1000;
+                    let slot = (va >> 21) & 0xff;
+                    let pde0_slot = pde0 + slot * 16 + 8;
+                    let leaf = (mock.with(|m| m.read64(pde0_slot)) >> 8) << 12;
+                    leaf + ((va >> 12) & 0x1ff) * 8
+                })
+                .collect();
+            (lt, pde3, pde0, pte_addrs, span_va)
+        };
+
+        {
+            let eng = &mut pool.engines[0];
+            let before = pte_addrs.iter().map(|&pte| mock.with(|m| m.read64(pte))).collect::<Vec<_>>();
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(eng.uvm_unmap_range(pde3, pde0, va_base, 4 * 0x1000, 0), status::NO_MEMORY);
+            assert!(eng.failed_pte_restores.is_empty());
+            assert_eq!(pte_addrs.iter().map(|&pte| mock.with(|m| m.read64(pte))).collect::<Vec<_>>(), before);
+        }
+
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addrs[1]);
+            m.fail_read_phys = Some(pde0 + 16 + 8);
+            m.fail_read_remaining = usize::MAX;
+        });
+        {
+            let eng = &mut pool.engines[0];
+            assert_eq!(
+                eng.uvm_unmap_range(pde3, pde0, va_base, 4 * 0x1000, 0),
+                status::INVALID_STATE
+            );
+            assert_eq!(mock.with(|m| m.read64(pte_addrs[0])), 0);
+            assert_ne!(mock.with(|m| m.read64(pte_addrs[1])), 0);
+            assert_ne!(mock.with(|m| m.read64(pte_addrs[2])), 0);
+            assert_ne!(mock.with(|m| m.read64(pte_addrs[3])), 0);
+            assert_eq!(eng.failed_pte_restores.len(), 3);
+            assert_eq!(
+                eng.failed_pte_restores.as_slice().iter().map(|r| (r.va, r.pte_addr)).collect::<Vec<_>>(),
+                [(va_base + 0x1000, pte_addrs[1]), (va_base + 0x2000, 0), (va_base + 0x3000, 0)]
+            );
+
+            // A subsequent confirmed full invalidation clears `pending_unmap_invalidation`,
+            // yet `failed_pte_restores` keeps all 3 uncleared entries so `pt_clean` stays false
+            // and `uvm_lifetime` stays pinned on `deactivate()`.
+            assert_eq!(eng.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly), 0);
+            assert!(!eng.pending_unmap_invalidation);
+            assert_eq!(eng.failed_pte_restores.len(), 3);
+            assert!(!eng.deactivate());
+            assert!(eng.pt_quiescence_unconfirmed());
+        }
+        assert!(!pool.uvm_lifetime_retired(lt));
+
+        // Quiesced teardown retries and clears every recorded PTE once PRAMIN recovers.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_read_phys = None;
+        });
+        assert_eq!(
+            crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 62, mock.pci(), 1),
+            Ok(true)
+        );
+        assert!(pool.uvm_lifetime_retired(lt));
+        for &pte in &pte_addrs {
+            assert_eq!(mock.with(|m| m.read64(pte)), 0);
+        }
+        assert!(pool.engines[0].failed_pte_restores.is_empty());
+        pool.clear_and_free();
     }
 
     #[test]
@@ -14913,6 +15030,7 @@ mod tests {
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb: pdb_a,
+                pde0: 0,
                 va,
                 pte_addr: pte4k_a,
                 cleared: false,
@@ -15513,6 +15631,7 @@ mod tests {
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb: old,
+                pde0: 0,
                 va,
                 pte_addr: leaf,
                 cleared: false,
@@ -15590,6 +15709,7 @@ mod tests {
             .failed_pte_restores
             .push(FailedPteRestore {
                 pdb: old,
+                pde0: 0,
                 va,
                 pte_addr: leaf,
                 cleared: false,
@@ -16192,13 +16312,13 @@ mod tests {
     impl Drop for UvmFfiFixture {
         fn drop(&mut self) {
             use crate::uvm_interface_ffi::{nv_rs_uvm_reclaim_backings, test_iface_registry};
-            use nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry;
+            use crate::uvm_interface_ffi::new_iface_registry;
 
             unsafe {
                 let eng = &mut (*self.pool).engines[0];
                 eng.clear_and_free();
                 *eng = LiveEngine::new();
-                *test_iface_registry() = UvmInterfaceRegistry::new(false, false);
+                *test_iface_registry() = new_iface_registry();
                 nv_rs_uvm_reclaim_backings();
             }
         }
@@ -17444,6 +17564,409 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn uvm_bind_channel_resources_propagates_global_ctx_map_failure_and_rolls_back() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_bind_channel_resources, nv_rs_uvm_iface_release_channel,
+            test_iface_registry,
+        };
+        use nv_rs_abi::{CardInfo, Wire};
+        use nv_rs_core::rmapi::{
+            channel,
+            gpu::{Bound, GpuFacts},
+            memory::{self, NoOs},
+            server::{Caller, ObjectRef, Objects, Scope},
+            system::Gpu,
+        };
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        let node = unsafe { &mut *rm.node };
+        let gpu_id = UvmFfiFixture::GPU_ID;
+        let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+        card.gpu_id = gpu_id;
+        node.gpus
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpus.open(0).unwrap();
+
+        let (client, dev, vas, group, share, ch, userd) = (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
+        let (pde3, pde0, bundle_phys, pagepool_phys, inst) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.num_channels = 4096;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+            let bundle_phys = eng
+                .alloc_vram(u64::from(GOLDEN_BUNDLE_CB_SIZE), 0x1000)
+                .unwrap();
+            let pagepool_phys = eng.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000).unwrap();
+            eng.bundle_cb_phys = bundle_phys;
+            eng.pagepool_phys = pagepool_phys;
+            eng.attrib_cb_phys = 0;
+
+            let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            node.classes
+                .memory
+                .insert(memory::Object {
+                    client,
+                    handle: userd,
+                    gpu: gpu_id,
+                    size: 0x1000,
+                    p2p: 0,
+                    duped: false,
+                    backing: memory::Backing::Video {
+                        offset: userd_address,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                })
+                .unwrap();
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut NoOs,
+                engine: eng,
+                nested: &mut [],
+            };
+            let caller = Caller {
+                owner: 1,
+                pid: 0,
+                admin: true,
+                gpu_access: 1,
+                pinned: false,
+            };
+            let scope = Scope {
+                caller: &caller,
+                owner_of: &|_| Some(1),
+                isolation_of: &|_| Some(1),
+                internal: &|_, class| Some(0x100 + class),
+            };
+            let mut construct = |parent, handle, class, params: &mut [u8]| {
+                let object = ObjectRef {
+                    client,
+                    handle,
+                    parent,
+                    class,
+                    internal_class: class,
+                };
+                assert_eq!(
+                    bound.construct(
+                        &object,
+                        nv_rs_core::resources::lookup(class).unwrap(),
+                        params,
+                        &scope,
+                    ),
+                    status::OK
+                );
+            };
+            construct(client, dev, 0x80, &mut [0; 0x38]);
+            construct(dev, vas, 0x90f1, &mut [0; 0x38]);
+            let mut group_params = [0; channel::GROUP_PARAMS];
+            group_params[12..16].copy_from_slice(&1u32.to_le_bytes());
+            construct(dev, group, channel::CLASS_GROUP, &mut group_params);
+            let mut share_params = [0; channel::SHARE_PARAMS];
+            share_params[..4].copy_from_slice(&vas.to_le_bytes());
+            construct(group, share, channel::CLASS_SHARE, &mut share_params);
+            let mut channel_params = [0; channel::CHANNEL_PARAMS];
+            channel_params[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            channel_params[0x10..0x14].copy_from_slice(&1024u32.to_le_bytes());
+            channel_params[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
+            channel_params[0x20..0x24].copy_from_slice(&userd.to_le_bytes());
+            construct(group, ch, channel::CLASS_CHANNEL, &mut channel_params);
+            let inst = node
+                .classes
+                .channels
+                .channel(client, ch)
+                .unwrap()
+                .instance
+                .address;
+            (pde3, pde0, bundle_phys, pagepool_phys, inst)
+        };
+        let uvm_vas = fixture.create_vas(pde3, pde0);
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch).unwrap() };
+
+        let floor = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            assert!(eng.free_pt_4k.is_empty());
+            let floor = eng.vram_floor;
+            eng.vram_floor = eng.vram_cursor - 0x1000;
+            floor
+        };
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) },
+            status::NO_MEMORY.0
+        );
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.vram_floor = floor;
+            assert!(!node.classes.channels.channel(client, ch).unwrap().context_bound);
+            for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA] {
+                assert_eq!(eng.walk_v2_pte4k_checked(pde3, va), Ok(None));
+            }
+        }
+
+        let mut tlb_before = mock.with(|m| m.tlb_flushes);
+        mock.with(|m| m.fail_tlb_after = Some(tlb_before));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) },
+            status::INVALID_STATE.0
+        );
+        unsafe {
+            assert!(!node.classes.channels.channel(client, ch).unwrap().context_bound);
+            assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0);
+            let eng = &(*fixture.pool).engines[0];
+            assert!(eng.pending_unmap_invalidation);
+            assert!(!eng.unresolved_pt_detaches.is_empty());
+            for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA] {
+                let leaf = eng.walk_v2_pte4k_checked(pde3, va).unwrap().unwrap();
+                assert_eq!(mock.with(|m| m.read64(leaf + ((va >> 12) & 0x1ff) * 8)), 0);
+            }
+        }
+
+        // After recovery, binding succeeds, retires the quarantine, promotes context, and maps both buffers.
+        mock.with(|m| m.fail_tlb_after = None);
+        tlb_before = mock.with(|m| m.tlb_flushes);
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) },
+            status::OK.0
+        );
+        assert!(mock.with(|m| m.tlb_flushes) > tlb_before);
+        unsafe {
+            assert!(node.classes.channels.channel(client, ch).unwrap().context_bound);
+            assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0x40_0004);
+            let eng = &(*fixture.pool).engines[0];
+            let b_leaf = eng.walk_v2_pte4k_checked(pde3, GOLDEN_BUNDLE_CB_VA).unwrap().unwrap();
+            let b_pte = mock.with(|m| m.read64(b_leaf + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8));
+            assert_eq!((b_pte >> 8) << 12, bundle_phys);
+            let p_leaf = eng.walk_v2_pte4k_checked(pde3, GOLDEN_PAGEPOOL_VA).unwrap().unwrap();
+            let p_pte = mock.with(|m| m.read64(p_leaf + ((GOLDEN_PAGEPOOL_VA >> 12) & 0x1ff) * 8));
+            assert_eq!((p_pte >> 8) << 12, pagepool_phys);
+            assert_eq!(nv_rs_uvm_iface_release_channel(retained), status::OK.0);
+            node.classes
+                .channels
+                .channel_free(&mut (*fixture.pool).engines[0], client, ch);
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn owned_sysmem_reclaim_queues_delayed_retry_on_active_engine_unmap_failure() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_memory_alloc_sys, nv_rs_uvm_iface_memory_free,
+            nv_rs_uvm_reclaim_backings, TEST_FREED_OWNED_SYSMEM, TEST_RETIREMENT_RETRY_COUNT,
+        };
+        use nv_rs_core::uvm::interface_abi::UvmGpuAllocInfo;
+
+        unsafe extern "C" {
+            fn nv_rs_uvm_kvzalloc(bytes: usize) -> *mut c_void;
+        }
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let (pde3, pde0) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+            eng.active = true;
+            eng.gpu_id = UvmFfiFixture::GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = floor;
+            eng.vram_cursor = cursor;
+            eng.uvm_create_vas().unwrap()
+        };
+        let vas = fixture.create_vas(pde3, pde0);
+        let cpu_ptr = unsafe { nv_rs_uvm_kvzalloc(4096) } as usize;
+        assert_ne!(cpu_ptr, 0);
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let page = 0x20_0000u64;
+        let mut va = 0u64;
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_memory_alloc_sys(vas, 4096, &page, 1, &mut va, &mut info, cpu_ptr) },
+            status::OK.0
+        );
+
+        TEST_FREED_OWNED_SYSMEM.with_borrow_mut(|v| v.clear());
+        TEST_RETIREMENT_RETRY_COUNT.with(|c| c.set(0));
+        mock.with(|m| m.fail_tlb_flush = true);
+        unsafe { nv_rs_uvm_iface_memory_free(vas, va) };
+        assert!(TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.is_empty()));
+
+        // Worker pass fails on the matching active engine: backing stays pinned and delayed retry is queued.
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.is_empty()));
+        assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
+
+        // Once unmap succeeds, backing is freed and no further delayed retry is queued.
+        mock.with(|m| m.fail_tlb_flush = false);
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.clone()), [cpu_ptr]);
+        assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn deferred_parent_finalization_retries_failed_access_bits_free_only_for_owning_session() {
+        use crate::gsp_bringup::{
+            set_test_access_bits_session, take_test_access_bits_calls, TestAccessBitsSessionState,
+        };
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_session_destroy,
+            nv_rs_uvm_reclaim_backings, test_iface_registry, TEST_RETIREMENT_RETRY_COUNT,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let (pde3, pde0) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.gpu_id = UvmFfiFixture::GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.vram_floor = 0x1000_0000;
+            eng.vram_cursor = 0x1200_0000;
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            eng.uvm_create_vas().unwrap()
+        };
+
+        // Case 1: Deferred parent finalization retries failed GSP free while owning session is active,
+        // then discards the retry record upon success.
+        let (vas1, dev1, sess1) = fixture.create_vas_with_parents(pde3, pde0);
+        let ab1 = unsafe {
+            let reg = test_iface_registry();
+            let h = reg.access_bits_buf_alloc(dev1).unwrap();
+            assert!(reg.access_bits_buf_set_gsp_backed(dev1, h, 101));
+            let tsg = reg
+                .tsg_allocate(vas1, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                .unwrap();
+            let params = UvmGpuChannelAllocParams {
+                num_gp_fifo_entries: 1024,
+                gp_fifo_loc: 1,
+                gp_put_loc: 1,
+            };
+            let (mut ch, mut rl, mut chid, mut bar0) = (0, 0, 0, 0);
+            assert_eq!(
+                nv_rs_uvm_iface_channel_allocate(
+                    tsg, &params, 0x8000, 0x9000, 0x2000, &mut ch, &mut rl, &mut chid, &mut bar0,
+                ),
+                status::OK.0
+            );
+            h as u32
+        };
+
+        set_test_access_bits_session(Some(TestAccessBitsSessionState {
+            gpu_id: UvmFfiFixture::GPU_ID,
+            session_gen: 101,
+            handle: ab1,
+            free_status: status::TIMEOUT,
+            calls: Vec::new(),
+        }));
+        TEST_RETIREMENT_RETRY_COUNT.with(|c| c.set(0));
+        mock.with(|m| m.tsg_preempt_read = Err(status::INVALID_STATE));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(sess1) },
+            status::INVALID_STATE.0
+        );
+        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        TEST_RETIREMENT_RETRY_COUNT.with(|c| c.set(0));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 101, ab1)]);
+        assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
+
+        // Retry with same session succeeding discards the record.
+        set_test_access_bits_session(Some(TestAccessBitsSessionState {
+            gpu_id: UvmFfiFixture::GPU_ID,
+            session_gen: 101,
+            handle: ab1,
+            free_status: status::OK,
+            calls: Vec::new(),
+        }));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 101, ab1)]);
+        assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(take_test_access_bits_calls().is_empty());
+
+        // Case 2: If the owning session retires and a replacement session starts on the same GPU,
+        // the pending free record is discarded and NEVER replayed against the replacement session.
+        let (vas2, dev2, sess2) = fixture.create_vas_with_parents(pde3, pde0);
+        let ab2 = unsafe {
+            let reg = test_iface_registry();
+            let h = reg.access_bits_buf_alloc(dev2).unwrap();
+            assert!(reg.access_bits_buf_set_gsp_backed(dev2, h, 202));
+            let tsg = reg
+                .tsg_allocate(vas2, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                .unwrap();
+            let params = UvmGpuChannelAllocParams {
+                num_gp_fifo_entries: 1024,
+                gp_fifo_loc: 1,
+                gp_put_loc: 1,
+            };
+            let (mut ch, mut rl, mut chid, mut bar0) = (0, 0, 0, 0);
+            assert_eq!(
+                nv_rs_uvm_iface_channel_allocate(
+                    tsg, &params, 0xc000, 0xd000, 0x2000, &mut ch, &mut rl, &mut chid, &mut bar0,
+                ),
+                status::OK.0
+            );
+            h as u32
+        };
+
+        set_test_access_bits_session(Some(TestAccessBitsSessionState {
+            gpu_id: UvmFfiFixture::GPU_ID,
+            session_gen: 202,
+            handle: ab2,
+            free_status: status::TIMEOUT,
+            calls: Vec::new(),
+        }));
+        mock.with(|m| m.tsg_preempt_read = Err(status::INVALID_STATE));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(sess2) },
+            status::INVALID_STATE.0
+        );
+        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 202, ab2)]);
+
+        set_test_access_bits_session(Some(TestAccessBitsSessionState {
+            gpu_id: UvmFfiFixture::GPU_ID,
+            session_gen: 203,
+            handle: ab2,
+            free_status: status::OK,
+            calls: Vec::new(),
+        }));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(take_test_access_bits_calls().is_empty());
+        set_test_access_bits_session(None);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_page_directory_ffi_recovers_unset_and_preserves_rm_branch() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_memory_alloc_fb, nv_rs_uvm_iface_memory_alloc_sys,
@@ -17624,7 +18147,8 @@ mod tests {
     #[test]
     fn uvm_set_page_directory_migrates_more_than_32_channels() {
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
-        use nv_rs_core::uvm::interface_dispatch::{UvmGpuDescriptor, UvmInterfaceRegistry};
+        use crate::uvm_interface_ffi::new_iface_registry;
+        use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
 
         const COUNT: usize = 40;
         let mock = MockPraminGuard::install();
@@ -17637,7 +18161,7 @@ mod tests {
         eng.vram_cursor = cursor;
         let old = eng.alloc_vram(0x1000, 0x1000).unwrap();
         let new = eng.alloc_vram(0x1000, 0x1000).unwrap();
-        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut reg = new_iface_registry();
         let uuid = [0x42u8; 16];
         reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
             .unwrap();
@@ -18611,6 +19135,30 @@ mod tests {
             );
             assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
         });
+
+        // Case 4: `nv_rs_pci_bus_master(pci, false)` clears Bus Master and returns `-EBUSY`
+        // (`-16`) due to pending DMA drain; retry must preserve `master_was_on = true`, keep
+        // flush backing intact until drain succeeds, and restore Bus Master ON.
+        with_deferred_bar1(|mock, pool, slot, _, root| {
+            let pci = mock.pci();
+            assert_eq!(unsafe { nv_rs_pci_bus_master(pci, true) }, 0);
+            mock.with(|m| m.sysmem_flush_addr = 0x1234);
+            crate::bar1_bringup::set_fail_bus_master_disable_after_clear_for_test(true);
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Err(-16)
+            );
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            assert_ne!(mock.with(|m| m.sysmem_flush_addr), 0x1234);
+            assert!(pool.engines[slot].deferred_bar1.is_some());
+            mock.with(|m| m.vram.insert(root, 0x8002));
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Ok(true)
+            );
+            assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0x1234);
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(4));
+        });
     }
 
     #[test]
@@ -18637,7 +19185,7 @@ mod tests {
         }
         assert_eq!(eng.vram_cursor, cursor_before);
         assert!(eng.tracked_channels.is_empty());
-        assert!(mock.with(|m| m.ccsr_unbinds.is_empty() && m.ccsr_disables.is_empty()));
+        assert!(mock.with(|m| m.ccsr_writes.is_empty() && m.ccsr_unbinds.is_empty() && m.ccsr_disables.is_empty()));
 
         // Normal bind succeeds and records the channel; re-binding the same hw_chid
         // hits the duplicate check without allocating even under OOM.
@@ -18646,6 +19194,18 @@ mod tests {
             .unwrap();
         assert_ne!(inst, 0);
         assert_eq!(eng.tracked_channels.as_slice(), &[64]);
+        let expected_bind_reg = CCSR_BASE + 8 * 64;
+        let expected_enable_reg = CCSR_BASE + 4 + 8 * 64;
+        let expected_bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).unwrap();
+        mock.with(|m| {
+            assert_eq!(
+                m.ccsr_writes,
+                &[
+                    (expected_bind_reg, expected_bind_word),
+                    (expected_enable_reg, 0x400),
+                ]
+            );
+        });
         {
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
             assert!(eng
