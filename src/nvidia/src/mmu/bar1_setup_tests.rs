@@ -2011,6 +2011,41 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
 }
 
 #[test]
+fn checked_instance_block_zero_waits_for_bar2_translation() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+
+    for mmu_control in [0x8000, 0x1_0000] {
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        io.mmu_control = mmu_control;
+        assert_eq!(
+            space.instance_block_zero_checked(&mut io, &plan),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert_eq!(io.bar2_fill_calls, 0);
+        assert!(!space.block_mapped);
+
+        io.mmu_control = 0x20_8001;
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        assert_eq!(io.bar2_fill_calls, 1);
+
+        let mut stock_io = Recorder::new(heap);
+        stock_io.mmu_control = mmu_control;
+        let mut stock_space = Space::new(inputs);
+        stock_space
+            .instance_block_zero(&mut stock_io, &plan)
+            .unwrap();
+        assert_eq!(stock_io.bar2_fill_calls, 1);
+    }
+}
+
+#[test]
 fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
     let plan = v100_plan();
     let (_, heap) = heap_at_post_load();
@@ -2023,7 +2058,8 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
     for (mmu_control, submitted) in [(0x8000, false), (0x1_0000, true)] {
         let mut io = Recorder::new(heap);
         let mut space = Space::new(inputs);
-        space.instance_block_zero(&mut io, &plan).unwrap();
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        let failed_slot = io.next_bar2;
         let fills = io.bar2_fill_calls;
         io.bar0.clear();
         io.mmu_control = mmu_control;
@@ -2031,7 +2067,15 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
         assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
         assert_eq!(io.bar2_fill_calls, fills);
         assert_eq!(io.levels.len(), 1);
-        assert_eq!(io.released, io.levels);
+        assert!(io.released.is_empty());
+        assert!(io.bar2_drops.is_empty());
+        assert_eq!(
+            space.failed_init_level,
+            Level {
+                address: io.levels[0],
+                bar2: failed_slot
+            }
+        );
         assert_eq!(space.root(), None);
         assert!(!space.needs_destroy());
         assert_eq!(
@@ -2039,11 +2083,27 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
             submitted
         );
 
+        assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+        assert_eq!(io.levels.len(), 1);
+        assert!(io.released.is_empty());
+        assert!(io.bar2_drops.is_empty());
+
         io.mmu_control = 0x20_8001;
         assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+        assert_eq!(io.released, [io.levels[0]]);
+        assert_eq!(io.bar2_drops, [(failed_slot, PAGE as u32)]);
         space.destroy_checked(&mut io, &plan).unwrap();
         assert_eq!(io.heap.free_ranges(), heap.free_ranges());
     }
+
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(inputs);
+    io.next_bar2 = 0x8000_0000;
+    assert!(space.init_checked(&mut io, &plan).is_err());
+    assert_eq!(io.levels.len(), 1);
+    assert_eq!(io.released, io.levels);
+    assert!(!space.failed_init_level_pending);
+    assert_eq!(io.bar2_copy_calls, 0);
 
     let mut io = Recorder::new(heap);
     let mut space = Space::new(inputs);

@@ -770,11 +770,25 @@ struct CslContextSlot {
     bytes_encrypted: u64,
 }
 
+#[derive(Clone, Copy)]
+struct RetiredSession {
+    handle: u64,
+    recorded_at: u64,
+}
+
+impl RetiredSession {
+    const EMPTY: Self = Self {
+        handle: 0,
+        recorded_at: 0,
+    };
+}
+
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry<S: PmaStorage> {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
     sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
-    completed_retiring_sessions: [Option<u64>; MAX_COMPLETED_RETIRING_SESSIONS],
+    completed_retiring_sessions: [RetiredSession; MAX_COMPLETED_RETIRING_SESSIONS],
+    session_completion_sequence: u64,
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
     address_spaces: [Option<AddressSpaceSlot>; MAX_UVM_ADDRESS_SPACES],
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
@@ -810,7 +824,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         Self {
             gpus: [None; MAX_UVM_GPUS],
             sessions: [None; MAX_UVM_SESSIONS],
-            completed_retiring_sessions: [None; MAX_COMPLETED_RETIRING_SESSIONS],
+            completed_retiring_sessions: [RetiredSession::EMPTY; MAX_COMPLETED_RETIRING_SESSIONS],
+            session_completion_sequence: 0,
             devices: [None; MAX_UVM_DEVICES],
             address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
@@ -950,31 +965,30 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         self.sessions.iter().flatten().any(|s| s.handle == session)
     }
 
-    pub fn has_completed_retiring_session_slot(&self) -> bool {
-        self.completed_retiring_sessions.iter().any(Option::is_none)
-    }
-
-    pub fn record_completed_retiring_session(&mut self, session: u64) -> bool {
-        if self.completed_retiring_sessions.contains(&Some(session)) {
-            return true;
-        }
-        if let Some(slot) = self
+    pub fn record_completed_retiring_session(&mut self, session: u64) {
+        let now = self.session_completion_sequence;
+        let slot = self
             .completed_retiring_sessions
             .iter_mut()
-            .find(|slot| slot.is_none())
-        {
-            *slot = Some(session);
-            true
-        } else {
-            false
-        }
+            .max_by_key(|slot| (slot.handle == 0, now.wrapping_sub(slot.recorded_at)))
+            .unwrap();
+        *slot = RetiredSession {
+            handle: session,
+            recorded_at: now,
+        };
+        self.session_completion_sequence = now.wrapping_add(1);
     }
 
     pub fn take_completed_retiring_session(&mut self, session: u64) -> bool {
-        self.completed_retiring_sessions
+        if let Some(slot) = self
+            .completed_retiring_sessions
             .iter_mut()
-            .find(|slot| **slot == Some(session))
-            .is_some_and(|slot| slot.take().is_some())
+            .find(|slot| slot.handle != 0 && slot.handle == session)
+        {
+            *slot = RetiredSession::EMPTY;
+            return true;
+        }
+        false
     }
 
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
@@ -1411,12 +1425,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     pub fn next_parent_ready_to_destroy(&self) -> Option<UvmDestroyParent> {
-        let can_record_session = self.has_completed_retiring_session_slot();
         let mut parents = self
             .sessions
             .iter()
             .flatten()
-            .filter(|slot| slot.retiring && can_record_session)
+            .filter(|slot| slot.retiring)
             .map(|slot| UvmDestroyParent::Session(slot.handle))
             .chain(
                 self.devices

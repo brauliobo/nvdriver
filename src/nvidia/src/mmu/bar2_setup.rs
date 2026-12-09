@@ -931,10 +931,21 @@ pub fn teardown<I: Io>(io: &mut I, window: &mut pramin::Window, plan: &Plan) -> 
 
 /// The register tail of 039604 alone.
 pub fn unbind<I: Io>(io: &mut I) -> Result<(), Error> {
+    unbind_readback(io).map(|_| ())
+}
+
+pub fn unbind_checked<I: Io>(io: &mut I) -> Result<(), Error> {
+    if unbind_readback(io)? & 0x8000_0000 != 0 {
+        return Err(Error::Register(NvStatus::STATE_IN_USE));
+    }
+    Ok(())
+}
+
+fn unbind_readback<I: Io>(io: &mut I) -> Result<u32, Error> {
     let value = io.read32(BAR2_BLOCK).map_err(Error::Register)?;
     io.write32(BAR2_BLOCK, value & 0x7fff_ffff)
         .map_err(Error::Register)?;
-    io.read32(BAR2_BLOCK).map(|_| ()).map_err(Error::Register)
+    io.read32(BAR2_BLOCK).map_err(Error::Register)
 }
 
 #[cfg(test)]

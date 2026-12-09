@@ -365,6 +365,8 @@ pub struct Space {
     upper_count: u8,
     top_level_released: bool,
     upper: [Level; 3],
+    failed_init_level: Level,
+    failed_init_level_pending: bool,
     directories: [Directory; DIRECTORIES],
     tables: [Tables; TABLES],
     pieces: Pieces,
@@ -438,8 +440,23 @@ fn bar2_map<I: Io>(
     address: u64,
     policy: Invalidate,
 ) -> Result<(), NvStatus> {
+    let (at, entry) = bar2_mapping_entry(plan, offset, address)?;
+    publish_bar2_entry(io, plan, at, entry, policy)
+}
+
+fn bar2_mapping_entry(plan: &Plan, offset: u32, address: u64) -> Result<(u32, u64), NvStatus> {
     let entry = bar2_setup::page_entry(address & !(PAGE - 1)).map_err(status)?;
     let at = plan.entry_offset(u64::from(offset)).map_err(status)?;
+    Ok((at, entry))
+}
+
+fn publish_bar2_entry<I: Io>(
+    io: &mut I,
+    plan: &Plan,
+    at: u32,
+    entry: u64,
+    policy: Invalidate,
+) -> Result<(), NvStatus> {
     io.bar2_copy_to(at, &entry.to_le_bytes())?;
     unmap_kept(io, plan)?;
     policy.complete(bar2_setup::invalidate_bar(io, plan))
@@ -516,6 +533,8 @@ impl Space {
             upper_count: 0,
             top_level_released: false,
             upper: [NO_LEVEL; 3],
+            failed_init_level: NO_LEVEL,
+            failed_init_level_pending: false,
             directories: [NO_DIRECTORY; DIRECTORIES],
             tables: [NO_TABLES; TABLES],
             pieces: Pieces {
@@ -539,7 +558,12 @@ impl Space {
     /// For a `Space` in zeroed storage (see the note above the structs):
     /// the inputs of the bring-up. Refused once anything exists.
     pub fn set_inputs(&mut self, inputs: Inputs) -> Result<(), NvStatus> {
-        if self.created || self.block_mapped || self.upper_count != 0 || self.failed {
+        if self.created
+            || self.block_mapped
+            || self.upper_count != 0
+            || self.failed
+            || self.failed_init_level_pending
+        {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.inputs = inputs;
@@ -617,17 +641,35 @@ impl Space {
     /// _nv044030rm at the end of KernelBus InitLocked: the zero fill of the
     /// instance block through a mapping that stays.
     pub fn instance_block_zero<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+        self.instance_block_zero_with(io, plan, Invalidate::Stock)
+    }
+
+    pub fn instance_block_zero_checked<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+    ) -> Result<(), NvStatus> {
+        self.instance_block_zero_with(io, plan, Invalidate::Checked)
+    }
+
+    fn instance_block_zero_with<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        policy: Invalidate,
+    ) -> Result<(), NvStatus> {
         self.check_inputs()?;
         if self.block_mapped || self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let offset = self.block_offset(io, plan, Invalidate::Stock)?;
+        let offset = self.block_offset(io, plan, policy)?;
         io.bar2_fill(offset, 0, PAGE as u32)?;
         unmap_kept(io, plan)
     }
 
     /// A zeroed page level, mapped and left mapped.
     fn level<I: Io>(
+        &mut self,
         io: &mut I,
         plan: &Plan,
         policy: Invalidate,
@@ -643,15 +685,37 @@ impl Space {
                 return Err(err);
             }
         };
-        if let Err(err) = bar2_map(io, plan, bar2, address, policy)
+        let level = Level { address, bar2 };
+        let pte = bar2_mapping_entry(plan, bar2, address);
+        let publication_attempted = pte.is_ok();
+        let outcome = pte
+            .and_then(|(at, entry)| publish_bar2_entry(io, plan, at, entry, policy))
             .and_then(|()| io.bar2_fill(bar2, 0, PAGE as u32))
-            .and_then(|()| unmap_kept(io, plan))
-        {
-            let _ = io.release_level(address);
-            let _ = io.bar2_drop(bar2, PAGE as u32);
+            .and_then(|()| unmap_kept(io, plan));
+        if let Err(err) = outcome {
+            if policy == Invalidate::Checked && publication_attempted {
+                self.failed_init_level = level;
+                self.failed_init_level_pending = true;
+            } else {
+                let _ = io.release_level(address);
+                let _ = io.bar2_drop(bar2, PAGE as u32);
+            }
             return Err(err);
         }
-        Ok(Ok(Level { address, bar2 }))
+        Ok(Ok(level))
+    }
+
+    pub fn release_failed_init_level_after_bar2_retirement<I: Io>(
+        &mut self,
+        io: &mut I,
+    ) -> Result<(), NvStatus> {
+        if self.failed_init_level_pending {
+            let level = self.failed_init_level;
+            io.bar2_drop(level.bar2, PAGE as u32)?;
+            io.release_level(level.address)?;
+            self.failed_init_level_pending = false;
+        }
+        Ok(())
     }
 
     fn copy_run<I: Io>(
@@ -752,7 +816,7 @@ impl Space {
         policy: Invalidate,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         // The root: a zeroed page whose four entries are cleared again.
-        let root = match Self::level(io, plan, policy)? {
+        let root = match self.level(io, plan, policy)? {
             Ok(root) => root,
             Err(status) => return Ok(Err(status)),
         };
@@ -761,7 +825,7 @@ impl Space {
         io.bar2_fill(root.bar2, 0, 32)?;
         unmap_kept(io, plan)?;
         for index in 1..3 {
-            let level = match Self::level(io, plan, policy)? {
+            let level = match self.level(io, plan, policy)? {
                 Ok(level) => level,
                 Err(status) => {
                     self.unwind_create(io, plan)?;
@@ -789,7 +853,7 @@ impl Space {
             // An aperture ending inside a 512 MiB PDE1 entry (e.g. 256 MiB BAR1 on
             // Quadro GV100 / TITAN V) allocates one lowest directory (PDE0) and marks
             // only its slots inside `[0, aperture)` sparse, leaving slots above it zero.
-            let level = match Self::level(io, plan, policy)? {
+            let level = match self.level(io, plan, policy)? {
                 Ok(level) => level,
                 Err(status) => {
                     if full != 0 {
@@ -861,6 +925,16 @@ impl Space {
         }
         if self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if self.failed_init_level_pending {
+            if policy == Invalidate::Stock {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            let at = plan
+                .entry_offset(u64::from(self.failed_init_level.bar2))
+                .map_err(status)?;
+            publish_bar2_entry(io, plan, at, bar2_setup::SPARSE_PTE, policy)?;
+            self.release_failed_init_level_after_bar2_retirement(io)?;
         }
         let root = match self.init_levels(io, plan, policy) {
             Ok(Ok(root)) => root,
@@ -1363,7 +1437,7 @@ impl Space {
         span: Span,
     ) -> Result<Result<usize, NvStatus>, NvStatus> {
         let lowest = self.upper_level(2)?;
-        let level = match Self::level(io, plan, Invalidate::Stock)? {
+        let level = match self.level(io, plan, Invalidate::Stock)? {
             Ok(level) => level,
             Err(status) => return Ok(Err(status)),
         };
@@ -1540,7 +1614,7 @@ impl Space {
                     if tables.has_small && tables.small_detached {
                         return Err(NvStatus::INVALID_ARGUMENT);
                     }
-                    let small = match Self::level(io, plan, Invalidate::Stock)? {
+                    let small = match self.level(io, plan, Invalidate::Stock)? {
                         Ok(small) => small,
                         Err(status) => {
                             self.put_tables(number, tables);

@@ -10259,6 +10259,8 @@ mod tests {
         vram: BTreeMap<u64, u32>,
         bar1_bytes: Option<u64>,
         bar1_block: u32,
+        bar2_block: u32,
+        bar2_unbind_stalled: bool,
         fail_bar1_read: bool,
         fail_bar1_write: bool,
         sysmem_flush_addr: u32,
@@ -10323,6 +10325,8 @@ mod tests {
                 vram: BTreeMap::new(),
                 bar1_bytes: None,
                 bar1_block: 0,
+                bar2_block: 0,
+                bar2_unbind_stalled: false,
                 fail_bar1_read: false,
                 fail_bar1_write: false,
                 sysmem_flush_addr: 0,
@@ -10398,6 +10402,9 @@ mod tests {
                     return Err(status::INVALID_STATE);
                 }
                 return Ok(self.bar1_block);
+            }
+            if offset == 0x1714 {
+                return Ok(self.bar2_block);
             }
             if offset == 0x10_0c10 {
                 return Ok(self.sysmem_flush_addr);
@@ -10553,6 +10560,9 @@ mod tests {
                     return Err(status::INVALID_STATE);
                 }
                 self.bar1_block = val;
+            }
+            if offset == 0x1714 && !self.bar2_unbind_stalled {
+                self.bar2_block = val;
             }
             if offset == 0x10_0c10 {
                 if self.fail_sysmem_flush_write_val == Some(val) {
@@ -10790,6 +10800,29 @@ mod tests {
         assert!(!pool.has_retained_recovery(7));
         assert_eq!(unsafe { fixture_live_dma() }, 0);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn deferred_bar1_waits_for_bar2_slot_retirement() {
+        with_deferred_bar1(|mock, pool, slot, pte, _| {
+            pool.engines[slot].deferred_bar1.as_mut().unwrap().mark_bar2_slots_pending_for_test();
+            mock.with(|m| {
+                m.bar2_block = 0x8000_0200;
+                m.bar2_unbind_stalled = true;
+            });
+            let recover = |pool: &mut LiveEnginePool| {
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, mock.pci(), 1)
+            };
+
+            assert_eq!(recover(pool), Err(-16));
+            assert!(pool.has_retained_recovery(7));
+            assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x8000_0200, 0x0004_0001));
+
+            mock.with(|m| m.bar2_unbind_stalled = false);
+            assert_eq!(recover(pool), Ok(true));
+            assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x200, 0));
+        });
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -17233,27 +17266,17 @@ mod tests {
             status::INVALID_OBJECT_HANDLE.0
         );
 
-        // When all 64 completion slots hold unconsumed records, another session stays retiring
-        // rather than discarding an existing completion until one slot is acknowledged.
-        let mut held = [0u64; 64];
-        for (i, slot) in held.iter_mut().enumerate() {
-            let handle = 0x1_0000_0000 + i as u64;
-            assert!(unsafe { test_iface_registry() }.record_completed_retiring_session(handle));
-            *slot = handle;
-        }
-        assert!(!unsafe { test_iface_registry() }.record_completed_retiring_session(0x2_0000_0000));
-        let deferred = alloc_3_and_defer(0x100_0000);
-        assert!(unsafe { test_iface_registry() }.has_session(deferred));
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
+        let held: [u64; 64] = core::array::from_fn(|i| alloc_3_and_defer(0x100_0000 + i as u64 * 0x10000));
+        let deferred = alloc_3_and_defer(0x200_0000);
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
-        for &handle in &held[1..] {
-            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
-        }
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(held[0]) },
             status::INVALID_OBJECT_HANDLE.0
         );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
+        for &handle in &held[1..] {
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
+        }
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

@@ -721,6 +721,7 @@ struct RuntimeHoldState {
     space: Space,
     plan: bar2_setup::Plan,
     pages: [u64; BAR2_SLOTS as usize],
+    pending_bar2_slots: u32,
     pool: Bar1LevelPool,
     mapped_va: Option<u64>,
     saved_pramin_window: Option<u32>,
@@ -772,10 +773,6 @@ impl DeferredRuntimeHold {
             }
         }
         state.retire_flush(pci)?;
-        if !state.space.is_bound() && !state.space.needs_destroy() {
-            return Ok(());
-        }
-        let flush = state.flush.insert(RuntimeFlush::new(pci)?);
         let mut io = PraminBar1Io {
             pci,
             pages: &state.pages,
@@ -784,6 +781,15 @@ impl DeferredRuntimeHold {
             default_us: state.default_us,
             deadline_ns: 0,
         };
+        if state.pending_bar2_slots != 0 {
+            bar2_setup::unbind_checked(&mut io).map_err(|_| -5)?;
+            state.pending_bar2_slots = 0;
+        }
+        state.space.release_failed_init_level_after_bar2_retirement(&mut io).map_err(|_| -5)?;
+        if !state.space.is_bound() && !state.space.needs_destroy() {
+            return retire_engine().then_some(()).ok_or(-16);
+        }
+        let flush = state.flush.insert(RuntimeFlush::new(pci)?);
         let result = flush.program(pci).and_then(|()| {
             io.restore_window().map_err(|_| -5)?;
             if !retire_engine() {
@@ -794,6 +800,11 @@ impl DeferredRuntimeHold {
         });
         state.retire_flush(pci)?;
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_bar2_slots_pending_for_test(&mut self) {
+        self.state().pending_bar2_slots = 1;
     }
 
     #[cfg(test)]
@@ -1160,9 +1171,9 @@ pub(crate) fn run_runtime_hold(
         return Err(RuntimeHoldError::Startup(-5));
     }
     let slot = unsafe { crate::rmapi_node::reserve_runtime_bar1(pci) }.map_err(RuntimeHoldError::Startup)?;
-    let (started, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
-        && space.init_checked(&mut io, plan) == Ok(NvStatus::OK)
-    {
+    let initialized = space.instance_block_zero_checked(&mut io, plan)
+        .and_then(|()| space.init_checked(&mut io, plan));
+    let (started, startup) = if initialized == Ok(NvStatus::OK) {
         // Map up to 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000). On 256 MiB
         // BAR1 SKUs (Quadro GV100 / TITAN V), reserve 2 MiB at the bottom for the
         // 512 KiB mailbox and 2 MiB at the top (`heap_limit = aperture - 4 KiB - 1`),
@@ -1233,19 +1244,25 @@ pub(crate) fn run_runtime_hold(
     let cleanup = retirement.and_then(|()| {
         release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io).map_err(|_| -5)
     });
+    let slots = clear_runtime_bar2_slots(&mut io, plan);
+    if slots.is_err() {
+        state.pending_bar2_slots = io.placed;
+    }
+    let slots = slots.and_then(|()| state.space.release_failed_init_level_after_bar2_retirement(&mut io));
     for i in 0..POOL {
         state.pool.pages[i] = io.pool.pages[i];
         state.pool.used[i] = io.pool.used[i];
     }
-    let slots = clear_runtime_bar2_slots(&mut io, plan);
-    unsafe { crate::rmapi_node::complete_runtime_bar1(slot, cleanup.is_err().then_some(hold)) };
-    compose_runtime_hold_result(
+    let result = compose_runtime_hold_result(
         startup,
         cleanup,
         slots,
         |error| io.note(NOTE_RUNTIME_DEACTIVATE, error as u32),
         |status| io.note(NOTE_DESTROY, failure(status)),
-    )
+    );
+    let deferred = matches!(result, Err(RuntimeHoldError::Retirement { .. })).then_some(hold);
+    unsafe { crate::rmapi_node::complete_runtime_bar1(slot, deferred) };
+    result
 }
 
 #[cfg(not(nv_rs_edu_guest))]
