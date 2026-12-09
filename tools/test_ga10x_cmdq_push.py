@@ -12,8 +12,8 @@ from test_ga10x_firmware_request import extract_item
 FIXTURE = r'''
 #![allow(dead_code)]
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
-const GSP: u32 = 0x11_0000;
 const GSP_PAGE: u64 = 0x1000;
 const EIO: i32 = -5;
 const E2BIG: i32 = -7;
@@ -68,10 +68,10 @@ struct G {
     elem: *mut u8,
     cmdq_seq: u32,
     queues: fw::Queues,
-    shm: RefCell<Vec<u8>>,
+    shm: Rc<RefCell<Vec<u8>>>,
     fail_entry_write: bool,
     fail_wptr_write: bool,
-    doorbells: Cell<u32>,
+    doorbell_heads: Vec<u32>,
 }
 
 impl G {
@@ -80,17 +80,21 @@ impl G {
         Self {
             elem: Vec::leak(vec![0; fw::MAX_ELEMENT_BYTES]).as_mut_ptr(),
             cmdq_seq: 7,
-            shm: RefCell::new(vec![0; queues.total_bytes() as usize]),
+            shm: Rc::new(RefCell::new(vec![0; queues.total_bytes() as usize])),
             queues,
             fail_entry_write: false,
             fail_wptr_write: false,
-            doorbells: Cell::new(0),
+            doorbell_heads: Vec::new(),
         }
     }
 
     fn shm_rd32(&self, off: u64) -> u32 {
+        Self::read32(&self.shm.borrow(), off)
+    }
+
+    fn read32(shm: &[u8], off: u64) -> u32 {
         let off = off as usize;
-        u32::from_le_bytes(self.shm.borrow()[off..off + 4].try_into().unwrap())
+        u32::from_le_bytes(shm[off..off + 4].try_into().unwrap())
     }
 
     fn shm_wr32(&self, off: u64, value: u32) -> Result<(), i32> {
@@ -105,27 +109,24 @@ impl G {
     fn shm_write(&mut self, off: u64, src: &[u8]) -> Result<(), i32> {
         if self.fail_entry_write { return Err(EIO); }
         let off = off as usize;
-        self.shm.get_mut()[off..off + src.len()].copy_from_slice(src);
+        self.shm.borrow_mut()[off..off + src.len()].copy_from_slice(src);
         Ok(())
     }
 
-    fn wr(&self, addr: u32, _: u32) {
-        assert_eq!(addr, GSP + 0xc00);
-        self.doorbells.set(self.doorbells.get() + 1);
-    }
-
-    fn assert_publication(&self, head: u32, rings: u32) {
+    fn assert_publication(&self, head: u32, doorbell_heads: &[u32]) {
         assert_eq!(self.shm_rd32(self.queues.cmdq_write_ptr()), head);
-        assert_eq!(self.doorbells.get(), rings);
+        assert_eq!(self.doorbell_heads, doorbell_heads);
     }
 
     fn push(&mut self, function: u32, payload: &[u8], seq: u32) -> Result<(), (i32, bool)> {
-        let mut ring = false;
+        let shm = Rc::clone(&self.shm);
+        let head_off = self.queues.cmdq_write_ptr();
+        let mut doorbell_head = None;
         let result = self.push_with(function, payload, seq, || false, |g, off, value| g.shm_wr32(off, value), || {
-            ring = true;
+            doorbell_head = Some(Self::read32(&shm.borrow(), head_off));
             Ok(())
         });
-        if ring { self.wr(GSP + 0xc00, 0); }
+        self.doorbell_heads.extend(doorbell_head);
         result
     }
 
@@ -138,7 +139,7 @@ fn timeout_on_full_queue_keeps_cmdq_seq() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
     assert_eq!(g.push(1, &[], 0), Err((ETIMEDOUT, false)));
-    g.assert_publication(0, 0);
+    g.assert_publication(0, &[]);
     assert_eq!(g.cmdq_seq, 7);
 }
 
@@ -147,7 +148,7 @@ fn bad_write_ptr_keeps_cmdq_seq() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_write_ptr(), g.queues.count).unwrap();
     assert_eq!(g.push(1, &[], 0), Err((EIO, false)));
-    g.assert_publication(g.queues.count, 0);
+    g.assert_publication(g.queues.count, &[]);
     assert_eq!(g.cmdq_seq, 7);
 }
 
@@ -156,7 +157,7 @@ fn entry_write_error_keeps_cmdq_seq() {
     let mut g = G::new();
     g.fail_entry_write = true;
     assert_eq!(g.push(1, &[], 0), Err((EIO, false)));
-    g.assert_publication(0, 0);
+    g.assert_publication(0, &[]);
     assert_eq!(g.cmdq_seq, 7);
 }
 
@@ -165,7 +166,7 @@ fn write_ptr_publish_error_keeps_cmdq_seq() {
     let mut g = G::new();
     g.fail_wptr_write = true;
     assert_eq!(g.push(1, &[], 0), Err((EIO, false)));
-    g.assert_publication(0, 0);
+    g.assert_publication(0, &[]);
     assert_eq!(g.cmdq_seq, 7);
 }
 
@@ -174,10 +175,10 @@ fn next_published_element_after_failure_has_no_gap() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
     assert_eq!(g.push(1, &[], 0), Err((ETIMEDOUT, false)));
-    g.assert_publication(0, 0);
+    g.assert_publication(0, &[]);
     g.shm_wr32(g.queues.cmdq_read_ptr(), 0).unwrap();
     g.push(2, &[], 1).unwrap();
-    g.assert_publication(1, 1);
+    g.assert_publication(1, &[1]);
     assert_eq!(g.shm_rd32(g.queues.cmdq_entry(0) + 36), 7);
     assert_eq!(g.cmdq_seq, 8);
 }
@@ -187,7 +188,7 @@ fn success_advances_once_and_wraps() {
     let mut g = G::new();
     g.cmdq_seq = u32::MAX;
     g.push(1, &[], 0).unwrap();
-    g.assert_publication(1, 1);
+    g.assert_publication(1, &[1]);
     assert_eq!(g.shm_rd32(g.queues.cmdq_entry(0) + 36), u32::MAX);
     assert_eq!(g.cmdq_seq, 0);
 }
@@ -198,7 +199,7 @@ fn wrapped_two_page_element_advances_once() {
     g.shm_wr32(g.queues.cmdq_write_ptr(), 3).unwrap();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 3).unwrap();
     g.push(1, &[0xab; 0x1000], 0).unwrap();
-    g.assert_publication(1, 1);
+    g.assert_publication(1, &[1]);
     assert_eq!(g.shm_rd32(g.queues.cmdq_entry(3) + 36), 7);
     assert_eq!(g.shm_rd32(g.queues.cmdq_entry(0)), 0xabababab);
     assert_eq!(g.cmdq_seq, 8);
@@ -209,7 +210,7 @@ fn oversize_payload_keeps_cmdq_seq() {
     let mut g = G::new();
     let payload = vec![0; fw::max_rpc_payload(RPC_ABI) + 1];
     assert_eq!(g.push(1, &payload, 0), Err((E2BIG, false)));
-    g.assert_publication(0, 0);
+    g.assert_publication(0, &[]);
     assert_eq!(g.cmdq_seq, 7);
 }
 '''

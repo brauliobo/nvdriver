@@ -543,6 +543,7 @@ mod attach {
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
+    const ESTALE: i32 = -116;
 
     fn gmc_active() -> bool { false }
 
@@ -552,11 +553,19 @@ mod attach {
         dma_opens: u32,
         bus_master: Vec<bool>,
         bus_master_status: i32,
+        disable_generations: Vec<u64>,
         flush_addr: u64,
         flush_error: i32,
         flush_writes: Vec<(u32, u32)>,
         revoked: bool,
         revoke_after_enable: bool,
+        revocation_clears: u32,
+        suspend_generation: u64,
+    }
+    impl Device {
+        fn boot_invalidated(&self, generation: u64) -> bool {
+            self.revoked || self.suspend_generation != generation
+        }
     }
     struct Regs(*mut c_void);
     impl Regs {
@@ -574,11 +583,16 @@ mod attach {
         let dev = unsafe { &mut *pci.cast::<Device>() };
         dev.bus_master.push(enable);
         if enable && dev.revoke_after_enable {
+            dev.suspend_generation += 1;
             dev.revoked = true;
+            dev.revocation_clears += 1;
         }
         dev.bus_master_status
     }
-    unsafe fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, _: u64) -> i32 {
+    unsafe fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, generation: u64) -> i32 {
+        let dev = unsafe { &mut *pci.cast::<Device>() };
+        dev.disable_generations.push(generation);
+        if dev.suspend_generation != generation { return ESTALE; }
         unsafe { nv_rs_pci_bus_master(pci, false) }
     }
     @PCI_STATUS@
@@ -625,12 +639,13 @@ mod attach {
         @READ_REG@
         @SETUP_SYSMEM_FLUSH@
         fn is_boot_cancelled(&self) -> bool {
-            unsafe { (*self.pci.cast::<Device>()).revoked }
+            unsafe { (*self.pci.cast::<Device>()).boot_invalidated(self.suspend_gen) }
         }
         fn enable_boot_bus_master(&mut self) -> Result<(), i32> {
             let pci = self.pci;
+            let generation = self.suspend_gen;
             enable_while_boot_live(
-                || !unsafe { (*pci.cast::<Device>()).revoked },
+                || !unsafe { (*pci.cast::<Device>()).boot_invalidated(generation) },
                 || unsafe { self.bus_master.enable(pci) },
             )
         }
@@ -646,7 +661,9 @@ mod attach {
         fn boot(&mut self) -> Result<(), i32> { self.setup_sysmem_flush() }
         fn fini(&mut self) -> FiniStatus {
             let disabled = unsafe { self.bus_master.confirm_disabled_for_gen(self.pci, self.suspend_gen) };
-            FiniStatus { dma_closed: disabled.is_ok(), pending_hbm_baseline: 0 }
+            let dma_exposed = self.launch_reached || self.sysmem_flush_programmed;
+            let dma_closed = disabled.is_ok() || (disabled == Err(ESTALE) && !dma_exposed);
+            FiniStatus { dma_closed, pending_hbm_baseline: 0 }
         }
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
@@ -688,8 +705,11 @@ mod attach {
         let mut dev = Device { revoke_after_enable: true, ..Device::default() };
         let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0, 1, 0).err().unwrap();
         assert_eq!(failure.error, EIO);
-        assert!(!failure.launch_reached);
-        assert_eq!(dev.bus_master, [true, false]);
+        assert!(!failure.launch_reached && !failure.dma_leaked);
+        assert_eq!(dev.suspend_generation, 1);
+        assert_eq!(dev.revocation_clears, 1);
+        assert_eq!(dev.disable_generations, [0]);
+        assert_eq!(dev.bus_master, [true]);
         assert!(dev.flush_writes.is_empty());
     }
 
