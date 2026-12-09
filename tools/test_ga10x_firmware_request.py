@@ -567,6 +567,8 @@ mod attach {
         flush_writes: Vec<(u32, u32)>,
         revoked: bool,
         revoke_after_enable: bool,
+        revoke_write_at: Option<u32>,
+        refused_writes: u32,
         revocation_clears: u32,
         suspend_generation: u64,
     }
@@ -588,7 +590,8 @@ mod attach {
         }
         fn wr_unless_revoked(&self, reg: u32, value: u32) -> Result<(), i32> {
             let dev = unsafe { &mut *self.0.cast::<Device>() };
-            if dev.revoked {
+            if dev.revoked || dev.revoke_write_at == Some(reg) {
+                dev.refused_writes += 1;
                 return Err(EIO);
             }
             assert_eq!(dev.bus_master.last(), Some(&true));
@@ -783,7 +786,7 @@ mod attach {
     fn turing_refused_flush_write_leaves_flag_clear_and_returns_error() {
         let mut dev = Device {
             flush_addr: 0x34_5678_9000,
-            revoke_after_enable: true,
+            revoke_write_at: Some(0x10_0c10),
             ..Device::default()
         };
         let mut h = alloc_state().unwrap();
@@ -793,6 +796,8 @@ mod attach {
         g.dma = unsafe { LinuxDma::from_owned_pci(g.pci, 32).ok().unwrap() };
         g.fw_family = GspFirmwareChipFamily::Tu10x;
         assert_eq!(g.setup_sysmem_flush(), Err(EIO));
+        assert_eq!(dev.bus_master, [true]);
+        assert_eq!(dev.refused_writes, 1);
         assert!(!g.sysmem_flush_programmed);
         assert!(dev.flush_writes.is_empty());
         assert!(g.fini().dma_closed);

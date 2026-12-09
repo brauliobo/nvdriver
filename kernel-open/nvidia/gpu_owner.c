@@ -654,6 +654,7 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
     struct pci_dev *pdev;
     u16 cap;
     u32 lo, hi;
+    u64 dsn;
 
     if (!device)
         return 0;
@@ -664,7 +665,8 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
     if (pci_read_config_dword(pdev, cap + 4, &lo) != PCIBIOS_SUCCESSFUL ||
         pci_read_config_dword(pdev, cap + 8, &hi) != PCIBIOS_SUCCESSFUL)
         return 0;
-    return ((u64)hi << 32) | lo;
+    dsn = ((u64)hi << 32) | lo;
+    return dsn == ~0ULL ? 0 : dsn;
 }
 
 static int runtime_kthread_fn(void *data)

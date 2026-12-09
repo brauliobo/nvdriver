@@ -1341,7 +1341,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
             is_virtfn: flags & 1 != 0,
         };
         (*storage).pci_identity = Some(id);
-        let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
+        let dsn = normalize_dsn(nv_rs_pci_dsn((*storage).pci.as_ptr()));
         (*storage).pci_dsn = dsn;
         let boot0 = (*storage).boot.boot0;
         let retained = load_retained_gp100_baseline_verified(id, dsn, boot0);
@@ -1617,7 +1617,13 @@ const fn gp100_bdf_key(id: PciIdentity) -> u64 {
         | (id.function as u64)
 }
 
+#[inline]
+const fn normalize_dsn(dsn: u64) -> u64 {
+    if dsn == u64::MAX { 0 } else { dsn }
+}
+
 fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
+    let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
@@ -1642,6 +1648,7 @@ fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
 }
 
 fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
+    let dsn = normalize_dsn(dsn);
     if baseline == 0 {
         return true;
     }
@@ -1677,6 +1684,7 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
 /// mismatched DSN, or different silicon), the stale record is rejected and never applied to
 /// a replacement GPU.
 fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) -> u32 {
+    let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
@@ -3462,5 +3470,27 @@ mod pm_tests {
         }
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gv100_recovery());
+    }
+
+    #[test]
+    fn gp100_all_ones_dsn_cannot_match_retained_baseline() {
+        let id = PciIdentity {
+            domain: 0,
+            bus: 0x3b,
+            slot: 0,
+            function: 0,
+            is_virtfn: false,
+        };
+        let boot0 = 0x1320_00a1;
+        let baseline = 0x0001_3c01;
+
+        assert!(retain_gp100_baseline_for_identity(
+            id,
+            u64::MAX,
+            boot0,
+            baseline
+        ));
+        assert_eq!(load_retained_gp100_baseline_verified(id, u64::MAX, boot0), 0);
+        clear_retained_gp100_baseline(id);
     }
 }

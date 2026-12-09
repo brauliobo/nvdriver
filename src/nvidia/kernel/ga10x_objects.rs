@@ -197,7 +197,7 @@ pub(crate) struct Objects {
     /// Quarantined `(root, space_id)` VA spaces whose `vas_release` TLB invalidation failed:
     /// dynamically backed so every unretired root retains an owned recovery record until a
     /// subsequent flush + TLB invalidate confirms retirement and frees its page tables.
-    unretired_vas: KernelVec<(u64, u64)>,
+    pub(crate) unretired_vas: KernelVec<(u64, u64)>,
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,

@@ -45,11 +45,11 @@ static unsigned int fixture_pci_module_refs;
 #define THIS_MODULE NULL
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
-struct mutex {int placeholder;};
-#define DEFINE_MUTEX(name) struct mutex name = {0}
-static void mutex_init(struct mutex*m){(void)m;}
-static void mutex_lock(struct mutex*m){(void)m;}
-static void mutex_unlock(struct mutex*m){(void)m;}
+struct mutex {bool held;};
+#define DEFINE_MUTEX(name) struct mutex name = {false}
+static void mutex_init(struct mutex*m){m->held=false;}
+static void mutex_lock(struct mutex*m){assert(!m->held);m->held=true;}
+static void mutex_unlock(struct mutex*m){assert(m->held);m->held=false;}
 typedef struct { bool held; } raw_spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
 #define raw_spin_lock_irqsave(lock, flags) do { \

@@ -37,6 +37,7 @@ extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
+extern int nv_rs_gpu_pm_aer_quiesce(u32 gpu_id);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease);
@@ -1020,7 +1021,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                 u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
                 if (state == pci_channel_io_normal) {
-                    (void)nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
+                    (void)nv_rs_gpu_pm_aer_quiesce(gpu_id);
                 } else {
                     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
