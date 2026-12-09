@@ -1,7 +1,10 @@
 //! Stack-bounded `#![no_std]` kernel FFI helpers for Tegra194 `GV11B` firmware
-//! validation and unified-sysmem BAR2 setup.
+//! validation, unified-sysmem BAR2 setup, and DVFS hwmon snapshots.
 use core::slice;
-use nv_rs_core::{gpu::gv11b_fw, mmu::bar2};
+use nv_rs_core::{
+    gpu::{gv11b_dvfs, gv11b_fw},
+    mmu::bar2,
+};
 
 const EINVAL: i32 = -22;
 
@@ -127,6 +130,46 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
     0
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_dvfs_hwmon_sample(
+    gpc_khz: u32,
+    power_cap_mw: u32,
+    out_gpc_mhz: *mut u32,
+    out_cap_uw: *mut u64,
+    out_tmax_mc: *mut i32,
+    out_tcrit_mc: *mut i32,
+    out_valid_mask: *mut u32,
+) -> i32 {
+    if !valid_opt_out(out_gpc_mhz)
+        || !valid_opt_out(out_cap_uw)
+        || !valid_opt_out(out_tmax_mc)
+        || !valid_opt_out(out_tcrit_mc)
+        || !valid_opt_out(out_valid_mask)
+    {
+        return EINVAL;
+    }
+    let gpc = (gpc_khz > 0).then_some(gpc_khz);
+    let sample = gv11b_dvfs::build_gv11b_hwmon_sample(gpc, None, None, power_cap_mw);
+    unsafe {
+        if !out_gpc_mhz.is_null() {
+            out_gpc_mhz.write(sample.gpc_mhz);
+        }
+        if !out_cap_uw.is_null() {
+            out_cap_uw.write(sample.power_cap_uw);
+        }
+        if !out_tmax_mc.is_null() {
+            out_tmax_mc.write(sample.temp_max_mc);
+        }
+        if !out_tcrit_mc.is_null() {
+            out_tcrit_mc.write(sample.temp_crit_mc);
+        }
+        if !out_valid_mask.is_null() {
+            out_valid_mask.write(sample.valid_mask);
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +274,72 @@ mod tests {
             assert_eq!(nv_rs_gv11b_validate_falcon_desc(fecs.as_ptr(), fecs.len(), bad, &mut entry), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad), EINVAL);
+        }
+    }
+
+    #[test]
+    fn ffi_dvfs_hwmon_sample_populates_clocks_and_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry::{
+            VALID_GPC_CLK, VALID_POWER_CAP, VALID_TEMP_CRIT, VALID_TEMP_MAX,
+        };
+
+        let mut gpc_mhz = 0u32;
+        let mut cap_uw = 0u64;
+        let mut tmax_mc = 0i32;
+        let mut tcrit_mc = 0i32;
+        let mut valid_mask = 0u32;
+        let mut aligned = [0u32; 2];
+
+        unsafe {
+            assert_eq!(
+                nv_rs_gv11b_dvfs_hwmon_sample(
+                    675_750,
+                    15_000,
+                    &mut gpc_mhz,
+                    &mut cap_uw,
+                    &mut tmax_mc,
+                    &mut tcrit_mc,
+                    &mut valid_mask,
+                ),
+                0
+            );
+            assert_eq!(gpc_mhz, 675);
+            assert_eq!(cap_uw, 15_000_000);
+            assert_eq!(tmax_mc, 95_000);
+            assert_eq!(tcrit_mc, 105_000);
+            assert_eq!(
+                valid_mask,
+                VALID_TEMP_MAX | VALID_TEMP_CRIT | VALID_POWER_CAP | VALID_GPC_CLK
+            );
+
+            assert_eq!(
+                nv_rs_gv11b_dvfs_hwmon_sample(
+                    0,
+                    15_000,
+                    &mut gpc_mhz,
+                    &mut cap_uw,
+                    &mut tmax_mc,
+                    &mut tcrit_mc,
+                    &mut valid_mask,
+                ),
+                0
+            );
+            assert_eq!(gpc_mhz, 0);
+            assert_eq!(valid_mask & VALID_GPC_CLK, 0);
+
+            let bad = aligned.as_mut_ptr().cast::<u8>().add(1).cast::<u32>();
+            assert_eq!(
+                nv_rs_gv11b_dvfs_hwmon_sample(
+                    675_750,
+                    15_000,
+                    bad,
+                    &mut cap_uw,
+                    &mut tmax_mc,
+                    &mut tcrit_mc,
+                    &mut valid_mask,
+                ),
+                EINVAL
+            );
         }
     }
 }

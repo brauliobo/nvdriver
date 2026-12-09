@@ -1394,6 +1394,25 @@ mod tests {
     }
 
     #[test]
+    fn gtx_850m_reference_fb_size() {
+        use crate::gpu::chip_arch::ArchFamily;
+        // [O] GTX 850M (GM107, 10de:1391), read-only under stock 580.178.04: nvidia-smi
+        // reports 2048 MiB, and 0x100ce0 is a PRI error on this board.
+        const GTX_850M: &[(u32, u32)] = &[
+            (0x0002_243c, 0x2),
+            (0x0002_1c14, 0x0),
+            (0x0010_f20c, 0x400),
+            (0x0011_020c, 0x400),
+            (0x0011_120c, 0x400),
+            (0x0010_0ce0, 0xbadf_5040),
+        ];
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Maxwell1, maxwell_regs(GTX_850M)),
+            Some(2048u64 << 20)
+        );
+    }
+
+    #[test]
     fn maxwell_fb_size_refuses_unusable_topology_and_falls_back() {
         use crate::gpu::chip_arch::ArchFamily;
         // Zero FBPAs per FBP: stock asserts; refuse rather than double count.

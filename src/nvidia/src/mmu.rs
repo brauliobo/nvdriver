@@ -545,6 +545,8 @@ mod tests;
 
 #[path = "mmu/gv100.rs"]
 pub mod gv100;
+#[path = "mmu/page_table.rs"]
+pub mod page_table;
 #[path = "mmu/table_store.rs"]
 pub mod table_store;
 #[path = "mmu/transaction.rs"]

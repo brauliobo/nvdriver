@@ -112,6 +112,28 @@ mod tests {
     }
 
     #[test]
+    fn gtx_850m_reference_pll_states() {
+        // GTX 850M (10de:1391, DDR3), read with the 580.178.04 driver, where
+        // `nvidia-smi` reported 405, 800 and 900 MHz in P8, P5 and P0.
+        for (coeff, fraction, khz) in [
+            (0x0003_2c01, 0x1000_1017, 405_000),
+            (0x0002_3a01, 0x184c_000f, 800_000),
+            (0x0001_2001, 0x1aab_1011, 900_001),
+        ] {
+            let regs = [
+                (CRYSTAL_STRAP, 0x8040_00ae),
+                (MEMORY_SOURCE, 0x11),
+                (REFERENCE_SOURCE, 0),
+                (REFERENCE_PLL_CONTROL, 0x2003_0001),
+                (REFERENCE_PLL_COEFF, coeff),
+                (REFERENCE_PLL_MODE, 0x300),
+                (REFERENCE_PLL_FRACTION, fraction),
+            ];
+            assert_eq!(sample(&regs), Some(khz));
+        }
+    }
+
+    #[test]
     fn reference_pll_integer_mode() {
         let mut regs = GTX_750_TI_REFERENCE;
         regs[5].1 = 0;

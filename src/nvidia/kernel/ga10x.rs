@@ -806,6 +806,14 @@ impl Ga10xGpu {
         ]
     }
 
+    /// GB20x (Blackwell 2): PTEs may only carry PITCH / GENERIC_MEMORY(_COMPRESSIBLE) kinds
+    /// (`memmgrChooseKindZ_GB202`); see [`nv_rs_core::rmapi::memory::gmk_only_kind`].
+    pub fn gmk_only_kinds(&self) -> bool {
+        self.boot_id()
+            .profile()
+            .is_some_and(|p| p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+    }
+
     /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
     /// generations (Turing through Blackwell/Rubin).
     pub fn golden_classes(&self) -> (u32, u32) {
@@ -1225,6 +1233,77 @@ impl Ga10xGpu {
                 }
             }
         }
+        // Ada GSP-RM answers `0x2080_8546` with NOT_SUPPORTED; libnvidia-ml then takes the GPU
+        // max operating temp and the slowdown/shutdown T.Limit offsets from `0x2080_852a` +
+        // `0x2080_852c`. Run once the `0x2080_8546` probes have settled and one is unsupported.
+        if self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING
+            && self.hwmon_disc.temp_max_state != ht::PROBE_PENDING
+            && self.hwmon_disc.temp_crit_state != ht::PROBE_PENDING
+        {
+            if self.hwmon_disc.temp_max_state == ht::PROBE_READY
+                && self.hwmon_disc.temp_crit_state == ht::PROBE_READY
+            {
+                self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+            } else {
+                let mut pol = None;
+                let mut transient = false;
+                match self.scratch_subdev_control_status(
+                    ht::CMD_THERMAL_POLICY_GET_INFO,
+                    ht::LEN_THERMAL_POLICY_GET_INFO,
+                    |_| {},
+                ) {
+                    Ok(rsp) => pol = ht::parse_thermal_policy_info(rsp),
+                    Err(SubdevCtrlErr::RmPermanent) => {
+                        self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                        progress = true;
+                    }
+                    Err(SubdevCtrlErr::RmTransient) => transient = true,
+                    Err(SubdevCtrlErr::Transport) => {
+                        self.hwmon_disc.finish_probe(progress);
+                        return false;
+                    }
+                }
+                if let Some((mask, idx)) = pol {
+                    match self.scratch_subdev_control_status(
+                        ht::CMD_THERMAL_POLICY_GET_CONTROL,
+                        ht::LEN_THERMAL_POLICY_GET_CONTROL,
+                        |buf| {
+                            let _ = ht::encode_thermal_policy_control_req(buf, mask);
+                        },
+                    ) {
+                        Ok(rsp) => {
+                            if let Some((slow, shut)) = ht::decode_thermal_policy_limits(rsp, idx) {
+                                if self.hwmon_disc.temp_max_state != ht::PROBE_READY {
+                                    self.hwmon_temp_max_mc = slow;
+                                    self.hwmon_disc.temp_max_state = ht::PROBE_READY;
+                                }
+                                if self.hwmon_disc.temp_crit_state != ht::PROBE_READY {
+                                    self.hwmon_temp_crit_mc = shut;
+                                    self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
+                                }
+                                self.hwmon_disc.therm_pol_state = ht::PROBE_READY;
+                            } else {
+                                self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                            }
+                            progress = true;
+                        }
+                        Err(SubdevCtrlErr::RmPermanent) => {
+                            self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                            progress = true;
+                        }
+                        Err(SubdevCtrlErr::RmTransient) => {}
+                        Err(SubdevCtrlErr::Transport) => {
+                            self.hwmon_disc.finish_probe(progress);
+                            return false;
+                        }
+                    }
+                } else if !transient && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING {
+                    // Reply decoded but carried no usable GPU-max policy (not a transient error).
+                    self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+            }
+        }
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_PENDING {
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
@@ -1294,6 +1373,7 @@ impl Ga10xGpu {
                     0xff
                 },
                 0x01,
+                0x08,
                 0x00,
                 0x02,
             ];
@@ -1825,7 +1905,7 @@ impl Ga10xGpu {
     #[inline(never)]
     fn init_telemetry(&mut self) {
         use nv_rs_core::rmapi::nvml_ctrl;
-        let Ok(mut p) = crate::ga10x_mem::params(11680) else {
+        let Ok(mut p) = crate::ga10x_mem::params(16916) else {
             return;
         };
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
@@ -1874,6 +1954,14 @@ impl Ga10xGpu {
                 Ok(_) => {}
                 Err(_) => return,
             }
+        }
+        // Prime GSP-RM's PMGR power monitor once at boot so the first NVML query
+        // does not see GSP-RM's pre-accumulation startup sample (~590 W on AD106M).
+        if self.pwr_channel_mask != 0 {
+            let b = &mut p.get()[..16916];
+            fw::zero(b);
+            let _ = fw::wr32(b, 0x004, self.pwr_channel_mask);
+            let _ = self.rm_control(c, s, 0x2080_a613, b);
         }
     }
 

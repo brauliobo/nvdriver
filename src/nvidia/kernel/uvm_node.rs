@@ -2040,7 +2040,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         };
         #[cfg(nv_rs_edu_guest)]
         let pid = 0u32;
-        if crate::rmapi_node::negotiated_major_for_pid(pid).is_some_and(|m| m >= 615) {
+        // R595+ (595.112.07) and R615+ both use the shortened UVM_FREE (16 B)
+        // and UVM_UNREGISTER_CHANNEL (12 B) layouts.
+        if crate::rmapi_node::negotiated_major_for_pid(pid).is_some_and(|m| m >= 590) {
             (*file).set_r615_uvm_free(true);
         }
         0

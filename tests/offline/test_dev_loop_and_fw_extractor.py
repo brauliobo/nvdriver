@@ -45,7 +45,7 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+    def exercise_reload(self, settle_status=0):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -59,7 +59,7 @@ class TestDevLoopScripts(unittest.TestCase):
             params.mkdir(parents=True)
             (params / "uvm_sysfs_compat").write_text("Y\n")
             (root / "driver.ko").touch()
-            (tools / "dev_health.sh").write_text("exit 0\n")
+            (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -69,6 +69,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 "sudo": 'case "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod|bash) printf "%s\\n" "$*" ;;\n'
+                'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": "exit 1\n",
@@ -79,20 +80,80 @@ class TestDevLoopScripts(unittest.TestCase):
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
-                       NV_RS_DEV_RELOAD_BDF=bdf)
+                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
-            self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
-                             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
-            self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+            return proc
+
+    def test_dev_reload_keeps_builtin_uvm_discovery(self):
+        proc = self.exercise_reload()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
+        self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                         ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+        self.assertIn("health:post", proc.stdout)
+
+    def test_dev_reload_reports_settle_failure_after_alias_restore(self):
+        for status in (1, 124):
+            with self.subTest(status=status):
+                proc = self.exercise_reload(settle_status=status)
+                self.assertEqual(proc.returncode, 3)
+                self.assertIn("udev settle failed", proc.stderr)
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                self.assertNotIn("health:post", proc.stdout)
+
+    def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
+        for reload_rc, state, trigger_rc, health_rc in (
+            (0, "live", 0, 0), (3, "live", 0, 0), (3, "live", 9, 0),
+            (0, "live", 9, 0), (2, None, 0, 0), (1, "live", 0, 0),
+            (7, "live", 0, 0), (3, None, 0, 0), (3, "coming", 0, 0), (3, "going", 0, 0),
+            (3, "live", 0, 1),
+        ):
+            with self.subTest(reload=reload_rc, state=state, trigger=trigger_rc, health=health_rc):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    (root / "tools/ioctl_capture").mkdir(parents=True)
+                    (root / "bin").mkdir()
+                    (root / "dev").mkdir()
+                    if state is not None:
+                        module = root / "sys/module/nvidia_rs"
+                        module.mkdir(parents=True)
+                        (module / "initstate").write_text(state + "\n")
+                    source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
+                    for name in ("sys", "proc", "dev"):
+                        source = source.replace(f"/{name}/", f"{root}/{name}/")
+                    script = root / "tools/ioctl_capture/capture_stock.sh"
+                    script.write_text(source)
+                    (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")
+                    (root / "tools/dev_health.sh").write_text(
+                        f'printf "health:%s\\n" "$1"\nexit {health_rc}\n')
+                    for name, body in {
+                        "sync": "exit 0\n",
+                        "sudo": 'case "$1" in\n'
+                        'udevadm) printf "misc-replay\\n"; exit "$TRIGGER_STATUS" ;;\n'
+                        'sh|rm) exit 0 ;;\n'
+                        '*) exit 97 ;;\nesac\n',
+                    }.items():
+                        path = root / "bin" / name
+                        path.write_text("#!/bin/sh\n" + body)
+                        path.chmod(0o755)
+                    env = dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}",
+                               NV_RS_CAPTURE_BDF="0000:01:00.0",
+                               TRIGGER_STATUS=str(trigger_rc))
+                    proc = subprocess.run(["sh", str(script), "restore"], env=env,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
+                    self.assertEqual("misc-replay" in proc.stdout,
+                                     reload_rc == 0 or (reload_rc == 3 and state == "live" and health_rc == 0))
+                    self.assertEqual("health:pre" in proc.stdout, reload_rc == 3 and state == "live")
+                    self.assertNotIn("health:post", proc.stdout)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
-    def run_script(self, args, uvm_entry=None):
+    def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -114,15 +175,17 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
-            (root / "dev/nvidiactl").touch()
+            for name in ("nvidiactl", *node_names):
+                (root / "dev" / name).touch()
             log = root / "commands.log"
             for name in ("mountpoint", "mount", "umount", "mknod", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep", "awk", "cat"):
                 command = root / "bin" / name
+                status = {"mountpoint": 1, "rm": 0}.get(name, 97) if unbind_success else 97
                 command.write_text(
                     '#!/bin/sh\n'
                     'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
-                    'exit 97\n'
+                    f'exit {status}\n'
                 )
                 command.chmod(0o755)
             env = os.environ.copy()
@@ -132,6 +195,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=5,
             )
             return proc, log.read_text() if log.exists() else ""
+
+    def test_unbind_ignores_noncanonical_gpu_names(self):
+        valid = ("nvidia0", "nvidia12", "nvidia-uvm", "nvidia-modeset")
+        foreign = ("nvidia0-backup", "nvidia1old", "nvidia01", "nvidia00", "nvidia12.bak")
+        proc, calls = self.run_script(["--unbind"], node_names=valid + foreign,
+                                      unbind_success=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        removals = [Path(line.split()[-1]).name for line in calls.splitlines()
+                    if line.startswith("rm ")]
+        self.assertCountEqual(removals, ("nvidiactl", *valid))
+        for name in foreign:
+            self.assertNotIn(f"/{name}", calls)
 
     def test_rejects_invalid_arguments_before_device_operations(self):
         for args in (

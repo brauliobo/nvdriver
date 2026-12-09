@@ -31,6 +31,9 @@ typedef uint64_t resource_size_t;
 #ifndef EINVAL
 #define EINVAL 22
 #endif
+#ifndef ENODATA
+#define ENODATA 61
+#endif
 #ifndef ENOSPC
 #define ENOSPC 28
 #endif
@@ -418,6 +421,7 @@ static inline struct clk *devm_clk_get_optional(struct device *dev, const char *
 }
 static inline int clk_prepare_enable(struct clk *c) { if (c) c->enabled++; return 0; }
 static inline void clk_disable_unprepare(struct clk *c) { if (c && c->enabled > 0) c->enabled--; }
+static inline unsigned long clk_get_rate(struct clk *c) { return c ? c->rate_hz : 0UL; }
 static inline struct reset_control *devm_reset_control_get_optional(struct device *dev, const char *id)
 {
     struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
@@ -531,24 +535,55 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
     if (rel)
         rel(cookie);
 }
+#define NV_RS_HWMON_VALID_TEMP_MAX  (1u << 1)
+#define NV_RS_HWMON_VALID_TEMP_CRIT (1u << 2)
+#define NV_RS_HWMON_VALID_POWER_CAP (1u << 4)
+#define NV_RS_HWMON_VALID_GPC_CLK   (1u << 6)
+struct nv_rs_hwmon_sample {
+    u32 valid_mask;
+    s32 temp_mc;
+    s32 temp_max_mc;
+    s32 temp_crit_mc;
+    u64 power_uw;
+    u64 power_cap_uw;
+    u32 volt_mv;
+    u32 gpc_mhz;
+    u32 mem_mhz;
+    u32 gpu_util_pct;
+    u32 mem_util_pct;
+    u32 pstate;
+};
+_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
+               "nv_rs_hwmon_sample ABI mismatch");
+typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
 static int nv_rs_mock_hwmon_registered;
 static int nv_rs_mock_hwmon_fail;
 static u32 nv_rs_mock_hwmon_gpu_id;
 static u32 nv_rs_mock_hwmon_cap_mw, nv_rs_mock_hwmon_tmax, nv_rs_mock_hwmon_tcrit;
-static int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+static nv_rs_hwmon_poll_fn nv_rs_mock_hwmon_poll_fn;
+static void *nv_rs_mock_hwmon_poll_cookie;
+static void (*nv_rs_mock_hwmon_on_unregister)(void);
+static int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
+                                         nv_rs_hwmon_poll_fn poll_fn, void *cookie)
 {
     (void)dev;
     if (nv_rs_mock_hwmon_fail < 0)
         return nv_rs_mock_hwmon_fail;
     nv_rs_mock_hwmon_registered++;
     nv_rs_mock_hwmon_gpu_id = gpu_id;
+    nv_rs_mock_hwmon_poll_fn = poll_fn;
+    nv_rs_mock_hwmon_poll_cookie = cookie;
     return 0;
 }
 static void nv_rs_hwmon_unregister_dev(struct device *dev)
 {
     (void)dev;
+    if (nv_rs_mock_hwmon_on_unregister)
+        nv_rs_mock_hwmon_on_unregister();
     if (nv_rs_mock_hwmon_registered > 0)
         nv_rs_mock_hwmon_registered--;
+    nv_rs_mock_hwmon_poll_fn = NULL;
+    nv_rs_mock_hwmon_poll_cookie = NULL;
 }
 static void nv_rs_hwmon_set_limits(u32 gpu_id, u32 cap_mw, u32 tmax, u32 tcrit)
 {
@@ -557,6 +592,34 @@ static void nv_rs_hwmon_set_limits(u32 gpu_id, u32 cap_mw, u32 tmax, u32 tcrit)
         nv_rs_mock_hwmon_tmax = tmax;
         nv_rs_mock_hwmon_tcrit = tcrit;
     }
+}
+static int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
+                                         u32 *out_gpc_mhz, u64 *out_cap_uw,
+                                         s32 *out_tmax_mc, s32 *out_tcrit_mc,
+                                         u32 *out_valid_mask)
+{
+    u32 mask = NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT |
+               NV_RS_HWMON_VALID_POWER_CAP;
+    u32 cap_mw = power_cap_mw;
+    u32 mhz = (gpc_khz > 0U) ? (gpc_khz / 1000U) : 0U;
+
+    if (cap_mw < 10000U)
+        cap_mw = 10000U;
+    if (cap_mw > 30000U)
+        cap_mw = 30000U;
+    if (mhz > 0U)
+        mask |= NV_RS_HWMON_VALID_GPC_CLK;
+    if (out_gpc_mhz)
+        *out_gpc_mhz = mhz;
+    if (out_cap_uw)
+        *out_cap_uw = (u64)cap_mw * 1000ULL;
+    if (out_tmax_mc)
+        *out_tmax_mc = 95000;
+    if (out_tcrit_mc)
+        *out_tcrit_mc = 105000;
+    if (out_valid_mask)
+        *out_valid_mask = mask;
+    return 0;
 }
 #else
 #include <linux/atomic.h>
@@ -589,6 +652,10 @@ extern int nv_rs_gv11b_validate_falcon_desc(const u8 *bytes, size_t len, u32 *ou
 extern int nv_rs_gv11b_validate_pmu_desc(const u8 *bytes, size_t len, size_t image_len, u32 *out_image_size);
 extern int nv_rs_gv11b_validate_netlist(const u8 *bytes, size_t len, u32 *out_regions);
 extern int nv_rs_gv11b_encode_bar2_bind(u64 inst_dma, u32 *out_reg);
+extern int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
+                                         u32 *out_gpc_mhz, u64 *out_cap_uw,
+                                         s32 *out_tmax_mc, s32 *out_tcrit_mc,
+                                         u32 *out_valid_mask);
 
 #define NV_RS_GV11B_FW_MODULE_FIRMWARE(path) MODULE_FIRMWARE(path);
 NV_RS_GV11B_FW_FILES(NV_RS_GV11B_FW_MODULE_FIRMWARE)
@@ -1338,15 +1405,62 @@ unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g)
     return g ? g->dma_bits : 0U;
 }
 
+static int nv_rs_platform_hwmon_poll(void *cookie, struct nv_rs_hwmon_sample *out)
+{
+    struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
+    unsigned long rate_hz;
+    unsigned long rate_khz;
+    u32 gpc_khz;
+    u32 gpc_mhz = 0U;
+    u32 valid_mask = 0U;
+    u64 cap_uw = 0ULL;
+    s32 tmax_mc = 0;
+    s32 tcrit_mc = 0;
+    int err;
+
+    if (!g || !out)
+        return -ENODEV;
+
+    mutex_lock(&g->access);
+    if (READ_ONCE(g->removed) || !g->clk_gpu || !g->clk_gpu_on) {
+        mutex_unlock(&g->access);
+        return -ENODEV;
+    }
+    rate_hz = clk_get_rate(g->clk_gpu);
+    mutex_unlock(&g->access);
+
+    if (rate_hz == 0UL)
+        return -ENODATA;
+
+    rate_khz = rate_hz / 1000UL;
+    gpc_khz = (rate_khz > (unsigned long)U32_MAX) ? U32_MAX : (u32)rate_khz;
+    memset(out, 0, sizeof(*out));
+    err = nv_rs_gv11b_dvfs_hwmon_sample(gpc_khz, NV_RS_GV11B_HWMON_POWER_CAP_MW,
+                                        &gpc_mhz, &cap_uw, &tmax_mc, &tcrit_mc,
+                                        &valid_mask);
+    if (err != 0)
+        return err;
+    if (!(valid_mask & NV_RS_HWMON_VALID_GPC_CLK) || gpc_mhz == 0U)
+        return -ENODATA;
+
+    out->valid_mask = valid_mask;
+    out->gpc_mhz = gpc_mhz;
+    out->power_cap_uw = cap_uw;
+    out->temp_max_mc = tmax_mc;
+    out->temp_crit_mc = tcrit_mc;
+    return 0;
+}
+
 static void nv_rs_platform_hwmon_init(struct nv_rs_platform_gpu *g)
 {
     struct device *dev = &g->pdev->dev;
 
-    if (nv_rs_hwmon_register_dev(dev, NV_RS_PLAT_GPU_ID) != 0)
+    if (nv_rs_hwmon_register_dev_poll(dev, NV_RS_PLAT_GPU_ID,
+                                      nv_rs_platform_hwmon_poll, g) != 0)
         return;
     g->hwmon_registered = true;
-    /* Static thermal/power limits remain valid across polls; live GPC clock telemetry is
-     * omitted until an on-demand platform refresh path exists (mirror samples expire in 2 s). */
+    /* Static thermal/power limits are seeded immediately so they remain readable even when
+     * hwmon_poll_ms=0; live GPCCLK telemetry refreshes on demand via nv_rs_platform_hwmon_poll. */
     nv_rs_hwmon_set_limits(NV_RS_PLAT_GPU_ID, NV_RS_GV11B_HWMON_POWER_CAP_MW,
                            NV_RS_GV11B_HWMON_TEMP_MAX_C, NV_RS_GV11B_HWMON_TEMP_CRIT_C);
 }

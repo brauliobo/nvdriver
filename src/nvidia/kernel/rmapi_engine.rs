@@ -3804,16 +3804,14 @@ impl LiveEngine {
     }
 
     /// Dynamic PMU thermal/fan/power/P-state control loop tick:
-    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`), evaluates `ThermalPolicyState`,
+    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`, else `0x20400`),
+    /// evaluates `ThermalPolicyState`,
     /// updates `FanPolicyState` PWM curve, and steps `ClockPerfTable` P-state when throttling.
     #[inline(never)]
     pub fn pmu_control_tick(&mut self) -> (NvTemp, ThermalThrottleLevel, u8) {
         let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
-        let temp = if (raw & 0x6000_0000) != 0 {
-            NvTemp::from_tsense_raw(raw)
-        } else {
-            NvTemp::from_celsius(45)
-        };
+        let temp = NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))
+            .unwrap_or(NvTemp::from_celsius(45));
         let level = self.thermal_policy.evaluate(temp);
         self.last_throttle = level;
         let pct = self.fan_policy.curve_pct(

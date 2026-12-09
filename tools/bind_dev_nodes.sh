@@ -147,6 +147,14 @@ case "$MODE" in
         ;;
     --unbind)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+            # A shell glob also matches suffixes such as nvidia0-backup.
+            case "${dst##*/}" in
+                nvidiactl|nvidia-uvm|nvidia-modeset|nvidia0) ;;
+                nvidia[1-9]*)
+                    case "${dst##*/nvidia}" in *[!0-9]*) continue ;; esac
+                    ;;
+                *) continue ;;
+            esac
             [ -e "$dst" ] || continue
             unbind_one "$dst"
         done

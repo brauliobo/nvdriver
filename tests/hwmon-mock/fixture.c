@@ -27,8 +27,11 @@ static int mock_fail_with_data;        /* failed poll still fills the sample */
 static void (*mock_on_unregister)(void);
 static void (*mock_on_poll)(void);
 
-void nv_rs_rmapi_node_lock(void) {}
-void nv_rs_rmapi_node_unlock(void) {}
+static int mock_rmapi_lock_calls;
+static int mock_rmapi_lock_depth;
+
+void nv_rs_rmapi_node_lock(void) { mock_rmapi_lock_calls++; mock_rmapi_lock_depth++; }
+void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rmapi_lock_depth--; }
 
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
@@ -145,6 +148,8 @@ static void reset_slot(void)
     mock_fail_with_data = 0;
     mock_on_unregister = NULL;
     mock_on_poll = NULL;
+    mock_rmapi_lock_calls = 0;
+    mock_rmapi_lock_depth = 0;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -644,6 +649,136 @@ static void test_removal_during_failing_poll_returns_enodata(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+struct mock_custom_ctx {
+    u32 expected_magic;
+    int rc;
+    int calls;
+    u32 gpc_mhz;
+    int publish_mirror_gpc;
+    int mark_removing;
+    struct nv_rs_hwmon_slot *slot;
+};
+
+static int mock_custom_poll_fn(void *cookie, struct nv_rs_hwmon_sample *out)
+{
+    struct mock_custom_ctx *ctx = (struct mock_custom_ctx *)cookie;
+
+    assert(ctx && ctx->expected_magic == 0x564f4c54U);
+    assert(mock_rmapi_lock_depth == 0);
+    ctx->calls++;
+    if (ctx->mark_removing && ctx->slot)
+        WRITE_ONCE(ctx->slot->removing, true);
+    if (ctx->publish_mirror_gpc) {
+        struct nv_rs_hwmon_sample m;
+        memset(&m, 0, sizeof(m));
+        m.gpc_mhz = 905;
+        m.valid_mask = NV_RS_HWMON_VALID_GPC_CLK;
+        nv_rs_hwmon_update_sample(23, &m);
+    }
+    if (ctx->rc != 0)
+        return ctx->rc;
+    memset(out, 0, sizeof(*out));
+    out->gpc_mhz = ctx->gpc_mhz;
+    out->temp_max_mc = 95000;
+    out->temp_crit_mc = 105000;
+    out->power_cap_uw = 15000000ULL;
+    out->valid_mask = NV_RS_HWMON_VALID_GPC_CLK |
+                      NV_RS_HWMON_VALID_TEMP_MAX |
+                      NV_RS_HWMON_VALID_TEMP_CRIT |
+                      NV_RS_HWMON_VALID_POWER_CAP;
+    return 0;
+}
+
+static long read_gpc_clock_mhz(void)
+{
+    char buf[64];
+    ssize_t rc = gpc_clock_mhz_show(&mock_dev, &dev_attr_gpc_clock_mhz, buf);
+    long v = 0;
+    int i = 0;
+
+    if (rc < 0)
+        return (long)rc;
+    while (buf[i] >= '0' && buf[i] <= '9') {
+        v = v * 10 + (buf[i] - '0');
+        i++;
+    }
+    return v;
+}
+
+static void test_custom_poll_callback_live_gpc_clock(void)
+{
+    struct mock_custom_ctx ctx;
+    struct nv_rs_hwmon_slot *slot;
+    struct nv_rs_hwmon_sample m;
+
+    reset_slot();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.expected_magic = 0x564f4c54U;
+    ctx.rc = 0;
+    ctx.gpc_mhz = 675;
+
+    CHECK(nv_rs_hwmon_register_dev_poll(&mock_dev, 23, mock_custom_poll_fn, &ctx) == 0,
+          "register_dev_poll with custom callback");
+    slot = dev_get_drvdata(&mock_dev);
+    ctx.slot = slot;
+    CHECK(slot && slot->poll_fn == mock_custom_poll_fn && slot->poll_cookie == &ctx,
+          "slot stores poll_fn and poll_cookie before sysfs reads");
+
+    mock_jiffies += 1000;
+    CHECK(read_gpc_clock_mhz() == 675, "custom poll_fn serves live gpc_clock_mhz");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
+          "custom poll_fn bypasses rmapi_node_lock and ga10x poll");
+    CHECK(read_temp_max() == 95000, "custom poll_fn populates temp_max");
+    CHECK(read_temp_crit() == 105000, "custom poll_fn populates temp_crit");
+    CHECK(read_power_cap() == 15000000, "custom poll_fn populates power_cap");
+    CHECK(read_temp() == -ENODATA, "unpopulated live temp channel stays -ENODATA");
+    CHECK(ctx.calls == 1, "one custom poll inside rate-limit window");
+
+    /* Rate-limit skips second poll within 500 ms, then updates on next window. */
+    mock_jiffies += 200;
+    ctx.gpc_mhz = 1377;
+    CHECK(read_gpc_clock_mhz() == 675 && ctx.calls == 1, "cached inside rate-limit window");
+    mock_jiffies += 400;
+    CHECK(read_gpc_clock_mhz() == 1377 && ctx.calls == 2, "refreshes after rate-limit window");
+
+    /* -ENODATA invalidates gpc_clock_mhz while preserving static limits. */
+    mock_jiffies += 600;
+    ctx.rc = -ENODATA;
+    CHECK(read_gpc_clock_mhz() == -ENODATA, "-ENODATA invalidates live gpc_clock_mhz");
+    CHECK(read_temp_max() == 95000 && read_power_cap() == 15000000,
+          "static limits preserved across -ENODATA");
+
+    /* -ENODEV preserves recent mirror publication within its age bound. */
+    memset(&m, 0, sizeof(m));
+    m.gpc_mhz = 828;
+    m.valid_mask = NV_RS_HWMON_VALID_GPC_CLK;
+    nv_rs_hwmon_update_sample(23, &m);
+    mock_jiffies += 600;
+    ctx.rc = -ENODEV;
+    CHECK(read_gpc_clock_mhz() == 828, "-ENODEV retains recent mirror sample");
+
+    /* Concurrent same-jiffy mirror publication beats failing custom poll. */
+    mock_jiffies += 600;
+    ctx.rc = -5;
+    ctx.publish_mirror_gpc = 1;
+    CHECK(read_gpc_clock_mhz() == 905, "same-jiffy mirror beats failing custom poll");
+    ctx.publish_mirror_gpc = 0;
+
+    /* Removal during failing custom poll invalidates live mask and returns -ENODATA. */
+    mock_jiffies += 600;
+    ctx.rc = -5;
+    ctx.mark_removing = 1;
+    CHECK(read_gpc_clock_mhz() == -ENODATA, "removal during failing custom poll returns -ENODATA");
+    CHECK((atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_GPC_CLK) == 0,
+          "removal during failing custom poll invalidates valid_mask");
+    ctx.mark_removing = 0;
+    WRITE_ONCE(slot->removing, false);
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(slot->poll_fn == NULL && slot->poll_cookie == NULL && !slot->in_use,
+          "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -665,6 +800,8 @@ static void test_disabled_hwmon_stubs(void)
     memset(&m, 0, sizeof(m));
     memset(&mock_hwmon, 0, sizeof(mock_hwmon));
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 77) == 0, "disabled register_dev succeeds as no-op");
+    CHECK(nv_rs_hwmon_register_dev_poll(&mock_dev, 77, NULL, NULL) == 0,
+          "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
@@ -704,6 +841,7 @@ int main(void)
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
+    test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
 #else
     test_disabled_hwmon_stubs();

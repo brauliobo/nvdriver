@@ -44,8 +44,8 @@ if [ "$UNLOAD" = "1" ]; then
     fi
     # Remove regular-file placeholders created by bind_dev_nodes.sh (including
     # those already unmounted by nvdriver-devnodes.service); preserve real char
-    # devices, symlinks, and anything still mounted.
-    if ! mountpoint -q "$f" 2>/dev/null && [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ]; then
+    # devices, non-empty files, symlinks, and anything still mounted.
+    if ! mountpoint -q "$f" 2>/dev/null && [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ]; then
       sudo rm -f -- "$f"
     fi
   done

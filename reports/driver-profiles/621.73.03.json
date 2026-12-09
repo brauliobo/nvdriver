@@ -33,6 +33,14 @@
    "blocking": false,
    "detail": "",
    "evidence": "3914dcc47d126799"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db-coverage",
+   "text": "Class database coverage: 620.85.02: AD102, AD103, AD104, AD106, AD107; 621.73.03: AD102, AD103, AD104, AD106, AD107. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "blocking": false,
+   "detail": "",
+   "evidence": "47da20704fd82597"
   }
  ]
 }

@@ -34,6 +34,25 @@ pub enum Eng {
     Nvenc(u32),
     Nvjpeg(u32),
     Ofa(u32),
+    /// Explicitly classified future firmware-owned engine instance. An extractor
+    /// must establish the report source before emitting this descriptor.
+    Reported(ReportedEngine),
+}
+
+/// Known GSP report sources for class-list filtering, not activation evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportedEngine {
+    Fifo(u32),
+    Caps(u32),
+}
+
+impl ReportedEngine {
+    fn present(self, engines: &impl Engines) -> bool {
+        match self {
+            Self::Fifo(t) => engines.in_fifo(t),
+            Self::Caps(t) => engines.in_caps(t),
+        }
+    }
 }
 
 /// `NVA083_GRID_DISPLAYLESS`.
@@ -66,9 +85,12 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         | Eng::ConfCompute
         | Eng::KernelDisplay => true,
         Eng::HdaCodec => false,
-        Eng::Gr(t) => t == GR0 || engines.in_fifo(t),
-        Eng::Ce(t) => engines.in_fifo(t),
-        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => engines.in_caps(t),
+        Eng::Gr(t) => t == GR0 || ReportedEngine::Fifo(t).present(engines),
+        Eng::Ce(t) => ReportedEngine::Fifo(t).present(engines),
+        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => {
+            ReportedEngine::Caps(t).present(engines)
+        }
+        Eng::Reported(report) => report.present(engines),
     }
 }
 
@@ -94,7 +116,10 @@ pub fn class_list_into(
     let mut count = 0usize;
     let mut last = 0u32;
     for &(class, eng) in db {
-        if class == GRID_DISPLAYLESS || !kept(eng, engines) || class == last {
+        // A previously emitted class is already represented, regardless of
+        // the current instance's presence. If earlier instances were absent,
+        // last is unchanged and this instance still gets its presence check.
+        if class == GRID_DISPLAYLESS || class == last || !kept(eng, engines) {
             continue;
         }
         if count < max {
@@ -110,15 +135,29 @@ pub fn class_list_into(
     }
 }
 
-/// The class database of an AD10x chip by its PMC_BOOT_42 implementation (`0x190` architecture: AD102 0x2,
-/// AD103 0x3, AD104 0x4, AD106 0x6, AD107 0x7), from the active driver profile (`crate::profile`).
+/// Look up an exact chip ID in one explicit profile's class database.
+/// Refuse malformed/ambiguous identities; never infer support from a family.
+pub fn chip_db(
+    databases: &[crate::profile::ChipClasses],
+    architecture: u32,
+    implementation: u32,
+) -> Option<&'static [(u32, Eng)]> {
+    if architecture == 0 || architecture & !0x3f0 != 0 || implementation > 0xf {
+        return None;
+    }
+    let chip = architecture | implementation;
+    let mut matches = databases.iter().filter(|row| row.chip_id == chip);
+    let row = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(row.classes)
+}
+
+/// The class database of an AD10x chip from the active driver profile.
+/// The existing kernel call-site's architecture gate remains unchanged.
 pub fn ad10x_db(implementation: u32) -> Option<&'static [(u32, Eng)]> {
-    let chip = 0x190 | implementation;
-    crate::profile::current()
-        .class_db
-        .iter()
-        .find(|c| c.chip_id == chip)
-        .map(|c| c.classes)
+    chip_db(crate::profile::current().class_db, 0x190, implementation)
 }
 
 #[cfg(test)]

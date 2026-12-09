@@ -124,13 +124,29 @@ restore)
         [ -e "$n" ] || [ -L "$n" ] || continue
         sudo rm -f "$n"
     done
+    reload_rc=0
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then
-        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || exit 1
+        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || reload_rc=$?
+        # Only exit 3 confirms that this invocation reached replacement.
+        if [ "$reload_rc" -ne 0 ] &&
+           { [ "$reload_rc" -ne 3 ] ||
+             [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; }; then
+            exit "$reload_rc"
+        fi
     else
         echo "stock modules unloaded; load nvidia_rs yourself (tools/dev_reload.sh is not in this tree)"
     fi
-    sudo udevadm trigger --action=add --subsystem-match=misc
+    # The failed-settle path skipped the post probe. Recheck passive safety
+    # before replaying events, without opening a GPU node before device readiness.
+    if [ "$reload_rc" -eq 3 ]; then
+        sh tools/dev_health.sh pre || exit "$reload_rc"
+    fi
+    # A live replacement may still need these events after a failed settle.
+    trigger_rc=0
+    sudo udevadm trigger --action=add --subsystem-match=misc || trigger_rc=$?
+    [ "$reload_rc" -eq 0 ] || exit "$reload_rc"
+    exit "$trigger_rc"
     ;;
 *)
     echo "usage: $0 swap | run NAME -- CMD... | restore"; exit 2 ;;

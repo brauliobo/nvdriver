@@ -4397,6 +4397,20 @@ pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
 }
 
 /// Returns whether `kind` is a Turing+ compressible PTE kind (`0x08..=0x0e`).
+/// GB20x (Blackwell 2) PTE kind for a Turing-style `kind`. That MMU supports only PITCH,
+/// GENERIC_MEMORY and the compressible GENERIC_MEMORY kinds (`memmgrChooseKindZ_GB202`,
+/// `memmgrGetUncompressedKind_GB202`, `memmgrGetCompressedKind_GB202`); a Z/S kind in a PTE faults
+/// with `NV_PFAULT_FAULT_TYPE_UNSUPPORTED_KIND`. Uncompressed Z/S kinds (1..=5) become
+/// GENERIC_MEMORY (6); the compressible Z/S kinds, all `_DISABLE_PLC` (0xa..=0xe), become
+/// GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC (9). PITCH, the GMK kinds and SMSKED_MESSAGE stay.
+pub const fn gmk_only_kind(kind: u8) -> u8 {
+    match kind {
+        0x01..=0x05 => 0x06,
+        0x0a..=0x0e => 0x09,
+        _ => kind,
+    }
+}
+
 pub const fn is_turing_compressible_kind(kind: u8) -> bool {
     matches!(kind, 0x08..=0x0e)
 }
@@ -4560,6 +4574,24 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
 mod tests {
     use super::*;
     extern crate std;
+
+    #[test]
+    fn gb20x_maps_depth_stencil_kinds_to_generic_memory() {
+        // dev_mmu.h (gb202): Z16 1, S8 2, S8Z24 3, ZF32_X24S8 4, Z24S8 5 -> GENERIC_MEMORY 6
+        for k in 0x01..=0x05u8 {
+            assert_eq!(gmk_only_kind(k), 0x06, "kind {k:#x}");
+        }
+        // *_COMPRESSIBLE_DISABLE_PLC 0xa..=0xe -> GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC 9
+        for k in 0x0a..=0x0eu8 {
+            assert_eq!(gmk_only_kind(k), 0x09, "kind {k:#x}");
+        }
+        // PITCH, GMK, GMK_COMPRESSIBLE(_DISABLE_PLC), INVALID and SMSKED_MESSAGE stay
+        for k in [0x00u8, 0x06, 0x07, 0x08, 0x09, 0x0f] {
+            assert_eq!(gmk_only_kind(k), k, "kind {k:#x}");
+        }
+        // what resources_for_arch hands a Turing+ depth surface (S8Z24) must not reach a GB20x PTE
+        assert_eq!(gmk_only_kind(0x03), 0x06);
+    }
 
     fn none(_: usize) -> Option<Extent> {
         None

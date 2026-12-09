@@ -909,7 +909,7 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     };
     if m.param_size as usize != params_len
-        && nv_rs_core::rmapi::server::extra_control_size(cmd) != Some(params_len as u32)
+        && !nv_rs_core::rmapi::server::extra_control_size_matches(cmd, params_len as u32)
     {
         return Err(ST_INVALID_ARGUMENT);
     }
@@ -2081,6 +2081,16 @@ pub(crate) fn pre(
     // cannot be returned as GSP-RM's answer (as `info_v2`).
     if matches!(r, Ok((0, false))) && matches!(cmd, 0x2080_1823 | 0x2080_0102) {
         wr(top, 28, ST_INVALID_STATE);
+        return Some(0);
+    }
+    // Hardware PMGR power policy/monitor controls (0x2080_a610..=0x2080_a61f, excluding
+    // 0x2080_a613 which can use CPU-RM's recorded live-power responder) must never fall back
+    // from GSP-RM's NOT_SUPPORTED to CPU-RM's hardcoded GV100 300 W defaults.
+    if matches!(r, Ok((ST_NOT_SUPPORTED, _)))
+        && (0x2080_a610..=0x2080_a61f).contains(&cmd)
+        && cmd != 0x2080_a613
+    {
+        wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
     }
     let copied_back = match fw::route_control_copyback(r, params.len())? {
@@ -3274,6 +3284,17 @@ fn prepare_ga10x_dma_map(
     }))
 }
 
+/// The PTE kind `g`'s MMU accepts for `kind`: GB20x maps only PITCH and GENERIC_MEMORY kinds
+/// (`memmgrGetUncompressedKind_GB202`), so Z/S kinds from a Turing-style surface become GMK there.
+#[inline]
+fn gpu_pte_kind(g: &Ga10xGpu, kind: u8) -> u8 {
+    if g.gmk_only_kinds() {
+        nv_rs_core::rmapi::memory::gmk_only_kind(kind)
+    } else {
+        kind
+    }
+}
+
 /// Publishes the prepared mapping only after FB flush and TLB invalidation. On failure,
 /// reports the touched prefix and whether its rollback was confirmed.
 #[inline(never)]
@@ -3314,6 +3335,7 @@ fn map_dma_ga10x(
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
+            let kind = gpu_pte_kind(g, kind);
             let empty_backing = nv_rs_core::rmapi::memory::backing_is_empty(mem.backing);
             // An empty backing names no frames, so its only valid PTE is the SMSKED_MESSAGE kind
             // whose address the GPU ignores. An explicit or virtual kind override that resolves
@@ -3394,6 +3416,7 @@ fn map_dma_ga10x(
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
+            let kind = gpu_pte_kind(g, kind);
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
             let eff_ro = read_only || shared || node.classes.rusd.is_buffer(mem.gpu, pages);
             let start_pg = aligned_off >> 12;
@@ -3445,6 +3468,7 @@ fn map_dma_ga10x(
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
+            let kind = gpu_pte_kind(g, kind);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());

@@ -36,8 +36,13 @@ struct nv_rs_hwmon_sample {
     u32 pstate;
 };
 
+/* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */
+typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
+
 /* Register/unregister a standard Linux /sys/class/hwmon sensor node per GPU. */
 int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id);
+int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
+                                  nv_rs_hwmon_poll_fn poll_fn, void *cookie);
 void nv_rs_hwmon_unregister_dev(struct device *dev);
 int nv_rs_hwmon_register(struct pci_dev *pdev);
 void nv_rs_hwmon_unregister(struct pci_dev *pdev);

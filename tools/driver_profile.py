@@ -1192,6 +1192,40 @@ def item(section, ident, text, blocking, detail=None, evidence=None):
             "evidence": digest}
 
 
+def class_db_delta_items(version: str, base: str, new: dict, old: dict) -> list:
+    """Compare the ordered per-chip class/engine descriptors carried by profiles.
+
+    The caller holds the generation read lock and has checked both generations.
+    Matching rows are metadata, not proof that a hardware engine is implemented.
+    """
+    if old["source_version"] != base or new["source_version"] != version:
+        raise ValueError("class database source version differs from requested release")
+    old_chips, new_chips = old["chips"], new["chips"]
+    chips = sorted(set(old_chips) | set(new_chips))
+    items = [item("hardware", "hardware:class-db-coverage",
+                  f"Class database coverage: {base}: {', '.join(sorted(old_chips)) or 'none'}; "
+                  f"{version}: {', '.join(sorted(new_chips)) or 'none'}. "
+                  "Only extracted chip definitions are compared; unlisted chips are unknown.", False,
+                  evidence={"base": [base, sorted(old_chips)], "release": [version, sorted(new_chips)]})]
+    for chip in chips:
+        a, b = old_chips.get(chip), new_chips.get(chip)
+        if a == b:
+            continue
+        change = "added" if a is None else "removed" if b is None else "changed (including order/engine instance)"
+        items.append(item("hardware", f"hardware:class-db:{chip}",
+                          f"Per-chip class database `{chip}` {change}; review integration and engine presence.", True,
+                          detail=f"analysis/driver-profiles/{base}/class-db.json -> analysis/driver-profiles/{version}/class-db.json",
+                          evidence={"base": [base, a], "release": [version, b]}))
+    old_types, new_types = old["engine_types"], new["engine_types"]
+    for name in sorted(set(old_types) | set(new_types)):
+        a, b = old_types.get(name), new_types.get(name)
+        if a != b:
+            items.append(item("hardware", f"hardware:engine-type:{name}",
+                              f"Engine type `{name}`: {a!r} -> {b!r}; review instance routing.", True,
+                              evidence={"base": [base, a], "release": [version, b]}))
+    return items
+
+
 def report_items(version: str, base: str) -> list:
     items = []
     new_f, old_f = load(version, "facts.json"), load(base, "facts.json")
@@ -1204,6 +1238,7 @@ def report_items(version: str, base: str) -> list:
         a, b = old_f["identity"].get(k), new_f["identity"].get(k)
         if a != b:
             items.append(item("data", f"identity:{k}", f"identity `{k}`: {a!r} -> {b!r}", False))
+    items += class_db_delta_items(version, base, load(version, "class-db.json"), load(base, "class-db.json"))
     # 2. invariants
     items += invariant_items(new_f)
     for k in sorted(set(new_f["facts"]) | set(old_f["facts"])):
@@ -1357,6 +1392,8 @@ def referenced_controls():
 
 
 SECTIONS = [
+    ("hardware", "Per-chip hardware class and engine metadata",
+     "Hash-checked extracted class database changes, not hardware qualification."),
     ("invariant", "Invariants (code needed)", "Constants nvdriver's GMCAPI code is written against changed."),
     ("vectors", "Oracle vectors (code needed)", "NVIDIA's own reference code, compiled from the release's tree, "
      "behaves differently on the scripted inputs: compare the vectors, REA the function, port the change."),
