@@ -3577,6 +3577,7 @@ mod tests {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_reap_abandoned_dma(pci: *mut c_void) -> u32;
         fn fixture_fault_cpu_fail_alloc(fail: bool);
     }
 
@@ -5062,8 +5063,7 @@ mod tests {
             let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
             gpu.get().gpu_id = gpu_ga;
             gpu.get().pci = pci;
-            let mut gsp =
-                Ga10xGsp::test_booted_state_for_unload(pci, gpu_ga, gen_ga, false, 0, wpr2 == 0);
+            let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_ga, gen_ga, false, 0, true);
             gsp.get().fw_family = GspFirmwareChipFamily::Ga10x;
             gsp.get().running = true;
             gpu.get().gsp = gsp.into_raw();
@@ -5096,8 +5096,10 @@ mod tests {
             } else {
                 assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_ga, ptr::null_mut()), PM_QUARANTINE_PERMANENT);
                 assert!(!writes.contains(&(0x10_0c10, 0)));
+                assert!(!writes.contains(&(0x10_0c40, 0)));
                 finish_remove(gpu_ga);
                 assert!(retry_retained_dma(gpu_ga));
+                assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
             }
             assert_slot_released(slot);
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);

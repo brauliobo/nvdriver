@@ -538,38 +538,6 @@ impl GpuLease {
         (raw != 0).then_some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
     }
 
-    pub(crate) fn refresh_gp100_hbm_baseline(
-        &self,
-    ) -> Result<Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>, i32> {
-        let gpu = self.raw.as_ptr();
-        unsafe {
-            if (*gpu).gp100_hbm_baseline.load(Ordering::Acquire) == 0
-                && let Some(id) = (*gpu).pci_identity
-            {
-                let dsn = normalize_dsn(nv_rs_pci_dsn((*gpu).pci.as_ptr()));
-                let baseline = load_retained_gp100_baseline_verified(id, dsn, (*gpu).boot.boot0)?;
-                if dsn != 0 {
-                    (*gpu).pci_dsn.store(dsn, Ordering::Release);
-                }
-                if baseline != 0 {
-                    (*gpu).gp100_hbm_baseline.store(baseline, Ordering::Release);
-                }
-            }
-        }
-        Ok(self.gp100_hbm_baseline())
-    }
-    /// Reserves a module-lifetime baseline retention slot BEFORE any GP100 HBMPLL write.
-    /// Returns `false` if the retention table is full (caller must leave the GPU at stock).
-    pub(crate) fn reserve_gp100_hbm_slot(&self) -> bool {
-        unsafe {
-            let Some(id) = (*self.raw.as_ptr()).pci_identity else {
-                return false;
-            };
-            let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
-            let boot0 = (*self.raw.as_ptr()).boot.boot0;
-            reserve_gp100_baseline_slot(id, dsn, boot0)
-        }
-    }
     /// Releases a previously reserved (uncommitted) GP100 HBMPLL retention slot when no
     /// clock change was applied.
     pub(crate) fn release_unused_gp100_hbm_slot(&self) {
@@ -821,6 +789,40 @@ impl LockedGpuRegisters {
     }
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
+    }
+    pub(crate) fn refresh_gp100_hbm_baseline(
+        &self,
+    ) -> Result<Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>, i32> {
+        let lease = &self.registers.gpu;
+        let gpu = unsafe { lease.raw.as_ref() };
+        if gpu.gp100_hbm_baseline.load(Ordering::Acquire) == 0
+            && let Some(id) = gpu.pci_identity
+        {
+            let dsn = gpu.read_pci_dsn();
+            let baseline = load_retained_gp100_baseline_verified(id, dsn, gpu.boot.boot0)?;
+            if dsn != 0 {
+                gpu.pci_dsn.store(dsn, Ordering::Release);
+            }
+            if baseline != 0 {
+                gpu.gp100_hbm_baseline.store(baseline, Ordering::Release);
+            }
+        }
+        Ok(lease.gp100_hbm_baseline())
+    }
+    pub(crate) fn reserve_gp100_hbm_slot(&self) -> bool {
+        let gpu = unsafe { self.registers.gpu.raw.as_ref() };
+        let Some(id) = gpu.pci_identity else {
+            return false;
+        };
+        let mut dsn = gpu.pci_dsn.load(Ordering::Acquire);
+        if dsn == 0 {
+            dsn = gpu.read_pci_dsn();
+            if dsn == 0 {
+                return false;
+            }
+            gpu.pci_dsn.store(dsn, Ordering::Release);
+        }
+        reserve_gp100_baseline_slot(id, dsn, gpu.boot.boot0)
     }
     pub(crate) fn devinit_progress(&self) -> &Cell<DevinitProgress> {
         unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
@@ -1114,6 +1116,9 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
     }
 }
 impl KernelGpu {
+    fn read_pci_dsn(&self) -> u64 {
+        normalize_dsn(unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) })
+    }
     /// # Safety
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
@@ -1350,7 +1355,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
             is_virtfn: flags & 1 != 0,
         };
         (*storage).pci_identity = Some(id);
-        let dsn = normalize_dsn(nv_rs_pci_dsn((*storage).pci.as_ptr()));
+        let dsn = (*storage).read_pci_dsn();
         (*storage).pci_dsn.store(dsn, Ordering::Release);
         let boot0 = (*storage).boot.boot0;
         if let Ok(retained) = load_retained_gp100_baseline_verified(id, dsn, boot0) {

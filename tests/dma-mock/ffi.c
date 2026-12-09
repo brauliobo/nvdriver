@@ -1,15 +1,45 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
+#define nv_rs_dma_context_abandon_pci fixture_dma_context_abandon_pci_inner
 #define nv_rs_pci_quiesce_dma fixture_pci_quiesce_dma_inner
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_pci_quiesce_dma
+#undef nv_rs_dma_context_abandon_pci
 #undef nv_rs_dma_context_close
 static unsigned fixture_close_failures;
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 {
     if (fixture_close_failures) { fixture_close_failures--; return -EBUSY; }
     return fixture_dma_context_close_inner(context);
+}
+int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *context)
+{
+    struct nv_rs_pci *pci = context ? context->pci : NULL;
+    int status = fixture_dma_context_abandon_pci_inner(context);
+
+    if (!status && pci && nv_rs_dma_context_live(context)) {
+        assert(!pci->abandoned_dma);
+        pci->abandoned_dma = context;
+    }
+    return status;
+}
+unsigned fixture_reap_abandoned_dma(struct nv_rs_pci *pci)
+{
+    struct nv_rs_dma_context *context = pci->abandoned_dma;
+    unsigned freed = 0;
+
+    assert(context && context->pci_abandoned);
+    for (unsigned i = 0; i < NV_RS_DMA_SLOTS; ++i) {
+        struct nv_rs_dma_slot *slot = &context->slots[i];
+        if (!slot->cpu) continue;
+        dma_free_coherent(context->device, slot->allocated, slot->cpu, slot->dma);
+        slot->cpu = NULL;
+        ++freed;
+    }
+    pci->abandoned_dma = NULL;
+    if (fixture_dma_context_close_inner(context)) abort();
+    return freed;
 }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}

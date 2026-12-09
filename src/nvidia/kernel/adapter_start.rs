@@ -2322,11 +2322,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
-    let gp100_baseline = if level != 0 && profile.id == ChipId::Gp100 {
-        lease.refresh_gp100_hbm_baseline()?
-    } else {
-        None
-    };
     let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
@@ -2364,6 +2359,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+    let gp100_baseline = if profile.id == ChipId::Gp100 {
+        guard.refresh_gp100_hbm_baseline()?
+    } else {
+        None
+    };
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -2453,9 +2453,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 return Err(-5);
             }
         }
-        if !lease.reserve_gp100_hbm_slot() {
-            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
-        } else {
+        if guard.reserve_gp100_hbm_slot() {
             match apply_opt_in_gp100_hbm(pci, &mut guard) {
                 Gp100HbmTuneOutcome::Unchanged => {
                     lease.release_unused_gp100_hbm_slot();

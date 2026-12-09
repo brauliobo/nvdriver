@@ -6,20 +6,23 @@ mod gpu;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]
 mod registry;
 use core::{ffi::c_void, mem::MaybeUninit, ptr};
+use nv_rs_core::gpu::hbm_clock::HbmCoeff;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Barrier, Mutex,
 };
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
+    fn fixture_pci_set_dsn(pci: *mut c_void, dsn: u64);
     fn fixture_module_pins() -> u32;
 }
 struct Cleanup {
     gpu: *mut MaybeUninit<gpu::KernelGpu>,
     pci: *mut c_void,
     destroyed: Arc<AtomicUsize>,
+    operation_held: AtomicBool,
 }
 unsafe extern "C" fn destroy(raw: *mut c_void) {
     unsafe {
@@ -32,6 +35,15 @@ unsafe extern "C" fn destroy(raw: *mut c_void) {
 unsafe extern "C" fn retry(_: *mut c_void) {
     panic!("unexpected cleanup retry");
 }
+unsafe extern "C" fn lock(raw: *mut c_void) -> i32 {
+    let owner = unsafe { &*raw.cast::<Cleanup>() };
+    assert!(!owner.operation_held.swap(true, Ordering::AcqRel));
+    0
+}
+unsafe extern "C" fn unlock(raw: *mut c_void) {
+    let owner = unsafe { &*raw.cast::<Cleanup>() };
+    assert!(owner.operation_held.swap(false, Ordering::AcqRel));
+}
 struct Prepared {
     raw: *mut gpu::KernelGpu,
     pci: *mut c_void,
@@ -41,6 +53,9 @@ struct Prepared {
 }
 impl Prepared {
     fn new() -> Self {
+        Self::new_for(0x1db5, 0x1400_00a1, 0x1400_0000)
+    }
+    fn new_for(device: u16, boot0: u32, boot42: u32) -> Self {
         unsafe {
             let pci = fixture_pci_create();
             assert!(!pci.is_null());
@@ -50,15 +65,16 @@ impl Prepared {
                 gpu: raw,
                 pci,
                 destroyed: destroyed.clone(),
+                operation_held: AtomicBool::new(false),
             }));
             let info = gpu::ProbeInfo {
                 vendor: 0x10de,
-                device: 0x1db5,
+                device,
                 subvendor: 0x10de,
                 subdevice: 0,
-                boot0: 0x140000a1,
+                boot0,
                 boot1: 0,
-                boot42: 0x14000000,
+                boot42,
             };
             assert_eq!(
                 gpu::nv_rs_gpu_prepare_owned(
@@ -68,8 +84,8 @@ impl Prepared {
                     cleanup.cast(),
                     Some(destroy),
                     Some(retry),
-                    None,
-                    None
+                    Some(lock),
+                    Some(unlock)
                 ),
                 0
             );
@@ -111,6 +127,35 @@ impl Drop for Prepared {
     fn drop(&mut self) {
         self.remove();
     }
+}
+#[test]
+fn gp100_hbm_requires_a_serial_and_preserves_the_baseline_across_reprobe() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let prepare = || Prepared::new_for(0x15f0, 0x1300_00a1, 0x1300_0000);
+    let dsn = 0x1234_5678_9abc_def0;
+    let baseline = HbmCoeff(0x0001_3502);
+    let first = prepare();
+    let lease = unsafe { gpu::GpuLease::acquire_pinned(first.raw) }.unwrap();
+    let guard = unsafe { lease.lock_register_io() }.unwrap();
+    assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(None));
+    assert!(!guard.reserve_gp100_hbm_slot());
+    unsafe { fixture_pci_set_dsn(first.pci, u64::MAX) };
+    assert!(!guard.reserve_gp100_hbm_slot());
+
+    unsafe { fixture_pci_set_dsn(first.pci, dsn) };
+    assert!(guard.reserve_gp100_hbm_slot());
+    lease.record_gp100_hbm_baseline(baseline);
+    drop(guard);
+    drop(lease);
+    drop(first);
+
+    let rebound = prepare();
+    let lease = unsafe { gpu::GpuLease::acquire_pinned(rebound.raw) }.unwrap();
+    let guard = unsafe { lease.lock_register_io() }.unwrap();
+    assert_eq!(guard.refresh_gp100_hbm_baseline(), Err(-11));
+    unsafe { fixture_pci_set_dsn(rebound.pci, dsn) };
+    assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
+    lease.clear_gp100_hbm_baseline();
 }
 #[test]
 fn generation_lookup_retirement_and_retained_gpu_lifetime() {
