@@ -20,7 +20,7 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
-use crate::ga10x::boot_dma_invalidated_for_pci as boot_dma_invalidated_for;
+use crate::ga10x::{boot_dma_invalidated_for_pci as boot_dma_invalidated_for, pci_is_removed};
 use crate::pci::{BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
@@ -751,6 +751,9 @@ pub(crate) struct Ga10xGsp {
     suspend_gen: u64,
     tearing_down: bool,
     teardown_write_failed: Cell<bool>,
+    /// Set only when the boot path itself aborted because the boot slot was cancelled
+    /// (never by teardown checks or post-failure cancellation races).
+    boot_cancelled: Cell<bool>,
     /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
     /// preparation has succeeded: the FSP COT send, the FMC BootROM reset, the AD10x scrubber run, the FWSEC-FRTS
     /// run, or the GSP reset into RISC-V before booter-load. A failure before it (a firmware file missing or refused,
@@ -851,8 +854,12 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn is_boot_cancelled(&self) -> bool {
-        self.is_boot_slot_cancelled()
-            || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
+        let slot_cancelled = self.is_boot_slot_cancelled();
+        let dma_invalidated = unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) };
+        if slot_cancelled && !dma_invalidated && !self.tearing_down {
+            self.boot_cancelled.set(true);
+        }
+        slot_cancelled || dma_invalidated
     }
 
     fn with_live_boot(&self, launch: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
@@ -860,15 +867,33 @@ impl Ga10xGsp {
             return launch();
         }
         if self.tearing_down {
-            // Fini already owns the node lock.
-            return if self.is_boot_cancelled() { Err(EIO) } else { launch() };
+            // Fini already owns the node lock; allow teardown launches (FWSEC-SB /
+            // Booter Unload) on an orderly BOOTING_LOST slot while still refusing
+            // once teardown is skipped, the device is removed, or DMA is invalidated.
+            return if self.is_boot_teardown_skipped()
+                || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
+                || (!self.pci.is_null() && crate::ga10x::pci_is_removed(self.pci))
+            {
+                Err(EIO)
+            } else {
+                launch()
+            };
         }
-        crate::ga10x::launch_while_boot_live(self.gpu_id, self.boot_generation, || {
+        let launch_ran = Cell::new(false);
+        let r = crate::ga10x::launch_while_boot_live(self.gpu_id, self.boot_generation, || {
             if unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) } {
                 return Err(EIO);
             }
+            launch_ran.set(true);
             launch()
-        })
+        });
+        if r.is_err()
+            && !launch_ran.get()
+            && !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
+        {
+            self.boot_cancelled.set(true);
+        }
+        r
     }
 
     fn start_falcon_cpu(&self, base: u32, alias: bool) -> Result<(), i32> {
@@ -889,13 +914,22 @@ impl Ga10xGsp {
     fn enable_boot_bus_master(&mut self) -> Result<(), i32> {
         let pci = self.pci;
         let gpu_id = self.gpu_id;
-        crate::ga10x::verify_and_enable_boot_bus_master(
+        let suspend_gen = self.suspend_gen;
+        let mut enable_failed = false;
+        let r = crate::ga10x::verify_and_enable_boot_bus_master(
             pci,
             gpu_id,
             self.boot_generation,
-            self.suspend_gen,
-            || unsafe { self.bus_master.enable(pci) },
-        )
+            suspend_gen,
+            || unsafe { self.bus_master.enable(pci) }.inspect_err(|_| enable_failed = true),
+        );
+        if r.is_err()
+            && !enable_failed
+            && !unsafe { boot_dma_invalidated_for(pci, suspend_gen) }
+        {
+            self.boot_cancelled.set(true);
+        }
+        r
     }
 
     fn note(&self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
@@ -4484,6 +4518,24 @@ impl Ga10xGsp {
         state
     }
 
+    #[cfg(test)]
+    pub(crate) fn alloc_elem_for_test(&mut self) {
+        if self.elem.is_null() {
+            self.elem = unsafe { nv_rs_clock_store_alloc(fw::MAX_ELEMENT_BYTES) }.cast::<u8>();
+            assert!(!self.elem.is_null());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_trigger_boot_cancelled(&self) -> bool {
+        self.is_boot_cancelled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_live_boot(&self, launch: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        self.with_live_boot(launch)
+    }
+
     pub(crate) fn abandon_dma_pci(&mut self) -> bool {
         if !self.dma_open {
             return true;
@@ -5518,7 +5570,40 @@ pub(crate) struct BootFailure {
     pub dma_leaked: bool,
     pub pending_hbm: u32,
     pub launch_reached: bool,
+    pub cancelled_cleanly: bool,
     pub retained: Option<Heap<Ga10xGsp>>,
+}
+
+pub(crate) fn finish_boot_failure(
+    mut h: Heap<Ga10xGsp>,
+    pci: *mut c_void,
+    suspend_gen: u64,
+    err: i32,
+) -> BootFailure {
+    error(pci, b"boot failed\0", err as u64, 0, 0, 0);
+    let g = h.get();
+    let launch_reached = g.launch_reached;
+    let boot_cancelled = g.boot_cancelled.get();
+    #[cfg(not(test))]
+    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let fini = g.fini();
+    let dma_leaked = !fini.dma_closed;
+    let cancelled_cleanly = boot_cancelled
+        && err == EIO
+        && fini.dma_closed
+        && fini.pending_hbm_baseline == 0
+        && !g.is_boot_teardown_skipped()
+        && !(!pci.is_null() && pci_is_removed(pci))
+        && !unsafe { boot_dma_invalidated_for(pci, suspend_gen) };
+    let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);
+    BootFailure {
+        error: err,
+        dma_leaked,
+        pending_hbm: fini.pending_hbm_baseline,
+        launch_reached,
+        cancelled_cleanly,
+        retained,
+    }
 }
 
 /// Boots GSP-RM using the zeroed state from [`alloc_state`]. On failure the caller
@@ -5574,6 +5659,7 @@ pub(crate) fn boot(
             dma_leaked: false,
             pending_hbm: 0,
             launch_reached: false,
+            cancelled_cleanly: false,
             retained: None,
         });
     }
@@ -5604,6 +5690,7 @@ pub(crate) fn boot(
             dma_leaked: false,
             pending_hbm: 0,
             launch_reached: false,
+            cancelled_cleanly: false,
             retained: None,
         }
     })?;
@@ -5620,20 +5707,7 @@ pub(crate) fn boot(
     .and_then(|()| g.init())
     .and_then(|()| g.boot());
     if let Err(e) = r {
-        error(pci, b"boot failed\0", e as u64, 0, 0, 0);
-        let launch_reached = g.launch_reached;
-        #[cfg(not(test))]
-        let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-        let fini = g.fini();
-        let dma_leaked = !fini.dma_closed;
-        let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);
-        return Err(BootFailure {
-            error: e,
-            dma_leaked,
-            pending_hbm: fini.pending_hbm_baseline,
-            launch_reached,
-            retained,
-        });
+        return Err(finish_boot_failure(h, pci, suspend_gen, e));
     }
     Ok(h)
 }
@@ -5706,7 +5780,10 @@ mod tests {
     #[test]
     fn cancelled_boot_fini_unloads_healthy_removal_but_skips_suspend_skipped() {
         use crate::ga10x::{mark_suspend_teardown_skipped, reset_slots_for_test, test_lose_boot_slot};
-        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_register_writes};
+        use crate::gsp_bringup::{
+            test_quarantine_lock, test_with_pci_register_writes,
+            test_with_pci_register_writes_effect,
+        };
 
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
@@ -5717,14 +5794,19 @@ mod tests {
         let gpu_id = 0x10e;
         let regs = [
             (0, 0x1700_00a1),
+            (0x1f_a824, 0),
             (0x1f_a828, 0),
             (GSP + 0x3c0, 0),
             (GSP + 0x10c, 0),
             (SEC2 + 0x3c0, 0),
             (SEC2 + 0x10c, 0),
+            (SEC2 + 0x624, 0),
+            (SEC2 + 0x100, 0x10),
+            (SEC2 + 0x040, 0),
+            (SEC2 + 0x044, 0),
         ];
 
-        // 1. Healthy removal (`end(gpu_id, true)` -> `BOOTING_LOST`): `fini()` must still
+        // 1. Healthy removal (`end(gpu_id, true)` -> `BOOTING_LOST`), WPR2 down: `fini()` must
         // unload falcons, clear sysmem flush, and close DMA even after firmware launch.
         reset_slots_for_test();
         let pci = unsafe { fixture_pci_create() };
@@ -5742,8 +5824,58 @@ mod tests {
         assert!(!gsp.dma_open);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 
-        // 2. Lost-GPU suspend/AER (`mark_suspend_teardown_skipped`): `fini()` must NOT touch
-        // hardware or release sysmem flush DMA.
+        // 2. Healthy removal (`BOOTING_LOST`) with WPR2 (`0x1f_a828`) up: `unload()` must still
+        // execute Booter Unload on SEC2, tear down WPR2, clear sysmem flush, and close DMA.
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_lose_boot_slot(pci, gpu_id);
+        let mut state =
+            Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, false, 0, true);
+        let gsp = state.get();
+        gsp.alloc_elem_for_test();
+        let mut regs_wpr2 = regs;
+        regs_wpr2[2] = (0x1f_a828, 0x10);
+        let writes = test_with_pci_register_writes_effect(
+            pci,
+            regs_wpr2,
+            None,
+            Some((SEC2 + 0x100, 2, 0x1f_a828, 0)),
+            || {
+                assert!(gsp.fini().dma_closed);
+            },
+        );
+        assert!(writes.contains(&(GSP + 0x3c0, 1)));
+        assert!(writes.contains(&(SEC2 + 0x040, 0xff)));
+        assert!(writes.contains(&(SEC2 + 0x044, 0xff)));
+        assert!(writes.contains(&(SEC2 + 0x100, 2)));
+        assert!(writes.contains(&(SEC2 + 0x3c0, 1)));
+        assert!(writes.contains(&(0x10_0c10, 0)));
+        assert!(!gsp.sysmem_flush.live);
+        assert!(!gsp.dma_open);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+
+        // 3. Healthy removal (`BOOTING_LOST`) with WPR2 (`0x1f_a828`) staying up after Booter
+        // Unload: Booter Unload still runs, and `fini()` reports `dma_closed = false` cleanly.
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_lose_boot_slot(pci, gpu_id);
+        let mut state =
+            Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, false, 0, true);
+        let gsp = state.get();
+        gsp.alloc_elem_for_test();
+        let writes = test_with_pci_register_writes(pci, regs_wpr2, None, || {
+            assert!(!gsp.fini().dma_closed);
+        });
+        assert!(writes.contains(&(SEC2 + 0x040, 0xff)));
+        assert!(writes.contains(&(SEC2 + 0x100, 2)));
+        assert!(gsp.sysmem_flush.live);
+        assert!(gsp.dma_open);
+        gsp.sysmem_flush.free(&mut gsp.dma);
+        gsp.dma.close_in_place().unwrap();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+
+        // 4. Lost-GPU suspend/AER (`mark_suspend_teardown_skipped`) with WPR2 up: `fini()` must
+        // NOT touch hardware or release sysmem flush DMA.
         reset_slots_for_test();
         let pci = unsafe { fixture_pci_create() };
         let boot_gen = test_lose_boot_slot(pci, gpu_id);
@@ -5751,7 +5883,7 @@ mod tests {
         let mut state =
             Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, false, 0, true);
         let gsp = state.get();
-        let writes = test_with_pci_register_writes(pci, regs, None, || {
+        let writes = test_with_pci_register_writes(pci, regs_wpr2, None, || {
             assert!(!gsp.fini().dma_closed);
         });
         assert!(writes.is_empty());

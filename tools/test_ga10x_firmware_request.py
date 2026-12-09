@@ -629,10 +629,15 @@ mod attach {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
         pub fn program_sysmem_flush(_: &mut super::RevocationCheckedPciRegIo, _: u64) -> Result<(), ()> { unreachable!() }
     }
+    fn pci_is_removed(_: *mut c_void) -> bool { false }
+    unsafe fn boot_dma_invalidated_for(pci: *mut c_void, generation: u64) -> bool {
+        unsafe { (*pci.cast::<Device>()).boot_invalidated(generation) }
+    }
     pub(crate) struct Ga10xGsp {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
-        gmc: bool, launch_reached: bool, gpu_id: u32, boot_generation: u64, suspend_gen: u64,
+        gmc: bool, launch_reached: bool, boot_cancelled: core::cell::Cell<bool>,
+        gpu_id: u32, boot_generation: u64, suspend_gen: u64,
     }
     impl Ga10xGsp {
         @NEW_INTO@
@@ -641,6 +646,7 @@ mod attach {
         fn is_boot_cancelled(&self) -> bool {
             unsafe { (*self.pci.cast::<Device>()).boot_invalidated(self.suspend_gen) }
         }
+        fn is_boot_teardown_skipped(&self) -> bool { false }
         fn enable_boot_bus_master(&mut self) -> Result<(), i32> {
             let pci = self.pci;
             let generation = self.suspend_gen;
@@ -670,6 +676,7 @@ mod attach {
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
     @BOOT_FAILURE@
+    @FINISH_BOOT_FAILURE@
     @BOOT_ENTRY@
 
     #[test]
@@ -1009,6 +1016,7 @@ def make_harness(source: str, image: str, core: str, pci: str, ga10x: str, le: s
     replacements = {
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
+        "@FINISH_BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) fn finish_boot_failure\("),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),

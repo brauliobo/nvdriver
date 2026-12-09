@@ -2668,6 +2668,30 @@ fn reserve_boot_slot(
     Ok((slot, slot.reserve(pci, gpu_id, dsn, identity)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_boot_failure(
+    slot: &Slot,
+    pci: *mut c_void,
+    gpu_id: u32,
+    cur_dsn: u64,
+    suspend_gen: u64,
+    firmware_started: bool,
+    e: i32,
+    dma_leaked: bool,
+    pending_hbm: u32,
+    cancelled_cleanly: bool,
+) -> i32 {
+    let cancelled_cleanly = cancelled_cleanly
+        && !slot.boot_teardown_skipped.load(Ordering::Relaxed)
+        && !pci_is_removed(pci)
+        && !unsafe { boot_dma_invalidated_for_pci(pci, suspend_gen) };
+    if (!firmware_started || cancelled_cleanly) && !dma_leaked && pending_hbm == 0 {
+        gmc_rearm(gpu_id, cur_dsn);
+    }
+    slot.finish_teardown(gpu_id, dma_leaked, pending_hbm);
+    e
+}
+
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
@@ -2677,19 +2701,19 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     // the falcons stopped: a clean failure before that (the allocations below, a firmware file missing or refused,
     // LibOS / WPR2 setup) started nothing on the falcons and is no boot attempt
     let mut firmware_started = false;
-    let r = (|| -> Result<(Heap<Ga10xGpu>, Result<(), i32>), (i32, bool, u32)> {
+    let r = (|| -> Result<(Heap<Ga10xGpu>, Result<(), i32>), (i32, bool, u32, bool)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
-        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
+        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0, false))?;
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
-            return Err((ENOMEM, false, 0));
+            return Err((ENOMEM, false, 0, false));
         }
         let Some(state) = ga10x_gsp::alloc_state() else {
             ga10x_gsp::free(g.scratch);
-            return Err((ENOMEM, false, 0));
+            return Err((ENOMEM, false, 0, false));
         };
         g.gsp = match ga10x_gsp::boot(state, pci, gpu_id, boot_generation, suspend_gen) {
             Ok(gsp) => gsp.into_raw(),
@@ -2702,7 +2726,12 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
                     g.gsp = gsp.into_raw();
                     slot.gpu.store(h.into_raw(), Ordering::Relaxed);
                 }
-                return Err((failed.error, failed.dma_leaked, failed.pending_hbm));
+                return Err((
+                    failed.error,
+                    failed.dma_leaked,
+                    failed.pending_hbm,
+                    failed.cancelled_cleanly,
+                ));
             }
         };
         firmware_started = true;
@@ -2763,18 +2792,18 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
             nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
             Ok(boot_generation)
         }
-        Err((e, dma_leaked, pending_hbm)) => {
-            let cancelled_cleanly = e == EIO
-                && slot.snapshot().kind() == BOOTING_LOST
-                && !slot.boot_teardown_skipped.load(Ordering::Relaxed)
-                && !pci_is_removed(pci)
-                && !unsafe { boot_dma_invalidated_for_pci(pci, suspend_gen) };
-            if (!firmware_started || cancelled_cleanly) && !dma_leaked && pending_hbm == 0 {
-                gmc_rearm(gpu_id, cur_dsn);
-            }
-            slot.finish_teardown(gpu_id, dma_leaked, pending_hbm);
-            Err(e)
-        }
+        Err((e, dma_leaked, pending_hbm, cancelled_cleanly)) => Err(finish_boot_failure(
+            slot,
+            pci,
+            gpu_id,
+            cur_dsn,
+            suspend_gen,
+            firmware_started,
+            e,
+            dma_leaked,
+            pending_hbm,
+            cancelled_cleanly,
+        )),
     }
 }
 
@@ -4039,6 +4068,175 @@ mod tests {
         reopened.release();
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn post_launch_eio_retains_gmc_retry_record_on_removal_while_clean_cancel_rearms() {
+        use crate::gsp_bringup::test_with_pci_register_writes;
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        let gpu_id = 0x110;
+        let gsp_base = 0x11_0000u32;
+        let sec2_base = 0x84_0000u32;
+        let regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (gsp_base + 0x3c0, 0),
+            (gsp_base + 0x10c, 0),
+            (sec2_base + 0x3c0, 0),
+            (sec2_base + 0x10c, 0),
+        ];
+
+        // 1. Post-launch failure (`EIO` from scrubber/RPC failure, NOT cancellation) followed by
+        // `end(gpu_id, true)` setting `BOOTING_LOST` before completion under `publish_guard`:
+        // `cancelled_cleanly` stays false and the GMC retry record MUST be retained.
+        let dsn_failed = 41u64;
+        let pci = unsafe { fixture_pci_create() };
+        let slot = &SLOTS[0];
+        let generation = slot.reserve(pci, gpu_id, dsn_failed, 1);
+        assert!(!gmc_tried_before(gpu_id, dsn_failed));
+        assert!(gmc_tried_before(gpu_id, dsn_failed));
+
+        let gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
+        let mut failed = None;
+        test_with_pci_register_writes(pci, regs, None, || {
+            failed = Some(ga10x_gsp::finish_boot_failure(gsp, pci, 0, EIO));
+        });
+        let failed = failed.unwrap();
+        assert_eq!(failed.error, EIO);
+        assert!(failed.launch_reached);
+        assert!(!failed.dma_leaked);
+        assert_eq!(failed.pending_hbm, 0);
+        assert!(!failed.cancelled_cleanly);
+
+        // Concurrent removal marks the slot `BOOTING_LOST` before `publish_guard` completes.
+        assert_eq!(end(gpu_id, true), Err(EIO));
+        assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
+
+        let firmware_started =
+            failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
+        assert_eq!(
+            finish_boot_failure(
+                slot,
+                pci,
+                gpu_id,
+                dsn_failed,
+                0,
+                firmware_started,
+                failed.error,
+                failed.dma_leaked,
+                failed.pending_hbm,
+                failed.cancelled_cleanly,
+            ),
+            EIO
+        );
+        assert_slot_released(slot);
+        assert!(gmc_tried_before(gpu_id, dsn_failed));
+        gmc_rearm(gpu_id, dsn_failed);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // 2. Post-launch `with_live_boot` inner failure (`EIO` from `launch()` while `BOOTING`),
+        // followed by `end(gpu_id, true)` before `finish_boot_failure`: still NOT a cancellation,
+        // so GMC retry record MUST be retained.
+        let dsn_launch_err = 44u64;
+        let pci = unsafe { fixture_pci_create() };
+        let slot = &SLOTS[0];
+        let generation = slot.reserve(pci, gpu_id, dsn_launch_err, 1);
+        assert!(!gmc_tried_before(gpu_id, dsn_launch_err));
+        assert!(gmc_tried_before(gpu_id, dsn_launch_err));
+
+        let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
+        assert_eq!(gsp.get().test_with_live_boot(|| Err(EIO)), Err(EIO));
+        assert_eq!(end(gpu_id, true), Err(EIO));
+        assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
+
+        let mut failed = None;
+        test_with_pci_register_writes(pci, regs, None, || {
+            failed = Some(ga10x_gsp::finish_boot_failure(gsp, pci, 0, EIO));
+        });
+        let failed = failed.unwrap();
+        assert!(!failed.cancelled_cleanly);
+        assert_eq!(
+            finish_boot_failure(
+                slot,
+                pci,
+                gpu_id,
+                dsn_launch_err,
+                0,
+                true,
+                failed.error,
+                failed.dma_leaked,
+                failed.pending_hbm,
+                failed.cancelled_cleanly,
+            ),
+            EIO
+        );
+        assert_slot_released(slot);
+        assert!(gmc_tried_before(gpu_id, dsn_launch_err));
+        gmc_rearm(gpu_id, dsn_launch_err);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // 3. Explicit clean cancellation detected by `is_boot_cancelled` / `with_live_boot`
+        // followed by clean teardown (`dma_closed == true`): `cancelled_cleanly` is true and
+        // GMC MUST be re-armed so the card remains retryable.
+        for use_with_live_boot in [false, true] {
+            let dsn_cancel = 42 + u64::from(use_with_live_boot);
+            let pci = unsafe { fixture_pci_create() };
+            let slot = &SLOTS[0];
+            let generation = slot.reserve(pci, gpu_id, dsn_cancel, 1);
+            assert!(!gmc_tried_before(gpu_id, dsn_cancel));
+            assert!(gmc_tried_before(gpu_id, dsn_cancel));
+
+            let mut gsp =
+                Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
+            assert_eq!(end(gpu_id, true), Err(EIO));
+            assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
+            if use_with_live_boot {
+                assert_eq!(gsp.get().test_with_live_boot(|| Ok(())), Err(EIO));
+            } else {
+                assert!(gsp.get().test_trigger_boot_cancelled());
+            }
+
+            let mut failed = None;
+            test_with_pci_register_writes(pci, regs, None, || {
+                failed = Some(ga10x_gsp::finish_boot_failure(gsp, pci, 0, EIO));
+            });
+            let failed = failed.unwrap();
+            assert_eq!(failed.error, EIO);
+            assert!(failed.launch_reached);
+            assert!(!failed.dma_leaked);
+            assert_eq!(failed.pending_hbm, 0);
+            assert!(failed.cancelled_cleanly);
+
+            let firmware_started =
+                failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
+            assert_eq!(
+                finish_boot_failure(
+                    slot,
+                    pci,
+                    gpu_id,
+                    dsn_cancel,
+                    0,
+                    firmware_started,
+                    failed.error,
+                    failed.dma_leaked,
+                    failed.pending_hbm,
+                    failed.cancelled_cleanly,
+                ),
+                EIO
+            );
+            assert_slot_released(slot);
+            assert!(!gmc_tried_before(gpu_id, dsn_cancel));
+            gmc_rearm(gpu_id, dsn_cancel);
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+        }
         reset_native_quarantine_for_test();
     }
 

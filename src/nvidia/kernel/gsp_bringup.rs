@@ -3039,11 +3039,15 @@ pub(crate) fn rearm_ga10x_events(pci: *mut c_void) {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
+type TestRegisterEffect = (u32, u32, u32, u32);
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 type TestRegisters = (
     *mut c_void,
     std::collections::BTreeMap<u32, u32>,
     Option<u32>,
     Vec<(u32, u32)>,
+    Option<TestRegisterEffect>,
 );
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3058,9 +3062,26 @@ pub(crate) fn test_with_pci_register_writes(
     revoke_at: Option<u32>,
     run: impl FnOnce(),
 ) -> Vec<(u32, u32)> {
+    test_with_pci_register_writes_effect(pci, reads, revoke_at, None, run)
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_with_pci_register_writes_effect(
+    pci: *mut c_void,
+    reads: impl IntoIterator<Item = (u32, u32)>,
+    revoke_at: Option<u32>,
+    effect: Option<TestRegisterEffect>,
+    run: impl FnOnce(),
+) -> Vec<(u32, u32)> {
     TEST_REGISTERS.with(|registers| {
         assert!(registers
-            .replace(Some((pci, reads.into_iter().collect(), revoke_at, Vec::new())))
+            .replace(Some((
+                pci,
+                reads.into_iter().collect(),
+                revoke_at,
+                Vec::new(),
+                effect,
+            )))
             .is_none());
         run();
         registers.take().unwrap().3
@@ -3081,7 +3102,7 @@ pub(crate) fn test_with_pci_registers(
 pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32, i32>> {
     TEST_REGISTERS.with(|registers| {
         let registers = registers.borrow();
-        let (token, reads, revoke_at, _) = registers.as_ref()?;
+        let (token, reads, revoke_at, _, _) = registers.as_ref()?;
         if *token != pci {
             return None;
         }
@@ -3096,8 +3117,16 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
 fn test_pci_write(pci: *mut c_void, offset: u32, value: u32) -> bool {
     TEST_REGISTERS.with(|registers| {
         let mut registers = registers.borrow_mut();
-        if let Some((_, _, _, writes)) = registers.as_mut().filter(|state| state.0 == pci) {
+        if let Some((_, reads, _, writes, effect)) =
+            registers.as_mut().filter(|state| state.0 == pci)
+        {
             writes.push((offset, value));
+            if let Some((trigger_off, trigger_val, target_off, new_val)) = *effect
+                && offset == trigger_off
+                && value == trigger_val
+            {
+                reads.insert(target_off, new_val);
+            }
             return true;
         }
         false
