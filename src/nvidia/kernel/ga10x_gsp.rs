@@ -20,7 +20,8 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
-use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
+use crate::ga10x::boot_dma_invalidated_for_pci as boot_dma_invalidated_for;
+use crate::pci::{BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
@@ -354,6 +355,10 @@ pub(crate) struct Regs(pub *mut c_void);
 
 impl Regs {
     pub fn rd(&self, a: u32) -> u32 {
+        #[cfg(test)]
+        if let Some(res) = crate::gsp_bringup::test_pci_read(self.0, a) {
+            return res.unwrap_or(u32::MAX);
+        }
         let mut v = u32::MAX;
         unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
         v
@@ -837,6 +842,11 @@ impl Ga10xGsp {
     fn is_boot_slot_cancelled(&self) -> bool {
         self.boot_generation != 0
             && !crate::ga10x::is_boot_slot_live(self.gpu_id, self.boot_generation)
+    }
+
+    fn is_boot_teardown_skipped(&self) -> bool {
+        self.boot_generation != 0
+            && crate::ga10x::is_boot_teardown_skipped(self.gpu_id, self.boot_generation)
     }
 
     #[inline(never)]
@@ -4355,10 +4365,11 @@ impl Ga10xGsp {
         let mut quiesced = true;
         self.tearing_down = true;
         if dma_exposed || self.bus_master.may_be_enabled() {
-            let dma_pci_invalidated = unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) };
+            let dma_pci_invalidated = unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
+                || (!self.pci.is_null() && crate::ga10x::pci_is_removed(self.pci));
             if firmware_exposed || self.ga100_hbm_baseline != 0 {
                 quiesced = !dma_pci_invalidated
-                    && (!firmware_exposed || !self.is_boot_slot_cancelled())
+                    && (!firmware_exposed || !self.is_boot_teardown_skipped())
                     && self.unload();
             }
             let disabled = if !firmware_exposed
@@ -4389,12 +4400,14 @@ impl Ga10xGsp {
             }
             if quiesced && flush_exposed {
                 quiesced = !dma_pci_invalidated
+                    && !self.is_boot_teardown_skipped()
                     && pci_read32(self.pci, 0).is_ok_and(|boot| boot != u32::MAX)
                     && self.clear_sysmem_flush().is_ok();
             }
             quiesced &= !self.teardown_write_failed.get()
                 && (!dma_exposed
-                    || !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) });
+                    || (!unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
+                        && !(!self.pci.is_null() && crate::ga10x::pci_is_removed(self.pci))));
         }
         self.tearing_down = false;
         if quiesced {
@@ -4440,6 +4453,34 @@ impl Ga10xGsp {
         let mut state = alloc_state().unwrap();
         Self::new_into(state.get(), pci, gpu_id);
         state.get().ga100_hbm_baseline = baseline;
+        state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_booted_state_for_unload(
+        pci: *mut c_void,
+        gpu_id: u32,
+        boot_generation: u64,
+        gmc: bool,
+        hbm_baseline: u32,
+        alloc_flush: bool,
+    ) -> Heap<Self> {
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Self::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = boot_generation;
+        gsp.fw_family = GspFirmwareChipFamily::Tu10x;
+        gsp.gmc = gmc;
+        gsp.ga100_hbm_baseline = hbm_baseline;
+        gsp.launch_reached = true;
+        gsp.frts_started = true;
+        gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 40) }.unwrap();
+        gsp.dma_open = true;
+        if alloc_flush {
+            gsp.sysmem_flush.alloc_into(&mut gsp.dma, GSP_PAGE).unwrap();
+            gsp.sysmem_flush_programmed = true;
+        }
+        unsafe { gsp.bus_master.enable(pci) }.unwrap();
         state
     }
 
@@ -5659,6 +5700,66 @@ mod tests {
             }
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         }
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn cancelled_boot_fini_unloads_healthy_removal_but_skips_suspend_skipped() {
+        use crate::ga10x::{mark_suspend_teardown_skipped, reset_slots_for_test, test_lose_boot_slot};
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_register_writes};
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x10e;
+        let regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (GSP + 0x3c0, 0),
+            (GSP + 0x10c, 0),
+            (SEC2 + 0x3c0, 0),
+            (SEC2 + 0x10c, 0),
+        ];
+
+        // 1. Healthy removal (`end(gpu_id, true)` -> `BOOTING_LOST`): `fini()` must still
+        // unload falcons, clear sysmem flush, and close DMA even after firmware launch.
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_lose_boot_slot(pci, gpu_id);
+        let mut state =
+            Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, false, 0, true);
+        let gsp = state.get();
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            assert!(gsp.fini().dma_closed);
+        });
+        assert!(writes.contains(&(GSP + 0x3c0, 1)));
+        assert!(writes.contains(&(SEC2 + 0x3c0, 1)));
+        assert!(writes.contains(&(0x10_0c10, 0)));
+        assert!(!gsp.sysmem_flush.live);
+        assert!(!gsp.dma_open);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+
+        // 2. Lost-GPU suspend/AER (`mark_suspend_teardown_skipped`): `fini()` must NOT touch
+        // hardware or release sysmem flush DMA.
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_lose_boot_slot(pci, gpu_id);
+        mark_suspend_teardown_skipped(gpu_id);
+        let mut state =
+            Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, false, 0, true);
+        let gsp = state.get();
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            assert!(!gsp.fini().dma_closed);
+        });
+        assert!(writes.is_empty());
+        assert!(gsp.sysmem_flush.live);
+        assert!(gsp.dma_open);
+        gsp.sysmem_flush.free(&mut gsp.dma);
+        gsp.dma.close_in_place().unwrap();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
     }
 

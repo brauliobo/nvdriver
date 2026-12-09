@@ -2948,6 +2948,7 @@ pub(crate) fn pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool {
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
     static TEST_REVOKED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
+    static TEST_REMOVED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
     static TEST_REVOKE_AT_QUEUE_STORE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
@@ -2961,6 +2962,23 @@ pub(crate) fn test_clear_pci_suspend_revoked(pci: *mut c_void) {
     TEST_REVOKED_PCI.with(|slot| {
         assert_eq!(slot.replace(None), Some(pci));
     });
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_mark_pci_removed(pci: *mut c_void) {
+    TEST_REMOVED_PCI.with(|slot| slot.set(Some(pci)));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_clear_pci_removed(pci: *mut c_void) {
+    TEST_REMOVED_PCI.with(|slot| {
+        assert_eq!(slot.replace(None), Some(pci));
+    });
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_pci_is_removed(pci: *mut c_void) -> bool {
+    TEST_REMOVED_PCI.with(|slot| slot.get() == Some(pci))
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
