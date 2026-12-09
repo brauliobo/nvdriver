@@ -12,6 +12,8 @@ pub(crate) mod memory_os;
 
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
+#[cfg(not(nv_rs_edu_guest))]
+use core::ffi::c_void;
 use core::{mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
@@ -164,30 +166,105 @@ pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEngin
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
-/// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
-/// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_facts(
+    pci: *mut c_void,
     gpu_id: u32,
     base: u64,
     last: u64,
     uuid: Option<[u8; 16]>,
     mobile: bool,
-) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
-            facts.mobile = mobile;
-            if let Some(uuid) = uuid {
-                facts.uuid = uuid;
-            }
-        }
-        (*node_ptr).gpus.set_mobile(gpu_id, mobile);
+) -> i32 {
+    unsafe extern "C" {
+        fn nv_rs_pci_call_unless_suspend_revoked(
+            pci: *mut c_void,
+            callback: Option<unsafe extern "C" fn(*mut c_void)>,
+            context: *mut c_void,
+        ) -> i32;
     }
+    ga10x_facts_with(pci, gpu_id, base, last, uuid, mobile, |pci, callback, context| unsafe {
+        nv_rs_pci_call_unless_suspend_revoked(pci, Some(callback), context)
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_facts_with(
+    pci: *mut c_void,
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    uuid: Option<[u8; 16]>,
+    mobile: bool,
+    guard: impl FnOnce(*mut c_void, unsafe extern "C" fn(*mut c_void), *mut c_void) -> i32,
+) -> i32 {
+    struct Facts {
+        gpu_id: u32,
+        base: u64,
+        last: u64,
+        uuid: Option<[u8; 16]>,
+        mobile: bool,
+    }
+
+    unsafe extern "C" fn publish(context: *mut c_void) {
+        unsafe {
+            let Facts { gpu_id, base, last, uuid, mobile } = *context.cast::<Facts>();
+            let node_ptr = RMAPI_NODE_PTR;
+            if node_ptr.is_null() {
+                return;
+            }
+            if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
+                facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+                facts.mobile = mobile;
+                if let Some(uuid) = uuid {
+                    facts.uuid = uuid;
+                }
+            }
+            (*node_ptr).gpus.set_mobile(gpu_id, mobile);
+        }
+    }
+
+    let mut facts = Facts { gpu_id, base, last, uuid, mobile };
+    guard(pci, publish, ptr::from_mut(&mut facts).cast())
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn ga10x_facts_are_published_inside_the_pci_guard() {
+    let _fixture_guard = crate::gsp_bringup::test_quarantine_lock();
+    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let mut storage = unsafe { crate::ga10x_gsp::Heap::<Node>::zeroed() }.unwrap();
+    let node = ptr::from_mut(storage.get());
+    let gpu_id = 1;
+    let base = 0x1000;
+    let last = 0x1fff;
+    let uuid = [42; 16];
+    let mut gpu: RmapiGpu = unsafe { mem::zeroed() };
+    gpu.slot = gpu_id as u8;
+    let read_facts = || unsafe {
+        let facts = (*node).gpus.facts_mut(gpu_id).unwrap();
+        (facts.video.map(|range| (range.base, range.last)), facts.uuid, facts.mobile)
+    };
+    unsafe {
+        assert_eq!(nv_rs_rmapi_init(node), 0);
+        assert_eq!(nv_rs_rmapi_gpu_add(node, &gpu), 0);
+    }
+    let initial = read_facts();
+    assert_eq!(
+        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_, _, _| -5),
+        -5
+    );
+    assert_eq!(read_facts(), initial);
+
+    assert_eq!(
+        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_, callback, ctx| {
+            assert_eq!(read_facts(), initial);
+            unsafe { callback(ctx) };
+            assert_eq!(read_facts(), (Some((base, last)), uuid, true));
+            0
+        }),
+        0
+    );
+    unsafe { RMAPI_NODE_PTR = ptr::null_mut() };
 }
 
 /// The GPU's RUSD buffer, linked to the GSP-RM just booted (`gsp_route::rusd_link`). The caller holds the RM API

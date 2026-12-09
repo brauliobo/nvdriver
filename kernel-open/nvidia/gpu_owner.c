@@ -769,8 +769,9 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
-int nv_rs_runtime_park(struct nv_rs_pci *pci)
+int nv_rs_runtime_park(struct nv_rs_pci *pci, bool *dma_live)
 {
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     int ev;
     while ((ev = nv_rs_runtime_park_wait(pci)) > 0) {
         if (ev == 1)
@@ -778,6 +779,7 @@ int nv_rs_runtime_park(struct nv_rs_pci *pci)
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
     }
+    *dma_live = !owner || !smp_load_acquire(&owner->aer_recovering);
     return ev;
 }
 

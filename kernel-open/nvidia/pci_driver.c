@@ -39,7 +39,6 @@ extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern int nv_rs_gpu_pm_aer_quiesce(u32 gpu_id);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
-extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id, struct nv_rs_pci *lease);
 extern u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
@@ -286,7 +285,7 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
 static u32 nv_rs_owner_quarantine_state(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-    u32 state = nv_rs_gpu_pm_quarantine_state(gpu_id, lease);
+    u32 state = nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, lease);
 
     if (lease)
         nv_rs_pci_put(lease);
@@ -1013,33 +1012,29 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
+    if (owner)
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
     pci_clear_master(pdev);
     if (owner) {
-        bool diagnostic_locked;
+        bool diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
 
-        nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
-        if (!diagnostic_locked) {
+        if (!diagnostic_locked || state != pci_channel_io_normal) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
             nv_rs_pci_revoke_bus_master_for_suspend(lease);
             nv_rs_pci_put(lease);
-            nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pdev_gpu_id(pdev));
         }
+        if (!diagnostic_locked)
+            nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pdev_gpu_id(pdev));
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         if (diagnostic_locked) {
             if (worker_stopped && !nv_rs_gpu_owner_runtime_active(owner)) {
                 u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
-                if (state == pci_channel_io_normal) {
+                if (state == pci_channel_io_normal)
                     (void)nv_rs_gpu_pm_aer_quiesce(gpu_id);
-                } else {
-                    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-
-                    nv_rs_pci_revoke_bus_master_for_suspend(lease);
-                    nv_rs_pci_put(lease);
+                else
                     nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
-                }
             }
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
         }

@@ -550,7 +550,9 @@ impl GpuLease {
                 return;
             }
             if let Some(id) = (*self.raw.as_ptr()).pci_identity {
-                clear_retained_gp100_baseline(id);
+                let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
+                let boot0 = (*self.raw.as_ptr()).boot.boot0;
+                clear_retained_gp100_baseline(id, dsn, boot0);
             }
         }
     }
@@ -580,7 +582,9 @@ impl GpuLease {
                 .gp100_hbm_baseline
                 .store(0, Ordering::Release);
             if let Some(id) = (*self.raw.as_ptr()).pci_identity {
-                clear_retained_gp100_baseline(id);
+                let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
+                let boot0 = (*self.raw.as_ptr()).boot.boot0;
+                clear_retained_gp100_baseline(id, dsn, boot0);
             }
         }
     }
@@ -1597,25 +1601,24 @@ impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
 }
 
 struct RetainedGp100Baseline {
-    bdf_key: AtomicU64,
-    dsn: AtomicU64,
-    boot0: AtomicU32,
-    baseline: AtomicU32,
+    bdf_key: u64,
+    dsn: u64,
+    boot0: u32,
+    baseline: u32,
 }
 
-#[allow(clippy::declare_interior_mutable_const)]
 const EMPTY_RETAINED_GP100: RetainedGp100Baseline = RetainedGp100Baseline {
-    bdf_key: AtomicU64::new(0),
-    dsn: AtomicU64::new(0),
-    boot0: AtomicU32::new(0),
-    baseline: AtomicU32::new(0),
+    bdf_key: 0,
+    dsn: 0,
+    boot0: 0,
+    baseline: 0,
 };
 
-/// Module-lifetime table (32 slots, matching the C runtime owner table) preserving unrestored
-/// GP100 stock HBMPLL baselines across PCI removal/re-probe. Recovery on re-probe requires a
-/// verified non-zero PCIe Device Serial Number (DSN) and matching `PMC_BOOT_0` so a replacement
-/// card at the same PCI BDF can never inherit another card's HBM coefficient.
-static RETAINED_GP100_BASELINES: [RetainedGp100Baseline; 32] = [EMPTY_RETAINED_GP100; 32];
+struct RetainedGp100Table(UnsafeCell<[RetainedGp100Baseline; 32]>);
+unsafe impl Sync for RetainedGp100Table {}
+
+static RETAINED_GP100_BASELINES: RetainedGp100Table =
+    RetainedGp100Table(UnsafeCell::new([EMPTY_RETAINED_GP100; 32]));
 
 const fn gp100_bdf_key(id: PciIdentity) -> u64 {
     (1u64 << 63)
@@ -1635,97 +1638,55 @@ pub(crate) const fn normalize_dsn(dsn: u64) -> u64 {
 }
 
 fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
-    let dsn = normalize_dsn(dsn);
-    let key = gp100_bdf_key(id);
-    for slot in RETAINED_GP100_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.dsn.store(dsn, Ordering::Release);
-            slot.boot0.store(boot0, Ordering::Release);
-            return true;
-        }
-    }
-    for slot in RETAINED_GP100_BASELINES.iter() {
-        if slot
-            .bdf_key
-            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            slot.dsn.store(dsn, Ordering::Release);
-            slot.boot0.store(boot0, Ordering::Release);
-            slot.baseline.store(0, Ordering::Release);
-            return true;
-        }
-    }
-    false
+    store_gp100_baseline(id, dsn, boot0, 0)
 }
 
 fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
+    baseline == 0 || store_gp100_baseline(id, dsn, boot0, baseline)
+}
+
+fn store_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
     let dsn = normalize_dsn(dsn);
-    if baseline == 0 {
+    let key = gp100_bdf_key(id);
+    let _guard = ClockRetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GP100_BASELINES.0.get() };
+    if let Some(slot) = slots.iter_mut().find(|slot| slot.bdf_key == key) {
+        if (slot.dsn, slot.boot0) != (dsn, boot0) {
+            return false;
+        }
+        if slot.baseline == 0 {
+            slot.baseline = baseline;
+        }
         return true;
     }
-    let key = gp100_bdf_key(id);
-    for slot in RETAINED_GP100_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.dsn.store(dsn, Ordering::Release);
-            slot.boot0.store(boot0, Ordering::Release);
-            let _ = slot
-                .baseline
-                .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
-            return true;
-        }
-    }
-    for slot in RETAINED_GP100_BASELINES.iter() {
-        if slot
-            .bdf_key
-            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            slot.dsn.store(dsn, Ordering::Release);
-            slot.boot0.store(boot0, Ordering::Release);
-            slot.baseline.store(baseline, Ordering::Release);
-            return true;
-        }
-    }
-    false
+    let Some(slot) = slots.iter_mut().find(|slot| slot.bdf_key == 0) else {
+        return false;
+    };
+    *slot = RetainedGp100Baseline { bdf_key: key, dsn, boot0, baseline };
+    true
 }
 
 fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) -> Result<u32, i32> {
     let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
-    for slot in RETAINED_GP100_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            let baseline = slot.baseline.load(Ordering::Acquire);
-            if baseline == 0 {
-                return Ok(0);
-            }
-            let stored_dsn = slot.dsn.load(Ordering::Acquire);
-            let stored_boot0 = slot.boot0.load(Ordering::Acquire);
-            if stored_boot0 == boot0 {
-                if dsn == 0 || stored_dsn == 0 {
-                    return Err(-11);
-                }
-                if stored_dsn == dsn {
-                    return Ok(baseline);
-                }
-            }
-            clear_retained_gp100_baseline(id);
-            return Ok(0);
-        }
+    let _guard = ClockRetentionGuard::lock();
+    let slots = unsafe { &*RETAINED_GP100_BASELINES.0.get() };
+    let Some(slot) = slots.iter().find(|slot| slot.bdf_key == key && slot.boot0 == boot0 && slot.baseline != 0) else {
+        return Ok(0);
+    };
+    if dsn == 0 || slot.dsn == 0 {
+        return Err(-11);
     }
-    Ok(0)
+    Ok(if slot.dsn == dsn { slot.baseline } else { 0 })
 }
 
-fn clear_retained_gp100_baseline(id: PciIdentity) {
+fn clear_retained_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32) {
+    let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
-    for slot in RETAINED_GP100_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.baseline.store(0, Ordering::Release);
-            slot.dsn.store(0, Ordering::Release);
-            slot.boot0.store(0, Ordering::Release);
-            slot.bdf_key.store(0, Ordering::Release);
-            return;
-        }
+    let _guard = ClockRetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GP100_BASELINES.0.get() };
+    if let Some(slot) = slots.iter_mut().find(|slot| (slot.bdf_key, slot.dsn, slot.boot0) == (key, dsn, boot0)) {
+        *slot = EMPTY_RETAINED_GP100;
     }
 }
 
@@ -1774,7 +1735,7 @@ unsafe impl Sync for RetainedGv100Table {}
 /// and handoffs are authorized solely by monotonic `owner_gen` so a superseded owner can
 /// never republish or clear a record after a newer probe has claimed it.
 static NEXT_GV100_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
-static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
+static CLOCK_RETENTION_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
 
@@ -1788,10 +1749,10 @@ fn real_gv100_module_put() {
     unsafe { nv_rs_gpu_module_put() }
 }
 
-struct Gv100RetentionGuard;
-impl Gv100RetentionGuard {
+struct ClockRetentionGuard;
+impl ClockRetentionGuard {
     fn lock() -> Self {
-        while RETAINED_GV100_LOCK
+        while CLOCK_RETENTION_LOCK
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
@@ -1800,9 +1761,9 @@ impl Gv100RetentionGuard {
         Self
     }
 }
-impl Drop for Gv100RetentionGuard {
+impl Drop for ClockRetentionGuard {
     fn drop(&mut self) {
-        RETAINED_GV100_LOCK.store(false, Ordering::Release);
+        CLOCK_RETENTION_LOCK.store(false, Ordering::Release);
     }
 }
 
@@ -1825,7 +1786,7 @@ unsafe fn read_or_cached_gv100_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 
 }
 
 fn has_any_waiting_gv100_recovery() -> bool {
-    let _guard = Gv100RetentionGuard::lock();
+    let _guard = ClockRetentionGuard::lock();
     let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
     slots.iter().any(|slot| slot.occupied && !slot.reserved)
 }
@@ -1857,7 +1818,7 @@ fn retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
         return false;
     };
     let (retired, need_put) = {
-        let _guard = Gv100RetentionGuard::lock();
+        let _guard = ClockRetentionGuard::lock();
         let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
         let mut outcome = (false, false);
         for slot in slots.iter_mut() {
@@ -1895,7 +1856,7 @@ fn is_gv100_slot_owned_by(owner_gen: u64) -> bool {
     if owner_gen == 0 {
         return false;
     }
-    let _guard = Gv100RetentionGuard::lock();
+    let _guard = ClockRetentionGuard::lock();
     let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
     slots.iter().any(|slot| {
         slot.occupied && slot.owner_gen == owner_gen && slot.reserved && slot.module_pinned
@@ -1939,7 +1900,7 @@ fn reserve_gv100_recovery_slot_with_hooks(
         return (false, None, None);
     }
     let (result, need_put) = {
-        let _guard = Gv100RetentionGuard::lock();
+        let _guard = ClockRetentionGuard::lock();
         let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
         let mut outcome = None;
         for slot in slots.iter_mut() {
@@ -2031,7 +1992,7 @@ fn claim_retained_gv100_recovery_on_probe(
     let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
         return (None, None, false);
     };
-    let _guard = Gv100RetentionGuard::lock();
+    let _guard = ClockRetentionGuard::lock();
     let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
     for slot in slots.iter_mut() {
         if slot.occupied && !slot.reserved && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
@@ -2058,7 +2019,7 @@ fn update_gv100_recovery_for_owner(
     if owner_gen == 0 {
         return false;
     }
-    let _guard = Gv100RetentionGuard::lock();
+    let _guard = ClockRetentionGuard::lock();
     let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
     for slot in slots.iter_mut() {
         if slot.occupied && slot.owner_gen == owner_gen {
@@ -2093,7 +2054,7 @@ fn handoff_gv100_recovery_at_removal_with_hooks(
         return;
     }
     let need_put = {
-        let _guard = Gv100RetentionGuard::lock();
+        let _guard = ClockRetentionGuard::lock();
         let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
         let mut put = false;
         for slot in slots.iter_mut() {
@@ -2216,7 +2177,8 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         ) {
             (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).store(0, Ordering::Release);
             if let Some(id) = (*storage).pci_identity {
-                clear_retained_gp100_baseline(id);
+                let dsn = (*storage).pci_dsn.load(Ordering::Acquire);
+                clear_retained_gp100_baseline(id, dsn, (*storage).boot.boot0);
             }
             0
         } else {
@@ -3038,7 +3000,7 @@ mod pm_tests {
             assert!(prev > 0, "unbalanced GV100 recovery module_put");
         }
         fn waiting_for_uuid(uuid: [u8; 16]) -> bool {
-            let _guard = Gv100RetentionGuard::lock();
+            let _guard = ClockRetentionGuard::lock();
             let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
             slots
                 .iter()
@@ -3484,6 +3446,29 @@ mod pm_tests {
     }
 
     #[test]
+    fn gp100_reservation_and_retention_refuse_a_different_identity_at_the_same_bdf() {
+        let id = PciIdentity { domain: 0, bus: 0x3b, slot: 1, function: 0, is_virtfn: false };
+        let dsn = 0x1234_5678_9abc_def0;
+        let boot0 = 0x1320_00a1;
+        let baseline = 0x0001_3c01;
+
+        assert!(reserve_gp100_baseline_slot(id, dsn, boot0));
+        assert!(retain_gp100_baseline_for_identity(id, dsn, boot0, baseline));
+        for (changed_dsn, changed_boot0) in [(dsn + 1, boot0), (dsn, boot0 + 1)] {
+            assert!(!reserve_gp100_baseline_slot(id, changed_dsn, changed_boot0));
+            assert!(!retain_gp100_baseline_for_identity(id, changed_dsn, changed_boot0, baseline + 1));
+            assert_eq!(load_retained_gp100_baseline_verified(id, changed_dsn, changed_boot0), Ok(0));
+            clear_retained_gp100_baseline(id, changed_dsn, changed_boot0);
+            assert!(reserve_gp100_baseline_slot(id, dsn, boot0));
+            assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(baseline));
+        }
+        clear_retained_gp100_baseline(id, dsn, boot0);
+        assert!(reserve_gp100_baseline_slot(id, dsn + 1, boot0));
+        assert_eq!(load_retained_gp100_baseline_verified(id, dsn + 1, boot0), Ok(0));
+        clear_retained_gp100_baseline(id, dsn + 1, boot0);
+    }
+
+    #[test]
     fn gp100_reprobe_retries_unavailable_dsn_before_importing_baseline() {
         let id = PciIdentity {
             domain: 0,
@@ -3503,6 +3488,7 @@ mod pm_tests {
             assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(baseline));
         }
         assert_eq!(load_retained_gp100_baseline_verified(id, dsn + 1, boot0), Ok(0));
-        assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(0));
+        assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(baseline));
+        clear_retained_gp100_baseline(id, dsn, boot0);
     }
 }

@@ -2981,7 +2981,7 @@ impl Ga10xGsp {
             .map_err(|e| (e, false))?;
         let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         loop {
-            match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
+            match self.drain_gmc(function, seq, end, &mut DrainOut::default(), None) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => return Err((e, true)),
@@ -4384,7 +4384,7 @@ impl Ga10xGsp {
         }
         if fsp::boots_through_fsp(self.fw_family) {
             let cpuctl = self.frd(GSP, RV + 0x388);
-            let halted = cpuctl != u32::MAX && (cpuctl & 0x10) != 0;
+            let halted = cpuctl != u32::MAX && cpuctl >> 20 != 0xbad && (cpuctl & 0x10) != 0;
             let values = [cpuctl, self.frd(GSP, 0x040), self.frd(GSP, 0x044)];
             if halted {
                 self.note(
@@ -5044,7 +5044,7 @@ impl Ga10xGsp {
         let mut read_failures = 0u32;
         loop {
             let mut out = DrainOut::default();
-            let r = self.drain_gmc(u32::MAX, 0, end, &mut out);
+            let r = self.drain_gmc(u32::MAX, 0, end, &mut out, None);
             if r.is_ok() && (out.records > 0 || out.empty) {
                 return Ok(());
             }
@@ -5080,10 +5080,11 @@ impl Ga10xGsp {
         seq: u32,
         end: u64,
         out: &mut DrainOut,
+        abort: Option<fn(&Self) -> bool>,
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if now_ns() > end {
+            if abort.is_some_and(|check| check(self)) || now_ns() > end {
                 return Ok(false);
             }
             let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
@@ -5678,6 +5679,7 @@ impl Ga10xGsp {
                 seq,
                 end,
                 &mut DrainOut::default(),
+                Some(Self::hs_poll_aborted),
             ) {
                 Ok(true) => {
                     if let Some(err) = self.gmc_boot_abort_error() {
@@ -5748,7 +5750,7 @@ impl Ga10xGsp {
         loop {
             let suspended = self.gsp_suspended();
             let mut out = DrainOut::default();
-            match self.drain_gmc(u32::MAX, 0, end, &mut out) {
+            match self.drain_gmc(u32::MAX, 0, end, &mut out, None) {
                 Ok(_) => {}
                 Err(e) => {
                     self.error(
@@ -7827,8 +7829,8 @@ mod tests {
     fn gsp_init_reply_arm_checks_cancellation_before_drain_and_before_success() {
         use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
         use crate::gsp_bringup::{
-            reset_native_quarantine_for_test, test_quarantine_lock, test_with_pci_read_hook,
-            test_with_pci_register_writes,
+            reset_native_quarantine_for_test, test_quarantine_lock, test_with_pci_after_write_hook,
+            test_with_pci_read_hook, test_with_pci_register_writes,
         };
 
         unsafe extern "C" {
@@ -7965,7 +7967,45 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
 
-        // 3. Live boot control with a matching reply continues to return Ok(()).
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let (mut state, elem, _shm) = setup_with_reply(pci, boot_gen);
+        let gsp = state.get();
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let first = stat + u64::from(gsp.mq.rx.entry_off);
+        let second = first + u64::from(gsp.mq.rx.msg_size);
+        (gsp.shm_cpu, gsp.shm_bytes) =
+            unsafe { gsp.dma.shared_cpu_ptr(&gsp.shm.backing, &gsp.shm.mapping) }.unwrap();
+        let mut reply = [0; 24 + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES];
+        gsp.shm.read(&mut gsp.dma, first, &mut reply).unwrap();
+        gsp.shm.write(&mut gsp.dma, second, &reply).unwrap();
+        let other_nvdm = nv_rs_core::gpu::gsp_rpc::mctp_create_nvdm_header(0x55);
+        gsp.shm.wr32(&mut gsp.dma, first + 12, other_nvdm).unwrap();
+
+        let mut wait_res = Ok(());
+        let writes = test_with_pci_register_writes(pci, [(stat_head, 2)], None, || {
+            test_with_pci_after_write_hook(
+                pci,
+                stat_tail,
+                0,
+                move || assert_eq!(end(gpu_id, true), Err(EIO)),
+                || wait_res = state.get().wait_gsp_init_gmc_with(1, 15_000),
+            );
+        });
+        assert_eq!(wait_res, Err(EIO));
+        assert_eq!(writes, [(stat_tail, 1)]);
+        let gsp = state.get();
+        assert_eq!(gsp.shm.rd32(&gsp.dma, second), nv_rs_core::gpu::gsp_rpc::MCTP_MAGIC);
+        gsp.elem = ptr::null_mut();
+        drop(elem);
+        test_with_pci_register_writes(pci, unload_regs, None, || {
+            let failed = finish_boot_failure(state, pci, 0, wait_res.unwrap_err());
+            assert!(failed.cancelled_cleanly);
+        });
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // Live boot control with a matching reply continues to return Ok(()).
         let pci = unsafe { fixture_pci_create() };
         let boot_gen = test_reserve_boot_slot(pci, gpu_id);
         let (mut state, elem, _shm) = setup_with_reply(pci, boot_gen);
