@@ -3857,7 +3857,12 @@ impl LiveEngine {
                 self.vram_cursor = saved_cursor;
                 (status, None)
             })?;
-        self.record_channel(hw_chid);
+        if !self.tracked_channels.as_slice().contains(&hw_chid)
+            && self.tracked_channels.push(hw_chid).is_none()
+        {
+            self.vram_cursor = saved_cursor;
+            return Err((status::NO_MEMORY, None));
+        }
         let bind = (|| {
             self.pci_write32_checked(CCSR_BASE + 8 * u64::from(hw_chid), word)?;
             let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
@@ -4777,18 +4782,34 @@ impl LiveEngine {
         } else {
             0x1000
         };
+        self.active = false;
+        self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
+        let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
-                if let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) {
-                    self.runlist_bufs[rl][b] = addr;
-                }
+                self.runlist_bufs[rl][b] = core::hint::black_box(0);
             }
             self.runlist_flip[rl] = 0;
             self.runlist_pending[rl] = [false; 2];
+        }
+        for rl in 0..MAX_RUNLISTS {
+            for b in 0..2 {
+                let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
+                    for clear_rl in 0..MAX_RUNLISTS {
+                        for clear_b in 0..2 {
+                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
+                        }
+                    }
+                    self.vram_cursor = runlist_saved_cursor;
+                    self.pci = core::ptr::null_mut();
+                    return Err(-12);
+                };
+                self.runlist_bufs[rl][b] = addr;
+            }
         }
         let main_sz = if main_ctx_size != 0 {
             main_ctx_size
@@ -6649,18 +6670,40 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.active = false;
+        self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
+        let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
-                if let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) {
-                    self.runlist_bufs[rl][b] = addr;
-                }
+                self.runlist_bufs[rl][b] = core::hint::black_box(0);
             }
             self.runlist_flip[rl] = 0;
             self.runlist_pending[rl] = [false; 2];
+        }
+        for rl in 0..MAX_RUNLISTS {
+            for b in 0..2 {
+                let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
+                    for clear_rl in 0..MAX_RUNLISTS {
+                        for clear_b in 0..2 {
+                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
+                        }
+                    }
+                    self.vram_cursor = runlist_saved_cursor;
+                    if self.has_pascal_userd_bar1() {
+                        let _ = self.restore_pascal_userd_bar1();
+                    }
+                    self.pci = core::ptr::null_mut();
+                    if self.pascal_userd_bar1.is_none() {
+                        self.gpu_id = 0;
+                    }
+                    return Err(-12);
+                };
+                self.runlist_bufs[rl][b] = addr;
+            }
         }
         let main_sz = if main_ctx_size != 0 {
             main_ctx_size
@@ -10224,6 +10267,8 @@ mod tests {
         hub_fault_status: u32,
         gr_busy_forever: bool,
         fail_gr_cur_ctx_read: bool,
+        forward_pci_command: bool,
+        fail_sysmem_flush_write_val: Option<u32>,
     }
 
     impl MockPramin {
@@ -10285,6 +10330,8 @@ mod tests {
                 hub_fault_status: 0,
                 gr_busy_forever: false,
                 fail_gr_cur_ctx_read: false,
+                forward_pci_command: false,
+                fail_sysmem_flush_write_val: None,
             }
         }
 
@@ -10460,6 +10507,9 @@ mod tests {
                 self.bar1_block = val;
             }
             if offset == 0x10_0c10 {
+                if self.fail_sysmem_flush_write_val == Some(val) {
+                    return Err(status::INVALID_STATE);
+                }
                 self.sysmem_flush_addr = val;
             }
             if offset == BUS_FLUSH_REG {
@@ -10547,7 +10597,14 @@ mod tests {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
-        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_read32(offset)))
+        MOCK_PRAMIN.with(|m| {
+            let mut borrow = m.borrow_mut();
+            let p = borrow.as_mut()?;
+            if p.forward_pci_command && offset == 0x88004 {
+                return None;
+            }
+            Some(p.pci_read32(offset))
+        })
     }
 
     pub(super) fn mock_pci_write32(
@@ -10569,7 +10626,9 @@ mod tests {
         }
 
         fn install_for(token: *mut c_void) -> Self {
-            MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(MockPramin::new()));
+            let mut mock = MockPramin::new();
+            mock.forward_pci_command = token != (0x1000 as *mut c_void);
+            MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(mock));
             ACTIVE_MOCK_PCI.with(|c| c.set(token));
             Self(token)
         }
@@ -17335,7 +17394,7 @@ mod tests {
             assert_eq!(info.h_phys_handle != 0, st == status::OK.0);
             (st, va)
         };
-        let next_va = || unsafe { test_iface_registry().alloc_internal_gpu_va(0x1000, 0x1000) };
+        let next_va = || unsafe { test_iface_registry().alloc_internal_gpu_va(UvmFfiFixture::GPU_ID, 0x1000, 0x1000) };
         assert_eq!(alloc(), (status::OK.0, UVM_HW_PDE0_WINDOW_BASE));
         assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
         unsafe { nv_rs_uvm_iface_memory_free(vas, UVM_HW_PDE0_WINDOW_BASE) };
@@ -18466,5 +18525,188 @@ mod tests {
         );
 
         eng.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn deferred_bar1_retry_preserves_current_bus_master_when_retiring_retained_flush() {
+        unsafe extern "C" {
+            fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+        }
+
+        // Case 1: Retained flush snapshot recorded Bus Master OFF (`master_was_on = false`),
+        // then resume enabled Bus Master before retry -> retry must keep Bus Master ON.
+        with_deferred_bar1(|mock, pool, slot, _, root| {
+            let pci = mock.pci();
+            mock.with(|m| {
+                m.sysmem_flush_addr = 0x1234;
+                m.fail_sysmem_flush_write_val = Some(0x1234);
+            });
+            assert_eq!(unsafe { nv_rs_pci_bus_master(pci, false) }, 0);
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Err(-16)
+            );
+            // Retry 1 failed while retiring RuntimeFlush, leaving a retained flush with
+            // `master_was_on == false`. Now resume re-enables Bus Master before retry 2.
+            assert_eq!(unsafe { nv_rs_pci_bus_master(pci, true) }, 0);
+            mock.with(|m| {
+                m.fail_sysmem_flush_write_val = None;
+                m.vram.insert(root, 0x8002);
+            });
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Ok(true)
+            );
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(4));
+            let _ = slot;
+        });
+
+        // Case 2: Retained flush snapshot recorded Bus Master ON (`master_was_on = true`),
+        // then Bus Master was disabled before retry (and flush was not yet retired) ->
+        // retry must keep Bus Master OFF.
+        with_deferred_bar1(|mock, pool, _, _, root| {
+            let pci = mock.pci();
+            assert_eq!(unsafe { nv_rs_pci_bus_master(pci, true) }, 0);
+            mock.with(|m| {
+                m.sysmem_flush_addr = 0x1234;
+                m.fail_sysmem_flush_write_val = Some(0x1234);
+            });
+            // Fail on the initial flush write or use a staged flush where retire has not
+            // disabled Bus Master? Trigger failure during flush restore, then test Case 3
+            // (retire_disabled_master = true keeps ON), and test Case 2 via staged master_was_on.
+            // First: Case 3 (retire disabled Bus Master on attempt 1 and failed -> attempt 2
+            // without external change must restore Bus Master ON).
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Err(-16)
+            );
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            mock.with(|m| {
+                m.fail_sysmem_flush_write_val = None;
+                m.vram.insert(root, 0x8002);
+            });
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Ok(true)
+            );
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(4));
+        });
+
+        // Case 2b: Retained flush recorded `master_was_on = true` without retiring yet,
+        // and Bus Master is OFF before retry -> retry must keep Bus Master OFF.
+        with_deferred_bar1(|mock, pool, slot, _, _| {
+            let pci = mock.pci();
+            assert_eq!(unsafe { nv_rs_pci_bus_master(pci, true) }, 0);
+            pool.engines[slot]
+                .deferred_bar1
+                .as_mut()
+                .unwrap()
+                .seed_programmed_flush_for_test(pci, 0x1234, true);
+            assert_eq!(unsafe { nv_rs_pci_bus_master(pci, false) }, 0);
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(pool, 7, pci, 1),
+                Ok(true)
+            );
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+        });
+    }
+
+    #[test]
+    fn uvm_bind_ce_channel_oom_on_tracking_restores_cursor_without_ccsr_write() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 61;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let cursor_before = eng.vram_cursor;
+
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                eng.uvm_bind_ce_channel(64, pde3, 0x1_0000_0000, 1024, 0x20_0000),
+                Err((status::NO_MEMORY, None))
+            );
+        }
+        assert_eq!(eng.vram_cursor, cursor_before);
+        assert!(eng.tracked_channels.is_empty());
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty() && m.ccsr_disables.is_empty()));
+
+        // Normal bind succeeds and records the channel; re-binding the same hw_chid
+        // hits the duplicate check without allocating even under OOM.
+        let inst = eng
+            .uvm_bind_ce_channel(64, pde3, 0x1_0000_0000, 1024, 0x20_0000)
+            .unwrap();
+        assert_ne!(inst, 0);
+        assert_eq!(eng.tracked_channels.as_slice(), &[64]);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert!(eng
+                .uvm_bind_ce_channel(64, pde3, 0x1_0000_0000, 1024, 0x20_0000)
+                .is_ok());
+        }
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn activate_and_activate_legacy_fail_when_runlist_buffer_alloc_fails() {
+        let mock = MockPraminGuard::install();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+
+        // 32 MiB VRAM limit -> 3 MiB legacy window (< 32 * 128 KiB = 4 MiB runlists).
+        // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
+        let mut legacy = LiveEngine::new();
+        legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false);
+        assert_eq!(err, Err(-12));
+        assert!(!legacy.active);
+        assert!(legacy.pci.is_null());
+        assert_eq!(legacy.gpu_id, 0);
+        let (expected_cursor, _, _) = nv_rs_core::mmu::vram::legacy_vram_window(32 * 1024 * 1024);
+        assert_eq!(legacy.vram_cursor, expected_cursor - 0x1000);
+        assert!(legacy.runlist_bufs.iter().flatten().all(|&a| a == 0));
+
+        // GV100 activate with insufficient VRAM for 32 runlist buffers also fails before active.
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let mut gv100 = LiveEngine::new();
+        gv100.runlist_bufs = [[0xbeef_0000; 2]; MAX_RUNLISTS];
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions {
+            sw_bundle_init: &[],
+            sw_ctx_load: &[],
+            sw_method_init: &[],
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts: [0; 32],
+            gpc_count: 0,
+            tpc_count: 0,
+        };
+        let runlists = DummyRunlists;
+        let err = gv100.activate(
+            71,
+            mock.pci(),
+            0x1000,
+            0,
+            0,
+            12 * 1024 * 1024,
+            &golden,
+            &runlists,
+        );
+        assert_eq!(err, Err(-12));
+        assert!(!gv100.active);
+        assert!(gv100.pci.is_null());
+        let (gv_cursor, _, _) = gv100_vram_window(12 * 1024 * 1024);
+        assert_eq!(gv100.vram_cursor, gv_cursor - 0x1000);
+        assert!(gv100.runlist_bufs.iter().flatten().all(|&a| a == 0));
     }
 }

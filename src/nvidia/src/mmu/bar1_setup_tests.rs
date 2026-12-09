@@ -1845,6 +1845,18 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
         Ok(NvStatus::OK)
     );
 
+    let dir_addr = space.directories[0].level.address;
+    let small_addr = space
+        .tables
+        .iter()
+        .find(|t| t.present && t.has_small)
+        .unwrap()
+        .small
+        .address;
+    let upper2_addr = space.upper[2].address;
+    let upper1_addr = space.upper[1].address;
+    let upper0_addr = space.upper[0].address;
+
     io.released.clear();
     // 1) Mailbox commit acks, then `clear_tables` parent clear times out before releasing small PT.
     io.invalidate_ack_remaining = 1;
@@ -1864,7 +1876,7 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
         space.destroy_checked(&mut io, &plan),
         Err(bar2_setup::TIMEOUT)
     );
-    assert_eq!(io.released.len(), 1);
+    assert_eq!(io.released, [small_addr]);
 
     // 3) `destroy_directories` commits and releases directory (2), then upper_count == 3 parent
     // clear times out before releasing `upper[2]`.
@@ -1875,7 +1887,7 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
         space.destroy_checked(&mut io, &plan),
         Err(bar2_setup::TIMEOUT)
     );
-    assert_eq!(io.released.len(), 2);
+    assert_eq!(io.released, [small_addr, dir_addr]);
 
     // New mappings must be rejected once checked destruction is incomplete, while checked destroy retry proceeds.
     io.mmu_control = 0x20_8001;
@@ -1896,7 +1908,10 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
 
     // 4) Remaining upper parent clears commit and all levels (`small`, directory, 3 uppers) free.
     space.destroy_checked(&mut io, &plan).unwrap();
-    assert_eq!(io.released.len(), 5);
+    assert_eq!(
+        io.released,
+        [small_addr, dir_addr, upper2_addr, upper1_addr, upper0_addr]
+    );
     assert_eq!(space.root(), None);
     let (_, untouched) = heap_at_post_load();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
@@ -1926,4 +1941,128 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
     );
     empty_space.destroy_checked(&mut io, &plan).unwrap();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_destroys() {
+    struct BindTimeoutIo {
+        inner: Recorder,
+        bound: bool,
+    }
+    impl bar2_setup::Io for BindTimeoutIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                BIND_STATUS => Ok(3),
+                BAR1_BLOCK => Ok(if self.bound { 0x8000_0100 } else { 0x100 }),
+                _ => self.inner.read32(offset),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == BAR1_BLOCK {
+                self.bound = value & 0x8000_0000 != 0;
+            }
+            self.inner.write32(offset, value)
+        }
+        fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.bar2_read32(offset)
+        }
+        fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_write32(offset, value)
+        }
+        fn write_combine_flush(&mut self) {
+            self.inner.write_combine_flush();
+        }
+        fn timeout_start(&mut self, wait: Wait) {
+            self.inner.timeout_start(wait);
+        }
+        fn timeout_check(&mut self, wait: Wait) -> NvStatus {
+            self.inner.timeout_check(wait)
+        }
+        fn l2_invalidate_evict(&mut self, flags: u32) -> Result<(), NvStatus> {
+            self.inner.l2_invalidate_evict(flags)
+        }
+    }
+    impl Io for BindTimeoutIo {
+        fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.bar2_copy_to(offset, bytes)
+        }
+        fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_fill(offset, value, bytes)
+        }
+        fn bar2_write64(&mut self, offset: u32, value: u64) -> Result<(), NvStatus> {
+            self.inner.bar2_write64(offset, value)
+        }
+        fn allocate_level(
+            &mut self,
+            request: LevelRequest,
+        ) -> Result<Result<u64, NvStatus>, NvStatus> {
+            self.inner.allocate_level(request)
+        }
+        fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+            self.inner.release_level(address)
+        }
+        fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
+            self.inner.bar2_place(address, bytes)
+        }
+        fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_drop(offset, bytes)
+        }
+        fn bind_timeout_start(&mut self) {}
+        fn bind_timeout_check(&mut self) -> NvStatus {
+            bar2_setup::TIMEOUT
+        }
+    }
+
+    let plan = v100_plan();
+    let (_, untouched) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+
+    // Stock `init` keeps its parity behavior: calls stock `destroy` and clears `root` even if
+    // the invalidate queue is stalled.
+    let mut stock_io = BindTimeoutIo {
+        inner: Recorder::new(untouched),
+        bound: false,
+    };
+    stock_io.inner.mmu_control = 0x1_0000;
+    let mut stock_space = Space::new(inputs);
+    stock_space
+        .instance_block_zero(&mut stock_io, &plan)
+        .unwrap();
+    assert_eq!(
+        stock_space.init(&mut stock_io, &plan),
+        Ok(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(stock_space.root(), None);
+    assert_eq!(stock_io.inner.heap.free_ranges(), untouched.free_ranges());
+
+    // Checked `init_checked` returns timeout on invalidate queue stall or bind timeout while
+    // preserving root & binding so checked teardown can retry and confirm invalidation.
+    let mut checked_io = BindTimeoutIo {
+        inner: Recorder::new(untouched),
+        bound: false,
+    };
+    checked_io.inner.mmu_control = 0x20_8001;
+    let mut checked_space = Space::new(inputs);
+    checked_space
+        .instance_block_zero(&mut checked_io, &plan)
+        .unwrap();
+    assert_eq!(
+        checked_space.init_checked(&mut checked_io, &plan),
+        Ok(bar2_setup::TIMEOUT)
+    );
+    assert!(checked_space.root().is_some());
+    assert!(checked_space.is_bound());
+    assert_eq!(
+        checked_space.destroy_checked(&mut checked_io, &plan),
+        Ok(())
+    );
+    unbind(&mut checked_io).unwrap();
+    checked_space.unbound();
+    assert_eq!(checked_space.root(), None);
+    assert!(!checked_space.is_bound());
+    assert_eq!(checked_io.inner.heap.free_ranges(), untouched.free_ranges());
 }

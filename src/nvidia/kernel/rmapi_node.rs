@@ -1980,7 +1980,7 @@ pub(crate) fn check_gv100_runtime_recovery(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod recovery_tests {
-    use super::{LiveEnginePool, check_gv100_runtime_recovery};
+    use super::{LiveEnginePool, check_gv100_runtime_recovery, deactivate_runtime_gpu};
 
     #[test]
     fn gv100_runtime_recovery_blocks_only_the_gpu_with_retained_state() {
@@ -1994,6 +1994,32 @@ mod recovery_tests {
             assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1, pci, 0), Ok(false));
         });
         assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
+    }
+
+    #[test]
+    fn deactivate_runtime_combines_gsp_teardown_and_engine_retirement() {
+        const GPU_GSP: u32 = 91;
+        const GPU_ENG: u32 = 92;
+
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        crate::gsp_bringup::reset_native_quarantine_for_test();
+        let mut engines = LiveEnginePool::new();
+
+        // Both native GSP and LIVE_ENGINES clean -> Ok/true.
+        assert!(deactivate_runtime_gpu(GPU_GSP, &mut engines));
+
+        // Persistent native GSP quarantine (even with no active session and no LIVE_ENGINES work)
+        // must fail runtime deactivation.
+        crate::gsp_bringup::mark_native_quarantine_for_test(GPU_GSP);
+        assert!(!deactivate_runtime_gpu(GPU_GSP, &mut engines));
+        assert!(deactivate_runtime_gpu(GPU_ENG, &mut engines));
+
+        // Active engine recovery debt on GPU_ENG fails even when native GSP is clean,
+        // and both paths are attempted without skipping either.
+        engines.with_test_unmap_recovery(GPU_ENG, |engines| {
+            assert!(!deactivate_runtime_gpu(GPU_ENG, engines));
+        });
+        crate::gsp_bringup::reset_native_quarantine_for_test();
     }
 }
 
@@ -2516,6 +2542,14 @@ pub(crate) unsafe fn complete_runtime_bar1(slot: usize, deferred: Option<crate::
     unsafe { with_runtime_bar1_engines(|engines| engines.complete_runtime_bar1(slot, deferred)) };
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
+    let gsp_retired = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+    let engines_retired = engines.deactivate_gpu(gpu_id);
+    gsp_retired && engines_retired
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
@@ -2550,11 +2584,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     false,
                 );
             }
-            if crate::gsp_bringup::has_active_session(gpu_id) {
-                let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
-            }
-            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let retired = engines.deactivate_gpu(gpu_id);
+            let retired = deactivate_runtime_gpu(
+                gpu_id,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            );
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {

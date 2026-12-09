@@ -759,6 +759,18 @@ impl DeferredRuntimeHold {
         retire_engine: impl FnOnce() -> bool,
     ) -> Result<(), i32> {
         let state = self.state();
+        if let Some(flush) = state.flush.as_mut() {
+            let command = pci_read32_checked(pci, u64::from(PCI_COMMAND)).map_err(|_| -5)?;
+            if command == u32::MAX {
+                return Err(-5);
+            }
+            if command & PCI_BUS_MASTER != 0 {
+                flush.master_was_on = true;
+                flush.retire_disabled_master = false;
+            } else if !flush.retire_disabled_master {
+                flush.master_was_on = false;
+            }
+        }
         state.retire_flush(pci)?;
         if !state.space.is_bound() && state.space.root().is_none() {
             return Ok(());
@@ -787,6 +799,20 @@ impl DeferredRuntimeHold {
     #[cfg(test)]
     pub(crate) fn mapped_va_for_test(&mut self) -> Option<u64> {
         self.state().mapped_va
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_programmed_flush_for_test(
+        &mut self,
+        pci: *mut c_void,
+        previous: u32,
+        master_was_on: bool,
+    ) {
+        let mut flush = RuntimeFlush::new(pci).unwrap();
+        flush.previous = previous;
+        flush.master_was_on = master_was_on;
+        flush.programmed = true;
+        self.state().flush = Some(flush);
     }
 
     pub(crate) fn retire_removed(&mut self) {
@@ -822,6 +848,7 @@ struct RuntimeFlush {
     mapping: Option<DeviceMapping>,
     previous: u32,
     master_was_on: bool,
+    retire_disabled_master: bool,
     programmed: bool,
 }
 
@@ -856,6 +883,7 @@ impl RuntimeFlush {
             mapping: Some(mapping),
             previous,
             master_was_on: command & PCI_BUS_MASTER != 0,
+            retire_disabled_master: false,
             programmed: false,
         })
     }
@@ -885,6 +913,7 @@ impl RuntimeFlush {
             if error != 0 {
                 return Err(error);
             }
+            self.retire_disabled_master = true;
             let reg = u64::from(FLUSH_ADDRESS_REGISTER);
             pci_write32_checked(pci, reg, self.previous).map_err(|_| -5)?;
             if pci_read32_checked(pci, reg) != Ok(self.previous) {
@@ -896,6 +925,7 @@ impl RuntimeFlush {
                     return Err(error);
                 }
             }
+            self.retire_disabled_master = false;
             self.programmed = false;
         }
         if let Some(backing) = self.backing {
@@ -1122,7 +1152,7 @@ pub(crate) fn run_runtime_hold(
     }
     let slot = unsafe { crate::rmapi_node::reserve_runtime_bar1(pci) }.map_err(RuntimeHoldError::Startup)?;
     let (started, startup) = if space.instance_block_zero(&mut io, plan).is_ok()
-        && space.init(&mut io, plan) == Ok(NvStatus::OK)
+        && space.init_checked(&mut io, plan) == Ok(NvStatus::OK)
     {
         // Map up to 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000). On 256 MiB
         // BAR1 SKUs (Quadro GV100 / TITAN V), reserve 2 MiB at the bottom for the
@@ -1200,14 +1230,35 @@ pub(crate) fn run_runtime_hold(
     }
     let slots = clear_runtime_bar2_slots(&mut io, plan);
     unsafe { crate::rmapi_node::complete_runtime_bar1(slot, cleanup.is_err().then_some(hold)) };
+    compose_runtime_hold_result(
+        startup,
+        cleanup,
+        slots,
+        |error| io.note(NOTE_RUNTIME_DEACTIVATE, error as u32),
+        |status| io.note(NOTE_DESTROY, failure(status)),
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn compose_runtime_hold_result(
+    startup: Result<(), i32>,
+    cleanup: Result<(), i32>,
+    slots: Result<(), NvStatus>,
+    mut on_cleanup_err: impl FnMut(i32),
+    mut on_slots_err: impl FnMut(NvStatus),
+) -> Result<(), RuntimeHoldError> {
     if let Err(error) = cleanup {
-        io.note(NOTE_RUNTIME_DEACTIVATE, error as u32);
+        on_cleanup_err(error);
         if let Err(status) = slots {
-            io.note(NOTE_DESTROY, failure(status));
+            on_slots_err(status);
         }
         return Err(RuntimeHoldError::Retirement { startup, error });
     }
-    startup.and(slots.map_err(|_| -5)).map_err(RuntimeHoldError::Startup)
+    if let Err(status) = slots {
+        on_slots_err(status);
+        return Err(RuntimeHoldError::Retirement { startup, error: -5 });
+    }
+    startup.map_err(RuntimeHoldError::Startup)
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -1288,4 +1339,166 @@ pub(crate) fn runtime_hold_fixture() -> (DeferredRuntimeHold, u64, u64) {
     let pte = state.pages[4] + (va >> 21) * 16;
     let root = state.space.root().unwrap();
     (hold, pte, root)
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod runtime_hold_tests {
+    use super::*;
+
+    #[test]
+    fn bar2_slot_cleanup_failure_reports_retirement_error_and_keeps_diagnostic_eligible() {
+        // Case 1: Outer cleanup succeeded, BAR2 slot cleanup failed -> Retirement(-5) + NOTE_DESTROY.
+        let mut cleanup_note = None;
+        let mut slots_note = None;
+        let res = compose_runtime_hold_result(
+            Ok(()),
+            Ok(()),
+            Err(bar2_setup::TIMEOUT),
+            |err| cleanup_note = Some(err),
+            |st| slots_note = Some(failure(st)),
+        );
+        assert!(matches!(
+            res,
+            Err(RuntimeHoldError::Retirement { startup: Ok(()), error: -5 })
+        ));
+        assert_eq!(cleanup_note, None);
+        assert_eq!(slots_note, Some(failure(bar2_setup::TIMEOUT)));
+
+        // Case 2: Outer cleanup succeeded, BAR2 slot cleanup succeeded, startup failed ->
+        // Startup error (so BAR1 diagnostic stays eligible).
+        let mut cleanup_note = None;
+        let mut slots_note = None;
+        let res = compose_runtime_hold_result(
+            Err(-19),
+            Ok(()),
+            Ok(()),
+            |err| cleanup_note = Some(err),
+            |st| slots_note = Some(failure(st)),
+        );
+        assert!(matches!(res, Err(RuntimeHoldError::Startup(-19))));
+        assert_eq!(cleanup_note, None);
+        assert_eq!(slots_note, None);
+
+        // Case 3: Outer cleanup succeeded, BAR2 slot cleanup failed, startup also failed ->
+        // Retirement preserving startup error + error -5.
+        let mut cleanup_note = None;
+        let mut slots_note = None;
+        let res = compose_runtime_hold_result(
+            Err(-19),
+            Ok(()),
+            Err(NvStatus::INVALID_ARGUMENT),
+            |err| cleanup_note = Some(err),
+            |st| slots_note = Some(failure(st)),
+        );
+        assert!(matches!(
+            res,
+            Err(RuntimeHoldError::Retirement { startup: Err(-19), error: -5 })
+        ));
+        assert_eq!(cleanup_note, None);
+        assert_eq!(slots_note, Some(failure(NvStatus::INVALID_ARGUMENT)));
+    }
+
+    #[test]
+    fn runtime_hold_init_checked_keeps_root_and_binding_on_bind_timeout_for_checked_teardown() {
+        use bar2_setup::Wait;
+
+        struct HoldIo<'a> {
+            pages: &'a mut [u64; BAR2_SLOTS as usize],
+            placed: u32,
+            bound: bool,
+            invalidate_stalled: bool,
+        }
+
+        impl bar2_setup::Io for HoldIo<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    bar1_setup::BIND_STATUS => Ok(3), // stays busy -> bind timeout
+                    bar1_setup::BAR1_BLOCK => Ok(if self.bound { 0x8000_0100 } else { 0x100 }),
+                    0x10_0c80 => Ok(if self.invalidate_stalled { 0x1_0000 } else { 0x20_8001 }),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == bar1_setup::BAR1_BLOCK {
+                    self.bound = value & 0x8000_0000 != 0;
+                }
+                Ok(())
+            }
+            fn bar2_read32(&mut self, _: u32) -> Result<u32, NvStatus> { Ok(0) }
+            fn bar2_write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn write_combine_flush(&mut self) {}
+            fn timeout_start(&mut self, _: Wait) {}
+            fn timeout_check(&mut self, _: Wait) -> NvStatus { bar2_setup::TIMEOUT }
+            fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> { Ok(()) }
+        }
+
+        impl bar1_setup::Io for HoldIo<'_> {
+            fn bar2_copy_to(&mut self, _: u32, _: &[u8]) -> Result<(), NvStatus> { Ok(()) }
+            fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn bar2_write64(&mut self, _: u32, _: u64) -> Result<(), NvStatus> { Ok(()) }
+            fn allocate_level(&mut self, _: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
+                Ok(Ok(0x20_0000 + u64::from(self.placed) * PAGE))
+            }
+            fn release_level(&mut self, _: u64) -> Result<(), NvStatus> { Ok(()) }
+            fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
+                let offset = BAR2_BASE_RUNTIME + self.placed * bytes;
+                self.pages[self.placed as usize] = address;
+                self.placed += 1;
+                Ok(offset)
+            }
+            fn bar2_drop(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn bind_timeout_start(&mut self) {}
+            fn bind_timeout_check(&mut self) -> NvStatus { bar2_setup::TIMEOUT }
+        }
+
+        let plan = bar2_setup::Plan::new(bar2_setup::Inputs {
+            visible_limit: 0x1ff_ffff,
+            hidden_base: 0x200_0000,
+            hidden_limit: 0xa09_0fff,
+            rm_aperture_limit: 0xff_ffff,
+            reserved_base: 0x7_fffa_0000,
+            default_window: 0x7_fff0_0000,
+            flush_page: 0x7_fdf7_f000,
+            verify_page: 0x7_fdf7_e000,
+        })
+        .unwrap();
+        let mut hold = DeferredRuntimeHold::new(&plan, 0).unwrap();
+        let state = hold.state();
+        state
+            .space
+            .set_inputs(bar1_setup::Inputs {
+                aperture: 0x1000_0000,
+                instance_block: 0x10_0000,
+                mailbox: true,
+            })
+            .unwrap();
+        let mut io = HoldIo {
+            pages: &mut state.pages,
+            placed: 0,
+            bound: false,
+            invalidate_stalled: false,
+        };
+        state.space.instance_block_zero(&mut io, &plan).unwrap();
+        assert_eq!(state.space.init_checked(&mut io, &plan), Ok(bar2_setup::TIMEOUT));
+        assert!(state.space.root().is_some());
+        assert!(state.space.is_bound());
+
+        // With stalled invalidate queue, checked teardown fails and keeps root + binding.
+        io.invalidate_stalled = true;
+        assert_eq!(
+            release_runtime_space(&mut state.space, &mut state.mapped_va, &plan, &mut io),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert!(state.space.root().is_some());
+        assert!(state.space.is_bound());
+
+        // Once invalidate clears, checked teardown releases the root and unbinds BAR1.
+        io.invalidate_stalled = false;
+        assert_eq!(
+            release_runtime_space(&mut state.space, &mut state.mapped_va, &plan, &mut io),
+            Ok(())
+        );
+        assert!(state.space.root().is_none());
+        assert!(!state.space.is_bound());
+    }
 }

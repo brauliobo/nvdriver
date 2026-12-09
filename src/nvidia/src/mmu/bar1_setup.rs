@@ -816,6 +816,22 @@ impl Space {
     /// allocator's status, or 0x65 after a bind timeout; in both failures
     /// the space is gone again as the original leaves it.
     pub fn init<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
+        self.init_with(io, plan, Invalidate::Stock)
+    }
+
+    /// Checked variant of [`Self::init`] for runtime holds: waits for checked
+    /// invalidation/bus-flush completion and on bind timeout leaves the root and
+    /// binding intact so [`Self::destroy_checked`] and [`unbind`] can retire them.
+    pub fn init_checked<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
+        self.init_with(io, plan, Invalidate::Checked)
+    }
+
+    fn init_with<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        policy: Invalidate,
+    ) -> Result<NvStatus, NvStatus> {
         self.check_inputs()?;
         if self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -844,7 +860,7 @@ impl Space {
                 bytes: MAILBOX_BYTES,
             })?;
             flush_read(io, plan)?;
-            self.invalidate(io, INVALIDATE_RESERVE, Invalidate::Stock)?;
+            self.invalidate(io, INVALIDATE_RESERVE, policy)?;
         }
         // _nv039293rm: kgmmuInstBlkInit, KernelBus+4a8(1), _nv039553rm, bind.
         let block = self.block_offset(io, plan)?;
@@ -854,7 +870,7 @@ impl Space {
         unmap_kept(io, plan)?;
         flush_read(io, plan)?;
         flush_read(io, plan)?;
-        bus_flush(io, Invalidate::Stock)?;
+        bus_flush(io, policy)?;
         io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
         io.write_combine_flush();
         self.bound = true;
@@ -862,6 +878,9 @@ impl Space {
         let mut last = NvStatus::OK;
         while io.read32(BIND_STATUS)? & 3 != 0 {
             if last == bar2_setup::TIMEOUT {
+                if matches!(policy, Invalidate::Checked) {
+                    return Ok(bar2_setup::TIMEOUT);
+                }
                 // kbusDestroyBar1 _nv039357rm; the register keeps its value.
                 self.destroy(io, plan)?;
                 return Ok(bar2_setup::TIMEOUT);

@@ -1574,7 +1574,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             return status::INVALID_STATE.0;
         }
         let (Some(hw_chid), Some(gpfifo_va)) =
-            (iface.channel_hw_chid(h), iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000))
+            (iface.channel_hw_chid(h), iface.alloc_internal_gpu_va(gpu_id, gpfifo_bytes, 0x1000))
         else {
             let _ = iface.channel_destroy(h);
             return NV_ERR_INSUFFICIENT_RESOURCES.0;

@@ -1609,14 +1609,14 @@ impl UvmInterfaceRegistry {
         start: u64,
         length: u64,
         align: u64,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         const WINDOW: u64 = 1 << 32;
-        let last_offset = gpu.fb_size_bytes.min(WINDOW).checked_sub(length)?;
+        let last_offset = gpu.fb_size_bytes.checked_sub(length)?;
         let start_offset = start % WINDOW;
         let base = start - start_offset;
-        for (cycle, first, end) in [(0, start_offset, WINDOW), (1, 0, start_offset)] {
+        for (cycle, first, limit) in [(0u64, start_offset, None), (1u64, 0, Some(start_offset))] {
             let mut offset = first;
-            while offset < end && offset <= last_offset {
+            while offset <= last_offset && limit.is_none_or(|end| offset < end) {
                 let conflict_end = self
                     .allocs
                     .iter()
@@ -1628,8 +1628,14 @@ impl UvmInterfaceRegistry {
                     .map(|(_, range)| range.end)
                     .max();
                 match conflict_end {
-                    Some(end) => offset = end.next_multiple_of(align),
-                    None => return base.checked_add(cycle * WINDOW)?.checked_add(offset),
+                    Some(conflict) => match conflict.checked_next_multiple_of(align) {
+                        Some(next) => offset = next,
+                        None => break,
+                    },
+                    None => {
+                        let va = base.checked_add(cycle * WINDOW)?.checked_add(offset)?;
+                        return Some((va, offset));
+                    }
                 }
             }
         }
@@ -1661,19 +1667,21 @@ impl UvmInterfaceRegistry {
             .checked_add(0xfff)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?
             & !0xfff;
-        let hardware = sysmem.is_some_and(|backing| backing.pde0 != 0);
-        let (gpu_va, fb_backing) = if hardware {
+        let hardware_gpu = sysmem
+            .filter(|backing| backing.pde0 != 0)
+            .map(|backing| backing.gpu_id);
+        let (gpu_va, fb_backing) = if let Some(gpu_id) = hardware_gpu {
             (
-                self.find_hardware_va(aligned_len, align)
+                self.find_hardware_va(gpu_id, aligned_len, align)
                     .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?,
                 None,
             )
         } else if is_vidmem && alloc_info.b_contiguous_phys_alloc != 0 {
             let gpu = self.device_gpu(vas.device_handle)?;
-            let va = self
+            let (va, phys_offset) = self
                 .find_contiguous_fb_va(gpu, start, aligned_len, align)
                 .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
-            (va, Some((gpu.gpu_id, va & 0xffff_ffff)))
+            (va, Some((gpu.gpu_id, phys_offset)))
         } else {
             (start, None)
         };
@@ -1698,11 +1706,13 @@ impl UvmInterfaceRegistry {
                     fb_backing,
                     phys_handle,
                 });
-                if !hardware {
+                if hardware_gpu.is_none() {
                     self.next_gpu_va = next;
                 }
                 alloc_info.h_phys_handle = phys_handle;
-                if alloc_info.b_contiguous_phys_alloc != 0 {
+                if let Some((_, phys_offset)) = fb_backing {
+                    alloc_info.gpu_phys_offset = phys_offset;
+                } else if alloc_info.b_contiguous_phys_alloc != 0 {
                     alloc_info.gpu_phys_offset = gpu_va & 0xffff_ffff;
                 }
                 return Ok(gpu_va);
@@ -2027,6 +2037,9 @@ impl UvmInterfaceRegistry {
             .find(|a| a.matches_handle(src_va_space, src_address))
             .copied()
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if src.sysmem.is_some() {
+            return Err(NV_ERR_NOT_SUPPORTED);
+        }
         let mut info = UvmGpuAllocInfo {
             gpu_phys_offset: 0,
             page_size: 4096,
@@ -2368,45 +2381,131 @@ impl UvmInterfaceRegistry {
     }
 
     /// Allocates an aligned internal GPU VA inside `[0x1_0000_0000, 0x1_2000_0000)` for GPFIFO.
-    pub fn alloc_internal_gpu_va(&self, bytes: u64, align: u64) -> Option<u64> {
+    pub fn alloc_internal_gpu_va(&self, gpu_id: u32, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
         if bytes == 0 || !align.is_power_of_two() {
             return None;
         }
-        self.find_hardware_va(bytes.checked_add(0xfff)? & !0xfff, align)
+        self.find_hardware_va(gpu_id, bytes.checked_add(0xfff)? & !0xfff, align)
     }
 
-    fn find_hardware_va(&self, bytes: u64, align: u64) -> Option<u64> {
-        let mut first = UVM_HW_PDE0_WINDOW_BASE;
-        loop {
-            let va = first.checked_add(align - 1)? & !(align - 1);
-            let end = va.checked_add(bytes)?;
-            if end > UVM_HW_PDE0_WINDOW_END {
-                return None;
+    #[inline(never)]
+    fn find_hardware_va(&self, gpu_id: u32, bytes: u64, align: u64) -> Option<u64> {
+        const PAGE: u64 = 0x1000;
+        const CHUNK_WORDS: usize = 32;
+        const CHUNK_PAGES: usize = CHUNK_WORDS * 64;
+        const CHUNK_BYTES: u64 = (CHUNK_PAGES as u64) * PAGE;
+
+        let first_va = UVM_HW_PDE0_WINDOW_BASE.checked_add(align - 1)? & !(align - 1);
+        if first_va.checked_add(bytes)? > UVM_HW_PDE0_WINDOW_END {
+            return None;
+        }
+
+        let mut bits = [core::hint::black_box(0u64); CHUNK_WORDS];
+        let mut free_from = UVM_HW_PDE0_WINDOW_BASE;
+        let mut chunk_base = UVM_HW_PDE0_WINDOW_BASE;
+
+        while chunk_base < UVM_HW_PDE0_WINDOW_END {
+            let chunk_end = (chunk_base + CHUNK_BYTES).min(UVM_HW_PDE0_WINDOW_END);
+            let mut idx = 0usize;
+            while idx < CHUNK_WORDS {
+                bits[idx] = core::hint::black_box(0);
+                idx += 1;
             }
+            let mut has_overlap = false;
+
             let channels = self
                 .channels
                 .iter()
                 .flatten()
-                .filter(|channel| channel.hw_gpfifo_bytes != 0)
+                .filter(|channel| channel.hw_gpu_id == gpu_id && channel.hw_gpfifo_bytes != 0)
                 .map(|channel| (channel.hw_gpfifo_va, channel.hw_gpfifo_bytes));
             let sysmem = self
                 .allocs
                 .iter()
                 .flatten()
-                .filter(|alloc| alloc.sysmem.is_some_and(|backing| backing.pde0 != 0))
+                .filter(|alloc| {
+                    alloc
+                        .sysmem
+                        .is_some_and(|backing| backing.gpu_id == gpu_id && backing.pde0 != 0)
+                })
                 .map(|alloc| (alloc.gpu_va, alloc.length));
-            let conflict = channels
-                .chain(sysmem)
-                .map(|(base, length)| (base, base + length.next_multiple_of(0x1000)))
-                .filter(|&(base, limit)| base < end && va < limit)
-                .map(|(_, limit)| limit)
-                .max();
-            match conflict {
-                Some(limit) => first = limit,
-                None => return Some(va),
+
+            for (base, length) in channels.chain(sysmem) {
+                let limit =
+                    base.saturating_add(length.checked_next_multiple_of(PAGE).unwrap_or(u64::MAX));
+                let clamped_start = base.max(chunk_base);
+                let clamped_end = limit.min(chunk_end);
+                if clamped_start >= clamped_end {
+                    continue;
+                }
+                has_overlap = true;
+                let start_page = ((clamped_start - chunk_base) >> 12) as usize;
+                let end_page = ((clamped_end - chunk_base + 0xfff) >> 12) as usize;
+                let first_word = start_page >> 6;
+                let last_word = (end_page - 1) >> 6;
+                let mut w = first_word;
+                while w <= last_word {
+                    let lo = if w == first_word { start_page & 63 } else { 0 };
+                    let hi = if w == last_word {
+                        ((end_page - 1) & 63) + 1
+                    } else {
+                        64
+                    };
+                    let mask = (!0u64 >> (64 - (hi - lo))) << lo;
+                    bits[w] |= mask;
+                    w += 1;
+                }
             }
+
+            if !has_overlap {
+                let va = free_from.checked_add(align - 1)? & !(align - 1);
+                if va.checked_add(bytes)? <= chunk_end {
+                    return Some(va);
+                }
+                chunk_base = chunk_end;
+                continue;
+            }
+
+            let chunk_pages = ((chunk_end - chunk_base) >> 12) as usize;
+            let num_words = chunk_pages.div_ceil(64);
+            let mut w = 0usize;
+            while w < num_words {
+                let word_base = chunk_base + (w as u64) * 64 * PAGE;
+                let valid_bits = (chunk_pages - w * 64).min(64) as u32;
+                let word = bits[w];
+                let mut bit = 0u32;
+                while bit < valid_bits {
+                    let shifted = word >> bit;
+                    if shifted == 0 {
+                        let free_end = word_base + u64::from(valid_bits) * PAGE;
+                        let va = free_from.checked_add(align - 1)? & !(align - 1);
+                        if va.checked_add(bytes)? <= free_end {
+                            return Some(va);
+                        }
+                        break;
+                    }
+                    let free_pages = shifted.trailing_zeros().min(valid_bits - bit);
+                    if free_pages > 0 {
+                        let free_end = word_base + u64::from(bit + free_pages) * PAGE;
+                        let va = free_from.checked_add(align - 1)? & !(align - 1);
+                        if va.checked_add(bytes)? <= free_end {
+                            return Some(va);
+                        }
+                        bit += free_pages;
+                        if bit >= valid_bits {
+                            break;
+                        }
+                    }
+                    let occ_pages = (word >> bit).trailing_ones().min(valid_bits - bit);
+                    bit += occ_pages;
+                    free_from = word_base + u64::from(bit) * PAGE;
+                }
+                w += 1;
+            }
+            chunk_base = chunk_end;
         }
+        None
     }
 
     fn tsg_slot(&self, tsg: u64) -> Option<(usize, &TsgSlot)> {
@@ -4251,15 +4350,15 @@ mod tests {
             .unwrap();
         assert_eq!(va, UVM_HW_PDE0_WINDOW_BASE);
         assert_eq!(
-            reg.alloc_internal_gpu_va(1, 0x1000),
+            reg.alloc_internal_gpu_va(1, 1, 0x1000),
             Some(UVM_HW_PDE0_WINDOW_END - 0x1000)
         );
-        assert_eq!(reg.alloc_internal_gpu_va(0x2000, 0x1000), None);
+        assert_eq!(reg.alloc_internal_gpu_va(1, 0x2000, 0x1000), None);
         assert!(reg.retire_owned_sysmem(vas, va, |_, _, _| false));
-        assert_eq!(reg.alloc_internal_gpu_va(0x2000, 0x1000), None);
+        assert_eq!(reg.alloc_internal_gpu_va(1, 0x2000, 0x1000), None);
         reg.reclaim_sysmem(|backing, _, _, _| backing.lifetime == 1);
         assert_eq!(
-            reg.alloc_internal_gpu_va(window_size, 0x1000),
+            reg.alloc_internal_gpu_va(1, window_size, 0x1000),
             Some(UVM_HW_PDE0_WINDOW_BASE)
         );
     }
@@ -4275,8 +4374,8 @@ mod tests {
 
         // Overflowing internal GPU VA request returns None without mutating next_gpu_va.
         let before = reg.next_gpu_va;
-        assert_eq!(reg.alloc_internal_gpu_va(u64::MAX, 0x1000), None);
-        assert_eq!(reg.alloc_internal_gpu_va(0x1000, 0x3000), None);
+        assert_eq!(reg.alloc_internal_gpu_va(0, u64::MAX, 0x1000), None);
+        assert_eq!(reg.alloc_internal_gpu_va(0, 0x1000, 0x3000), None);
         assert_eq!(reg.next_gpu_va, before);
 
         // PMA allocation exceeding VRAM fails atomically without mutating pma_next_phys.
@@ -4292,5 +4391,237 @@ mod tests {
             NvStatus::OK
         );
         assert!(ok_pages[1] > ok_pages[0]);
+    }
+
+    #[test]
+    fn contiguous_fb_alloc_supports_over_4gib_and_tracks_true_phys_offset_with_pending_frees() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0x61; 16]);
+        desc.gpu_id = 1;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0x61; 16]).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+
+        let five_gib = 5u64 << 30;
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 1,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let va1 = reg.memory_alloc_fb(vas, five_gib, &mut info).unwrap();
+        assert_eq!(info.gpu_phys_offset, 0);
+
+        // Next contiguous allocation must advance past the full 5 GiB physical extent
+        // (independent of the VA's low 32 bits).
+        let mut info2 = info;
+        info2.h_phys_handle = 0;
+        let va2 = reg.memory_alloc_fb(vas, 1u64 << 30, &mut info2).unwrap();
+        assert_eq!(info2.gpu_phys_offset, five_gib);
+        assert!(va2 >= va1 + five_gib);
+
+        // Pending free retains its physical reservation above 4 GiB until reclaimed.
+        assert_eq!(reg.memory_free_with(vas, va2, |_, _| true), NvStatus::OK);
+        reg.next_gpu_va = va2 + (1u64 << 32);
+        let mut info3 = info;
+        info3.h_phys_handle = 0;
+        let _va3 = reg.memory_alloc_fb(vas, 1u64 << 30, &mut info3).unwrap();
+        assert_eq!(info3.gpu_phys_offset, five_gib + (1u64 << 30));
+
+        // Reclaiming the pending free allows the 1 GiB range at 5 GiB to be reused.
+        assert!(!reg.reclaim_pending_fb_frees(|_, _| false));
+        let mut info4 = info;
+        info4.h_phys_handle = 0;
+        reg.next_gpu_va = (0x8_0000_0000) + five_gib;
+        let _va4 = reg.memory_alloc_fb(vas, 1u64 << 30, &mut info4).unwrap();
+        assert_eq!(info4.gpu_phys_offset, five_gib);
+    }
+
+    #[test]
+    fn dup_allocation_rejects_owned_sysmem_without_creating_slot() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x62; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = 2;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let (vas1, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+        let (vas2, _) = reg
+            .dup_address_space(dev, 0xc1d0_0001, 0xbeef_0002)
+            .unwrap();
+
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let backing = UvmSysmemBacking {
+            cpu_ptr: 0xdead_0000,
+            gpu_id: 2,
+            pde3: 0,
+            pde0: 0,
+            lifetime: 0,
+        };
+        let owned_va = reg
+            .allocate_owned_sysmem(vas1, 4096, backing, &mut info)
+            .unwrap();
+        let slots_before = reg.allocs.iter().flatten().count();
+        let next_va_before = reg.next_gpu_va;
+        assert_eq!(
+            reg.dup_allocation(vas1, owned_va, vas2, 4096),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
+        assert_eq!(reg.allocs.iter().flatten().count(), slots_before);
+        assert_eq!(reg.next_gpu_va, next_va_before);
+
+        // Non-owned sysmem path (`memory_alloc_sys`) remains supported.
+        let mut sys_info = info;
+        sys_info.h_phys_handle = 0;
+        let non_owned_va = reg.memory_alloc_sys(vas1, 4096, &mut sys_info).unwrap();
+        let dup_va = reg.dup_allocation(vas1, non_owned_va, vas2, 4096).unwrap();
+        assert_eq!(reg.memory_cpu_map(vas2, dup_va, 4096), Ok(dup_va));
+    }
+
+    #[test]
+    fn hardware_va_allocations_are_scoped_per_gpu_including_pending_reservations() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid_a = [0x71; 16];
+        let uuid_b = [0x72; 16];
+        let mut desc_a = UvmGpuDescriptor::tesla_v100_32gb(uuid_a);
+        desc_a.gpu_id = 10;
+        let mut desc_b = UvmGpuDescriptor::tesla_v100_32gb(uuid_b);
+        desc_b.gpu_id = 11;
+        reg.add_probed_gpu(desc_a).unwrap();
+        reg.add_probed_gpu(desc_b).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev_a = reg.device_create(sess, &uuid_a).unwrap();
+        let dev_b = reg.device_create(sess, &uuid_b).unwrap();
+        let (vas_a, _) = reg.address_space_create(dev_a, 0, 1 << 40, false).unwrap();
+        let (vas_b, _) = reg.address_space_create(dev_b, 0, 1 << 40, false).unwrap();
+
+        let window_size = UVM_HW_PDE0_WINDOW_END - UVM_HW_PDE0_WINDOW_BASE;
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let backing_a = UvmSysmemBacking {
+            cpu_ptr: 0x1000,
+            gpu_id: 10,
+            pde3: 1,
+            pde0: 2,
+            lifetime: 1,
+        };
+        let va_a = reg
+            .allocate_owned_sysmem(vas_a, window_size, backing_a, &mut info)
+            .unwrap();
+        assert_eq!(va_a, UVM_HW_PDE0_WINDOW_BASE);
+        assert_eq!(reg.alloc_internal_gpu_va(10, 8192, 0x1000), None);
+
+        // GPU B's 512 MiB window is independent, so both GPFIFO and hardware sysmem succeed at base.
+        assert_eq!(
+            reg.alloc_internal_gpu_va(11, 8192, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE)
+        );
+        let mut info_b = info;
+        info_b.h_phys_handle = 0;
+        let backing_b = UvmSysmemBacking {
+            cpu_ptr: 0x2000,
+            gpu_id: 11,
+            pde3: 3,
+            pde0: 4,
+            lifetime: 2,
+        };
+        let va_b = reg
+            .allocate_owned_sysmem(vas_b, 8192, backing_b, &mut info_b)
+            .unwrap();
+        assert_eq!(va_b, UVM_HW_PDE0_WINDOW_BASE);
+        assert_eq!(
+            reg.alloc_internal_gpu_va(11, 8192, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE + 8192)
+        );
+
+        // Pending unmap on GPU A stays reserved for GPU A while leaving GPU B unaffected.
+        assert!(reg.retire_owned_sysmem(vas_a, va_a, |_, _, _| false));
+        assert_eq!(reg.alloc_internal_gpu_va(10, 4096, 0x1000), None);
+        assert_eq!(
+            reg.alloc_internal_gpu_va(11, 8192, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE + 8192)
+        );
+    }
+
+    #[test]
+    fn hardware_va_bitmap_fills_all_alloc_slots_and_skips_occupied_and_pending_runs() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x73; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = 12;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+
+        let backing = UvmSysmemBacking {
+            cpu_ptr: 0x3000,
+            gpu_id: 12,
+            pde3: 1,
+            pde0: 2,
+            lifetime: 1,
+        };
+        let mut info = UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 4096,
+            alignment: 4096,
+            b_contiguous_phys_alloc: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        // Fill all 1024 slots with consecutive 4 KiB hardware sysmem allocations.
+        for i in 0..MAX_UVM_ALLOCS {
+            info.h_phys_handle = 0;
+            let va = reg
+                .allocate_owned_sysmem(vas, 0x1000, backing, &mut info)
+                .unwrap();
+            assert_eq!(va, UVM_HW_PDE0_WINDOW_BASE + (i as u64) * 0x1000);
+        }
+        assert_eq!(
+            reg.alloc_internal_gpu_va(12, 0x1000, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE + (MAX_UVM_ALLOCS as u64) * 0x1000)
+        );
+
+        // Fail unmap on page 0 and page 2, confirm unmap on page 1 -> 1-page gap at page 1.
+        // A 2-page request must skip the 1-page gap and the pending page 2, landing after slot 1023.
+        let va0 = UVM_HW_PDE0_WINDOW_BASE;
+        let va1 = UVM_HW_PDE0_WINDOW_BASE + 0x1000;
+        let va2 = UVM_HW_PDE0_WINDOW_BASE + 0x2000;
+        assert!(reg.retire_owned_sysmem(vas, va0, |_, _, _| false));
+        assert!(reg.retire_owned_sysmem(vas, va1, |_, _, _| true));
+        assert!(reg.retire_owned_sysmem(vas, va2, |_, _, _| false));
+        assert_eq!(reg.alloc_internal_gpu_va(12, 0x1000, 0x1000), Some(va1));
+        assert_eq!(
+            reg.alloc_internal_gpu_va(12, 0x2000, 0x1000),
+            Some(UVM_HW_PDE0_WINDOW_BASE + (MAX_UVM_ALLOCS as u64) * 0x1000)
+        );
+        // Once pending frees retire, page 0..=2 becomes free for a 3-page request.
+        reg.reclaim_sysmem(|_, _, _, _| true);
+        assert_eq!(reg.alloc_internal_gpu_va(12, 0x3000, 0x1000), Some(va0));
     }
 }

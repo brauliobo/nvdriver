@@ -4559,6 +4559,11 @@ pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+pub(crate) fn mark_native_quarantine_for_test(gpu_id: u32) {
+    NATIVE_DMA_QUARANTINE.record(gpu_id);
+}
+
+#[cfg(test)]
 pub(crate) fn reset_native_quarantine_for_test() {
     NATIVE_DMA_QUARANTINE.reset_for_test();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };

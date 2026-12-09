@@ -1983,6 +1983,23 @@ impl WhileLoaded for Inner<'_> {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn apply_gv100_ce_pce2lce_setup<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    topo: &nv_rs_core::gpu::nvlink_gv100::Gv100PceLceTopoEntry,
+    runtime_result: &mut Result<(), RuntimeHoldError>,
+    delay_us: D,
+) -> bool {
+    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(regs, topo, delay_us)
+        .is_err()
+    {
+        *runtime_result = Err(RuntimeHoldError::Startup(-5));
+        false
+    } else {
+        true
+    }
+}
+
 fn level_status(
     steps: u32,
     runtime_hold: Result<(), RuntimeHoldError>,
@@ -2012,6 +2029,37 @@ mod retirement_tests {
             assert_eq!(runtime_retirement, Err(error));
             assert_eq!(bar1_diagnostic_status(Ok(()), runtime_retirement), Err(error));
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ce_pce2lce_failure_records_runtime_startup_error() {
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+        use nv_rs_core::gpu::registers::RegisterIo;
+
+        struct FailingRegs;
+        impl RegisterIo for FailingRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Err(NvStatus::INVALID_ARGUMENT)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Err(NvStatus::INVALID_ARGUMENT)
+            }
+        }
+
+        let mut runtime_result = Ok(());
+        assert_eq!(level_status(STEPS_ALL, runtime_result), (Ok(()), Ok(())));
+        let mut regs = FailingRegs;
+        let ce_ready = super::apply_gv100_ce_pce2lce_setup(
+            &mut regs,
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[4],
+            &mut runtime_result,
+            |_| {},
+        );
+        assert!(!ce_ready);
+        assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
+        assert_eq!(level_status(STEPS_ALL, runtime_result), (Err(-5), Ok(())));
     }
 }
 
@@ -3597,13 +3645,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Hold the CEs in reset if the map changes: a GPU handed over
                                     // warm from stock nvidia.ko has PCE 8 unassigned, and it only
                                     // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
+                                    if !apply_gv100_ce_pce2lce_setup(
                                         io.registers,
                                         topo,
+                                        &mut self.runtime_result,
                                         |us| unsafe { nv_rs_os_busy_us(us) },
-                                    )
-                                    .is_err()
-                                    {
+                                    ) {
                                         // Do not enter runtime hold with CE0..CE8 left disabled;
                                         // fall through to normal teardown so clocks/SEC2 unwind.
                                         ce_ready = false;
