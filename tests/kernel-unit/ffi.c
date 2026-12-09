@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,20 @@ u64 nv_rs_clock_monotonic_ns(void)
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
 
+int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
+{
+    *cpu = calloc(1, 4096);
+    *phys = (uintptr_t)*cpu;
+    return *cpu ? 0 : -ENOMEM;
+}
+void nv_rs_uvm_free_pt_page(void *cpu) { free(cpu); }
+void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coherent)
+{
+    (void)dev;
+    (void)dma;
+    (void)coherent;
+    nv_rs_uvm_free_pt_page(cpu);
+}
 void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
@@ -60,6 +75,8 @@ void nv_rs_uvm_fault_poll_start(void) {}
         abort(); \
     }
 
+UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_write64_for_dev, void *, void *, u64, bool, u32, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)

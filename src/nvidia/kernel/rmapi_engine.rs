@@ -17149,7 +17149,7 @@ mod tests {
             test_iface_registry,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
-        use nv_rs_core::uvm::interface_dispatch::UvmChannelState;
+        use nv_rs_core::uvm::interface_dispatch::{MAX_UVM_SESSIONS, UvmChannelState};
 
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
@@ -17221,7 +17221,7 @@ mod tests {
         );
 
         // An unacknowledged completion record must survive >= 64 later acknowledged completions.
-        let alloc_3_and_defer = |base_phys: u64| {
+        let defer = |base_phys: u64| {
             let (vas_n, _dev_n, sess_n) = fixture.create_vas_with_parents(pde3, pde0);
             let tsg_n = unsafe { test_iface_registry() }
                 .tsg_allocate(vas_n, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
@@ -17247,13 +17247,17 @@ mod tests {
                 );
             }
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(sess_n) }, status::BUSY_RETRY.0);
-            unsafe { nv_rs_uvm_reclaim_backings() };
             sess_n
         };
-        let session_a = alloc_3_and_defer(0x20000);
+        let complete = |base_phys| {
+            let session = defer(base_phys);
+            unsafe { nv_rs_uvm_reclaim_backings() };
+            session
+        };
+        let session_a = complete(0x20000);
         assert!(!unsafe { test_iface_registry() }.has_session(session_a));
         for round in 0..64u64 {
-            let session_b = alloc_3_and_defer(0x40000 + round * 0x10000);
+            let session_b = complete(0x40000 + round * 0x10000);
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session_b) }, status::OK.0);
             assert_eq!(
                 unsafe { nv_rs_uvm_iface_session_destroy(session_b) },
@@ -17266,15 +17270,28 @@ mod tests {
             status::INVALID_OBJECT_HANDLE.0
         );
 
-        let held: [u64; 64] = core::array::from_fn(|i| alloc_3_and_defer(0x100_0000 + i as u64 * 0x10000));
-        let deferred = alloc_3_and_defer(0x200_0000);
+        let held: [u64; 64] = core::array::from_fn(|i| complete(0x100_0000 + i as u64 * 0x10000));
+        let live: [u64; MAX_UVM_SESSIONS - 1] =
+            core::array::from_fn(|_| unsafe { test_iface_registry() }.session_create().unwrap().0);
+        let deferred = defer(0x200_0000);
+        assert!(unsafe { test_iface_registry() }.has_session(deferred));
+        assert_eq!(
+            unsafe { test_iface_registry() }.session_create().err(),
+            Some(status::INSUFFICIENT_RESOURCES)
+        );
+        unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
+        let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
+        assert_eq!(
+            unsafe { test_iface_registry() }.session_create().err(),
+            Some(status::INSUFFICIENT_RESOURCES)
+        );
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(held[0]) },
             status::INVALID_OBJECT_HANDLE.0
         );
         assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
-        for &handle in &held[1..] {
+        for handle in held[1..].iter().copied().chain(live).chain([replacement]) {
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
         }
     }

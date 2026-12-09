@@ -1704,7 +1704,7 @@ fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() 
     let plan = v100_plan();
     let (_, heap) = heap_at_post_load();
     let mut io = Recorder::new(heap);
-    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let (mut space, huge) = huge_space_fixture(&mut io, &plan);
     let big_va = space
         .map(
             &mut io,
@@ -1734,6 +1734,8 @@ fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() 
         .unwrap()
         .unwrap();
 
+    let huge_va = space.map(&mut io, &plan, huge).unwrap().unwrap();
+
     io.released.clear();
     io.bar2_drops.clear();
     io.fail_bar2_drop = true;
@@ -1744,6 +1746,17 @@ fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() 
     assert_eq!(io.released.len(), 1);
     assert_eq!(io.bar2_drops.len(), 1);
     let released_small = io.released[0];
+
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, huge_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, huge_va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.bar2_drops.len(), 1);
+    assert_eq!(space.map(&mut io, &plan, huge), Ok(Ok(huge_va)));
 
     io.fail_bar2_drop = false;
     assert_eq!(
