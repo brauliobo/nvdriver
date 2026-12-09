@@ -3051,8 +3051,38 @@ type TestRegisters = (
 );
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
+type TestReadHook = (*mut c_void, u32, u32, std::boxed::Box<dyn FnOnce()>);
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
     static TEST_REGISTERS: std::cell::RefCell<Option<TestRegisters>> = const { std::cell::RefCell::new(None) };
+    static TEST_READ_HOOK: std::cell::RefCell<Option<TestReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_with_pci_read_hook(
+    pci: *mut c_void,
+    offset: u32,
+    skip_reads: u32,
+    hook: impl FnOnce() + 'static,
+    run: impl FnOnce(),
+) {
+    struct ResetReadHook;
+    impl Drop for ResetReadHook {
+        fn drop(&mut self) {
+            TEST_READ_HOOK.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    TEST_READ_HOOK.with(|slot| {
+        assert!(slot
+            .replace(Some((pci, offset, skip_reads, std::boxed::Box::new(hook))))
+            .is_none());
+    });
+    let _reset = ResetReadHook;
+    run();
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3100,7 +3130,7 @@ pub(crate) fn test_with_pci_registers(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32, i32>> {
-    TEST_REGISTERS.with(|registers| {
+    let res = TEST_REGISTERS.with(|registers| {
         let registers = registers.borrow();
         let (token, reads, revoke_at, _, _) = registers.as_ref()?;
         if *token != pci {
@@ -3110,7 +3140,25 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
             test_revoke_pci_for_suspend(pci);
         }
         Some(reads.get(&offset).copied().ok_or(-5))
-    })
+    });
+    if res.is_some() {
+        let hook = TEST_READ_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let (hook_pci, hook_offset, skip, _) = guard.as_mut()?;
+            if *hook_pci != pci || *hook_offset != offset {
+                return None;
+            }
+            if *skip > 0 {
+                *skip -= 1;
+                return None;
+            }
+            guard.take().map(|(_, _, _, hook)| hook)
+        });
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    res
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

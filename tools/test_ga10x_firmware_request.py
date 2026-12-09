@@ -542,6 +542,7 @@ mod attach {
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
+    const ENODEV: i32 = -19;
     const ENOMEM: i32 = -12;
     const ESTALE: i32 = -116;
 

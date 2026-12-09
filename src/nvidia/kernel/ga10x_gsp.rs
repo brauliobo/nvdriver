@@ -868,6 +868,19 @@ impl Ga10xGsp {
             && !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
     }
 
+    fn hs_poll_aborted(&self) -> bool {
+        if self.boot_generation != 0 && !self.tearing_down {
+            self.boot_cancelled.get()
+                || self.is_boot_cancelled()
+                || self.is_boot_teardown_skipped()
+                || (!self.pci.is_null() && pci_is_removed(self.pci))
+        } else {
+            (!self.pci.is_null() && pci_is_removed(self.pci))
+                || (self.tearing_down && self.is_boot_teardown_skipped())
+                || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
+        }
+    }
+
     fn with_live_boot(&self, launch: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
         if self.boot_generation == 0 {
             return launch();
@@ -4636,6 +4649,50 @@ struct GspHs<'a> {
     boot_cancelled: bool,
 }
 
+impl GspHs<'_> {
+    fn poll_hs(&mut self, mut cond: impl FnMut(&Ga10xGsp) -> Option<bool>) -> Result<(), u32> {
+        let mut matched = false;
+        let mut pci_failed = false;
+        let done = {
+            let g = &*self.gsp;
+            poll_sleep(GPU_TIMEOUT_US, || {
+                if g.hs_poll_aborted() {
+                    return true;
+                }
+                match cond(g) {
+                    Some(true) => {
+                        matched = true;
+                        true
+                    }
+                    Some(false) => false,
+                    None => {
+                        pci_failed = true;
+                        true
+                    }
+                }
+            })
+        };
+        if matched {
+            return Ok(());
+        }
+        if pci_failed {
+            return Err(0x55);
+        }
+        if !done {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        if self.gsp.boot_generation != 0
+            && !self.gsp.tearing_down
+            && (self.gsp.boot_cancelled.get() || self.gsp.is_boot_slot_cancelled())
+            && self.gsp.is_clean_boot_cancellation()
+        {
+            self.gsp.boot_cancelled.set(true);
+            self.boot_cancelled = true;
+        }
+        Err(0x55)
+    }
+}
+
 impl gsp_gmc::HsFalconIo for GspHs<'_> {
     fn rd(&mut self, addr: u32) -> u32 {
         self.gsp.rd(addr)
@@ -4644,20 +4701,16 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         self.gsp.wr(addr, value)
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
-        let g = &*self.gsp;
-        if poll_sleep(GPU_TIMEOUT_US, || g.rd(addr) & mask == value) {
-            Ok(())
-        } else {
-            Err(NV_ERR_TIMEOUT)
-        }
+        self.poll_hs(|g| match pci_read32(g.pci, addr) {
+            Ok(v) if v != u32::MAX => Some(v & mask == value),
+            _ => None,
+        })
     }
     fn wait_processor_suspend(&mut self) -> Result<(), u32> {
-        let g = &*self.gsp;
-        if poll_sleep(GPU_TIMEOUT_US, || g.gsp_suspended()) {
-            Ok(())
-        } else {
-            Err(NV_ERR_TIMEOUT)
-        }
+        self.poll_hs(|g| match pci_read32(g.pci, GSP + 0x040) {
+            Ok(v) if v != u32::MAX => Some(v & 0x8000_0000 != 0),
+            _ => None,
+        })
     }
     fn falcon_reset(&mut self) -> Result<(), u32> {
         self.gsp.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
@@ -4676,12 +4729,10 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         })
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
-        let g = &*self.gsp;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x100) & 0x10 != 0) {
-            Ok(())
-        } else {
-            Err(NV_ERR_TIMEOUT)
-        }
+        self.poll_hs(|g| match pci_read32(g.pci, GSP + 0x100) {
+            Ok(v) if v != u32::MAX => Some(v & 0x10 != 0),
+            _ => None,
+        })
     }
     fn core_resume(&mut self) -> Result<(), u32> {
         let was_cancelled = self.gsp.boot_cancelled.get();
@@ -5628,9 +5679,15 @@ pub(crate) fn finish_boot_failure(
         && !g.is_boot_teardown_skipped()
         && !(!pci.is_null() && pci_is_removed(pci))
         && !unsafe { boot_dma_invalidated_for(pci, suspend_gen) };
+    // EIO marks orderly cancellation. Report ENODEV unless teardown confirmed a clean stop.
+    let reported = if boot_cancelled && err == EIO && !cancelled_cleanly {
+        ENODEV
+    } else {
+        err
+    };
     let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);
     BootFailure {
-        error: err,
+        error: reported,
         dma_leaked,
         pending_hbm: fini.pending_hbm_baseline,
         launch_reached,
@@ -6475,7 +6532,7 @@ mod tests {
         };
         use crate::gsp_bringup::{
             reset_native_quarantine_for_test, test_clear_pci_suspend_revoked, test_quarantine_lock,
-            test_revoke_pci_for_suspend, test_with_pci_register_writes,
+            test_revoke_pci_for_suspend, test_with_pci_read_hook, test_with_pci_register_writes,
         };
         use nv_rs_core::gpu::gsp_gmc::HsFalconIo;
         use nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY;
@@ -6593,6 +6650,91 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
 
+        // Case A3: Orderly BOOTING_LOST cancellation during `GspHs::wait_for_halt()` must stop
+        // polling immediately, propagate Err(EIO) out of `gmc_event_gmc`, and preserve
+        // `cancelled_cleanly` through `finish_boot_failure`.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, true);
+        let size = stage_exec_hs_binary(state.get());
+        let mut wait_halt_regs = base_regs;
+        wait_halt_regs[8] = (GSP + 0x100, 0);
+        let mut ev_res = Ok(());
+        let writes = test_with_pci_register_writes(pci, wait_halt_regs, None, || {
+            test_with_pci_read_hook(
+                pci,
+                GSP + 0x100,
+                1,
+                move || {
+                    assert_eq!(end(gpu_id, true), Err(EIO));
+                },
+                || {
+                    ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+                },
+            );
+        });
+        assert!(writes.contains(&(GSP + 0x100, 2)));
+        assert!(!writes.contains(&(SEC2 + 0x100, 2)));
+        assert!(!writes.contains(&(SEC2 + 0x130, 2)));
+        assert_eq!(ev_res, Err(EIO));
+        assert!(!state.get().running);
+        assert!(state.get().boot_cancelled.get());
+
+        let mut failed = None;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
+        });
+        let failed = failed.unwrap();
+        assert_eq!(failed.error, EIO);
+        assert!(!failed.dma_leaked);
+        assert_eq!(failed.pending_hbm, 0);
+        assert!(failed.cancelled_cleanly);
+        assert!(failed.retained.is_none());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // Case A4: Orderly cancellation while the SEC2 handoff poll (`core_resume`) is running:
+        // start from a live `BOOTING` slot, transition to `BOOTING_LOST` on the handoff poll read,
+        // drive through `gmc_event_gmc()`, and pass its `Err` to `finish_boot_failure()`.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, true);
+        let size = stage_exec_hs_binary(state.get());
+        let mut handoff_regs = base_regs;
+        handoff_regs[4] = (0x11_80f8, 0);
+        let mut ev_res = Ok(());
+        let writes = test_with_pci_register_writes(pci, handoff_regs, None, || {
+            test_with_pci_read_hook(
+                pci,
+                0x11_80f8,
+                0,
+                move || {
+                    assert_eq!(end(gpu_id, true), Err(EIO));
+                },
+                || {
+                    ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+                },
+            );
+        });
+        assert!(writes.contains(&(GSP + 0x100, 2)));
+        assert!(writes.contains(&(SEC2 + 0x100, 2)));
+        assert_eq!(ev_res, Err(EIO));
+        assert!(!state.get().running);
+        assert!(state.get().boot_cancelled.get());
+
+        let mut failed = None;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
+        });
+        let failed = failed.unwrap();
+        assert_eq!(failed.error, EIO);
+        assert!(!failed.dma_leaked);
+        assert_eq!(failed.pending_hbm, 0);
+        assert!(failed.cancelled_cleanly);
+        assert!(failed.retained.is_none());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
         // Case B1: Ordinary EXEC_HS_BINARY failure (`core_resume` sees non-zero SEC2 mailbox0)
         // must stay `Err(ENODEV)` and non-retryable (`cancelled_cleanly == false`), even if
         // concurrent removal subsequently marks the slot `BOOTING_LOST`.
@@ -6684,7 +6826,8 @@ mod tests {
         reset_slots_for_test();
 
         // Case B4: Orderly BOOTING_LOST during EXEC_HS_BINARY followed by incomplete teardown
-        // (`!fini.dma_closed` because GSP scrub stalls) must remain `cancelled_cleanly == false`.
+        // (`!fini.dma_closed` because GSP scrub stalls) must report `ENODEV` and remain
+        // `cancelled_cleanly == false`.
         let pci = unsafe { fixture_pci_create() };
         let boot_gen = test_lose_boot_slot(pci, gpu_id);
         let mut state = new_gmc_state(pci, boot_gen, false);
@@ -6702,7 +6845,88 @@ mod tests {
             failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
         });
         let mut failed = failed.unwrap();
-        assert_eq!(failed.error, EIO);
+        assert_eq!(failed.error, ENODEV);
+        assert!(failed.dma_leaked);
+        assert!(!failed.cancelled_cleanly);
+        if let Some(mut retained) = failed.retained.take() {
+            let gsp = retained.get();
+            gsp.sysmem_flush.free(&mut gsp.dma);
+            gsp.dma.close_in_place().unwrap();
+        }
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // Case B5: PCI failure (`0xffff_ffff` all-ones BAR0 read) during `GspHs::wait_for_halt()`
+        // must stop polling immediately and return `ENODEV` with `cancelled_cleanly == false`,
+        // even if the boot slot is concurrently lost.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, true);
+        let size = stage_exec_hs_binary(state.get());
+        let mut pci_fail_halt_regs = base_regs;
+        pci_fail_halt_regs[8] = (GSP + 0x100, u32::MAX);
+        let mut ev_res = Ok(());
+        let writes = test_with_pci_register_writes(pci, pci_fail_halt_regs, None, || {
+            test_with_pci_read_hook(
+                pci,
+                GSP + 0x100,
+                1,
+                move || {
+                    let _ = end(gpu_id, true);
+                },
+                || {
+                    ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+                },
+            );
+        });
+        assert!(writes.contains(&(GSP + 0x130, 2)));
+        assert_eq!(ev_res, Err(ENODEV));
+        assert!(!state.get().running);
+        assert!(!state.get().boot_cancelled.get());
+
+        let mut failed = None;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
+        });
+        let failed = failed.unwrap();
+        assert_eq!(failed.error, ENODEV);
+        assert!(!failed.dma_leaked);
+        assert!(!failed.cancelled_cleanly);
+        assert!(failed.retained.is_none());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // Case B6: Non-clean `mark_suspend_teardown_skipped` during `GspHs::wait_for_halt()` must
+        // stop polling immediately and return `ENODEV` with `cancelled_cleanly == false`.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, false);
+        let size = stage_exec_hs_binary(state.get());
+        let mut wait_halt_regs = base_regs;
+        wait_halt_regs[8] = (GSP + 0x100, 0);
+        let mut ev_res = Ok(());
+        test_with_pci_register_writes(pci, wait_halt_regs, None, || {
+            test_with_pci_read_hook(
+                pci,
+                GSP + 0x100,
+                1,
+                move || {
+                    mark_suspend_teardown_skipped(gpu_id);
+                },
+                || {
+                    ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+                },
+            );
+        });
+        assert_eq!(ev_res, Err(ENODEV));
+        assert!(!state.get().running);
+
+        let mut failed = None;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
+        });
+        let mut failed = failed.unwrap();
+        assert_eq!(failed.error, ENODEV);
         assert!(failed.dma_leaked);
         assert!(!failed.cancelled_cleanly);
         if let Some(mut retained) = failed.retained.take() {
