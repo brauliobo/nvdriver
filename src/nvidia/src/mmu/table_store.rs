@@ -3,8 +3,8 @@
 //! must remain unpublished while edited. Freeze pins every backing allocation;
 //! subsequent edits are refused until the owner quiesces GPU use and thaws it.
 use super::{
-    encode_pte, encode_volta_dual, encode_volta_pde, Aperture, Architecture, Error as MmuError,
-    Pte, K4,
+    encode_pte, encode_volta_dual, encode_volta_pde, leaf_entry_offset, level_entry_offset,
+    Aperture, Architecture, Error as MmuError, Pte, K4, LEVEL_SHIFTS,
 };
 use crate::dma::{self, CpuAccessBackend, Handle, Manager, Pin, PinKind};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -250,15 +250,11 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         path: &mut [usize; 5],
         links: &mut [Option<Edit>; 4],
     ) -> Result<(), Error> {
-        let shifts = [47, 38, 29, 21];
-        let widths = [2, 9, 9, 8];
         path[0] = self.root.ok_or(Error::NotInitialized)?;
         for level in 0..4 {
             let parent = self.node(path[level])?;
-            let prefix = va >> shifts[level];
-            let offset = ((va >> shifts[level]) & ((1u64 << widths[level]) - 1))
-                * if level == 3 { 16 } else { 8 }
-                + if level == 3 { 8 } else { 0 };
+            let prefix = va >> LEVEL_SHIFTS[level];
+            let offset = level_entry_offset(va, level);
             if level == 3 && self.read_word(parent.handle, offset - 8)? != 0 {
                 return Err(Error::Conflict);
             }
@@ -314,13 +310,13 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         let mut path = [0; 5];
         let mut links = core::array::from_fn(|_| core::hint::black_box(None));
         self.path(va, false, &mut path, &mut links)?;
-        let shifts = [47, 38, 29, 21, 12];
-        let widths = [2, 9, 9, 8, 9];
         let mut result = [0; 5];
         for i in 0..5 {
-            let offset = ((va >> shifts[i]) & ((1u64 << widths[i]) - 1))
-                * if i == 3 { 16 } else { 8 }
-                + if i == 3 { 8 } else { 0 };
+            let offset = if i == 4 {
+                leaf_entry_offset(va)
+            } else {
+                level_entry_offset(va, i)
+            };
             result[i] = self.read_word(self.node(path[i])?.handle, offset)?;
         }
         Ok(result)

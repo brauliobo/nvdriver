@@ -2744,6 +2744,66 @@ pub enum File<const R: usize, const C: usize> {
     Mm,
 }
 
+/// The common body of `File::mmap` and `KernelFile::mmap`: validate the VMA,
+/// insert its managed range, map it CPU/GPU, and fall back to a semaphore pool
+/// when the range already exists. The callers keep their own "not a VA space"
+/// check and error order.
+fn mmap_va_space<const R: usize, const C: usize>(
+    va_space: &mut VaSpace<R, C>,
+    environment: &Environment,
+    backend: &mut impl Backend,
+    vma: &Vma,
+) -> Result<i32, Unavailable> {
+    let Vma {
+        start,
+        end,
+        offset,
+        shared_rw,
+        same_mm,
+    } = *vma;
+    // With an mm association, only the creating mm may map.
+    if va_space.mm_enabled(environment) && !same_mm {
+        return Ok(-errno::EOPNOTSUPP);
+    }
+    // UVM mappings require non-empty VMA, offset == VA, shared and writable.
+    if end <= start || start != offset || !shared_rw {
+        return Ok(-errno::EINVAL);
+    }
+    let result = match va_space.insert(
+        start,
+        end - 1,
+        RangeKind::Managed {
+            vma_base: start,
+            policy: ManagedPolicy::default_policy(),
+        },
+    ) {
+        Ok(idx) => {
+            let st = backend.managed_map_cpu_gpu(start, end - start)?;
+            if st != status::OK {
+                va_space.remove_range(idx);
+            }
+            st
+        }
+        Err(status::UVM_ADDRESS_IN_USE) => {
+            let existing = va_space.find(start);
+            match existing.and_then(|index| va_space.ranges[index].as_mut()) {
+                Some(Range {
+                    start: s,
+                    end: e,
+                    kind: RangeKind::SemaphorePool { cpu_mapped, .. },
+                }) if *s == start && *e + 1 == end => {
+                    let result = backend.semaphore_pool_map_cpu(start)?;
+                    *cpu_mapped |= result == status::OK;
+                    result
+                }
+                _ => status::UVM_ADDRESS_IN_USE,
+            }
+        }
+        Err(result) => result,
+    };
+    Ok(-status_to_errno(result))
+}
+
 impl<const R: usize, const C: usize> File<R, C> {
     /// `uvm_open`.
     pub const fn open() -> Self {
@@ -2873,60 +2933,13 @@ impl<const R: usize, const C: usize> File<R, C> {
         backend: &mut impl Backend,
         vma: &Vma,
     ) -> Result<i32, Unavailable> {
-        let Vma {
-            start,
-            end,
-            offset,
-            shared_rw,
-            same_mm,
-        } = *vma;
         if environment.global_status != status::OK {
             return Ok(-status_to_errno(environment.global_status));
         }
         let Self::VaSpace(va_space) = self else {
             return Ok(-errno::EBADFD);
         };
-        if va_space.mm_enabled(environment) && !same_mm {
-            return Ok(-errno::EOPNOTSUPP);
-        }
-        // UVM mappings require non-empty VMA, offset == VA, shared and writable.
-        if end <= start || start != offset || !shared_rw {
-            return Ok(-errno::EINVAL);
-        }
-        // uvm_va_range_create_mmap, then the ranges that expect an mmap of their extent.
-        let result = match va_space.insert(
-            start,
-            end - 1,
-            RangeKind::Managed {
-                vma_base: start,
-                policy: ManagedPolicy::default_policy(),
-            },
-        ) {
-            Ok(idx) => {
-                let st = backend.managed_map_cpu_gpu(start, end - start)?;
-                if st != status::OK {
-                    va_space.remove_range(idx);
-                }
-                st
-            }
-            Err(status::UVM_ADDRESS_IN_USE) => {
-                let existing = va_space.find(start);
-                match existing.and_then(|index| va_space.ranges[index].as_mut()) {
-                    Some(Range {
-                        start: s,
-                        end: e,
-                        kind: RangeKind::SemaphorePool { cpu_mapped, .. },
-                    }) if *s == start && *e + 1 == end => {
-                        let result = backend.semaphore_pool_map_cpu(start)?;
-                        *cpu_mapped |= result == status::OK;
-                        result
-                    }
-                    _ => status::UVM_ADDRESS_IN_USE,
-                }
-            }
-            Err(result) => result,
-        };
-        Ok(-status_to_errno(result))
+        mmap_va_space(va_space, environment, backend, vma)
     }
 
     /// The VMA created by `mmap` at `start` went away (`vm_ops->close`).
@@ -3087,58 +3100,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         backend: &mut impl Backend,
         vma: &Vma,
     ) -> Result<i32, Unavailable> {
-        let Vma {
-            start,
-            end,
-            offset,
-            shared_rw,
-            same_mm,
-        } = *vma;
         if environment.global_status != status::OK {
             return Ok(-status_to_errno(environment.global_status));
         }
         if self.kind != 1 {
             return Ok(-errno::EBADFD);
         }
-        if self.va_space.mm_enabled(environment) && !same_mm {
-            return Ok(-errno::EOPNOTSUPP);
-        }
-        if end <= start || start != offset || !shared_rw {
-            return Ok(-errno::EINVAL);
-        }
-        let result = match self.va_space.insert(
-            start,
-            end - 1,
-            RangeKind::Managed {
-                vma_base: start,
-                policy: ManagedPolicy::default_policy(),
-            },
-        ) {
-            Ok(idx) => {
-                let st = backend.managed_map_cpu_gpu(start, end - start)?;
-                if st != status::OK {
-                    self.va_space.remove_range(idx);
-                }
-                st
-            }
-            Err(status::UVM_ADDRESS_IN_USE) => {
-                let existing = self.va_space.find(start);
-                match existing.and_then(|index| self.va_space.ranges[index].as_mut()) {
-                    Some(Range {
-                        start: s,
-                        end: e,
-                        kind: RangeKind::SemaphorePool { cpu_mapped, .. },
-                    }) if *s == start && *e + 1 == end => {
-                        let result = backend.semaphore_pool_map_cpu(start)?;
-                        *cpu_mapped |= result == status::OK;
-                        result
-                    }
-                    _ => status::UVM_ADDRESS_IN_USE,
-                }
-            }
-            Err(result) => result,
-        };
-        Ok(-status_to_errno(result))
+        mmap_va_space(&mut self.va_space, environment, backend, vma)
     }
 
     pub fn vma_closed(&mut self, backend: &mut impl Backend, start: u64) {

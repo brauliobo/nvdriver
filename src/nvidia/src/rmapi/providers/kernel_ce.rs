@@ -418,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn gm107_engine_list_matches_stock_gtx_850m() {
+        // NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 under stock 580.178.04, 10de:1391.
+        let arch = [0x110, 7, 0xa2];
+        let fuse = DisplayFuse { jtag: 2, fuse: 1 };
+        let mut block = [0u8; ENGINES_BYTES];
+        let loaded = stage(fuse, &CeMapping::default_for_arch(arch).unwrap());
+        assert_eq!(engines_for_arch(arch, loaded, &mut block), status::OK);
+        let word =
+            |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
+        assert_eq!(word(0), 7);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(word),
+            [0x1, 0x9, 0xb, 0x13, 0x1b, 0x22, 0x26]
+        );
+    }
+
+    #[test]
     fn gp104_shared_flags_only_apply_to_the_two_grce_selectors() {
         let topology = Gp104Topology {
             present: 0x3f,

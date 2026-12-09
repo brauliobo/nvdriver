@@ -110,9 +110,13 @@ fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
 
-/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
-/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable.
-fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+/// Scans the first 4 KiB of the PROM for a usable BIT header
+/// (`ff b8 "BIT" 00`) and returns `(bit_offset, header_bytes, token_bytes, token_count)`.
+///
+/// `verify` selects the callers' contract: the unchecked path stops at the first
+/// signature whose sizes are unusable, while the checksummed path skips it and keeps
+/// scanning until it finds a header whose `hdr_sz` bytes sum to zero.
+fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
     let mut off = 0u32;
     while off + 12 <= 0x1000 {
         if prom_u8(rd32, off) == 0xff
@@ -126,13 +130,31 @@ fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, 
             let tok_sz = u32::from(prom_u8(rd32, off + 9));
             let tok_cnt = u32::from(prom_u8(rd32, off + 10));
             if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
-                return None;
+                if !verify {
+                    return None;
+                }
+            } else if !verify {
+                return Some((off, hdr_sz, tok_sz, tok_cnt));
+            } else if off.saturating_add(hdr_sz) <= PROM_BYTES {
+                let mut sum = 0u8;
+                let mut k = 0u32;
+                while k < hdr_sz {
+                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
+                    k += 1;
+                }
+                if sum == 0 {
+                    return Some((off, hdr_sz, tok_sz, tok_cnt));
+                }
             }
-            return Some((off, hdr_sz, tok_sz, tok_cnt));
         }
         off += 1;
     }
     None
+}
+
+/// Finds the BIT header when its sizes are usable; the first signature is authoritative.
+fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+    prom_bit_scan(rd32, false)
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
@@ -292,42 +314,10 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     None
 }
 
-/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
-/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable and its
-/// 8-bit checksum (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes.
+/// Finds the BIT header when its 8-bit checksum
+/// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
 fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    let mut off = 0u32;
-    while off + 12 <= 0x1000 {
-        if prom_u8(rd32, off) == 0xff
-            && prom_u8(rd32, off + 1) == 0xb8
-            && prom_u8(rd32, off + 2) == b'B'
-            && prom_u8(rd32, off + 3) == b'I'
-            && prom_u8(rd32, off + 4) == b'T'
-            && prom_u8(rd32, off + 5) == 0x00
-        {
-            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
-            let tok_sz = u32::from(prom_u8(rd32, off + 9));
-            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
-            if hdr_sz >= 12
-                && tok_sz >= 6
-                && tok_cnt > 0
-                && tok_cnt <= 64
-                && off.saturating_add(hdr_sz) <= PROM_BYTES
-            {
-                let mut sum = 0u8;
-                let mut k = 0u32;
-                while k < hdr_sz {
-                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
-                    k += 1;
-                }
-                if sum == 0 {
-                    return Some((off, hdr_sz, tok_sz, tok_cnt));
-                }
-            }
-        }
-        off += 1;
-    }
-    None
+    prom_bit_scan(rd32, true)
 }
 
 /// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
@@ -2573,6 +2563,83 @@ mod tests {
                 0
             }
         }
+    }
+
+    /// Writes a BIT header at `off`. With `fix_checksum`, the last byte of `hdr_sz`
+    /// makes the header sum to zero modulo 256.
+    fn bit_header_at(
+        prom: &mut [u8],
+        off: usize,
+        hdr_sz: u8,
+        tok_sz: u8,
+        tok_cnt: u8,
+        fix_checksum: bool,
+    ) {
+        prom[off..off + 12].fill(0);
+        prom[off..off + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[off + 8] = hdr_sz;
+        prom[off + 9] = tok_sz;
+        prom[off + 10] = tok_cnt;
+        if fix_checksum && hdr_sz >= 12 {
+            let mut sum = 0u8;
+            let mut k = 0usize;
+            while k < usize::from(hdr_sz) {
+                sum = sum.wrapping_add(prom[off + k]);
+                k += 1;
+            }
+            let last = off + usize::from(hdr_sz) - 1;
+            prom[last] = prom[last].wrapping_sub(sum);
+        }
+    }
+
+    /// The unchecked scanner treats the first signature as authoritative and stops on
+    /// unusable sizes; the checked scanner skips it and finds the next usable header.
+    #[test]
+    fn prom_bit_header_stops_where_the_checked_scan_continues() {
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 0, 6, 1, false);
+        bit_header_at(&mut prom, 0x200, 12, 6, 1, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), None);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x200, 12, 6, 1)));
+
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 5, 1, false);
+        bit_header_at(&mut prom, 0x300, 12, 8, 2, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), None);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x300, 12, 8, 2)));
+    }
+
+    /// A sizes-valid header with a bad checksum is returned by the unchecked scanner
+    /// but skipped by the checked one.
+    #[test]
+    fn prom_bit_header_checked_skips_a_bad_checksum_only() {
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, false);
+        bit_header_at(&mut prom, 0x240, 12, 6, 2, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), Some((0x100, 12, 6, 1)));
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x240, 12, 6, 2)));
+
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, false);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), None);
+    }
+
+    /// Both scanners accept a checksummed header at a live-VBIOS-like offset.
+    #[test]
+    fn prom_bit_header_accepts_a_checksummed_header() {
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x1b0, 16, 8, 64, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), Some((0x1b0, 16, 8, 64)));
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x1b0, 16, 8, 64)));
     }
 
     /// `_nv037435rm`: `'i'` v2 with more than 0x43 data bytes sets the gate from byte 0x43;

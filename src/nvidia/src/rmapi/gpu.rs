@@ -8590,6 +8590,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xc3c0 and 0xc3b5 under a channel (`channel::Table::object_alloc`).
+    // Out of line: inlining the class lookup here pushes `construct` past 1024 bytes of stack.
+    #[inline(never)]
     fn engine_object(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
@@ -9747,6 +9749,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
+            | channel::CLASS_NVDEC_GM107
+            | channel::CLASS_NVENC_GM107
             | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
             | channel::CLASS_NVENC_GP104
@@ -11063,15 +11067,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         let src = 0x20 + i * 208;
                         let dst = 0x20 + i * 216;
                         if i > 0 {
-                            let mut k = 208;
-                            while k > 0 {
-                                k -= 1;
-                                params[dst + k] = core::hint::black_box(params[src + k]);
-                            }
+                            crate::le::idx::copy_within(params, src, 208, dst);
                         }
-                        for byte in &mut params[dst + 208..dst + 216] {
-                            *byte = core::hint::black_box(0);
-                        }
+                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
                     }
                 }
                 st
