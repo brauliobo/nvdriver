@@ -49,9 +49,12 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
+step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
+step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh

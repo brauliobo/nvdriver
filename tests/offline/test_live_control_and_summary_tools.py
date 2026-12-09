@@ -38,6 +38,24 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         self.assertTrue(callable(runner.main))
         self.assertTrue(callable(runner.bindings))
 
+    def test_live_control_expected_version_follows_gsp_route(self):
+        live = _load("live_control_test", "tools/live_control_test.py")
+        for version, abi, route, expected in (
+            ("auto", "620", "Y", b"580.178.04"),
+            ("auto", "620", "N", b"620.73.04"),
+            ("auto", "580", "Y", b"580.178.04"),
+            ("auto", "580", "N", b"580.178.04"),
+            ("", "620", None, b"580.178.04"),
+            ("580.196.07", "620", "N", b"580.196.07"),
+        ):
+            with self.subTest(version=version, abi=abi, route=route):
+                values = {"driver_version": version, "gsp_abi": abi}
+                if route is not None:
+                    values["ga10x_gsp"] = route
+                with mock.patch.object(live, "_read_optional_text",
+                                       side_effect=lambda path, default: values.get(path.name, default)):
+                    self.assertEqual(live.expected_default_version(), expected)
+
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")
         closed = []

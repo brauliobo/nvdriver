@@ -277,23 +277,42 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// The 620.73.04 extra size of `cmd`, accepted next to the 580.178.04 table size. The 615.71.09
-/// interface has its own exact table, so nothing extra is accepted there.
-pub fn extra_control_size(cmd: u32) -> Option<u32> {
-    match abi::current() {
-        abi::Abi::R580 => r620_resized_control(cmd),
-        abi::Abi::Gmc => None,
+/// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
+/// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
+/// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
+pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_012f => Some(1_664),
+        0x2080_019f => Some(400),
+        0x2080_3002 => Some(13_864),
+        _ => None,
     }
 }
 
-/// Returns `true` when `size` matches either the active table's size, the 620.73.04
-/// resized control size (580 interface only), or the deprecated `0x101` (40-byte)
+/// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
+pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
+    matches!(r620_resized_control(cmd), Some(s) if s == size)
+        || matches!(r595_resized_control(cmd), Some(s) if s == size)
+}
+
+/// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
+/// 580.178.04 table size. The 615.71.09 interface has its own exact table, so nothing extra is
+/// accepted there.
+pub fn extra_control_size_matches(cmd: u32, size: u32) -> bool {
+    match abi::current() {
+        abi::Abi::R580 => resized_control_matches(cmd, size),
+        abi::Abi::Gmc => false,
+    }
+}
+
+/// Returns `true` when `size` matches either the active table's size, the 620.73.04 or
+/// 595.112.07 resized control size (580 interface only), or the deprecated `0x101` (40-byte)
 /// build-version converter.
 pub fn control_size_matches(cmd: u32, size: u32) -> bool {
     if cmd == client::CMD_BUILD_VERSION {
         return size == 40;
     }
-    control_info(cmd).is_some_and(|m| m.param_size == size || extra_control_size(cmd) == Some(size))
+    control_info(cmd).is_some_and(|m| m.param_size == size || extra_control_size_matches(cmd, size))
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
@@ -1822,7 +1841,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if (table_sized
             && control_info(request.cmd).is_some_and(|method| {
                 method.param_size != request.params_size
-                    && extra_control_size(request.cmd) != Some(request.params_size)
+                    && !extra_control_size_matches(request.cmd, request.params_size)
             }))
             || (request.params_size != 0) != request.pointer_nonnull
         {

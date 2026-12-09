@@ -88,7 +88,7 @@ impl Stage {
 
 /// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
 /// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
-/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::arch_classes`
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`
 /// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
 /// Volta doorbell / `0xc369` fault buffer on Maxwell).
 ///
@@ -97,19 +97,19 @@ impl Stage {
 /// `ENGINE_KERNEL_DISPLAY`, so headless and mining cards (`display_present == false`) continue to
 /// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
-    use crate::gpu::chip_arch::{arch_classes, ArchFamily};
+    use crate::gpu::chip_arch::{primary_classes, ArchFamily};
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
     let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
         return Some(class);
     };
-    let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
+    let classes = primary_classes(family, arch[1]);
     match class {
-        0xc36f => Some(gpfifo as u32),
-        0xc3c0 => Some(compute as u32),
-        0xc397 => Some(three_d as u32),
-        0xc3b5 => Some(copy as u32),
+        0xc36f => Some(classes.channel as u32),
+        0xc3c0 => Some(classes.compute as u32),
+        0xc397 => Some(classes.graphics as u32),
+        0xc3b5 => Some(classes.copy as u32),
         0xc361 => match family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
             _ => Some(class),

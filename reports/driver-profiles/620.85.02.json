@@ -115,6 +115,14 @@
    "evidence": "a4345220e2fd3c66"
   },
   {
+   "section": "hardware",
+   "id": "hardware:class-db-coverage",
+   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107; 620.85.02: AD102, AD103, AD104, AD106, AD107. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "blocking": false,
+   "detail": "",
+   "evidence": "22ada4ab9e25b307"
+  },
+  {
    "section": "vectors",
    "id": "vectors:gmcapi.rs",
    "text": "`vectors/gmcapi.rs` differs from 615.71.09: the reference procedure behaves differently",

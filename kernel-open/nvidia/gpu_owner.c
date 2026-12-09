@@ -563,6 +563,22 @@ void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss
     pr_info("nvidia_rs: Tensor FP32-acc speed-select gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
             gpu_id, status, plm, ss0, ss1);
 }
+static bool unlock_nvenc_sessions = true;
+module_param(unlock_nvenc_sessions, bool, 0444);
+MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial GeForce 8-session concurrent NVENC limit on GSP-RM GPUs (0x20808163; default: 1)");
+bool nv_rs_unlock_nvenc_sessions(void) { return unlock_nvenc_sessions; }
+static bool disable_cuda_p2;
+module_param(disable_cuda_p2, bool, 0444);
+MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (default: 0)");
+bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
+static int gpc_clk_offset_mhz;
+module_param(gpc_clk_offset_mhz, int, 0444);
+MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (default: 0)");
+int nv_rs_gpc_clk_offset_mhz(void) { return gpc_clk_offset_mhz; }
+static int mem_clk_offset_mhz;
+module_param(mem_clk_offset_mhz, int, 0444);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (default: 0)");
+int nv_rs_mem_clk_offset_mhz(void) { return mem_clk_offset_mhz; }
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");

@@ -602,6 +602,26 @@ mod tests {
         }
     }
     #[test]
+    fn satisfies_page_table_contract() {
+        let observed = Rc::new(RefCell::new(Seen::default()));
+        let mut nodes = [const { NodeSlot::empty() }; 24];
+        let mut edits = [const { EditSlot::empty() }; 5];
+        let mut new_nodes = [const { NewSlot::empty() }; 5];
+        let mut tree = match Tree::new(
+            Memory(observed),
+            &mut nodes,
+            &mut edits,
+            &mut new_nodes,
+            Architecture::Volta,
+            false,
+        ) {
+            Ok(tree) => tree,
+            Err(_) => panic!("new"),
+        };
+        crate::mmu::page_table::exercise(&mut tree, 0x1000, pte()).unwrap();
+    }
+
+    #[test]
     fn full_board_sparse_tables_and_mapping_use_stable_external_storage() {
         let observed = Rc::new(RefCell::new(Seen::default()));
         let mut nodes = [const { NodeSlot::empty() }; 24];

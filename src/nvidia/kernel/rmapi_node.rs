@@ -5446,6 +5446,31 @@ fn auto_default_version_for_abi() -> &'static [u8] {
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if crate::ga10x::gsp_enabled() {
+            // When `driver_version=auto` runs on a host that only carries 580.196.07 GSP-RM
+            // firmware (e.g. distro security updates replacing 580.178.04), select 580.196.07
+            // up front so the very first CUDA client sees the matching release before GPU open
+            // and `gsprm_load` does not emit a spurious -ENOENT trying 580.178.04 first.
+            // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
+            // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
+            let has_178 = unsafe {
+                nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_tu10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
+            };
+            if !has_178 {
+                let has_196 = unsafe {
+                    nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                };
+                if has_196 {
+                    return b"580.196.07";
+                }
+            }
+        }
         nv_rs_core::rmapi::client::default_auto_driver_version(
             crate::ga10x::gsp_enabled(),
             crate::gsp_bringup::gsp_abi(),

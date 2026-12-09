@@ -43,7 +43,7 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d =" in line)
+        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
@@ -70,13 +70,15 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             run = ctypes.CDLL(str(lib)).run
             run.argtypes = [ctypes.c_uint32] * 4
             run.restype = ctypes.c_uint32
-            for width in (640, 1920, 3840, 16384):
-                for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
-                                         (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
-                    with self.subTest(width=width, method=method):
-                        self.assertEqual(run(0xc67d, width, 0, method), expected)
-            for size, index in [(32, 0), (64, 1), (128, 2), (256, 3)]:
-                self.assertEqual(run(0xc67d, 1920, size, 0), 0x800000cf | (index << 8))
+            for core in (0xc67d, 0xc77d):
+                for width in (640, 1920, 3840, 16384):
+                    for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
+                                             (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
+                        with self.subTest(core=hex(core), width=width, method=method):
+                            self.assertEqual(run(core, width, 0, method), expected)
+                for size, index in [(32, 0), (64, 1), (128, 2), (256, 3)]:
+                    with self.subTest(core=hex(core), size=size):
+                        self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
                                      (0x2030, 4), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)

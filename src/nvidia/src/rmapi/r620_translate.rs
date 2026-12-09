@@ -11,6 +11,16 @@
 //! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except `0x2081_0108` which
 //! only translates the all-zero unlicensed/bare-metal payload verified against both
 //! `gpu.rs` and live stock `620.73.04` captures (`[O]`).
+//!
+//! The same path serves R595 (`595.112.07`) userspace for the three controls whose 595 size
+//! differs from both 580 and 620 and that `libcuda.so.595.112.07` sends (`0x2080_012f` 1,664 B,
+//! `0x2080_019f` 400 B, `0x2080_3002` 13,864 B: the paramsSize immediates next to each command
+//! in libcuda, equal to the 595 `nv-kernel.o_binary` export table) (`[A]`). Their layouts are
+//! `offsetof`/`sizeof` of the open-gpu-kernel-modules `595.112.07` SDK headers compiled against
+//! the `580.178.04` ones: ECC adds units 36..41 before an unchanged tail, Skyline widens
+//! `skylineVgpcSize` from 12 to 32 bytes, NVLink appends `nvlpwIdx` to each 208-byte link record
+//! and `enabledNvlpwMask` after the 64 links (link mask size stays 1). `0x2080_0110` is 68 B in
+//! both 595 and 620, so the R620 translation already covers it.
 
 use crate::gpu::ga10x_gsp::{copy, zero};
 use crate::le::idx::{self, u32 as rd32};
@@ -51,12 +61,20 @@ pub const SIZE_620_GPU_ECC_STATUS: usize = 1_824;
 const ECC_UNITS_BYTES_580: usize = 1_440;
 const ECC_UNITS_BYTES_620: usize = 1_800;
 const ECC_TAIL_BYTES: usize = 24;
+pub const SIZE_595_GPU_ECC_STATUS: usize = 1_664;
+/// 41 units * 40 bytes in 595 (`NV2080_CTRL_GPU_ECC_UNIT_COUNT` 0x29).
+const ECC_UNITS_BYTES_595: usize = 1_640;
 
 pub const SIZE_580_SKYLINE_INFO: usize = 220;
 pub const SIZE_620_SKYLINE_INFO: usize = 688;
 const SKYLINE_COUNT: usize = 9;
 const SKYLINE_ENTRY_580: usize = 24;
 const SKYLINE_ENTRY_620: usize = 76;
+pub const SIZE_595_SKYLINE_INFO: usize = 400;
+/// `skylineVgpcSize[32]` + 12 bytes (`NV2080_CTRL_GPU_SKYLINE_INFO_MAX_NON_SINGLETON_VGPCS` 32).
+const SKYLINE_ENTRY_595: usize = 44;
+/// `singletonVgpcMask`, `maxInstances`, `computeSizeFlag` close every skyline entry.
+const SKYLINE_ENTRY_TAIL: usize = 12;
 
 pub const SIZE_580_GLOBAL_SM_ORDER: usize = 9_240;
 pub const SIZE_620_GLOBAL_SM_ORDER: usize = 10_264;
@@ -110,6 +128,9 @@ const NVLINK_LINK_INFO_580: usize = 208;
 const NVLINK_LINK_INFO_620: usize = 216;
 const NVLINK_LINKS_OFFSET_580: usize = 32;
 const NVLINK_LINKS_OFFSET_620: usize = 40;
+pub const SIZE_595_NVLINK_STATUS: usize = 13_864;
+/// The 580 record plus a trailing `nvlpwIdx`; links still start at +32 (mask size 1).
+const NVLINK_LINK_INFO_595: usize = 216;
 
 pub const SIZE_580_BINAPI_108: usize = 992;
 pub const SIZE_620_BINAPI_108: usize = 1_376;
@@ -238,10 +259,16 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
         (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2) => Some(SIZE_580_GPU_GET_INFO_V2),
         (CMD_GPU_GET_NAME_STRING, SIZE_620_GPU_GET_NAME) => Some(SIZE_580_GPU_GET_NAME),
-        (CMD_GPU_QUERY_ECC_STATUS, SIZE_620_GPU_ECC_STATUS) => Some(SIZE_580_GPU_ECC_STATUS),
-        (CMD_GPU_GET_SKYLINE_INFO, SIZE_620_SKYLINE_INFO) => Some(SIZE_580_SKYLINE_INFO),
+        (CMD_GPU_QUERY_ECC_STATUS, SIZE_620_GPU_ECC_STATUS | SIZE_595_GPU_ECC_STATUS) => {
+            Some(SIZE_580_GPU_ECC_STATUS)
+        }
+        (CMD_GPU_GET_SKYLINE_INFO, SIZE_620_SKYLINE_INFO | SIZE_595_SKYLINE_INFO) => {
+            Some(SIZE_580_SKYLINE_INFO)
+        }
         (CMD_GR_GET_GLOBAL_SM_ORDER, SIZE_620_GLOBAL_SM_ORDER) => Some(SIZE_580_GLOBAL_SM_ORDER),
-        (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS) => Some(SIZE_580_NVLINK_STATUS),
+        (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS | SIZE_595_NVLINK_STATUS) => {
+            Some(SIZE_580_NVLINK_STATUS)
+        }
         (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO) => Some(SIZE_580_FAN_COOLER_INFO),
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
@@ -256,6 +283,24 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
 }
 
 use crate::le::idx::put_u32_opaque as wr32;
+
+/// Bytes of the ECC unit array for a 620 or 595 `0x2080_012f` buffer of `len` bytes.
+const fn ecc_units_bytes(len: usize) -> Option<usize> {
+    match len {
+        SIZE_620_GPU_ECC_STATUS => Some(ECC_UNITS_BYTES_620),
+        SIZE_595_GPU_ECC_STATUS => Some(ECC_UNITS_BYTES_595),
+        _ => None,
+    }
+}
+
+/// Skyline entry size for a 620 or 595 `0x2080_019f` buffer of `len` bytes.
+const fn skyline_entry(len: usize) -> Option<usize> {
+    match len {
+        SIZE_620_SKYLINE_INFO => Some(SKYLINE_ENTRY_620),
+        SIZE_595_SKYLINE_INFO => Some(SKYLINE_ENTRY_595),
+        _ => None,
+    }
+}
 
 #[inline(never)]
 fn all_zero(buf: &[u8]) -> bool {
@@ -291,20 +336,20 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // ASCII; keep `gpuNameStringFlags = 0` (`ASCII`) in the 580 request.
             Ok(())
         }
-        CMD_GPU_QUERY_ECC_STATUS
-            if r620_in.len() == SIZE_620_GPU_ECC_STATUS
-                && v580_out.len() == SIZE_580_GPU_ECC_STATUS =>
-        {
+        CMD_GPU_QUERY_ECC_STATUS if v580_out.len() == SIZE_580_GPU_ECC_STATUS => {
+            let Some(units) = ecc_units_bytes(r620_in.len()) else {
+                return Err(status::INVALID_ARGUMENT.0);
+            };
             // Preserve tail fields (`bFatalPoisonError`, `uncorrectableError`, `flags`,
-            // `grRouteInfo`: 24 bytes at +1800 in 620 -> +1440 in 580).
+            // `grRouteInfo`: 24 bytes at +1800 in 620 / +1640 in 595 -> +1440 in 580).
             copy(
                 &mut v580_out[ECC_UNITS_BYTES_580..ECC_UNITS_BYTES_580 + ECC_TAIL_BYTES],
-                &r620_in[ECC_UNITS_BYTES_620..ECC_UNITS_BYTES_620 + ECC_TAIL_BYTES],
+                &r620_in[units..units + ECC_TAIL_BYTES],
             );
             Ok(())
         }
         CMD_GPU_GET_SKYLINE_INFO
-            if r620_in.len() == SIZE_620_SKYLINE_INFO
+            if skyline_entry(r620_in.len()).is_some()
                 && v580_out.len() == SIZE_580_SKYLINE_INFO =>
         {
             // Output-only control.
@@ -329,6 +374,14 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         {
             // Input field `bSublinkStateInst` is at +32 in 620, +24 in 580.
             v580_out[24] = core::hint::black_box(r620_in[32]);
+            Ok(())
+        }
+        CMD_NVLINK_GET_STATUS
+            if r620_in.len() == SIZE_595_NVLINK_STATUS
+                && v580_out.len() == SIZE_580_NVLINK_STATUS =>
+        {
+            // `bSublinkStateInst` is at +24 in both.
+            v580_out[24] = core::hint::black_box(r620_in[24]);
             Ok(())
         }
         CMD_FAN_COOLER_GET_INFO
@@ -393,39 +446,44 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[4..SIZE_620_GPU_GET_NAME], &v580_in[4..68]);
             Ok(())
         }
-        CMD_GPU_QUERY_ECC_STATUS
-            if v580_in.len() == SIZE_580_GPU_ECC_STATUS
-                && r620_out.len() == SIZE_620_GPU_ECC_STATUS =>
-        {
+        CMD_GPU_QUERY_ECC_STATUS if v580_in.len() == SIZE_580_GPU_ECC_STATUS => {
+            let Some(units) = ecc_units_bytes(r620_out.len()) else {
+                return Err(status::INVALID_ARGUMENT.0);
+            };
             zero(r620_out);
-            // Copy 36 ECC unit entries (units 36..45 stay zeroed), then the 24-byte tail.
+            // Copy 36 ECC unit entries (the newer units stay zeroed), then the 24-byte tail.
             copy(
                 &mut r620_out[..ECC_UNITS_BYTES_580],
                 &v580_in[..ECC_UNITS_BYTES_580],
             );
             copy(
-                &mut r620_out[ECC_UNITS_BYTES_620..ECC_UNITS_BYTES_620 + ECC_TAIL_BYTES],
+                &mut r620_out[units..units + ECC_TAIL_BYTES],
                 &v580_in[ECC_UNITS_BYTES_580..ECC_UNITS_BYTES_580 + ECC_TAIL_BYTES],
             );
             Ok(())
         }
-        CMD_GPU_GET_SKYLINE_INFO
-            if v580_in.len() == SIZE_580_SKYLINE_INFO
-                && r620_out.len() == SIZE_620_SKYLINE_INFO =>
-        {
+        CMD_GPU_GET_SKYLINE_INFO if v580_in.len() == SIZE_580_SKYLINE_INFO => {
+            let Some(entry) = skyline_entry(r620_out.len()) else {
+                return Err(status::INVALID_ARGUMENT.0);
+            };
+            let vgpcs = entry - SKYLINE_ENTRY_TAIL;
             zero(r620_out);
             let mut i = 0usize;
             while i < SKYLINE_COUNT {
                 let s = i * SKYLINE_ENTRY_580;
-                let d = i * SKYLINE_ENTRY_620;
-                // skylineVgpcSize[0..12] (indices 12..64 remain 0).
+                let d = i * entry;
+                // skylineVgpcSize[0..12] (the wider entries' indices 12.. remain 0).
                 copy(&mut r620_out[d..d + 12], &v580_in[s..s + 12]);
                 // singletonVgpcMask, maxInstances, computeSizeFlag (12 bytes).
-                copy(&mut r620_out[d + 64..d + 76], &v580_in[s + 12..s + 24]);
+                copy(
+                    &mut r620_out[d + vgpcs..d + entry],
+                    &v580_in[s + 12..s + 24],
+                );
                 i += 1;
             }
-            // validEntries at +216 in 580 -> +684 in 620.
-            copy(&mut r620_out[684..688], &v580_in[216..220]);
+            // validEntries at +216 in 580 -> +684 in 620 / +396 in 595.
+            let valid = SKYLINE_COUNT * entry;
+            copy(&mut r620_out[valid..valid + 4], &v580_in[216..220]);
             Ok(())
         }
         CMD_GR_GET_GLOBAL_SM_ORDER
@@ -486,6 +544,31 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 i += 1;
             }
             // Trailing enabledNvlpwMask (+27688) and bNvleModeReady (+27696) stay 0.
+            Ok(())
+        }
+        CMD_NVLINK_GET_STATUS
+            if v580_in.len() == SIZE_580_NVLINK_STATUS
+                && r620_out.len() == SIZE_595_NVLINK_STATUS =>
+        {
+            zero(r620_out);
+            // enabledLinkMask, enabledLinks (mask size 1 in both), bSublinkStateInst,
+            // bNvleModeEnabled: +0..+32 unchanged.
+            copy(
+                &mut r620_out[..NVLINK_LINKS_OFFSET_580],
+                &v580_in[..NVLINK_LINKS_OFFSET_580],
+            );
+            // 64 link records; each 595 record's trailing nvlpwIdx (+208) stays 0.
+            let mut i = 0usize;
+            while i < NVLINK_MAX_580 {
+                let s = NVLINK_LINKS_OFFSET_580 + i * NVLINK_LINK_INFO_580;
+                let d = NVLINK_LINKS_OFFSET_580 + i * NVLINK_LINK_INFO_595;
+                copy(
+                    &mut r620_out[d..d + NVLINK_LINK_INFO_580],
+                    &v580_in[s..s + NVLINK_LINK_INFO_580],
+                );
+                i += 1;
+            }
+            // Trailing enabledNvlpwMask (+13856) stays 0.
             Ok(())
         }
         CMD_FAN_COOLER_GET_INFO
@@ -977,6 +1060,13 @@ mod tests {
         );
         assert_eq!(target_580_size(CMD_PMGR_PWR_MONITOR_GET_INFO, 11_680), None);
         assert!(!is_unsupported_r620_control_on_580(0x2080_a612, 54_352));
+        // R595 sizes (595.112.07 SDK headers, libcuda paramsSize immediates).
+        assert_eq!(
+            target_580_size(CMD_GPU_QUERY_ECC_STATUS, 1_664),
+            Some(1_464)
+        );
+        assert_eq!(target_580_size(CMD_GPU_GET_SKYLINE_INFO, 400), Some(220));
+        assert_eq!(target_580_size(CMD_NVLINK_GET_STATUS, 13_864), Some(13_344));
         assert!(!is_unsupported_r620_control_on_580(0x2080_a612, 11_680));
         assert!(!is_unsupported_r620_control_on_580(0x2080_0102, 54_352));
     }
@@ -1042,6 +1132,82 @@ mod tests {
         assert_eq!(r620[ECC_UNITS_BYTES_620 + 1], 2);
         assert_eq!(idx::u32(&r620, ECC_UNITS_BYTES_620 + 4), 1);
         assert_eq!(idx::u32(&r620, ECC_UNITS_BYTES_620 + 8), 0x1234_5678);
+    }
+
+    #[test]
+    fn r595_ecc_status_expands_36_to_41_units_and_preserves_tail() {
+        let mut r595 = vec![0u8; SIZE_595_GPU_ECC_STATUS];
+        wr32(&mut r595, ECC_UNITS_BYTES_595 + 4, 1); // flags
+        wr32(&mut r595, ECC_UNITS_BYTES_595 + 8, 0x1234_5678); // grRouteInfo
+        let mut v580 = vec![0u8; SIZE_580_GPU_ECC_STATUS];
+        encode_single_req(CMD_GPU_QUERY_ECC_STATUS, &r595, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, ECC_UNITS_BYTES_580 + 4), 1);
+        assert_eq!(rd32(&v580, ECC_UNITS_BYTES_580 + 8), 0x1234_5678);
+
+        wr32(&mut v580, 35 * 40, 0x0001_0001);
+        v580[ECC_UNITS_BYTES_580 + 1] = 2; // uncorrectableError
+        r595.fill(0xee);
+        decode_single_reply(CMD_GPU_QUERY_ECC_STATUS, &v580, &mut r595).unwrap();
+        assert_eq!(rd32(&r595, 35 * 40), 0x0001_0001);
+        assert!(r595[ECC_UNITS_BYTES_580..ECC_UNITS_BYTES_595]
+            .iter()
+            .all(|&b| b == 0));
+        assert_eq!(r595[ECC_UNITS_BYTES_595 + 1], 2);
+        assert_eq!(rd32(&r595, ECC_UNITS_BYTES_595 + 8), 0x1234_5678);
+        // a size of neither generation is refused
+        assert!(decode_single_reply(CMD_GPU_QUERY_ECC_STATUS, &v580, &mut r595[..1_600]).is_err());
+    }
+
+    #[test]
+    fn r595_skyline_info_widens_vgpc_sizes_to_32() {
+        let mut r595 = vec![0xee_u8; SIZE_595_SKYLINE_INFO];
+        let mut v580 = vec![0u8; SIZE_580_SKYLINE_INFO];
+        encode_single_req(CMD_GPU_GET_SKYLINE_INFO, &r595, &mut v580).unwrap();
+        for j in 0..12 {
+            v580[8 * 24 + j] = (0x80 + j) as u8;
+        }
+        wr32(&mut v580, 8 * 24 + 12, 0x5555_6666);
+        wr32(&mut v580, 8 * 24 + 20, 0x7777_8888);
+        wr32(&mut v580, 216, 9);
+        decode_single_reply(CMD_GPU_GET_SKYLINE_INFO, &v580, &mut r595).unwrap();
+        assert_eq!(r595[8 * 44], 0x80);
+        assert_eq!(r595[8 * 44 + 11], 0x8b);
+        assert!(r595[8 * 44 + 12..8 * 44 + 32].iter().all(|&b| b == 0));
+        assert_eq!(rd32(&r595, 8 * 44 + 32), 0x5555_6666); // singletonVgpcMask
+        assert_eq!(rd32(&r595, 8 * 44 + 40), 0x7777_8888); // computeSizeFlag
+        assert_eq!(rd32(&r595, 396), 9); // validEntries
+    }
+
+    #[test]
+    fn r595_nvlink_status_appends_nvlpw_idx_per_link() {
+        let mut r595 = vec![0u8; SIZE_595_NVLINK_STATUS];
+        r595[24] = 1; // bSublinkStateInst
+        let mut v580 = vec![0u8; SIZE_580_NVLINK_STATUS];
+        encode_single_req(CMD_NVLINK_GET_STATUS, &r595, &mut v580).unwrap();
+        assert_eq!(v580[24], 1);
+
+        wr32(&mut v580, 0, 0x0f);
+        v580[8] = 1; // lenMasks
+        wr32(&mut v580, 16, 0x0f);
+        v580[25] = 1; // bNvleModeEnabled
+        let last = NVLINK_LINKS_OFFSET_580 + 63 * NVLINK_LINK_INFO_580;
+        wr32(
+            &mut v580,
+            NVLINK_LINKS_OFFSET_580 + NVLINK_LINK_INFO_580,
+            0x2290,
+        );
+        wr32(&mut v580, last + 204, 0x3344_5566); // last word of link 63
+        r595.fill(0xee);
+        decode_single_reply(CMD_NVLINK_GET_STATUS, &v580, &mut r595).unwrap();
+        assert_eq!(rd32(&r595, 0), 0x0f);
+        assert_eq!(r595[8], 1); // 595 MAX_MASK_SIZE is still 1
+        assert_eq!(rd32(&r595, 16), 0x0f);
+        assert_eq!(r595[24], 1);
+        assert_eq!(r595[25], 1);
+        assert_eq!(rd32(&r595, 32 + 216), 0x2290);
+        assert_eq!(rd32(&r595, 32 + 216 + 208), 0); // link 1 nvlpwIdx
+        assert_eq!(rd32(&r595, 32 + 63 * 216 + 204), 0x3344_5566);
+        assert!(r595[13_856..].iter().all(|&b| b == 0)); // enabledNvlpwMask
     }
 
     #[test]

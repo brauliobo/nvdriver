@@ -9,9 +9,10 @@
  * plus live GPU clock, utilization, and P-state sysfs attributes:
  *   - gpc_clock_mhz, mem_clock_mhz, gpu_util_pct, mem_util_pct, pstate
  *
- * On GA10x+ GSP-RM GPUs, reading any sensor transparently refreshes telemetry from
- * GSP-RM (rate-limited by `hwmon_poll_ms`, default 500 ms, 0 = passive NVML mirror only),
- * making /sys/class/hwmon standalone without requiring an NVML daemon.
+ * On GA10x+ GSP-RM GPUs (or devices registered with a custom poll callback via
+ * nv_rs_hwmon_register_dev_poll), reading any sensor transparently refreshes
+ * telemetry (rate-limited by `hwmon_poll_ms`, default 500 ms, 0 = passive NVML
+ * mirror only), making /sys/class/hwmon standalone without requiring a daemon.
  */
 #include <linux/atomic.h>
 #include <linux/build_bug.h>
@@ -91,6 +92,8 @@ struct nv_rs_hwmon_slot {
     u32 gpu_id;
     struct device *dev;
     struct device *hwmon_dev;
+    nv_rs_hwmon_poll_fn poll_fn;
+    void *poll_cookie;
     /* Live temp1 channel label (see nv_rs_hwmon_label): static string
      * literal, never freed. */
     const char *label;
@@ -216,6 +219,8 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     unsigned long flags;
     struct nv_rs_hwmon_sample sample;
     u64 seq_before[NV_RS_HWMON_LIVE_COUNT];
+    nv_rs_hwmon_poll_fn poll_fn;
+    void *poll_cookie;
     u32 gpu_id;
     int rc;
     int i;
@@ -244,19 +249,24 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     }
 
     gpu_id = READ_ONCE(slot->gpu_id);
+    poll_fn = slot->poll_fn;
+    poll_cookie = slot->poll_cookie;
     memset(&sample, 0, sizeof(sample));
-    /* Lock order: poll_lock -> rmapi_node_lock -> sample_lock. */
-    nv_rs_rmapi_node_lock();
-    if (READ_ONCE(slot->removing)) {
-        nv_rs_rmapi_node_unlock();
-        mutex_unlock(&slot->poll_lock);
-        return;
+    if (!poll_fn) {
+        /* Lock order: poll_lock -> rmapi_node_lock -> sample_lock. */
+        nv_rs_rmapi_node_lock();
+        if (READ_ONCE(slot->removing)) {
+            nv_rs_rmapi_node_unlock();
+            mutex_unlock(&slot->poll_lock);
+            return;
+        }
     }
     spin_lock_irqsave(&slot->sample_lock, flags);
     for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
         seq_before[i] = slot->pub_seq[i];
     spin_unlock_irqrestore(&slot->sample_lock, flags);
-    rc = nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
+    rc = poll_fn ? poll_fn(poll_cookie, &sample)
+                 : nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
     if (READ_ONCE(slot->removing)) {
         if (rc != 0 && rc != -ENODEV) {
             spin_lock_irqsave(&slot->sample_lock, flags);
@@ -264,20 +274,21 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
                 atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
             spin_unlock_irqrestore(&slot->sample_lock, flags);
         }
-        nv_rs_rmapi_node_unlock();
+        if (!poll_fn)
+            nv_rs_rmapi_node_unlock();
         mutex_unlock(&slot->poll_lock);
         return;
     }
     if (rc == -ENODEV) {
-        /* No active acquisition attempt was possible: no GA10x/GSP
-         * owner exists, either because this GPU is mirror-only (e.g.
-         * GP100) or because the runtime has not started yet. This is
-         * not an acquired-channel error: recent mirror publications
-         * are retained and expire by their own per-channel age
-         * bound. The provider is retried on the next window and is
-         * never latched, so a runtime that appears later acquires
-         * normally. */
-        nv_rs_rmapi_node_unlock();
+        /* No active acquisition attempt was possible: no provider/owner
+         * exists (e.g. mirror-only GPU, stopped clock, or runtime not
+         * started yet). This is not an acquired-channel error: recent
+         * mirror publications are retained and expire by their own
+         * per-channel age bound. The provider is retried on the next
+         * window and is never latched, so a runtime that appears later
+         * acquires normally. */
+        if (!poll_fn)
+            nv_rs_rmapi_node_unlock();
         WRITE_ONCE(slot->last_poll_jiffies, jiffies);
         WRITE_ONCE(slot->attempted, true);
         mutex_unlock(&slot->poll_lock);
@@ -323,7 +334,8 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         nv_rs_hwmon_apply_sample(slot, &s);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
-    nv_rs_rmapi_node_unlock();
+    if (!poll_fn)
+        nv_rs_rmapi_node_unlock();
 
     /* Rate-limit the next attempt regardless of the outcome. */
     WRITE_ONCE(slot->last_poll_jiffies, jiffies);
@@ -619,7 +631,8 @@ static struct attribute *nv_rs_hwmon_extra_attrs[] = {
 };
 ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);
 
-int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
+                                  nv_rs_hwmon_poll_fn poll_fn, void *cookie)
 {
     int i;
     struct nv_rs_hwmon_slot *slot = NULL;
@@ -648,6 +661,8 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
     slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;
     slot->dev = dev;
+    slot->poll_fn = poll_fn;
+    slot->poll_cookie = cookie;
     slot->label = nv_rs_hwmon_label(dev);
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
@@ -678,6 +693,8 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
         slot->in_use = false;
         slot->dev = NULL;
         slot->gpu_id = 0;
+        slot->poll_fn = NULL;
+        slot->poll_cookie = NULL;
         mutex_unlock(&nv_rs_hwmon_lock);
         return err;
     }
@@ -687,6 +704,11 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
     WRITE_ONCE(slot->in_use, true);
     mutex_unlock(&nv_rs_hwmon_lock);
     return 0;
+}
+
+int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+{
+    return nv_rs_hwmon_register_dev_poll(dev, gpu_id, NULL, NULL);
 }
 
 void nv_rs_hwmon_unregister_dev(struct device *dev)
@@ -709,6 +731,12 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
+            /* Drain any in-flight poll_fn() before clearing callback state and
+             * releasing the slot so teardown can safely free the cookie. */
+            mutex_lock(&slot->poll_lock);
+            slot->poll_fn = NULL;
+            slot->poll_cookie = NULL;
+            mutex_unlock(&slot->poll_lock);
             mutex_lock(&nv_rs_hwmon_lock);
             WRITE_ONCE(slot->gpu_id, 0);
             WRITE_ONCE(slot->in_use, false);
@@ -853,11 +881,19 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
  * No in-kernel hwmon class. Registration is a no-op success so probe continues;
  * all telemetry sinks discard their input. NVML/nvidia-smi paths are unaffected.
  */
-int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
+                                  nv_rs_hwmon_poll_fn poll_fn, void *cookie)
 {
     (void)dev;
     (void)gpu_id;
+    (void)poll_fn;
+    (void)cookie;
     return 0;
+}
+
+int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+{
+    return nv_rs_hwmon_register_dev_poll(dev, gpu_id, NULL, NULL);
 }
 
 void nv_rs_hwmon_unregister_dev(struct device *dev)
