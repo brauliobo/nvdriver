@@ -158,6 +158,48 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_inforom_object_input_selector(self) -> None:
+        for pin, expected in (
+            ("4543430000", "454343"),
+            ("454343ffff", "454343"),
+            ("454343", None),
+            ("bad hex", None),
+            (None, None),
+        ):
+            with self.subTest(pin=pin):
+                record = _make_rm_control_record("/dev/nvidiactl", 0x2080014b, 5, 0)
+                record["pin"] = pin
+                self.assertEqual(replay_diff.step_of(record).get("inforom_object"), expected)
+
+    def test_inforom_alignment_distinguishes_objects_and_preserves_legacy_labels(self) -> None:
+        def query(tag, status):
+            record = _make_rm_control_record("/dev/nvidiactl", 0x2080014b, 5, status)
+            record["pin"] = (tag + bytes(2)).hex()
+            return replay_diff.step_of(record)
+
+        obd, pwr, ecc = query(b"OBD", 0), query(b"PWR", 0x57), query(b"ECC", 0)
+        gold = [obd, pwr]
+        issues, metrics = replay_diff.analyze_workload("smi", gold, [obd, ecc, pwr])
+        self.assertEqual(issues, [
+            "smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0",
+        ])
+        self.assertEqual(metrics["status_matches"], 2)
+        changed = dict(pwr, status=0)
+        issues, _ = replay_diff.analyze_workload("smi", gold, [obd, changed])
+        self.assertEqual(issues, [
+            "smi: control cmd=0x2080014b inforom_object=505752: stock status=87 size=5 ours status=0 size=5",
+        ])
+        legacy = [{k: v for k, v in step.items() if k != "inforom_object"} for step in gold]
+        for left, right in ((legacy, gold), (gold, legacy)):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(replay_diff.analyze_workload("smi", left, right)[0], [])
+        # A partial trace must retain the legacy label rather than split a query
+        # whose selector was not recorded.
+        issues, _ = replay_diff.analyze_workload("smi", gold, [legacy[0], changed])
+        self.assertEqual(issues, [
+            "smi: control cmd=0x2080014b: stock status=87 size=5 ours status=0 size=5",
+        ])
+
     def test_shim_compiles_cleanly_and_preserves_errno_on_non_nvidia_fd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

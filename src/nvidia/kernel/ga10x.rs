@@ -2877,7 +2877,8 @@ fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) {
     }
     let g = unsafe { &mut *slot.gpu.load(Ordering::Relaxed) };
     let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
-    unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
+    let mobile = g.mem.info.is_mobile;
+    unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
     unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
     g.apply_boot_clock_offsets_locked();
     g.poll_telemetry_locked(true);

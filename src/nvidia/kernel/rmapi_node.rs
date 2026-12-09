@@ -167,7 +167,13 @@ static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option<[u8; 16]>) {
+pub(crate) unsafe fn ga10x_facts(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    uuid: Option<[u8; 16]>,
+    mobile: bool,
+) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -175,10 +181,12 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
         }
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            facts.mobile = mobile;
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
         }
+        (*node_ptr).gpus.set_mobile(gpu_id, mobile);
     }
 }
 

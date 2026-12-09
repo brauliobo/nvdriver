@@ -211,6 +211,7 @@ impl GpuTable {
             };
             let flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
+                mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
             gpu.attached = Some(AttachedGpu {
@@ -235,6 +236,16 @@ impl GpuTable {
             if let Some(attached) = gpu.attached.as_mut() {
                 if attached.gpu_id == gpu_id {
                     attached.flags.in_use = in_use;
+                }
+            }
+        }
+    }
+    /// `PDB_PROP_GPU_IS_MOBILE` arrived with the GSP-RM static config: the MOBILE bit of an already attached GPU.
+    pub fn set_mobile(&mut self, gpu_id: u32, mobile: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.mobile = mobile;
                 }
             }
         }
@@ -451,7 +462,17 @@ impl SystemView for GpuTable {
         found
     }
     fn imex_channel_count(&self) -> u32 {
-        self.imex_channels
+        // The serving path never assigns `imex_channels` (it stays at the
+        // hardwired 0 from `GpuTable::new`), which made the 580-path
+        // GET_FEATURES reply report IMEX unavailable. Source the count from
+        // the active profile's `NVreg_ImexChannelCount` default instead --
+        // the same source `imex_channel_count_gmc()` reads on the Gmc path.
+        // A nonzero stored value (test fixtures) still wins.
+        if self.imex_channels != 0 {
+            self.imex_channels
+        } else {
+            crate::profile::current().defaults.imex_channel_count
+        }
     }
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)

@@ -170,6 +170,22 @@ pub mod chip {
             }
         }
 
+        /// NUL-terminated `dev_err` text when this chip's pre-GSP pack is not loaded.
+        /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
+        pub const fn missing_firmware_log(self) -> &'static [u8] {
+            match self {
+                Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp100 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with tools/extract_gv100_firmware.py --family gp100, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp10x.fw failed; extract with tools/extract_gv100_firmware.py --family gp10x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
@@ -2689,5 +2705,50 @@ mod tests {
             panic!("the fourth op is the poll");
         };
         assert_ne!(idle & mask, expect);
+    }
+
+    #[test]
+    fn missing_pre_gsp_firmware_log_names_file_and_extractor() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let cases: [(chip::ChipId, &[u8], &[u8]); 3] = [
+            (
+                chip::ChipId::Gp107,
+                b"nvidia-rs/580.178.04/gp10x.fw",
+                b"tools/extract_gv100_firmware.py --family gp10x",
+            ),
+            (
+                chip::ChipId::Gp100,
+                b"nvidia-rs/580.178.04/gp100.fw",
+                b"tools/extract_gv100_firmware.py --family gp100",
+            ),
+            (
+                chip::ChipId::Gm204,
+                b"nvidia-rs/580.178.04/gm20x.fw",
+                b"tools/extract_gv100_firmware.py --family gm20x",
+            ),
+        ];
+        for (id, path, hint) in cases {
+            let msg = id.missing_firmware_log();
+            assert_eq!(
+                msg.last().copied(),
+                Some(0),
+                "{id:?} log is not NUL-terminated"
+            );
+            assert!(has(msg, path), "{id:?} log does not name {path:?}: {msg:?}");
+            assert!(
+                has(msg, hint),
+                "{id:?} log does not name the extractor: {msg:?}"
+            );
+        }
+        assert_eq!(
+            chip::ChipId::Gp102.missing_firmware_log(),
+            chip::ChipId::Gp107.missing_firmware_log()
+        );
+        assert_eq!(
+            chip::ChipId::Gm107.missing_firmware_log(),
+            chip::ChipId::Gm204.missing_firmware_log()
+        );
     }
 }

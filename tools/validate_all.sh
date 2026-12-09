@@ -56,10 +56,12 @@ step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvi
 step ga10x_firmware_request_unit python3 -m unittest tools/test_ga10x_firmware_request.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
+step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
+step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py

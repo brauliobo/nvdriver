@@ -1780,14 +1780,12 @@ impl Ga10xGsp {
         if self.gmc {
             return self.gsprm_load_gmc();
         }
-        const ENOENT: i32 = -2;
         let auto = {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::is_auto_driver_version()
         };
-        let mut active_release = self.release;
-        let mut fallback = if auto {
-            let next = match active_release {
+        let fallback = if auto {
+            let next = match self.release {
                 GspFwRelease::V580_178_04 => Some(GspFwRelease::V580_196_07),
                 GspFwRelease::V580_196_07 => Some(GspFwRelease::V580_178_04),
                 _ => None,
@@ -1797,10 +1795,14 @@ impl Ga10xGsp {
         } else {
             None
         };
-        let (data, size, handle) = loop {
-            let Some(name) =
-                gsp_image::firmware_filename_cstr_for_release(self.fw_family, active_release)
-            else {
+        let (active_release, fw) = match gsp_image::probe_firmware(
+            self.fw_family,
+            core::iter::once(self.release).chain(fallback),
+            gsp_image::FirmwareRetryPolicy::MissingOnly,
+            |name| unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) },
+        ) {
+            Ok(result) => result,
+            Err(gsp_image::FirmwareProbeError::NoImage) => {
                 self.error(
                     b"gsp firmware: no image of this release for the family\0",
                     0,
@@ -1809,22 +1811,14 @@ impl Ga10xGsp {
                     0,
                 );
                 return Err(EOPNOTSUPP);
-            };
-            let failure = match unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) }
-            {
-                Ok(fw) => break (fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()),
-                Err(failure) => failure,
-            };
-            if failure == crate::firmware_pack::RequestError::Loader(ENOENT) {
-                if let Some(next) = fallback.take() {
-                    active_release = next;
-                    continue;
-                }
             }
-            let err = failure.errno();
-            self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
-            return Err(err);
+            Err(gsp_image::FirmwareProbeError::Request(failure)) => {
+                let err = failure.errno();
+                self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
+                return Err(err);
+            }
         };
+        let (data, size, handle) = (fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr());
         if active_release != self.release {
             if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x {
                 if let Err(e) = self.booter_rebuild_for_release(active_release) {
