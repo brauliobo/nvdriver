@@ -4200,6 +4200,44 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
+    use crate::kernel_vec::test_oom::FailAfterGuard;
+
+    const GIB: u64 = 1 << 30;
+    const PAGE: u64 = 64 << 10;
+    let mut registry = new_iface_registry();
+    let uuid = [1; 16];
+    registry.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB)).unwrap();
+    registry.set_gpu_pma_base(&uuid, 8 * GIB);
+    let (session, _) = registry.session_create().unwrap();
+    let device = registry.device_create(session, &uuid).unwrap();
+    let mut pages = std::vec![u64::MAX; (8 * GIB / PAGE) as usize];
+    {
+        let _oom = FailAfterGuard::fail_after(0);
+        assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut pages), NV_ERR_INSUFFICIENT_RESOURCES);
+        assert!(pages.iter().all(|&page| page == u64::MAX));
+    }
+    assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut pages), NvStatus::OK);
+    assert_eq!(pages[0], 8 * GIB);
+
+    let odd_pages: std::vec::Vec<_> = pages.iter().copied().skip(1).step_by(2).collect();
+    {
+        let _oom = FailAfterGuard::fail_after(0);
+        assert_eq!(registry.pma_free_pages(device, &odd_pages, PAGE), NvStatus::OK);
+        let mut page = [0];
+        assert_eq!(registry.pma_alloc_pages(device, 2 * PAGE, &mut page), NV_ERR_INSUFFICIENT_RESOURCES);
+        assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut page), NvStatus::OK);
+        assert_eq!(page[0], odd_pages[0]);
+        assert_eq!(registry.pma_free_pages(device, &pages, PAGE), NvStatus::OK);
+    }
+    let mut whole = [0];
+    assert_eq!(registry.pma_alloc_pages(device, 8 * GIB, &mut whole), NvStatus::OK);
+    assert_eq!(whole[0], 8 * GIB);
+    assert_eq!(registry.pma_free_pages(device, &whole, 8 * GIB), NvStatus::OK);
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod gsp_root_recovery_tests {
     use super::*;

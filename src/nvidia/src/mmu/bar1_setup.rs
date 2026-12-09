@@ -368,7 +368,7 @@ pub struct Space {
     pieces: Pieces,
     ranges: [Range; MAPPINGS],
     created: bool,
-    init_confirmed: bool,
+    init_confirmation: Option<Invalidate>,
     bound: bool,
     failed: bool,
     checked_invalidation_pending: bool,
@@ -376,7 +376,7 @@ pub struct Space {
     destroying: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Invalidate {
     Stock,
     Checked,
@@ -516,7 +516,7 @@ impl Space {
             },
             ranges: [NO_RANGE; MAPPINGS],
             created: false,
-            init_confirmed: false,
+            init_confirmation: None,
             bound: false,
             failed: false,
             checked_invalidation_pending: false,
@@ -846,7 +846,12 @@ impl Space {
         if self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if self.init_confirmed && self.bound && !self.destroying {
+        if self.bound
+            && !self.destroying
+            && self.init_confirmation.is_some_and(|confirmed| {
+                policy == Invalidate::Stock || confirmed == Invalidate::Checked
+            })
+        {
             return Ok(NvStatus::OK);
         }
         if self.created {
@@ -900,7 +905,7 @@ impl Space {
             }
             last = io.bind_timeout_check();
         }
-        self.init_confirmed = true;
+        self.init_confirmation = Some(policy);
         Ok(NvStatus::OK)
     }
 
@@ -1608,7 +1613,7 @@ impl Space {
         mapping: Mapping,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         self.usable()?;
-        if !self.init_confirmed || !self.bound || self.destroying {
+        if self.init_confirmation.is_none() || !self.bound || self.destroying {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let page = mapping.page.bytes();
@@ -2028,7 +2033,7 @@ impl Space {
         self.checked_teardown = false;
         self.checked_invalidation_pending = false;
         self.destroying = false;
-        self.init_confirmed = false;
+        self.init_confirmation = None;
         self.created = false;
         Ok(())
     }

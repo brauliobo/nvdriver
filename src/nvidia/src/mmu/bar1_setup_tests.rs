@@ -2133,6 +2133,34 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
 }
 
 #[test]
+fn stock_bar1_bind_does_not_satisfy_checked_initialization() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    io.mmu_control = 0x1_0000;
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert_eq!(
+        space.init_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    unbind(&mut io).unwrap();
+    space.unbound();
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    let writes = (io.bar0.len(), io.bar2.len(), io.levels.len());
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    assert_eq!((io.bar0.len(), io.bar2.len(), io.levels.len()), writes);
+}
+
+#[test]
 fn incomplete_directory_after_sparse_suffix_failure_is_not_reused_and_tears_down() {
     let plan = v100_plan();
     let (_, heap) = heap_at_post_load();
@@ -2145,10 +2173,8 @@ fn incomplete_directory_after_sparse_suffix_failure_is_not_reused_and_tears_down
     space.instance_block_zero(&mut io, &plan).unwrap();
     assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
 
-    // In `new_directory`, `Self::level` performs 1 `bar2_map` copy, then parent-pointer write
-    // performs 1 copy, then sparse-suffix initialization runs for `SLOTS - 1 - last_slot`.
-    // Fail on the first sparse-suffix copy AFTER the parent-pointer write succeeds.
-    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 2);
+    let prefix_slots = SLOTS - 2;
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 2 + prefix_slots);
     let request = Mapping {
         address: 0,
         bytes: SLOT,

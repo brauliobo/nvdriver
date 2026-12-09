@@ -78,6 +78,10 @@ const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
 const MAX_GSP_SESSIONS: usize = 8;
+#[cfg(not(nv_rs_edu_guest))]
+const ACCESS_BITS_OWNER_SLOTS: usize = u32::BITS as usize;
+#[cfg(not(nv_rs_edu_guest))]
+const ACCESS_BITS_RETRY_ATTEMPTS: usize = 1;
 const MAX_QUARANTINED_GPUS: usize = 16;
 
 /// PM/AER DMA quarantine levels shared with `kernel-open/nvidia/pci_driver.c`.
@@ -1757,7 +1761,7 @@ struct LiveGspSession {
     /// Tracked `(handle, client)` owners for GSP-RM `0xc763`/`0xc863` access-bit buffers so
     /// `access_bits_buf_dump` and `access_bits_buf_free` always use the exact allocating client.
     #[cfg(not(nv_rs_edu_guest))]
-    access_bits_owners: [(u32, u32); 32],
+    access_bits_owners: [(u32, u32); ACCESS_BITS_OWNER_SLOTS],
     #[cfg(not(nv_rs_edu_guest))]
     access_bits_pending_free: u32,
 }
@@ -1788,7 +1792,7 @@ impl LiveGspSession {
             subdevices: [(0, 0); 32],
             session_gen: 0,
             #[cfg(not(nv_rs_edu_guest))]
-            access_bits_owners: [(0, 0); 32],
+            access_bits_owners: [(0, 0); ACCESS_BITS_OWNER_SLOTS],
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_pending_free: 0,
         }
@@ -1840,17 +1844,6 @@ impl LiveGspSession {
             self.access_bits_pending_free &= !(1 << index);
         }
         status
-    }
-
-    #[cfg(not(nv_rs_edu_guest))]
-    fn retry_access_bits_frees(&mut self, mut send: impl FnMut(&mut Self, u32, u32) -> NvStatus) -> bool {
-        let mut remaining = self.access_bits_pending_free;
-        while remaining != 0 {
-            let index = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
-            self.free_access_bits_owner(index, &mut send);
-        }
-        self.access_bits_pending_free != 0
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2103,12 +2096,16 @@ fn release_boot_dma(
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
+    #[cfg(not(nv_rs_edu_guest))]
+    access_bits_retry_cursor: usize,
 }
 
 impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
+            #[cfg(not(nv_rs_edu_guest))]
+            access_bits_retry_cursor: 0,
         }
     }
 
@@ -2736,16 +2733,36 @@ fn send_access_bits_free(session: &mut LiveGspSession, client: u32, handle: u32)
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn retry_access_bits_frees(
+    sessions: &mut [LiveGspSession],
+    cursor: &mut usize,
+    mut send: impl FnMut(&mut LiveGspSession, u32, u32) -> NvStatus,
+) -> bool {
+    let slots = sessions.len() * ACCESS_BITS_OWNER_SLOTS;
+    let mut attempts = 0;
+    for slot in (*cursor..slots).chain(0..*cursor) {
+        let session = &mut sessions[slot / ACCESS_BITS_OWNER_SLOTS];
+        let owner = slot % ACCESS_BITS_OWNER_SLOTS;
+        if !session.is_active() || session.access_bits_pending_free & (1 << owner) == 0 {
+            continue;
+        }
+        session.free_access_bits_owner(owner, &mut send);
+        *cursor = (slot + 1) % slots;
+        attempts += 1;
+        if attempts == ACCESS_BITS_RETRY_ATTEMPTS {
+            break;
+        }
+    }
+    sessions.iter().any(|session| session.is_active() && session.access_bits_pending_free != 0)
+}
+
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
 pub(crate) fn retry_access_bits_buf_frees() -> bool {
     let _guard = NodeLockGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    let mut retry = false;
-    for session in pool.sessions.iter_mut().filter(|s| s.is_active()) {
-        retry |= session.retry_access_bits_frees(send_access_bits_free);
-    }
-    retry
+    retry_access_bits_frees(&mut pool.sessions, &mut pool.access_bits_retry_cursor, send_access_bits_free)
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2765,7 +2782,7 @@ pub(crate) fn access_bits_buf_free_for_session(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
-    static TEST_ACCESS_BITS_SESSION: core::cell::RefCell<Option<(LiveGspSession, TestAccessBitsSessionState)>> =
+    static TEST_ACCESS_BITS_SESSION: core::cell::RefCell<Option<(LiveGspSession, TestAccessBitsSessionState, usize)>> =
         const { core::cell::RefCell::new(None) };
 }
 
@@ -2791,17 +2808,18 @@ impl TestAccessBitsSessionState {
 pub(crate) fn set_test_access_bits_session(state: Option<TestAccessBitsSessionState>) {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|previous| {
         *previous = state.map(|state| {
-            let retained = previous.take().map(|(session, _)| session).filter(|s| {
+            let retained = previous.take().map(|(session, _, cursor)| (session, cursor)).filter(|(s, _)| {
                 s.gpu_id == state.gpu_id && s.session_gen == state.session_gen
             });
-            let session = retained.unwrap_or_else(|| {
+            let (session, cursor) = retained.unwrap_or_else(|| {
                 let mut session = LiveGspSession::empty();
+                session.active.store(1, Ordering::Relaxed);
                 session.gpu_id = state.gpu_id;
                 session.session_gen = state.session_gen;
                 session.access_bits_owners[0] = (state.handle, 1);
-                session
+                (session, 0)
             });
-            (session, state)
+            (session, state, cursor)
         });
     });
 }
@@ -2809,7 +2827,7 @@ pub(crate) fn set_test_access_bits_session(state: Option<TestAccessBitsSessionSt
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn take_test_access_bits_calls() -> std::vec::Vec<(u32, u64, u32)> {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
-        slot.as_mut().map(|(_, state)| core::mem::take(&mut state.calls)).unwrap_or_default()
+        slot.as_mut().map(|(_, state, _)| core::mem::take(&mut state.calls)).unwrap_or_default()
     })
 }
 
@@ -2821,7 +2839,7 @@ pub(crate) fn access_bits_buf_free_for_session(
     retiring: bool,
 ) -> NvStatus {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
-        let Some((session, state)) = slot.as_mut().filter(|(session, _)| session.gpu_id == gpu_id) else {
+        let Some((session, state, _)) = slot.as_mut().filter(|(session, _, _)| session.gpu_id == gpu_id) else {
             return NvStatus::OK;
         };
         session.free_access_bits(session_gen, handle, retiring, |s, c, h| state.send_free(s, c, h))
@@ -2831,8 +2849,8 @@ pub(crate) fn access_bits_buf_free_for_session(
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn retry_access_bits_buf_frees() -> bool {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
-        slot.as_mut().is_some_and(|(session, state)| {
-            session.retry_access_bits_frees(|s, c, h| state.send_free(s, c, h))
+        slot.as_mut().is_some_and(|(session, state, cursor)| {
+            retry_access_bits_frees(core::slice::from_mut(session), cursor, |s, c, h| state.send_free(s, c, h))
         })
     })
 }
@@ -4751,6 +4769,33 @@ mod tests {
         unpack_message_620, AllocRootPayload, ContinuationSplitter, NVDM_TYPE_RM_RPC,
         NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_retry_budget_rotates_across_sessions_and_keeps_failed_owners() {
+        let mut sessions = [const { LiveGspSession::empty() }; 2];
+        for (index, session) in sessions.iter_mut().enumerate() {
+            session.active.store(1, Ordering::Relaxed);
+            session.gpu_id = index as u32;
+            for owner in [0, ACCESS_BITS_OWNER_SLOTS - 1] {
+                session.access_bits_owners[owner] = (owner as u32 + 1, index as u32 + 1);
+                session.access_bits_pending_free |= 1 << owner;
+            }
+        }
+
+        let mut cursor = 0;
+        for (index, (gpu, handle)) in [(0, 1), (0, 32), (1, 1), (1, 32), (0, 1)].into_iter().enumerate() {
+            let mut calls = 0;
+            let pending = retry_access_bits_frees(&mut sessions, &mut cursor, |session, client, actual| {
+                assert_eq!((session.gpu_id, client, actual), (gpu, gpu + 1, handle));
+                calls += 1;
+                if index == 0 { nv_rs_core::rmapi::status::TIMEOUT } else { NvStatus::OK }
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(pending, index < 4);
+        }
+        assert!(sessions.iter().all(|session| session.access_bits_owners.iter().all(|&owner| owner == (0, 0))));
+    }
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
     struct MockGspHost {

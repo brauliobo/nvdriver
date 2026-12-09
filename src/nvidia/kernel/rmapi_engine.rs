@@ -374,7 +374,21 @@ struct FailedPteRestore {
     pde0: u64,
     va: u64,
     pte_addr: u64,
-    cleared: bool,
+    state: PteRecoveryState,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PteRecoveryState {
+    UnmapClear,
+    MapRollback,
+    AwaitingInvalidation,
+}
+
+impl PteRecoveryState {
+    fn eligible_for_quiesced_stop(self, previous_stop_unconfirmed: bool) -> bool {
+        self != Self::MapRollback || previous_stop_unconfirmed
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1585,7 +1599,7 @@ impl LiveEngine {
 
     fn record_failed_unmap_pte(&mut self, pdb: u64, pde0: u64, va: u64, pte_addr: u64) {
         if self.failed_pte_restores.push(FailedPteRestore {
-            pdb, pde0, va, pte_addr, cleared: false,
+            pdb, pde0, va, pte_addr, state: PteRecoveryState::UnmapClear,
         }).is_none() {
             self.failed_pte_restores_overflow = true;
         }
@@ -2587,7 +2601,7 @@ impl LiveEngine {
                     pde0: 0,
                     va: entry.va,
                     pte_addr: entry.pte_addr,
-                    cleared: false,
+                    state: PteRecoveryState::MapRollback,
                 });
             }
             if restore_val == nv_rs_core::mmu::bar2_setup::SPARSE_PTE {
@@ -3042,7 +3056,8 @@ impl LiveEngine {
 
     #[inline(never)]
     fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
-        self.failed_pte_restores.retain_unordered(|restore| !restore.cleared);
+        self.failed_pte_restores
+            .retain_unordered(|restore| restore.state != PteRecoveryState::AwaitingInvalidation);
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
         self.pending_unmap_invalidation_pdbs.clear_len();
@@ -4131,7 +4146,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn invalidate_for_quiesced_teardown(&mut self, pending_pdb: u64) -> bool {
-        let recover_ptes = self.pt_quiescence_unconfirmed;
+        let previous_stop_unconfirmed = self.pt_quiescence_unconfirmed;
         let root = self
             .unresolved_pd_migrations
             .as_slice()
@@ -4139,8 +4154,10 @@ impl LiveEngine {
             .map(|m| m.old)
             .or_else(|| self.external_pd_roots.as_slice().first().map(|r| r.root))
             .or_else(|| {
-                let first = self.failed_pte_restores.as_slice().first()?;
-                recover_ptes.then(|| self.tlb_root(first.pdb))
+                self.failed_pte_restores
+                    .iter()
+                    .find(|r| r.state.eligible_for_quiesced_stop(previous_stop_unconfirmed))
+                    .map(|r| self.tlb_root(r.pdb))
             })
             .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: true });
         for index in 0..self.unresolved_pd_migrations.len() {
@@ -4149,26 +4166,26 @@ impl LiveEngine {
                 return false;
             }
         }
-        if recover_ptes {
-            for index in 0..self.failed_pte_restores.len() {
-                let restore = self.failed_pte_restores.as_slice()[index];
-                if restore.cleared {
-                    continue;
+        for index in 0..self.failed_pte_restores.len() {
+            let restore = self.failed_pte_restores.as_slice()[index];
+            if !restore.state.eligible_for_quiesced_stop(previous_stop_unconfirmed)
+                || restore.state == PteRecoveryState::AwaitingInvalidation
+            {
+                continue;
+            }
+            let addr = if restore.pte_addr != 0 {
+                restore.pte_addr
+            } else {
+                match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
+                    Ok((0, _, _)) => 0,
+                    Ok((table, first, _)) => table + first * 8,
+                    Err(_) => continue,
                 }
-                let addr = if restore.pte_addr != 0 {
-                    restore.pte_addr
-                } else {
-                    match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
-                        Ok((0, _, _)) => 0,
-                        Ok((table, first, _)) => table + first * 8,
-                        Err(_) => continue,
-                    }
-                };
-                if addr == 0 || self.pramin_write64_checked(addr, 0).is_ok() {
-                    let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
-                    slot.pte_addr = addr;
-                    slot.cleared = true;
-                }
+            };
+            if addr == 0 || self.pramin_write64_checked(addr, 0).is_ok() {
+                let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
+                slot.pte_addr = addr;
+                slot.state = PteRecoveryState::AwaitingInvalidation;
             }
         }
         if root.phys != 0 {
@@ -11111,7 +11128,7 @@ mod tests {
         assert_eq!(eng.failed_pte_restores.cap(), 0);
 
         let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
-        let restore = FailedPteRestore { pdb, pde0: 0, va, pte_addr: pte, cleared: false };
+        let restore = FailedPteRestore { pdb, pde0: 0, va, pte_addr: pte, state: PteRecoveryState::MapRollback };
         assert!(eng.failed_pte_restores.push(restore).is_some());
         let restore_capacity = eng.failed_pte_restores.cap();
         assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0), status::OK);
@@ -11449,7 +11466,7 @@ mod tests {
                 pde0: 0,
                 va: PAGE,
                 pte_addr: pte_table + 8,
-                cleared: false,
+                state: PteRecoveryState::MapRollback,
             })
             .is_some());
         let failed_restores = eng.failed_pte_restores.as_slice().to_vec();
@@ -13619,7 +13636,11 @@ mod tests {
             assert_eq!(engine.pramin_write64_checked(leaf_b, 0), Ok(()));
             for offset in [0, 8] {
                 assert!(engine.failed_pte_restores.push(FailedPteRestore {
-                    pdb: pdb_a, pde0: 0, va: va + offset / 8 * 0x1000, pte_addr: pte_a + offset, cleared: false,
+                    pdb: pdb_a,
+                    pde0: 0,
+                    va: va + offset / 8 * 0x1000,
+                    pte_addr: pte_a + offset,
+                    state: PteRecoveryState::MapRollback,
                 }).is_some());
             }
             engine.record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
@@ -13654,6 +13675,15 @@ mod tests {
 
     #[test]
     fn uvm_unmap_range_records_all_uncleared_ptes_across_failure_until_cleared() {
+        check_quiesced_pte_recovery(true);
+    }
+
+    #[test]
+    fn first_quiesced_stop_retries_uncleared_ptes_after_mmio_recovers() {
+        check_quiesced_pte_recovery(false);
+    }
+
+    fn check_quiesced_pte_recovery(fail_first_stop: bool) {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
         let mut pool = LiveEnginePool::new();
@@ -13724,20 +13754,26 @@ mod tests {
             assert_eq!(eng.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly), 0);
             assert!(!eng.pending_unmap_invalidation);
             assert_eq!(eng.failed_pte_restores.len(), 3);
-            assert!(!eng.deactivate());
-            assert!(eng.pt_quiescence_unconfirmed());
+            assert!(!eng.pt_quiescence_unconfirmed());
         }
-        assert!(!pool.uvm_lifetime_retired(lt));
+        if fail_first_stop {
+            assert!(!pool.deactivate_gpu(62));
+            assert!(pool.engines[0].pt_quiescence_unconfirmed());
+            assert!(!pool.uvm_lifetime_retired(lt));
+        }
 
-        // Quiesced teardown retries and clears every recorded PTE once PRAMIN recovers.
         mock.with(|m| {
             m.fail_write_phys = None;
             m.fail_read_phys = None;
         });
-        assert_eq!(
-            crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 62, mock.pci(), 1),
-            Ok(true)
-        );
+        if fail_first_stop {
+            assert_eq!(
+                crate::rmapi_node::check_gv100_runtime_recovery(&mut pool, 62, mock.pci(), 1),
+                Ok(true)
+            );
+        } else {
+            assert!(pool.deactivate_gpu(62));
+        }
         assert!(pool.uvm_lifetime_retired(lt));
         for &pte in &pte_addrs {
             assert_eq!(mock.with(|m| m.read64(pte)), 0);
@@ -15033,7 +15069,7 @@ mod tests {
                 pde0: 0,
                 va,
                 pte_addr: pte4k_a,
-                cleared: false,
+                state: PteRecoveryState::MapRollback,
             })
             .is_some());
         eng.record_unresolved_pt_detach(pdb_a, 0, pde0_slot_a, pte4k_a, 0x1000, false, true, false);
@@ -15634,7 +15670,7 @@ mod tests {
                 pde0: 0,
                 va,
                 pte_addr: leaf,
-                cleared: false,
+                state: PteRecoveryState::MapRollback,
             })
             .is_some());
 
@@ -15712,7 +15748,7 @@ mod tests {
                 pde0: 0,
                 va,
                 pte_addr: leaf,
-                cleared: false,
+                state: PteRecoveryState::MapRollback,
             })
             .is_some());
 
