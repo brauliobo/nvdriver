@@ -4,6 +4,9 @@
 struct device;
 struct pci_dev;
 struct nv_rs_gpu_owner;
+struct wait_queue_head;
+
+extern struct wait_queue_head nv_rs_rmapi_unlock_wait;
 
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {

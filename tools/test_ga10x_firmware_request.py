@@ -706,7 +706,7 @@ mod attach {
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_pci_is_aer_recovering(_: *mut c_void) -> bool { false }
+    unsafe extern "C" fn nv_rs_pci_is_aer_recovering(_: *mut c_void) -> bool { false }
     @ALLOC_STATE@
     @BOOT_FAILURE@
     @FINISH_BOOT_FAILURE@

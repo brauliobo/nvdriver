@@ -41,7 +41,6 @@ struct nv_rs_gpu_owner {
     bool open_registered;
     bool open_removing;
     bool registered,owns_pci;
-    spinlock_t runtime_lock;
     struct mutex runtime_lifecycle_lock;
     struct completion runtime_ready;
     struct completion runtime_stop;
@@ -942,14 +941,11 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lifecycle_lock);
-    spin_lock(&owner->runtime_lock);
-    err = nv_rs_pci_is_aer_recovering(pci) ? -EAGAIN : 0;
-    spin_unlock(&owner->runtime_lock);
-    if (err) {
+    if (nv_rs_pci_is_aer_recovering(pci)) {
         mutex_unlock(&owner->runtime_lifecycle_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
-        return err;
+        return -EAGAIN;
     }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
@@ -1160,9 +1156,7 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 {
     if (!owner)
         return;
-    spin_lock(&owner->runtime_lock);
     nv_rs_pci_set_aer_recovering(owner->pci, recovering);
-    spin_unlock(&owner->runtime_lock);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
@@ -1334,7 +1328,6 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
-    spin_lock_init(&owner->runtime_lock);
     mutex_init(&owner->runtime_lifecycle_lock);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);

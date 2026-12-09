@@ -137,6 +137,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    struct mutex aer_dma_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -929,6 +930,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
+    mutex_init(&p->aer_dma_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -1059,11 +1061,27 @@ bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 }
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 {
+    mutex_lock(&p->aer_dma_lock);
+    if (recovering)
+        pci_clear_master(p->pdev);
     smp_store_release(&p->aer_recovering, recovering);
+    mutex_unlock(&p->aer_dma_lock);
 }
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
+}
+bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->aer_dma_lock);
+    if (!nv_rs_pci_is_aer_recovering(p))
+        return true;
+    mutex_unlock(&p->aer_dma_lock);
+    return false;
+}
+void nv_rs_pci_unlock_aer_dma(struct nv_rs_pci *p)
+{
+    mutex_unlock(&p->aer_dma_lock);
 }
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {

@@ -47,6 +47,8 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci);
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering);
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci);
+bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *pci);
+void nv_rs_pci_unlock_aer_dma(struct nv_rs_pci *pci);
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
 void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
