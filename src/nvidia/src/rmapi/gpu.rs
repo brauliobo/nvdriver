@@ -11038,9 +11038,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         let src = 0x20 + i * 208;
                         let dst = 0x20 + i * 216;
                         if i > 0 {
-                            params.copy_within(src..src + 208, dst);
+                            // Copy backwards with black_box so the kernel build does not lower
+                            // overlapping shifts to an external `memmove` GOT call.
+                            let mut j = 208;
+                            while j > 0 {
+                                j -= 1;
+                                params[dst + j] = core::hint::black_box(params[src + j]);
+                            }
                         }
-                        params[dst + 208..dst + 216].fill(0);
+                        clear(&mut params[dst + 208..dst + 216]);
                     }
                 }
                 st
