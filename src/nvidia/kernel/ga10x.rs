@@ -47,6 +47,22 @@ unsafe extern "C" {
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpc_clk_offset_mhz() -> i32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_mem_clk_offset_mhz() -> i32;
+}
+
+#[inline]
+fn boot_clk_offsets_mhz() -> (i32, i32) {
+    #[cfg(not(any(test, feature = "host")))]
+    unsafe {
+        (nv_rs_gpc_clk_offset_mhz(), nv_rs_mem_clk_offset_mhz())
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        (0, 0)
+    }
 }
 
 const MAX_GPUS: usize = 8;
@@ -499,6 +515,15 @@ pub(crate) struct DispInstBind {
     pub inst_32b_idx: u16,
 }
 
+/// Overflow NVENC resource-lock (`0x2080_8163`) slot held by a client beyond GSP-RM's
+/// 8-session consumer cap. Valid all-zero.
+#[derive(Clone, Copy)]
+pub(crate) struct NvencOverflowSlot {
+    pub client: u32,
+    pub object: u32,
+    pub count: u32,
+}
+
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
@@ -554,6 +579,10 @@ pub(crate) struct Ga10xGpu {
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
+    /// Client subdevices holding overflow NVENC resource locks (`0x2080_8163`) beyond GSP-RM's consumer cap.
+    nvenc_overflow: [NvencOverflowSlot; 64],
+    /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
+    boot_clk_offsets_applied: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -568,6 +597,140 @@ enum SubdevCtrlErr {
 const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    pub(crate) fn acquire_nvenc_overflow(&mut self, client: u32, object: u32) -> bool {
+        let mut free_idx: Option<usize> = None;
+        for (i, slot) in self.nvenc_overflow.iter_mut().enumerate() {
+            if slot.count != 0 && slot.client == client && slot.object == object {
+                if let Some(next) = slot.count.checked_add(1) {
+                    slot.count = next;
+                    return true;
+                }
+                return false;
+            }
+            if slot.count == 0 && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+        if let Some(i) = free_idx {
+            self.nvenc_overflow[i] = NvencOverflowSlot {
+                client,
+                object,
+                count: 1,
+            };
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn release_nvenc_overflow(&mut self, client: u32, object: u32) -> bool {
+        for slot in self.nvenc_overflow.iter_mut() {
+            if slot.count != 0 && slot.client == client && slot.object == object {
+                slot.count -= 1;
+                if slot.count == 0 {
+                    slot.client = 0;
+                    slot.object = 0;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn clear_nvenc_overflow_object(&mut self, client: u32, object: u32) {
+        for slot in self.nvenc_overflow.iter_mut() {
+            if slot.count != 0 && slot.client == client && slot.object == object {
+                slot.client = 0;
+                slot.object = 0;
+                slot.count = 0;
+            }
+        }
+    }
+
+    pub(crate) fn clear_nvenc_overflow_client(&mut self, client: u32) {
+        for slot in self.nvenc_overflow.iter_mut() {
+            if slot.count != 0 && slot.client == client {
+                slot.client = 0;
+                slot.object = 0;
+                slot.count = 0;
+            }
+        }
+    }
+
+    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM 580's
+    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds.
+    #[inline(never)]
+    fn apply_boot_clock_offsets_locked(&mut self) {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+
+        if self.boot_clk_offsets_applied {
+            return;
+        }
+        let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
+        if (gpc_mhz == 0 && mem_mhz == 0) || self.gmc() {
+            self.boot_clk_offsets_applied = true;
+            return;
+        }
+        let sizes_ok = nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_INFO)
+            .is_some_and(|m| m.param_size as usize == co::GET_INFO_BYTES)
+            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_CONTROL)
+                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES)
+            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_SET_CONTROL)
+                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES);
+        if !sizes_ok {
+            self.boot_clk_offsets_applied = true;
+            return;
+        }
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0 || subdev == 0 {
+            return;
+        }
+        let raw = ga10x_gsp::alloc_zeroed(co::CONTROL_BYTES);
+        if raw.is_null() {
+            return;
+        }
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, co::CONTROL_BYTES) };
+        let domains = match self.rm_control_with_copyback(
+            client,
+            subdev,
+            co::CMD_CLK_DOMAINS_GET_INFO,
+            &mut buf[..co::GET_INFO_BYTES],
+        ) {
+            Ok((0, true)) => co::parse_prog_domains(&buf[..co::GET_INFO_BYTES]),
+            _ => None,
+        };
+        if let Some(domains) = domains {
+            co::prepare_get_control(&domains, buf);
+            if matches!(
+                self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),
+                Ok((0, true))
+            ) {
+                let applied = co::patch_control_offsets(&domains, buf, gpc_mhz, mem_mhz);
+                if applied.patched_mask == 0 {
+                    self.boot_clk_offsets_applied = true;
+                } else {
+                    let res = self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
+                    let st = match res {
+                        Ok(0) => {
+                            self.boot_clk_offsets_applied = true;
+                            0
+                        }
+                        Ok(s) => u64::from(s),
+                        Err(e) => e as u64,
+                    };
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"GSP clock offsets (gpc_khz, mclk_khz, mask, status)\0",
+                        u64::from(applied.gpc_khz as u32),
+                        u64::from(applied.mclk_khz as u32),
+                        u64::from(applied.patched_mask),
+                        st,
+                    );
+                }
+            }
+        }
+        ga10x_gsp::free(raw);
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -2443,18 +2606,31 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     }
 }
 
+fn active_slot(pci: *mut c_void, gpu_id: u32) -> Option<&'static Slot> {
+    SLOTS.iter().find(|slot| {
+        slot.snapshot().0 == pack_slot_state(ACTIVE, gpu_id)
+            && slot.pci_token.load(Ordering::Relaxed) == pci as usize
+    })
+}
+
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
-fn publish_facts(gpu_id: u32) {
-    // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
-    unsafe { nv_rs_rmapi_node_lock() };
-    if let Some(g) = get(gpu_id) {
-        let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
-        unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
-        g.poll_telemetry_locked(true);
+fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) {
+    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let Some(slot) = active_slot(pci, gpu_id) else {
+        return;
+    };
+    if slot.boot_generation.load(Ordering::Relaxed) != generation
+        || unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, None, ptr::null_mut()) } != 0
+    {
+        return;
     }
-    unsafe { nv_rs_rmapi_node_unlock() };
+    let g = unsafe { &mut *slot.gpu.load(Ordering::Relaxed) };
+    let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
+    unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
+    unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+    g.apply_boot_clock_offsets_locked();
+    g.poll_telemetry_locked(true);
 }
 
 /// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
@@ -2475,17 +2651,13 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let active_generation = {
         #[cfg(not(test))]
         let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-        SLOTS.iter().find_map(|slot| {
-            (slot.snapshot().0 == pack_slot_state(ACTIVE, gpu_id)
-                && slot.pci_token.load(Ordering::Relaxed) == pci as usize)
-                .then(|| slot.boot_generation.load(Ordering::Relaxed))
-        })
+        active_slot(pci, gpu_id).map(|slot| slot.boot_generation.load(Ordering::Relaxed))
     };
     let generation = match active_generation {
         Some(generation) => generation,
         None => boot(pci, gpu_id)?,
     };
-    publish_facts(gpu_id);
+    publish_facts(pci, gpu_id, generation);
     sync_acpi_power_initial(pci);
     if level >= 9 && unsafe { nv_rs_is_runtime_kthread() } {
         let park_err = unsafe {
