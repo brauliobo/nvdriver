@@ -6719,6 +6719,34 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
 
+        // Case A5 control: Without the cancellation hook, a live-boot 256-byte `EXEC_HS_BINARY`
+        // transfer writes `DMATRFCMD` (`GSP + 0x118`) and completes cleanly (`Ok(())`).
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, true);
+        let size = stage_exec_hs_binary(state.get());
+        let imem_off = ELEM_GMC_DATA + gsp_gmc::hs_params::ucode_imem_size();
+        let elem =
+            unsafe { core::slice::from_raw_parts_mut(state.get().elem, fw::MAX_ELEMENT_BYTES) };
+        elem[imem_off..imem_off + 4].copy_from_slice(&256u32.to_le_bytes());
+        let mut ev_res = Err(EIO);
+        let writes = test_with_pci_register_writes(pci, base_regs, None, || {
+            ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+        });
+        assert_eq!(ev_res, Ok(()));
+        assert!(writes.contains(&(GSP + 0x118, (6 << 8) | (1 << 4) | (1 << 2))));
+        assert!(state.get().running);
+        assert!(!state.get().boot_cancelled.get());
+        state.get().running = false;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            let fini = state.get().fini();
+            assert!(fini.dma_closed);
+            assert_eq!(fini.pending_hbm_baseline, 0);
+        });
+        drop(state);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
         // Case A5: Orderly BOOTING_LOST cancellation between a matching `DMATRFCMD` `poll_hs` read
         // and `GspHs::wr_dma_cmd()` must NOT write `DMATRFCMD`, must propagate `Err(EIO)` out of
         // `gmc_event_gmc`, and must preserve `cancelled_cleanly`.
