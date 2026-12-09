@@ -592,7 +592,8 @@ struct Recorder {
     mmu_control: u32,
     invalidate_ack_remaining: usize,
     mmu_control_after_invalidate: Option<u32>,
-    flush_busy: bool,
+    flush_commands: usize,
+    flush_busy_at: Option<usize>,
     fail_commit: bool,
     fail_bar2_drop: bool,
     bar2_copy_calls: usize,
@@ -617,7 +618,8 @@ impl Recorder {
             mmu_control: 0x20_8001,
             invalidate_ack_remaining: 0,
             mmu_control_after_invalidate: None,
-            flush_busy: false,
+            flush_commands: 0,
+            flush_busy_at: None,
             fail_commit: false,
             fail_bar2_drop: false,
             bar2_copy_calls: 0,
@@ -634,7 +636,7 @@ impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
             0x10_0c80 => self.mmu_control,
-            FLUSH if self.flush_busy => 3,
+            FLUSH if self.flush_busy_at == Some(self.flush_commands) => 3,
             _ => 0,
         };
         self.bar0.push(format!("R {offset:x} {value:x}"));
@@ -642,6 +644,9 @@ impl bar2_setup::Io for Recorder {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.bar0.push(format!("W {offset:x} {value:x}"));
+        if offset == FLUSH {
+            self.flush_commands += 1;
+        }
         if self.fail_commit && offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -1385,12 +1390,15 @@ fn checked_bar1_teardown_propagates_post_invalidate_flush_timeout() {
 
     // Checked unmap/destroy propagate post-invalidate bus_flush timeouts; stock unmap still
     // preserves parity behavior and ignores the timeout.
-    io.flush_busy = true;
+    let second_flush = io.flush_commands + 2;
+    io.flush_busy_at = Some(second_flush);
     assert_eq!(
         space.unmap_checked(&mut io, &plan, va),
         Err(bar2_setup::TIMEOUT)
     );
+    assert_eq!(io.flush_commands, second_flush);
     assert!(space.in_use());
+    io.flush_busy_at = Some(io.flush_commands + 2);
     assert_eq!(
         space.destroy_checked(&mut io, &plan),
         Err(bar2_setup::TIMEOUT)
@@ -1398,7 +1406,7 @@ fn checked_bar1_teardown_propagates_post_invalidate_flush_timeout() {
     assert_eq!(space.root(), root);
     assert!(space.in_use());
 
-    io.flush_busy = false;
+    io.flush_busy_at = None;
     assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
     assert!(!space.in_use());
     space.destroy_checked(&mut io, &plan).unwrap();
@@ -1411,13 +1419,13 @@ fn checked_bar1_teardown_propagates_post_invalidate_flush_timeout() {
         .map(&mut stock_io, &plan, mapping)
         .unwrap()
         .unwrap();
-    stock_io.flush_busy = true;
+    stock_io.flush_busy_at = Some(stock_io.flush_commands + 1);
     assert_eq!(
         stock_space.unmap(&mut stock_io, &plan, va),
         Ok(NvStatus::OK)
     );
     assert!(!stock_space.in_use());
-    stock_io.flush_busy = false;
+    stock_io.flush_busy_at = None;
     stock_space.destroy(&mut stock_io, &plan).unwrap();
 }
 
@@ -1808,6 +1816,45 @@ fn unlinked_directory_cannot_be_reused_after_failed_parent_pointer_write() {
 }
 
 #[test]
+fn checked_unmap_of_another_range_preserves_incomplete_unmap() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let first = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let second = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 1);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, first),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    io.fail_bar2_copy_at = None;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, second),
+        Ok(NvStatus::OK)
+    );
+
+    io.mmu_control = 0x8000;
+    let copies = io.bar2_copy_calls;
+    assert_eq!(
+        space.unmap(&mut io, &plan, first),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.bar2_copy_calls, copies);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, first),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(space.in_use());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.unmap_checked(&mut io, &plan, first), Ok(NvStatus::OK));
+    assert!(!space.in_use());
+    space.destroy(&mut io, &plan).unwrap();
+}
+
+#[test]
 fn stock_teardown_rejects_pending_huge_checked_invalidation() {
     let plan = v100_plan();
     let (_, heap) = heap_at_post_load();
@@ -1964,6 +2011,51 @@ fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pa
 }
 
 #[test]
+fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+
+    for (mmu_control, submitted) in [(0x8000, false), (0x1_0000, true)] {
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        space.instance_block_zero(&mut io, &plan).unwrap();
+        let fills = io.bar2_fill_calls;
+        io.bar0.clear();
+        io.mmu_control = mmu_control;
+
+        assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+        assert_eq!(io.bar2_fill_calls, fills);
+        assert_eq!(io.levels.len(), 1);
+        assert_eq!(io.released, io.levels);
+        assert_eq!(space.root(), None);
+        assert!(!space.needs_destroy());
+        assert_eq!(
+            io.bar0.iter().any(|event| event == "W 100cbc 80000005"),
+            submitted
+        );
+
+        io.mmu_control = 0x20_8001;
+        assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+        space.destroy_checked(&mut io, &plan).unwrap();
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(inputs);
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    io.mmu_control = 0x8000;
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert!(io.bar2_fill_calls > 1);
+    space.destroy(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
 fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_destroys() {
     struct BindTimeoutIo {
         inner: Recorder,
@@ -2095,10 +2187,30 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
         ),
         Err(NvStatus::NOT_SUPPORTED)
     );
+    let root = checked_space.root();
+    checked_io.inner.mmu_control = 0x8000;
+    assert_eq!(
+        checked_space.destroy(&mut checked_io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        checked_space.destroy_checked(&mut checked_io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(checked_space.root(), root);
+    assert!(checked_io.inner.released.is_empty());
+
+    checked_io.inner.mmu_control = 0x20_8001;
+    checked_io.inner.bar0.clear();
     assert_eq!(
         checked_space.destroy_checked(&mut checked_io, &plan),
         Ok(())
     );
+    assert!(checked_io
+        .inner
+        .bar0
+        .iter()
+        .any(|event| event == "W 100cbc 800000c5"));
     unbind(&mut checked_io).unwrap();
     assert!(!checked_io.bound);
     checked_space.unbound();
@@ -2222,8 +2334,7 @@ fn checked_teardown_latch_blocks_stock_destroy_after_parent_write_failure_post_m
     let mut io = Recorder::new(heap);
     let (mut space, _) = huge_space_fixture(&mut io, &plan);
 
-    // Let mailbox commit succeed (clearing `checked_invalidation_pending`), then fail
-    // `fill_run` when clearing the directory's parent pointer in `lowest.bar2`.
+    // Let the mailbox commit succeed, then fail the directory's parent pointer clear.
     io.fail_bar2_fill_at = Some(io.bar2_fill_calls + 1);
     assert_eq!(
         space.destroy_checked(&mut io, &plan),

@@ -339,6 +339,7 @@ enum RangeKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Range {
     kind: RangeKind,
+    checked_unmap_pending: bool,
     /// 0, 1, 2: 4 KiB, 64 KiB, 2 MiB pages.
     page: u8,
     va: u64,
@@ -346,6 +347,7 @@ struct Range {
 }
 const NO_RANGE: Range = Range {
     kind: RangeKind::Vacant,
+    checked_unmap_pending: false,
     page: 0,
     va: 0,
     bytes: 0,
@@ -371,7 +373,6 @@ pub struct Space {
     init_confirmation: Option<Invalidate>,
     bound: bool,
     failed: bool,
-    checked_invalidation_pending: bool,
     checked_teardown: bool,
     destroying: bool,
 }
@@ -382,12 +383,17 @@ enum Invalidate {
     Checked,
 }
 
-/// The original does not look at the status of a flush or of an invalidate
-/// on these paths: a timeout there changes nothing that follows [E].
-fn ignore_waits(outcome: Result<(), bar2_setup::Error>) -> Result<(), NvStatus> {
-    match outcome {
-        Ok(()) | Err(bar2_setup::Error::Timeout(_) | bar2_setup::Error::Wait(..)) => Ok(()),
-        Err(error) => Err(status(error)),
+impl Invalidate {
+    /// The original ignores flush and invalidate wait failures on these paths [E].
+    fn complete(self, outcome: Result<(), bar2_setup::Error>) -> Result<(), NvStatus> {
+        match outcome {
+            Err(bar2_setup::Error::Timeout(_) | bar2_setup::Error::Wait(..))
+                if self == Self::Stock =>
+            {
+                Ok(())
+            }
+            outcome => outcome.map_err(status),
+        }
     }
 }
 
@@ -425,12 +431,18 @@ fn bus_flush<I: Io>(io: &mut I, policy: Invalidate) -> Result<(), NvStatus> {
 
 /// The entry of a new BAR2 mapping of one page, the flushes and the
 /// invalidate of the BAR2 space.
-fn bar2_map<I: Io>(io: &mut I, plan: &Plan, offset: u32, address: u64) -> Result<(), NvStatus> {
+fn bar2_map<I: Io>(
+    io: &mut I,
+    plan: &Plan,
+    offset: u32,
+    address: u64,
+    policy: Invalidate,
+) -> Result<(), NvStatus> {
     let entry = bar2_setup::page_entry(address & !(PAGE - 1)).map_err(status)?;
     let at = plan.entry_offset(u64::from(offset)).map_err(status)?;
     io.bar2_copy_to(at, &entry.to_le_bytes())?;
     unmap_kept(io, plan)?;
-    ignore_waits(bar2_setup::invalidate_bar(io, plan))
+    policy.complete(bar2_setup::invalidate_bar(io, plan))
 }
 
 fn page_entry(address: u64, read_only: bool) -> Result<u64, NvStatus> {
@@ -519,7 +531,6 @@ impl Space {
             init_confirmation: None,
             bound: false,
             failed: false,
-            checked_invalidation_pending: false,
             checked_teardown: false,
             destroying: false,
         }
@@ -587,12 +598,17 @@ impl Space {
     }
 
     /// The instance block's mapping: made when it is first needed, kept.
-    fn block_offset<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<u32, NvStatus> {
+    fn block_offset<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        policy: Invalidate,
+    ) -> Result<u32, NvStatus> {
         if self.block_mapped {
             return Ok(self.block);
         }
         let offset = io.bar2_place(self.inputs.instance_block, PAGE as u32)?;
-        bar2_map(io, plan, offset, self.inputs.instance_block)?;
+        bar2_map(io, plan, offset, self.inputs.instance_block, policy)?;
         self.block = offset;
         self.block_mapped = true;
         Ok(offset)
@@ -605,13 +621,17 @@ impl Space {
         if self.block_mapped || self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let offset = self.block_offset(io, plan)?;
+        let offset = self.block_offset(io, plan, Invalidate::Stock)?;
         io.bar2_fill(offset, 0, PAGE as u32)?;
         unmap_kept(io, plan)
     }
 
     /// A zeroed page level, mapped and left mapped.
-    fn level<I: Io>(io: &mut I, plan: &Plan) -> Result<Result<Level, NvStatus>, NvStatus> {
+    fn level<I: Io>(
+        io: &mut I,
+        plan: &Plan,
+        policy: Invalidate,
+    ) -> Result<Result<Level, NvStatus>, NvStatus> {
         let address = match io.allocate_level(LevelRequest::Page)? {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
@@ -623,7 +643,7 @@ impl Space {
                 return Err(err);
             }
         };
-        if let Err(err) = bar2_map(io, plan, bar2, address)
+        if let Err(err) = bar2_map(io, plan, bar2, address, policy)
             .and_then(|()| io.bar2_fill(bar2, 0, PAGE as u32))
             .and_then(|()| unmap_kept(io, plan))
         {
@@ -665,32 +685,16 @@ impl Space {
         policy: Invalidate,
     ) -> Result<(), NvStatus> {
         let root = self.root().ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let outcome = bar2_setup::invalidate_space(io, root, command);
-        match policy {
-            Invalidate::Stock => ignore_waits(outcome),
-            Invalidate::Checked => outcome.map_err(status),
-        }
+        policy.complete(bar2_setup::invalidate_space(io, root, command))
     }
 
     /// The end of every change of entries: flush read, invalidate, two bus
     /// flushes.
-    fn commit<I: Io>(
-        &mut self,
-        io: &mut I,
-        plan: &Plan,
-        policy: Invalidate,
-    ) -> Result<(), NvStatus> {
-        if matches!(policy, Invalidate::Checked) {
-            self.checked_invalidation_pending = true;
-        }
+    fn commit<I: Io>(&self, io: &mut I, plan: &Plan, policy: Invalidate) -> Result<(), NvStatus> {
         flush_read(io, plan)?;
         self.invalidate(io, INVALIDATE_ENTRIES, policy)?;
         bus_flush(io, policy)?;
-        bus_flush(io, policy)?;
-        if matches!(policy, Invalidate::Checked) {
-            self.checked_invalidation_pending = false;
-        }
-        Ok(())
+        bus_flush(io, policy)
     }
 
     /// The allocation of a level failed while the bring-up built the
@@ -745,9 +749,10 @@ impl Space {
         &mut self,
         io: &mut I,
         plan: &Plan,
+        policy: Invalidate,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         // The root: a zeroed page whose four entries are cleared again.
-        let root = match Self::level(io, plan)? {
+        let root = match Self::level(io, plan, policy)? {
             Ok(root) => root,
             Err(status) => return Ok(Err(status)),
         };
@@ -756,7 +761,7 @@ impl Space {
         io.bar2_fill(root.bar2, 0, 32)?;
         unmap_kept(io, plan)?;
         for index in 1..3 {
-            let level = match Self::level(io, plan)? {
+            let level = match Self::level(io, plan, policy)? {
                 Ok(level) => level,
                 Err(status) => {
                     self.unwind_create(io, plan)?;
@@ -784,7 +789,7 @@ impl Space {
             // An aperture ending inside a 512 MiB PDE1 entry (e.g. 256 MiB BAR1 on
             // Quadro GV100 / TITAN V) allocates one lowest directory (PDE0) and marks
             // only its slots inside `[0, aperture)` sparse, leaving slots above it zero.
-            let level = match Self::level(io, plan)? {
+            let level = match Self::level(io, plan, policy)? {
                 Ok(level) => level,
                 Err(status) => {
                     if full != 0 {
@@ -857,7 +862,7 @@ impl Space {
         if self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let root = match self.init_levels(io, plan) {
+        let root = match self.init_levels(io, plan, policy) {
             Ok(Ok(root)) => root,
             Ok(Err(status)) => return Ok(status),
             Err(err) => {
@@ -873,6 +878,7 @@ impl Space {
                 .ok_or(NvStatus::NOT_SUPPORTED)?;
             self.record(Range {
                 kind: RangeKind::Mailbox,
+                checked_unmap_pending: false,
                 page: 1,
                 va,
                 bytes: MAILBOX_BYTES,
@@ -881,7 +887,7 @@ impl Space {
             self.invalidate(io, INVALIDATE_RESERVE, policy)?;
         }
         // _nv039293rm: kgmmuInstBlkInit, KernelBus+4a8(1), _nv039553rm, bind.
-        let block = self.block_offset(io, plan)?;
+        let block = self.block_offset(io, plan, policy)?;
         io.bar2_write64(block + VA_LIMIT_WORD, self.inputs.aperture - 1)?;
         io.bar2_write32(block + PDB_HIGH, (root >> 32) as u32)?;
         io.bar2_write32(block + PDB_LOW, root as u32 & 0xffff_f000 | 0xc00)?;
@@ -892,6 +898,7 @@ impl Space {
         io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
         io.write_combine_flush();
         self.bound = true;
+        self.checked_teardown = policy == Invalidate::Checked;
         io.bind_timeout_start();
         let mut last = NvStatus::OK;
         while io.read32(BIND_STATUS)? & 3 != 0 {
@@ -905,6 +912,7 @@ impl Space {
             }
             last = io.bind_timeout_check();
         }
+        self.checked_teardown = false;
         self.init_confirmation = Some(policy);
         Ok(NvStatus::OK)
     }
@@ -1073,7 +1081,7 @@ impl Space {
         let piece = self.pieces.free[usize::from(self.pieces.free_count)];
         if self.pieces.mapped >> piece & 1 == 0 {
             let bar2 = io.bar2_place(self.pieces.address, PAGE as u32)?;
-            bar2_map(io, plan, bar2, self.pieces.address)?;
+            bar2_map(io, plan, bar2, self.pieces.address, Invalidate::Stock)?;
             self.pieces.bar2[usize::from(piece)] = bar2;
             self.pieces.mapped |= 1 << piece;
         }
@@ -1355,7 +1363,7 @@ impl Space {
         span: Span,
     ) -> Result<Result<usize, NvStatus>, NvStatus> {
         let lowest = self.upper_level(2)?;
-        let level = match Self::level(io, plan)? {
+        let level = match Self::level(io, plan, Invalidate::Stock)? {
             Ok(level) => level,
             Err(status) => return Ok(Err(status)),
         };
@@ -1532,7 +1540,7 @@ impl Space {
                     if tables.has_small && tables.small_detached {
                         return Err(NvStatus::INVALID_ARGUMENT);
                     }
-                    let small = match Self::level(io, plan)? {
+                    let small = match Self::level(io, plan, Invalidate::Stock)? {
                         Ok(small) => small,
                         Err(status) => {
                             self.put_tables(number, tables);
@@ -1648,6 +1656,7 @@ impl Space {
         let pending = if mapping.page == PageSize::Huge {
             Some(self.record(Range {
                 kind: RangeKind::PendingHuge,
+                checked_unmap_pending: false,
                 page,
                 va,
                 bytes,
@@ -1667,6 +1676,7 @@ impl Space {
         } else {
             self.record(Range {
                 kind: RangeKind::Mapped,
+                checked_unmap_pending: false,
                 page,
                 va,
                 bytes,
@@ -1697,7 +1707,7 @@ impl Space {
 
     fn stock_teardown_blocked(&self) -> bool {
         self.checked_teardown
-            || self.checked_invalidation_pending
+            || self.ranges.iter().any(|range| range.checked_unmap_pending)
             || self.has_detached_small_tables()
     }
 
@@ -1734,7 +1744,7 @@ impl Space {
         let range = self.ranges[entry];
         let pending = range.kind == RangeKind::PendingHuge;
         if matches!(policy, Invalidate::Checked) {
-            self.checked_invalidation_pending = true;
+            self.ranges[entry].checked_unmap_pending = true;
         }
         flush_read(io, plan)?;
         for span in Self::spans(range.va, range.bytes) {
@@ -1818,7 +1828,7 @@ impl Space {
         if matches!(policy, Invalidate::Checked) {
             self.release_detached_small_tables(io)?;
         }
-        self.ranges[entry].kind = RangeKind::Vacant;
+        self.ranges[entry] = NO_RANGE;
         Ok(())
     }
 
@@ -2031,7 +2041,6 @@ impl Space {
             tables.present = false;
         }
         self.checked_teardown = false;
-        self.checked_invalidation_pending = false;
         self.destroying = false;
         self.init_confirmation = None;
         self.created = false;

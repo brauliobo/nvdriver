@@ -40,6 +40,7 @@ pub const UVM_HW_PDE0_WINDOW_BASE: u64 = 0x1_0000_0000;
 pub const UVM_HW_PDE0_WINDOW_END: u64 = 0x1_2000_0000;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
 pub const MAX_UVM_ALLOCS: usize = 1024;
+const SYSMEM_RETIRE_ATTEMPTS_PER_PASS: usize = 2;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
 pub const MAX_UVM_ACCESS_BITS_BUFS: usize = 32;
 pub const UVM_ACCESS_BITS_WORDS: usize = 64;
@@ -653,6 +654,20 @@ pub struct UvmSysmemBacking {
     pub lifetime: u64,
 }
 
+#[derive(Clone, Copy)]
+pub enum UvmSysmemReclaim {
+    Released,
+    Retained,
+    Retried(bool),
+    Deferred,
+}
+
+impl UvmSysmemReclaim {
+    pub fn released(self) -> bool {
+        matches!(self, Self::Released | Self::Retried(true))
+    }
+}
+
 impl MemoryAllocSlot {
     fn matches_handle(&self, va_space: u64, gpu_va: u64) -> bool {
         !self.pending_free && self.va_space_handle == va_space && self.gpu_va == gpu_va
@@ -768,6 +783,7 @@ pub struct UvmInterfaceRegistry<S: PmaStorage> {
     channel_reclaim_cursor: usize,
     paging_channels: [Option<PagingChannelSlot>; MAX_UVM_PAGING_CHANNELS],
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
+    sysmem_reclaim_cursor: usize,
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
     access_bits_bufs: [AccessBitsBufSlot; MAX_UVM_ACCESS_BITS_BUFS],
     duped_handles: [Option<DupedHandleSlot>; MAX_UVM_DUPED_HANDLES],
@@ -803,6 +819,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             channel_reclaim_cursor: 0,
             paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
             allocs: [None; MAX_UVM_ALLOCS],
+            sysmem_reclaim_cursor: 0,
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
             access_bits_bufs: [AccessBitsBufSlot::EMPTY; MAX_UVM_ACCESS_BITS_BUFS],
             duped_handles: [None; MAX_UVM_DUPED_HANDLES],
@@ -2063,18 +2080,38 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     pub fn reclaim_sysmem(
         &mut self,
-        mut release: impl FnMut(UvmSysmemBacking, u64, u64, u64) -> bool,
-    ) {
-        for slot in &mut self.allocs {
+        mut reclaim: impl FnMut(UvmSysmemBacking, u64, u64, u64, bool) -> UvmSysmemReclaim,
+    ) -> bool {
+        let start = self.sysmem_reclaim_cursor;
+        let mut resume = None;
+        let mut attempts = 0;
+        let mut needs_retry = false;
+        for index in start..start + self.allocs.len() {
+            let index = index % self.allocs.len();
+            let slot = &mut self.allocs[index];
             if let Some(alloc) = slot.filter(|alloc| alloc.pending_free)
                 && let Some(backing) = alloc.sysmem
             {
                 let unmap_pde3 = alloc.sysmem_unmap_root(&self.address_spaces);
-                if release(backing, alloc.gpu_va, alloc.length, unmap_pde3) {
+                let can_retry = attempts < SYSMEM_RETIRE_ATTEMPTS_PER_PASS;
+                let outcome = reclaim(backing, alloc.gpu_va, alloc.length, unmap_pde3, can_retry);
+                match outcome {
+                    UvmSysmemReclaim::Retried(released) => {
+                        attempts += 1;
+                        needs_retry |= !released;
+                    }
+                    UvmSysmemReclaim::Deferred => {
+                        resume.get_or_insert(index);
+                    }
+                    UvmSysmemReclaim::Released | UvmSysmemReclaim::Retained => {}
+                }
+                if outcome.released() {
                     *slot = None;
                 }
             }
         }
+        self.sysmem_reclaim_cursor = resume.unwrap_or(start);
+        needs_retry || resume.is_some()
     }
 
     /// `nvUvmInterfaceMemoryFree` (`nv_uvm_interface.c:497-506`).
@@ -4743,7 +4780,10 @@ mod tests {
         assert_eq!(reg.alloc_internal_gpu_va(1, 0x2000, 0x1000), None);
         assert!(reg.retire_owned_sysmem(vas, va, |_, _, _| false));
         assert_eq!(reg.alloc_internal_gpu_va(1, 0x2000, 0x1000), None);
-        reg.reclaim_sysmem(|backing, _, _, _| backing.lifetime == 1);
+        reg.reclaim_sysmem(|backing, _, _, _, _| {
+            assert_eq!(backing.lifetime, 1);
+            UvmSysmemReclaim::Released
+        });
         assert_eq!(
             reg.alloc_internal_gpu_va(1, window_size, 0x1000),
             Some(UVM_HW_PDE0_WINDOW_BASE)
@@ -5008,8 +5048,69 @@ mod tests {
             Some(UVM_HW_PDE0_WINDOW_BASE + (MAX_UVM_ALLOCS as u64) * 0x1000)
         );
         // Once pending frees retire, page 0..=2 becomes free for a 3-page request.
-        reg.reclaim_sysmem(|_, _, _, _| true);
+        reg.reclaim_sysmem(|_, _, _, _, _| UvmSysmemReclaim::Released);
         assert_eq!(reg.alloc_internal_gpu_va(12, 0x3000, 0x1000), Some(va0));
+    }
+
+    #[test]
+    fn sysmem_reclaim_bounds_hardware_retries_and_resumes_after_the_budget() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x66; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 40, false).unwrap();
+
+        for (id, lifetime) in [1, 1, 1, 2, 1, 3].into_iter().enumerate() {
+            let backing = UvmSysmemBacking {
+                cpu_ptr: id,
+                gpu_id: 0,
+                pde3: 1,
+                pde0: 2,
+                lifetime,
+            };
+            let mut info = UvmGpuAllocInfo {
+                gpu_phys_offset: 0,
+                page_size: 0x1000,
+                alignment: 0x1000,
+                b_contiguous_phys_alloc: 0,
+                b_mem_grows_down: 0,
+                b_persistent_vidmem: 0,
+                h_phys_handle: 0,
+                b_unprotected: 0,
+            };
+            let va = reg
+                .allocate_owned_sysmem(vas, 0x1000, backing, &mut info)
+                .unwrap();
+            assert!(reg.retire_owned_sysmem(vas, va, |_, _, _| false));
+        }
+
+        for (succeed, expected_attempts, remaining, expected_retry) in [
+            (false, [0, 1], &[0, 1, 2, 4, 5][..], true),
+            (true, [2, 4], &[0, 1, 5][..], true),
+            (true, [0, 1], &[5][..], false),
+        ] {
+            let mut attempts = std::vec::Vec::new();
+            let retry = reg.reclaim_sysmem(|backing, _, _, _, can_retry| match backing.lifetime {
+                2 => UvmSysmemReclaim::Released,
+                3 => UvmSysmemReclaim::Retained,
+                _ if can_retry => {
+                    attempts.push(backing.cpu_ptr);
+                    UvmSysmemReclaim::Retried(succeed)
+                }
+                _ => UvmSysmemReclaim::Deferred,
+            });
+            assert_eq!(attempts, expected_attempts);
+            let retained: std::vec::Vec<_> = reg
+                .allocs
+                .iter()
+                .flatten()
+                .filter_map(|alloc| alloc.sysmem.map(|backing| backing.cpu_ptr))
+                .collect();
+            assert_eq!(retained, remaining);
+            assert_eq!(retry, expected_retry);
+        }
     }
 
     #[test]

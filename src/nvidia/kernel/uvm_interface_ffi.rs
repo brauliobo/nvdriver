@@ -29,6 +29,8 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::uvm::interface_dispatch::UvmSysmemReclaim;
 use nv_rs_core::uvm::interface_dispatch::{
     PmaRange, PmaStorage, UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmPageDirectoryRoot,
     UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES,
@@ -444,31 +446,29 @@ fn reclaim_retained_bridge_chan_pages(iface: &UvmInterfaceRegistry) {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) {
-    let mut retry_active_unmap = false;
-    crate::rmapi_node::with_uvm_backing(|engines, _| {
+    let retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
         iface.retire_engine_channels(|lifetime| engines.uvm_lifetime_retired(lifetime));
-        iface.reclaim_sysmem(|backing, va, bytes, active_pde3| {
-            let retired = if retry_unmap {
-                engines.uvm_retire_sysmem(backing, va, bytes, active_pde3)
-            } else {
-                engines.uvm_lifetime_retired(backing.lifetime)
-            };
-            if retired {
-                free_owned_sysmem(backing.cpu_ptr);
+        iface.reclaim_sysmem(|backing, va, bytes, active_pde3, can_retry| {
+            let outcome = if engines.uvm_lifetime_retired(backing.lifetime) {
+                UvmSysmemReclaim::Released
             } else if retry_unmap
-                && backing.lifetime != 0
-                && engines
-                    .uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
-                    .is_some()
+                && let Some(engine) = engines.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
             {
-                retry_active_unmap = true;
+                if can_retry {
+                    UvmSysmemReclaim::Retried(engine.uvm_unmap_sysmem(backing, va, bytes, active_pde3))
+                } else {
+                    UvmSysmemReclaim::Deferred
+                }
+            } else {
+                UvmSysmemReclaim::Retained
+            };
+            if outcome.released() {
+                free_owned_sysmem(backing.cpu_ptr);
             }
-            retired
-        });
+            outcome
+        })
     });
-    if retry_active_unmap {
-        schedule_retirement_retry(true);
-    }
+    schedule_retirement_retry(retry);
     reclaim_retained_bridge_chan_pages(iface);
 }
 

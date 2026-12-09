@@ -1705,6 +1705,17 @@ impl LiveEngine {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_unmap_sysmem(
+        &mut self,
+        backing: nv_rs_core::uvm::interface_dispatch::UvmSysmemBacking,
+        va: u64,
+        bytes: u64,
+        active_pde3: u64,
+    ) -> bool {
+        self.uvm_unmap_range(backing.pde3, backing.pde0, va, bytes, active_pde3) == status::OK
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn uvm_has_lifetime(&self, lifetime: u64) -> bool {
         lifetime != 0 && self.uvm_lifetime == lifetime
     }
@@ -8249,9 +8260,8 @@ impl LiveEnginePool {
         active_pde3: u64,
     ) -> bool {
         self.uvm_lifetime_retired(backing.lifetime)
-            || self.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime).is_some_and(|engine| {
-                engine.uvm_unmap_range(backing.pde3, backing.pde0, va, bytes, active_pde3) == status::OK
-            })
+            || self.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
+                .is_some_and(|engine| engine.uvm_unmap_sysmem(backing, va, bytes, active_pde3))
     }
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
