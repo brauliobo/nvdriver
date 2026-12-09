@@ -2928,23 +2928,23 @@ fn active_slot(pci: *mut c_void, gpu_id: u32) -> Option<&'static Slot> {
 
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
-fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) {
+fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) -> Result<(), i32> {
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-    let Some(slot) = active_slot(pci, gpu_id) else {
-        return;
-    };
+    let slot = active_slot(pci, gpu_id).ok_or(ENODEV)?;
     if slot.boot_generation.load(Ordering::Relaxed) != generation {
-        return;
+        return Err(ENODEV);
     }
     let g = unsafe { &mut *slot.gpu.load(Ordering::Relaxed) };
     let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
     let mobile = g.mem.info.is_mobile;
-    if unsafe { crate::rmapi_node::ga10x_facts(pci, gpu_id, base, last, uuid, mobile) } != 0 {
-        return;
+    let rc = unsafe { crate::rmapi_node::ga10x_facts(pci, gpu_id, base, last, uuid, mobile) };
+    if rc != 0 {
+        return Err(rc);
     }
     unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
     g.apply_boot_clock_offsets_locked();
     g.poll_telemetry_locked(true);
+    Ok(())
 }
 
 /// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
@@ -2988,7 +2988,7 @@ fn open_with(
     gpu_id: u32,
     level: u32,
     boot_fn: impl FnOnce() -> Result<u64, i32>,
-    publish_fn: impl FnOnce(*mut c_void, u32, u64),
+    publish_fn: impl FnOnce(*mut c_void, u32, u64) -> Result<(), i32>,
     sync_acpi_fn: impl FnOnce(*mut c_void),
     is_runtime_kthread: impl FnOnce() -> bool,
     park_fn: impl FnOnce() -> (i32, bool),
@@ -3004,7 +3004,7 @@ fn open_with(
         Some(generation) => generation,
         None => boot_fn()?,
     };
-    publish_fn(pci, gpu_id, generation);
+    let published = publish_fn(pci, gpu_id, generation);
     sync_acpi_fn(pci);
     if level >= 9 && (self_booted || is_runtime_kthread()) {
         let (park_err, dma_live) = park_fn();
@@ -3026,6 +3026,7 @@ fn open_with(
         }
         end_res.result()?;
     } else {
+        published?;
         let rc = check_unrevoked_fn();
         if rc != 0 {
             return Err(rc);
@@ -3286,16 +3287,26 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
-pub(crate) fn quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void) -> u32 {
+pub(crate) fn quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void, nonblocking: bool) -> u32 {
+    use crate::gsp_bringup::{NodeLockGuard, PM_QUARANTINE_UNCONFIRMED};
+
     let dsn = unsafe { nv_rs_pci_dsn(pci) };
-    quarantine_state_for_device(gpu_id, dsn, pci_identity(pci))
+    let identity = pci_identity(pci);
+    let _node_guard = if nonblocking {
+        let Some(guard) = NodeLockGuard::try_acquire() else {
+            return PM_QUARANTINE_UNCONFIRMED;
+        };
+        guard
+    } else {
+        NodeLockGuard::acquire()
+    };
+    quarantine_state_for_device(gpu_id, dsn, identity)
 }
 
 fn quarantine_state_for_device(gpu_id: u32, dsn: u64, identity: u64) -> u32 {
     use crate::gsp_bringup::PM_QUARANTINE_PERMANENT;
 
     let dsn = valid_dsn(dsn);
-    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     if DETACHED_QUARANTINES.iter().any(|record| {
         record.unconfirmed_stop.load(Ordering::Relaxed) && record.matches(gpu_id, dsn, identity)
     }) || SLOTS.iter().any(|slot| {
@@ -3373,6 +3384,29 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    #[test]
+    fn aer_quarantine_lookup_refuses_contended_state_without_waiting_for_node_lock() {
+        use crate::gsp_bringup::{
+            NodeLockGuard, PM_QUARANTINE_UNCONFIRMED, nv_rs_gpu_pm_quarantine_state_for_pci,
+        };
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x20042;
+        {
+            let _node_guard = NodeLockGuard::acquire();
+            assert_eq!(
+                nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, ptr::null_mut(), true),
+                PM_QUARANTINE_UNCONFIRMED
+            );
+        }
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, ptr::null_mut(), true),
+            PM_QUARANTINE_NONE
+        );
+    }
 
     #[test]
     fn ga10x_end_propagates_quarantine_failure_and_reports_pm_quarantine() {
@@ -3896,8 +3930,8 @@ mod tests {
         assert_slot_released(slot);
 
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id, original), PM_QUARANTINE_NONE);
-        assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, original), PM_QUARANTINE_PERMANENT);
-        assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, replacement), PM_QUARANTINE_NONE);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, original, false), PM_QUARANTINE_PERMANENT);
+        assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, replacement, false), PM_QUARANTINE_NONE);
         assert_eq!(unsafe { fixture_pci_close(original) }, 0);
         assert_eq!(unsafe { fixture_pci_close(replacement) }, 0);
         reset_slots_for_test();
@@ -4071,7 +4105,7 @@ mod tests {
             );
 
             if drain_before_remove {
-                assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), EIO);
+                assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, false), EIO);
                 assert!(slot.gpu.load(Ordering::Relaxed).is_null());
                 assert_eq!(
                     nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()),
@@ -4087,7 +4121,7 @@ mod tests {
             assert_eq!(slot.snapshot().kind(), expected);
             assert!(retry_retained_dma(gpu_id));
             assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()), PM_QUARANTINE_NONE);
-            assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), 0);
+            assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, false), 0);
             assert_eq!(reserve_boot_slot(pci, gpu_id, dsn, 1).err(), Some(EBUSY));
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             assert_slot_released(slot);
@@ -4849,7 +4883,7 @@ mod tests {
                     assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
                     Ok(generation)
                 },
-                |_, _, _| {},
+                |_, _, _| Ok(()),
                 |_| {},
                 || false,
                 || {
@@ -4893,7 +4927,7 @@ mod tests {
                 booted_again = true;
                 Ok(generation)
             },
-            |_, _, _| {},
+            |_, _, _| Ok(()),
             |_| {},
             || false,
             || {
@@ -4919,6 +4953,26 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn direct_open_fails_if_facts_publication_was_refused() {
+        let _guard = test_quarantine_lock();
+        let revoked = std::cell::Cell::new(true);
+        let res = open_with(
+            ptr::null_mut(),
+            0x105,
+            8,
+            || Ok(1),
+            |_, _, _| if revoked.get() { Err(EIO) } else { Ok(()) },
+            |_| revoked.set(false),
+            || false,
+            || panic!("direct open never parks"),
+            || if revoked.get() { EIO } else { 0 },
+            |_, _| true,
+        );
+        assert!(!revoked.get());
+        assert_eq!(res, Err(EIO));
     }
 
     #[test]
@@ -5186,7 +5240,7 @@ mod tests {
                             gpu_id,
                             9,
                             || panic!("booted GPU must reuse its active generation"),
-                            |_, _, _| {},
+                            |_, _, _| Ok(()),
                             |_| {},
                             || true,
                             || (0, false),

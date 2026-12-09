@@ -113,6 +113,8 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p ? p->dsn : 0;}
 void fixture_pci_set_dsn(struct nv_rs_pci *p,u64 dsn){p->dsn=dsn;}
 void fixture_pci_set_quiesce_error(int error){mock_quiesce_error=error;}
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){return fixture_pci_quiesce_dma_inner(p);}
+void fixture_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering) { p->aer_recovering = recovering; }
+bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { return p && p->aer_recovering; }
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)

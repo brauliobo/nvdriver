@@ -32,6 +32,7 @@ struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
 struct nv_rs_pci {
+    bool aer_recovering;
     struct device dev;
     u64 mask, dsn;
     unsigned refs, dma_users, bits;

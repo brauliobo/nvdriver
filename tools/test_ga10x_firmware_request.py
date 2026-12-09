@@ -701,9 +701,12 @@ mod attach {
             let dma_closed = disabled.is_ok() || (disabled == Err(ESTALE) && !dma_exposed);
             FiniStatus { dma_closed, pending_hbm_baseline: 0 }
         }
+        fn fini_without_dma(&mut self) -> FiniStatus { unreachable!("fixture is outside AER recovery") }
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_is_aer_recovering(_: *mut c_void) -> bool { false }
     @ALLOC_STATE@
     @BOOT_FAILURE@
     @FINISH_BOOT_FAILURE@
@@ -1136,15 +1139,17 @@ def main() -> int:
         type=Path,
         help="[src/nvidia/kernel/ga10x_gsp.rs] src/nvidia/src/gpu/gsp_image.rs",
     )
-    parser.add_argument("--source", dest="source_option", type=Path, help="ga10x_gsp.rs in the source tree to test")
+    parser.add_argument(
+        "--source", dest="source_options", action="append", type=Path, help="ga10x_gsp.rs in the source tree to test"
+    )
     parser.add_argument("--core", type=Path, help="src/nvidia/src/gpu/ga10x_gsp.rs (defaults beside image)")
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--emit-only", type=Path)
     args = parser.parse_intermixed_args()
-    if args.source_option is not None:
-        if len(args.paths) != 1:
+    if args.source_options:
+        if len(args.source_options) != 1 or len(args.paths) != 1:
             parser.error("specify the image path and specify the kernel source once, as a positional argument or with --source")
-        source, image = args.source_option, args.paths[0]
+        source, image = args.source_options[0], args.paths[0]
     elif len(args.paths) == 2:
         source, image = args.paths
     else:
@@ -1202,13 +1207,19 @@ class SourceTreeTest(unittest.TestCase):
             )
             self.assertIn(signature + "/* selected fixture */", harness_intermixed.read_text())
 
-            dup = subprocess.run(
-                [sys.executable, __file__, str(selected / "ga10x_gsp.rs"),
-                 "--source", str(selected / "ga10x_gsp.rs"), str(image),
-                 "--emit-only", str(harness_intermixed)],
-                check=False, capture_output=True, timeout=10,
-            )
-            self.assertNotEqual(dup.returncode, 0)
+            selected_source = str(selected / "ga10x_gsp.rs")
+            for duplicate_sources in (
+                [selected_source, "--source", selected_source],
+                ["--source", str(kernel / "ga10x_gsp.rs"), "--source", selected_source],
+            ):
+                with self.subTest(duplicate_sources=duplicate_sources):
+                    dup = subprocess.run(
+                        [sys.executable, __file__, *duplicate_sources, str(image),
+                         "--emit-only", str(harness_intermixed)],
+                        check=False, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(dup.returncode, 2)
+                    self.assertIn("specify the kernel source once", dup.stderr)
 
 
 if __name__ == "__main__":

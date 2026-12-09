@@ -672,7 +672,7 @@ fn incomplete_status_record_stays_queued_until_whole() {
 #[test]
 fn stale_record_before_an_incomplete_one_retires_only_the_stale_one() {
     // a stale (MCTP_MAGIC_SEEN) 1-element record at the head, then a 3-element record GSP publishes one element at a
-    // time: receive_status_whole retires the stale record, leaves the next one queued until it is whole, then reads
+    // time: receive_status_whole reports retirement of the stale record before reading the next head, then reads
     // it once
     let mut regs = LogRegs {
         values: [0; 0x100],
@@ -739,6 +739,10 @@ fn stale_record_before_an_incomplete_one_retires_only_the_stale_one() {
         assert_eq!(gsp.tx_submit(regs, 1), Ok(()));
     };
     publish(&mut regs, &mut st, &stale);
+    assert_eq!(
+        receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(Received::Stale)
+    );
     for i in 0..3usize {
         publish(&mut regs, &mut st, &rec[i * 0x1000..(i + 1) * 0x1000]);
         if i == 2 {

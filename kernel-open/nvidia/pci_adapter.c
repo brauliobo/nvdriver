@@ -145,6 +145,7 @@ struct nv_rs_pci {
     struct kref refs;
     bool removed;
     bool suspend_dma_revoked;
+    bool aer_recovering;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool retained_dma;
@@ -1055,6 +1056,14 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 {
     return p && READ_ONCE(p->suspend_dma_revoked);
+}
+void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
+{
+    smp_store_release(&p->aer_recovering, recovering);
+}
+bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
+{
+    return p && smp_load_acquire(&p->aer_recovering);
 }
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {

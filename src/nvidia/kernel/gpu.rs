@@ -1650,10 +1650,7 @@ fn store_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) ->
     let key = gp100_bdf_key(id);
     let _guard = ClockRetentionGuard::lock();
     let slots = unsafe { &mut *RETAINED_GP100_BASELINES.0.get() };
-    if let Some(slot) = slots.iter_mut().find(|slot| slot.bdf_key == key) {
-        if (slot.dsn, slot.boot0) != (dsn, boot0) {
-            return false;
-        }
+    if let Some(slot) = slots.iter_mut().find(|slot| (slot.bdf_key, slot.dsn, slot.boot0) == (key, dsn, boot0)) {
         if slot.baseline == 0 {
             slot.baseline = baseline;
         }
@@ -1671,13 +1668,14 @@ fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) 
     let key = gp100_bdf_key(id);
     let _guard = ClockRetentionGuard::lock();
     let slots = unsafe { &*RETAINED_GP100_BASELINES.0.get() };
-    let Some(slot) = slots.iter().find(|slot| slot.bdf_key == key && slot.boot0 == boot0 && slot.baseline != 0) else {
-        return Ok(0);
-    };
-    if dsn == 0 || slot.dsn == 0 {
-        return Err(-11);
+    let mut unverified = false;
+    for slot in slots.iter().filter(|slot| slot.bdf_key == key && slot.boot0 == boot0 && slot.baseline != 0) {
+        if dsn != 0 && slot.dsn == dsn {
+            return Ok(slot.baseline);
+        }
+        unverified |= dsn == 0 || slot.dsn == 0;
     }
-    Ok(if slot.dsn == dsn { slot.baseline } else { 0 })
+    if unverified { Err(-11) } else { Ok(0) }
 }
 
 fn clear_retained_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32) {
@@ -3446,7 +3444,7 @@ mod pm_tests {
     }
 
     #[test]
-    fn gp100_reservation_and_retention_refuse_a_different_identity_at_the_same_bdf() {
+    fn gp100_replacements_keep_independent_baselines_at_the_same_bdf() {
         let id = PciIdentity { domain: 0, bus: 0x3b, slot: 1, function: 0, is_virtfn: false };
         let dsn = 0x1234_5678_9abc_def0;
         let boot0 = 0x1320_00a1;
@@ -3455,17 +3453,16 @@ mod pm_tests {
         assert!(reserve_gp100_baseline_slot(id, dsn, boot0));
         assert!(retain_gp100_baseline_for_identity(id, dsn, boot0, baseline));
         for (changed_dsn, changed_boot0) in [(dsn + 1, boot0), (dsn, boot0 + 1)] {
-            assert!(!reserve_gp100_baseline_slot(id, changed_dsn, changed_boot0));
-            assert!(!retain_gp100_baseline_for_identity(id, changed_dsn, changed_boot0, baseline + 1));
             assert_eq!(load_retained_gp100_baseline_verified(id, changed_dsn, changed_boot0), Ok(0));
-            clear_retained_gp100_baseline(id, changed_dsn, changed_boot0);
-            assert!(reserve_gp100_baseline_slot(id, dsn, boot0));
+            assert!(reserve_gp100_baseline_slot(id, changed_dsn, changed_boot0));
+            assert!(retain_gp100_baseline_for_identity(id, changed_dsn, changed_boot0, baseline + 1));
+            assert_eq!(load_retained_gp100_baseline_verified(id, changed_dsn, changed_boot0), Ok(baseline + 1));
             assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(baseline));
         }
-        clear_retained_gp100_baseline(id, dsn, boot0);
-        assert!(reserve_gp100_baseline_slot(id, dsn + 1, boot0));
-        assert_eq!(load_retained_gp100_baseline_verified(id, dsn + 1, boot0), Ok(0));
         clear_retained_gp100_baseline(id, dsn + 1, boot0);
+        clear_retained_gp100_baseline(id, dsn, boot0 + 1);
+        assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(baseline));
+        clear_retained_gp100_baseline(id, dsn, boot0);
     }
 
     #[test]

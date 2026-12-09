@@ -547,7 +547,7 @@ pub fn receive_status(
     staging: &mut [u8],
 ) -> Result<Option<u8>, QueueError> {
     let mut max_retries = 3u32;
-    let mut seen_ignores = 16u32;
+    let mut seen_ignores = MAX_STALE_STATUS_RECORDS;
     let mut n_elements = 1u32;
     let mut status: Result<(), QueueError> = Ok(());
     let mut retries = 0u32;
@@ -676,44 +676,38 @@ pub fn peek_status(
     Ok(StatusPeek::Ready)
 }
 
+pub const MAX_STALE_STATUS_RECORDS: u32 = 16;
+
 /// What [`receive_status_whole`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Received {
     /// A record was read into `staging` and retired: its NVDM type.
     Record(u8),
+    /// A previously seen record was retired.
+    Stale,
     /// The queue is empty.
     Empty,
     /// The head record is not yet published whole: left queued, nothing consumed.
     Incomplete,
 }
 
-/// Not part of the reference: [`receive_status`] for production callers. Every new head of the queue is checked with
-/// [`peek_status`] before anything of it is consumed: stale (`MCTP_MAGIC_SEEN`) records are retired here, as the
-/// reference retires them (16 skipped, the 17th retired with `InvalidData`), and `receive_status` is called only for
-/// a whole, unseen head, so it neither skips into nor retires a record whose elements are still being published.
+/// Checks the head with [`peek_status`] and retires at most one record. A partially published
+/// record remains queued, and the caller can cancel after retiring a stale record.
 pub fn receive_status_whole(
     q: &mut Msgq,
     regs: &mut impl Regs,
     mem: &mut impl QueueMem,
     staging: &mut [u8],
 ) -> Result<Received, QueueError> {
-    let mut seen_ignores = 16u32;
-    loop {
-        match peek_status(q, regs, mem)? {
-            StatusPeek::Empty => return Ok(Received::Empty),
-            StatusPeek::Incomplete => return Ok(Received::Incomplete),
-            StatusPeek::Stale(n) => {
-                q.rx_mark_consumed(regs, n)?;
-                if seen_ignores == 0 {
-                    return Err(QueueError::InvalidData);
-                }
-                seen_ignores -= 1;
-            }
-            StatusPeek::Ready => {
-                return receive_status(q, regs, mem, staging)
-                    .map(|r| r.map_or(Received::Empty, Received::Record));
-            }
+    match peek_status(q, regs, mem)? {
+        StatusPeek::Empty => Ok(Received::Empty),
+        StatusPeek::Incomplete => Ok(Received::Incomplete),
+        StatusPeek::Stale(n) => {
+            q.rx_mark_consumed(regs, n)?;
+            Ok(Received::Stale)
         }
+        StatusPeek::Ready => receive_status(q, regs, mem, staging)
+            .map(|r| r.map_or(Received::Empty, Received::Record)),
     }
 }
 

@@ -85,6 +85,8 @@ pub(crate) const PM_QUARANTINE_NONE: u32 = 0;
 pub(crate) const PM_QUARANTINE_PERMANENT: u32 = 2;
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const PM_QUARANTINE_BOOT_IN_PROGRESS: u32 = 3;
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const PM_QUARANTINE_UNCONFIRMED: u32 = 4;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
 const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
@@ -2248,8 +2250,12 @@ impl NodeLockGuard {
         Self { _guard: TEST_NODE_LOCK.lock().unwrap() }
     }
 
+    pub(crate) fn try_acquire() -> Option<Self> {
+        TEST_NODE_LOCK.try_lock().ok().map(|guard| Self { _guard: guard })
+    }
+
     pub(crate) fn test_available() -> bool {
-        TEST_NODE_LOCK.try_lock().is_ok()
+        Self::try_acquire().is_some()
     }
 }
 
@@ -2262,6 +2268,18 @@ impl NodeLockGuard {
         }
         unsafe { nv_rs_rmapi_node_lock() };
         Self
+    }
+
+    #[inline]
+    pub(crate) fn try_acquire() -> Option<Self> {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_trylock() -> i32;
+        }
+        if unsafe { nv_rs_rmapi_node_trylock() } != 0 {
+            Some(Self)
+        } else {
+            None
+        }
     }
 }
 
@@ -2313,6 +2331,8 @@ impl NativeDeviceIdentity {
 }
 
 const QUARANTINE_PUBLISHING: u64 = 1 << 63;
+const QUARANTINE_ADDRESS_WIDE: u64 = 1 << 62;
+const QUARANTINE_FLAGS: u64 = QUARANTINE_PUBLISHING | QUARANTINE_ADDRESS_WIDE;
 
 struct DmaQuarantineEntry {
     key: AtomicU64,
@@ -2363,12 +2383,15 @@ impl DmaQuarantineSet {
                 Ok(_) => {
                     entry.dsn.store(device.dsn, Ordering::Relaxed);
                     entry.config.store(device.config, Ordering::Relaxed);
-                    entry.key.store(key, Ordering::Release);
+                    entry.key.fetch_and(!QUARANTINE_PUBLISHING, Ordering::Release);
                     return;
                 }
                 Err(state) => state,
             };
-            if state == key && entry.identity() == device {
+            if state & !QUARANTINE_FLAGS == key {
+                if state == (key | QUARANTINE_PUBLISHING) || (state == key && entry.identity() != device) {
+                    entry.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
+                }
                 return;
             }
         }
@@ -2383,8 +2406,8 @@ impl DmaQuarantineSet {
         let key = u64::from(gpu_id) + 1;
         self.entries.iter().any(|entry| {
             let state = entry.key.load(Ordering::Acquire);
-            state == (key | QUARANTINE_PUBLISHING)
-                || (state == key && device.is_none_or(|device| entry.identity().matches(device)))
+            state & !QUARANTINE_FLAGS == key
+                && (state != key || device.is_none_or(|device| entry.identity().matches(device)))
         })
     }
 
@@ -3059,11 +3082,11 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32, pci: *mut c_void) -
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void) -> u32 {
+pub extern "C" fn nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void, nonblocking: bool) -> u32 {
     if NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id, Some(NativeDeviceIdentity::read(pci))) {
         return PM_QUARANTINE_PERMANENT;
     }
-    crate::ga10x::quarantine_state_for_pci(gpu_id, pci)
+    crate::ga10x::quarantine_state_for_pci(gpu_id, pci, nonblocking)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3080,6 +3103,7 @@ std::thread_local! {
     static TEST_REVOKED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
     static TEST_REMOVED_PCI: core::cell::Cell<Option<*mut c_void>> = const { core::cell::Cell::new(None) };
     static TEST_REVOKE_AT_QUEUE_STORE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_AFTER_QUEUE_STORE: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3117,6 +3141,11 @@ pub(crate) fn test_revoke_at_queue_store() {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_after_queue_store(hook: fn()) {
+    TEST_AFTER_QUEUE_STORE.with(|slot| assert!(slot.replace(Some(hook)).is_none()));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_queue_commit_gate(pci: *mut c_void) -> Result<(), i32> {
     if TEST_REVOKE_AT_QUEUE_STORE.with(|flag| flag.replace(false)) {
         test_revoke_pci_for_suspend(pci);
@@ -3148,6 +3177,9 @@ pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32) 
         test_queue_commit_gate(pci)?;
         core::sync::atomic::fence(Ordering::Release);
         unsafe { ptr::write_volatile(dst, value) };
+        if let Some(hook) = TEST_AFTER_QUEUE_STORE.with(|slot| slot.take()) {
+            hook();
+        }
         Ok(())
     }
 }
@@ -3534,8 +3566,15 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 /// [`nv_rs_gpu_pm_quarantine_state_for_pci`].
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
-    nv_rs_gpu_pm_retry_dma_leases(gpu_id);
+pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32, nonblocking: bool) -> i32 {
+    if nonblocking {
+        let Some(_node_guard) = NodeLockGuard::try_acquire() else {
+            return -16;
+        };
+        retry_dma_leases(gpu_id);
+    } else {
+        nv_rs_gpu_pm_retry_dma_leases(gpu_id);
+    }
     if nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()) == PM_QUARANTINE_NONE {
         0
     } else {
@@ -6288,6 +6327,31 @@ mod tests {
         assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn successive_native_dma_failures_consume_one_entry_per_pci_address() {
+        let set = DmaQuarantineSet::new();
+        let address = 0x100;
+        let original = NativeDeviceIdentity { dsn: 1, config: 0 };
+        let replacement = NativeDeviceIdentity { dsn: 2, config: 0 };
+        set.record(address, original);
+        set.record(address, original);
+        assert!(!set.is_quarantined(address, Some(replacement)));
+
+        for dsn in 2..=MAX_QUARANTINED_GPUS as u64 * 2 {
+            let device = NativeDeviceIdentity { dsn, config: 0 };
+            set.record(address, device);
+            assert!(set.is_quarantined(address, Some(device)));
+        }
+        assert!(set.is_quarantined(address, Some(original)));
+        assert!(set.is_quarantined(address, Some(NativeDeviceIdentity { dsn: u64::MAX - 1, config: 0 })));
+        for unrelated in 0..MAX_QUARANTINED_GPUS as u32 - 1 {
+            assert!(!set.is_quarantined(unrelated, Some(original)));
+            set.record(unrelated, original);
+        }
+        assert!(!set.is_quarantined(address + 1, None));
+    }
+
     #[test]
     fn dma_quarantine_set_tracks_gpu_zero_and_fails_closed_on_overflow() {
         let set = DmaQuarantineSet::new();
@@ -6338,11 +6402,11 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(gpu_a, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a, false), -5);
 
         // Unaffected GPU stays clean.
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b, ptr::null_mut()), PM_QUARANTINE_NONE);
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b), 0);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b, false), 0);
         assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_b, false), 0);
 
         reset_native_quarantine_for_test();
@@ -6378,7 +6442,7 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(active_gpu, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu, false), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu, ptr::null_mut()), PM_QUARANTINE_NONE);
 
         reset_native_quarantine_for_test();
@@ -6406,7 +6470,7 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, false), -5);
 
         reset_native_quarantine_for_test();
     }
@@ -6455,11 +6519,11 @@ mod tests {
             assert!(!has_session_for(gpu_id));
             if expected == 0 {
                 assert_eq!(unsafe { fixture_live_dma() }, 0);
-                assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, pci), PM_QUARANTINE_NONE);
+                assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, pci, false), PM_QUARANTINE_NONE);
             } else {
                 assert_eq!(unsafe { fixture_live_dma() }, 1);
                 assert_eq!(
-                    nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, pci),
+                    nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, pci, false),
                     PM_QUARANTINE_PERMANENT
                 );
                 if error == 0 {
@@ -6502,11 +6566,11 @@ mod tests {
             assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id), -5);
         });
         assert_eq!(
-            nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, original),
+            nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, original, false),
             PM_QUARANTINE_PERMANENT
         );
         assert_eq!(
-            nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, replacement),
+            nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, replacement, false),
             PM_QUARANTINE_NONE
         );
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id, original), PM_QUARANTINE_PERMANENT);

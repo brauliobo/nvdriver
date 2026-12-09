@@ -55,7 +55,6 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
-    bool aer_recovering;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -771,7 +770,6 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 
 int nv_rs_runtime_park(struct nv_rs_pci *pci, bool *dma_live)
 {
-    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     int ev;
     while ((ev = nv_rs_runtime_park_wait(pci)) > 0) {
         if (ev == 1)
@@ -779,7 +777,7 @@ int nv_rs_runtime_park(struct nv_rs_pci *pci, bool *dma_live)
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
     }
-    *dma_live = !owner || !smp_load_acquire(&owner->aer_recovering);
+    *dma_live = !nv_rs_pci_is_aer_recovering(pci);
     return ev;
 }
 
@@ -925,7 +923,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
-    if (smp_load_acquire(&owner->aer_recovering))
+    if (nv_rs_pci_is_aer_recovering(owner->pci))
         return -EAGAIN;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lifecycle_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
@@ -945,7 +943,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     mutex_lock(&owner->runtime_lifecycle_lock);
     spin_lock(&owner->runtime_lock);
-    err = owner->aer_recovering ? -EAGAIN : 0;
+    err = nv_rs_pci_is_aer_recovering(pci) ? -EAGAIN : 0;
     spin_unlock(&owner->runtime_lock);
     if (err) {
         mutex_unlock(&owner->runtime_lifecycle_lock);
@@ -1163,7 +1161,7 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     spin_lock(&owner->runtime_lock);
-    smp_store_release(&owner->aer_recovering, recovering);
+    nv_rs_pci_set_aer_recovering(owner->pci, recovering);
     spin_unlock(&owner->runtime_lock);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
@@ -1410,20 +1408,20 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (nv_rs_runtime_stop_pending(owner) ||
-        smp_load_acquire(&owner->aer_recovering) ||
+        nv_rs_pci_is_aer_recovering(owner->pci) ||
         (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
          !nv_rs_gpu_pm_has_resume_failed(owner->gpu)))
         return -EBUSY;
     if (smp_load_acquire(&owner->runtime_started)) {
         if (nv_rs_runtime_stop_pending(owner) ||
-            smp_load_acquire(&owner->aer_recovering))
+            nv_rs_pci_is_aer_recovering(owner->pci))
             return -EBUSY;
         return 0;
     }
     if ((READ_ONCE(owner->runtime_task) && !completion_done(&owner->runtime_stopped)) ||
         atomic_read(&owner->runtime_starting) > 0 ||
         nv_rs_runtime_stop_pending(owner) ||
-        smp_load_acquire(&owner->aer_recovering))
+        nv_rs_pci_is_aer_recovering(owner->pci))
         return -EBUSY;
 
     /* misc_open holds its registration lock through this callback.
