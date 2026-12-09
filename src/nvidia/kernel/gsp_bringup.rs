@@ -2926,6 +2926,11 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
+/// Reports the PM/AER resume-admission quarantine state for the specific PCI device `pci` at
+/// `gpu_id`, checking both attached state and detached unconfirmed-stop records by DSN / PCI
+/// identity. This governs whether Bus Master may be restored or the PCI device resumed; a `0`
+/// result from [`nv_rs_gpu_pm_retry_retained_cleanup`] only reflects attached cleanup status and
+/// does not override this admission check.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -3275,9 +3280,13 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 }
 
 /// Retries releasing retained PCI DMA leases while preserving their backing pages.
-/// Returns the PM admission status. An attached GA10x device whose falcon stop went unconfirmed
-/// returns `-EIO` even after its leases drain and must keep Bus Master disabled. Removal clears
-/// that device's PM refusal, and any remaining detached GA10x DMA is still eligible for cleanup.
+/// Returns `0` when no attached GA10x or native quarantine remains on `gpu_id`, or `-5` (`-EIO`)
+/// when attached quarantine persists (an attached GA10x device whose falcon stop went unconfirmed
+/// returns `-EIO` even after its leases drain and must keep Bus Master disabled). Removal clears
+/// the attached-slot refusal while leaving any remaining detached GA10x DMA eligible for cleanup,
+/// so a `0` cleanup result only indicates attached cleanup status and does NOT authorize
+/// restoring Bus Master or resuming the PCI device; PCI resume admission remains governed by
+/// [`nv_rs_gpu_pm_quarantine_state_for_pci`].
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {

@@ -1425,7 +1425,9 @@ pub enum LargeReply {
 pub enum LargeRpcErr {
     /// More records than RPC_LARGE_MAX_RECORDS.
     TooLarge,
-    /// The send of a record failed: errno, and whether an earlier record is on the queue.
+    /// The send of a record failed: errno, and whether any record was published,
+    /// including the failed record itself (callers must not fall back to another
+    /// implementation in either case when the flag is `true`).
     Push(i32, bool),
     /// The wait for a reply record failed.
     Wait(i32),

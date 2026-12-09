@@ -579,6 +579,15 @@ mod attach {
                 _ => panic!("unexpected register {reg:#x}"),
             }
         }
+        fn wr_unless_revoked(&self, reg: u32, value: u32) -> Result<(), i32> {
+            let dev = unsafe { &mut *self.0.cast::<Device>() };
+            if dev.revoked {
+                return Err(EIO);
+            }
+            assert_eq!(dev.bus_master.last(), Some(&true));
+            dev.flush_writes.push((reg, value));
+            Ok(())
+        }
     }
     unsafe fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32 {
         let dev = unsafe { &mut *pci.cast::<Device>() };
@@ -622,9 +631,19 @@ mod attach {
         fn addr(&self) -> u64 { self.0 }
         fn free(&mut self, _: &mut LinuxDma) { self.0 = 0; }
     }
-    struct RevocationCheckedPciRegIo;
+    struct RevocationCheckedPciRegIo {
+        pci: *mut c_void,
+        last_err: i32,
+        writes_succeeded: u32,
+    }
     impl RevocationCheckedPciRegIo {
-        fn new(_: *mut c_void) -> Self { Self }
+        fn new(pci: *mut c_void) -> Self {
+            Self { pci, last_err: 0, writes_succeeded: 0 }
+        }
+        fn writes_succeeded(&self) -> u32 { self.writes_succeeded }
+        fn errno(&self, protocol_error: i32) -> i32 {
+            if self.last_err == 0 { protocol_error } else { self.last_err }
+        }
     }
     mod fsp {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
@@ -736,6 +755,7 @@ mod attach {
             let mut h = alloc_state().unwrap();
             let g = h.get();
             g.pci = (&raw mut dev).cast();
+            g.regs = Regs(g.pci);
             g.dma = unsafe { LinuxDma::from_owned_pci(g.pci, 32).ok().unwrap() };
             g.fw_family = GspFirmwareChipFamily::Tu10x;
             assert_eq!(g.setup_sysmem_flush(), result);
@@ -750,6 +770,25 @@ mod attach {
                 assert_eq!(g.sysmem_flush.addr(), addr);
             }
         }
+    }
+
+    #[test]
+    fn turing_refused_flush_write_leaves_flag_clear_and_returns_error() {
+        let mut dev = Device {
+            flush_addr: 0x34_5678_9000,
+            revoke_after_enable: true,
+            ..Device::default()
+        };
+        let mut h = alloc_state().unwrap();
+        let g = h.get();
+        g.pci = (&raw mut dev).cast();
+        g.regs = Regs(g.pci);
+        g.dma = unsafe { LinuxDma::from_owned_pci(g.pci, 32).ok().unwrap() };
+        g.fw_family = GspFirmwareChipFamily::Tu10x;
+        assert_eq!(g.setup_sysmem_flush(), Err(EIO));
+        assert!(!g.sysmem_flush_programmed);
+        assert!(dev.flush_writes.is_empty());
+        assert!(g.fini().dma_closed);
     }
 }
 
