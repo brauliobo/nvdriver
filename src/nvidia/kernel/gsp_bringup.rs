@@ -3054,9 +3054,13 @@ type TestRegisters = (
 type TestReadHook = (*mut c_void, u32, u32, std::boxed::Box<dyn FnOnce()>);
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
+type TestReadObserver = (*mut c_void, u32, u32, std::boxed::Box<dyn FnMut(u32)>);
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
     static TEST_REGISTERS: std::cell::RefCell<Option<TestRegisters>> = const { std::cell::RefCell::new(None) };
     static TEST_READ_HOOK: std::cell::RefCell<Option<TestReadHook>> = const { std::cell::RefCell::new(None) };
+    static TEST_READ_OBSERVER: std::cell::RefCell<Option<TestReadObserver>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -3082,6 +3086,31 @@ pub(crate) fn test_with_pci_read_hook(
             .is_none());
     });
     let _reset = ResetReadHook;
+    run();
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_with_pci_read_observer(
+    pci: *mut c_void,
+    offset: u32,
+    on_read: impl FnMut(u32) + 'static,
+    run: impl FnOnce(),
+) {
+    struct ResetReadObserver;
+    impl Drop for ResetReadObserver {
+        fn drop(&mut self) {
+            TEST_READ_OBSERVER.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    TEST_READ_OBSERVER.with(|slot| {
+        assert!(slot
+            .replace(Some((pci, offset, 0, std::boxed::Box::new(on_read))))
+            .is_none());
+    });
+    let _reset = ResetReadObserver;
     run();
 }
 
@@ -3156,6 +3185,26 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
         });
         if let Some(hook) = hook {
             hook();
+        }
+        let observer = TEST_READ_OBSERVER.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let (obs_pci, obs_offset, count, _) = guard.as_mut()?;
+            if *obs_pci != pci || *obs_offset != offset {
+                return None;
+            }
+            *count += 1;
+            let count = *count;
+            let (_, _, _, cb) = guard.take().unwrap();
+            Some((count, cb))
+        });
+        if let Some((count, mut cb)) = observer {
+            cb(count);
+            TEST_READ_OBSERVER.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some((pci, offset, count, cb));
+                }
+            });
         }
     }
     res

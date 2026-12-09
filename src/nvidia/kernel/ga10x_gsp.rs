@@ -4700,6 +4700,21 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     fn wr(&mut self, addr: u32, value: u32) {
         self.gsp.wr(addr, value)
     }
+    fn wr_dma_cmd(&mut self, addr: u32, value: u32) -> Result<(), u32> {
+        let was_cancelled = self.gsp.boot_cancelled.get();
+        self.gsp
+            .with_live_boot(|| self.gsp.regs.wr_unless_revoked(addr, value))
+            .map_err(|e| {
+                if e == EIO
+                    && !was_cancelled
+                    && self.gsp.boot_cancelled.get()
+                    && self.gsp.is_clean_boot_cancellation()
+                {
+                    self.boot_cancelled = true;
+                }
+                0x55u32
+            })
+    }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
         self.poll_hs(|g| match pci_read32(g.pci, addr) {
             Ok(v) if v != u32::MAX => Some(v & mask == value),
@@ -5654,6 +5669,7 @@ pub(crate) struct BootFailure {
     pub dma_leaked: bool,
     pub pending_hbm: u32,
     pub launch_reached: bool,
+    pub cancellation_requested: bool,
     pub cancelled_cleanly: bool,
     pub retained: Option<Heap<Ga10xGsp>>,
 }
@@ -5672,15 +5688,15 @@ pub(crate) fn finish_boot_failure(
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     let fini = g.fini();
     let dma_leaked = !fini.dma_closed;
-    let cancelled_cleanly = boot_cancelled
-        && err == EIO
+    let cancellation_requested = boot_cancelled && err == EIO;
+    let cancelled_cleanly = cancellation_requested
         && fini.dma_closed
         && fini.pending_hbm_baseline == 0
         && !g.is_boot_teardown_skipped()
         && !(!pci.is_null() && pci_is_removed(pci))
         && !unsafe { boot_dma_invalidated_for(pci, suspend_gen) };
     // EIO marks orderly cancellation. Report ENODEV unless teardown confirmed a clean stop.
-    let reported = if boot_cancelled && err == EIO && !cancelled_cleanly {
+    let reported = if cancellation_requested && !cancelled_cleanly {
         ENODEV
     } else {
         err
@@ -5691,6 +5707,7 @@ pub(crate) fn finish_boot_failure(
         dma_leaked,
         pending_hbm: fini.pending_hbm_baseline,
         launch_reached,
+        cancellation_requested,
         cancelled_cleanly,
         retained,
     }
@@ -5749,6 +5766,7 @@ pub(crate) fn boot(
             dma_leaked: false,
             pending_hbm: 0,
             launch_reached: false,
+            cancellation_requested: false,
             cancelled_cleanly: false,
             retained: None,
         });
@@ -5780,6 +5798,7 @@ pub(crate) fn boot(
             dma_leaked: false,
             pending_hbm: 0,
             launch_reached: false,
+            cancellation_requested: false,
             cancelled_cleanly: false,
             retained: None,
         }
@@ -6532,7 +6551,8 @@ mod tests {
         };
         use crate::gsp_bringup::{
             reset_native_quarantine_for_test, test_clear_pci_suspend_revoked, test_quarantine_lock,
-            test_revoke_pci_for_suspend, test_with_pci_read_hook, test_with_pci_register_writes,
+            test_revoke_pci_for_suspend, test_with_pci_read_hook, test_with_pci_read_observer,
+            test_with_pci_register_writes,
         };
         use nv_rs_core::gpu::gsp_gmc::HsFalconIo;
         use nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY;
@@ -6660,19 +6680,24 @@ mod tests {
         let mut wait_halt_regs = base_regs;
         wait_halt_regs[8] = (GSP + 0x100, 0);
         let mut ev_res = Ok(());
+        let halt_reads = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let halt_reads_hook = std::rc::Rc::clone(&halt_reads);
         let writes = test_with_pci_register_writes(pci, wait_halt_regs, None, || {
-            test_with_pci_read_hook(
+            test_with_pci_read_observer(
                 pci,
                 GSP + 0x100,
-                1,
-                move || {
-                    assert_eq!(end(gpu_id, true), Err(EIO));
+                move |reads| {
+                    halt_reads_hook.set(reads);
+                    if reads == 2 {
+                        assert_eq!(end(gpu_id, true), Err(EIO));
+                    }
                 },
                 || {
                     ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
                 },
             );
         });
+        assert_eq!(halt_reads.get(), 2);
         assert!(writes.contains(&(GSP + 0x100, 2)));
         assert!(!writes.contains(&(SEC2 + 0x100, 2)));
         assert!(!writes.contains(&(SEC2 + 0x130, 2)));
@@ -6688,6 +6713,54 @@ mod tests {
         assert_eq!(failed.error, EIO);
         assert!(!failed.dma_leaked);
         assert_eq!(failed.pending_hbm, 0);
+        assert!(failed.cancellation_requested);
+        assert!(failed.cancelled_cleanly);
+        assert!(failed.retained.is_none());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+
+        // Case A5: Orderly BOOTING_LOST cancellation between a matching `DMATRFCMD` `poll_hs` read
+        // and `GspHs::wr_dma_cmd()` must NOT write `DMATRFCMD`, must propagate `Err(EIO)` out of
+        // `gmc_event_gmc`, and must preserve `cancelled_cleanly`.
+        let pci = unsafe { fixture_pci_create() };
+        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = new_gmc_state(pci, boot_gen, true);
+        let size = stage_exec_hs_binary(state.get());
+        let imem_off = ELEM_GMC_DATA + gsp_gmc::hs_params::ucode_imem_size();
+        let elem =
+            unsafe { core::slice::from_raw_parts_mut(state.get().elem, fw::MAX_ELEMENT_BYTES) };
+        elem[imem_off..imem_off + 4].copy_from_slice(&256u32.to_le_bytes());
+        let mut ev_res = Ok(());
+        let writes = test_with_pci_register_writes(pci, base_regs, None, || {
+            test_with_pci_read_hook(
+                pci,
+                GSP + 0x118,
+                1,
+                move || {
+                    assert_eq!(end(gpu_id, true), Err(EIO));
+                },
+                || {
+                    ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+                },
+            );
+        });
+        assert!(writes.contains(&(GSP + 0x114, 0)));
+        assert!(writes.contains(&(GSP + 0x11c, 0)));
+        assert!(!writes.iter().any(|&(off, _)| off == GSP + 0x118));
+        assert!(!writes.contains(&(GSP + 0x100, 2)));
+        assert_eq!(ev_res, Err(EIO));
+        assert!(!state.get().running);
+        assert!(state.get().boot_cancelled.get());
+
+        let mut failed = None;
+        test_with_pci_register_writes(pci, base_regs, None, || {
+            failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
+        });
+        let failed = failed.unwrap();
+        assert_eq!(failed.error, EIO);
+        assert!(!failed.dma_leaked);
+        assert_eq!(failed.pending_hbm, 0);
+        assert!(failed.cancellation_requested);
         assert!(failed.cancelled_cleanly);
         assert!(failed.retained.is_none());
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);

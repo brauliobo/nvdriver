@@ -1868,6 +1868,10 @@ pub mod hs_regs {
 pub trait HsFalconIo {
     fn rd(&mut self, addr: u32) -> u32;
     fn wr(&mut self, addr: u32, value: u32);
+    fn wr_dma_cmd(&mut self, addr: u32, value: u32) -> core::result::Result<(), u32> {
+        self.wr(addr, value);
+        Ok(())
+    }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> core::result::Result<(), u32>;
     /// `kgspWaitForProcessorSuspend_HAL(..., NV_FALSE)`: `MAILBOX0 & 0x80000000` without processing RPCs.
     fn wait_processor_suspend(&mut self) -> core::result::Result<(), u32>;
@@ -1907,7 +1911,7 @@ fn hs_dma_transfer(
         io.poll(DMATRFCMD, DMATRFCMD_FULL, 0)?;
         io.wr(DMATRFMOFFS, dest & 0x00ff_ffff);
         io.wr(DMATRFFBOFFS, mem_off);
-        io.wr(DMATRFCMD, cmd);
+        io.wr_dma_cmd(DMATRFCMD, cmd)?;
         done += BLK;
         dest = dest.wrapping_add(BLK);
         mem_off = mem_off.wrapping_add(BLK);
