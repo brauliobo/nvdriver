@@ -2230,14 +2230,26 @@ impl LiveEngine {
                                  parent_link_idx: u32,
                                  is_leaf: bool|
          -> Result<(u64, Option<u32>), NvStatus> {
+            let pde0_lo = if is_leaf {
+                let lo = self.pramin_read64_checked(entry_addr - 8)?;
+                if Self::mmu_entry_half_all_ones(lo) {
+                    return Err(status::INVALID_STATE);
+                }
+                lo
+            } else {
+                0
+            };
             let existing = self.pramin_read64_checked(entry_addr)?;
             if Self::mmu_entry_half_all_ones(existing) {
                 return Err(status::INVALID_STATE);
             }
+            if is_leaf && pde0_lo != 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
             // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
             match existing & 0x7 {
                 0x2 => Ok((((existing >> 8) << 12), None)),
-                0x0 => {
+                0x0 if existing == 0 => {
                     if created_links.len() >= NO_CREATED_LINK as usize {
                         return Err(status::NO_MEMORY);
                     }
@@ -2852,8 +2864,11 @@ impl LiveEngine {
     }
 
     /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
-    /// covering `va`, returning `Ok(None)` if any intermediate table is absent and propagating
-    /// PCI/PRAMIN read errors.
+    /// covering `va`, returning `Ok(None)` only when every traversed entry (including both halves
+    /// of the target PDE0 dual entry) is absent (`0`), `Err(status::NOT_SUPPORTED)` when any
+    /// non-4K/non-vidmem entry (such as a low-half 2 MiB PTE, 64 KiB PT, or sparse/sysmem entry)
+    /// is encountered, and propagating PCI/PRAMIN read errors (`Err(status::INVALID_STATE)` on
+    /// all-ones halves).
     #[cfg(test)]
     #[inline(never)]
     fn walk_v2_pte4k_checked(&self, pde3: u64, va: u64) -> Result<Option<u64>, NvStatus> {
@@ -2873,10 +2888,10 @@ impl LiveEngine {
             if Self::mmu_entry_half_all_ones(existing) {
                 return Err(status::INVALID_STATE);
             }
-            if (existing & 0x7) == 0x2 {
-                Ok(Some((existing >> 8) << 12))
-            } else {
-                Ok(None)
+            match existing & 0x7 {
+                0x2 => Ok(Some((existing >> 8) << 12)),
+                0x0 if existing == 0 => Ok(None),
+                _ => Err(status::NOT_SUPPORTED),
             }
         };
         let i3 = (va >> 47) & 0x3;
@@ -2892,8 +2907,17 @@ impl LiveEngine {
             return Ok(None);
         };
         let i0 = (va >> 21) & 0xff;
-        let pde0_slot = pde0 + i0 * 16 + 8;
-        let Some(pte4k) = read_next(pde0_slot)? else {
+        let pde0_lo_slot = pde0 + i0 * 16;
+        let pde0_lo = self.pramin_read64_checked(pde0_lo_slot)?;
+        if Self::mmu_entry_half_all_ones(pde0_lo) {
+            return Err(status::INVALID_STATE);
+        }
+        let pde0_slot = pde0_lo_slot + 8;
+        let pte4k = read_next(pde0_slot)?;
+        if pde0_lo != 0 {
+            return Err(status::NOT_SUPPORTED);
+        }
+        let Some(pte4k) = pte4k else {
             return Ok(None);
         };
         Ok(Some((pde0_slot, pte4k)))
@@ -18314,5 +18338,133 @@ mod tests {
             cpu_ptr: 0,
         };
         assert!(pool.uvm_retire_sysmem(backing1, 0x1_0000_0000, 0x1000, extra_1));
+    }
+
+    #[test]
+    fn walk_and_unmap_reject_nonzero_pde0_low_half_and_non_absent_pdes() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 59;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pde2 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pde1 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pde0 = eng.alloc_vram(0x2000, 0x1000).unwrap();
+        eng.pramin_zero(pde3, 0x1000);
+        eng.pramin_zero(pde2, 0x1000);
+        eng.pramin_zero(pde1, 0x1000);
+        eng.pramin_zero(pde0, 0x2000);
+        eng.pramin_write64(pde3, ((pde2 >> 12) << 8) | 0x2);
+        eng.pramin_write64(pde2, ((pde1 >> 12) << 8) | 0x2);
+        eng.pramin_write64(pde1, ((pde0 >> 12) << 8) | 0x2);
+
+        // Slot 0: BAR1 identity-extension layout — 2 MiB PTE in low half, zero high half.
+        let va_2m = 0x0u64;
+        let pte_2m = ((0x8000_0000u64 >> 12) << 8) | 0x01;
+        eng.pramin_write64(pde0, pte_2m);
+        eng.pramin_write64(pde0 + 8, 0);
+
+        assert_eq!(
+            eng.walk_v2_pte4k_with_slot_checked(pde3, va_2m),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            eng.walk_v2_pte4k_checked(pde3, va_2m),
+            Err(status::NOT_SUPPORTED)
+        );
+        for (size, restore_sparse) in [
+            (0x1000, false),
+            (0x1000, true),
+            (0x20_0000, false),
+            (0x20_0000, true),
+        ] {
+            assert_eq!(
+                eng.unmap_in_pdb_checked(pde3, va_2m, size, restore_sparse),
+                status::NOT_SUPPORTED
+            );
+            assert_eq!(mock.with(|m| m.read64(pde0)), pte_2m);
+        }
+        // `prepare_v2_tables` / `map_vram_in_pdb_full` must also refuse to link a 4K table under
+        // a PDE0 slot with an active 2 MiB PTE.
+        assert_eq!(
+            eng.prepare_v2_tables(pde3, va_2m, 0x1000),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(mock.with(|m| m.read64(pde0 + 8)), 0);
+        // Non-zero low half must prevent PDE0 reclamation.
+        assert_eq!(eng.table_all_zero_checked(pde0, 0x2000), Ok(false));
+
+        // Slot 1: 64 KiB page table in low half AND valid 4 KiB table in high half.
+        let va_64k_and_4k = 0x20_0000u64;
+        let pt_big = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let pt_4k = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        eng.pramin_zero(pt_big, 0x1000);
+        eng.pramin_zero(pt_4k, 0x1000);
+        eng.pramin_write64(pde0 + 16, ((pt_big >> 12) << 8) | 0x2);
+        eng.pramin_write64(pde0 + 16 + 8, ((pt_4k >> 12) << 8) | 0x2);
+        assert_eq!(
+            eng.walk_v2_pte4k_with_slot_checked(pde3, va_64k_and_4k),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va_64k_and_4k, 0x1000, false),
+            status::NOT_SUPPORTED
+        );
+
+        // Slot 2: SPARSE_PTE in low half, zero high half.
+        let va_sparse_lo = 0x40_0000u64;
+        eng.pramin_write64(pde0 + 2 * 16, nv_rs_core::mmu::bar2_setup::SPARSE_PTE);
+        eng.pramin_write64(pde0 + 2 * 16 + 8, 0);
+        assert_eq!(
+            eng.walk_v2_pte4k_with_slot_checked(pde3, va_sparse_lo),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va_sparse_lo, 0x1000, false),
+            status::NOT_SUPPORTED
+        );
+
+        // Slot 3: genuinely empty PDE0 entry (0, 0) still counts as unmapped and returns OK.
+        let va_empty = 0x60_0000u64;
+        assert_eq!(eng.walk_v2_pte4k_with_slot_checked(pde3, va_empty), Ok(None));
+        assert_eq!(eng.walk_v2_pte4k_checked(pde3, va_empty), Ok(None));
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va_empty, 0x1000, false),
+            status::OK
+        );
+
+        // Slot 4: all-ones half in low half returns Err(INVALID_STATE).
+        let va_ones_lo = 0x80_0000u64;
+        for sentinel in [0xffff_ffff_0000_0000u64, 0x0000_0000_ffff_ffffu64, u64::MAX] {
+            eng.pramin_write64(pde0 + 4 * 16, sentinel);
+            assert_eq!(
+                eng.walk_v2_pte4k_with_slot_checked(pde3, va_ones_lo),
+                Err(status::INVALID_STATE)
+            );
+            assert_eq!(
+                eng.unmap_in_pdb_checked(pde3, va_ones_lo, 0x1000, false),
+                status::INVALID_STATE
+            );
+        }
+
+        // Non-zero non-vidmem PDE1 entry (SPARSE_PTE) also fails closed instead of Ok(None).
+        let va_sparse_pde1 = 0x2000_0000u64;
+        eng.pramin_write64(pde1 + 8, nv_rs_core::mmu::bar2_setup::SPARSE_PTE);
+        assert_eq!(
+            eng.walk_v2_pte4k_with_slot_checked(pde3, va_sparse_pde1),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pde3, va_sparse_pde1, 0x1000, false),
+            status::NOT_SUPPORTED
+        );
+
+        eng.clear_and_free();
     }
 }
