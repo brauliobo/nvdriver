@@ -54,6 +54,8 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
+pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
@@ -1843,6 +1845,8 @@ impl<A: RmAlloc> Table<A> {
 
     /// 0xc36f `NV_CHANNEL_ALLOC_PARAMS` (368 bytes). `owner_of` gives the isolation id of
     /// a client (the file it was allocated through).
+    // Out of line, like `object_alloc`: inlined into `construct` it breaks the 1024-byte stack bound.
+    #[inline(never)]
     pub fn channel_alloc(
         &mut self,
         engine: &mut dyn Engine,
@@ -2554,7 +2558,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2565,7 +2569,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2581,8 +2585,11 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GP104 advertises these classes, but has no supported video constructor.
-        if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+        // GM107 and GP104 advertise these classes, but have no supported video constructor.
+        if matches!(
+            request.class,
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+        ) {
             return status::NOT_SUPPORTED;
         }
         // kfifoRunlistSetIdByEngine.

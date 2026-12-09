@@ -1,7 +1,10 @@
 //! Scalable unpublished format2 tables with externally retained metadata.
 //! No table/node arrays cross a return ABI or occupy the kernel stack. The
 //! platform owns stable metadata allocations and real coherent page tokens.
-use super::{encode_pte, encode_volta_dual, encode_volta_pde, Aperture, Architecture, Pte, K4};
+use super::{
+    encode_pte, encode_volta_dual, encode_volta_pde, leaf_entry_offset, level_entry_offset,
+    Aperture, Architecture, Pte, K4, LEVEL_SHIFTS,
+};
 use crate::dma::BackendError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -278,17 +281,9 @@ impl<'a, B: Pool> Tree<'a, B> {
     }
     fn leaf(&mut self, va: u64, create: bool) -> Result<usize, Error> {
         let mut parent = self.root.ok_or(Error::State)?;
-        for (level, shift) in [47u8, 38, 29, 21].into_iter().enumerate() {
+        for (level, shift) in LEVEL_SHIFTS.into_iter().enumerate() {
             let prefix = va >> shift;
-            let width = if level == 0 {
-                2
-            } else if level == 3 {
-                8
-            } else {
-                9
-            };
-            let offset = ((va >> shift) & ((1u64 << width) - 1)) * if level == 3 { 16 } else { 8 }
-                + if level == 3 { 8 } else { 0 };
+            let offset = level_entry_offset(va, level);
             if level == 3 && self.read_word(parent, offset - 8)? != 0 {
                 return Err(Error::Conflict);
             }
@@ -453,30 +448,21 @@ impl<'a, B: Pool> Tree<'a, B> {
         self.validate(va)?;
         let mut result = [0; 5];
         let mut node = self.root.ok_or(Error::State)?;
-        for (index, shift) in [47u8, 38, 29, 21, 12].into_iter().enumerate() {
-            let width = if index == 0 {
-                2
-            } else if index == 3 {
-                8
-            } else {
-                9
-            };
-            let offset = ((va >> shift) & ((1u64 << width) - 1)) * if index == 3 { 16 } else { 8 }
-                + if index == 3 { 8 } else { 0 };
+        for (index, _) in LEVEL_SHIFTS.into_iter().enumerate() {
+            let offset = level_entry_offset(va, index);
             result[index] = self.read_word(node, offset)?;
-            if index < 4 {
-                let prefix = va >> shift;
-                node = self
-                    .nodes
-                    .iter()
-                    .position(|n| {
-                        n.node
-                            .as_ref()
-                            .is_some_and(|n| n.level as usize == index + 1 && n.prefix == prefix)
-                    })
-                    .ok_or(Error::NotMapped)?;
-            }
+            let prefix = va >> LEVEL_SHIFTS[index];
+            node = self
+                .nodes
+                .iter()
+                .position(|n| {
+                    n.node
+                        .as_ref()
+                        .is_some_and(|n| n.level as usize == index + 1 && n.prefix == prefix)
+                })
+                .ok_or(Error::NotMapped)?;
         }
+        result[4] = self.read_word(node, leaf_entry_offset(va))?;
         Ok(result)
     }
     pub fn inspect_addresses_4k(&self, va: u64) -> Result<[u64; 5], Error> {
@@ -486,7 +472,7 @@ impl<'a, B: Pool> Tree<'a, B> {
         self.validate(va)?;
         let mut result = [0; 5];
         result[0] = self.root_address()?;
-        for (level, shift) in [47u8, 38, 29, 21].into_iter().enumerate() {
+        for (level, shift) in LEVEL_SHIFTS.into_iter().enumerate() {
             let prefix = va >> shift;
             let index = self
                 .nodes

@@ -122,6 +122,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
         // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
         0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
+        // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
+        0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
+        0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
         other => Some(other),
     }
 }
@@ -133,8 +136,13 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     } else {
         &DESCRIPTORS
     };
+    // GM107 has a single NVENC; the GV100 list has three.
+    let gm107 = matches!(arch, [0x110, 7, _]);
     descriptors.iter().copied().filter(move |(class, engine)| {
-        *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
+        *class != u32::MAX
+            && *engine != ENGINE_INVALID
+            && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !stage.removed(*engine)
     })
 }
 
@@ -414,6 +422,21 @@ mod tests {
             .collect();
         assert!(gv100_classes.contains(&0xc3b0));
         assert!(gv100_classes.contains(&0xc3b7));
+    }
+
+    #[test]
+    fn gm107_media_classes_match_stock_gtx_850m() {
+        let records: Vec<_> = records_for_arch([0x110, 7, 0xa2], Stage::Swept(ABSENT)).collect();
+        let engines = |class| {
+            records
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(engines(0xa0b0), [0x8f99_e100]);
+        assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
+        assert!(engines(0xc3b0).is_empty());
+        assert!(engines(0xc3b7).is_empty());
     }
 
     #[test]
