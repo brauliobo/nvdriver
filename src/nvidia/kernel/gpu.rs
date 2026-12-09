@@ -94,7 +94,7 @@ pub struct KernelGpu {
     architecture: u32,
     implementation: u32,
     pci_identity: Option<PciIdentity>,
-    pci_dsn: u64,
+    pci_dsn: AtomicU64,
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
     software: UnsafeCell<Option<SoftwareOwner>>,
@@ -534,16 +534,29 @@ impl GpuLease {
     }
     /// Returns any retained GP100 HBMPLL baseline still awaiting verified restore.
     pub(crate) fn gp100_hbm_baseline(&self) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
-        let raw = unsafe {
-            (*self.raw.as_ptr())
-                .gp100_hbm_baseline
-                .load(Ordering::Acquire)
-        };
-        if raw == 0 {
-            None
-        } else {
-            Some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
+        let raw = unsafe { (*self.raw.as_ptr()).gp100_hbm_baseline.load(Ordering::Acquire) };
+        (raw != 0).then_some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
+    }
+
+    pub(crate) fn refresh_gp100_hbm_baseline(
+        &self,
+    ) -> Result<Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>, i32> {
+        let gpu = self.raw.as_ptr();
+        unsafe {
+            if (*gpu).gp100_hbm_baseline.load(Ordering::Acquire) == 0
+                && let Some(id) = (*gpu).pci_identity
+            {
+                let dsn = normalize_dsn(nv_rs_pci_dsn((*gpu).pci.as_ptr()));
+                let baseline = load_retained_gp100_baseline_verified(id, dsn, (*gpu).boot.boot0)?;
+                if dsn != 0 {
+                    (*gpu).pci_dsn.store(dsn, Ordering::Release);
+                }
+                if baseline != 0 {
+                    (*gpu).gp100_hbm_baseline.store(baseline, Ordering::Release);
+                }
+            }
         }
+        Ok(self.gp100_hbm_baseline())
     }
     /// Reserves a module-lifetime baseline retention slot BEFORE any GP100 HBMPLL write.
     /// Returns `false` if the retention table is full (caller must leave the GPU at stock).
@@ -552,7 +565,7 @@ impl GpuLease {
             let Some(id) = (*self.raw.as_ptr()).pci_identity else {
                 return false;
             };
-            let dsn = nv_rs_pci_dsn((*self.raw.as_ptr()).pci.as_ptr());
+            let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
             let boot0 = (*self.raw.as_ptr()).boot.boot0;
             reserve_gp100_baseline_slot(id, dsn, boot0)
         }
@@ -586,7 +599,7 @@ impl GpuLease {
                 Ordering::Acquire,
             );
             if let Some(id) = (*self.raw.as_ptr()).pci_identity {
-                let dsn = nv_rs_pci_dsn((*self.raw.as_ptr()).pci.as_ptr());
+                let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
                 let boot0 = (*self.raw.as_ptr()).boot.boot0;
                 let _ = retain_gp100_baseline_for_identity(id, dsn, boot0, coeff.0);
             }
@@ -1156,7 +1169,7 @@ impl KernelGpu {
                 architecture,
                 implementation,
                 pci_identity: None,
-                pci_dsn: 0,
+                pci_dsn: AtomicU64::new(0),
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
@@ -1183,11 +1196,7 @@ impl KernelGpu {
     fn close_resources(&mut self) -> Result<(), i32> {
         let pending_hbm = self.gp100_hbm_baseline.load(Ordering::Acquire);
         if pending_hbm != 0 {
-            let dsn = if self.pci_dsn != 0 {
-                self.pci_dsn
-            } else {
-                unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) }
-            };
+            let dsn = self.pci_dsn.load(Ordering::Acquire);
             let retained = match self.pci_identity {
                 Some(id) => {
                     retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm)
@@ -1342,16 +1351,10 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         };
         (*storage).pci_identity = Some(id);
         let dsn = normalize_dsn(nv_rs_pci_dsn((*storage).pci.as_ptr()));
-        (*storage).pci_dsn = dsn;
+        (*storage).pci_dsn.store(dsn, Ordering::Release);
         let boot0 = (*storage).boot.boot0;
-        let retained = load_retained_gp100_baseline_verified(id, dsn, boot0);
-        if retained != 0 {
-            let _ = (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).compare_exchange(
-                0,
-                retained,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+        if let Ok(retained) = load_retained_gp100_baseline_verified(id, dsn, boot0) {
+            (*storage).gp100_hbm_baseline.store(retained, Ordering::Release);
         }
         if boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
             && has_any_waiting_gv100_recovery()
@@ -1618,8 +1621,12 @@ const fn gp100_bdf_key(id: PciIdentity) -> u64 {
 }
 
 #[inline]
-const fn normalize_dsn(dsn: u64) -> u64 {
-    if dsn == u64::MAX { 0 } else { dsn }
+pub(crate) const fn normalize_dsn(dsn: u64) -> u64 {
+    if dsn as u32 == u32::MAX || (dsn >> 32) as u32 == u32::MAX {
+        0
+    } else {
+        dsn
+    }
 }
 
 fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
@@ -1678,31 +1685,30 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
     false
 }
 
-/// Imports a retained GP100 baseline ONLY when the newly probed device presents a non-zero
-/// PCIe Device Serial Number (DSN) matching the retained record and the same `PMC_BOOT_0`.
-/// If the driver cannot establish that the card is the same physical device (absent or
-/// mismatched DSN, or different silicon), the stale record is rejected and never applied to
-/// a replacement GPU.
-fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) -> u32 {
+fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) -> Result<u32, i32> {
     let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
     for slot in RETAINED_GP100_BASELINES.iter() {
         if slot.bdf_key.load(Ordering::Acquire) == key {
+            let baseline = slot.baseline.load(Ordering::Acquire);
+            if baseline == 0 {
+                return Ok(0);
+            }
             let stored_dsn = slot.dsn.load(Ordering::Acquire);
             let stored_boot0 = slot.boot0.load(Ordering::Acquire);
-            if dsn != 0 && stored_dsn == dsn && stored_boot0 == boot0 {
-                return slot.baseline.load(Ordering::Acquire);
+            if stored_boot0 == boot0 {
+                if dsn == 0 || stored_dsn == 0 {
+                    return Err(-11);
+                }
+                if stored_dsn == dsn {
+                    return Ok(baseline);
+                }
             }
-            // Cannot verify this card is the same physical device (different card or no DSN):
-            // reject and retire the stale BDF record so it is never written to a replacement card.
-            slot.baseline.store(0, Ordering::Release);
-            slot.dsn.store(0, Ordering::Release);
-            slot.boot0.store(0, Ordering::Release);
-            slot.bdf_key.store(0, Ordering::Release);
-            return 0;
+            clear_retained_gp100_baseline(id);
+            return Ok(0);
         }
     }
-    0
+    Ok(0)
 }
 
 fn clear_retained_gp100_baseline(id: PciIdentity) {
@@ -2210,7 +2216,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
             0
         } else {
             if let Some(id) = (*storage).pci_identity {
-                let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
+                let dsn = (*storage).pci_dsn.load(Ordering::Acquire);
                 let _ = retain_gp100_baseline_for_identity(
                     id,
                     dsn,
@@ -3473,7 +3479,7 @@ mod pm_tests {
     }
 
     #[test]
-    fn gp100_all_ones_dsn_cannot_match_retained_baseline() {
+    fn gp100_reprobe_retries_unavailable_dsn_before_importing_baseline() {
         let id = PciIdentity {
             domain: 0,
             bus: 0x3b,
@@ -3483,14 +3489,15 @@ mod pm_tests {
         };
         let boot0 = 0x1320_00a1;
         let baseline = 0x0001_3c01;
+        let dsn = 0x1234_5678_9abc_def0;
 
-        assert!(retain_gp100_baseline_for_identity(
-            id,
-            u64::MAX,
-            boot0,
-            baseline
-        ));
-        assert_eq!(load_retained_gp100_baseline_verified(id, u64::MAX, boot0), 0);
-        clear_retained_gp100_baseline(id);
+        assert!(retain_gp100_baseline_for_identity(id, dsn, boot0, baseline));
+        for invalid in [0, u64::MAX, 0xffff_ffff_9abc_def0, 0x1234_5678_ffff_ffff] {
+            assert_eq!(normalize_dsn(invalid), 0);
+            assert_eq!(load_retained_gp100_baseline_verified(id, invalid, boot0), Err(-11));
+            assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(baseline));
+        }
+        assert_eq!(load_retained_gp100_baseline_verified(id, dsn + 1, boot0), Ok(0));
+        assert_eq!(load_retained_gp100_baseline_verified(id, dsn, boot0), Ok(0));
     }
 }

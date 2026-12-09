@@ -477,8 +477,21 @@ pub fn send_command(
     staging: &mut [u8],
     nvdm_type: u8,
     size: u32,
-    mut wait: impl FnMut() -> bool,
+    wait: impl FnMut() -> bool,
 ) -> Result<(), QueueError> {
+    let elements = stage_command(q, regs, mem, staging, nvdm_type, size, wait)?;
+    q.tx_submit(regs, elements)
+}
+
+pub fn stage_command(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+    staging: &mut [u8],
+    nvdm_type: u8,
+    size: u32,
+    mut wait: impl FnMut() -> bool,
+) -> Result<u32, QueueError> {
     use crate::gpu::gsp_rpc::{mctp_create_nvdm_header, mctp_create_transport_header};
     if u64::from(ELEMENT_HDR_BYTES) + u64::from(size) > u64::from(ELEMENT_SIZE_MAX) {
         return Err(QueueError::InvalidParamStruct);
@@ -510,7 +523,7 @@ pub fn send_command(
             return Err(QueueError::Memory);
         }
     }
-    q.tx_submit(regs, n)
+    Ok(n)
 }
 
 /// `GspMsgQueueReceiveStatus` (`message_queue_cpu.c:634`): copies the next status record into `staging`

@@ -2322,6 +2322,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
+    let gp100_baseline = if level != 0 && profile.id == ChipId::Gp100 {
+        lease.refresh_gp100_hbm_baseline()?
+    } else {
+        None
+    };
     let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
@@ -2408,7 +2413,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // restore so repeated failed opens cannot leave it dangling.
             // Tuning and initialization stay refused.
             if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-                if let Some(pending) = lease.gp100_hbm_baseline() {
+                if let Some(pending) = gp100_baseline {
                     if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
                         lease.clear_gp100_hbm_baseline();
                     }
@@ -2441,7 +2446,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        if let Some(pending) = lease.gp100_hbm_baseline() {
+        if let Some(pending) = gp100_baseline {
             if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
                 lease.clear_gp100_hbm_baseline();
             } else {

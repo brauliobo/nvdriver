@@ -1,7 +1,9 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
+#define nv_rs_pci_quiesce_dma fixture_pci_quiesce_dma_inner
 #include "../../kernel-open/nvidia/dma_adapter.c"
+#undef nv_rs_pci_quiesce_dma
 #undef nv_rs_dma_context_close
 static unsigned fixture_close_failures;
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
@@ -77,8 +79,10 @@ u32 fixture_tlb_trigger(void){return fixture_tlb_command;}
 void fixture_register_reset(void){fixture_register_calls=0;fixture_register_value=0;}
 unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
-/* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
-u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p ? p->dsn : 0;}
+void fixture_pci_set_dsn(struct nv_rs_pci *p,u64 dsn){p->dsn=dsn;}
+void fixture_pci_set_quiesce_error(int error){mock_quiesce_error=error;}
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){return fixture_pci_quiesce_dma_inner(p);}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)

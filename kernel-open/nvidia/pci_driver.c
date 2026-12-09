@@ -39,7 +39,7 @@ extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern int nv_rs_gpu_pm_aer_quiesce(u32 gpu_id);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
-extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
+extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id, struct nv_rs_pci *lease);
 extern u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
@@ -283,6 +283,16 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
+static u32 nv_rs_owner_quarantine_state(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+    u32 state = nv_rs_gpu_pm_quarantine_state(gpu_id, lease);
+
+    if (lease)
+        nv_rs_pci_put(lease);
+    return state;
+}
+
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
@@ -411,11 +421,9 @@ static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 
     if (!pdev)
         return false;
-    if (nv_rs_gpu_pm_quarantine_state(nv_rs_pdev_gpu_id(pdev)) ==
-        NV_RS_PM_QUARANTINE_PERMANENT)
-        return false;
     owner = pci_get_drvdata(pdev);
-    if (!owner)
+    if (!owner || nv_rs_owner_quarantine_state(owner, nv_rs_pdev_gpu_id(pdev)) ==
+                  NV_RS_PM_QUARANTINE_PERMANENT)
         return false;
     gpu = nv_rs_gpu_owner_state(owner);
     return nv_rs_gpu_pm_is_runtime_suspended(gpu) ||
@@ -458,7 +466,7 @@ static void nv_rs_pm_schedule_runtime_err_recovery(struct nv_rs_gpu_owner *owner
     struct nv_rs_pci *lease;
 
     if (!owner ||
-        nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
+        nv_rs_owner_quarantine_state(owner, gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
         return;
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease)
@@ -470,9 +478,10 @@ static void nv_rs_pm_schedule_runtime_err_recovery(struct nv_rs_gpu_owner *owner
 static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
                                                       u32 gpu_id)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
     int err;
 
-    if (nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
+    if (nv_rs_owner_quarantine_state(owner, gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
         return;
 
     /* System resume runs with runtime PM disabled by the PM core
@@ -697,7 +706,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (decision == 0)
         return 0;
 
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
@@ -725,7 +734,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
                 nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
                 return -EIO;
             }
-            quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+            quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
                 nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
@@ -886,7 +895,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
         nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
@@ -909,7 +918,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
                 return -EIO;
             }
-            quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+            quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
                 nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
@@ -1006,8 +1015,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
     pci_clear_master(pdev);
     if (owner) {
-        bool diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
+        bool diagnostic_locked;
+
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
         if (!diagnostic_locked) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
@@ -1066,11 +1077,11 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
     }
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
         pci_clear_master(pdev);
         if (!wait_event_timeout(nv_rs_aer_boot_wait,
-                                (quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id)) !=
+                                (quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id)) !=
                                     NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS,
                                 msecs_to_jiffies(10000))) {
             dev_err(&pdev->dev,
@@ -1104,7 +1115,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     pci_clear_master(pdev);
 
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id);
     if (quarantine_state != NV_RS_PM_QUARANTINE_NONE) {
         pci_disable_device(pdev);
         dev_err(&pdev->dev,
