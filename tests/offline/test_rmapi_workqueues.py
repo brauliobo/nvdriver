@@ -107,9 +107,11 @@ int main(void)
 if __name__ == "__main__":
     rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
     reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
-    with tempfile.TemporaryDirectory() as tmp:
+    out = ROOT / "target/pci-bridge"
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out) as work:
         src = Path(tmp) / "rmapi-workqueues.c"
-        binary = src.with_suffix("")
+        binary = Path(work) / "rmapi-workqueues"
         src.write_text("\n".join((
             FIXTURE,
             function("gpu_owner.c", "retry_worker"),

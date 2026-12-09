@@ -9,7 +9,7 @@ use super::va_space::GpuProperties;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::gv11b_gr::{GV11B_GPC_COUNT, GV11B_TPC_PER_GPC};
 use crate::gpu::multi_gpu::PeerLink;
-use crate::rmapi::status;
+use crate::rmapi::{memory::heapsort_by_key, status};
 use crate::uvm::interface_abi::{
     arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
@@ -206,6 +206,8 @@ pub struct PmaRange {
 pub trait PmaStorage {
     fn entries(&self) -> &[PmaRange];
     fn entries_mut(&mut self) -> &mut [PmaRange];
+    fn free_batch(&self) -> &[u64];
+    fn free_batch_mut(&mut self) -> &mut [u64];
     fn grow_to(&mut self, len: usize) -> bool;
     fn clear(&mut self);
 }
@@ -214,24 +216,47 @@ pub trait PmaStorage {
 extern crate std;
 
 #[cfg(test)]
-impl PmaStorage for std::vec::Vec<PmaRange> {
+#[derive(Default)]
+struct TestPmaStorage {
+    entries: std::vec::Vec<PmaRange>,
+    free_batch: std::vec::Vec<u64>,
+}
+
+#[cfg(test)]
+impl PmaStorage for TestPmaStorage {
     fn entries(&self) -> &[PmaRange] {
-        self
+        &self.entries
     }
+
     fn entries_mut(&mut self) -> &mut [PmaRange] {
-        self
+        &mut self.entries
     }
+
+    fn free_batch(&self) -> &[u64] {
+        &self.free_batch
+    }
+
+    fn free_batch_mut(&mut self) -> &mut [u64] {
+        &mut self.free_batch
+    }
+
     fn grow_to(&mut self, len: usize) -> bool {
-        if len > self.len() {
-            if self.try_reserve(len - self.len()).is_err() {
+        if len > self.entries.len() {
+            let additional = len - self.entries.len();
+            if self.entries.try_reserve(additional).is_err()
+                || self.free_batch.try_reserve(additional).is_err()
+            {
                 return false;
             }
-            self.resize(len, PmaRange::default());
+            self.entries.resize(len, PmaRange::default());
+            self.free_batch.resize(len, 0);
         }
         true
     }
+
     fn clear(&mut self) {
-        self.clear();
+        self.entries.clear();
+        self.free_batch.clear();
     }
 }
 
@@ -257,6 +282,8 @@ struct PmaRanges<S> {
     heads: [usize; MAX_UVM_GPUS],
     vacant: usize,
     live_pages: usize,
+    #[cfg(test)]
+    range_reads: core::cell::Cell<usize>,
 }
 
 impl<S: PmaStorage> PmaRanges<S> {
@@ -266,10 +293,14 @@ impl<S: PmaStorage> PmaRanges<S> {
             heads: [0; MAX_UVM_GPUS],
             vacant: 0,
             live_pages: 0,
+            #[cfg(test)]
+            range_reads: core::cell::Cell::new(0),
         }
     }
 
     fn entry(&self, slot: usize) -> PmaRange {
+        #[cfg(test)]
+        self.range_reads.set(self.range_reads.get() + 1);
         self.storage.entries()[slot - 1]
     }
 
@@ -356,50 +387,66 @@ impl<S: PmaStorage> PmaRanges<S> {
     }
 
     fn free_pages(&mut self, gpu: usize, pages: &[u64], page_size: u64) {
-        let mut prev = 0;
-        for &start in pages {
-            if start & (page_size - 1) != 0 {
-                continue;
+        if self.live_pages == 0 {
+            return;
+        }
+        let capacity = self.storage.free_batch().len();
+        for batch in pages.chunks(capacity) {
+            let ordered = &mut self.storage.free_batch_mut()[..batch.len()];
+            for (dst, &src) in ordered.iter_mut().zip(batch) {
+                *dst = src;
             }
-            if prev != 0 && self.entry(prev).end > start {
-                prev = 0;
+            if !ordered.is_sorted() {
+                heapsort_by_key(ordered, |&page| page);
             }
-            let slot = self.first_ending_after(gpu, &mut prev, start);
-            if slot == 0 {
-                continue;
+
+            let mut prev = 0;
+            for index in 0..batch.len() {
+                let start = self.storage.free_batch()[index];
+                self.free_page(gpu, &mut prev, start, page_size);
             }
-            let range = self.entry(slot);
-            if range.start > start || range.page_size != page_size {
-                continue;
-            }
-            let end = start + page_size;
-            match (start == range.start, end == range.end) {
-                (true, true) => {
-                    *self.link(gpu, prev) = range.next;
-                    self.entry_mut(slot).next = self.vacant;
-                    self.vacant = slot;
-                }
-                (true, false) => self.entry_mut(slot).start = end,
-                (false, _) => {
-                    self.entry_mut(slot).end = start;
-                    if end != range.end {
-                        self.insert_after(
-                            gpu,
-                            slot,
-                            PmaRange {
-                                start: end,
-                                ..range
-                            },
-                        );
-                    }
-                    prev = slot;
-                }
-            }
-            self.live_pages -= 1;
         }
         if self.live_pages == 0 {
             self.clear();
         }
+    }
+
+    fn free_page(&mut self, gpu: usize, prev: &mut usize, start: u64, page_size: u64) {
+        if start & (page_size - 1) != 0 {
+            return;
+        }
+        let slot = self.first_ending_after(gpu, prev, start);
+        if slot == 0 {
+            return;
+        }
+        let range = self.entry(slot);
+        if range.start > start || range.page_size != page_size {
+            return;
+        }
+        let end = start + page_size;
+        match (start == range.start, end == range.end) {
+            (true, true) => {
+                *self.link(gpu, *prev) = range.next;
+                self.entry_mut(slot).next = self.vacant;
+                self.vacant = slot;
+            }
+            (true, false) => self.entry_mut(slot).start = end,
+            (false, _) => {
+                self.entry_mut(slot).end = start;
+                if end != range.end {
+                    self.insert_after(
+                        gpu,
+                        slot,
+                        PmaRange {
+                            start: end,
+                            ..range
+                        },
+                    );
+                }
+                *prev = slot;
+            }
+        }
+        self.live_pages -= 1;
     }
 
     fn clear(&mut self) {
@@ -1850,12 +1897,19 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let base = start - start_offset;
         for (cycle, first, limit) in [(0u64, start_offset, None), (1u64, 0, Some(start_offset))] {
             let mut offset = first;
+            let mut pma = self.pma.extents(gpu_index).peekable();
             while offset <= last_offset && limit.is_none_or(|end| offset < end) {
-                let conflict_end = self
-                    .fb_extents(gpu_index, gpu.desc.gpu_id)
-                    .filter(|&(begin, end)| offset < end && begin < offset + length)
+                while pma.next_if(|&(_, end)| end <= offset).is_some() {}
+                let candidate_end = offset + length;
+                let conflict_end = pma
+                    .next_if(|&(begin, _)| begin < candidate_end)
                     .map(|(_, end)| end)
-                    .max();
+                    .or_else(|| {
+                        self.fb_allocation_extents(gpu.desc.gpu_id)
+                            .filter(|&(begin, end)| offset < end && begin < candidate_end)
+                            .map(|(_, end)| end)
+                            .max()
+                    });
                 match conflict_end {
                     Some(conflict) => match conflict.checked_next_multiple_of(align) {
                         Some(next) => offset = next,
@@ -3080,11 +3134,6 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .map(|(_, range)| (range.start, range.end))
     }
 
-    fn fb_extents(&self, gpu_index: usize, gpu_id: u32) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.fb_allocation_extents(gpu_id)
-            .chain(self.pma.extents(gpu_index))
-    }
-
     fn next_pma_run(
         &self,
         gpu_index: usize,
@@ -3703,11 +3752,11 @@ fn find_first_slot<T: Copy>(
 
 #[cfg(test)]
 mod tests {
-    type UvmInterfaceRegistry = super::UvmInterfaceRegistry<std::vec::Vec<PmaRange>>;
+    type UvmInterfaceRegistry = super::UvmInterfaceRegistry<TestPmaStorage>;
 
     impl UvmInterfaceRegistry {
         fn new(ats: bool, confidential: bool) -> Self {
-            Self::with_pma_storage(ats, confidential, std::vec::Vec::new())
+            Self::with_pma_storage(ats, confidential, TestPmaStorage::default())
         }
     }
 
@@ -4991,6 +5040,75 @@ mod tests {
         assert_eq!(
             reg.find_contiguous_fb_va(gpu_index, BASE, 601 * PAGE, PAGE),
             Some((BASE, BASE))
+        );
+    }
+
+    #[test]
+    fn pma_free_walks_fragmented_ranges_in_descending_batches() {
+        const PAGE: u64 = 64 << 10;
+        const PAGES: usize = 1024;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x85; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let mut pages = [0; PAGES];
+        assert_eq!(reg.pma_alloc_pages(device, PAGE, &mut pages), NvStatus::OK);
+        let mut fragmented: std::vec::Vec<_> = pages.iter().copied().skip(1).step_by(2).collect();
+        assert_eq!(reg.pma_free_pages(device, &fragmented, PAGE), NvStatus::OK);
+        fragmented.clear();
+        fragmented.extend(pages.iter().rev().copied().skip(1).step_by(2));
+
+        reg.pma.range_reads.set(0);
+        assert_eq!(reg.pma_free_pages(device, &fragmented, PAGE), NvStatus::OK);
+        assert_eq!(reg.pma.live_pages, 0);
+        let reads = reg.pma.range_reads.get();
+        assert!(
+            reads <= 8 * PAGES,
+            "{reads} PMA range reads for {PAGES} pages"
+        );
+    }
+
+    #[test]
+    fn contiguous_fb_walks_fragmented_pma_ranges_and_skips_pending_fb_frees() {
+        const GIB: u64 = 1 << 30;
+        const PAGE: u64 = 64 << 10;
+        const PAGES: usize = 1024;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x86; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB))
+            .unwrap();
+        reg.set_gpu_pma_base(&uuid, 8 * GIB);
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 40, false).unwrap();
+        let mut info = UvmGpuAllocInfo {
+            page_size: PAGE,
+            alignment: PAGE,
+            b_contiguous_phys_alloc: 1,
+            gpu_phys_offset: 0,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        };
+        let fb = reg.memory_alloc_fb(vas, 8 * GIB, &mut info).unwrap();
+        assert_eq!(reg.memory_free_with(vas, fb, |_, _| true), NvStatus::OK);
+        let mut pages = [0; PAGES];
+        assert_eq!(reg.pma_alloc_pages(device, PAGE, &mut pages), NvStatus::OK);
+        assert_eq!(pages[0], 8 * GIB);
+        let holes: std::vec::Vec<_> = pages.iter().copied().skip(1).step_by(2).collect();
+        assert_eq!(reg.pma_free_pages(device, &holes, PAGE), NvStatus::OK);
+
+        reg.pma.range_reads.set(0);
+        info.h_phys_handle = 0;
+        reg.memory_alloc_fb(vas, 2 * PAGE, &mut info).unwrap();
+        assert_eq!(info.gpu_phys_offset, pages[PAGES - 1]);
+        let reads = reg.pma.range_reads.get();
+        assert!(
+            reads <= 2 * PAGES,
+            "{reads} PMA range reads for {PAGES} pages"
         );
     }
 

@@ -47,36 +47,56 @@ unsafe extern "C" {
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
     nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
 pub(crate) type UvmInterfaceRegistry =
-    nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<AutoKernelVec<PmaRange>>;
+    nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<KernelPmaStorage>;
 static mut UVM_IFACE: UvmInterfaceRegistry = new_iface_registry();
 
-pub(crate) const fn new_iface_registry() -> UvmInterfaceRegistry {
-    UvmInterfaceRegistry::with_pma_storage(false, false, AutoKernelVec::new())
+pub(crate) struct KernelPmaStorage {
+    entries: AutoKernelVec<PmaRange>,
+    free_batch: AutoKernelVec<u64>,
 }
 
-impl PmaStorage for AutoKernelVec<PmaRange> {
+pub(crate) const fn new_iface_registry() -> UvmInterfaceRegistry {
+    UvmInterfaceRegistry::with_pma_storage(
+        false,
+        false,
+        KernelPmaStorage {
+            entries: AutoKernelVec::new(),
+            free_batch: AutoKernelVec::new(),
+        },
+    )
+}
+
+impl PmaStorage for KernelPmaStorage {
     fn entries(&self) -> &[PmaRange] {
-        self.0.as_slice()
+        self.entries.0.as_slice()
     }
 
     fn entries_mut(&mut self) -> &mut [PmaRange] {
-        self.0.as_mut_slice()
+        self.entries.0.as_mut_slice()
+    }
+
+    fn free_batch(&self) -> &[u64] {
+        self.free_batch.0.as_slice()
+    }
+
+    fn free_batch_mut(&mut self) -> &mut [u64] {
+        self.free_batch.0.as_mut_slice()
     }
 
     fn grow_to(&mut self, len: usize) -> bool {
-        if !self.0.reserve_total(len) {
+        if !self.entries.0.reserve_total(len) || !self.free_batch.0.reserve_total(len) {
             return false;
         }
-        while self.0.len() < len {
-            if self.0.push(PmaRange::default()).is_none() {
-                return false;
-            }
+        for _ in self.entries.0.len()..len {
+            self.entries.0.push(PmaRange::default()).unwrap();
+            self.free_batch.0.push(0).unwrap();
         }
         true
     }
 
     fn clear(&mut self) {
-        self.0.clear_and_free();
+        self.entries.0.clear_and_free();
+        self.free_batch.0.clear_and_free();
     }
 }
 
@@ -4214,8 +4234,8 @@ fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
     let (session, _) = registry.session_create().unwrap();
     let device = registry.device_create(session, &uuid).unwrap();
     let mut pages = std::vec![u64::MAX; (8 * GIB / PAGE) as usize];
-    {
-        let _oom = FailAfterGuard::fail_after(0);
+    for succeed_count in 0..2 {
+        let _oom = FailAfterGuard::fail_after(succeed_count);
         assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut pages), NV_ERR_INSUFFICIENT_RESOURCES);
         assert!(pages.iter().all(|&page| page == u64::MAX));
     }
@@ -4230,6 +4250,7 @@ fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
         assert_eq!(registry.pma_alloc_pages(device, 2 * PAGE, &mut page), NV_ERR_INSUFFICIENT_RESOURCES);
         assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut page), NvStatus::OK);
         assert_eq!(page[0], odd_pages[0]);
+        pages.reverse();
         assert_eq!(registry.pma_free_pages(device, &pages, PAGE), NvStatus::OK);
     }
     let mut whole = [0];
