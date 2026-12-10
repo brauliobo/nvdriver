@@ -1851,7 +1851,7 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 }
 static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
                                     void (*before_write)(void *), void *ctx, bool boot,
-                                    const u64 *first_offset)
+                                    const u64 *first_offset, u32 first_value)
 {
     int error = 0;
     unsigned long flags = 0;
@@ -1870,7 +1870,7 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
         if (before_write)
             before_write(ctx);
         if (first_offset)
-            writel(value, p->bar0 + *first_offset);
+            writel(first_value, p->bar0 + *first_offset);
         writel(value, p->bar0 + offset);
     }
     if (boot)
@@ -1881,16 +1881,16 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
 int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
                                                    void (*before_write)(void *), void *ctx)
 {
-    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false, NULL);
+    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false, NULL, 0);
 }
 int nv_rs_pci_write32_boot(struct nv_rs_pci *p, u64 offset, u32 value,
                          void (*before_write)(void *), void *ctx)
 {
-    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true, NULL);
+    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true, NULL, 0);
 }
-int nv_rs_pci_write32_pair_boot(struct nv_rs_pci *p, u64 first, u64 second, u32 value)
+int nv_rs_pci_write32_pair_boot(struct nv_rs_pci *p, u64 first, u32 first_value, u64 second, u32 second_value)
 {
-    return nv_rs_pci_write32_checked(p, second, value, NULL, NULL, true, &first);
+    return nv_rs_pci_write32_checked(p, second, second_value, NULL, NULL, true, &first, first_value);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
 {

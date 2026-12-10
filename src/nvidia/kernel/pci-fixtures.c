@@ -306,7 +306,7 @@ int main(void){
        operational_calls == 0);
  CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES && !p.master);
  CHECK(nv_rs_pci_write32_boot(lease, 4, 0xdeadbeef, NULL, NULL) == -EIO);
- CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 4, 0xdeadbeef) == -EIO);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 0xdeadbeef, 4, 0x87654321) == -EIO);
  CHECK(!nv_rs_pci_read32(lease, 8, &v) && v == 0);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
  CHECK(!nv_rs_pci_aer_restore_bus_master(lease) && p.master);
@@ -316,11 +316,14 @@ int main(void){
  CHECK(!nv_rs_pci_call_while_operational(lease, NULL, NULL));
  CHECK(!nv_rs_pci_write32_boot(lease, 4, 0x12345678, record_aer_publication, &operational_ctx) &&
        operational_calls == 2);
- CHECK(nv_rs_pci_write32_pair_boot(lease, 8, sizeof mmio, 0xdeadbeef) == -ERANGE);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 0xdeadbeef, sizeof mmio, 0x87654321) == -ERANGE);
  CHECK(!nv_rs_pci_read32(lease, 8, &v) && v == 0);
- CHECK(!nv_rs_pci_write32_pair_boot(lease, 8, 12, 0x12345678));
+ CHECK(nv_rs_pci_write32_pair_boot(NULL, 8, 1, 12, 2) == -EINVAL);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 9, 1, 12, 2) == -EINVAL);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 1, 13, 2) == -EINVAL);
+ CHECK(!nv_rs_pci_write32_pair_boot(lease, 8, 0x12345678, 12, 0x87654321));
  CHECK(!nv_rs_pci_read32(lease, 8, &v) && v == 0x12345678);
- CHECK(!nv_rs_pci_read32(lease, 12, &v) && v == 0x12345678);
+ CHECK(!nv_rs_pci_read32(lease, 12, &v) && v == 0x87654321);
  CHECK(!nv_rs_pci_store_u32_release_for_gen(lease, &boot_slot, 2, nv_rs_pci_suspend_dma_gen(lease)) && boot_slot == 2);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  generation++;

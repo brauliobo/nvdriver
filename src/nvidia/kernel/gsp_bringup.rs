@@ -3611,9 +3611,16 @@ pub(crate) fn pci_write32_boot(pci: *mut c_void, offset: u32, value: u32) -> Res
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn pci_write32_pair_boot(pci: *mut c_void, first: u32, second: u32, value: u32) -> Result<(), i32> {
+pub(crate) fn pci_write32_pair_boot(
+    pci: *mut c_void,
+    (first, first_value): (u32, u32),
+    (second, second_value): (u32, u32),
+) -> Result<(), i32> {
     #[cfg(test)]
     {
+        if pci.is_null() || (first | second) & 3 != 0 {
+            return Err(-22);
+        }
         run_test_write_hook(pci, first, false);
         if crate::ga10x::pci_is_removed(pci) {
             return Err(-19);
@@ -3621,8 +3628,8 @@ pub(crate) fn pci_write32_pair_boot(pci: *mut c_void, first: u32, second: u32, v
         if pci_is_suspend_dma_revoked(pci) || unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
         }
-        if test_pci_write(pci, first, value, || {}) {
-            assert!(test_pci_write(pci, second, value, || {}));
+        if test_pci_write(pci, first, first_value, || {}) {
+            assert!(test_pci_write(pci, second, second_value, || {}));
             run_test_write_hook(pci, first, true);
             run_test_write_hook(pci, second, true);
             return Ok(());
@@ -3631,9 +3638,11 @@ pub(crate) fn pci_write32_pair_boot(pci: *mut c_void, first: u32, second: u32, v
     #[cfg(not(test))]
     {
         unsafe extern "C" {
-            fn nv_rs_pci_write32_pair_boot(pci: *mut c_void, first: u64, second: u64, value: u32) -> i32;
+            fn nv_rs_pci_write32_pair_boot(
+                pci: *mut c_void, first: u64, first_value: u32, second: u64, second_value: u32,
+            ) -> i32;
         }
-        match unsafe { nv_rs_pci_write32_pair_boot(pci, u64::from(first), u64::from(second), value) } {
+        match unsafe { nv_rs_pci_write32_pair_boot(pci, u64::from(first), first_value, u64::from(second), second_value) } {
             0 => Ok(()),
             rc => Err(rc),
         }
