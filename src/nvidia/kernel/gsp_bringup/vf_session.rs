@@ -29,6 +29,8 @@ const GA10X_RUNLIST_CFG: u32 = 0x300;
 const VF_INVALIDATE_GFID: u32 = 0x0010_0e68;
 const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
 const COPY_PDES_BYTES: usize = 184;
+const COPY_PDE_LEVELS: usize = (COPY_PDES_BYTES - 0x28) / 24;
+type ReservedPdeLevels = [(u64, u64, u8); COPY_PDE_LEVELS];
 const GR_ENGINES: usize = 8;
 const SM_ORDER_580_ENTRIES: usize = 240;
 const SM_ORDER_580_ENTRY_BYTES: usize = 18;
@@ -50,7 +52,7 @@ struct GspVaSpace {
     pde3: u64,
     gfid: u32,
     reserved_va_lo: u64,
-    reserved_levels: [(u64, u64, u8); 4],
+    reserved_levels: ReservedPdeLevels,
 }
 
 #[derive(Clone, Copy)]
@@ -215,22 +217,17 @@ impl VfSession {
             .position(|c| c.handle != 0 && c.handle == client && c.gfid == gfid)
     }
 
-    fn record_vas(spaces: &mut [GspVaSpace], space: GspVaSpace) {
-        if let Some(i) = spaces
+    fn tracking_index(spaces: &[GspVaSpace], client: u32, handle: u32) -> Option<usize> {
+        spaces
             .iter()
-            .position(|s| s.client == space.client && s.handle == space.handle)
+            .position(|s| s.client == client && s.handle == handle)
             .or_else(|| spaces.iter().position(|s| s.client == 0))
-        {
-            spaces[i] = space;
-        }
     }
 
     fn record_va_space_reserved(&mut self, space: GspVaSpace) {
-        Self::record_vas(&mut self.va_spaces, space);
-    }
-
-    fn record_device_default_vas_reserved(&mut self, space: GspVaSpace) {
-        Self::record_vas(&mut self.device_default_vas, space);
+        if let Some(i) = Self::tracking_index(&self.va_spaces, space.client, space.handle) {
+            self.va_spaces[i] = space;
+        }
     }
 
     fn find_vf_vas_by_pde3(&self, gfid: u32, pde3: u64) -> Option<&GspVaSpace> {
@@ -845,18 +842,24 @@ fn translate_fbmem(
 fn translate_reserved_pdes(
     slot: VfVmmuSlot,
     block: &mut [u8],
-    levels: &mut [(u64, u64, u8); 4],
+    levels: &mut ReservedPdeLevels,
 ) -> Result<(), NvStatus> {
     let level_count = rd32(block, 0x20) as usize;
-    if level_count > 6 {
+    if level_count > levels.len() {
         return Err(status::INVALID_PARAM_STRUCT);
     }
-    for i in 0..level_count {
+    for (i, level) in levels.iter_mut().take(level_count).enumerate() {
         let off = 0x28 + i * 24;
         let (bytes, aperture) = (rd64(block, off + 8), rd32(block, off + 16));
         translate_fbmem(slot, block, off, bytes, aperture == 1)?;
-        if bytes != 0 && let Some(level) = levels.get_mut(i) {
-            *level = (rd64(block, off), bytes, block[off + 20]);
+        if bytes != 0 {
+            let addr = rd64(block, off);
+            let shift = block[off + 20];
+            let stride = if shift == 21 { 16 } else { 8 };
+            if matches!(shift, 47 | 38 | 29 | 21) && (!addr.is_multiple_of(stride) || !bytes.is_multiple_of(stride)) {
+                return Err(status::INVALID_ADDRESS);
+            }
+            *level = (addr, bytes, shift);
         }
     }
     Ok(())
@@ -881,15 +884,28 @@ fn forward_vf_copy_server_reserved_pdes(
     let block = backing.get();
     copy(block, &params[..COPY_PDES_BYTES]);
     let virt_lo = rd64(block, 0x10);
-    let mut levels = [(0, 0, 0); 4];
+    let mut levels = [(0, 0, 0); COPY_PDE_LEVELS];
     if let Err(st) = translate_reserved_pdes(slot, block, &mut levels) {
         return st;
     }
     let pde3 = levels[0].0;
-    let target = if object == 0 {
+    let (tracking, handle) = if object == 0 {
         if device == 0 {
             return status::OBJECT_NOT_FOUND;
         }
+        (&gpu.vf.device_default_vas, device)
+    } else {
+        (&gpu.vf.va_spaces, object)
+    };
+    let index = if pde3 != 0 {
+        let Some(i) = VfSession::tracking_index(tracking, client, handle) else {
+            return status::NO_MEMORY;
+        };
+        Some(i)
+    } else {
+        None
+    };
+    let target = if object == 0 {
         let temporary = if device == 0x7f00_0001 {
             0x7f00_0002
         } else {
@@ -934,19 +950,19 @@ fn forward_vf_copy_server_reserved_pdes(
     } else {
         NvStatus::OK
     };
-    if st == NvStatus::OK && pde3 != 0 {
+    if st == NvStatus::OK && let Some(i) = index {
         let space = GspVaSpace {
             client,
-            handle: if object == 0 { device } else { object },
+            handle,
             pde3,
             gfid: gpu.vf.clients[i].gfid,
             reserved_va_lo: virt_lo,
             reserved_levels: levels,
         };
         if object == 0 {
-            gpu.vf.record_device_default_vas_reserved(space);
+            gpu.vf.device_default_vas[i] = space;
         } else {
-            gpu.vf.record_va_space_reserved(space);
+            gpu.vf.va_spaces[i] = space;
         }
     }
     if st == NvStatus::OK {
@@ -2059,7 +2075,7 @@ fn host_pramin_read64(mem: &Ga10xMem, addr: u64) -> u64 {
     mem.rd64(addr)
 }
 
-fn reserved_pde_anchors(virt_lo: u64, levels: &[(u64, u64, u8); 4]) -> [Option<u64>; 3] {
+fn reserved_pde_anchors(virt_lo: u64, levels: &ReservedPdeLevels) -> [Option<u64>; 3] {
     let indices = [
         (47, (virt_lo >> 47) & 3),
         (38, (virt_lo >> 38) & 0x1ff),
@@ -2067,7 +2083,7 @@ fn reserved_pde_anchors(virt_lo: u64, levels: &[(u64, u64, u8); 4]) -> [Option<u
     ];
     indices.map(|(shift, idx)| {
         levels.iter().find_map(|&(addr, bytes, level)| {
-            (addr != 0 && level == shift && idx * 8 < bytes).then_some(addr + idx * 8)
+            (addr != 0 && level == shift && (idx + 1) * 8 <= bytes).then_some(addr + idx * 8)
         })
     })
 }
@@ -2083,7 +2099,7 @@ fn convert_vf_reserved_pdes_to_gpa(
     gfid: u32,
     slot: VfVmmuSlot,
     virt_lo: u64,
-    levels: &[(u64, u64, u8); 4],
+    levels: &ReservedPdeLevels,
     pre_entries: Option<[u64; 3]>,
 ) {
     let mut changed = false;
@@ -2413,7 +2429,7 @@ mod tests {
         );
 
         let mut pdes = [0; COPY_PDES_BYTES];
-        let mut levels = [(0, 0, 0); 4];
+        let mut levels = [(0, 0, 0); COPY_PDE_LEVELS];
         wr32(&mut pdes, 0x20, 7);
         assert_eq!(
             translate_reserved_pdes(slot, &mut pdes, &mut levels),
@@ -2436,7 +2452,37 @@ mod tests {
         pdes[0x3c] = 29;
         assert_eq!(translate_reserved_pdes(slot, &mut pdes, &mut levels), Ok(()));
         assert_eq!(rd64(&pdes, 0x28), slot.base + 0x1000);
-        assert_eq!(levels, [(slot.base + 0x1000, 0x1000, 29), (0, 0, 0), (0, 0, 0), (0, 0, 0)]);
+        assert_eq!(levels[0], (slot.base + 0x1000, 0x1000, 29));
+        assert!(levels[1..].iter().all(|level| *level == (0, 0, 0)));
+    }
+
+    #[test]
+    fn reserved_pde_tracking_accepts_existing_handles_when_full() {
+        let empty: GspVaSpace = unsafe { core::mem::zeroed() };
+        let entry = GspVaSpace { client: 1, handle: 2, ..empty };
+        assert_eq!(VfSession::tracking_index(&[entry, empty], 1, 3), Some(1));
+        assert_eq!(VfSession::tracking_index(&[entry], 1, 3), None);
+        assert_eq!(VfSession::tracking_index(&[entry], 1, 2), Some(0));
+    }
+
+    #[test]
+    fn reserved_pde_translation_tracks_all_wire_levels_and_requires_whole_anchors() {
+        let slot = ready_slot();
+        let mut pdes = [0; COPY_PDES_BYTES];
+        let mut levels = [(0, 0, 0); COPY_PDE_LEVELS];
+        wr32(&mut pdes, 0x20, COPY_PDE_LEVELS as u32);
+        let last = 0x28 + 24 * (COPY_PDE_LEVELS - 1);
+        wr64(&mut pdes, last + 8, 8);
+        wr32(&mut pdes, last + 16, 1);
+        pdes[last + 20] = 29;
+        assert_eq!(translate_reserved_pdes(slot, &mut pdes, &mut levels), Ok(()));
+        assert_eq!(levels[COPY_PDE_LEVELS - 1], (slot.base, 8, 29));
+        assert_eq!(reserved_pde_anchors(0, &levels)[2], Some(slot.base));
+        assert_eq!(reserved_pde_anchors(1 << 29, &levels)[2], None);
+
+        wr64(&mut pdes, last, 0);
+        wr64(&mut pdes, last + 8, 7);
+        assert_eq!(translate_reserved_pdes(slot, &mut pdes, &mut levels), Err(status::INVALID_ADDRESS));
     }
 
     #[test]
