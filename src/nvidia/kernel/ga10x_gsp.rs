@@ -135,6 +135,10 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
         Self::tracking(pci, None)
     }
 
+    fn boot(pci: *mut c_void, aborted: &'a Cell<bool>) -> Self {
+        Self { boot_aer_aborted: Some(aborted), ..Self::new(pci) }
+    }
+
     fn tracking(pci: *mut c_void, write_failed: Option<&'a Cell<bool>>) -> Self {
         Self {
             pci,
@@ -1138,7 +1142,15 @@ impl Ga10xGsp {
             self.fwr(b, 0x114, dst);
             self.fwr(b, 0x11c, src - start);
             self.launch_write(b + 0x118, cmd)?;
-            if !poll_busy(10_000, || self.frd(b, 0x118) & 2 != 0) {
+            let mut aer_aborted = false;
+            let finished = poll_busy(10_000, || {
+                aer_aborted = self.boot_aer_cancelled();
+                aer_aborted || self.frd(b, 0x118) & 2 != 0
+            });
+            if aer_aborted || self.boot_aer_cancelled() {
+                return Err(EIO);
+            }
+            if !finished {
                 return Err(ETIMEDOUT);
             }
             src += 256;
@@ -2378,22 +2390,40 @@ impl Ga10xGsp {
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), (i32, bool)> {
         let pci = self.pci;
         let regs = self.regs;
-        let unload = function == function::UNLOADING_GUEST_DRIVER;
+        let boot = matches!(function, function::GSP_SET_SYSTEM_INFO | function::SET_REGISTRY);
+        let aer_checked = boot || function == function::UNLOADING_GUEST_DRIVER;
         let mut aer_dma = None;
-        self.push_with(
+        let result = self.push_with(
             function,
             payload,
             rpc_seq,
             || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci)
-                || (unload && unsafe { nv_rs_pci_is_aer_recovering(pci) }),
+                || (aer_checked && unsafe { nv_rs_pci_is_aer_recovering(pci) }),
             |this, wptr_off, wptr| {
-                if unload {
+                if aer_checked {
+                    #[cfg(test)]
+                    tests::run_boot_checkpoint(this, tests::BootCheckpoint::LegacyCommandCommit);
                     aer_dma = Some(AerDmaGuard::acquire(pci).ok_or(EIO)?);
                 }
                 this.shm_wr32_unless_revoked(wptr_off, wptr)
             },
             || regs.wr_unless_revoked(GSP + 0xc00, 0), // NV_PGSP_QUEUE_HEAD(0): the doorbell
-        )
+        );
+        if boot && matches!(result, Err((EIO, _))) {
+            self.boot_aer_cancelled();
+        }
+        result
+    }
+
+    fn retire_legacy_message(&self, next: u32) -> Result<(), i32> {
+        let _aer_dma = if self.tearing_down {
+            #[cfg(test)]
+            tests::run_boot_checkpoint(self, tests::BootCheckpoint::LegacyStatusCommit);
+            Some(AerDmaGuard::acquire(self.pci).ok_or(EIO)?)
+        } else {
+            None
+        };
+        self.shm_wr32_unless_revoked(self.queues.msgq_read_ptr(), next)
     }
 
     fn msgq_used(&self) -> u32 {
@@ -2466,7 +2496,7 @@ impl Ga10xGsp {
         if first < len {
             self.shm_read(q.msgq_entry(0), &mut elem[first..len])?;
         }
-        self.shm_wr32_unless_revoked(q.msgq_read_ptr(), (rptr + pages) % q.count)?;
+        self.retire_legacy_message((rptr + pages) % q.count)?;
         Ok(Some(rpc))
     }
 
@@ -2494,7 +2524,7 @@ impl Ga10xGsp {
             self.running = false;
             return Err(ENODEV);
         }
-        self.shm_wr32_unless_revoked(q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
+        self.retire_legacy_message((rptr + elem_pages) % q.count)?;
         self.error(
             b"msgq: bad message dropped (length, function, pages, rptr)\0",
             u64::from(length),
@@ -3796,15 +3826,12 @@ impl Ga10xGsp {
         io.poll(1_000_000, || self.is_boot_cancelled(), |io| fsp::can_send(io).map(|ready| ready.then_some(())))
             .inspect_err(|&rc| self.error(b"FSP: message queue unavailable (errno)\0", rc as u64, 0, 0, 0))?;
         self.with_live_boot(|| {
-            let mut launch_io = RevocationCheckedPciRegIo {
-                boot_aer_aborted: Some(&self.boot_aer_aborted),
-                ..RevocationCheckedPciRegIo::new(self.pci)
-            };
+            let mut launch_io = RevocationCheckedPciRegIo::boot(self.pci, &self.boot_aer_aborted);
             fsp::send(&mut launch_io, packet.get()).map_err(|_| launch_io.errno(EINVAL))
         })?;
         self.launch_reached = true;
         self.frts_started = true;
-        self.wait_fsp_launch(&mut io)?;
+        self.wait_fsp_launch()?;
         self.launch_write(GSP + 0x080, 0)?; // the bootloader's appVersion
         if !self.riscv_active() {
             self.dump(b"RISC-V not active after the GSP-FMC\0");
@@ -3814,7 +3841,8 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
-    fn wait_fsp_launch(&self, io: &mut RevocationCheckedPciRegIo<'_>) -> Result<(), i32> {
+    fn wait_fsp_launch(&self) -> Result<(), i32> {
+        let mut io = RevocationCheckedPciRegIo::boot(self.pci, &self.boot_aer_aborted);
         let cancelled = || self.is_boot_cancelled();
         let reply = io.poll(5_000_000, cancelled, fsp::take_reply).inspect_err(|&rc| {
             self.error(b"FSP: no valid reply to the GSP-FMC boot message (errno)\0", rc as u64, 0, 0, 0);
@@ -6204,6 +6232,8 @@ mod tests {
     pub(super) enum BootCheckpoint {
         StatusHeader,
         InitReply,
+        LegacyCommandCommit,
+        LegacyStatusCommit,
     }
 
     type BootHook = (BootCheckpoint, fn(&Ga10xGsp));
@@ -6670,12 +6700,179 @@ mod tests {
                 head,
                 0,
                 move || assert_eq!(end(gpu_id, true), Err(EIO)),
-                || assert_eq!(gsp.wait_fsp_launch(&mut io), Err(EIO)),
+                || assert_eq!(gsp.wait_fsp_launch(), Err(EIO)),
             );
         });
         assert!(gsp.boot_cancelled.get());
         assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
         reset_slots_for_test();
+    }
+
+    #[test]
+    fn fsp_reply_acknowledgement_stops_at_aer() {
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_read_hook, test_with_pci_register_writes};
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, 0);
+        let head = 0x008f_2c80;
+        let tail = 0x008f_2c84;
+        let ememc = 0x008f_2ac0;
+        let ememd = 0x008f_2ac4;
+        let regs = [(head, 4), (tail, 20), (ememd, 0)];
+
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            assert_eq!(gsp.wait_fsp_launch(), Err(EIO));
+        });
+        assert_eq!(writes, [(ememc, 0x0200_0000), (tail, 4), (head, 4)]);
+        assert!(!gsp.boot_aer_aborted.get());
+
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            test_with_pci_read_hook(
+                pci, tail, 0,
+                move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                || assert_eq!(gsp.wait_fsp_launch(), Err(EIO)),
+            );
+        });
+        assert!(writes.is_empty());
+        assert!(gsp.boot_aer_aborted.get());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn falcon_dma_poll_distinguishes_live_timeout_and_aer_abort() {
+        use crate::ga10x::{reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_after_write_hook, test_with_pci_register_writes};
+
+        unsafe extern "C" {
+            fn fixture_reap_abandoned_dma(pci: *mut c_void) -> u32;
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let gpu_id = 0x3a0a;
+        let transfer = SEC2 + 0x118;
+        for boot0 in [0x1900_00a1, u32::MAX] {
+            let pci = unsafe { fixture_pci_create() };
+            let generation = test_reserve_boot_slot(pci, gpu_id);
+            let mut state = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
+            let gsp = state.get();
+            gsp.fw_family = GspFirmwareChipFamily::Ad10x;
+            gsp.frts.buf.alloc_into(&mut gsp.dma, GSP_PAGE).unwrap();
+            let dma = gsp.frts.buf.addr();
+
+            test_with_pci_register_writes(pci, [(transfer, 2)], None, || {
+                assert_eq!(gsp.flcn_dma_wr(SEC2, dma, 0, true, 0, 256, true), Ok(()));
+            });
+            test_with_pci_register_writes(pci, [(transfer, 0)], None, || {
+                assert_eq!(gsp.flcn_dma_wr(SEC2, dma, 0, true, 0, 256, true), Err(ETIMEDOUT));
+                assert!(!gsp.boot_aer_aborted.get());
+                test_with_pci_after_write_hook(
+                    pci, transfer, 0,
+                    move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                    || assert_eq!(gsp.flcn_dma_wr(SEC2, dma, 0, true, 0, 256, true), Err(EIO)),
+                );
+            });
+            assert!(gsp.boot_aer_aborted.get());
+            let regs = [
+                (0, boot0), (0x1f_a828, 0),
+                (GSP + 0x0f4, 0x8000_0000), (GSP + 0x048, 0), (GSP + 0x3c0, 0),
+                (SEC2 + 0x0f4, 0x8000_0000), (SEC2 + 0x048, 0), (SEC2 + 0x3c0, 0),
+            ];
+            test_with_pci_register_writes(pci, regs, None, || {
+                let failed = finish_boot_failure(state, pci, 0, EIO);
+                let stopped = boot0 != u32::MAX;
+                assert_eq!(failed.cancelled_cleanly, stopped);
+                assert_eq!(failed.dma_leaked, !stopped);
+                let retained = if stopped { 0 } else { 2 };
+                assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, retained);
+            });
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+        }
+    }
+
+    fn with_legacy_queues(run: impl FnOnce(&mut Ga10xGsp, fw::Queues)) {
+        use crate::gsp_bringup::test_quarantine_lock;
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, 0);
+        let queues = fw::Queues::new(QUEUE_BYTES);
+        let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+        let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        gsp.queues = queues;
+        gsp.shm_cpu = shm.as_mut_ptr().cast();
+        gsp.shm_bytes = shm.len() * 4;
+        gsp.elem = elem.as_mut_ptr();
+        run(gsp, queues);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn legacy_boot_command_publication_is_closed_during_aer() {
+        use crate::gsp_bringup::test_with_pci_register_writes;
+
+        with_legacy_queues(|gsp, queues| {
+            let cursor = queues.cmdq_write_ptr();
+            for (i, op) in [function::GSP_SET_SYSTEM_INFO, function::SET_REGISTRY].into_iter().enumerate() {
+                let before = i as u32;
+                let writes = test_with_pci_register_writes(gsp.pci, [], None, || {
+                    BOOT_HOOK.set(Some((BootCheckpoint::LegacyCommandCommit, |gsp| unsafe {
+                        fixture_pci_set_aer_recovering(gsp.pci, true);
+                    })));
+                    assert_eq!(gsp.push(op, &[1], before), Err((EIO, false)));
+                });
+                assert!(writes.is_empty());
+                assert_eq!(gsp.shm_rd32(cursor), before);
+                assert_eq!(gsp.cmdq_seq, before);
+                assert!(gsp.boot_aer_aborted.replace(false));
+
+                unsafe { fixture_pci_set_aer_recovering(gsp.pci, false) };
+                let writes = test_with_pci_register_writes(gsp.pci, [], None, || {
+                    assert_eq!(gsp.push(op, &[1], before), Ok(()));
+                });
+                assert_eq!(writes, [(GSP + 0xc00, 0)]);
+                assert_eq!(gsp.shm_rd32(cursor), before + 1);
+                assert_eq!(gsp.cmdq_seq, before + 1);
+            }
+        });
+    }
+
+    #[test]
+    fn legacy_unload_preserves_status_cursor_when_aer_refuses_retirement() {
+        with_legacy_queues(|gsp, queues| {
+            gsp.tearing_down = true;
+            for (index, malformed) in [false, true].into_iter().enumerate() {
+                let rptr = index as u32;
+                let opcode = function::UNLOADING_GUEST_DRIVER;
+                let mut record = [0u8; GSP_PAGE as usize];
+                let len = fw::frame_element_abi(&mut record, opcode, &[0x19], 1, 0, RPC_ABI).unwrap();
+                let hdr = fw::element_header_bytes(RPC_ABI);
+                if malformed {
+                    fw::wr32(&mut record, hdr + 8, 0).unwrap();
+                } else {
+                    fw::wr32(&mut record, hdr + 16, 0).unwrap();
+                }
+                assert_eq!(fw::element_pages(&record, RPC_ABI), Ok(1));
+                gsp.shm_write(queues.msgq_entry(rptr), &record[..len]).unwrap();
+                gsp.shm_wr32_unless_revoked(queues.msgq_write_ptr(), rptr + 1).unwrap();
+
+                BOOT_HOOK.set(Some((BootCheckpoint::LegacyStatusCommit, |gsp| unsafe {
+                    fixture_pci_set_aer_recovering(gsp.pci, true);
+                })));
+                assert_eq!(gsp.recv(0, false).err(), Some(EIO));
+                assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), rptr);
+
+                unsafe { fixture_pci_set_aer_recovering(gsp.pci, false) };
+                assert_eq!(gsp.recv(0, false).unwrap().map(|rpc| rpc.function), (!malformed).then_some(opcode));
+                assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), rptr + 1);
+            }
+        });
     }
 
     #[test]

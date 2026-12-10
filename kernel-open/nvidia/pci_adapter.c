@@ -1799,7 +1799,7 @@ static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (p->suspend_dma_revoked)
+    else if (p->suspend_dma_revoked || (generation && p->aer_recovering))
         error = -EIO;
     else if (generation && *generation != p->suspend_dma_gen)
         error = -ESTALE;

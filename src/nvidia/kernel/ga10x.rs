@@ -288,7 +288,10 @@ impl Slot {
         }
         #[cfg(test)]
         {
-            if pci_is_removed(pci) || unsafe { boot_dma_invalidated_for_pci(pci, generation) } {
+            if pci_is_removed(pci)
+                || unsafe { boot_dma_invalidated_for_pci(pci, generation) }
+                || unsafe { nv_rs_pci_is_aer_recovering(pci) }
+            {
                 return false;
             }
             self.publish(gpu_id, ACTIVE);
@@ -321,7 +324,12 @@ impl Slot {
         // Clear any pointer stored by `publish_booted` before tearing down and dropping `gpu`.
         self.gpu.store(ptr::null_mut(), Ordering::Relaxed);
         let gmc = gpu.get().gmc();
-        let (dma_leaked, mut pending_hbm) = gpu.get().teardown();
+        let (dma_leaked, mut pending_hbm) = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+            let events_closed = stop_events_for_aer(gpu.get());
+            gpu.get().teardown_without_dma(events_closed)
+        } else {
+            gpu.get().teardown()
+        };
         if dma_leaked {
             self.pending_hbm_baseline
                 .store(pending_hbm, Ordering::Relaxed);
@@ -2859,7 +2867,7 @@ fn active_slot(pci: *mut c_void, gpu_id: u32) -> Option<&'static Slot> {
 
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
-fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) -> Result<(), i32> {
+fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) -> Result<bool, i32> {
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     let slot = active_slot(pci, gpu_id).ok_or(ENODEV)?;
     if slot.boot_generation.load(Ordering::Relaxed) != generation {
@@ -2868,14 +2876,13 @@ fn publish_facts(pci: *mut c_void, gpu_id: u32, generation: u64) -> Result<(), i
     let g = unsafe { &mut *slot.gpu.load(Ordering::Relaxed) };
     let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
     let mobile = g.mem.info.is_mobile;
-    let rc = unsafe { crate::rmapi_node::ga10x_facts(pci, gpu_id, base, last, uuid, mobile) };
-    if rc != 0 {
-        return Err(rc);
+    let published = unsafe { crate::rmapi_node::ga10x_facts(pci, gpu_id, base, last, uuid, mobile) }?;
+    if published {
+        unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
     }
-    unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
     g.apply_boot_clock_offsets_locked();
     g.poll_telemetry_locked(true);
-    Ok(())
+    Ok(published)
 }
 
 /// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
@@ -2919,7 +2926,7 @@ fn open_with(
     gpu_id: u32,
     level: u32,
     boot_fn: impl FnOnce() -> Result<u64, i32>,
-    publish_fn: impl FnOnce(*mut c_void, u32, u64) -> Result<(), i32>,
+    publish_fn: impl FnOnce(*mut c_void, u32, u64) -> Result<bool, i32>,
     sync_acpi_fn: impl FnOnce(*mut c_void),
     is_runtime_kthread: impl FnOnce() -> bool,
     park_fn: impl FnOnce() -> (i32, bool),
@@ -2935,7 +2942,9 @@ fn open_with(
         Some(generation) => generation,
         None => boot_fn()?,
     };
-    let published = publish_fn(pci, gpu_id, generation);
+    let published = publish_fn(pci, gpu_id, generation).and_then(|published| {
+        if published || level == 8 { Ok(()) } else { Err(ENODEV) }
+    });
     sync_acpi_fn(pci);
     if level >= 9 && (self_booted || is_runtime_kthread()) {
         let (park_err, dma_live) = if published.is_ok() {
@@ -4824,7 +4833,7 @@ mod tests {
                     assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
                     Ok(generation)
                 },
-                |_, _, _| Ok(()),
+                |_, _, _| Ok(true),
                 |_| {},
                 || false,
                 || {
@@ -4868,7 +4877,7 @@ mod tests {
                 booted_again = true;
                 Ok(generation)
             },
-            |_, _, _| Ok(()),
+            |_, _, _| Ok(true),
             |_| {},
             || false,
             || {
@@ -4897,6 +4906,67 @@ mod tests {
     }
 
     #[test]
+    fn level8_diagnostic_open_allows_missing_facts_on_a_live_lease() {
+        let _guard = test_quarantine_lock();
+        for check in [0, EIO] {
+            let result = open_with(
+                ptr::null_mut(),
+                0x105,
+                8,
+                || Ok(1),
+                |_, _, _| Ok(false),
+                |_| {},
+                || false,
+                || panic!("direct open never parks"),
+                || check,
+                |_, _| true,
+            );
+            assert_eq!(result, if check == 0 { Ok(()) } else { Err(check) });
+        }
+    }
+
+    #[test]
+    fn aer_refuses_active_boot_publication_and_retires_without_dma() {
+        use crate::gsp_bringup::{test_with_pci_read_hook, test_with_pci_register_writes};
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+
+        unsafe extern "C" {
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let gpu_id = 0x114;
+        let slot = &SLOTS[0];
+        let generation = slot.reserve(pci, gpu_id, 61, 1);
+        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu.get().gpu_id = gpu_id;
+        gpu.get().pci = pci;
+        let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true);
+        gsp.get().fw_family = GspFirmwareChipFamily::Gb20x;
+        gpu.get().gsp = gsp.into_raw();
+
+        unsafe { fixture_pci_set_aer_recovering(pci, true) };
+        assert!(!slot.publish_booted(gpu.get(), pci, gpu_id, 0));
+        assert!(active_slot(pci, gpu_id).is_none());
+        assert_eq!(slot.snapshot().kind(), BOOTING);
+        let mailbox = 0x11_0040;
+        let regs = [(0, 0x1b00_00a1), (0x11_1388, 0x10), (mailbox, 0x8000_0000)];
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            test_with_pci_read_hook(
+                pci, mailbox, 1,
+                || panic!("AER must not poll the unload RPC mailbox"),
+                || assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, true), EIO),
+            );
+        });
+        assert_eq!(writes, [(0x008a_1d5c, 0), (0x008a_1d58, 0)]);
+        assert_slot_released(slot);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+    }
+
+    #[test]
     fn direct_open_fails_if_facts_publication_was_refused() {
         let _guard = test_quarantine_lock();
         let revoked = std::cell::Cell::new(true);
@@ -4905,7 +4975,7 @@ mod tests {
             0x105,
             8,
             || Ok(1),
-            |_, _, _| if revoked.get() { Err(EIO) } else { Ok(()) },
+            |_, _, _| if revoked.get() { Err(EIO) } else { Ok(true) },
             |_| revoked.set(false),
             || false,
             || panic!("direct open never parks"),
@@ -4934,7 +5004,7 @@ mod tests {
             (0x84_010c, 0),
         ];
 
-        for worker in [false, true] {
+        for (worker, publication, expected) in [(false, Err(EINVAL), EINVAL), (true, Ok(false), ENODEV)] {
             let pci = unsafe { fixture_pci_create() };
             let start = || {
                 let generation = slot.reserve(pci, gpu_id, 61, 1);
@@ -4960,7 +5030,7 @@ mod tests {
                         assert!(!worker);
                         Ok(start())
                     },
-                    |_, _, _| Err(EINVAL),
+                    |_, _, _| publication,
                     |_| {},
                     || worker,
                     || {
@@ -4970,7 +5040,7 @@ mod tests {
                     || panic!("failed publication cannot report success"),
                     |_, _| true,
                 );
-                assert_eq!(result, Err(EINVAL));
+                assert_eq!(result, Err(expected));
             });
             assert!(!parked);
             assert!(writes.contains(&(0x11_03c0, 1)));
@@ -5322,7 +5392,7 @@ mod tests {
                             gpu_id,
                             9,
                             || panic!("booted GPU must reuse its active generation"),
-                            |_, _, _| Ok(()),
+                            |_, _, _| Ok(true),
                             |_| {},
                             || true,
                             || (0, false),
