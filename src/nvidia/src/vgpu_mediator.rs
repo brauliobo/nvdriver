@@ -740,14 +740,18 @@ pub trait VgpuHostBackend {
     fn hw_bar0_read32(&mut self, _offset: u64) -> Option<u32> {
         None
     }
-    fn hw_bar0_write32(&mut self, _offset: u64, _val: u32) {}
+    fn hw_bar0_write32(&mut self, _offset: u64, _val: u32) -> Result<(), i32> {
+        Ok(())
+    }
     fn inject_irq(&mut self, vector: u32);
 
     /// Called when a VF session is being retired (entering teardown or replaced by a new setup
     /// handshake) so the host backend cleanup owner can reclaim or reconcile VF-owned host RM/DMA
     /// state, including any completed backend operation whose RPC reply could not be delivered
     /// before retirement (`had_unpublished_reply == true`).
-    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) {}
+    fn on_session_retire(&mut self, _gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
+        Ok(())
+    }
 
     fn set_guest_system_info(&mut self, _vgx_major: u32, _vgx_minor: u32, _os_type: u32) -> u32 {
         rpc_result::SUCCESS
@@ -982,6 +986,7 @@ pub struct VgpuSession {
     /// Cached `requestId` captured on the first successful teardown read so retries always
     /// acknowledge the original teardown request even if the guest mutates `ctrl_buf`.
     teardown_request_id: Option<u32>,
+    retirement_pending: Option<bool>,
     pub hide_vf_on_first_boot1_read: bool,
     boot1_probe_read_done: bool,
     pub stats: VgpuSessionStats,
@@ -1010,6 +1015,7 @@ impl VgpuSession {
         self.setup_complete = false;
         self.teardown_pending = false;
         self.teardown_request_id = None;
+        self.retirement_pending = None;
         self.hide_vf_on_first_boot1_read = true;
         self.boot1_probe_read_done = false;
         self.pending_rpc_reply = None;
@@ -1062,6 +1068,7 @@ impl VgpuSession {
             setup_complete: false,
             teardown_pending: false,
             teardown_request_id: None,
+            retirement_pending: None,
             hide_vf_on_first_boot1_read: false,
             boot1_probe_read_done: false,
             stats: VgpuSessionStats {
@@ -1215,17 +1222,39 @@ impl VgpuSession {
         val: u32,
         backend: &mut B,
     ) -> Result<(), i32> {
+        self.bar0_write32_masked(offset, val, u32::MAX, backend)
+    }
+
+    pub fn bar0_write32_masked<B: VgpuHostBackend>(
+        &mut self,
+        offset: u64,
+        val: u32,
+        mask: u32,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        let val = val & mask;
+        let merge = |prev| (prev & !mask) | val;
         match offset {
             bar0_reg::VF_BAR1_BLOCK => {
-                self.bar1_block = val;
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.bar1_block);
+                backend.hw_bar0_write32(offset, next)?;
+                self.bar1_block = next;
             }
             bar0_reg::VF_BAR2_BLOCK => {
-                self.bar2_block = val;
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.bar2_block);
+                backend.hw_bar0_write32(offset, next)?;
+                self.bar2_block = next;
             }
-            bar0_reg::VF_L2_SYSMEM_INVALIDATE | bar0_reg::VF_L2_PEERMEM_INVALIDATE => {
-                backend.hw_bar0_write32(offset, val);
+            bar0_reg::VF_L2_SYSMEM_INVALIDATE
+            | bar0_reg::VF_L2_PEERMEM_INVALIDATE
+            | bar0_reg::VF_MMU_INVALIDATE => {
+                backend.hw_bar0_write32(offset, val)?;
+            }
+            bar0_reg::VF_USERMODE_DOORBELL => {
+                if !self.setup_complete || self.teardown_pending {
+                    return Err(-19);
+                }
+                backend.hw_bar0_write32(offset, val)?;
             }
             bar0_reg::VF_CPU_INTR_TOP_EN_SET => self.intr_top_en |= val,
             bar0_reg::VF_CPU_INTR_TOP_EN_CLEAR => self.intr_top_en &= !val,
@@ -1259,47 +1288,61 @@ impl VgpuSession {
                 .contains(&o) =>
             {
                 let idx = ((o - bar0_reg::VF_MAILBOX_SCRATCH_BASE) / 4) as usize;
-                self.scratch[idx] = val;
+                self.scratch[idx] = merge(self.scratch[idx]);
             }
             bar0_reg::VF_DOORBELL => {
                 self.handle_doorbell(val, backend)?;
             }
-            bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => self.mmu_fault_lo[0] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_HI_0 => self.mmu_fault_hi[0] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_GET_0 => self.mmu_fault_get[0] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_0 => self.mmu_fault_put[0] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_0 => {
+                self.mmu_fault_lo[0] = merge(self.mmu_fault_lo[0])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_0 => {
+                self.mmu_fault_hi[0] = merge(self.mmu_fault_hi[0])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_0 => {
+                self.mmu_fault_get[0] = merge(self.mmu_fault_get[0])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_0 => {
+                self.mmu_fault_put[0] = merge(self.mmu_fault_put[0])
+            }
             bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_0 => {
                 // SET_DEFAULT (bit 30) populates _VAL (19:0) with default entry count (0x80 = 4 KiB).
                 if (val & (1 << 30)) != 0 {
-                    self.mmu_fault_size[0] = (val & !(0x000f_ffff | (1 << 30))) | 0x80;
+                    self.mmu_fault_size[0] =
+                        (merge(self.mmu_fault_size[0]) & !(0x000f_ffff | (1 << 30))) | 0x80;
                 } else {
-                    self.mmu_fault_size[0] = val;
+                    self.mmu_fault_size[0] = merge(self.mmu_fault_size[0]);
                 }
             }
-            bar0_reg::VF_MMU_FAULT_BUFFER_LO_1 => self.mmu_fault_lo[1] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_HI_1 => self.mmu_fault_hi[1] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_GET_1 => self.mmu_fault_get[1] = val,
-            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_1 => self.mmu_fault_put[1] = val,
+            bar0_reg::VF_MMU_FAULT_BUFFER_LO_1 => {
+                self.mmu_fault_lo[1] = merge(self.mmu_fault_lo[1])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_HI_1 => {
+                self.mmu_fault_hi[1] = merge(self.mmu_fault_hi[1])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_GET_1 => {
+                self.mmu_fault_get[1] = merge(self.mmu_fault_get[1])
+            }
+            bar0_reg::VF_MMU_FAULT_BUFFER_PUT_1 => {
+                self.mmu_fault_put[1] = merge(self.mmu_fault_put[1])
+            }
             bar0_reg::VF_MMU_FAULT_BUFFER_SIZE_1 => {
                 if (val & (1 << 30)) != 0 {
-                    self.mmu_fault_size[1] = (val & !(0x000f_ffff | (1 << 30))) | 0x80;
+                    self.mmu_fault_size[1] =
+                        (merge(self.mmu_fault_size[1]) & !(0x000f_ffff | (1 << 30))) | 0x80;
                 } else {
-                    self.mmu_fault_size[1] = val;
+                    self.mmu_fault_size[1] = merge(self.mmu_fault_size[1]);
                 }
             }
             bar0_reg::VF_MMU_INVALIDATE_PDB => {
-                self.mmu_invalidate_pdb = val;
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.mmu_invalidate_pdb);
+                backend.hw_bar0_write32(offset, next)?;
+                self.mmu_invalidate_pdb = next;
             }
             bar0_reg::VF_MMU_INVALIDATE_UPPER_PDB => {
-                self.mmu_invalidate_upper_pdb = val;
-                backend.hw_bar0_write32(offset, val);
-            }
-            bar0_reg::VF_MMU_INVALIDATE => {
-                backend.hw_bar0_write32(offset, val);
-            }
-            bar0_reg::VF_USERMODE_DOORBELL => {
-                backend.hw_bar0_write32(offset, val);
+                let next = merge(self.mmu_invalidate_upper_pdb);
+                backend.hw_bar0_write32(offset, next)?;
+                self.mmu_invalidate_upper_pdb = next;
             }
             _ => {}
         }
@@ -1506,6 +1549,22 @@ impl VgpuSession {
         Ok(base_a < end_b && base_b < end_a)
     }
 
+    fn retire_session<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
+        let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
+        if self.setup_complete || had_unpublished {
+            self.retirement_pending = Some(had_unpublished);
+            self.setup_complete = false;
+            self.large_rpc_active = false;
+            self.pending_rpc_reply = None;
+            self.had_abandoned_rpc_reply = false;
+        }
+        if let Some(had_unpublished) = self.retirement_pending {
+            backend.on_session_retire(self.gfid, had_unpublished)?;
+            self.retirement_pending = None;
+        }
+        Ok(())
+    }
+
     fn service_setup_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
         let ctrl_info = VgpuGspBufAddr {
             raw_addr: self.ctrl_scratch_raw(),
@@ -1517,17 +1576,8 @@ impl VgpuSession {
             // `setup_complete = false` so retiring guest buffers cannot be used for new work even if
             // reading `requestId` or writing the teardown acknowledgement fails; keep ctrl/response
             // GPAs and the captured teardown `requestId` only until the acknowledgement is delivered.
-            let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
-            let retiring_session =
-                !self.teardown_pending && (self.setup_complete || had_unpublished);
             self.teardown_pending = true;
-            self.setup_complete = false;
-            self.large_rpc_active = false;
-            self.pending_rpc_reply = None;
-            self.had_abandoned_rpc_reply = false;
-            if retiring_session {
-                backend.on_session_retire(self.gfid, had_unpublished);
-            }
+            self.retire_session(backend)?;
 
             let had_resp = if let Some(resp_gpa) = self.response_buf_gpa {
                 let req_id = if let Some(saved_id) = self.teardown_request_id {
@@ -1689,13 +1739,8 @@ impl VgpuSession {
         };
         let mut resp_bytes = [0u8; VgpuGspResponseBuf::WIRE_HEADER_BYTES];
         resp.encode_header(&mut resp_bytes).map_err(|_| -22)?;
+        self.retire_session(backend)?;
         backend.write_guest_mem(resp_gpa, &resp_bytes)?;
-
-        // Notify the host backend before discarding any prior active session or unpublished reply.
-        let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
-        if self.setup_complete || had_unpublished {
-            backend.on_session_retire(self.gfid, had_unpublished);
-        }
 
         // Commit the acknowledged setup before raising the IRQ.
         self.ctrl_buf_gpa = Some(ctrl_gpa);
@@ -2937,6 +2982,7 @@ pub struct MockVgpuHostBackend {
     pub bar_pde_updates: u32,
     pub hw_doorbell_writes: u32,
     pub last_hw_doorbell_val: u32,
+    pub hw_write_error: i32,
     pub sysinfo_ext_count: u32,
 }
 
@@ -2970,6 +3016,7 @@ impl MockVgpuHostBackend {
             bar_pde_updates: 0,
             hw_doorbell_writes: 0,
             last_hw_doorbell_val: 0,
+            hw_write_error: 0,
             sysinfo_ext_count: 0,
         }
     }
@@ -3036,11 +3083,15 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         }
     }
 
-    fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
+    fn hw_bar0_write32(&mut self, offset: u64, val: u32) -> Result<(), i32> {
+        if self.hw_write_error != 0 {
+            return Err(self.hw_write_error);
+        }
         if offset == bar0_reg::VF_USERMODE_DOORBELL {
             self.hw_doorbell_writes = self.hw_doorbell_writes.saturating_add(1);
             self.last_hw_doorbell_val = val;
         }
+        Ok(())
     }
 
     fn inject_irq(&mut self, _vector: u32) {
@@ -3233,6 +3284,45 @@ fn copy_bytes(dst: &mut [u8], src: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn narrow_bar0_write_uses_register_byte_enables() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(0);
+        session.intr_leaf_pending[0] = 0x0101;
+        session
+            .bar0_write32_masked(bar0_reg::VF_CPU_INTR_LEAF_BASE, 1, 0xff, &mut backend)
+            .unwrap();
+        assert_eq!(session.intr_leaf_pending[0], 0x0100);
+
+        session.scratch[0] = 0x1234_abcd;
+        session
+            .bar0_write32_masked(
+                bar0_reg::VF_MAILBOX_SCRATCH_BASE,
+                0x5600,
+                0xff00,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(session.scratch[0], 0x1234_56cd);
+    }
+
+    #[test]
+    fn failed_hardware_bar0_write_leaves_mediated_state_unchanged() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(0);
+        backend.hw_write_error = -19;
+        assert_eq!(
+            session.bar0_write32(bar0_reg::VF_BAR2_BLOCK, 2, &mut backend),
+            Err(-19)
+        );
+        assert_eq!(session.bar2_block, 0);
+        session.setup_complete = true;
+        assert_eq!(
+            session.bar0_write32(bar0_reg::VF_USERMODE_DOORBELL, 7, &mut backend),
+            Err(-19)
+        );
+    }
+
     use super::*;
 
     const BASE_GPA: u64 = 0x1000_0000;
@@ -4923,6 +5013,7 @@ mod tests {
             ctrl_calls: u32,
             retire_events: [(u32, bool); 4],
             retire_count: usize,
+            fail_retirement: bool,
         }
         impl VgpuHostBackend for StrictOnceBackend {
             fn read_guest_mem(&mut self, gpa: u64, dst: &mut [u8]) -> Result<(), i32> {
@@ -4937,11 +5028,19 @@ mod tests {
             fn inject_irq(&mut self, vector: u32) {
                 self.inner.inject_irq(vector);
             }
-            fn on_session_retire(&mut self, gfid: u32, had_unpublished_reply: bool) {
+            fn on_session_retire(
+                &mut self,
+                gfid: u32,
+                had_unpublished_reply: bool,
+            ) -> Result<(), i32> {
+                if self.fail_retirement {
+                    return Err(-16);
+                }
                 if self.retire_count < self.retire_events.len() {
                     self.retire_events[self.retire_count] = (gfid, had_unpublished_reply);
                     self.retire_count += 1;
                 }
+                Ok(())
             }
             fn rm_alloc(&mut self, c: u32, p: u32, o: u32, hc: u32, params: &mut [u8]) -> u32 {
                 self.inner.rm_alloc(c, p, o, hc, params)
@@ -4980,6 +5079,7 @@ mod tests {
             ctrl_calls: 0,
             retire_events: [(0, false); 4],
             retire_count: 0,
+            fail_retirement: false,
         };
         let mut ctrl_buf = [0u8; 0x80];
         VgpuGspCtrlBuf {
@@ -5171,6 +5271,22 @@ mod tests {
         session
             .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 0, &mut fb)
             .unwrap();
+        fb.fail_retirement = true;
+        assert_eq!(
+            session.bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut fb
+            ),
+            Err(-16)
+        );
+        assert!(!session.setup_complete);
+        assert_eq!(fb.retire_count, 0);
+        assert_eq!(
+            session.bar0_write32(bar0_reg::VF_USERMODE_DOORBELL, 7, &mut fb),
+            Err(-19)
+        );
+        fb.fail_retirement = false;
         session
             .bar0_write32(
                 bar0_reg::VF_DOORBELL,
