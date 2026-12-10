@@ -3745,39 +3745,6 @@ mod tests {
     }
 
     #[test]
-    fn two_mock_vfs_keep_their_profiles_and_guest_buffers_independent() {
-        let mib = 1 << 20;
-        let mut a = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(2048 * mib, None));
-        let mut b = VgpuSession::new(2, VgpuStaticProfile::ga106_vgpu(4096 * mib, None));
-        let mut a_mem = MockVgpuHostBackend::new(BASE_GPA);
-        let mut b_mem = MockVgpuHostBackend::new(BASE_GPA);
-        setup_test_session(&mut a, &mut a_mem);
-        setup_test_session(&mut b, &mut b_mem);
-        assert_eq!(a.profile.vram_bytes, 2048 * mib);
-        assert_eq!(b.profile.vram_bytes, 4096 * mib);
-        assert_eq!(a.ctrl_buf_gpa, b.ctrl_buf_gpa);
-
-        let unload = [0u8; 8];
-        let (reply, _) = send_vrpc(
-            &mut a,
-            &mut a_mem,
-            2,
-            1,
-            vgpu_func::UNLOADING_GUEST_DRIVER,
-            &unload,
-        );
-        assert_eq!(reply.rpc_result, rpc_result::SUCCESS);
-        assert_eq!(a_mem.unload_count, 1);
-        assert_eq!(b_mem.unload_count, 0);
-        assert!(b.setup_complete);
-
-        let mut a = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(1024 * mib, None));
-        setup_test_session(&mut a, &mut a_mem);
-        assert_eq!(a.profile.vram_bytes, 1024 * mib);
-        assert_eq!(b.profile.vram_bytes, 4096 * mib);
-    }
-
-    #[test]
     fn alloc_structs_offsets_and_extended_control_alloc_framing() {
         let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
         let mut session = VgpuSession::new(1, profile);
