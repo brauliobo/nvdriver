@@ -106,17 +106,14 @@ static void quarantine_iommu_dma_after_failed_unbind_drain(void)
     p.dev.iommu = false;
     nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
     CHECK(nvdriver_pci_recover_claim(&p) == -EBUSY);
-    p.disconnected = true;
-    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
-    CHECK(p.master_clears == master_clears + 2 && retained_claims->dma);
+    CHECK(p.master_clears == master_clears + 2 && retained_claims && retained_claims->dma);
     CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
 
+    p.disconnected = true;
     p.dev.iommu = true;
     p.dev.dma_pending = false;
-    nvdriver_pci_reap_claim_dma(retained_claims);
-    nv_rs_pci_free_claim(retained_claims);
-    retained_claims = NULL;
-    nv_rs_pci_unpin_claim();
+    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+    CHECK(p.master_clears == master_clears + 2 && !retained_claims && !fixture_pci_claim_refs);
     clean(&p);
 }
 

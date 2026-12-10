@@ -50,6 +50,9 @@ insmod() {
     if [ "${1##*/}" = nvidia_rs_dma_retention.ko ] && [ "${REPLACE_DURING_LOAD:-}" = 1 ]; then
         printf 'new driver' > /lib/modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko
     fi
+    if [ "${1##*/}" = nvidia_rs.ko ]; then
+        mkdir -p /sys/module/nvidia_rs
+    fi
 }
 '''
 
@@ -61,6 +64,7 @@ class DesktopInstallModules(unittest.TestCase):
         self.work = work = Path(scratch)
         self.installed = work / "modules/test-kernel/updates/nvidia-rs"
         self.record = self.installed / RECORD
+        self.mask = work / "run/modprobe.d/nvidia-rs-mask.conf"
         for directory in (
             self.installed, work / "tools", work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0",
             work / "etc/default/grub.d", work / "etc/grub.d", work / "etc/udev/rules.d",
@@ -176,6 +180,7 @@ class DesktopInstallModules(unittest.TestCase):
         self.install()
         self.assertIn("nvidia_rs_dma_retention is pinned", self.boot(status=2).stderr)
         self.assertEqual(self.loads(), [])
+        self.assertFalse(self.mask.exists())
 
     def test_boot_replaces_an_unpinned_loaded_mismatch_before_the_driver(self):
         self.loaded_retention(refs=0)
@@ -200,6 +205,7 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertEqual([Path(load).name for load in self.loads()], [
             CORE, "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko",
         ])
+        self.assertTrue(self.mask.is_file())
 
     def test_boot_keeps_using_the_verified_copies_after_the_install_changes(self):
         self.install()

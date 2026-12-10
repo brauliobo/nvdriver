@@ -86,8 +86,15 @@ esac
 KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"
 . "\${MOD_DIR}/dma_retention_module.sh"
+stock_mask="/run/modprobe.d/nvidia-rs-mask.conf"
 pair_dir="\$(mktemp -d /run/nvidia-rs-pair.XXXXXX)"
-trap 'rm -rf "\$pair_dir"' EXIT
+cleanup() {
+    rm -rf "\$pair_dir"
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        rm -f "\$stock_mask"
+    fi
+}
+trap cleanup EXIT
 copy_verified_dma_retention_pair "\$MOD_DIR" "\$pair_dir"
 
 STOCK_DIR="/lib/modules/\${KVER}/kernel/nvidia-580-open"
@@ -109,14 +116,14 @@ DRIVER_VER="\$(modinfo -F version "\$STOCK_MODESET" 2>/dev/null || echo 580.178.
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
 if [ "\$STAGE" = "stage2" ]; then
-    cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+    cat > "\$stock_mask" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 install nvidia_modeset /bin/true
 install nvidia_drm /bin/true
 MASK
 else
-    cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+    cat > "\$stock_mask" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK

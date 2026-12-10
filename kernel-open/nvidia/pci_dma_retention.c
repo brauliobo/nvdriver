@@ -99,10 +99,12 @@ int nvdriver_pci_recover_claim(struct pci_dev *pdev)
     for (link = &retained_claims; (claim = *link); link = &claim->next) {
         if (claim->pdev != pdev)
             continue;
-        if (!claim->direct_dma || !nv_rs_pci_dma_is_direct(pdev))
-            error = -EBUSY;
-        else if (!pci_dev_is_disconnected(pdev))
-            error = nvdriver_pci_drain_dma(pdev);
+        if (!pci_dev_is_disconnected(pdev)) {
+            if (!claim->direct_dma || !nv_rs_pci_dma_is_direct(pdev))
+                error = -EBUSY;
+            else
+                error = nvdriver_pci_drain_dma(pdev);
+        }
         if (!error) {
             *link = claim->next;
             nvdriver_pci_reap_claim_dma(claim);
