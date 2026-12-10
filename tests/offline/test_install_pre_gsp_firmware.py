@@ -24,19 +24,21 @@ sudo() {
     case "$1:${!#}" in
         install:/lib/firmware/*|install:/lib/modules/*) "$@" ;;
         rmmod:nvidia_rs_dma_retention)
-            printf '%s\n' "$*" >> /work/rmmod-args
+            printf '%s\n' "$*" >> /work/module-commands
             [ "$(cat /sys/module/nvidia_rs_dma_retention/refcnt)" = 0 ] || return 1
             rm -r /sys/module/nvidia_rs_dma_retention ;;
         modprobe:*)
-            if [ "$2" = nvidia_rs ]; then
+            module=$2
+            printf 'modprobe %s\n' "$module" >> /work/module-commands
+            if [ "$module" = nvidia_rs ]; then
+                [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
                 shift 2
                 printf '%s\n' "$@" > /work/modprobe-args
-                for module in nvidia_rs nvidia_rs_dma_retention; do
-                    if [ ! -d "/sys/module/$module" ]; then
-                        mkdir -p "/sys/module/$module/notes"
-                        cp /work/built-note "/sys/module/$module/notes/.note.gnu.build-id"
-                    fi
-                done
+            fi
+            if [ ! -d "/sys/module/$module" ]; then
+                mkdir -p "/sys/module/$module/notes"
+                objcopy -j .note.gnu.build-id -O binary "/lib/modules/test-kernel/updates/nvdriver/$module.ko" \
+                    "/sys/module/$module/notes/.note.gnu.build-id"
             fi ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
@@ -90,7 +92,6 @@ class InstallPreGspFirmware(unittest.TestCase):
             built, note = self.module_with_build_id(work, "built")
             for module in ("nvidia_rs", RETENTION):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
-            (work / "built-note").write_bytes(note)
             if retention_refs is not None:
                 _, previous = self.module_with_build_id(work, "previous")
                 self.assertNotEqual(previous, note)
@@ -107,6 +108,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             for name in staged:
                 (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
+            shutil.copyfile(ROOT / "tools/dma_retention_module.sh", work / "tools/dma_retention_module.sh")
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import sys
@@ -139,26 +141,31 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
             if retention_refs is not None:
+                commands = work / "module-commands"
                 updated = work / "modules/test-kernel/updates/nvdriver"
                 for module in ("nvidia_rs", RETENTION):
                     self.assertEqual((updated / f"{module}.ko").read_bytes(), built.read_bytes())
                 if retention_refs:
                     self.assertIn("files updated on disk", proc.stderr)
+                    self.assertIn("Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred", proc.stderr)
                     self.assertIn("outstanding DMA claims drain", proc.stderr)
-                    self.assertIn("host restarts", proc.stderr)
+                    self.assertIn("restart the host", proc.stderr)
                     self.assertNotIn("installed and verified", proc.stdout + proc.stderr)
-                    self.assertFalse((work / "rmmod-args").exists())
+                    self.assertFalse(commands.exists())
                     self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
                 else:
-                    self.assertEqual((work / "rmmod-args").read_text().splitlines(), [f"rmmod {RETENTION}"])
+                    self.assertEqual(commands.read_text().splitlines(), [
+                        f"rmmod {RETENTION}", f"modprobe {RETENTION}", "modprobe nvidia_rs",
+                    ])
                     self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note)
                     self.assertIn("installed and verified", proc.stdout)
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
             config = work / "modprobe.conf"
+            modprobe_args = work / "modprobe-args"
             return (args.read_text().splitlines() if args.exists() else [], installed,
-                    (work / "modprobe-args").read_text().splitlines(),
+                    modprobe_args.read_text().splitlines() if modprobe_args.exists() else [],
                     config.read_text() if config.exists() else None)
 
     def assert_extracts_missing_packs(self, staged, families):

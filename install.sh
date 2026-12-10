@@ -7,6 +7,7 @@
 # untouched. Unload only once there is something to install.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+. ./tools/dma_retention_module.sh
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -49,14 +50,6 @@ VOLTA_FOREVER_DEFAULT_INSTALLER_SHA256=c71507aada55892087bce2df05621533ba9edf60c
 sb_enabled() { mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; }
 # mokutil exits non-zero when the key IS enrolled; under pipefail a plain pipeline would read as "not enrolled"
 mok_enrolled() { local out; out=$(mokutil --test-key "$MOK_DER" 2>/dev/null || true); grep -q 'is already enrolled' <<<"$out"; }
-
-running_module_matches_build() (
-  local note
-  note=$(mktemp) || return
-  trap 'rm -f "$note"' EXIT
-  objcopy --only-section=.note.gnu.build-id -O binary "kernel-open/$1.ko" "$note" &&
-    cmp -s "$note" "/sys/module/$1/notes/.note.gnu.build-id"
-)
 
 has_volta_gpu() {
   local dev vendor id
@@ -397,16 +390,20 @@ EOF
 fi
 
 echo "== reload =="
-retention_deferred=0
-if [ -d /sys/module/nvidia_rs_dma_retention ] && ! running_module_matches_build nvidia_rs_dma_retention; then
-  retention_refs=$(</sys/module/nvidia_rs_dma_retention/refcnt)
-  if [ "$retention_refs" -gt 0 ]; then
-    retention_deferred=1
-    echo "WARN: nvdriver files updated on disk. nvidia_rs_dma_retention is pinned." >&2
-    echo "      The new pair can activate after outstanding DMA claims drain and the installer is rerun, or after the host restarts." >&2
-  else
-    sudo rmmod nvidia_rs_dma_retention
-  fi
+retention_ko=$INSTALL_DIR/nvidia_rs_dma_retention.ko
+if unload_mismatched_dma_retention "$retention_ko" sudo; then
+  sudo modprobe nvidia_rs_dma_retention
+elif [ "$?" = 2 ]; then
+  echo "WARN: nvdriver files updated on disk." \
+    "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
+  install_volta_forever
+  exit 0
+else
+  exit 1
+fi
+if ! running_module_matches_build nvidia_rs_dma_retention "$retention_ko"; then
+  echo "ABORT: loaded nvidia_rs_dma_retention build ID differs from staged module" >&2
+  exit 1
 fi
 # shellcheck disable=SC2086
 sudo modprobe nvidia_rs $MODPROBE_ARGS
@@ -436,16 +433,11 @@ fi
 echo "== verify =="
 loaded=$(modinfo -n nvidia_rs)
 echo "module file: $loaded"
-if ! running_module_matches_build nvidia_rs; then
+if ! running_module_matches_build nvidia_rs "$INSTALL_DIR/nvidia_rs.ko"; then
   echo "ABORT: loaded nvidia_rs build ID differs from freshly built module" >&2
   exit 1
 fi
-if running_module_matches_build nvidia_rs_dma_retention; then
-  echo "nvdriver installed and verified."
-elif [ "$retention_deferred" = "0" ]; then
-  echo "ABORT: loaded nvidia_rs_dma_retention build ID differs from freshly built module" >&2
-  exit 1
-fi
+echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi

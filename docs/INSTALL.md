@@ -88,7 +88,7 @@ mokutil --sb-state
 > **Important:** Require a working `mokutil --sb-state` before running `./install.sh`. If `mokutil` is missing or fails, **stop and install `mokutil` first** — `./install.sh` relies on `mokutil` to detect Secure Boot and treats a failed check as Secure Boot disabled (skipping signing, so the kernel will reject the unsigned modules).
 
 - **If Secure Boot is disabled:** skip to Step 4.
-- **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs `nvidia_rs.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
+- **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs both `nvidia_rs.ko` and `nvidia_rs_dma_retention.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
   - **Ubuntu / Debian:**
     ```sh
     sudo update-secureboot-policy --new-key
@@ -113,6 +113,12 @@ mokutil --sb-state
   - **NixOS:** sign modules through your NixOS Secure Boot setup (for example Lanzaboote / `sbctl`) or configure kernel module signing in your NixOS kernel build.
 
   Reboot, choose **Enroll MOK** in the blue MokManager screen, and then continue to Step 4.
+
+For a manual load on a kernel that requires signatures, sign both built modules with your enrolled MOK before running the quick loader.
+
+```sh
+sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko
+```
 
 ---
 
