@@ -254,6 +254,19 @@ If your distribution embeds `nvidia.ko` (or `nouveau`) in the initramfs, **rebui
   # (Or `sudo dracut-rebuild` / `sudo booster build` if your install uses dracut or booster.)
   ```
 
+For early activation with the managed modprobe rule, include both modules
+(`nvidia_rs.ko` and `nvidia_rs_dma_retention.ko`), their `dma-retention-pair.sha256`
+record, and both helper scripts (`load_nvdriver_module.sh` and
+`dma_retention_module.sh`) in the same module directory in the image. Include
+`dma-retention-install.paired` in `updates/nvdriver` for the target kernel. If
+DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
+`updates/nvdriver`. Check the rebuilt image's contents before rebooting, and run
+`sha256sum -c dma-retention-pair.sha256` in the extracted pair's directory. The
+loader needs a writable temporary directory to verify and load the pair.
+If the image cannot include this complete set, leave both modules out of it and
+let the root filesystem activate the driver after it is mounted. The managed
+rule refuses to load a paired driver without its helper.
+
 If stock `nvidia.ko` previously initialized your GPU during the current boot, **reboot once** after rebuilding the initramfs so `nvidia_rs.ko` claims the GPU cleanly from cold boot (stock `nvidia.ko` leaves some GPUs in a state that prevents clean handoff without a reboot).
 
 After reboot, verify the driver is loaded and bound:

@@ -19,6 +19,8 @@ class DkmsActivation(unittest.TestCase):
     def test_kernel_upgrade_and_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            scratch = work / "tmp"
+            scratch.mkdir()
             install_tree = work / "modules"
             fake_sys = work / "sys"
             fake_sys.mkdir()
@@ -33,6 +35,7 @@ class DkmsActivation(unittest.TestCase):
                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                 "--bind", tmp, "/work", "--ro-bind", str(fake_sys), "/sys", "--tmpfs", "/tmp",
                 "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin",
+                "--setenv", "TMPDIR", "/work/tmp",
             ]
 
             for kernel, directory, compress in (
@@ -72,7 +75,7 @@ class DkmsActivation(unittest.TestCase):
                                 (installed / helper).read_bytes(), (installer.ROOT / "tools" / helper).read_bytes(),
                             )
                         entry = "/work/" + str((stage / HELPERS[0]).relative_to(work))
-                        expected_loads = ["/work/" + str(file.relative_to(work)) for file in reversed(files)]
+                        expected_loads = [file.name for file in reversed(files)]
                         if version == "replacement":
                             retention = fake_sys / "module" / PAIR[1] / "notes"
                             retention.mkdir(parents=True)
@@ -83,7 +86,11 @@ class DkmsActivation(unittest.TestCase):
                             capture_output=True, text=True, timeout=15,
                         )
                         self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+                        self.assertEqual(list(scratch.iterdir()), [])
+                        lines = boot.stdout.splitlines()
+                        pair_dir = Path(lines[0].split()[0]).parent
+                        self.assertEqual(pair_dir.parent, Path("/work/tmp"))
                         expected_loads[-1] += " runtime_engines=1"
-                        self.assertEqual(boot.stdout.splitlines(), expected_loads)
+                        self.assertEqual(lines, [f"{pair_dir}/{load}" for load in expected_loads])
                         if version == "replacement":
                             shutil.rmtree(fake_sys / "module")

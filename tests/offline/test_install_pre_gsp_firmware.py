@@ -82,10 +82,12 @@ class InstallPreGspFirmware(unittest.TestCase):
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
     @staticmethod
-    def module_with_build_id(work, name, uvm_sysfs_compat=False):
+    def module_with_build_id(work, name, uvm_sysfs_compat=False, depends=""):
         module = name + ".ko"
         obj = name + ".o"
         assembly = f'.text\n.ascii "{name}"\n.section .modinfo,"a"\n.asciz "license=GPL"\n'
+        if depends:
+            assembly += f'.asciz "depends={depends}"\n'
         if uvm_sysfs_compat:
             assembly += '.asciz "parmtype=uvm_sysfs_compat:bool"\n'
         subprocess.run(["as", "-o", obj], input=assembly, text=True, cwd=work, check=True)
@@ -107,7 +109,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "sys/module").mkdir(parents=True)
             (work / "kernel-open").mkdir()
             (work / "modules").mkdir()
-            built, note = self.module_with_build_id(work, "built", uvm_sysfs_compat=supports_compat)
+            built, note = self.module_with_build_id(work, "built", uvm_sysfs_compat=supports_compat, depends=RETENTION)
             for module in ("nvidia_rs", RETENTION):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
             previous_module, previous = self.module_with_build_id(work, "previous", uvm_sysfs_compat=True)
@@ -217,13 +219,29 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             expected_error = "restage both modules"
         elif case == "missing record":
             (installed / "dma-retention-pair.sha256").unlink()
-            expected_error = "restage both modules"
+            expected_error = "dma-retention-pair.sha256"
         elif case == "incomplete DKMS":
+            expected_error = "incomplete paired nvdriver installation"
+        elif case == "incomplete initramfs":
+            for name in ("dma-retention-install.paired", "dma-retention-pair.sha256", "load_nvdriver_module.sh",
+                         "dma_retention_module.sh"):
+                (installed / name).unlink()
             expected_error = "incomplete paired nvdriver installation"
         for tool in ("insmod", "rmmod"):
             stub = work / tool
             stub.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> /work/boot-loads\n')
             stub.chmod(0o755)
+        if case == "concurrent restage":
+            (work / "insmod").write_text(
+                '#!/bin/sh\n'
+                'set -e\n'
+                'dir=/lib/modules/$TEST_KERNEL/updates/nvdriver\n'
+                f'if [ "${{1##*/}}" = "{RETENTION}.ko" ]; then\n'
+                f'    for module in nvidia_rs {RETENTION}; do cp /work/previous.ko "$dir/$module.ko"; done\n'
+                'fi\n'
+                'cmp "$1" /work/built.ko\n'
+                'printf "insmod %s\\n" "$*" >> /work/boot-loads\n'
+            )
         uname = work / "uname"
         uname.write_text('#!/bin/sh\nprintf "%s\n" "$TEST_KERNEL"\n')
         uname.chmod(0o755)
@@ -236,6 +254,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             'printf "modprobe %s\\n" "$*" >> /work/boot-loads\n'
         )
         modprobe.chmod(0o755)
+        modinfo = work / "modinfo"
+        modinfo.write_text(
+            '#!/bin/sh\n'
+            'if [ "$*" = "-F depends nvidia_rs" ]; then\n'
+            '    for file in /lib/modules/"$TEST_KERNEL"/updates/*/nvidia_rs.ko; do\n'
+            '        if [ -f "$file" ]; then exec /usr/bin/modinfo -F depends "$file"; fi\n'
+            '    done\n'
+            '    exit 1\n'
+            'fi\n'
+            'exec /usr/bin/modinfo "$@"\n'
+        )
+        modinfo.chmod(0o755)
         kernel = {"legacy kernel": "legacy-kernel", "incomplete DKMS": "dkms-kernel"}.get(case, "test-kernel")
         options = [line.removeprefix("options nvidia_rs ") for line in config
                    if line.startswith("options nvidia_rs ")]
@@ -246,6 +276,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             capture_output=True, text=True, timeout=15,
         )
         loads = work / "boot-loads"
+        self.assertEqual(list((work / "tmp").iterdir()), [])
         if expected_error:
             self.assertNotEqual(boot.returncode, 0, boot.stdout + boot.stderr)
             self.assertIn(expected_error, boot.stderr)
@@ -257,10 +288,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     f"modprobe --ignore-install nvidia_rs uvm_sysfs_compat=1 uvm_sysfs_compat=0 {options}",
                 ])
                 return
-            path = "/lib/modules/test-kernel/updates/nvdriver"
+            lines = loads.read_text().splitlines()
+            path = Path(lines[0].split()[1]).parent
+            self.assertEqual(path.parent, Path("/work/tmp"))
             if supports_compat and case == "paired compat":
                 options = "uvm_sysfs_compat=1 " + options
-            self.assertEqual(loads.read_text().splitlines(), [
+            self.assertEqual(lines, [
                 f"insmod {path}/{RETENTION}.ko", f"insmod {path}/nvidia_rs.ko {options}",
             ])
 
@@ -313,6 +346,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_boot_refuses_incomplete_dkms_install(self):
         self.exercise(PACKS, boot_case="incomplete DKMS", CONFIGURE_MODPROBE="1")
 
+    def test_boot_refuses_paired_modules_without_the_initramfs_helper_or_marker(self):
+        self.exercise(PACKS, boot_case="incomplete initramfs", CONFIGURE_MODPROBE="1")
+
+    def test_boot_loads_verified_bytes_during_a_concurrent_restage(self):
+        self.exercise(PACKS, boot_case="concurrent restage", CONFIGURE_MODPROBE="1")
+
     def test_boot_applies_saved_compat_to_legacy_kernel(self):
         self.exercise(PACKS, boot_case="legacy kernel", supports_compat=False,
                       CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1",
@@ -353,6 +392,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     command, = (line for line in config.splitlines() if line.startswith("install nvidia_rs "))
                     self.assertEqual([arg for arg in shlex.split(command) if arg.startswith("uvm_sysfs_compat=")],
                                      expected)
+
+    def test_multiline_modprobe_args_reach_immediate_load_and_managed_config(self):
+        expected = ["runtime_engines=1", "pci_target=0000:01:00.0"]
+        for configure_modprobe in ("0", "1"):
+            with self.subTest(configure_modprobe=configure_modprobe):
+                _, _, loaded, config = self.exercise(
+                    PACKS, CONFIGURE_MODPROBE=configure_modprobe, MODPROBE_ARGS="\n".join(expected),
+                )
+                self.assertEqual(loaded, expected)
+                if configure_modprobe == "1":
+                    self.assertIn(f"options nvidia_rs {' '.join(expected)}\n", config)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
 fi
+read -r -a boot_args <<< "${MODPROBE_ARGS//$'\n'/ }"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -293,7 +294,6 @@ for ko in "${KO_FILES[@]:2}"; do
 done
 sudo depmod -a "$KREL"
 
-read -r -a boot_args <<< "$MODPROBE_ARGS"
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
   common_args=()
@@ -324,8 +324,10 @@ EOF
       printf ' %q' "${compat_args[@]}"
     fi
     printf '%s' ' $CMDLINE_OPTS; if [ -f "$helper" ]; then exec /bin/sh "$helper" --staged "$@"; fi;'
-    printf '%s' ' if [ -e "$dir/dma-retention-install.paired" ]; then'
-    printf '%s' ' echo "ABORT: incomplete paired nvdriver installation in $dir." >&2; exit 1; fi;'
+    printf '%s' ' incomplete() { echo "ABORT: incomplete paired nvdriver installation in $dir." >&2; exit 1; };'
+    printf '%s' ' [ ! -e "$dir/dma-retention-install.paired" ] || incomplete;'
+    printf '%s' ' deps=$(modinfo -F depends nvidia_rs) || exit 1;'
+    printf '%s' ' case ",$deps," in *,nvidia_rs_dma_retention,*) incomplete;; esac;'
     printf '%s\n' ' exec modprobe --ignore-install nvidia_rs "$@"'
     if [ "${#common_args[@]}" -gt 0 ]; then
       printf 'options nvidia_rs %s\n' "${common_args[*]}"

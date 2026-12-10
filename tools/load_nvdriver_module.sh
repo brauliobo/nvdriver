@@ -12,7 +12,12 @@ if [ "$mode" = --staged ]; then
     shift
     module=$(dma_retention_pair_member "$tool_dir" nvidia_rs)
     retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)
-    verify_dma_retention_pair "$tool_dir" "${module##*/}" "${retention_ko##*/}"
+    pair_dir=$(mktemp -d "${TMPDIR:-/tmp}/nvdriver-pair.XXXXXX")
+    trap 'rm -rf "$pair_dir"' EXIT
+    cp -- "$module" "$retention_ko" "$tool_dir/dma-retention-pair.sha256" "$pair_dir/"
+    module=$pair_dir/${module##*/}
+    retention_ko=$pair_dir/${retention_ko##*/}
+    verify_dma_retention_pair "$pair_dir" "${module##*/}" "${retention_ko##*/}"
 else
     module=$1
     retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
