@@ -588,9 +588,12 @@ struct Recorder {
     levels: Vec<u64>,
     released: Vec<u64>,
     fail_release_level: bool,
+    fail_bar2_place: bool,
     bar2_drops: Vec<(u32, u32)>,
     next_bar2: u32,
     bind_status: u32,
+    bar1_block: u32,
+    bar1_block_read: Option<Result<u32, NvStatus>>,
     mmu_control: u32,
     invalidate_ack_remaining: usize,
     mmu_control_after_invalidate: Option<u32>,
@@ -619,9 +622,12 @@ impl Recorder {
             levels: Vec::new(),
             released: Vec::new(),
             fail_release_level: false,
+            fail_bar2_place: false,
             bar2_drops: Vec::new(),
             next_bar2: 0,
             bind_status: 0,
+            bar1_block: 0,
+            bar1_block_read: None,
             mmu_control: 0x20_8001,
             invalidate_ack_remaining: 0,
             mmu_control_after_invalidate: None,
@@ -646,6 +652,7 @@ impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
             BIND_STATUS => self.bind_status,
+            BAR1_BLOCK => self.bar1_block_read.take().unwrap_or(Ok(self.bar1_block))?,
             0x10_0c80 => self.mmu_control,
             FLUSH if self.flush_busy_at == Some(self.flush_commands) => 3,
             _ => 0,
@@ -655,6 +662,9 @@ impl bar2_setup::Io for Recorder {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.bar0.push(format!("W {offset:x} {value:x}"));
+        if offset == BAR1_BLOCK {
+            self.bar1_block = value;
+        }
         if offset == FLUSH {
             self.flush_commands += 1;
         }
@@ -747,6 +757,9 @@ impl Io for Recorder {
         Ok(())
     }
     fn bar2_place(&mut self, _address: u64, bytes: u32) -> Result<u32, NvStatus> {
+        if self.fail_bar2_place {
+            return Err(crate::rmapi::status::NO_MEMORY);
+        }
         let offset = self.next_bar2;
         self.next_bar2 += bytes;
         Ok(offset)
@@ -847,7 +860,7 @@ fn traced_setup_is_reproduced() {
     io.bar0.clear();
     space.destroy(&mut io, &plan).unwrap();
     unbind(&mut io).unwrap();
-    assert_eq!(io.bar0.last().unwrap(), "W 1704 0");
+    assert_eq!(io.bar0.last().unwrap(), "W 1704 7fffa0");
     // Every level went back to the heap.
     let (_, untouched) = heap_at_post_load();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
@@ -2227,6 +2240,84 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
     assert!(io.bar2_fill_calls > 1);
     space.destroy(&mut io, &plan).unwrap();
     assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn checked_init_releases_an_unplaced_level_without_touching_bar2() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    };
+
+    for release_fails in [false, true] {
+        let mut io = Recorder::new(heap);
+        io.fail_bar2_place = true;
+        io.fail_release_level = release_fails;
+        let mut space = Space::new(inputs);
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(crate::rmapi::status::NO_MEMORY)
+        );
+        assert_eq!(io.levels.len(), 1);
+        assert_eq!(io.released.len(), usize::from(!release_fails));
+        if release_fails {
+            assert_eq!(
+                space.init_checked(&mut io, &plan),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(io.levels.len(), 1);
+        }
+
+        io.fail_release_level = false;
+        space
+            .release_failed_init_levels_after_bar2_retirement(&mut io)
+            .unwrap();
+        assert_eq!(io.released, io.levels);
+        assert!(io.bar2_drops.is_empty());
+        assert!(io.bar0.is_empty());
+        assert!(io.bar2.is_empty());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn checked_init_requires_bar1_enable_and_instance_readback() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    };
+    let expected = bind_word(inputs.instance_block);
+    for (readback, error) in [
+        (Ok(expected & !BAR1_BLOCK_ENABLE), INVALID_STATE),
+        (Ok(expected ^ 1), INVALID_STATE),
+        (Ok(0xbadf_1230), INVALID_STATE),
+        (Ok(u32::MAX), INVALID_STATE),
+        (Err(NvStatus::INVALID_ARGUMENT), NvStatus::INVALID_ARGUMENT),
+    ] {
+        let mut io = Recorder::new(heap);
+        io.bar1_block_read = Some(readback);
+        let mut space = Space::new(inputs);
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        assert_eq!(space.init_checked(&mut io, &plan), Err(error));
+        let root = space.root().unwrap();
+        assert!(space.is_bound());
+        assert!(!io.released.contains(&root));
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        space.destroy_checked(&mut io, &plan).unwrap();
+        assert!(io.released.contains(&root));
+        assert!(!space.is_bound());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
 }
 
 #[test]

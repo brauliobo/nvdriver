@@ -44,6 +44,7 @@ pub enum TreeHold {
     /// and every mapping in it stay as they were while the GPU may still walk it.
     Kept,
     PendingUnset,
+    PendingRootRetirement,
     /// RM detached the root, but stale translations may still reach its semaphore pools.
     PendingInvalidation,
 }

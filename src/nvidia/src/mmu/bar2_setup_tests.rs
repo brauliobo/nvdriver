@@ -24,6 +24,7 @@ fn v100() -> Inputs {
 struct Model {
     window: u32,
     block: u32,
+    block_reads: VecDeque<u32>,
     fb: BTreeMap<u64, u32>,
     trace: Vec<String>,
     bind: VecDeque<u32>,
@@ -40,6 +41,7 @@ impl Model {
         Self {
             window,
             block: 0,
+            block_reads: VecDeque::new(),
             fb: BTreeMap::new(),
             trace: Vec::new(),
             bind: VecDeque::new(),
@@ -97,7 +99,7 @@ impl Io for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
             WINDOW => self.window,
-            BAR2_BLOCK => self.block,
+            BAR2_BLOCK => self.block_reads.pop_front().unwrap_or(self.block),
             BIND_STATUS => {
                 if let Some(error) = self.bind_register_error {
                     return Err(error);
@@ -355,6 +357,42 @@ fn checked_unbind_waits_for_bar2_pending_and_outstanding() {
     assert_eq!(
         unbind_checked(&mut model),
         Err(Error::Register(NvStatus::INVALID_ARGUMENT))
+    );
+}
+
+#[test]
+fn checked_unbind_validates_both_bar2_block_reads() {
+    let bound = 0x8000_0100;
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        let mut model = Model::new(0x7fff0);
+        model.block = invalid;
+        assert_eq!(
+            unbind_checked(&mut model),
+            Err(Error::Register(INVALID_STATE))
+        );
+        assert_eq!(model.trace, [format!("r:1714:{invalid:x}")]);
+
+        let mut model = Model::new(0x7fff0);
+        model.block_reads = [bound, invalid].into();
+        assert_eq!(
+            unbind_checked(&mut model),
+            Err(Error::Register(INVALID_STATE))
+        );
+        assert_eq!(
+            model.trace,
+            [
+                "r:1714:80000100".into(),
+                "w:1714:100".into(),
+                format!("r:1714:{invalid:x}")
+            ]
+        );
+    }
+
+    let mut model = Model::new(0x7fff0);
+    model.block_reads = [bound, bound].into();
+    assert_eq!(
+        unbind_checked(&mut model),
+        Err(Error::Register(NvStatus::STATE_IN_USE))
     );
 }
 

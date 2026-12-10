@@ -94,6 +94,7 @@ const DIRECTORY: u64 = 1 << 29;
 /// NV_PBUS_BAR1_BLOCK and the bind status.
 pub const BAR1_BLOCK: u32 = 0x1704;
 pub const BAR1_BLOCK_ENABLE: u32 = 1 << 31;
+const BAR1_BLOCK_INSTANCE: u32 = 0x0fff_ffff;
 pub const BIND_STATUS: u32 = 0x1710;
 const BAR1_BIND_BUSY: u32 = 3;
 const FLUSH: u32 = 0x7_0000;
@@ -179,7 +180,7 @@ pub const fn mailbox_reserved(bif_331: bool, bif_332: bool, bif_350: u32) -> boo
 
 /// The value _nv039290rm writes for an instance block in the framebuffer.
 pub const fn bind_word(instance_block: u64) -> u32 {
-    ((instance_block >> 12) as u32 & 0x0fff_ffff) | BAR1_BLOCK_ENABLE
+    ((instance_block >> 12) as u32 & BAR1_BLOCK_INSTANCE) | BAR1_BLOCK_ENABLE
 }
 
 /// What the bring-up takes from other objects.
@@ -414,7 +415,7 @@ enum FailedInitLevel {
     None = 0,
     Placed,
     Cleared,
-    Dropped,
+    ReleaseOnly,
     Released,
 }
 
@@ -726,7 +727,10 @@ impl Space {
         let bar2 = match io.bar2_place(address, PAGE as u32) {
             Ok(bar2) => bar2,
             Err(err) => {
-                let _ = io.release_level(address);
+                if io.release_level(address).is_err() && policy == Invalidate::Checked {
+                    self.failed_init_level = Level { address, bar2: 0 };
+                    self.failed_init_level_state = FailedInitLevel::ReleaseOnly;
+                }
                 return Err(err);
             }
         };
@@ -749,7 +753,7 @@ impl Space {
                     self.failed_init_level_state = match (released.is_ok(), dropped.is_ok()) {
                         (true, true) => FailedInitLevel::None,
                         (true, false) => FailedInitLevel::Released,
-                        (false, true) => FailedInitLevel::Dropped,
+                        (false, true) => FailedInitLevel::ReleaseOnly,
                         (false, false) => FailedInitLevel::Cleared,
                     };
                 }
@@ -801,7 +805,7 @@ impl Space {
             } else {
                 if self.failed_init_level_state == FailedInitLevel::Cleared {
                     io.bar2_drop(self.failed_init_level.bar2, PAGE as u32)?;
-                    self.failed_init_level_state = FailedInitLevel::Dropped;
+                    self.failed_init_level_state = FailedInitLevel::ReleaseOnly;
                 }
                 io.release_level(self.failed_init_level.address)?;
             }
@@ -1061,7 +1065,8 @@ impl Space {
         flush_read(io, plan)?;
         flush_read(io, plan)?;
         bus_flush(io, policy)?;
-        io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
+        let bind = bind_word(self.inputs.instance_block);
+        io.write32(BAR1_BLOCK, bind)?;
         io.write_combine_flush();
         self.bound = true;
         if !wait_for_bind(io)? {
@@ -1069,6 +1074,12 @@ impl Space {
                 self.destroy(io, plan)?;
             }
             return Ok(bar2_setup::TIMEOUT);
+        }
+        if policy == Invalidate::Checked {
+            let block = io.read32(BAR1_BLOCK)?;
+            if is_pri_error(block) || block & (BAR1_BLOCK_ENABLE | BAR1_BLOCK_INSTANCE) != bind {
+                return Err(INVALID_STATE);
+            }
         }
         self.checked_teardown = false;
         self.init_confirmation = policy.confirmation();

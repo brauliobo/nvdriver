@@ -663,10 +663,7 @@ fn wait_for_bind<I: Io>(io: &mut I, checked: bool) -> Result<(), Error> {
     io.timeout_start(Wait::Bind);
     let mut last = NvStatus::OK;
     loop {
-        let word = io.read32(BIND_STATUS).map_err(Error::Register)?;
-        if checked && is_pri_error(word) {
-            return Err(Error::Register(INVALID_STATE));
-        }
+        let word = read_bind_register(io, BIND_STATUS, checked)?;
         if word & BAR2_BIND_BUSY == 0 {
             return Ok(());
         }
@@ -944,21 +941,29 @@ pub fn teardown<I: Io>(io: &mut I, window: &mut pramin::Window, plan: &Plan) -> 
 
 /// The register tail of 039604 alone.
 pub fn unbind<I: Io>(io: &mut I) -> Result<(), Error> {
-    unbind_readback(io).map(|_| ())
+    unbind_readback(io, false).map(|_| ())
 }
 
 pub fn unbind_checked<I: Io>(io: &mut I) -> Result<(), Error> {
-    if unbind_readback(io)? & 0x8000_0000 != 0 {
+    if unbind_readback(io, true)? & 0x8000_0000 != 0 {
         return Err(Error::Register(NvStatus::STATE_IN_USE));
     }
     wait_for_bind(io, true)
 }
 
-fn unbind_readback<I: Io>(io: &mut I) -> Result<u32, Error> {
-    let value = io.read32(BAR2_BLOCK).map_err(Error::Register)?;
+fn unbind_readback<I: Io>(io: &mut I, checked: bool) -> Result<u32, Error> {
+    let value = read_bind_register(io, BAR2_BLOCK, checked)?;
     io.write32(BAR2_BLOCK, value & 0x7fff_ffff)
         .map_err(Error::Register)?;
-    io.read32(BAR2_BLOCK).map_err(Error::Register)
+    read_bind_register(io, BAR2_BLOCK, checked)
+}
+
+fn read_bind_register<I: Io>(io: &mut I, register: u32, checked: bool) -> Result<u32, Error> {
+    let word = io.read32(register).map_err(Error::Register)?;
+    if checked && is_pri_error(word) {
+        return Err(Error::Register(INVALID_STATE));
+    }
+    Ok(word)
 }
 
 #[cfg(test)]
