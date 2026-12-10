@@ -1240,8 +1240,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 0,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -2370,7 +2370,7 @@ mod tests {
             MmioOp::Poll32 {
                 reg: 0x100c80,
                 mask: 1 << 15,
-                expect: 0,
+                expect: 1 << 15,
             }
         );
 
@@ -2698,7 +2698,7 @@ mod tests {
         assert!(invalidate_done(idle));
         assert!(!invalidate_done(0x0001_0000));
         assert!(!invalidate_done(u32::MAX));
-        assert_ne!(idle & mask, expect);
-        assert_eq!(0x0001_0000 & mask, expect);
+        assert_eq!(idle & mask, expect);
+        assert_ne!(0x0001_0000 & mask, expect);
     }
 }

@@ -82,8 +82,9 @@ unsigned fixture_bind_status_reads(void){return fixture_bind_reads;}
 void fixture_bind_disable(void){assert(!fixture_fault_size_held);fixture_bind_enabled=false;}
 static bool fixture_tlb_enabled,fixture_tlb_fail,fixture_tlb_busy;
 static unsigned fixture_tlb_stage,fixture_tlb_flushes;
-static u32 fixture_tlb_low,fixture_tlb_high,fixture_tlb_command;
-void fixture_tlb_config(bool fail,bool busy) {fixture_tlb_enabled=true;fixture_tlb_fail=fail;fixture_tlb_busy=busy;fixture_tlb_stage=fixture_tlb_flushes=0;fixture_tlb_low=fixture_tlb_high=fixture_tlb_command=0;}
+static u32 fixture_tlb_low,fixture_tlb_high,fixture_tlb_command,fixture_tlb_ack;
+void fixture_tlb_config(bool fail,bool busy) {fixture_tlb_enabled=true;fixture_tlb_fail=fail;fixture_tlb_busy=busy;fixture_tlb_stage=fixture_tlb_flushes=0;fixture_tlb_low=fixture_tlb_high=fixture_tlb_command=0;fixture_tlb_ack=0x8000;}
+void fixture_tlb_set_ack(u32 value){fixture_tlb_ack=value;}
 void fixture_tlb_disable(void){assert(!fixture_fault_size_held);fixture_tlb_enabled=false;}
 unsigned fixture_tlb_flush_count(void){return fixture_tlb_flushes;}
 u32 fixture_tlb_target_low(void){return fixture_tlb_low;}
@@ -118,7 +119,7 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
  }
  if(fixture_tlb_enabled && (offset==0x100c80 || offset==0x70000)) {
   if(!fixture_fault_size_held)return -EPERM;
-  if(offset==0x100c80){assert(fixture_tlb_stage==0 || fixture_tlb_stage==3);*value=fixture_tlb_stage==0?0x10000:0x8000;}
+  if(offset==0x100c80){assert(fixture_tlb_stage==0 || fixture_tlb_stage==3);*value=fixture_tlb_stage==0?0x10000:fixture_tlb_ack;}
   else {assert(fixture_tlb_flushes>0);*value=fixture_tlb_busy?3:0;}
   return 0;
  }

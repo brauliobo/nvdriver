@@ -2227,6 +2227,49 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
 }
 
 #[test]
+fn checked_init_retries_only_unfinished_cleanup_of_an_unpublished_level() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+    let invalid_offset = 0x8000_0000;
+    let invalid_slot = (invalid_offset, PAGE as u32);
+
+    for (release_fails, drop_fails) in [(true, false), (false, true), (true, true)] {
+        let retries = usize::from(drop_fails);
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        io.next_bar2 = invalid_offset;
+        io.fail_release_level = release_fails;
+        io.fail_bar2_drop_offset = drop_fails.then_some(invalid_offset);
+        assert!(space.init_checked(&mut io, &plan).is_err());
+        assert_eq!(io.released.len(), usize::from(!release_fails));
+        assert_eq!(io.bar2_drops, [invalid_slot]);
+        assert!(io.bar0.is_empty());
+        assert_eq!(io.bar2_copy_calls, 0);
+
+        assert!(space.init_checked(&mut io, &plan).is_err());
+        assert_eq!(io.levels.len(), 1);
+        assert_eq!(io.released.len(), usize::from(!release_fails));
+        assert_eq!(io.bar2_drops, [invalid_slot; 2][..1 + retries]);
+        assert!(io.bar0.is_empty());
+
+        io.fail_release_level = false;
+        io.fail_bar2_drop_offset = None;
+        space
+            .release_failed_init_levels_after_bar2_retirement(&mut io)
+            .unwrap();
+        assert_eq!(io.released, io.levels);
+        assert_eq!(io.bar2_drops, [invalid_slot; 3][..1 + 2 * retries]);
+        assert!(io.bar0.is_empty());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
 fn checked_init_retains_root_when_second_level_placement_stalls() {
     let plan = v100_plan();
     let (_, heap) = heap_at_post_load();
@@ -2661,6 +2704,7 @@ fn destroy_checked_records_upper_and_root_releases_before_retryable_bar2_drop() 
         Err(NvStatus::INVALID_ARGUMENT)
     );
     assert_eq!(io.released, [dir_addr, upper2.address]);
+    assert_eq!(space.root(), Some(upper0.address));
 
     // 2) Retry `upper[2]` drop (no duplicate `release_level` and no re-running `destroy_directories`);
     //    then fail on `upper[1]`'s `bar2_drop` after `release_level(upper[1])`.
@@ -2671,6 +2715,7 @@ fn destroy_checked_records_upper_and_root_releases_before_retryable_bar2_drop() 
         Err(NvStatus::INVALID_ARGUMENT)
     );
     assert_eq!(io.released, [dir_addr, upper2.address, upper1.address]);
+    assert_eq!(space.root(), Some(upper0.address));
     assert!(
         !io.bar2
             .iter()
@@ -2689,7 +2734,7 @@ fn destroy_checked_records_upper_and_root_releases_before_retryable_bar2_drop() 
         io.released,
         [dir_addr, upper2.address, upper1.address, upper0.address]
     );
-    assert!(space.root().is_some());
+    assert_eq!(space.root(), None);
 
     // 4) Final retry drops root cleanly without releasing `upper[0]` a second time.
     io.fail_bar2_drop_at = None;

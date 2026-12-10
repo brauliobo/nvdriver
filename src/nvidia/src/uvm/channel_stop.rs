@@ -43,6 +43,7 @@ pub enum TreeHold {
     /// The GPU VA space went after that (`va_space::Backend::keep_gpu_va_space`): the tree
     /// and every mapping in it stay as they were while the GPU may still walk it.
     Kept,
+    PendingUnset,
     /// RM detached the root, but stale translations may still reach its semaphore pools.
     PendingInvalidation,
 }

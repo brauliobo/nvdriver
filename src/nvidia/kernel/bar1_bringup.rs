@@ -173,6 +173,7 @@ impl Bar1LevelPool {
 
 struct Bar1Io<'a, 'pages> {
     registers: &'a mut LockedGpuRegisters,
+    check_pri_reads: bool,
     default_us: u32,
     deadline_ns: u64,
     /// Pages of the pool, highest first, and which are in use.
@@ -232,7 +233,12 @@ fn bar1_wait(deadline_ns: u64) -> NvStatus {
 
 impl bar2_setup::Io for Bar1Io<'_, '_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.registers.read32(offset)
+        let value = self.registers.read32(offset)?;
+        if self.check_pri_reads {
+            validate_pri_read(value)
+        } else {
+            Ok(value)
+        }
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.registers.write32(offset, value)
@@ -426,6 +432,7 @@ pub(crate) fn run(
     used[POOL - 1] = true;
     let mut io = Bar1Io {
         registers: guard,
+        check_pri_reads: false,
         default_us,
         deadline_ns: 0,
         pool: Bar1LevelPool { pages, used },
@@ -1015,13 +1022,16 @@ impl PraminBar1Io<'_> {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-fn read_pri32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
-    let value = pci_read32_checked(pci, u64::from(offset))?;
+fn validate_pri_read(value: u32) -> Result<u32, NvStatus> {
     if value == u32::MAX || value >> 20 == 0xbad {
         return Err(nv_rs_core::rmapi::status::INVALID_STATE);
     }
     Ok(value)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn read_pri32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
+    validate_pri_read(pci_read32_checked(pci, u64::from(offset))?)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1170,6 +1180,7 @@ pub(crate) fn run_runtime_hold(
     let space = &mut state.space;
     let mut io = Bar1Io {
         registers: guard,
+        check_pri_reads: true,
         default_us,
         deadline_ns: 0,
         pool: Bar1LevelPool { pages, used: [false; POOL] },
@@ -1459,6 +1470,80 @@ mod runtime_hold_tests {
         ));
         assert_eq!(cleanup_note, None);
         assert_eq!(slots_note, Some(failure(NvStatus::INVALID_ARGUMENT)));
+    }
+
+    #[test]
+    fn runtime_bar1_mmio_refuses_rejected_invalidate_acknowledgements() {
+        use crate::gpu::{GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver};
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_fault_size_lock() -> i32;
+            fn fixture_fault_size_unlock();
+            fn fixture_tlb_config(fail: bool, busy: bool);
+            fn fixture_tlb_set_ack(ack: u32);
+            fn fixture_tlb_disable();
+        }
+
+        unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
+            unsafe { fixture_fault_size_lock() }
+        }
+        unsafe extern "C" fn unlock(_: *mut c_void) {
+            unsafe { fixture_fault_size_unlock() }
+        }
+        unsafe extern "C" fn destroy(_: *mut c_void) {}
+        unsafe extern "C" fn retry(_: *mut c_void) {
+            std::process::abort();
+        }
+
+        let mut storage = core::mem::MaybeUninit::uninit();
+        let info = ProbeInfo {
+            vendor:    0x10de,
+            device:    0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0:     0x1400_00a1,
+            boot1:     0,
+            boot42:    0x1400_0000,
+        };
+        unsafe {
+            let pci = fixture_pci_create();
+            let gpu = storage.as_mut_ptr();
+            assert_eq!(
+                nv_rs_gpu_prepare_owned(pci, &info, gpu, pci, Some(destroy), Some(retry), Some(lock), Some(unlock)),
+                0,
+            );
+            let lease = GpuLease::acquire_pinned(gpu).unwrap();
+            let mut registers = lease.lock_register_io().unwrap();
+            let mut io = Bar1Io {
+                registers: &mut registers,
+                check_pri_reads: true,
+                default_us: 1,
+                deadline_ns: 0,
+                pool: Bar1LevelPool { pages: [0; POOL], used: [false; POOL] },
+                placed: 0,
+                bar2_base: BAR2_BASE_RUNTIME,
+                pages: None,
+            };
+            let rejected = Err(bar2_setup::Error::Register(nv_rs_core::rmapi::status::INVALID_STATE));
+            for (word, expected) in [(0x8000, Ok(())), (u32::MAX, rejected), (0xbad0_8000, rejected)] {
+                for checked in [true, false] {
+                    io.check_pri_reads = checked;
+                    fixture_tlb_config(false, false);
+                    fixture_tlb_set_ack(word);
+                    assert_eq!(
+                        bar2_setup::invalidate_space(&mut io, 0x8000, 0x8000_0005),
+                        if checked { expected } else { Ok(()) },
+                    );
+                }
+            }
+            drop(registers);
+            fixture_tlb_disable();
+            drop(lease);
+            nv_rs_gpu_release_driver(gpu);
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
     }
 
     #[test]

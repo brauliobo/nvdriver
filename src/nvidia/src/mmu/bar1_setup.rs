@@ -413,6 +413,7 @@ enum FailedInitLevel {
     Placed,
     Cleared,
     Dropped,
+    Released,
 }
 
 impl Invalidate {
@@ -611,7 +612,8 @@ impl Space {
 
     /// Framebuffer address of the root directory while the space exists.
     pub fn root(&self) -> Option<u64> {
-        (self.upper_count != 0).then_some(self.upper[0].address)
+        let root_released = self.upper_count == 1 && self.top_level_released;
+        (self.upper_count != 0 && !root_released).then_some(self.upper[0].address)
     }
     pub const fn needs_destroy(&self) -> bool {
         self.created
@@ -738,8 +740,17 @@ impl Space {
                 self.failed_init_level = level;
                 self.failed_init_level_state = FailedInitLevel::Placed;
             } else {
-                let _ = io.release_level(address);
-                let _ = io.bar2_drop(bar2, PAGE as u32);
+                let released = io.release_level(address);
+                let dropped = io.bar2_drop(bar2, PAGE as u32);
+                if policy == Invalidate::Checked {
+                    self.failed_init_level = level;
+                    self.failed_init_level_state = match (released.is_ok(), dropped.is_ok()) {
+                        (true, true) => FailedInitLevel::None,
+                        (true, false) => FailedInitLevel::Released,
+                        (false, true) => FailedInitLevel::Dropped,
+                        (false, false) => FailedInitLevel::Cleared,
+                    };
+                }
             }
             return Err(err);
         }
@@ -783,11 +794,15 @@ impl Space {
                 }
                 self.failed_init_level_state = FailedInitLevel::Cleared;
             }
-            if self.failed_init_level_state == FailedInitLevel::Cleared {
+            if self.failed_init_level_state == FailedInitLevel::Released {
                 io.bar2_drop(self.failed_init_level.bar2, PAGE as u32)?;
-                self.failed_init_level_state = FailedInitLevel::Dropped;
+            } else {
+                if self.failed_init_level_state == FailedInitLevel::Cleared {
+                    io.bar2_drop(self.failed_init_level.bar2, PAGE as u32)?;
+                    self.failed_init_level_state = FailedInitLevel::Dropped;
+                }
+                io.release_level(self.failed_init_level.address)?;
             }
-            io.release_level(self.failed_init_level.address)?;
             self.failed_init_level_state = FailedInitLevel::None;
         }
     }
