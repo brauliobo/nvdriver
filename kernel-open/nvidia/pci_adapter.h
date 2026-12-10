@@ -111,8 +111,8 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
 /* Runs the callback with IRQs disabled and serializes it against AER recovery (-EIO). */
 int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx);
 /* Perform a release store `*dst = value` under p->access iff the PCI lease is
- * neither removed (-ENODEV) nor suspend-DMA-revoked (-EIO), serializing shared
- * queue write-pointer commits against suspend DMA revocation. */
+ * neither removed (-ENODEV) nor suspend-DMA-revoked (-EIO). With reject_aer,
+ * a recovering lease returns -EIO without storing. */
 int nv_rs_pci_store_queue_word(struct nv_rs_pci *pci, u32 *dst, u32 value, bool reject_aer);
 /* Publish session state under p->access only for the current live DMA generation. */
 int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *pci, u32 *dst,

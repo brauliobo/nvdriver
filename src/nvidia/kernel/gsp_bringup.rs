@@ -3273,6 +3273,12 @@ pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32, 
     }
     #[cfg(test)]
     {
+        if pci.is_null() || dst.is_null() {
+            return Err(-22);
+        }
+        if crate::ga10x::pci_is_removed(pci) {
+            return Err(-19);
+        }
         test_queue_commit_gate(pci)?;
         if reject_aer && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
@@ -6651,6 +6657,28 @@ mod tests {
         fn fixture_pci_set_quiesce_error(error: i32);
         fn fixture_live_dma() -> u32;
         fn fixture_reap_abandoned_dma(pci: *mut c_void) -> u32;
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn queue_store_preserves_cursor_when_recovery_or_removal_refuses_commit() {
+        unsafe extern "C" {
+            fn fixture_pci_remove(pci: *mut c_void);
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        }
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut cursor = 1;
+        unsafe { fixture_pci_set_aer_recovering(pci, true) };
+        assert_eq!(pci_store_queue_word(pci, &mut cursor, 2, true), Err(-5));
+        assert_eq!(cursor, 1);
+        assert_eq!(pci_store_queue_word(pci, &mut cursor, 2, false), Ok(()));
+        assert_eq!(cursor, 2);
+        unsafe { fixture_pci_remove(pci) };
+        assert_eq!(pci_store_queue_word(pci, &mut cursor, 3, true), Err(-19));
+        assert_eq!(cursor, 2);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[cfg(not(nv_rs_edu_guest))]

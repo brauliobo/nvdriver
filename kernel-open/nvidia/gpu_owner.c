@@ -732,11 +732,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
      * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
-     * must never sleep waiting on runtime_stop_req (#57). Still serialize
-     * against lost-device suspend revocation under p->access so a direct open
-     * cannot report success after DMA revocation. */
+     * must never sleep waiting on runtime_stop_req (#57). The direct open
+     * still serializes against suspend DMA revocation and AER containment. */
     if (!owner || READ_ONCE(owner->runtime_task) != current)
-        return nv_rs_pci_call_unless_suspend_revoked(pci, NULL, NULL);
+        return nv_rs_pci_call_while_operational(pci, NULL, NULL);
     if (!owner->runtime_parked) {
         /* Publish readiness inside p->access (non-sleeping: complete() takes
          * only the completion's internal wait-queue spinlock) so a successful

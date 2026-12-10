@@ -3834,6 +3834,8 @@ impl Ga10xGsp {
 
     fn take_fsp_launch_reply(&self, io: &mut RevocationCheckedPciRegIo<'_>) -> Result<fsp::Reply, i32> {
         let reply = io.poll(5_000_000, || self.is_boot_cancelled(), fsp::poll_reply)?;
+        #[cfg(test)]
+        tests::run_boot_checkpoint(self, tests::BootCheckpoint::FspReply);
         self.with_live_boot(|| reply.take(io).map_err(|_| io.errno(EIO)))
     }
 
@@ -6231,6 +6233,7 @@ mod tests {
     pub(super) enum BootCheckpoint {
         StatusHeader,
         InitReply,
+        FspReply,
         LegacyCommandCommit,
         LegacyStatusCommit,
     }
@@ -6703,6 +6706,31 @@ mod tests {
                 move || assert_eq!(end(gpu_id, true), Err(EIO)),
                 || assert_eq!(gsp.wait_fsp_launch(), Err(EIO)),
             );
+        });
+        assert!(writes.is_empty());
+        assert!(gsp.boot_cancelled.get());
+        assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
+
+        reset_slots_for_test();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = test_reserve_boot_slot(pci, gpu_id);
+        let ememc = 0x008f_2ac0;
+        let ememd = 0x008f_2ac4;
+        let response = nv_rs_core::gpu::gsp_rpc::mctp_create_nvdm_header(0x15);
+        let regs = [(head, 4), (tail, 20), (ememd, response)];
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            assert!(gsp.take_fsp_launch_reply(&mut io).is_ok());
+        });
+        assert_eq!(writes, [(ememc, 0x0200_0000), (tail, 4), (head, 4)]);
+
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            BOOT_HOOK.set(Some((BootCheckpoint::FspReply, |gsp| {
+                assert_eq!(end(gsp.gpu_id, true), Err(EIO));
+            })));
+            assert_eq!(gsp.take_fsp_launch_reply(&mut io), Err(EIO));
+            assert!(BOOT_HOOK.replace(None).is_none());
+            assert_eq!(pci_read32(pci, head), Ok(4));
+            assert_eq!(pci_read32(pci, tail), Ok(20));
         });
         assert!(writes.is_empty());
         assert!(gsp.boot_cancelled.get());
@@ -7418,7 +7446,8 @@ mod tests {
 
     #[test]
     fn push_rejects_revoked_lease_before_copy_and_serializes_wptr_commit_against_revocation() {
-        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_9100);
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
         let q = fw::Queues::new(QUEUE_BYTES);
         let shm_len = (QUEUE_BYTES as usize) * 2;
         let mut shm = std::vec![0x5a5a_5a5au32; shm_len / 4];
@@ -7436,7 +7465,7 @@ mod tests {
             core::ptr::write_bytes(b.as_mut_ptr(), 0, 1);
             b.assume_init()
         };
-        gsp.pci = fake_pci;
+        gsp.pci = pci;
         gsp.queues = q;
         gsp.shm_cpu = shm.as_mut_ptr().cast();
         gsp.shm_bytes = shm.len() * 4;
@@ -7448,14 +7477,14 @@ mod tests {
         // 1. Pre-copy rejection when PCI lease is already revoked: no payload bytes copied
         //    into CMDQ, shared write pointer stays 0, cmdq_seq stays 0, doorbell never rung,
         //    published == false, and sequence is NOT marked stale.
-        crate::gsp_bringup::test_revoke_pci_for_suspend(fake_pci);
+        crate::gsp_bringup::test_revoke_pci_for_suspend(pci);
         let mut commit_called = false;
         let mut doorbell_called = false;
         let pre_revoked = gsp.push_with(
             0x49,
             &payload,
             201,
-            || crate::gsp_bringup::pci_is_suspend_dma_revoked(fake_pci),
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci),
             |this, off, val| {
                 commit_called = true;
                 Ga10xGsp::push_commit_with(
@@ -7484,15 +7513,15 @@ mod tests {
         // 2. Race-lost write-pointer commit: lease is live during copy, then revoked right
         //    before the serialized write-pointer store. Write pointer stays unchanged (0),
         //    cmdq_seq stays 0, doorbell is not rung, published == false, NOT marked stale.
-        crate::gsp_bringup::test_clear_pci_suspend_revoked(fake_pci);
+        crate::gsp_bringup::test_clear_pci_suspend_revoked(pci);
         doorbell_called = false;
         let race_lost = gsp.push_with(
             0x49,
             &payload,
             202,
-            || crate::gsp_bringup::pci_is_suspend_dma_revoked(fake_pci),
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci),
             |this, off, val| {
-                crate::gsp_bringup::test_revoke_pci_for_suspend(fake_pci);
+                crate::gsp_bringup::test_revoke_pci_for_suspend(pci);
                 Ga10xGsp::push_commit_with(
                     || this.store_queue_word(off, val, false),
                     || {
@@ -7515,12 +7544,12 @@ mod tests {
         // 3. Post-commit doorbell failure: write-pointer commit succeeds and advances wptr,
         //    then doorbell fails with EIO -> published == true and finish_staged_push marks
         //    the sequence stale so staged callers invalidate cached policy.
-        crate::gsp_bringup::test_clear_pci_suspend_revoked(fake_pci);
+        crate::gsp_bringup::test_clear_pci_suspend_revoked(pci);
         let post_commit = gsp.push_with(
             0x49,
             &payload,
             203,
-            || crate::gsp_bringup::pci_is_suspend_dma_revoked(fake_pci),
+            || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci),
             |this, off, val| Ga10xGsp::push_commit_with(
                 || this.store_queue_word(off, val, false),
                 || Err(EIO),
@@ -7534,6 +7563,7 @@ mod tests {
             Err((EIO, true))
         );
         assert!(gsp.take_stale(0x49, 203));
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
