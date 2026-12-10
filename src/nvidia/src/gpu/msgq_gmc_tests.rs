@@ -576,6 +576,45 @@ fn rx_link_refuses_entries_inside_the_peer_header() {
 }
 
 #[test]
+fn rx_link_can_retry_after_tail_reset_is_refused() {
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: None,
+    };
+    let mut q = Msgq::new();
+    let (size, msg) = (112, 16);
+    assert_eq!(
+        q.tx_create(
+            &mut regs,
+            size,
+            msg,
+            4,
+            3,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true
+        ),
+        0
+    );
+    let their = q.tx;
+    let (head, tail) = (gsp_msgq_head(0), gsp_msgq_tail(0));
+    regs.values[LogRegs::idx(tail)] = 3;
+    regs.refuse = Some(tail);
+
+    assert_eq!(q.rx_link(&mut regs, &their, size, msg, head, tail), -5);
+    assert!(!q.rx_linked());
+    assert_eq!((q.reg_rx_head, q.reg_rx_tail), (0, 0));
+    assert_eq!(regs.values[LogRegs::idx(tail)], 3);
+
+    regs.refuse = None;
+    assert_eq!(q.rx_link(&mut regs, &their, size, msg, head, tail), 0);
+    assert!(q.rx_linked());
+    assert_eq!((q.reg_rx_head, q.reg_rx_tail), (head, tail));
+    assert_eq!(regs.values[LogRegs::idx(tail)], 0);
+}
+
+#[test]
 fn incomplete_status_record_stays_queued_until_whole() {
     // GSP publishes a 3-element record one element at a time: peek_status keeps it queued (no tail write) until all
     // three are published, then receive_status reads it whole, once

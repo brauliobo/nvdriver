@@ -250,11 +250,14 @@ impl Msgq {
         if self.rx.entry_off < TX_HEADER_BYTES as u32 || self.rx.entry_off > size - msg_size {
             return -12;
         }
-        self.rx_linked = true;
+        if let Err(err) = regs.write_checked(reg_tail, 0, || {}) {
+            return err;
+        }
         self.reg_rx_head = reg_head;
         self.reg_rx_tail = reg_tail;
         self.rx_read_ptr = 0;
-        regs.write_checked(reg_tail, 0, || {}).err().unwrap_or(0)
+        self.rx_linked = true;
+        0
     }
 
     pub const fn tx_linked(&self) -> bool {
