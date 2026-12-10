@@ -625,28 +625,51 @@ static long nv_rs_vfio_device_info(struct vfio_device *core_vdev, unsigned long 
 	return put_user(flags | VFIO_DEVICE_FLAGS_RESET, &info->flags);
 }
 
+static bool nv_rs_vfio_capped_bar1_info(struct nv_rs_vfio_vdev *nv_vdev,
+					struct vfio_region_info *info)
+{
+	u64 limit = nv_vdev->bar1_limit;
+
+	if (info->index != VFIO_PCI_BAR1_REGION_INDEX || !limit ||
+	    limit >= pci_resource_len(nv_vdev->core_vdev.pdev, 1))
+		return false;
+
+	info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+	if (nv_vdev->core_vdev.bar_mmap_supported[1] && nv_vdev->core_vdev.msix_bar != 1)
+		info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
+	info->cap_offset = 0;
+	info->size = limit;
+	info->offset = VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR1_REGION_INDEX);
+	return true;
+}
+
+#ifdef NV_RS_VFIO_GET_REGION_INFO_CAPS
+static int nv_rs_vfio_region_info_caps(struct vfio_device *core_vdev,
+				       struct vfio_region_info *info,
+				       struct vfio_info_cap *caps)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+
+	if (nv_rs_vfio_capped_bar1_info(nv_vdev, info))
+		return 0;
+	return vfio_pci_ioctl_get_region_info(core_vdev, info, caps);
+}
+#else
 static long nv_rs_vfio_region_info(struct nv_rs_vfio_vdev *nv_vdev, unsigned long arg)
 {
 	struct vfio_region_info info;
 	const size_t minsz = offsetofend(struct vfio_region_info, offset);
-	u64 limit = nv_vdev->bar1_limit;
 
 	if (copy_from_user(&info, (void __user *)arg, minsz))
 		return -EFAULT;
 	if (info.argsz < minsz)
 		return -EINVAL;
-	if (info.index != VFIO_PCI_BAR1_REGION_INDEX || !limit ||
-	    limit >= pci_resource_len(nv_vdev->core_vdev.pdev, 1))
+	if (!nv_rs_vfio_capped_bar1_info(nv_vdev, &info))
 		return vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_GET_REGION_INFO, arg);
-
-	info.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
-	if (nv_vdev->core_vdev.bar_mmap_supported[1] && nv_vdev->core_vdev.msix_bar != 1)
-		info.flags |= VFIO_REGION_INFO_FLAG_MMAP;
-	info.cap_offset = 0;
-	info.size = limit;
-	info.offset = VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR1_REGION_INDEX);
 	return copy_to_user((void __user *)arg, &info, minsz) ? -EFAULT : 0;
 }
+#endif
 
 static long nv_rs_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
 			     unsigned long arg)
@@ -661,8 +684,10 @@ static long nv_rs_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
 	if (cmd == VFIO_DEVICE_GET_INFO)
 		return nv_rs_vfio_device_info(core_vdev, arg);
 
+#ifndef NV_RS_VFIO_GET_REGION_INFO_CAPS
 	if (cmd == VFIO_DEVICE_GET_REGION_INFO)
 		return nv_rs_vfio_region_info(nv_vdev, arg);
+#endif
 
 	if (cmd == VFIO_DEVICE_SET_IRQS) {
 		mutex_lock(&nv_vdev->lock);
@@ -846,7 +871,7 @@ static const struct vfio_device_ops nv_rs_vfio_ops = {
 	.write = nv_rs_vfio_write,
 	.ioctl = nv_rs_vfio_ioctl,
 #ifdef NV_RS_VFIO_GET_REGION_INFO_CAPS
-	.get_region_info_caps = vfio_pci_ioctl_get_region_info,
+	.get_region_info_caps = nv_rs_vfio_region_info_caps,
 #endif
 	.mmap = nv_rs_vfio_mmap,
 	.request = vfio_pci_core_request,
