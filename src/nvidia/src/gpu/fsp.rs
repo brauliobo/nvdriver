@@ -205,7 +205,10 @@ pub fn can_send(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus
 }
 
 /// Stages the EMEM writes of `kfspSendPacket_GH100` before publishing the queue cursors.
-pub fn stage_send(io: &mut impl RegisterIo, packet: &[u8]) -> core::result::Result<StagedSend, NvStatus> {
+pub fn stage_send(
+    io: &mut impl RegisterIo,
+    packet: &[u8],
+) -> core::result::Result<StagedSend, NvStatus> {
     if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
@@ -213,7 +216,9 @@ pub fn stage_send(io: &mut impl RegisterIo, packet: &[u8]) -> core::result::Resu
     for w in packet.as_chunks::<4>().0 {
         io.write32(EMEMD, u32::from_le_bytes(*w))?;
     }
-    Ok(StagedSend { last_word: packet.len() as u32 - 4 })
+    Ok(StagedSend {
+        last_word: packet.len() as u32 - 4,
+    })
 }
 
 pub struct StagedSend {
@@ -467,10 +472,12 @@ mod tests {
         assert_eq!(take_reply(&mut io), Ok(None));
         let packet: Vec<u8> = (0..COT_PACKET_BYTES as u32).map(|b| b as u8).collect();
         let staged = stage_send(&mut io, &packet).unwrap();
-        staged.publish(|(tail, last_word), (head, zero)| {
-            io.write32(tail, last_word)?;
-            io.write32(head, zero)
-        }).unwrap();
+        staged
+            .publish(|(tail, last_word), (head, zero)| {
+                io.write32(tail, last_word)?;
+                io.write32(head, zero)
+            })
+            .unwrap();
         assert_eq!(io.emem.len(), COT_PACKET_BYTES / 4);
         assert_eq!(io.emem[0], 0x0302_0100);
         assert_eq!(io.regs[&QUEUE_TAIL], COT_PACKET_BYTES as u32 - 4);

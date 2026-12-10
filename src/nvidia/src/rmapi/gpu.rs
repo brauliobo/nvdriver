@@ -5171,7 +5171,10 @@ pub struct SemSurfWaiter {
 
 impl SemSurfWaiter {
     fn os_event<A: RmAlloc>(&self, events: &event::Table<A>) -> Option<event::OsEvent> {
-        events.os.iter().flatten()
+        events
+            .os
+            .iter()
+            .flatten()
             .find(|event| event.client == self.client && event.serial == self.os_record)
             .copied()
     }
@@ -5182,7 +5185,12 @@ impl SemSurfWaiter {
         }
     }
 
-    fn notify_user<A: RmAlloc>(&self, events: &event::Table<A>, completion: NvStatus, os: &mut dyn OsMemory) -> u64 {
+    fn notify_user<A: RmAlloc>(
+        &self,
+        events: &event::Table<A>,
+        completion: NvStatus,
+        os: &mut dyn OsMemory,
+    ) -> u64 {
         let Some(event) = self.os_event(events) else {
             self.release_event_reservation(os);
             return 0;
@@ -5441,7 +5449,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         mut waiter: SemSurfWaiter,
         os: &mut dyn OsMemory,
     ) -> NvStatus {
-        if let Some(event) = waiter.os_event(&self.events).filter(|event| event.file != 0) {
+        if let Some(event) = waiter
+            .os_event(&self.events)
+            .filter(|event| event.file != 0)
+        {
             waiter.event_reservation = match os.reserve_semsurf_event(event.file) {
                 Ok(reservation) => reservation,
                 Err(st) => return st,
@@ -5490,7 +5501,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         if let Some((_, idx)) = first {
-            self.semsurf_waiters[idx].take().unwrap().release_event_reservation(os);
+            self.semsurf_waiters[idx]
+                .take()
+                .unwrap()
+                .release_event_reservation(os);
         }
         first.is_some()
     }
@@ -5991,7 +6005,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if w.new_val <= cur {
                         return Ok(false);
                     }
-                    Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os).map(|()| true)
+                    Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os)
+                        .map(|()| true)
                 });
                 let completion = match update {
                     Ok(updated) => {

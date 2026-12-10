@@ -9022,7 +9022,10 @@ fn check_semsurf_access_failure(monitored: bool, error: nv_rs_abi::NvStatus) {
         node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
         0
     );
-    assert_eq!(node.classes.has_semsurf_waiters(), error != status::INVALID_STATE);
+    assert_eq!(
+        node.classes.has_semsurf_waiters(),
+        error != status::INVALID_STATE
+    );
     if error == status::INVALID_STATE {
         return;
     }
