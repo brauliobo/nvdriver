@@ -2354,6 +2354,7 @@ const MAX_QUARANTINED_IDENTITIES_PER_ADDRESS: usize = 16;
 
 struct DmaQuarantineIdentity {
     state: AtomicU32,
+    pending_hbm_baseline: AtomicU32,
     dsn: AtomicU64,
     config: AtomicU64,
 }
@@ -2362,6 +2363,7 @@ impl DmaQuarantineIdentity {
     const fn new() -> Self {
         Self {
             state: AtomicU32::new(QUARANTINE_EMPTY),
+            pending_hbm_baseline: AtomicU32::new(0),
             dsn: AtomicU64::new(0),
             config: AtomicU64::new(0),
         }
@@ -2372,6 +2374,14 @@ impl DmaQuarantineIdentity {
             dsn: self.dsn.load(Ordering::Relaxed),
             config: self.config.load(Ordering::Relaxed),
         }
+    }
+
+    fn retain_hbm_baseline(&self, baseline: u32) -> bool {
+        baseline == 0
+            || match self.pending_hbm_baseline.compare_exchange(0, baseline, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => true,
+                Err(previous) => previous == baseline,
+            }
     }
 }
 
@@ -2388,7 +2398,7 @@ impl DmaQuarantineAddress {
         }
     }
 
-    fn record(&self, device: NativeDeviceIdentity) {
+    fn record(&self, device: NativeDeviceIdentity, pending_hbm: u32) -> bool {
         for entry in &self.identities {
             match entry.state.compare_exchange(
                 QUARANTINE_EMPTY,
@@ -2397,24 +2407,31 @@ impl DmaQuarantineAddress {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    entry.pending_hbm_baseline.store(pending_hbm, Ordering::Relaxed);
                     entry.dsn.store(device.dsn, Ordering::Relaxed);
                     entry.config.store(device.config, Ordering::Relaxed);
                     entry.state.store(QUARANTINE_PUBLISHED, Ordering::Release);
-                    return;
+                    return true;
                 }
                 Err(QUARANTINE_PUBLISHED) => {
                     let previous = entry.identity();
+                    if previous == device {
+                        return entry.retain_hbm_baseline(pending_hbm);
+                    }
                     if previous.matches(device) {
-                        if previous != device && (previous.dsn == 0 || previous.dsn != device.dsn) {
+                        if previous.dsn == 0 || previous.dsn != device.dsn {
                             self.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
                         }
-                        return;
+                        if pending_hbm == 0 {
+                            return true;
+                        }
                     }
                 }
                 Err(_) => {}
             }
         }
         self.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
+        pending_hbm == 0
     }
 
     fn blocks_identity(&self, device: NativeDeviceIdentity) -> bool {
@@ -2444,21 +2461,25 @@ impl DmaQuarantineSet {
         }
     }
 
-    #[inline(never)]
     fn record(&self, gpu_id: u32, device: NativeDeviceIdentity) {
+        self.record_stop(gpu_id, device, 0);
+    }
+
+    #[inline(never)]
+    fn record_stop(&self, gpu_id: u32, device: NativeDeviceIdentity, pending_hbm: u32) -> bool {
         let key = u64::from(gpu_id) + 1;
         for address in &self.addresses {
             let state = address.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
                 .unwrap_or_else(|state| state);
             if state == 0 || state == key {
-                address.record(device);
-                return;
+                return address.record(device, pending_hbm);
             }
             if state & !QUARANTINE_ADDRESS_WIDE == key {
-                return;
+                return pending_hbm == 0 || address.record(device, pending_hbm);
             }
         }
         self.overflow.store(true, Ordering::Release);
+        pending_hbm == 0
     }
 
     #[inline(never)]
@@ -2480,6 +2501,7 @@ impl DmaQuarantineSet {
         for address in &self.addresses {
             address.key.store(0, Ordering::Release);
             for entry in &address.identities {
+                entry.pending_hbm_baseline.store(0, Ordering::Relaxed);
                 entry.state.store(QUARANTINE_EMPTY, Ordering::Release);
             }
         }
@@ -2643,8 +2665,8 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 static GSP_DMA_QUARANTINE: DmaQuarantineSet = DmaQuarantineSet::new();
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn record_gsp_stop_refusal(gpu_id: u32, dsn: u64, config: u64) {
-    GSP_DMA_QUARANTINE.record(gpu_id, NativeDeviceIdentity { dsn, config });
+pub(crate) fn record_gsp_stop_refusal(gpu_id: u32, dsn: u64, config: u64, pending_hbm: u32) -> bool {
+    GSP_DMA_QUARANTINE.record_stop(gpu_id, NativeDeviceIdentity { dsn, config }, pending_hbm)
 }
 
 #[inline(never)]
@@ -5274,6 +5296,26 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn fill_gsp_dma_quarantine_for_test() {
+    for gpu_id in 0..MAX_QUARANTINED_GPUS as u32 {
+        GSP_DMA_QUARANTINE.record(gpu_id, NativeDeviceIdentity::default());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gsp_stop_refusal_hbm_baseline_for_test(gpu_id: u32, dsn: u64, config: u64) -> Option<u32> {
+    let key = u64::from(gpu_id) + 1;
+    let address = GSP_DMA_QUARANTINE.addresses.iter().find(|address| {
+        address.key.load(Ordering::Acquire) & !QUARANTINE_ADDRESS_WIDE == key
+    })?;
+    address.identities.iter().find_map(|entry| {
+        (entry.state.load(Ordering::Acquire) == QUARANTINE_PUBLISHED
+            && entry.identity() == NativeDeviceIdentity { dsn, config })
+            .then(|| entry.pending_hbm_baseline.load(Ordering::Relaxed))
+    })
 }
 
 #[cfg(test)]
