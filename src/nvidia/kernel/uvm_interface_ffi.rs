@@ -422,10 +422,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_pages(
     let _guard = unsafe { LockGuard::acquire() };
     let pages = RetainedBridgeChanPages { channel, userd_cpu, userd_size, gpfifo_cpu, gpfifo_size };
     unsafe {
-        if let Some(index) = iface_mut().channel_slot_index(channel) {
+        let iface = iface_mut();
+        if let Some(index) = iface.channel_slot_index(channel) {
             let retained = &mut (*ptr::addr_of_mut!(RETAINED_BRIDGE_CHAN_PAGES))[index];
             if retained.is_none() {
                 *retained = Some(pages);
+                iface.mark_channel_retiring(channel);
+                queue_backing_reclaim();
             }
         } else {
             pages.free();
@@ -609,9 +612,12 @@ pub(crate) fn notify_backing_retirement() {
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn queue_backing_reclaim() {
+    #[cfg(not(feature = "host"))]
     schedule_backing_reclaim(false);
+    #[cfg(test)]
+    TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|count| count.set(count.get() + 1));
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
@@ -624,6 +630,8 @@ fn schedule_backing_reclaim(retry: bool) {
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 std::thread_local! {
+    pub(crate) static TEST_BACKING_RECLAIM_QUEUE_COUNT: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
     pub(crate) static TEST_RETIREMENT_RETRY_COUNT: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
 }

@@ -16451,6 +16451,21 @@ mod tests {
             Self { pool: crate::rmapi_node::test_engine_pool(), _lock: lock }
         }
 
+        fn create_volta_channel_vas(&self, mock: &MockPraminGuard) -> u64 {
+            let (pde3, pde0) = unsafe {
+                let eng = &mut (*self.pool).engines[0];
+                eng.active          = true;
+                eng.gpu_id          = Self::GPU_ID;
+                eng.pci             = mock.pci();
+                eng.arch_mode       = EngineArchMode::VoltaGv100;
+                eng.vram_floor      = 0x1000_0000;
+                eng.vram_cursor     = 0x1200_0000;
+                eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+                eng.uvm_create_vas().unwrap()
+            };
+            self.create_vas(pde3, pde0)
+        }
+
         fn create_vas(&self, default: u64, pde0: u64) -> u64 {
             self.create_vas_with_parents(default, pde0).0
         }
@@ -17060,18 +17075,7 @@ mod tests {
 
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
-        let (pde3, pde0) = unsafe {
-            let eng = &mut (*fixture.pool).engines[0];
-            eng.active          = true;
-            eng.gpu_id          = UvmFfiFixture::GPU_ID;
-            eng.pci             = mock.pci();
-            eng.arch_mode       = EngineArchMode::VoltaGv100;
-            eng.vram_floor      = 0x1000_0000;
-            eng.vram_cursor     = 0x1200_0000;
-            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
-            eng.uvm_create_vas().unwrap()
-        };
-        let vas = fixture.create_vas(pde3, pde0);
+        let vas = fixture.create_volta_channel_vas(&mock);
         let tsg = unsafe {
             test_iface_registry()
                 .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
@@ -17148,6 +17152,64 @@ mod tests {
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert_live(survivor, 0);
         assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_bridge_exit_handoff_retires_active_channel_before_freeing_pages() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_retain_channel_pages,
+            nv_rs_uvm_reclaim_backings, test_iface_registry,
+            TEST_BACKING_RECLAIM_QUEUE_COUNT, TEST_FREED_BRIDGE_PAGES,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::UvmChannelState;
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let vas = fixture.create_volta_channel_vas(&mock);
+        let tsg = unsafe { test_iface_registry() }
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+        let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+        assert_eq!(unsafe {
+            nv_rs_uvm_iface_channel_allocate(
+                tsg, &params, 0x4000, 0x8000, 0x2000,
+                &mut channel, &mut runlist, &mut chid, &mut bar0,
+            )
+        }, status::OK.0);
+        let channel_state = || unsafe { test_iface_registry() }.channel_state(channel);
+        let slot = unsafe { test_iface_registry() }.channel_slot_index(channel);
+        assert!(matches!(channel_state(), UvmChannelState::Active));
+
+        let handoff = || unsafe { nv_rs_uvm_iface_retain_channel_pages(channel, 0x4000, 0x1000, 0x8000, 0x2000) };
+        let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
+        let queued_before = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
+        assert_eq!(handoff(), status::OK.0);
+        assert!(matches!(channel_state(), UvmChannelState::Retiring));
+        assert_eq!(handoff(), status::OK.0);
+        assert_eq!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get(), queued_before + 1);
+        assert!(take_freed().is_empty());
+
+        mock.with(|m| m.tsg_preempt_read = Err(status::INVALID_STATE));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(matches!(channel_state(), UvmChannelState::Retiring));
+        assert!(take_freed().is_empty());
+
+        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(matches!(channel_state(), UvmChannelState::Missing));
+        assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
+
+        let replacement = unsafe { test_iface_registry() }.channel_allocate(tsg, params).unwrap();
+        assert_ne!(replacement, channel);
+        assert_eq!(unsafe { test_iface_registry() }.channel_slot_index(replacement), slot);
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_retain_channel_pages(channel, 0x5000, 0x1000, 0xa000, 0x2000) },
+            status::OK.0,
+        );
+        assert_eq!(take_freed(), [(0x5000, 0x1000), (0xa000, 0x2000)]);
+        assert!(matches!(unsafe { test_iface_registry() }.channel_state(replacement), UvmChannelState::Active));
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
