@@ -126,7 +126,7 @@ impl VmmuGeometry {
             if !self.turing_registers {
                 let valid = REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + off;
                 let value = io.read32(valid)?;
-                if value & mask != mask && value & 0xfff0_0000 != 0xbadf_0000 {
+                if vmmu_reg_accessible(value) && value & mask != mask {
                     io.write32(valid, value | mask)?;
                 }
             }
@@ -338,6 +338,12 @@ mod tests {
                 (0x001f_4008, u32::MAX)
             ]
         );
+
+        io.writes.clear();
+        io.values.insert(0x001f_0008, 0);
+        io.values.insert(0x001f_4008, 0xbadf_0000);
+        assert_eq!(config.program(&mut io, 1, 0, 32 << 20), Ok(()));
+        assert_eq!(io.writes, [(0x001f_0008, 1)]);
     }
 
     #[test]
