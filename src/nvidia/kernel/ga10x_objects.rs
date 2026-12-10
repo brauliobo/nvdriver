@@ -264,12 +264,10 @@ impl Objects {
         (from..CHIDS).find(|&i| !self.chid_used(i))
     }
 
-    #[cfg(not(test))]
     pub(crate) fn vf_can_partition_chids(&self, pf_chids: usize) -> bool {
         (pf_chids..CHIDS).all(|chid| !self.chid_used(chid))
     }
 
-    #[cfg(not(test))]
     pub(crate) fn vf_tsg(&self, client: u32, handle: u32) -> Option<(u32, [u64; 2], u32)> {
         let t = &self.tsg[self.tsg(client, handle)?];
         Some((t.engine, t.mthd, t.mthd_size))

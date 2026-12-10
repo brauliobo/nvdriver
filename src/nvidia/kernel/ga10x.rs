@@ -266,7 +266,6 @@ pub(crate) struct Ga10xGpu {
     pub mem: Ga10xMem,
     pub sys: SysPool,
     pub objs: Objects,
-    #[cfg(not(test))]
     pub vf: crate::gsp_bringup::VfSession,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
@@ -606,7 +605,6 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
-    #[cfg(not(test))]
     pub(crate) fn rpc_reply(&self, len: usize) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.scratch, len.min(SCRATCH_BYTES)) }
     }
@@ -632,27 +630,44 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
+        self.rm_alloc_with_reply(client, parent, object, class, params, false)
+            .map_err(|(e, _)| e)
+    }
+
+    pub(crate) fn rm_alloc_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        self.rm_alloc_with_reply(client, parent, object, class, params, true)
+    }
+
+    #[inline(never)]
+    fn rm_alloc_with_reply(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+        require_full_reply: bool,
+    ) -> Result<u32, (i32, bool)> {
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, parent)?;
         w(b, 8, object)?;
         w(b, 12, class)?;
         w(b, 20, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_ALLOC, h + len)?;
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 16).unwrap_or(0x40)
-        };
-        if len > 0 && n >= h + len {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok(st)
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, h + len)?;
+        let b = self.rpc_reply(SCRATCH_BYTES);
+        rm_alloc_reply(res, n, b, params, require_full_reply)
     }
 
     #[inline(never)]
@@ -2743,6 +2758,28 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
+fn rm_alloc_reply(
+    res: u32,
+    n: usize,
+    reply: &[u8],
+    params: &mut [u8],
+    require_full_reply: bool,
+) -> Result<u32, (i32, bool)> {
+    let h = RM_ALLOC_HEADER_BYTES;
+    let len = params.len();
+    if require_full_reply && res == 0 && n < h {
+        return Err((EIO, true));
+    }
+    let st = if res != 0 { res } else { fw::rd32(reply, 16).unwrap_or(0x40) };
+    if require_full_reply && st == 0 && n < h + len {
+        return Err((EIO, true));
+    }
+    if len > 0 && n >= h + len {
+        fw::copy(params, &reply[h..h + len]);
+    }
+    Ok(st)
+}
+
 fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     if res != 0 {
         return Some(res);
@@ -2821,6 +2858,22 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    #[test]
+    fn vf_session_staged_alloc_needs_a_complete_success_reply() {
+        let h = RM_ALLOC_HEADER_BYTES;
+        let mut reply = [0; RM_ALLOC_HEADER_BYTES + 4];
+        reply[h..].copy_from_slice(&[1, 2, 3, 4]);
+        let mut params = [0; 4];
+        for n in [0, h - 1, h, h + 3] {
+            assert_eq!(rm_alloc_reply(0, n, &reply, &mut params, true), Err((EIO, true)));
+            assert_eq!(params, [0; 4]);
+        }
+        assert_eq!(rm_alloc_reply(0, h + 4, &reply, &mut params, true), Ok(0));
+        assert_eq!(params, [1, 2, 3, 4]);
+        let status = nv_rs_core::rmapi::status::NO_MEMORY.0;
+        assert_eq!(rm_alloc_reply(status, 0, &reply, &mut params, true), Ok(status));
+    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {

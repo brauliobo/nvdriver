@@ -200,7 +200,7 @@ pub(crate) unsafe fn ga10x_facts(
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn vf_video_region_free(gpu_id: u32, base: u64, last: u64) -> bool {
     let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
         return false;
