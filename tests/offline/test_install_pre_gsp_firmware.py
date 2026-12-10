@@ -26,7 +26,21 @@ lsmod() {
     done
 }
 mokutil() { return 1; }
-mountpoint() { return 1; }
+mountpoint() { [ "$2" = /dev/nvidiactl ] && [ -f /work/nvidiactl-mounted ]; }
+umount() {
+    [ "$1" = /dev/nvidiactl ] && [ -f /run/nvdriver-devnodes.was-bound ] || return 1
+    rm /work/nvidiactl-mounted
+    echo unmount >> /work/alias-events
+}
+cp() {
+    if [ "${ACTIVATION_COPY_FAILURE:-}" ] && [[ ${!#} = /work/tmp/nvdriver-pair.*/* || ${!#} = /work/tmp/nvdriver-pair.* ]]; then
+        if [ "$ACTIVATION_COPY_FAILURE" = mismatched ]; then
+            command cp /work/built.build-id /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id
+        fi
+        return 1
+    fi
+    command cp "$@"
+}
 systemctl() {
     case "$1" in
         is-active) test -e /work/service-active ;;
@@ -112,8 +126,11 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
             cat >/dev/null ;;
-        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*) "$@" ;;
-        install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
+        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cmp:*|umount:*) "$@" ;;
+        bash:--bind)
+            touch /work/nvidiactl-mounted
+            echo bind >> /work/alias-events ;;
+        install:*|systemctl:*|depmod:*) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
 }
@@ -184,7 +201,8 @@ class InstallPreGspFirmware(unittest.TestCase):
     def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
                  saved_options=None, managed_config=None, saved_during_build=None, refuse_policy=False,
                  missing_note=None, persistenced=False, retry=False, interrupted=None,
-                 working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None, **settings):
+                 working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None,
+                 mounted_alias=False, matching_retention=False, activation_copy_failure=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             tmp = work / "tmp"
@@ -237,7 +255,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             if retention_refs is not None:
                 (retention / "notes").mkdir(parents=True)
                 if missing_note != RETENTION:
-                    (retention / "notes" / BUILD_ID).write_bytes(previous)
+                    (retention / "notes" / BUILD_ID).write_bytes(note if matching_retention else previous)
                 (retention / "refcnt").write_text(f"{retention_refs}\n")
             core_note = work / "sys/module/nvidia_rs/notes" / BUILD_ID
             binding = work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0"
@@ -264,6 +282,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (work / "policy-during-build").write_text(saved_during_build)
             if persistenced:
                 (work / "service-active").touch()
+            if mounted_alias:
+                (work / "nvidiactl-mounted").touch()
             (work / "firmware").mkdir()
             obj = work / "src" / RM_OBJECT
             obj.parent.mkdir(parents=True)
@@ -293,6 +313,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 defaults["PIN_ON_UNBIND"] = "1"
             if interrupted:
                 defaults["INTERRUPT_AFTER_CORE_UNLOAD"] = "1"
+            if activation_copy_failure:
+                defaults["ACTIVATION_COPY_FAILURE"] = activation_copy_failure
             for name, value in {**defaults, **settings}.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
@@ -318,6 +340,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 rollback = work / "run/nvdriver-core-rollback"
                 self.assertEqual((rollback / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
                 self.assertFalse(core_note.exists())
+                self.assertFalse((work / "nvidiactl-mounted").exists())
+                self.assertEqual((work / "run/nvdriver-devnodes.was-bound").exists(), mounted_alias)
                 if interrupted == "mismatched":
                     (rollback / "retention-build-id").write_bytes(note)
                 elif interrupted == "missing":
@@ -325,12 +349,24 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                         capture_output=True, text=True, timeout=15)
                 restored = interrupted == "matching"
-                self.assert_refused_activation(work, result, previous, persistenced, restored)
+                self.assert_refused_activation(work, result, previous, persistenced, restored, mounted_alias)
                 self.assertNotIn("is deferred", result.stderr)
                 self.assertNotIn("== install ==", result.stdout)
                 pending = work / "run/nvdriver-persistenced.was-active"
                 self.assertEqual(pending.exists(), persistenced and not restored)
                 return result
+            if activation_copy_failure:
+                restored = activation_copy_failure == "matching"
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(core_note.exists(), restored)
+                self.assertEqual(
+                    (work / "module-commands").read_text().splitlines(),
+                    ["rmmod nvidia_rs", "insmod nvidia_rs"] if restored else ["rmmod nvidia_rs"],
+                )
+                if restored:
+                    self.assertEqual(core_note.read_bytes(), previous)
+                self.assertNotIn("installed and verified", proc.stdout)
+                return proc
             if missing_note == "nvidia_rs":
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("== verify ==", proc.stdout)
@@ -359,7 +395,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 return proc
             if pin_on_unbind and not retry:
                 self.assert_refused_activation(work, proc, previous, persistenced,
-                                               restored=settings.get("DROP_SAVED_CORE") != "1")
+                                               restored=settings.get("DROP_SAVED_CORE") != "1", mounted_alias=mounted_alias)
                 return proc
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
@@ -369,7 +405,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 updated = work / "modules/test-kernel/updates/nvdriver"
                 for module in ("nvidia_rs", RETENTION):
                     self.assertEqual((updated / f"{module}.ko").read_bytes(), built.read_bytes())
-                if retention_refs:
+                if matching_retention:
+                    self.assertEqual(commands.read_text().splitlines(), ["insmod nvidia_rs"])
+                    self.assertEqual((retention / "refcnt").read_text(), f"{retention_refs}\n")
+                    self.assertIn("installed and verified", proc.stdout)
+                elif retention_refs:
                     self.assertIn("files updated on disk", proc.stderr)
                     self.assertIn("Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred", proc.stderr)
                     self.assertIn("outstanding DMA claims drain", proc.stderr)
@@ -426,7 +466,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     modprobe_args.read_text().splitlines() if modprobe_args.exists() else [],
                     config.read_text() if config.exists() else None)
 
-    def assert_refused_activation(self, work, proc, previous, persistenced, restored):
+    def assert_refused_activation(self, work, proc, previous, persistenced, restored, mounted_alias=False):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("installed and verified", proc.stdout)
         self.assertEqual(list((work / "tmp").iterdir()), [])
@@ -442,6 +482,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         events = work / "service-events"
         self.assertEqual(events.read_text().splitlines() if events.exists() else [],
                          (["stop", "start"] if restored else ["stop"]) if persistenced else [])
+        self.assertEqual((work / "nvidiactl-mounted").exists(), mounted_alias and restored)
+        self.assertEqual((work / "run/nvdriver-devnodes.was-bound").exists(), mounted_alias and not restored)
+        aliases = work / "alias-events"
+        self.assertEqual(aliases.read_text().splitlines() if aliases.exists() else [],
+                         (["unmount", "bind"] if restored else ["unmount"]) if mounted_alias else [])
         if restored:
             self.assertEqual(core_note.read_bytes(), previous)
             self.assertIn("previous nvidia_rs core restored", proc.stderr)
@@ -535,7 +580,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
             if case == "legacy kernel":
                 self.assertEqual(loads.read_text().splitlines(), [
-                    f"modprobe --ignore-install nvidia_rs uvm_sysfs_compat=1 uvm_sysfs_compat=0 {options}",
+                    f"modprobe --ignore-install nvidia_rs uvm_sysfs_compat=0 {options}",
                 ])
                 return
             lines = loads.read_text().splitlines()
@@ -617,23 +662,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIn("does not expose the loaded nvidia_rs build ID", result.stderr)
         self.assertNotIn("build ID differs", result.stderr)
 
-    def test_saved_target_requires_an_explicit_immediate_target(self):
+    def test_saved_module_options_are_applied_to_the_immediate_load(self):
+        saved = 'options nvidia-rs pci_target=0000:01:00.0 unpriv-profiling=0 ga10x_gsp=0 dyndbg="+p fixture"\n'
         for configure in ("0", "1"):
             with self.subTest(configure=configure):
-                result = self.exercise(PACKS, saved_options="options nvidia-rs pci_target=0000:01:00.0\n",
-                                       refuse_policy=True, CONFIGURE_MODPROBE=configure,
-                                       MODPROBE_ARGS="runtime_engines=1 unpriv_profiling=0")
-                self.assertIn("saved nvidia_rs pci_target", result.stderr)
+                _, _, args, _ = self.exercise(PACKS, saved_options=saved, CONFIGURE_MODPROBE=configure)
+                self.assertEqual(args, [
+                    "pci_target=0000:01:00.0", "unpriv-profiling=0", "ga10x_gsp=0",
+                    'dyndbg="+p fixture"', "runtime_engines=1",
+                ])
 
-    def test_saved_profiling_requires_an_explicit_immediate_value(self):
-        for configure in ("0", "1"):
-            with self.subTest(configure=configure):
-                result = self.exercise(
-                    PACKS, saved_options="install nvidia-rs /bin/false\noptions nvidia-rs unpriv-profiling=0\n",
-                    refuse_policy=True, CONFIGURE_MODPROBE=configure, ALLOW_MODPROBE_INSTALL_BYPASS="1",
-                    MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0",
-                )
-                self.assertIn("saved nvidia_rs unpriv_profiling", result.stderr)
+    def test_unreproducible_saved_options_stop_before_teardown(self):
+        result = self.exercise(
+            PACKS, saved_options='options nvidia_rs dyndbg="unterminated\n', refuse_policy=True,
+            working_core=True, retention_refs=1, persistenced=True,
+        )
+        self.assertIn("cannot reproduce saved nvidia_rs options", result.stderr)
+        self.assertIn("MODPROBE_ARGS", result.stderr)
 
     def test_site_install_rule_requires_explicit_bypass(self):
         for configure in ("0", "1"):
@@ -660,7 +705,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config, saved_options=site,
             ALLOW_MODPROBE_INSTALL_BYPASS="1",
         )
-        self.assertEqual(args, ["runtime_engines=1"])
+        self.assertEqual(args, ["runtime_engines=1", "uvm_sysfs_compat=1"])
         self.assertIsNotNone(config)
 
     def test_explicit_site_install_rule_bypass_leaves_configuration_untouched(self):
@@ -674,8 +719,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         cases = (
             ("0", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
             ("1", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
-            ("0", "options nvidia_rs unpriv_profiling=0", "saved nvidia_rs unpriv_profiling"),
-            ("1", "options nvidia_rs pci_target=0000:01:00.0", "saved nvidia_rs pci_target"),
+            ("0", 'options nvidia_rs dyndbg="unterminated', "cannot reproduce saved nvidia_rs options"),
+            ("1", 'options nvidia_rs dyndbg="unterminated', "cannot reproduce saved nvidia_rs options"),
         )
         for configure, policy, message in cases:
             with self.subTest(configure=configure, policy=policy):
@@ -686,14 +731,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertIn(message, result.stderr)
 
     def test_explicit_immediate_target_is_passed_to_insmod(self):
-        _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs pci_target=0000:01:00.0\n",
+        _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs pci-target=0000:02:00.0\n",
                                       MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0")
         self.assertEqual(args, ["runtime_engines=1", "pci_target=0000:01:00.0"])
 
     def test_explicit_immediate_profiling_is_passed_to_insmod(self):
         _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs unpriv_profiling=0\n",
-                                      MODPROBE_ARGS="runtime_engines=1 unpriv-profiling=0")
-        self.assertEqual(args, ["runtime_engines=1", "unpriv-profiling=0"])
+                                      MODPROBE_ARGS="runtime_engines=1 unpriv-profiling=1")
+        self.assertEqual(args, ["runtime_engines=1", "unpriv-profiling=1"])
 
     def test_persistenced_stays_active_until_deferred_activation_is_retried(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, persistenced=True, retry=True,
@@ -713,7 +758,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         for persistenced in (True, False):
             with self.subTest(persistenced=persistenced):
                 self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
-                              previous_core="matching", persistenced=persistenced)
+                              previous_core="matching", persistenced=persistenced, mounted_alias=persistenced)
 
     def test_refused_activation_fails_when_the_saved_core_is_missing(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
@@ -723,13 +768,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         for persistenced in (True, False):
             with self.subTest(persistenced=persistenced):
                 self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
-                              previous_core="matching", persistenced=persistenced, interrupted="matching")
+                              previous_core="matching", persistenced=persistenced, interrupted="matching",
+                              mounted_alias=persistenced)
 
     def test_interrupted_teardown_fails_without_a_matching_saved_core(self):
         for interrupted in ("missing", "mismatched"):
             with self.subTest(interrupted=interrupted):
                 self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
                               previous_core="matching", persistenced=True, interrupted=interrupted)
+
+    def test_failed_activation_copy_only_restores_a_compatible_core(self):
+        for retention_build in ("matching", "mismatched"):
+            with self.subTest(retention_build=retention_build):
+                self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
+                              previous_core="matching", activation_copy_failure=retention_build)
+
+    def test_matching_pinned_retention_without_snapshot_loads_the_pair(self):
+        self.exercise(PACKS, retention_refs=2, matching_retention=True)
 
     def test_activation_restricts_permissions_on_an_existing_lock(self):
         self.exercise(PACKS, lock_mode=0o644)
@@ -809,7 +864,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ("without modprobe configuration", "1", "0", {}, []),
             ("keep stock loaded", "1", "1", {"UNLOAD_STOCK": "0"}, []),
             ("explicit override", "1", "1", {"MODPROBE_ARGS": "runtime_engines=1 uvm_sysfs_compat=0"},
-             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"]),
+             ["uvm_sysfs_compat=0"]),
         )
         for name, bind_nodes, configure_modprobe, settings, expected in cases:
             with self.subTest(name=name):

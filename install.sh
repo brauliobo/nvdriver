@@ -38,51 +38,63 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
   fi
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
-MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1"}
-# Only standalone installs reserve the stock UVM sysfs name. A supplied
-# uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
-if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
-  MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
-fi
-boot_args=()
-option_text=${MODPROBE_ARGS//$'\n'/ }
-option_pattern='^[[:space:]]*(([^[:space:]"]|"[^"]*")+)([[:space:]]|$)'
-declare -A explicit_options=()
-while [[ $option_text =~ $option_pattern ]]; do
-  option=${BASH_REMATCH[1]}
-  option_text=${option_text:${#BASH_REMATCH[0]}}
-  arg=${option//\"/}
-  boot_args+=("$arg")
-  case "$arg" in
-    pci[_-]target=*|unpriv[_-]profiling=*)
-      name=${arg%%=*}
-      explicit_options[${name//-/_}]=1
-      ;;
-  esac
-done
-if [[ $option_text =~ [^[:space:]] ]]; then
-  echo "ABORT: invalid quoting in MODPROBE_ARGS." >&2
+parse_module_options() {
+  local option_text=${1//$'\n'/ } option value
+  local pattern='^[[:space:]]*(([^[:space:]"]|"[^"]*")+)([[:space:]]|$)'
+  parsed_options=()
+  while [[ $option_text =~ $pattern ]]; do
+    option=${BASH_REMATCH[1]}
+    option_text=${option_text:${#BASH_REMATCH[0]}}
+    if [[ $option = \"*\" ]]; then
+      option=${option:1:-1}
+    elif [[ $option = *=\"*\" ]]; then
+      value=${option#*=}
+      option="${option%%=*}=${value:1:-1}"
+    fi
+    [[ $option != *\"* && $option =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*(=|$) ]] || return 1
+    parsed_options+=("$option")
+  done
+  [[ ! $option_text =~ [^[:space:]] ]]
+}
+
+module_option_name() {
+  local name=${1%%=*}
+  printf '%s' "${name//-/_}"
+}
+
+if ! parse_module_options "${MODPROBE_ARGS:-}"; then
+  echo "ABORT: invalid module options in MODPROBE_ARGS." >&2
   exit 1
 fi
-required_options=()
-for name in pci_target unpriv_profiling; do
-  [[ ${explicit_options[$name]:-0} = 1 ]] || required_options+=("$name")
+requested_args=("${parsed_options[@]}")
+declare -A explicit_options=()
+for arg in "${requested_args[@]}"; do
+  explicit_options[$(module_option_name "$arg")]=1
 done
+
 check_saved_module_policy() {
-  local saved_policy directive module options name saved_option_pattern header managed_install=
+  local saved_policy directive module options name arg header managed_install= managed_compat=
+  local -A saved_names=()
+  boot_args=()
   if [[ $CONFIGURE_MODPROBE = 1 && -r $modprobe_conf ]]; then
     {
       if IFS= read -r header && [[ $header = "$managed_modprobe_header" ]]; then
         while read -r directive module options; do
           if [[ $directive = install && $module = nvidia_rs && $options = "$managed_install_start "* ]]; then
             managed_install=$options
+            managed_compat=${options#"$managed_install_start "}
+            managed_compat=${managed_compat%%' $CMDLINE_OPTS;' *}
+            if [[ $managed_compat = '$CMDLINE_OPTS;'* ]]; then managed_compat=; fi
             break
           fi
         done
       fi
     } < "$modprobe_conf"
   fi
-  saved_policy=$(sudo modprobe -c)
+  if ! saved_policy=$(sudo modprobe -c); then
+    echo "ABORT: cannot read saved nvidia_rs options. Supply them in MODPROBE_ARGS and make the modprobe configuration readable." >&2
+    return 1
+  fi
   while read -r directive module options; do
     if [[ $directive = install && nvidia_rs = $module ]]; then
       if [[ $module = nvidia_rs && $options = "$managed_install" ]]; then
@@ -94,14 +106,27 @@ check_saved_module_policy() {
       fi
     fi
     [[ $directive = options && $module = nvidia[_-]rs ]] || continue
-    for name in "${required_options[@]}"; do
-      saved_option_pattern="(^|[[:space:]])[\"']?${name/_/[-_]}="
-      if [[ $options =~ $saved_option_pattern ]]; then
-        echo "ABORT: saved nvidia_rs $name requires an explicit $name in MODPROBE_ARGS." >&2
-        exit 1
-      fi
+    if ! parse_module_options "$options"; then
+      echo "ABORT: cannot reproduce saved nvidia_rs options. Correct the saved options and supply them in MODPROBE_ARGS." >&2
+      return 1
+    fi
+    for arg in "${parsed_options[@]}"; do
+      name=$(module_option_name "$arg")
+      saved_names[$name]=1
+      [[ ${explicit_options[$name]:-0} = 1 ]] || boot_args+=("$arg")
     done
   done <<< "$saved_policy"
+  if [[ -z ${MODPROBE_ARGS:-} && ${saved_names[runtime_engines]:-0} = 0 ]]; then
+    boot_args+=(runtime_engines=1)
+  fi
+  if [[ $CONFIGURE_MODPROBE = 1 && ${explicit_options[uvm_sysfs_compat]:-0} = 0 && ${saved_names[uvm_sysfs_compat]:-0} = 0 ]]; then
+    if [[ $managed_compat = uvm_sysfs_compat=* ]]; then
+      boot_args+=("$managed_compat")
+    elif [[ $BIND_DEV_NODES = 1 && $UNLOAD_STOCK = 1 ]]; then
+      boot_args+=(uvm_sysfs_compat=1)
+    fi
+  fi
+  boot_args+=("${requested_args[@]}")
 }
 check_saved_module_policy
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
@@ -259,7 +284,7 @@ unload_driver() {
   fi
   for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
     if mountpoint -q "$f" 2>/dev/null; then
-      dev_nodes_were_bound=1
+      sudo touch "$dev_nodes_pending"
       sudo umount "$f" 2>/dev/null || true
     fi
   done
@@ -306,24 +331,40 @@ restart_persistenced() {
   fi
 }
 
+bind_dev_nodes() {
+  sudo bash tools/bind_dev_nodes.sh --bind || return
+  if [ -f "$dev_nodes_pending" ]; then
+    sudo rm "$dev_nodes_pending"
+  fi
+}
+
 restore_previous_core() {
-  sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir"
-  if [ "$dev_nodes_were_bound" = 1 ]; then
-    sudo bash tools/bind_dev_nodes.sh --bind || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
+  sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" || return
+  if [ -f "$dev_nodes_pending" ]; then
+    bind_dev_nodes || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
   fi
   if [ -f "$persistenced_pending" ]; then
     restart_persistenced
   fi
 }
 
+rollback_activation() {
+  local status=$1
+  if [ "$had_running_core" = 1 ] && [ ! -d /sys/module/nvidia_rs ] &&
+    sudo cmp -s "$restore_dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id; then
+    restore_previous_core || exit "$status"
+  fi
+  exit "$status"
+}
+
 acquire_sudo_dma_retention_lock
 check_saved_module_policy
 persistenced_pending=/run/nvdriver-persistenced.was-active
+dev_nodes_pending=/run/nvdriver-devnodes.was-bound
 restore_dir=/run/nvdriver-core-rollback
-dev_nodes_were_bound=0
 if [ ! -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_dma_retention ]; then
   read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
-  if [ "$retention_refs" != 0 ]; then
+  if [ "$retention_refs" != 0 ] && sudo test -f "$restore_dir/core-build-id"; then
     restore_previous_core
     exit 1
   fi
@@ -409,9 +450,9 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
-stage_dma_retention_pair kernel-open "$INSTALL_DIR" sudo
-verify_dma_retention_pair "$INSTALL_DIR"
-sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$INSTALL_DIR/"
+stage_dma_retention_pair kernel-open "$INSTALL_DIR" sudo || rollback_activation "$?"
+verify_dma_retention_pair "$INSTALL_DIR" || rollback_activation "$?"
+sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$INSTALL_DIR/" || rollback_activation "$?"
 for ko in "${KO_FILES[@]:2}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
 done
@@ -553,18 +594,7 @@ if [ "$preflight_status" = 2 ]; then
 fi
 
 echo "== reload =="
-activation_status=0
-sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || activation_status=$?
-case "$activation_status" in
-  0) ;;
-  2)
-    if [ "$had_running_core" = 1 ]; then
-      restore_previous_core
-    fi
-    exit 1
-    ;;
-  *) exit "$activation_status" ;;
-esac
+sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || rollback_activation "$?"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -577,14 +607,14 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_uvm_bridge || true
   sudo modprobe nvidia_rs_modeset_bridge || true
 fi
-if [ "$BIND_DEV_NODES" = "1" ]; then
+if [ "$BIND_DEV_NODES" = "1" ] || [ -f "$dev_nodes_pending" ]; then
   if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
     # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
     # the verify step after the host configuration above has already been written.
     echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
     echo "      On a host that keeps stock nvidia for another GPU, run ./uninstall.sh (or remove /etc/modprobe.d/nvdriver.conf and disable nvdriver-devnodes.service) before rerunning with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
   else
-    sudo bash tools/bind_dev_nodes.sh --bind
+    bind_dev_nodes
   fi
 fi
 
