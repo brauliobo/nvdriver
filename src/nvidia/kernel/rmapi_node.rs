@@ -266,7 +266,7 @@ fn ga10x_facts_with(
     }
 }
 
-#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn ga10x_facts_are_published_inside_the_pci_guard() {
     use nv_rs_core::rmapi::client::SystemView;
@@ -277,10 +277,11 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
         fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
     }
 
+    let _engine_guard = lock_test_engine_pool();
     let _fixture_guard = crate::gsp_bringup::test_quarantine_lock();
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-    let mut storage = unsafe { crate::ga10x_gsp::Heap::<Node>::zeroed() }.unwrap();
-    let node = ptr::from_mut(storage.get());
+    let storage = test_rmapi_node();
+    let node = storage.node;
     let gpu_id = 1;
     let base = 0x1000;
     let last = 0x1fff;
@@ -294,7 +295,6 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
         (facts.video.map(|range| (range.base, range.last)), facts.uuid, facts.mobile, attached_mobile)
     };
     unsafe {
-        assert_eq!(nv_rs_rmapi_init(node), 0);
         assert_eq!(nv_rs_rmapi_gpu_add(node, &gpu), 0);
         assert_eq!((*node).gpus.open(0), Ok(()));
     }
@@ -354,7 +354,6 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
         Ok(false)
     );
     assert_eq!(read_facts(), (Some((base, last)), uuid, true, true));
-    unsafe { RMAPI_NODE_PTR = ptr::null_mut() };
 }
 
 /// The GPU's RUSD buffer, linked to the GSP-RM just booted (`gsp_route::rusd_link`). The caller holds the RM API

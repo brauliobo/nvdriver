@@ -8703,15 +8703,17 @@ fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
             Err(status::NOT_SUPPORTED)
         );
     }
-    check_semsurf_busy_retry(false);
+    for error in [status::BUSY_RETRY, status::NO_MEMORY, status::INVALID_STATE] {
+        check_semsurf_access_failure(false, error);
+    }
 }
 
 #[test]
 fn semsurf_threshold_lowering_retries_after_dma_unmap() {
-    check_semsurf_busy_retry(true);
+    check_semsurf_access_failure(true, crate::rmapi::status::BUSY_RETRY);
 }
 
-fn check_semsurf_busy_retry(monitored: bool) {
+fn check_semsurf_access_failure(monitored: bool, error: nv_rs_abi::NvStatus) {
     use crate::rmapi::channel::NoEngine;
     use crate::rmapi::gpu::FiredSemWaiter;
     use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
@@ -8721,7 +8723,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     struct BusyOs {
         next_tok: u64,
         buf: [u8; 4096],
-        busy_read: bool,
+        read_error: Option<NvStatus>,
         busy_write: bool,
     }
     impl OsMemory for BusyOs {
@@ -8790,8 +8792,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
             _: OsToken,
             offset: u64,
         ) -> Result<u64, NvStatus> {
-            if self.busy_read {
-                return Err(status::BUSY_RETRY);
+            if let Some(error) = self.read_error {
+                return Err(error);
             }
             if (offset & 7) != 0 {
                 return Err(status::INVALID_ARGUMENT);
@@ -8808,8 +8810,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
             _: OsToken,
             offset: u64,
         ) -> Result<u32, NvStatus> {
-            if self.busy_read {
-                return Err(status::BUSY_RETRY);
+            if let Some(error) = self.read_error {
+                return Err(error);
             }
             if (offset & 3) != 0 {
                 return Err(status::INVALID_ARGUMENT);
@@ -8844,7 +8846,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     let mut os = BusyOs {
         next_tok: 0,
         buf: [0u8; 4096],
-        busy_read: false,
+        read_error: None,
         busy_write: false,
     };
     let mut engine = NoEngine;
@@ -8989,16 +8991,14 @@ fn check_semsurf_busy_retry(monitored: bool) {
         return;
     }
 
-    // Busy read on 32-bit `maxSubmitted` preserves `BUSY_RETRY` in `write_semsurf_value`,
-    // `read_semsurf_value`, and RM control `0x00da_0004` (not flattened to `INVALID_STATE`).
-    os.busy_read = true;
+    os.read_error = Some(error);
     assert_eq!(
         node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
-        Err(status::BUSY_RETRY)
+        Err(error)
     );
     assert_eq!(
         node.classes.read_semsurf_value(&rec, 0, &mut os),
-        Err(status::BUSY_RETRY)
+        Err(error)
     );
     ctop[8..12].copy_from_slice(&0x00da_0004u32.to_le_bytes());
     ctop[24..28].copy_from_slice(&16u32.to_le_bytes());
@@ -9015,18 +9015,20 @@ fn check_semsurf_busy_retry(monitored: bool) {
     );
     assert_eq!(
         u32::from_le_bytes(ctop[28..32].try_into().unwrap()),
-        status::BUSY_RETRY.0
+        error.0
     );
-    // Polling waiters during `BUSY_RETRY` keeps the waiter pending without dropping it.
     let mut fired = [FiredSemWaiter::default(); 4];
     assert_eq!(
         node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
         0
     );
-    assert!(node.classes.has_semsurf_waiters());
+    assert_eq!(node.classes.has_semsurf_waiters(), error != status::INVALID_STATE);
+    if error == status::INVALID_STATE {
+        return;
+    }
 
     // Busy write also preserves `BUSY_RETRY`.
-    os.busy_read = false;
+    os.read_error = None;
     os.busy_write = true;
     assert_eq!(
         node.classes.write_semsurf_value(&rec, 0, 5, &mut os),

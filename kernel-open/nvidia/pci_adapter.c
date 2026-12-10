@@ -21,6 +21,7 @@
 #include <linux/kref.h>
 #include <linux/atomic.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
 #include <linux/pm_runtime.h>
@@ -1875,7 +1876,7 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 }
 static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
                                     void (*before_write)(void *), void *ctx, bool boot,
-                                    const u64 *first_offset, u32 first_value)
+                                    u64 deadline_ns, const u64 *first_offset, u32 first_value)
 {
     int error = 0;
     unsigned long flags = 0;
@@ -1890,6 +1891,8 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
     else if (p->length < 4 || offset > p->length - 4 ||
              (first_offset && *first_offset > p->length - 4))
         error = -ERANGE;
+    else if (deadline_ns != U64_MAX && ktime_get_ns() > deadline_ns)
+        error = -ETIMEDOUT;
     else {
         if (before_write)
             before_write(ctx);
@@ -1903,22 +1906,22 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
     return error;
 }
 int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
-                                                   void (*before_write)(void *), void *ctx)
+                                                   void (*before_write)(void *), void *ctx, u64 deadline_ns)
 {
-    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false, NULL, 0);
+    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false, deadline_ns, NULL, 0);
 }
 int nv_rs_pci_write32_boot(struct nv_rs_pci *p, u64 offset, u32 value,
-                         void (*before_write)(void *), void *ctx)
+                         void (*before_write)(void *), void *ctx, u64 deadline_ns)
 {
-    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true, NULL, 0);
+    return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true, deadline_ns, NULL, 0);
 }
 int nv_rs_pci_write32_pair_boot(struct nv_rs_pci *p, u64 first, u32 first_value, u64 second, u32 second_value)
 {
-    return nv_rs_pci_write32_checked(p, second, second_value, NULL, NULL, true, &first, first_value);
+    return nv_rs_pci_write32_checked(p, second, second_value, NULL, NULL, true, U64_MAX, &first, first_value);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL);
+    return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL, U64_MAX);
 }
 static int nv_rs_pci_call_if_live(struct nv_rs_pci *p, void (*fn)(void *),
                                   void *ctx, bool reject_aer)

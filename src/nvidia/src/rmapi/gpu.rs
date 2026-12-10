@@ -5197,6 +5197,13 @@ impl SemSurfWaiter {
     }
 }
 
+fn semsurf_access_error(st: NvStatus) -> NvStatus {
+    match st {
+        status::BUSY_RETRY | status::NO_MEMORY => st,
+        _ => status::INVALID_STATE,
+    }
+}
+
 fn is_permanent_semsurf_waiter_error(st: NvStatus) -> bool {
     st == status::INVALID_STATE
         || st == status::NOT_SUPPORTED
@@ -5683,8 +5690,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Reads slot `index` of `rec` using the exact 580.178.04 `_semsurfGetValue` (`0x269700`)
     /// algorithm: 64-bit load in 64-bit mode (`is_64bit || no maxSubmitted`), or 32-bit semaphore
     /// combined with 64-bit `maxSubmitted` at `+0x18` in 32-bit mode. Preserves `BUSY_RETRY` on
-    /// transient pending-DMA-unmap refusal and maps invalid backing/other read failures to
-    /// `INVALID_STATE`.
+    /// transient pending-DMA-unmap refusal and `NO_MEMORY` when the backing cannot be mapped.
     #[inline(never)]
     pub fn read_semsurf_value(
         &self,
@@ -5702,13 +5708,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         os: &mut dyn OsMemory,
     ) -> Result<u64, NvStatus> {
-        let map_read_err = |st: NvStatus| {
-            if st == status::BUSY_RETRY {
-                status::BUSY_RETRY
-            } else {
-                status::INVALID_STATE
-            }
-        };
         let off = index
             .checked_mul(SEMSURF_STRIDE)
             .ok_or(status::INVALID_STATE)?;
@@ -5728,11 +5727,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
             return os
                 .kernel_read_u64_status(sem_mem.gpu, sem_pages, off)
-                .map_err(map_read_err);
+                .map_err(semsurf_access_error);
         }
         let sem32 = u64::from(
             os.kernel_read_u32_status(sem_mem.gpu, sem_pages, off)
-                .map_err(map_read_err)?,
+                .map_err(semsurf_access_error)?,
         );
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
@@ -5751,7 +5750,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let mut max_sub = os
             .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
-            .map_err(map_read_err)?;
+            .map_err(semsurf_access_error)?;
         if (max_sub & 0xffff_ffff) < sem32 {
             max_sub = max_sub.wrapping_sub(0x1_0000_0000);
         }
@@ -5761,8 +5760,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Writes `val` to slot `index` of `rec` using the exact 580.178.04 `_semsurfSetValue`
     /// (`0x2697e0`) algorithm: 64-bit store in 64-bit mode, or updating `maxSubmitted` at `+0x18`
     /// (`if val > max_sub`) before writing the 32-bit payload at `+0x00` in 32-bit mode.
-    /// Preserves `BUSY_RETRY` on transient pending-DMA-unmap refusal and maps invalid backing or
-    /// permanent I/O errors to `INVALID_STATE`.
+    /// Preserves transient backing access errors and maps invalid backing to `INVALID_STATE`.
     #[inline(never)]
     pub fn write_semsurf_value(
         &self,
@@ -5782,13 +5780,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         val: u64,
         os: &mut dyn OsMemory,
     ) -> Result<(), NvStatus> {
-        let map_err = |st: NvStatus| {
-            if st == status::BUSY_RETRY {
-                status::BUSY_RETRY
-            } else {
-                status::INVALID_STATE
-            }
-        };
         let off = index
             .checked_mul(SEMSURF_STRIDE)
             .ok_or(status::INVALID_STATE)?;
@@ -5810,7 +5801,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return if st == status::OK {
                 Ok(())
             } else {
-                Err(map_err(st))
+                Err(semsurf_access_error(st))
             };
         }
         let (max_gpu, max_pages) = if rec.same_as_sem {
@@ -5830,7 +5821,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let max_sub = os
             .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
-            .map_err(map_err)?;
+            .map_err(semsurf_access_error)?;
         let updated_max = val > max_sub;
         if updated_max {
             let st = os.kernel_write(
@@ -5840,7 +5831,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 &val.to_le_bytes(),
             );
             if st != status::OK {
-                return Err(map_err(st));
+                return Err(semsurf_access_error(st));
             }
         }
         let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes());
@@ -5853,7 +5844,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     &max_sub.to_le_bytes(),
                 );
             }
-            return Err(map_err(st));
+            return Err(semsurf_access_error(st));
         }
         Ok(())
     }
@@ -5939,8 +5930,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
     /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
     /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
-    /// same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
-    /// subsequent retry pass.
+    /// same slot. Waiters with transient backing access errors remain pending.
     #[inline(never)]
     pub fn poll_semsurf_waiters(
         &mut self,

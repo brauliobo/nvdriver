@@ -1,4 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
 #define NV_RS_DMA_HOST_FIXTURE
+#include <time.h>
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
 #define nv_rs_pci_quiesce_dma fixture_pci_quiesce_dma_inner
@@ -205,11 +207,16 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
  fixture_register_value=value;return 0;
 }
 static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
-                                     void (*before_write)(void *), void *ctx, bool boot)
+                                     void (*before_write)(void *), void *ctx, bool boot, u64 deadline_ns)
 {
  if(!p || (offset & 3))return -EINVAL;
  if(p->removed)return -ENODEV;
  if(nv_rs_pci_is_suspend_dma_revoked(p) || (boot && nv_rs_pci_is_aer_recovering(p)))return -EIO;
+ if (deadline_ns != UINT64_MAX) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();
+  if ((u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec > deadline_ns) return -ETIMEDOUT;
+ }
  if (before_write) {
   if (offset != 0x50) return -EINVAL;
   before_write(ctx);
@@ -217,18 +224,18 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
  return nv_rs_pci_write32(p,offset,value);
 }
 int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
-                                                  void (*before_write)(void *), void *ctx)
+                                                  void (*before_write)(void *), void *ctx, u64 deadline_ns)
 {
- return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false);
+ return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false, deadline_ns);
 }
 int nv_rs_pci_write32_boot(struct nv_rs_pci *p, u64 offset, u32 value,
-                         void (*before_write)(void *), void *ctx)
+                         void (*before_write)(void *), void *ctx, u64 deadline_ns)
 {
- return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true);
+ return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true, deadline_ns);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
 {
- return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL);
+ return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL, UINT64_MAX);
 }
 
 /* Device producer model targets the last actual coherent allocation. The test

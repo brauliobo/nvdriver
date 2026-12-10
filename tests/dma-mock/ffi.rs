@@ -25,13 +25,14 @@ fn boot_write_checks_removal_and_alignment_before_aer() {
             value: u32,
             before_write: Option<extern "C" fn(*mut c_void)>,
             ctx: *mut c_void,
+            deadline_ns: u64,
         ) -> i32;
     }
 
     let _guard = OS_MOCK_LOCK.lock().unwrap();
     let pci = unsafe { fixture_pci_create() };
     let write = |pci, offset| unsafe {
-        nv_rs_pci_write32_boot(pci, offset, 1, None, core::ptr::null_mut())
+        nv_rs_pci_write32_boot(pci, offset, 1, None, core::ptr::null_mut(), u64::MAX)
     };
     assert_eq!(write(core::ptr::null_mut(), 0x50), -22);
     assert_eq!(write(pci, 0x50), 0);

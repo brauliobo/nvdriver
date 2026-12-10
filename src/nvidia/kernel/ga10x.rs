@@ -2387,32 +2387,44 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
-        self.teardown_with_events(None)
+        let allow_dma = self.prepare_dma_teardown();
+        self.teardown_with_events(None, allow_dma)
     }
 
     #[inline(never)]
     fn teardown_without_dma(&mut self, events_closed: bool) -> (bool, u32) {
-        self.teardown_with_events(Some(events_closed))
+        self.rusd_linked = false;
+        self.teardown_with_events(Some(events_closed), false)
+    }
+
+    fn teardown_dma_live(&self) -> bool {
+        !unsafe { nv_rs_pci_is_aer_recovering(self.pci) }
+            && unsafe { self.gsp.as_ref() }.is_none_or(Ga10xGsp::teardown_dma_live)
+    }
+
+    fn prepare_dma_teardown(&mut self) -> bool {
+        if let Some(gsp) = unsafe { self.gsp.as_mut() } {
+            gsp.begin_teardown();
+        }
+        // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM releases
+        // the RM API node's buffer before the GPU goes away.
+        if self.rusd_linked && self.teardown_dma_live() {
+            let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
+            let _ = self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
+        }
+        self.rusd_linked = false;
+        self.teardown_dma_live()
     }
 
     #[inline(never)]
-    fn teardown_with_events(&mut self, events_closed: Option<bool>) -> (bool, u32) {
-        let allow_dma = events_closed.is_none();
-        // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
-        // only logged); the buffer itself is the RM API node's, released when the GPU goes
-        if self.rusd_linked {
-            if allow_dma {
-                let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
-                let _ = self.internal_control(
-                    nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(),
-                    &mut p,
-                );
-            }
-            self.rusd_linked = false;
-        }
-        let events_closed = events_closed.unwrap_or_else(|| crate::ga10x_events::stop(self, true));
+    fn teardown_with_events(&mut self, events_closed: Option<bool>, mut allow_dma: bool) -> (bool, u32) {
+        allow_dma &= self.teardown_dma_live();
+        let events_closed = events_closed.unwrap_or_else(|| crate::ga10x_events::stop(self, allow_dma));
         if allow_dma {
             crate::ga10x_objects::release_all(self);
+        }
+        allow_dma &= self.teardown_dma_live();
+        if allow_dma {
             for i in [3usize, 4, 5, 6, 10, 11] {
                 let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
                 self.mem.free(pa, sz);
@@ -3108,16 +3120,18 @@ fn open_with(
         };
         let mut node_guard = Some(crate::gsp_bringup::NodeLockGuard::acquire());
         let end_res = end_with(gpu_id, Some(generation), false, restore_fn, |slot, restore| {
-            let Some(gpu) = claim_active_for_teardown(slot, gpu_id) else {
+            let Some(mut gpu) = claim_active_for_teardown(slot, gpu_id) else {
                 return Ga10xEndOutcome::Quarantined;
             };
-            if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+            if !gpu.get().prepare_dma_teardown() {
                 finish_active_teardown_without_dma(
                     slot, gpu_id, gpu, restore, stop_events_for_aer, node_guard.take().unwrap(),
                     || Some(crate::gsp_bringup::NodeLockGuard::acquire()),
                 )
             } else {
-                finish_active_teardown(slot, gpu_id, gpu, false, restore, Ga10xGpu::teardown)
+                finish_active_teardown(slot, gpu_id, gpu, false, restore, |gpu| {
+                    gpu.teardown_with_events(None, true)
+                })
             }
         });
         if node_guard.is_some() && end_res != Ga10xEndOutcome::NotOwned {

@@ -54,7 +54,11 @@ static bool fixture_pci_module_going;
 struct mutex {bool held;};
 #define DEFINE_MUTEX(name) struct mutex name = {false}
 static void mutex_init(struct mutex*m){m->held=false;}
-static void mutex_lock(struct mutex*m){assert(!m->held);m->held=true;}
+#define U64_MAX UINT64_MAX
+static u64 mock_now_ns;
+static unsigned int mock_lock_ticks;
+static u64 ktime_get_ns(void){return mock_now_ns;}
+static void mutex_lock(struct mutex*m){assert(!m->held);m->held=true;mock_now_ns+=mock_lock_ticks;}
 static void mutex_unlock(struct mutex*m){assert(m->held);m->held=false;}
 typedef struct { bool held; } raw_spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)

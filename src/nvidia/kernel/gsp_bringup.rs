@@ -3800,12 +3800,12 @@ pub(crate) fn pci_write32_unless_revoked(
     offset: u32,
     value: u32,
 ) -> Result<(), i32> {
-    pci_write32_checked(pci, offset, value, None, ptr::null_mut(), false)
+    pci_write32_checked(pci, offset, value, None, ptr::null_mut(), false, u64::MAX)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pci_write32_boot(pci: *mut c_void, offset: u32, value: u32) -> Result<(), i32> {
-    pci_write32_checked(pci, offset, value, None, ptr::null_mut(), true)
+    pci_write32_checked(pci, offset, value, None, ptr::null_mut(), true, u64::MAX)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3857,13 +3857,28 @@ pub(crate) fn pci_write32_after_unless_revoked<F: FnOnce()>(
     before_write: F,
     boot: bool,
 ) -> Result<(), i32> {
+    pci_write32_after_unless_revoked_until(pci, offset, value, before_write, boot, None)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_write32_after_unless_revoked_until<F: FnOnce()>(
+    pci: *mut c_void,
+    offset: u32,
+    value: u32,
+    before_write: F,
+    boot: bool,
+    deadline_ns: Option<u64>,
+) -> Result<(), i32> {
     unsafe extern "C" fn run<F: FnOnce()>(ctx: *mut c_void) {
         let before_write = unsafe { &mut *ctx.cast::<Option<F>>() };
         before_write.take().unwrap()();
     }
 
     let mut ctx = Some(before_write);
-    pci_write32_checked(pci, offset, value, Some(run::<F>), ptr::from_mut(&mut ctx).cast(), boot)
+    pci_write32_checked(
+        pci, offset, value, Some(run::<F>), ptr::from_mut(&mut ctx).cast(), boot,
+        deadline_ns.unwrap_or(u64::MAX),
+    )
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3874,6 +3889,7 @@ fn pci_write32_checked(
     before_write: Option<unsafe extern "C" fn(*mut c_void)>,
     ctx: *mut c_void,
     boot: bool,
+    deadline_ns: u64,
 ) -> Result<(), i32> {
     unsafe extern "C" {
         fn nv_rs_pci_write32_after_unless_suspend_revoked(
@@ -3882,6 +3898,7 @@ fn pci_write32_checked(
             value: u32,
             before_write: Option<unsafe extern "C" fn(*mut c_void)>,
             ctx: *mut c_void,
+            deadline_ns: u64,
         ) -> i32;
         fn nv_rs_pci_write32_boot(
             pci: *mut c_void,
@@ -3889,12 +3906,15 @@ fn pci_write32_checked(
             value: u32,
             before_write: Option<unsafe extern "C" fn(*mut c_void)>,
             ctx: *mut c_void,
+            deadline_ns: u64,
         ) -> i32;
     }
     #[cfg(test)]
-    run_test_write_hook(pci, offset, false);
-    #[cfg(test)]
     {
+        if pci.is_null() || offset & 3 != 0 {
+            return Err(-22);
+        }
+        run_test_write_hook(pci, offset, false);
         if crate::ga10x::pci_is_removed(pci) {
             return Err(-19);
         }
@@ -3906,6 +3926,9 @@ fn pci_write32_checked(
         if boot && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
         }
+        if deadline_ns != u64::MAX && crate::ga10x_gsp::now_ns() > deadline_ns {
+            return Err(-110);
+        }
         if test_pci_write(pci, offset, value, || {
             if let Some(run) = before_write {
                 unsafe { run(ctx) };
@@ -3916,7 +3939,7 @@ fn pci_write32_checked(
         }
     }
     let write = if boot { nv_rs_pci_write32_boot } else { nv_rs_pci_write32_after_unless_suspend_revoked };
-    match unsafe { write(pci, u64::from(offset), value, before_write, ctx) } {
+    match unsafe { write(pci, u64::from(offset), value, before_write, ctx, deadline_ns) } {
         0 => Ok(()),
         rc => Err(rc),
     }
@@ -7006,6 +7029,10 @@ mod tests {
         let pci = unsafe { fixture_pci_create() };
         let mut callbacks = 0;
         let writes = test_with_pci_register_writes(pci, [], None, || {
+            test_with_pci_before_write_hook(pci, 0x51, 0, || panic!("unaligned write reached hook"), || {
+                assert_eq!(pci_write32_after_unless_revoked(pci, 0x51, 1, || callbacks += 1, true), Err(-22));
+            });
+            assert_eq!(pci_write32_after_unless_revoked(ptr::null_mut(), 0x50, 1, || callbacks += 1, true), Err(-22));
             assert_eq!(pci_write32_after_unless_revoked(pci, 0x50, 1, || callbacks += 1, true), Ok(()));
             unsafe { fixture_pci_remove(pci) };
             for boot in [false, true] {
