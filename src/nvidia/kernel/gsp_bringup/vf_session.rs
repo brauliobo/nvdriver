@@ -135,7 +135,14 @@ struct VfChannel {
     userd_gpa: u64,
     owned_method: u64,
     owned_method_bytes: u64,
+    pdb_scan_on_submit: bool,
     phase: VfChannelPhase,
+}
+
+impl VfChannel {
+    fn take_pdb_scan_on_submit(&mut self) -> bool {
+        core::mem::take(&mut self.pdb_scan_on_submit)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -254,20 +261,20 @@ impl VfSession {
         if ch.phase == VfChannelPhase::Ambiguous { Err(st) } else { Ok(()) }
     }
 
-    fn channel_for_token(&self, gfid: u32, token: u32) -> Option<VfChannel> {
+    fn channel_for_token(&self, gfid: u32, token: u32) -> Option<usize> {
         self.slot(gfid)?;
         let chid = token & 0xfff;
         let runlist = (token >> 16) & 0x7f;
-        let same_vf_chid =
-            |ch: &&VfChannel| ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid;
-        let mut matching = self.channels.iter().filter(same_vf_chid);
+        let mut matching = self.channels.iter().enumerate().filter(|(_, ch)| {
+            ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid
+        });
         let first = matching.next()?;
-        let ch = if first.runlist == runlist {
+        let (i, ch) = if first.1.runlist == runlist {
             first
         } else {
-            matching.find(|ch| ch.runlist == runlist).unwrap_or(first)
+            matching.find(|(_, ch)| ch.runlist == runlist).unwrap_or(first)
         };
-        (ch.phase == VfChannelPhase::Allocated).then_some(*ch)
+        (ch.phase == VfChannelPhase::Allocated).then_some(i)
     }
 }
 
@@ -1222,6 +1229,7 @@ fn alloc_vf_channel(
         userd_gpa: 0,
         owned_method: 0,
         owned_method_bytes: 0,
+        pdb_scan_on_submit: true,
         phase: VfChannelPhase::Allocated,
     };
     let layout = ga10x_objects::channel_layout(gpu);
@@ -1491,8 +1499,12 @@ fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
 pub(crate) fn prepare_vf_doorbell(gpu_id: u32, gfid: u32, guest_token: u32) -> Option<u32> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id)?;
-    let ch = gpu.vf.channel_for_token(gfid, guest_token)?;
-    patch_vf_channel_hw_gfid(gpu, ch)
+    let i = gpu.vf.channel_for_token(gfid, guest_token)?;
+    let ch = gpu.vf.channels[i];
+    if gpu.vf.channels[i].take_pdb_scan_on_submit() {
+        patch_vf_channel_pdb_gpa(gpu, ch);
+    }
+    (complete_vf_pdb_flush(gpu, ch.gfid).is_ok() && patch_vf_runlist_gfids(gpu, ch.runlist).is_ok())
         .then(|| (ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))
 }
 
@@ -1506,9 +1518,10 @@ pub(crate) fn post_vf_doorbell_diag(
 ) {
     let _lock = NodeLockGuard::acquire();
     let Some(gpu) = pf(gpu_id) else { return };
-    let Some(ch) = gpu.vf.channel_for_token(gfid, guest_token) else {
+    let Some(i) = gpu.vf.channel_for_token(gfid, guest_token) else {
         return;
     };
+    let ch = gpu.vf.channels[i];
     if gpu.vf.stall_logs >= 8 {
         return;
     }
@@ -2315,6 +2328,15 @@ mod tests {
         };
         assert!(vf.channel_for_token(1, 0).is_some());
         assert!(vf.channel_for_token(1, 1 << 16).is_none());
+    }
+
+    #[test]
+    fn channel_scans_pdbs_once_at_first_submission() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        let ch = &mut vf.channels[0];
+        ch.pdb_scan_on_submit = true;
+        assert!(ch.take_pdb_scan_on_submit());
+        assert!(!ch.take_pdb_scan_on_submit());
     }
 
     #[test]
