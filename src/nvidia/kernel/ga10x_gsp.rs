@@ -21,7 +21,7 @@ use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
 use crate::ga10x::{boot_dma_invalidated_for_pci as boot_dma_invalidated_for, pci_is_removed};
-use crate::pci::{BootBusMaster, ESTALE};
+use crate::pci::{BootBusMaster, ESTALE, nv_rs_pci_is_aer_recovering};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
@@ -34,7 +34,6 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, generation: u64) -> i32;
-    fn nv_rs_pci_is_aer_recovering(pci: *mut c_void) -> bool;
     fn nv_rs_pci_lock_aer_dma(pci: *mut c_void) -> bool;
     fn nv_rs_pci_unlock_aer_dma(pci: *mut c_void);
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;

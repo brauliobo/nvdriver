@@ -1790,8 +1790,12 @@ static int nv_rs_pci_call_if_live(struct nv_rs_pci *p, void (*fn)(void *),
         error = -ENODEV;
     else if (p->suspend_dma_revoked || (reject_aer && nv_rs_pci_is_aer_recovering(p)))
         error = -EIO;
-    else if (fn)
-        fn(ctx);
+    else if (fn) {
+        if (reject_aer && nv_rs_pci_is_aer_recovering(p))
+            error = -EIO;
+        else
+            fn(ctx);
+    }
     mutex_unlock(&p->access);
     return error;
 }

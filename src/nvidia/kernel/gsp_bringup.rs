@@ -110,8 +110,6 @@ pub fn gsp_abi() -> GspAbiVersion {
 }
 
 unsafe extern "C" {
-    #[cfg(all(test, not(nv_rs_edu_guest)))]
-    fn nv_rs_pci_is_aer_recovering(pci: *mut c_void) -> bool;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
@@ -3609,7 +3607,7 @@ fn pci_write32_checked(
         if test_pci_is_removed(pci) {
             return Err(-19);
         }
-        if boot && unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+        if boot && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
         }
         if before_write.is_some() {

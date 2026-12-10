@@ -46,6 +46,8 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, expected_gen: u64) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn nv_rs_pci_is_aer_recovering(pci: *mut c_void) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn nv_rs_pci_call_while_operational(
         pci: *mut c_void,
         callback: Option<unsafe extern "C" fn(*mut c_void)>,
