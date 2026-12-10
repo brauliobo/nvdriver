@@ -1,16 +1,40 @@
 #!/bin/sh
 
 running_module_matches_build() (
-    note=$(mktemp) || return 2
-    trap 'rm -f "$note"' EXIT
-    objcopy --only-section=.note.gnu.build-id -O binary "$2" "$note" || return 2
-    [ -s "$note" ] || return 2
-    cmp -s "$note" "/sys/module/$1/notes/.note.gnu.build-id"
+    work=$(mktemp -d) || return 2
+    trap 'rm -rf "$work"' EXIT
+    module=$2
+    case "$module" in
+        *.ko.gz)  compressor=gzip ;;
+        *.ko.xz)  compressor=xz ;;
+        *.ko.zst) compressor=zstd ;;
+        *)        compressor= ;;
+    esac
+    if [ -n "$compressor" ]; then
+        "$compressor" -dc -- "$module" > "$work/module.ko" || return 2
+        module=$work/module.ko
+    fi
+    objcopy --only-section=.note.gnu.build-id -O binary "$module" "$work/note" || return 2
+    [ -s "$work/note" ] || return 2
+    cmp -s "$work/note" "/sys/module/$1/notes/.note.gnu.build-id"
+)
+
+dma_retention_pair_member() (
+    dir=$1 name=$2
+    shift 2
+    module=$(find "$dir" "$@" -name weak-updates -prune -o \
+        \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) ||
+        return 1
+    if [ ! -f "$module" ]; then
+        echo "Expected one installed $name module in $dir." >&2
+        return 1
+    fi
+    printf '%s\n' "$module"
 )
 
 dma_retention_pair_hashes() (
     cd "$1" || exit 1
-    sha256sum nvidia_rs.ko nvidia_rs_dma_retention.ko
+    sha256sum "${2:-nvidia_rs.ko}" "${3:-nvidia_rs_dma_retention.ko}"
 )
 
 stage_dma_retention_pair() (
@@ -22,7 +46,7 @@ stage_dma_retention_pair() (
 )
 
 verify_dma_retention_pair() (
-    if hashes=$(dma_retention_pair_hashes "$1") &&
+    if hashes=$(dma_retention_pair_hashes "$@") &&
         [ "$hashes" = "$(cat "$1/dma-retention-pair.sha256")" ]; then
         return 0
     fi

@@ -1,0 +1,92 @@
+"""Exercise DKMS activation with private module trees and no kernel loads."""
+import gzip
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import test_install_pre_gsp_firmware as installer
+from test_uninstall_unbind_order import sandbox_works
+
+PAIR = ("nvidia_rs", "nvidia_rs_dma_retention")
+HELPERS = ("load_nvdriver_module.sh", "dma_retention_module.sh")
+
+
+@unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
+class DkmsActivation(unittest.TestCase):
+    def test_kernel_upgrade_and_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            install_tree = work / "modules"
+            fake_sys = work / "sys"
+            fake_sys.mkdir()
+            bin_dir = work / "bin"
+            bin_dir.mkdir()
+            insmod = bin_dir / "insmod"
+            insmod.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\n')
+            insmod.chmod(0o755)
+            sandbox_base = [
+                shutil.which("bwrap"), "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                "--bind", tmp, "/work", "--ro-bind", str(fake_sys), "/sys", "--tmpfs", "/tmp",
+                "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin",
+            ]
+
+            for kernel, directory, compress in (
+                ("previous-kernel", "updates/nvdriver", False),
+                ("next-kernel", "updates/dkms", True),
+            ):
+                installed = install_tree / kernel / directory
+                installed.mkdir(parents=True)
+                config = (
+                    'set -e\n'
+                    '. ./dkms.conf\n'
+                    'test -n "${POST_INSTALL:-}"\n'
+                    './$POST_INSTALL\n'
+                )
+                stage = install_tree / kernel / "updates/nvdriver"
+                record = installed / "dma-retention-pair.sha256"
+                for version in ("original", "replacement"):
+                    with self.subTest(kernel=kernel, version=version):
+                        files, note = [], None
+                        for module in PAIR:
+                            fixture, note = installer.InstallPreGspFirmware.module_with_build_id(
+                                work, f"{module}-{version}",
+                            )
+                            filename = module + (".ko.gz" if compress else ".ko")
+                            file = installed / filename
+                            content = fixture.read_bytes()
+                            file.write_bytes(gzip.compress(content) if compress else content)
+                            files.append(file)
+                        result = subprocess.run(
+                            ["bash", "-c", config], cwd=installer.ROOT,
+                            env={"PATH": "/usr/bin:/bin", "install_tree": str(install_tree), "kernelver": kernel},
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(record.read_text().splitlines(), [
+                            f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}" for file in files
+                        ])
+                        for helper in HELPERS:
+                            self.assertEqual(
+                                (installed / helper).read_bytes(), (installer.ROOT / "tools" / helper).read_bytes(),
+                            )
+                        entry = "/work/" + str((stage / HELPERS[0]).relative_to(work))
+                        expected_loads = ["/work/" + str(file.relative_to(work)) for file in reversed(files)]
+                        if version == "replacement":
+                            retention = fake_sys / "module" / PAIR[1] / "notes"
+                            retention.mkdir(parents=True)
+                            (retention / installer.BUILD_ID).write_bytes(note)
+                            expected_loads.pop(0)
+                        boot = subprocess.run(
+                            [*sandbox_base, "/bin/sh", entry, "--staged", "runtime_engines=1"],
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+                        expected_loads[-1] += " runtime_engines=1"
+                        self.assertEqual(boot.stdout.splitlines(), expected_loads)
+                        if version == "replacement":
+                            shutil.rmtree(fake_sys / "module")
