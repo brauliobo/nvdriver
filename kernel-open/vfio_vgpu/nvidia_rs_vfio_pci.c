@@ -342,7 +342,13 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 }
 
 #if IS_ENABLED(CONFIG_IOMMUFD)
-static const struct iommufd_access_ops nv_rs_vfio_access_ops;
+static void nv_rs_vfio_access_unmap(void *data, unsigned long iova, unsigned long length)
+{
+}
+
+static const struct iommufd_access_ops nv_rs_vfio_access_ops = {
+	.unmap = nv_rs_vfio_access_unmap,
+};
 
 static void nv_rs_vfio_destroy_access(struct nv_rs_vfio_vdev *nv_vdev)
 {
