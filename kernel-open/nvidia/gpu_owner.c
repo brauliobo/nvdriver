@@ -26,7 +26,7 @@
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
-extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id, bool stopping);
+extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -1199,7 +1199,6 @@ unsigned long nv_rs_gpu_registry_lock(void)
 void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
-static bool dma_retries_stopping;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(owner_wait);
@@ -1251,9 +1250,7 @@ static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
     if (owner->retiring_dma) {
-        bool stopping = READ_ONCE(dma_retries_stopping);
-
-        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci), stopping)) {
+        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
             schedule_retry(owner);
             return;
         }
@@ -1270,14 +1267,8 @@ int nv_rs_gpu_owner_queue_init(void)
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
-    /* External GPU leases pin this module, but the driver's base reference
-     * must not: idle bound devices still need to reach PCI remove at unload.
-     * PCI unregister has stopped new owners before this call. Retained base
-     * cleanup can still have a delayed timer during MODULE_STATE_GOING, so
-     * wait for owners before destroying the queue; destroy_workqueue alone
-     * cannot drain delayed work whose timer has not yet queued the work.
-     * The final destroy also joins a worker finishing after the zero wakeup. */
-    WRITE_ONCE(dma_retries_stopping, true);
+    /* DMA ownership pins the module until the PCI lease retires. Join owners
+     * finishing after their final put, including delayed Rust cleanup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
         destroy_workqueue(cleanup_queue);
@@ -1490,7 +1481,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
-    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci), false)) {
+    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
         owner->retiring_dma = true;
         schedule_retry(owner);
     } else {

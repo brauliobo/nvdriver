@@ -34,20 +34,14 @@ struct nv_rs_gpu_owner { void *pci; void *gpu; struct delayed_work retry; bool r
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = false; } while (0)
 #define msecs_to_jiffies(ms) (ms)
 #define atomic_read(x) (*(x))
-#define wait_event(q, condition) do { \
-    if (!(condition)) run_timer(); \
-    if (!(condition)) { complete_drain(); run_timer(); } \
-    assert(condition); \
-} while (0)
+#define wait_event(q, condition) assert(condition)
 
-static bool dma_retries_stopping, drained, timer_pending, nv_rs_uvm_lock;
+static bool drained, timer_pending, nv_rs_uvm_lock;
 static struct nv_rs_pci pci;
 static unsigned retries, released, callback_delay, pending_owners;
 static void *cleanup_queue = (void *)1;
 static struct nv_rs_gpu_owner owner;
 
-static void run_timer(void);
-static void complete_drain(void);
 static void destroy_workqueue(void *queue) { assert(queue && !timer_pending); }
 static unsigned nv_rs_pci_gpu_id(void *lease) { assert(lease == &pci); return 7; }
 static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
@@ -71,10 +65,9 @@ static void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 void nv_rs_uvm_retire_pci_dma(struct device *dev);
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *lease);
 
-static bool nv_rs_gpu_pm_retry_dma_leases(unsigned gpu, bool stopping)
+static bool nv_rs_gpu_pm_retry_dma_leases(unsigned gpu)
 {
     assert(gpu == 7);
-    assert(stopping == dma_retries_stopping);
     if (!drained)
         return false;
     nv_rs_rmapi_retire_pci_dma(&pci);
@@ -103,15 +96,6 @@ static void run_timer(void)
     retry_worker(&owner.retry.work);
 }
 
-static void complete_drain(void)
-{
-    assert(dma_retries_stopping && pending_owners == 1 && owner.retiring_dma);
-    assert(!drained && cleanup_queue && timer_pending);
-    assert(retries == 3 && released == 1);
-    assert(pci.dev.tree_backing && pci.dev.cpu_dma && pci.dev.rmapi_dma);
-    drained = true;
-}
-
 int main(void)
 {
     pci.dev = (struct device){ true, true, true };
@@ -119,18 +103,13 @@ int main(void)
     pending_owners = 1;
     retry_worker(&owner.retry.work);
     assert(retries == 1 && released == 0 && timer_pending);
+    run_timer();
+    assert(retries == 2 && released == 0 && timer_pending && owner.retiring_dma);
+    assert(pci.dev.tree_backing && pci.dev.cpu_dma && pci.dev.rmapi_dma);
     drained = true;
     run_timer();
-    assert(retries == 1 && released == 1 && !timer_pending);
-
-    drained = false;
-    pci.dev = (struct device){ true, true, true };
-    owner.retiring_dma = true;
-    pending_owners = 1;
-    retry_worker(&owner.retry.work);
-    assert(retries == 2 && released == 1 && timer_pending);
     nv_rs_gpu_owner_queue_destroy();
-    assert(!cleanup_queue && !timer_pending && pending_owners == 0 && released == 2);
+    assert(!cleanup_queue && !timer_pending && pending_owners == 0 && released == 1);
     assert(!pci.dev.tree_backing && !pci.dev.cpu_dma && !pci.dev.rmapi_dma);
 
     nv_rs_uvm_queue_backing_reclaim(false);
