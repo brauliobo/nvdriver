@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Configure one SR-IOV VF per profile and optionally run a VFIO guest per VF."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+RUNNER = Path(__file__).resolve().parent / "vm/run_vfio_guest.py"
+DRIVER = "nvidia_rs_vfio_pci"
+SETTINGS = ("vram_mb", "bar1_mb", "plugin_heap_mb")
+PCI_IDS = ("device_id", "sub_vendor_id", "sub_device_id")
+
+
+def parse_profiles(data: object) -> list[dict[str, int]]:
+    if not isinstance(data, list) or not data:
+        raise ValueError("profiles must be a nonempty JSON array")
+    for profile in data:
+        if not isinstance(profile, dict) or profile.keys() - {*SETTINGS, *PCI_IDS}:
+            raise ValueError(f"profile fields must be one of {', '.join((*SETTINGS, *PCI_IDS))}")
+        for key, value in profile.items():
+            minimum, maximum = (1, 0xfffe) if key in PCI_IDS else (0, 0xffffffff)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{key} must be an integer between {minimum} and {maximum}")
+        bar1 = profile.get("bar1_mb", 0)
+        if bar1 & (bar1 - 1):
+            raise ValueError("bar1_mb must be a power of two or zero")
+        if 0 < profile.get("plugin_heap_mb", 0) < 64:
+            raise ValueError("plugin_heap_mb must be at least 64 or zero")
+    return data
+
+
+def driver(device: Path) -> str | None:
+    link = device / "driver"
+    return link.resolve().name if link.is_symlink() else None
+
+
+def write_setting(path: Path, value: str | int) -> None:
+    path.write_text(f"{value}\n", encoding="ascii")
+
+
+def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[str]:
+    pf = pci / "devices" / pf_bdf
+    variant = pci / "drivers" / DRIVER
+    if driver(pf) != "nvidia_rs" or not variant.is_dir():
+        raise ValueError("bind the PF to nvidia_rs and load the VFIO mediator first")
+    numvfs = pf / "sriov_numvfs"
+    current = int(numvfs.read_text())
+    count = len(profiles)
+    if count > int((pf / "sriov_totalvfs").read_text()):
+        raise ValueError("the requested number of VFs exceeds sriov_totalvfs")
+    if current not in (0, count):
+        raise ValueError(f"the PF already has {current} enabled VFs")
+    if current == 0:
+        autoprobe = pf / "sriov_drivers_autoprobe"
+        original = int(autoprobe.read_text())
+        write_setting(autoprobe, 0)
+        try:
+            write_setting(numvfs, count)
+        finally:
+            write_setting(autoprobe, original)
+
+    vfs = [(pf / f"virtfn{i}").resolve(strict=True) for i in range(count)]
+    for vf in vfs:
+        if driver(vf) not in (None, DRIVER):
+            raise ValueError(f"VF {vf.name} is bound to {driver(vf)}")
+        group_devices = vf / "iommu_group" / "devices"
+        if {dev.name for dev in group_devices.iterdir()} != {vf.name}:
+            raise ValueError(f"VF {vf.name} needs its own IOMMU group")
+
+    for vf, profile in zip(vfs, profiles, strict=True):
+        if driver(vf) is None:
+            write_setting(vf / "driver_override", DRIVER)
+            write_setting(variant / "bind", vf.name)
+        for name in SETTINGS:
+            write_setting(vf / f"vgpu_{name}", profile.get(name, 0))
+    return [vf.name for vf in vfs]
+
+
+def guest_command(vf: str, profile: dict[str, int], driver_name: str, command: str) -> list[str]:
+    argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
+            "--driver", driver_name, "--cmd", command]
+    for name in PCI_IDS:
+        if name in profile:
+            argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
+    return argv
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
+    parser.add_argument("profiles", type=Path, help="JSON array, one profile per VF in virtfn order")
+    parser.add_argument("--driver", choices=("rust", "stock"), default="stock", help="Guest driver")
+    parser.add_argument("--cmd", help="Guest workload command. If omitted, configure the VFs only")
+    parser.add_argument("--logs", type=Path, default=Path("target/vgpu-profiles"), help="Guest log directory")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.pf):
+        parser.error("--pf must be a PCI BDF with its domain")
+    try:
+        profiles = parse_profiles(json.loads(args.profiles.read_text()))
+        vfs = configure(Path("/sys/bus/pci"), args.pf, profiles)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    print("\n".join(vfs), flush=True)
+    if args.cmd is None:
+        return 0
+    args.logs.mkdir(parents=True, exist_ok=True)
+    guests = []
+    for vf, profile in zip(vfs, profiles, strict=True):
+        with (args.logs / f"{vf}.log").open("w") as log:
+            guests.append(subprocess.Popen(guest_command(vf, profile, args.driver, args.cmd),
+                                           stdout=log, stderr=subprocess.STDOUT))
+    results = [guest.wait() for guest in guests]
+    return int(any(results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,7 +1,7 @@
 use super::{nv_rs_os_busy_us, GspPciHost, NodeLockGuard};
 use crate::{
     ga10x::{self, Ga10xGpu},
-    ga10x_gsp::{Regs, EIO, ENOMEM, ETIMEDOUT},
+    ga10x_gsp::{Regs, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ENOSPC, ETIMEDOUT},
     ga10x_mem::{self, Ga10xMem},
     ga10x_objects, rmapi_node,
 };
@@ -169,6 +169,31 @@ impl VfSession {
         Some(*slot)
     }
 
+    fn vram_span(&self, first: u64, end: u64, bytes: u64) -> Option<u64> {
+        let mut top = end;
+        loop {
+            let start = top.checked_sub(bytes).filter(|start| *start >= first)?;
+            let conflict = self
+                .slots
+                .iter()
+                .filter(|s| s.bytes != 0 && s.heap < top && s.base + s.bytes > start)
+                .map(|s| s.heap)
+                .max();
+            match conflict {
+                Some(next) => top = next,
+                None => return Some(start),
+            }
+        }
+    }
+
+    fn video_last(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .filter(|s| s.bytes != 0)
+            .map(|s| s.heap - 1)
+            .min()
+    }
+
     fn client(&self, gfid: u32, client: u32) -> Option<usize> {
         self.clients
             .iter()
@@ -196,7 +221,7 @@ impl VfSession {
         reply: Result<u32, (i32, bool)>,
         sys: &mut ga10x_objects::SysPool,
     ) -> Result<(), NvStatus> {
-        let st     = rm_status(reply.map_err(|(e, _)| e));
+        let st = rm_status(reply.map_err(|(e, _)| e));
         ch.pending = ga10x::is_ga10x_ambiguous_staged(reply);
         if st != NvStatus::OK && !ch.pending {
             if ch.owned_method != 0 {
@@ -205,7 +230,11 @@ impl VfSession {
             return Err(st);
         }
         self.channels[slot] = ch;
-        if ch.pending { Err(st) } else { Ok(()) }
+        if ch.pending {
+            Err(st)
+        } else {
+            Ok(())
+        }
     }
 
     fn channel_for_token(&self, gfid: u32, token: u32) -> Option<VfChannel> {
@@ -266,15 +295,20 @@ fn invalidate_pf(gpu: &Ga10xGpu) -> Result<(), i32> {
 }
 
 #[inline(never)]
-pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
+pub(crate) fn provision_vf_vmmu(
+    gpu_id: u32,
+    gfid: u32,
+    vram_bytes: u64,
+    plugin_heap_bytes: u64,
+) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
-    let Some(gpu) = pf(gpu_id) else { return false };
+    let gpu = pf(gpu_id).ok_or(ENODEV)?;
     if gfid == 0 || gfid as usize >= gpu.vf.slots.len() || vram_bytes == 0 {
-        return false;
+        return Err(EINVAL);
     }
     let slot = gpu.vf.slots[gfid as usize];
     if slot.bytes != 0 {
-        return false;
+        return Err(EBUSY);
     }
     let regs = gpu.mem.regs;
     let start = gfid_chid_start(gfid);
@@ -289,40 +323,39 @@ pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool
             start >= runlist_capacity(cfg)
         })
     {
-        return false;
+        return Err(ENOSPC);
     }
     let geometry = vmmu_geometry(gpu);
     let seg = geometry.segment_bytes();
-    let Some(bytes) = vram_bytes.div_ceil(seg).checked_mul(seg) else {
-        return false;
+    if !vram_bytes.is_multiple_of(seg) {
+        return Err(EINVAL);
+    }
+    let bytes = vram_bytes;
+    let heap_bytes = plugin_heap_bytes.max(PLUGIN_HEAP_BYTES).div_ceil(seg) * seg;
+    let span_bytes = bytes.checked_add(heap_bytes).ok_or(EINVAL)?;
+    let pf_last = if gpu.vf.pf_video_last == 0 {
+        gpu.mem.client_last
+    } else {
+        gpu.vf.pf_video_last
     };
-    let Some(base) = (gpu.mem.client_last + 1)
-        .checked_sub(bytes)
-        .map(|b| b & !(seg - 1))
-    else {
-        return false;
-    };
-    let Some(heap) = base.checked_sub(PLUGIN_HEAP_BYTES).map(|b| b & !(seg - 1)) else {
-        return false;
-    };
-    if heap < 0x1000_0000
-        || heap <= gpu.mem.info.heap_base + 0x20_0000
-        || geometry.validate_span(gfid, base, bytes).is_err()
-        || !unsafe { rmapi_node::vf_video_region_free(gpu_id, heap, gpu.mem.client_last) }
+    let end = ((pf_last + 1) & !(seg - 1)).min(geometry.framebuffer_bytes());
+    let first = (gpu.mem.info.heap_base + 0x20_0001).max(0x1000_0000);
+    let heap = gpu.vf.vram_span(first, end, span_bytes).ok_or(ENOSPC)?;
+    let base = heap + heap_bytes;
+    geometry
+        .validate_span(gfid, base, bytes)
+        .map_err(|_| EINVAL)?;
+    if heap <= gpu.mem.client_last
+        && !unsafe { rmapi_node::vf_video_region_free(gpu_id, heap, gpu.mem.client_last) }
     {
-        return false;
+        return Err(EBUSY);
     }
-    if gpu.mem.fill(base, 0, 0x2_0000).is_err()
-        || gpu.mem.fill(base + bytes - 0x4_0000, 0, 0x4_0000).is_err()
-        || gpu.mem.fill(heap, 0, 0x2_0000).is_err()
-        || gpu.mem.fb_flush().is_err()
-    {
-        return false;
+    gpu.mem.fill(heap, 0, span_bytes)?;
+    gpu.mem.fb_flush()?;
+    gpu.vf.pf_video_last = pf_last;
+    if heap <= gpu.mem.client_last {
+        publish_video_last(gpu, heap - 1);
     }
-    if gpu.vf.pf_video_last == 0 {
-        gpu.vf.pf_video_last = gpu.mem.client_last;
-    }
-    publish_video_last(gpu, heap - 1);
     gpu.vf.slots[gfid as usize] = VfVmmuSlot {
         base,
         bytes,
@@ -331,7 +364,7 @@ pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool
     };
     if geometry.program(&mut bar0(gpu), gfid, base, bytes).is_err() || invalidate_pf(gpu).is_err() {
         retire_vf_vmmu(gpu, gfid);
-        return false;
+        return Err(EIO);
     }
     for runlist in gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0) {
         program_runlist_gfid(regs, runlist, gfid);
@@ -345,7 +378,7 @@ pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool
         wr32(p, 4, 1);
         Ok(())
     });
-    true
+    Ok(())
 }
 
 #[inline(never)]
@@ -378,13 +411,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
         return false;
     }
     gpu.vf.slots[gfid as usize] = VfVmmuSlot::empty(slot.geometry);
-    let vf_limit = gpu
-        .vf
-        .slots
-        .iter()
-        .filter(|s| s.bytes != 0)
-        .map(|s| s.heap - 1)
-        .min();
+    let vf_limit = gpu.vf.video_last();
     let regs = gpu.mem.regs;
     for r in gpu.vf.runlists.iter_mut().filter(|r| r.config_reg != 0) {
         if slot.runlists_programmed {
@@ -1211,7 +1238,8 @@ fn alloc_vf_channel(
     );
     wr32(p, layout.process_id, unsafe { nv_rs_os_tgid() }.max(1));
     let reply = gpu.rm_alloc_staged(client, parent, channel, class, p);
-    gpu.vf.record_channel_alloc(channel_slot, ch, reply, &mut gpu.sys)?;
+    gpu.vf
+        .record_channel_alloc(channel_slot, ch, reply, &mut gpu.sys)?;
     patch_vf_channel_hw_gfid(gpu, ch);
     trace(gpu, 87, NvStatus::OK.0, chid);
     Ok(guest_chid)
@@ -1905,6 +1933,38 @@ mod tests {
     }
 
     #[test]
+    fn vram_reuses_middle_holes_and_coalesces_adjacent_ranges() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        let mut slot = ready_slot();
+        let seg = slot.geometry.segment_bytes();
+        slot.bytes = 2 * seg;
+        for gfid in 1..=3 {
+            slot.heap = vf.vram_span(seg, 16 * seg, 3 * seg).unwrap();
+            slot.base = slot.heap + seg;
+            vf.slots[gfid] = slot;
+        }
+        assert_eq!(vf.slots[1].heap, 13 * seg);
+        assert_eq!(vf.slots[2].heap, 10 * seg);
+        assert_eq!(vf.slots[3].heap, 7 * seg);
+        assert_eq!(vf.video_last(), Some(7 * seg - 1));
+        assert!(vf.start_retiring(2).is_some());
+        assert_eq!(vf.vram_span(seg, 16 * seg, 3 * seg), Some(4 * seg));
+
+        vf.slots[2] = VfVmmuSlot::empty(slot.geometry);
+        assert_eq!(vf.vram_span(seg, 16 * seg, 3 * seg), Some(10 * seg));
+        assert_eq!(vf.video_last(), Some(7 * seg - 1));
+
+        vf.slots[3] = VfVmmuSlot::empty(slot.geometry);
+        assert_eq!(vf.vram_span(seg, 16 * seg, 6 * seg), Some(7 * seg));
+        assert_eq!(vf.vram_span(seg, 16 * seg, 13 * seg), None);
+        assert_eq!(vf.video_last(), Some(13 * seg - 1));
+
+        vf.slots[1] = VfVmmuSlot::empty(slot.geometry);
+        assert_eq!(vf.vram_span(seg, 16 * seg, 15 * seg), Some(seg));
+        assert_eq!(vf.video_last(), None);
+    }
+
+    #[test]
     fn retiring_slot_keeps_reservation_and_refuses_doorbells() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         vf.slots[1] = ready_slot();
@@ -1943,8 +2003,8 @@ mod tests {
         ] {
             let mut vf: VfSession = unsafe { core::mem::zeroed() };
             vf.slots[1] = ready_slot();
-            let method  = sys.alloc(0x1000).unwrap();
-            let ch      = VfChannel {
+            let method = sys.alloc(0x1000).unwrap();
+            let ch = VfChannel {
                 client: 1,
                 handle: 2,
                 gfid: 1,
@@ -1955,8 +2015,16 @@ mod tests {
             };
             assert_eq!(vf.record_channel_alloc(0, ch, reply, &mut sys), status);
             assert_eq!(vf.channels[0].client != 0, retained, "{reply:?}");
-            assert_eq!(vf.channels[0].pending, retained && status.is_err(), "{reply:?}");
-            assert_eq!(vf.channel_for_token(1, 0).is_some(), status.is_ok(), "{reply:?}");
+            assert_eq!(
+                vf.channels[0].pending,
+                retained && status.is_err(),
+                "{reply:?}"
+            );
+            assert_eq!(
+                vf.channel_for_token(1, 0).is_some(),
+                status.is_ok(),
+                "{reply:?}"
+            );
 
             let next = sys.alloc(0x1000).unwrap();
             assert_eq!(next != method, retained, "{reply:?}");
