@@ -1959,13 +1959,13 @@ unsafe fn populate_live_inforom(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn check_gv100_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
-    let recovered = with_uvm_backing(|engines, _| check_gv100_runtime_recovery(engines, gpu_id, pci, generation))?;
+    let recovered = with_uvm_backing(|engines, _| check_runtime_recovery(engines, gpu_id, pci, generation))?;
     if recovered {
         unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
         #[cfg(not(feature = "host"))]
@@ -1975,7 +1975,7 @@ pub(crate) unsafe fn check_gv100_pci_runtime_recovery(pci: *mut core::ffi::c_voi
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn check_gv100_runtime_recovery(
+pub(crate) fn check_runtime_recovery(
     engines: &mut LiveEnginePool,
     gpu_id: u32,
     pci: *mut core::ffi::c_void,
@@ -1992,20 +1992,20 @@ pub(crate) fn check_gv100_runtime_recovery(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod recovery_tests {
-    use super::{LiveEnginePool, check_gv100_runtime_recovery, deactivate_runtime_gpu};
+    use super::{LiveEnginePool, check_runtime_recovery, deactivate_runtime_gpu};
 
     #[test]
-    fn gv100_runtime_recovery_blocks_only_the_gpu_with_retained_state() {
+    fn runtime_recovery_blocks_only_the_gpu_with_retained_state() {
         let mut engines = LiveEnginePool::new();
         let gpu = 7;
 
         let pci = core::ptr::null_mut();
-        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
+        assert_eq!(check_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
         engines.with_test_unmap_recovery(gpu, |engines| {
-            assert_eq!(check_gv100_runtime_recovery(engines, gpu, pci, 0), Err(-16));
-            assert_eq!(check_gv100_runtime_recovery(engines, gpu + 1, pci, 0), Ok(false));
+            assert_eq!(check_runtime_recovery(engines, gpu, pci, 0), Err(-16));
+            assert_eq!(check_runtime_recovery(engines, gpu + 1, pci, 0), Ok(false));
         });
-        assert_eq!(check_gv100_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
+        assert_eq!(check_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
     }
 
     #[test]

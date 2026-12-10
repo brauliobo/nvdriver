@@ -1765,7 +1765,7 @@ fn run_first_open_stages(
 ) -> Result<(), i32> {
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
-        unsafe { crate::rmapi_node::check_gv100_pci_runtime_recovery(lease.pci_token()) }?;
+        unsafe { crate::rmapi_node::check_pci_runtime_recovery(lease.pci_token()) }?;
     }
     if inventory {
         log_inventory(lease)?;
@@ -2384,6 +2384,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
     if level == 0 {
         return Err(-95);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime {
+        let _api = unsafe { ApiGuard::acquire() };
+        unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
