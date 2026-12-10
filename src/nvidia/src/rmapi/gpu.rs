@@ -2771,6 +2771,9 @@ pub struct GpuFacts {
     /// `PDB_PROP_GPU_PRIMARY_DEVICE` (the BOOT_MASTER bit of `NV0000_CTRL_GPU_ID_INFO`): the boot VGA device or
     /// the GPU of a firmware framebuffer console, as the PCI adapter found it.
     pub primary_device: bool,
+    /// `PDB_PROP_GPU_IS_MOBILE` (GPU+0x94c, the MOBILE bit of `NV0000_CTRL_GPU_ID_INFO`): `bIsMobile` of the GSP-RM
+    /// static config (`kgspInitRm`).
+    pub mobile: bool,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -2978,6 +2981,7 @@ impl GpuFacts {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board([arch, imp, 0], device_id).default_mw;
         Self {
             primary_device: false,
+            mobile: false,
             boot0,
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,

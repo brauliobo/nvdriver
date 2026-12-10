@@ -136,6 +136,70 @@ pub fn releases_for_abi_with_hint(
     }
 }
 
+/// Loader outcomes shared by both kernel firmware loading paths.
+/// NoData is distinct from a loader returning -EIO: it is never retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRequestError {
+    Loader(i32),
+    NoData,
+}
+
+impl FirmwareRequestError {
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::Loader(error) => error,
+            Self::NoData => -5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareProbeError {
+    NoImage,
+    Request(FirmwareRequestError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRetryPolicy {
+    /// Diagnostic loader: preserve last errno, retry any loader error.
+    AnyLoaderError,
+    /// Runtime split RM: only a missing file permits the caller's fallback.
+    MissingOnly,
+}
+
+/// Execute a caller-reviewed release sequence through the existing filename
+/// authority. No allocation, cross-ABI inference, or additional fallback.
+/// Return the actual release with the successful ownership token. A loader
+/// callback owns failure cleanup; the caller owns a successful token.
+pub fn probe_firmware<T>(
+    family: GspFirmwareChipFamily,
+    releases: impl IntoIterator<Item = GspFwRelease>,
+    policy: FirmwareRetryPolicy,
+    mut request: impl FnMut(&'static [u8]) -> Result<T, FirmwareRequestError>,
+) -> Result<(GspFwRelease, T), FirmwareProbeError> {
+    let mut last = FirmwareProbeError::NoImage;
+    for release in releases {
+        let Some(name) = firmware_filename_cstr_for_release(family, release) else {
+            if policy == FirmwareRetryPolicy::MissingOnly {
+                return Err(FirmwareProbeError::NoImage);
+            }
+            continue;
+        };
+        match request(name) {
+            Ok(value) => return Ok((release, value)),
+            Err(error) => {
+                last = FirmwareProbeError::Request(error);
+                match error {
+                    FirmwareRequestError::Loader(errno)
+                        if policy == FirmwareRetryPolicy::AnyLoaderError || errno == -2 => {}
+                    _ => return Err(last),
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 /// The `.fwversion` strings a container of `abi` may carry.
 pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
     match abi {
@@ -972,5 +1036,97 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn shared_firmware_probe_matches_existing_retry_policies() {
+        use FirmwareProbeError as P;
+        use FirmwareRequestError as E;
+        use FirmwareRetryPolicy as R;
+        use GspFirmwareChipFamily as F;
+        use GspFwRelease as V;
+        let outcomes = [
+            Ok(7u32),
+            Err(E::Loader(-2)),
+            Err(E::Loader(-5)),
+            Err(E::Loader(-12)),
+            Err(E::NoData),
+        ];
+        let releases = [V::V620_70_06, V::V620_73_04, V::V620_85_02];
+        // Independent former-loop reference for each policy, recording exact
+        // path order and final result including errno distinctions.
+        fn reference(
+            family: F,
+            releases: &[V],
+            mode: R,
+            outcomes: &[Result<u32, E>],
+        ) -> (Result<(V, u32), P>, Vec<&'static [u8]>) {
+            let mut names = Vec::new();
+            let mut last = P::NoImage;
+            for &release in releases {
+                let Some(name) = firmware_filename_cstr_for_release(family, release) else {
+                    if mode == R::MissingOnly {
+                        return (Err(P::NoImage), names);
+                    }
+                    continue;
+                };
+                let outcome = outcomes[names.len()];
+                names.push(name);
+                match outcome {
+                    Ok(v) => return (Ok((release, v)), names),
+                    Err(E::NoData) => return (Err(P::Request(E::NoData)), names),
+                    Err(E::Loader(errno)) => {
+                        last = P::Request(E::Loader(errno));
+                        if mode == R::MissingOnly && errno != -2 {
+                            return (Err(last), names);
+                        }
+                    }
+                }
+            }
+            (Err(last), names)
+        }
+        let mut cases = 0;
+        for family in [
+            F::Null,
+            F::Tu10x,
+            F::Tu11x,
+            F::Ga100,
+            F::Ga10x,
+            F::Ad10x,
+            F::Gh100,
+            F::Gb10x,
+            F::Gb20x,
+            F::Gb10y,
+            F::Gb20y,
+        ] {
+            for policy in [R::MissingOnly, R::AnyLoaderError] {
+                for order in [
+                    &releases[..0],
+                    &releases[..1],
+                    &releases[..2],
+                    &releases[..],
+                    &[V::V580_196_07, V::V580_178_04][..],
+                ] {
+                    for a in outcomes {
+                        for b in outcomes {
+                            for c in outcomes {
+                                let sequence = [a, b, c];
+                                let expected = reference(family, order, policy, &sequence);
+                                let mut names = Vec::new();
+                                let actual =
+                                    probe_firmware(family, order.iter().copied(), policy, |name| {
+                                        let answer = sequence[names.len()];
+                                        names.push(name);
+                                        answer
+                                    });
+                                assert_eq!((actual, names), expected);
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 13750);
     }
 }

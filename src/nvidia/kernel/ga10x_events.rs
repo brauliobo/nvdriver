@@ -8,8 +8,8 @@
 //! GA10x: NVIDIA's kernel side takes the GPU's MSI, clears the engine's LEAF bit (`intrClearLeafVector`:
 //! `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF(v / 32)` = bit v % 32, write 1 to clear) and re-arms the top level
 //! (`intrRetriggerTopLevel`: the subtree's TOP_EN cleared and set again, so whatever is still pending sends a new
-//! MSI). Here the same with one MSI vector of the GPU's own (nothing else in nvidia_rs takes interrupts on a GA10x)
-//! and only the GR0 / CE non-stall vectors enabled. The vectors come from GSP-RM's kernel interrupt table.
+//! interrupt). The handler uses up to eight MSI-X vectors, falling back to MSI and then INTx. The GR0 / CE
+//! non-stall vectors come from GSP-RM's kernel interrupt table.
 //!
 //! GV100: the engines' non-stall interrupts are the PMC non-stall tree (`NV_PMC_INTR(1)` 0x104, enables set 0x164 /
 //! clear 0x184), one bit per engine as `NV_PTOP_DEVICE_INFO` gives it (nouveau `gk104_top_parse`). Sources: GR
@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
-use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
+use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
@@ -704,8 +704,8 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 
 /// At boot: GSP-RM's kernel interrupt table (`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c, 0x840
 /// bytes: tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask, vectorStall, vectorNonStall }), the GR0
-/// (`MC_ENGINE_IDX_GR0` 84) and CE0..9 (15..24) non-stall vectors, then one MSI vector with our handler, nothing
-/// enabled until the first event is registered ([`arm`]).
+/// (`MC_ENGINE_IDX_GR0` 84) and CE0..9 (15..24) non-stall vectors, then prepare the PCI IRQs for our handler.
+/// The IRQs are armed when the first event is registered ([`arm`]).
 #[inline(never)]
 pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &mut g.ev;
@@ -842,7 +842,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
     let mut irq = core::ptr::null_mut();
     let ctx = (e as *mut Events).cast::<c_void>();
-    let rc = unsafe { nv_rs_irq_prepare(g.pci, MSI, 1, &GA10X_OPS, ctx, &mut irq) };
+    let rc = unsafe { nv_rs_irq_prepare(g.pci, MSIX | MSI | INTX, 8, &GA10X_OPS, ctx, &mut irq) };
     if rc != 0 {
         return Err(rc);
     }
@@ -1153,7 +1153,7 @@ unsafe fn clear_gsp_slot_storage(slot_idx: usize) {
     e.pci = core::ptr::null_mut();
 }
 
-/// Prepares and arms non-stall GR0/CE MSI delivery for a live `gsp_bringup` session
+/// Prepares and arms non-stall GR0/CE interrupt delivery for a live `gsp_bringup` session
 /// using the `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`) reply.
 /// Returns the allocated static slot index on success.
 #[allow(dead_code)]
@@ -1253,7 +1253,7 @@ pub(crate) fn setup_and_arm_gsp(
     }
     let mut irq = core::ptr::null_mut();
     let ctx = ptr.cast::<c_void>();
-    let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GA10X_OPS, ctx, &mut irq) };
+    let rc = unsafe { nv_rs_irq_prepare(pci, MSIX | MSI | INTX, 8, &GA10X_OPS, ctx, &mut irq) };
     if rc != 0 {
         unsafe { (*ptr).pci = core::ptr::null_mut() };
         GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);

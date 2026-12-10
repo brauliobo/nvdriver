@@ -83,20 +83,6 @@ const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
 /// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
 const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
 
-/// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
-/// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
-pub(crate) const fn internal_bytes(heap: u64) -> u64 {
-    let b = heap / 32;
-    let b = if b < (128 << 20) {
-        128 << 20
-    } else if b > (512 << 20) {
-        512 << 20
-    } else {
-        b
-    };
-    b & !0x1f_ffff
-}
-
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
 pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
 pub(crate) const SPLIT_VAS_SIZE: u64 = 0x2000_0000;
@@ -138,8 +124,8 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
-    /// answers.
+    /// A TU10x / TU11x, GA100 or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
+    /// RTX 3090's answers.
     pub ce_class_db: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
@@ -157,13 +143,14 @@ impl Ga10xMem {
         info: fw::StaticInfo,
         bar1_phys: u64,
         bar1_size: u64,
+        ga100: bool,
     ) -> Result<(), i32> {
         self.regs = Regs(pci);
         self.info = info;
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
         let heap = info.heap_limit - info.heap_base + 1;
-        let internal = internal_bytes(heap);
+        let internal = nv_rs_core::mmu::vram::kernel_side_bytes(heap, ga100);
         if heap < 2 * internal {
             return Err(ENOSPC);
         }

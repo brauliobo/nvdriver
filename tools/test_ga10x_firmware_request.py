@@ -109,9 +109,7 @@ mod firmware_pack {
     use super::{nv_rs_firmware_release, nv_rs_firmware_request};
     use core::{ffi::c_void, ptr::NonNull};
     @REQUESTED@
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    @REQUEST_ERROR@
-    @REQUEST_ERROR_IMPL@
+    @REQUEST_ALIAS@
     @REQUEST_CSTR@
 }
 
@@ -160,6 +158,15 @@ mod nv_rs_core {
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             @RELEASE_ENUM@
             @PATH_FUNCTION@
+            @CONTAINER_DECLARATIONS@
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            @REQUEST_ERROR@
+            @REQUEST_ERROR_IMPL@
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            @PROBE_ERROR@
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            @PROBE_POLICY@
+            @PROBE_FUNCTION@
         }
     }
 }
@@ -951,6 +958,20 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
+    # The shared path can use the original path table or the independent
+    # container descriptor proposed in #1107. Always extract real production
+    # declarations; never substitute a fake filename/probe implementation.
+    containers = []
+    if re.search(r"^pub enum FirmwareContainer\b", image, re.MULTILINE):
+        for pattern in (r"^pub enum FirmwareContainer\b", r"^impl FirmwareContainer\b",
+                        r"^pub struct FirmwareFiles\b", r"^macro_rules! files\b",
+                        r"^impl FirmwareFiles\b"):
+            containers.append(extract_item(image, pattern))
+    alias = re.search(
+        r"^pub\(crate\) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;",
+        firmware, re.MULTILINE)
+    if alias is None:
+        raise ValueError("missing shared production RequestError alias")
     methods = ["booter_build", "booter_build_from_blob"]
     methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
                 if re.search(rf"fn {name}\(", source)]
@@ -978,8 +999,13 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
         "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
         "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
-        "@REQUEST_ERROR@": extract_item(firmware, r"^pub\(crate\) enum RequestError\b"),
-        "@REQUEST_ERROR_IMPL@": extract_item(firmware, r"^impl RequestError\b"),
+        "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
+        "@CONTAINER_DECLARATIONS@": "\n".join(containers),
+        "@REQUEST_ERROR@": extract_item(image, r"^pub enum FirmwareRequestError\b"),
+        "@REQUEST_ERROR_IMPL@": extract_item(image, r"^impl FirmwareRequestError\b"),
+        "@PROBE_ERROR@": extract_item(image, r"^pub enum FirmwareProbeError\b"),
+        "@PROBE_POLICY@": extract_item(image, r"^pub enum FirmwareRetryPolicy\b"),
+        "@PROBE_FUNCTION@": extract_item(image, r"^pub fn probe_firmware\b"),
         "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),

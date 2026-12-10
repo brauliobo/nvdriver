@@ -8,6 +8,9 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#ifndef NV_RS_DMA_HOST_FIXTURE
+#include <linux/module.h>
+#endif
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
@@ -26,6 +29,33 @@
  * host fragmentation, which can still fail a request with -ENOMEM.
  */
 #define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
+/*
+ * Explicit retention limit for quarantined contexts (#1038). A context whose PCI
+ * lease is released keeps its coherent allocations, because freeing them needs
+ * proof that the old firmware can no longer master through the device and that
+ * the struct device stays valid through the free; neither proof exists while the
+ * function can still reappear. The GA10x path is bounded by its 32-record table
+ * and the runtime slots, but that bound is implicit and invisible to the caller.
+ *
+ * Every PCI-backed context takes one of NV_RS_DMA_MAX_ABANDONED tokens when it is
+ * created and returns the token when it closes cleanly; abandoning keeps the
+ * token, because the allocations stay. The limit therefore bounds retained sets,
+ * not just releases: once all tokens are held, no further PCI context can be
+ * created (or booted) until the module is reloaded, and the refusal arrives as
+ * -EBUSY from the DMA lease path, before any allocation is made. 160 is sized
+ * against the module-wide ownership model: NV_RS_MAX_RUNTIME_OWNERS admits 32
+ * devices and a GA10x device holds up to four PCI contexts at once (probe in
+ * devinit_bringup, boot_rm, the GSP transport in gsp_bringup, and the SysPool
+ * held by ga10x_objects), i.e. 128 for a full house, plus 32 transient bring-up
+ * contexts. Any growth of the per-device footprint has to raise this number in
+ * the same change. Contexts that
+ * are leaked (dropped without close or abandon) and abandonments with no live
+ * allocation keep their token too, so the cap fails closed. Per-object contexts
+ * (sysmem, method buffers, BAR2 pools) would each take a token once wired, and
+ * the number must be revisited before the first such path is reachable.
+ */
+#define NV_RS_DMA_MAX_ABANDONED 160
+static atomic_t nv_rs_dma_abandoned = ATOMIC_INIT(0);
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
     size_t allocated;
@@ -37,6 +67,10 @@ struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
     bool pci_abandoned;
+    /* This context holds one of the module's quarantine tokens (#1038). */
+    bool retention_slot;
+    /* Retired context: its token is never returned and it pins the module. */
+    bool module_pinned;
     struct mutex lock;
     u64 mask;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
@@ -96,6 +130,15 @@ static int context_init(struct device *dev, struct nv_rs_pci *pci, unsigned int 
         error = -ENOMEM;
         goto fail;
     }
+    if (pci) {
+        if (atomic_inc_return(&nv_rs_dma_abandoned) > NV_RS_DMA_MAX_ABANDONED) {
+            atomic_dec(&nv_rs_dma_abandoned);
+            kfree(ctx);
+            error = -EBUSY;
+            goto fail;
+        }
+        ctx->retention_slot = true;
+    }
     ctx->device = dev;
     ctx->pci = pci;
     mutex_init(&ctx->lock);
@@ -110,6 +153,14 @@ static void context_destroy(struct nv_rs_dma_context *ctx)
 {
 #ifndef NV_RS_DMA_HOST_FIXTURE
     mutex_destroy(&ctx->lock);
+#endif
+    if (ctx->retention_slot) {
+        ctx->retention_slot = false;
+        atomic_dec(&nv_rs_dma_abandoned);
+    }
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    if (ctx->module_pinned)
+        module_put(THIS_MODULE);
 #endif
     if (!ctx->pci_abandoned)
         context_release_owner(ctx->device, ctx->pci);
@@ -190,6 +241,14 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
              "nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its device reference are kept\n",
              nv_rs_dma_context_live(ctx));
 }
+bool nv_rs_dma_retention_available(void)
+{
+    return atomic_read(&nv_rs_dma_abandoned) < NV_RS_DMA_MAX_ABANDONED;
+}
+unsigned int nv_rs_dma_retained_count(void)
+{
+    return (unsigned int)atomic_read(&nv_rs_dma_abandoned);
+}
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
 {
     struct nv_rs_pci *pci;
@@ -216,6 +275,24 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
                  live);
         return quiesce_err;
     }
+    /* The set stays; its token is not returned on close. A release with no live
+     * allocation keeps the token too: fail closed rather than over-count down. */
+    /* Only a retired set outlives the driver, so only it pins the module:
+     * rmmod must fail while the retained memory still exists, instead of
+     * dropping it and resetting the accounting on the next load. A healthy
+     * context keeps the counter until it closes and releases the token. */
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    if (try_module_get(THIS_MODULE))
+        ctx->module_pinned = true;
+    else
+        dev_warn_ratelimited(ctx->device,
+                 "nvidia_rs: module reference not taken while unloading; retained set is not pinned\n");
+#endif
+    ctx->retention_slot = false;
+    if (atomic_read(&nv_rs_dma_abandoned) == NV_RS_DMA_MAX_ABANDONED)
+        dev_warn(ctx->device,
+                 "nvidia_rs: all %d quarantine tokens are in use by live or retained contexts; no further device opens this module load\n",
+                 NV_RS_DMA_MAX_ABANDONED);
     ctx->pci = NULL;
     ctx->pci_abandoned = true;
     mutex_unlock(&ctx->lock);

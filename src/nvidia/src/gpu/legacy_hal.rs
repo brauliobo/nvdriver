@@ -170,6 +170,22 @@ pub mod chip {
             }
         }
 
+        /// NUL-terminated `dev_err` text when this chip's pre-GSP pack is not loaded.
+        /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
+        pub const fn missing_firmware_log(self) -> &'static [u8] {
+            match self {
+                Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp100 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with tools/extract_gv100_firmware.py --family gp100, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp10x.fw failed; extract with tools/extract_gv100_firmware.py --family gp10x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
@@ -306,14 +322,19 @@ pub enum MmioOp {
 /// - `_nv040836rm`: `gmmuInstBlkInitPdb_GM20X` (adds per-VAS big page size bit 11)
 /// - `_nv040839rm`: `gmmuInstBlkInitVaLimit_GM10X`
 /// - `_nv040940rm`: `gmmuInvalidateTlbPdb_GM10X` (`0x100cb8` only)
-/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc` + `0x100c80` bit 15)
+/// - `_nv040639rm`: wait for `0x100c80` bits 23:16 (`PRI_FIFO_SPACE`) nonzero, before the trigger
+/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc`, then `0x100c80` bit 15 set)
 pub mod mmu_v1 {
     use super::chip::ChipId;
     use super::MmioOp;
     use nv_rs_abi::NvStatus;
 
+    /// The two `NV_PFB_PRI_MMU_CTRL` waits are the same on Maxwell and Pascal: stock installs
+    /// `_nv040639rm` (HAL slot `0x160`, wait for `PRI_FIFO_SPACE` nonzero) and `_nv040663rm`
+    /// (slot `0x168`, trigger then wait for `PRI_FIFO_EMPTY` set) for both families.
+    pub use super::mmu_v2_pascal::{invalidate_space, MMU_CTRL_PRI_FIFO_EMPTY};
+
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
-    pub const NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT: u32 = 1 << 15;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
@@ -696,7 +717,9 @@ pub mod mmu_v1 {
         pub ack_type: u8,
     }
 
-    /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace.
+    /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace. The final poll
+    /// waits for `PRI_FIFO_EMPTY` (bit 15) to be set, which is also what an idle MMU reads.
+    /// The caller waits for [`invalidate_space`] first (`_nv040639rm`).
     /// Note: Maxwell writes ONLY `0x100cb8` (`NV_PFB_PRI_MMU_INVALIDATE_PDB`),
     /// never `0x100cec` (which was introduced on Pascal).
     pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 3] {
@@ -726,8 +749,8 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -2674,6 +2697,65 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
     }
 
+    /// Stock `_nv040663rm` writes `0x100cbc` and then reads `0x100c80` until bit 15
+    /// (`PRI_FIFO_EMPTY`) is set. An idle MMU already shows it set, so the wait must match
+    /// an idle readback and must not match a busy one.
+    #[test]
+    fn maxwell_tlb_invalidate_waits_for_pri_fifo_empty_set() {
+        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+            pdb_phys: 0x0000_0001_2345_6000,
+            pdb_is_sysmem: true,
+            all_va: true,
+            all_pdb: true,
+            hubtlb_only: false,
+            sys_membar: true,
+            ack_type: 1,
+        });
+        let MmioOp::Poll32 { reg, mask, expect } = ops[2] else {
+            panic!("the Maxwell invalidate must end in a poll");
+        };
+        assert_eq!(reg, 0x0010_0c80);
+        let done = |ctrl: u32| ctrl & mask == expect;
+        // Idle: FIFO space nonzero, PRI_FIFO_EMPTY set.
+        assert!(done(0x0010_8000));
+        // Busy: the invalidate is still in the FIFO.
+        assert!(!done(0x0010_0000));
+        assert_eq!((mask, expect), (1 << 15, 1 << 15));
+    }
+
+    /// Stock `_nv040639rm` (HAL slot `0x160`, called ahead of the trigger) reads `0x100c80`
+    /// until bits 23:16 (`PRI_FIFO_SPACE`) are nonzero.
+    #[test]
+    fn maxwell_tlb_invalidate_space_is_pri_fifo_space_nonzero() {
+        use mmu_v1::invalidate_space;
+        assert!(invalidate_space(0x0010_8000));
+        assert!(invalidate_space(0x0001_0000) && invalidate_space(0x0080_0000));
+        // No space: every other bit set does not count.
+        assert!(!invalidate_space(0xff00_ffff));
+        assert!(!invalidate_space(0x0000_8000));
+        // A lost bus reads all ones.
+        assert!(!invalidate_space(u32::MAX));
+    }
+
+    /// The Maxwell arm of `LiveEngine::flush_tlb_checked` waits for PRI FIFO space before it
+    /// runs the invalidate ops, in the order stock calls slots `0x160` and `0x168`.
+    #[test]
+    fn maxwell_flush_tlb_waits_for_space_before_the_invalidate() {
+        let engine = include_str!("../../kernel/rmapi_engine.rs");
+        let arm = engine
+            .split_once("EngineArchMode::Maxwell(_) => {\n                let ops = mmu_v1::encode_tlb_invalidate_mmio")
+            .and_then(|(_, rest)| rest.split_once("EngineArchMode::Pascal(_) => {"))
+            .map(|(arm, _)| arm)
+            .expect("Maxwell arm of flush_tlb_checked");
+        let space = arm
+            .find("self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space)?;")
+            .expect("PRI FIFO space wait");
+        let run = arm
+            .find("self.exec_legacy_mmio_checked(op)?;")
+            .expect("invalidate ops");
+        assert!(space < run);
+    }
+
     #[test]
     fn pascal_invalidate_requires_fifo_empty() {
         use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};
@@ -2700,5 +2782,50 @@ mod tests {
         assert!(!invalidate_done(u32::MAX));
         assert_eq!(idle & mask, expect);
         assert_ne!(0x0001_0000 & mask, expect);
+    }
+
+    #[test]
+    fn missing_pre_gsp_firmware_log_names_file_and_extractor() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let cases: [(chip::ChipId, &[u8], &[u8]); 3] = [
+            (
+                chip::ChipId::Gp107,
+                b"nvidia-rs/580.178.04/gp10x.fw",
+                b"tools/extract_gv100_firmware.py --family gp10x",
+            ),
+            (
+                chip::ChipId::Gp100,
+                b"nvidia-rs/580.178.04/gp100.fw",
+                b"tools/extract_gv100_firmware.py --family gp100",
+            ),
+            (
+                chip::ChipId::Gm204,
+                b"nvidia-rs/580.178.04/gm20x.fw",
+                b"tools/extract_gv100_firmware.py --family gm20x",
+            ),
+        ];
+        for (id, path, hint) in cases {
+            let msg = id.missing_firmware_log();
+            assert_eq!(
+                msg.last().copied(),
+                Some(0),
+                "{id:?} log is not NUL-terminated"
+            );
+            assert!(has(msg, path), "{id:?} log does not name {path:?}: {msg:?}");
+            assert!(
+                has(msg, hint),
+                "{id:?} log does not name the extractor: {msg:?}"
+            );
+        }
+        assert_eq!(
+            chip::ChipId::Gp102.missing_firmware_log(),
+            chip::ChipId::Gp107.missing_firmware_log()
+        );
+        assert_eq!(
+            chip::ChipId::Gm107.missing_firmware_log(),
+            chip::ChipId::Gm204.missing_firmware_log()
+        );
     }
 }
