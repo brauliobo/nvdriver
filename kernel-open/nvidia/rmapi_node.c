@@ -9590,17 +9590,12 @@ void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
-void nv_rs_rmapi_abandon_pci_dma(struct nv_rs_pci *pci)
+void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci)
 {
     struct device *dev = nv_rs_pci_device(pci);
-    struct nv_rs_rmapi_dma_map *map;
 
-    dev_warn(dev, "PCI DMA drain unconfirmed at unload, retaining mappings and backing until reboot\n");
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    while ((map = nv_rs_dma_reg_pop_for_dev(dev)) != NULL)
-        nv_rs_rmapi_abandon_pages_locked(map->alloc_token);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    nv_rs_uvm_abandon_gpu_dev(dev);
+    nv_rs_rmapi_allocs_unmap_dev(dev);
+    nv_rs_uvm_retire_pci_dma(dev);
 }
 #endif
 
@@ -9982,6 +9977,8 @@ void nv_rs_rmapi_stop_backing_reclaim(void)
 
 void nv_rs_rmapi_node_exit(void)
 {
+    int status;
+
     if (!nv_rs_rmapi_state)
         return;
     smp_store_release(&nv_rs_std_major_ready, false);
@@ -10053,6 +10050,12 @@ void nv_rs_rmapi_node_exit(void)
     }
     misc_deregister(&nv_rs_rmapi_device);
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
+    status = nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
+    if (status) {
+        pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
+               status);
+        return;
+    }
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
     {
@@ -10078,7 +10081,6 @@ void nv_rs_rmapi_node_exit(void)
     }
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
-    nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
     nv_rs_rmapi_trim_page_pools(0);
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();

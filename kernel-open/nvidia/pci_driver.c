@@ -1266,7 +1266,7 @@ void nv_rs_pci_driver_unregister(void)
      * pin THIS_MODULE so rmmod returns -EBUSY until the same die rebinds with
      * verified restoration or completes a verified cold reset (a permanently
      * removed die keeps the pin until host reboot). Base-only removal may still
-     * queue cleanup during exit; a final failed DMA drain leaves its PCI
-     * reference and backing pinned independently of the GPU owner. */
+     * queue cleanup during exit. The queue keeps RMAPI and UVM DMA ownership
+     * alive until the PCI function drains or disconnects. */
     nv_rs_gpu_owner_queue_destroy();
 }

@@ -119,7 +119,7 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
-    semaphore_pools: KernelVec<Option<u32>>,
+    semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
 }
 
 impl SysmemPageTree {
@@ -243,14 +243,23 @@ impl SysmemPageTree {
         }
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
             }
         }
-        self.free_metadata();
+        for page in self.pages.iter() {
+            free_children(page.children);
+        }
+        self.pages.clear_and_free();
+        for mapping in self.semaphore_pools.iter().flatten() {
+            let pool = &mut pools.pools.as_mut_slice()[mapping.pool];
+            pool.tree_refs -= 1;
+            pool.free_if_unmapped();
+        }
+        self.semaphore_pools.clear_and_free();
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -263,18 +272,10 @@ impl SysmemPageTree {
         self.hold = TreeHold::Normal;
     }
 
-    fn free_metadata(&mut self) {
-        for page in self.pages.iter() {
-            free_children(page.children);
-        }
-        self.pages.clear_and_free();
-        self.semaphore_pools.clear_and_free();
-    }
-
-    fn semaphore_pool_slot(&mut self, pool: u32) -> Option<usize> {
+    fn semaphore_pool_slot(&mut self, pool: usize) -> Option<usize> {
         self.semaphore_pools
             .iter()
-            .position(|slot| *slot == Some(pool))
+            .position(|slot| slot.is_some_and(|mapping| mapping.pool == pool))
             .or_else(|| {
                 self.semaphore_pools
                     .iter()
@@ -283,21 +284,46 @@ impl SysmemPageTree {
             })
     }
 
-    fn unmap_semaphore_pool(&mut self, pool_idx: u32, pool: SemPool) {
-        if self.hold.keeps_memory() || gpu_dma_retained(self.gpu_id) {
-            return;
+    fn reference_semaphore_pool(&mut self, slot: usize, pool_idx: usize, pool: &mut SemPool) {
+        let mapping = &mut self.semaphore_pools.as_mut_slice()[slot];
+        if mapping.is_none() {
+            *mapping = Some(SemaphoreMapping { pool: pool_idx, ptes_cleared: false });
+            pool.tree_refs += 1;
         }
-        if let Some(slot) = self
-            .semaphore_pools
+    }
+
+    fn unmap_semaphore_pool(
+        &mut self,
+        pool_idx: usize,
+        pool: &mut SemPool,
+        invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if self.hold.keeps_memory() || gpu_dma_retained(self.gpu_id) {
+            return Ok(());
+        }
+        let Some(slot) = self.semaphore_pools
             .iter()
-            .position(|slot| *slot == Some(pool_idx))
-        {
-            for offset in 0..(pool.length / PAGE_4K) {
+            .position(|slot| slot.is_some_and(|mapping| mapping.pool == pool_idx))
+        else {
+            return Ok(());
+        };
+        if self.semaphore_pools.as_slice()[slot].is_some_and(|mapping| !mapping.ptes_cleared) {
+            for offset in 0..pool.pages.len() as u64 {
                 self.unmap_page_4k(pool.base + offset * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(self.gpu_id, self.root_phys) };
-            self.semaphore_pools.as_mut_slice()[slot] = None;
+            self.semaphore_pools.as_mut_slice()[slot] = Some(SemaphoreMapping {
+                pool: pool_idx,
+                ptes_cleared: true,
+            });
         }
+        invalidate(self.gpu_id, self.root_phys)?;
+        self.semaphore_pools.as_mut_slice()[slot] = None;
+        pool.tree_refs -= 1;
+        Ok(())
+    }
+
+    fn references_semaphore_pools(&self) -> bool {
+        self.semaphore_pools.iter().any(Option::is_some)
     }
 
     /// The child-index array of directory `dir`; empty for a page table or an index past the
@@ -675,58 +701,54 @@ fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
 }
 
 #[derive(Clone, Copy)]
+struct SemaphoreMapping {
+    pool: usize,
+    ptes_cleared: bool,
+}
+
 struct SemPool {
-    active: bool,
     owner: usize,
     base: u64,
-    length: u64,
+    tree_refs: usize,
+    pages: KernelVec<*mut c_void>,
 }
 
 impl SemPool {
     const fn empty() -> Self {
         Self {
-            active: false,
             owner: 0,
             base: 0,
-            length: 0,
+            tree_refs: 0,
+            pages: KernelVec::new(),
         }
     }
-}
 
-#[derive(Clone, Copy)]
-struct SemPage {
-    cpu: *mut c_void,
-    pool: u32,
-    index: u32,
-}
+    fn free_pages(&mut self) {
+        for &cpu in self.pages.iter() {
+            unsafe { nv_rs_uvm_free_pt_page(cpu) };
+        }
+        self.pages.clear_and_free();
+        self.owner = 0;
+    }
 
-impl SemPage {
-    const fn empty() -> Self {
-        Self {
-            cpu: ptr::null_mut(),
-            pool: u32::MAX,
-            index: 0,
+    fn free_if_unmapped(&mut self) {
+        if self.owner == KEPT_OWNER && self.tree_refs == 0 {
+            self.free_pages();
         }
     }
 }
 
 struct SemaphorePoolTable {
     pools: KernelVec<SemPool>,
-    pages: KernelVec<SemPage>,
 }
 
 impl SemaphorePoolTable {
     const fn new() -> Self {
-        Self {
-            pools: KernelVec::new(),
-            pages: KernelVec::new(),
-        }
+        Self { pools: KernelVec::new() }
     }
 
     fn find_pool(&self, owner: usize, base: u64) -> Option<usize> {
-        self.pools
-            .iter()
-            .position(|p| p.active && p.owner == owner && p.base == base)
+        self.pools.iter().position(|p| !p.pages.is_empty() && p.owner == owner && p.base == base)
     }
 
     fn alloc(&mut self, owner: usize, base: u64, length: u64) -> NvStatus {
@@ -734,110 +756,59 @@ impl SemaphorePoolTable {
         if count == 0 || count > u32::MAX as usize {
             return status::INVALID_ARGUMENT;
         }
-        let pool_idx = if let Some(idx) = self.pools.iter().position(|p| !p.active) {
-            idx
-        } else {
-            let Some(idx) = self.pools.push(SemPool::empty()) else {
-                return status::NO_MEMORY;
-            };
-            idx
+        let Some(index) = self.pools.iter().position(|p| p.pages.is_empty())
+            .or_else(|| self.pools.push(SemPool::empty()))
+        else {
+            return status::NO_MEMORY;
         };
-        let pool_id = pool_idx as u32;
-        let mut search = 0usize;
-        for allocated in 0..count {
-            let mut _phys = 0u64;
-            let mut cpu: *mut c_void = ptr::null_mut();
-            if unsafe { nv_rs_uvm_alloc_pt_page(&mut _phys, &mut cpu) } != 0 {
-                self.free_pool_pages(pool_id);
-                return status::NO_MEMORY;
-            }
-            let entry = SemPage {
-                cpu,
-                pool: pool_id,
-                index: allocated as u32,
-            };
-            let existing_len = self.pages.len();
-            let mut placed = false;
-            if search < existing_len {
-                let slice = self.pages.as_mut_slice();
-                while search < existing_len {
-                    if slice[search].pool == u32::MAX {
-                        slice[search] = entry;
-                        search += 1;
-                        placed = true;
-                        break;
-                    }
-                    search += 1;
-                }
-            }
-            if !placed {
-                if self.pages.push(entry).is_none() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                    self.free_pool_pages(pool_id);
-                    return status::NO_MEMORY;
-                }
-                search = self.pages.len();
-            }
+        let pool = &mut self.pools.as_mut_slice()[index];
+        if !pool.pages.reserve(count) {
+            return status::NO_MEMORY;
         }
-        self.pools.as_mut_slice()[pool_idx] = SemPool {
-            active: true,
-            owner,
-            base,
-            length,
-        };
+        for _ in 0..count {
+            let mut phys = 0u64;
+            let mut cpu  = ptr::null_mut();
+            if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+                pool.free_pages();
+                return status::NO_MEMORY;
+            }
+            let _ = pool.pages.push(cpu);
+        }
+        pool.owner = owner;
+        pool.base  = base;
         status::OK
     }
 
-    fn free_pool_pages(&mut self, pool_idx: u32) {
-        for slot in self.pages.iter_mut() {
-            if slot.pool == pool_idx {
-                if !slot.cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
-                }
-                *slot = SemPage::empty();
-            }
-        }
-    }
-
-    fn release_pool(&mut self, index: usize, trees: &mut [SysmemPageTree]) {
+    fn release_pool(
+        &mut self,
+        index: usize,
+        trees: &mut [SysmemPageTree],
+        invalidate: impl Fn(u32, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
         let pool = &mut self.pools.as_mut_slice()[index];
-        for tree in trees.iter_mut().filter(|tree| tree.active) {
-            tree.unmap_semaphore_pool(index as u32, *pool);
+        let owner = pool.owner;
+        let mut result = Ok(());
+        for tree in trees.iter_mut().filter(|tree| tree.active && tree.owner == owner) {
+            if let Err(error) = tree.unmap_semaphore_pool(index, pool, &invalidate) {
+                result = Err(error);
+            }
         }
+        result?;
         pool.owner = KEPT_OWNER;
-        self.free_if_unmapped(index, trees);
+        pool.free_if_unmapped();
+        Ok(())
     }
 
-    fn release_file_pools(&mut self, owner: usize, trees: &mut [SysmemPageTree]) {
-        for index in 0..self.pools.len() {
-            let pool = self.pools.as_slice()[index];
-            if pool.active && pool.owner == owner {
-                self.release_pool(index, trees);
-            }
+    fn release_file_pools(&mut self, owner: usize) {
+        for pool in self.pools.iter_mut().filter(|pool| pool.owner == owner) {
+            pool.owner = KEPT_OWNER;
+            pool.free_if_unmapped();
         }
     }
+}
 
-    fn free_if_unmapped(&mut self, index: usize, trees: &[SysmemPageTree]) {
-        if !trees.iter().any(|tree| {
-            tree.active
-                && tree
-                    .semaphore_pools
-                    .as_slice()
-                    .contains(&Some(index as u32))
-        }) {
-            self.free_pool_pages(index as u32);
-            self.pools.as_mut_slice()[index] = SemPool::empty();
-        }
-    }
-
-    fn free_unmapped(&mut self, trees: &[SysmemPageTree], owner: Option<usize>) {
-        for index in 0..self.pools.len() {
-            let pool = self.pools.as_slice()[index];
-            if pool.active && owner.is_none_or(|owner| pool.owner == owner) {
-                self.free_if_unmapped(index, trees);
-            }
-        }
-    }
+fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus> {
+    unsafe { rmapi_node::flush_gpu_tlb_checked(gpu_id, root_phys) }
 }
 
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
@@ -862,6 +833,7 @@ pub struct ExternalMapDiagnostic {
 #[derive(Default)]
 struct KernelUvmBackend {
     diagnostic: ExternalMapDiagnostic,
+    releasing_file: bool,
 }
 
 impl Backend for KernelUvmBackend {
@@ -921,18 +893,18 @@ impl Backend for KernelUvmBackend {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
-        // When UNSET fails on any build (not only GA10x), GPU channels or deferred
-        // `vma_closed` drains may still rely on this tree to flush pending translations
-        // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
-        if st != status::OK {
-            return Ok(());
-        }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            tree.destroy();
-            let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+            let safe_to_detach = st == status::OK && !gpu_dma_retained(tree.gpu_id);
+            let detached = safe_to_detach
+                && (invalidate_semaphore_tlb(tree.gpu_id, tree.root_phys).is_ok()
+                    || !tree.references_semaphore_pools());
+            if !detached {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                return Ok(());
+            }
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
-            pools.free_unmapped(trees.as_slice(), Some(KEPT_OWNER));
+            tree.destroy(pools);
         }
         Ok(())
     }
@@ -1377,25 +1349,25 @@ impl Backend for KernelUvmBackend {
         cached: bool,
     ) -> Result<NvStatus, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         let Some(pool_idx) = table.find_pool(owner, base) else {
             return Ok(status::INVALID_ADDRESS);
         };
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
-        let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx as u32) else {
+        let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx) else {
             return Ok(status::NO_MEMORY);
         };
-        for slot in table.pages.iter() {
-            if slot.pool == pool_idx as u32 {
-                let va = base + u64::from(slot.index) * PAGE_4K;
-                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, slot.cpu) };
-                if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
-                    return Ok(status::NO_MEMORY);
-                }
-                tree.semaphore_pools.as_mut_slice()[mapping_slot] = Some(pool_idx as u32);
+        let pool = &mut table.pools.as_mut_slice()[pool_idx];
+        for index in 0..pool.pages.len() {
+            let cpu = pool.pages.as_slice()[index];
+            let va = base + index as u64 * PAGE_4K;
+            let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
+                return Ok(status::NO_MEMORY);
             }
+            tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         Ok(status::OK)
@@ -1407,11 +1379,12 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
     ) -> Result<(), Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base)
             && let Some(tree) = find_tree_mut(gpu_va_space)
         {
-            tree.unmap_semaphore_pool(pool_idx as u32, table.pools.as_slice()[pool_idx]);
+            let pool = &mut table.pools.as_mut_slice()[pool_idx];
+            let _ = tree.unmap_semaphore_pool(pool_idx, pool, invalidate_semaphore_tlb);
         }
         Ok(())
     }
@@ -1426,25 +1399,28 @@ impl Backend for KernelUvmBackend {
         let Some(pool_idx) = table.find_pool(owner, base) else {
             return Ok(status::INVALID_ADDRESS);
         };
-        for slot in table.pages.iter() {
-            if slot.pool == pool_idx as u32 {
-                let va = base + u64::from(slot.index) * PAGE_4K;
-                if unsafe { nv_rs_uvm_insert_page(vma, va, slot.cpu) } != 0 {
-                    return Ok(status::NO_MEMORY);
-                }
+        for (index, &cpu) in table.pools.as_slice()[pool_idx].pages.iter().enumerate() {
+            let va = base + index as u64 * PAGE_4K;
+            if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
+                return Ok(status::NO_MEMORY);
             }
         }
         Ok(status::OK)
     }
 
-    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
+        if self.releasing_file {
+            return Ok(status::OK);
+        }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-            table.release_pool(pool_idx, trees.as_mut_slice());
+            if let Err(error) = table.release_pool(pool_idx, trees.as_mut_slice(), invalidate_semaphore_tlb) {
+                return Ok(error);
+            }
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn map_sked_reflected(
@@ -1609,17 +1585,13 @@ impl Backend for KernelUvmBackend {
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
-        let Some(pool_idx) = table.pools.iter().position(|p| {
-            p.active && p.owner == owner && addr >= p.base && addr + 4 <= p.base + p.length
-        }) else {
-            return Ok(status::INVALID_ADDRESS);
-        };
-        let rel = addr - table.pools.as_slice()[pool_idx].base;
-        let page_idx = (rel / PAGE_4K) as u32;
-        let page_off = (rel % PAGE_4K) as u32;
-        for slot in table.pages.iter() {
-            if slot.pool == pool_idx as u32 && slot.index == page_idx && !slot.cpu.is_null() {
-                unsafe { nv_rs_uvm_write32(slot.cpu, page_off, payload) };
+        for pool in table.pools.iter().filter(|pool| pool.owner == owner) {
+            let Some(offset) = addr.checked_sub(pool.base) else { continue };
+            let page_offset = (offset % PAGE_4K) as u32;
+            if page_offset <= PAGE_4K as u32 - 4
+                && let Some(&cpu) = pool.pages.as_slice().get((offset / PAGE_4K) as usize)
+            {
+                unsafe { nv_rs_uvm_write32(cpu, page_offset, payload) };
                 return Ok(status::OK);
             }
         }
@@ -2312,17 +2284,20 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         }
         let owner = file as usize;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
-        let mut backend = KernelUvmBackend::default();
+        let mut backend = KernelUvmBackend {
+            releasing_file: true,
+            ..KernelUvmBackend::default()
+        };
         let _ = (&mut *file).release(&mut backend);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        pools.release_file_pools(owner, (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice());
+        pools.release_file_pools(owner);
         // managed pages go only once unmapped from every tree of the file, a kept one included
         free_managed_ranges_for_owner(owner, true);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-        for tree in trees.iter_mut() {
-            if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
-                tree.owner = KEPT_OWNER;
-            }
+        for tree in trees.iter_mut().filter(|tree| tree.active && tree.owner == owner) {
+            tree.token = 0;
+            tree.hold  = TreeHold::Kept;
+            tree.owner = KEPT_OWNER;
         }
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
@@ -2339,11 +2314,22 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
     drain_deferred_tlb_and_frees(true);
 }
 
+/// # Safety
+/// The PCI device has drained or disconnected. Caller holds the UVM lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
+    unsafe {
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+        retire_page_trees(trees.as_mut_slice(), pools, |tree| tree.dev == dev);
+    }
+}
+
 /// Releases all dynamically allocated UVM kernel slabs on module unload.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`, `nv_rs_rmapi_node_lock` and `nv_rs_uvm_lock`
-/// in that order after deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
+/// in that order after joining PCI retirement and stopping UVM fault polling.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
@@ -2357,51 +2343,82 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-        cleanup_page_trees(trees.as_mut_slice(), pools, gpu_dma_retained);
-        // Undrained devices retain their DMA allocations after module unload.
-        for tree in trees.iter_mut().filter(|tree| tree.active) {
-            tree.free_metadata();
+        retire_page_trees(trees.as_mut_slice(), pools, |_| true);
+        for pool in pools.pools.iter_mut() {
+            pool.free_pages();
         }
-        pools.pages.clear_and_free();
         pools.pools.clear_and_free();
         trees.clear_and_free();
     }
 }
 
-fn cleanup_page_trees(
+fn retire_page_trees(
     trees: &mut [SysmemPageTree],
     pools: &mut SemaphorePoolTable,
-    retains_dma: impl Fn(u32) -> bool,
+    can_retire: impl Fn(&SysmemPageTree) -> bool,
 ) {
-    for tree in trees.iter_mut() {
-        if tree.active && !retains_dma(tree.gpu_id) {
-            tree.destroy();
-        }
+    for tree in trees.iter_mut().filter(|tree| tree.active && can_retire(tree)) {
+        tree.destroy(pools);
     }
-    pools.free_unmapped(trees, None);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn add_reference(pools: &mut SemaphorePoolTable, index: usize, tree: &mut SysmemPageTree) {
+        let slot = tree.semaphore_pool_slot(index).unwrap();
+        tree.reference_semaphore_pool(slot, index, &mut pools.pools.as_mut_slice()[index]);
+    }
+
+    fn read_pte(tree: &SysmemPageTree, va: u64) -> u64 {
+        let (i3, i2, i1, i0, ip) = tree.indices(va);
+        let root = tree.pde3(va).unwrap();
+        let pt = [i3, i2, i1, i0]
+            .into_iter()
+            .fold(root, |parent, slot| tree.find_child(parent, slot).unwrap());
+        let page = tree.pages.as_slice()[pt];
+        unsafe { *page.cpu.cast::<u64>().add(usize::from(ip)) }
+    }
+
     #[test]
-    fn cleanup_retains_semaphore_pool_backing_until_page_tree_is_retired() {
-        let mut trees = [
-            (1, 1, TreeHold::Kept),
-            (1, 2, TreeHold::Kept),
-            (2, 2, TreeHold::Normal),
-            (2, 3, TreeHold::Normal),
-        ]
-        .map(|(owner, gpu_id, hold)| {
+    fn failed_semaphore_invalidation_keeps_backing_and_retry_only_invalidates() {
+        let base = PAGE_4K;
+        let mut pools = SemaphorePoolTable::new();
+        assert_eq!(pools.alloc(1, base, PAGE_4K), status::OK);
+        let index = pools.find_pool(1, base).unwrap();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(tree.write_pte_4k(base, 1));
+        add_reference(&mut pools, index, &mut tree);
+        let trees = slice::from_mut(&mut tree);
+        assert_eq!(pools.release_pool(index, trees, |_, _| Err(status::BUSY_RETRY)), Err(status::BUSY_RETRY));
+        assert_eq!(pools.find_pool(1, base), Some(index));
+        assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
+        assert_eq!(read_pte(&trees[0], base), 0);
+
+        assert!(trees[0].write_pte_4k(base, 3));
+        assert_eq!(pools.release_pool(index, trees, |_, _| Ok(())), Ok(()));
+        assert!(pools.pools.as_slice()[index].pages.is_empty());
+        assert_eq!(pools.pools.as_slice()[index].tree_refs, 0);
+        assert_eq!(read_pte(&trees[0], base), 3);
+        trees[0].destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn closing_pools_remain_allocated_until_their_last_tree_retires() {
+        let mut trees = [(1, 1), (1, 2), (2, 2), (2, 3)].map(|(owner, gpu_id)| {
             let mut tree = SysmemPageTree::new();
             tree.active = true;
             tree.gpu_id = gpu_id;
             tree.owner = owner;
-            tree.hold = hold;
+            tree.hold = TreeHold::Kept;
+            assert_eq!(tree.alloc_page(0), Some(0));
             tree
         });
-
         let mut pools = SemaphorePoolTable::new();
         for (owner, page, mapped_trees) in [
             (1, 1, &[0usize, 1][..]),
@@ -2412,43 +2429,34 @@ mod tests {
         ] {
             let base = page * PAGE_4K;
             assert_eq!(pools.alloc(owner, base, PAGE_4K), status::OK);
-            let index = pools.find_pool(owner, base).unwrap() as u32;
+            let index = pools.find_pool(owner, base).unwrap();
             for &tree_index in mapped_trees {
                 let tree = &mut trees[tree_index];
-                let slot = tree.semaphore_pool_slot(index).unwrap();
-                tree.semaphore_pools.as_mut_slice()[slot] = Some(index);
+                add_reference(&mut pools, index, tree);
+                add_reference(&mut pools, index, tree);
             }
         }
-        let pool_pages = |pools: &SemaphorePoolTable| {
-            pools
-                .pages
-                .iter()
-                .filter(|page| !page.cpu.is_null())
-                .map(|page| page.pool)
+        let live_pools = |pools: &SemaphorePoolTable| {
+            pools.pools.iter().enumerate()
+                .filter_map(|(index, pool)| (!pool.pages.is_empty()).then_some((index, pool.tree_refs)))
                 .collect::<Vec<_>>()
         };
 
-        pools.release_file_pools(1, &mut trees);
-        assert_eq!(pool_pages(&pools), [0, 1, 2, 3]);
-        assert_eq!(pools.find_pool(KEPT_OWNER, PAGE_4K), Some(0));
-        trees[0].owner = KEPT_OWNER;
-        trees[1].owner = KEPT_OWNER;
+        pools.release_file_pools(1);
+        assert_eq!(live_pools(&pools), [(0, 2), (1, 1), (2, 1), (3, 0)]);
+        pools.release_file_pools(2);
+        assert_eq!(live_pools(&pools), [(0, 2), (1, 1), (2, 1)]);
+        retire_page_trees(&mut trees, &mut pools, |tree| tree.gpu_id == 3);
+        assert_eq!(live_pools(&pools), [(0, 2), (1, 1)]);
 
-        cleanup_page_trees(&mut trees, &mut pools, |gpu| gpu <= 2);
-        assert_eq!(pool_pages(&pools), [0, 1]);
-        assert!(!trees[3].active);
-        assert_eq!(pools.find_pool(2, PAGE_4K), Some(1));
-
-        cleanup_page_trees(&mut trees, &mut pools, |gpu| gpu == 1);
-        assert_eq!(pool_pages(&pools), [0]);
+        retire_page_trees(&mut trees, &mut pools, |tree| tree.gpu_id == 2);
+        assert_eq!(live_pools(&pools), [(0, 1)]);
         assert!(!trees[1].active);
         assert!(!trees[2].active);
 
-        cleanup_page_trees(&mut trees, &mut pools, |_| false);
+        retire_page_trees(&mut trees, &mut pools, |tree| tree.gpu_id == 1);
         assert!(!trees[0].active);
-        assert!(pool_pages(&pools).is_empty());
-
-        pools.pages.clear_and_free();
+        assert!(live_pools(&pools).is_empty());
         pools.pools.clear_and_free();
     }
 }

@@ -1253,7 +1253,7 @@ static void retry_worker(struct work_struct *work)
     if (owner->retiring_dma) {
         bool stopping = READ_ONCE(dma_retries_stopping);
 
-        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci), stopping) && !stopping) {
+        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci), stopping)) {
             schedule_retry(owner);
             return;
         }

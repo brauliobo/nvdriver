@@ -2442,17 +2442,19 @@ impl DerefMut for NativeDma {
     }
 }
 
-fn retry_dma_leases(gpu_id: u32, _stopping: bool) -> bool {
+fn retry_dma_leases(gpu_id: u32, stopping: bool) -> bool {
     let mut drained = true;
     for slot in &NATIVE_DMA_RETIREMENTS {
         drained &= slot.retry(gpu_id, |dma| dma.abandon_pci().is_ok());
     }
     #[cfg(not(nv_rs_edu_guest))]
-    {
+    let rmapi_drained = {
         drained &= crate::ga10x::retry_retained_dma(gpu_id);
-        drained &= crate::rmapi_node::retire_removed_pci_engine(gpu_id, _stopping);
-    }
-    drained
+        crate::rmapi_node::retire_removed_pci_engine(gpu_id)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let rmapi_drained = true;
+    rmapi_drained && (drained || stopping)
 }
 
 #[unsafe(no_mangle)]

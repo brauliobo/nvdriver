@@ -48,6 +48,7 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
+extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -395,7 +396,7 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
-static void nv_rs_uvm_retire_gpu_dev_dma(struct device *dev, bool drained)
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
     u32 dead_head;
@@ -413,22 +414,18 @@ static void nv_rs_uvm_retire_gpu_dev_dma(struct device *dev, bool drained)
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!found)
             break;
-        if (drained) {
-            dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-            put_page(rec.page);
-            put_device(rec.dev);
-        }
+        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(rec.page);
+        put_device(rec.dev);
     }
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+void nv_rs_uvm_retire_pci_dma(struct device *dev)
 {
-    nv_rs_uvm_retire_gpu_dev_dma(dev, true);
-}
-
-void nv_rs_uvm_abandon_gpu_dev(struct device *dev)
-{
-    nv_rs_uvm_retire_gpu_dev_dma(dev, false);
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_retire_gpu_page_trees(dev);
+    nv_rs_uvm_unmap_gpu_dev(dev);
+    mutex_unlock(&nv_rs_uvm_lock);
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)

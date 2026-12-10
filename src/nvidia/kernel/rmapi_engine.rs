@@ -5656,7 +5656,7 @@ impl LiveEngine {
 
     fn has_retirement_work(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
-        if self.deferred_bar1.is_some() {
+        if self.deferred_bar1.is_some() || !self.removing_pci.is_null() {
             return true;
         }
         self.pt_quiescence_unconfirmed() || self.has_pascal_userd_bar1()
@@ -8632,11 +8632,21 @@ impl LiveEnginePool {
 
     #[cfg(all(test, not(nv_rs_edu_guest)))]
     pub(crate) fn with_test_unmap_recovery(&mut self, gpu_id: u32, check: impl FnOnce(&mut Self)) {
+        self.set_test_unmap_recovery(gpu_id);
+        check(self);
+        self.clear_test_engine();
+    }
+
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn set_test_unmap_recovery(&mut self, gpu_id: u32) {
         let engine = &mut self.engines[0];
         engine.gpu_id = gpu_id;
         engine.record_pending_unmap_invalidation(0x1000);
         assert!(!engine.deactivate());
-        check(self);
+    }
+
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn clear_test_engine(&mut self) {
         self.engines[0].clear_and_free();
         self.engines[0] = LiveEngine::new();
     }
@@ -9425,14 +9435,19 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn shutdown_quiesced(&mut self) {
+    pub fn shutdown_quiesced(&mut self) -> bool {
+        let mut retired = true;
         for eng in self.engines.iter_mut() {
             if eng.active {
-                let _ = eng.deactivate();
-            } else if !eng.pt_quiescence_unconfirmed() {
+                retired &= eng.deactivate();
+            }
+            if eng.has_retirement_work() || eng.runtime_bar1_reserved {
+                retired = false;
+            } else {
                 eng.clear_and_free();
             }
         }
+        retired
     }
 
     #[allow(dead_code)]
@@ -15974,7 +15989,8 @@ mod tests {
         );
         eng2.record_pending_unmap_invalidation(pdb_a);
         eng2.record_pending_unmap_invalidation(pdb_b);
-        pool2.shutdown_quiesced();
+        assert!(!pool2.shutdown_quiesced());
+        assert!(!pool2.shutdown_quiesced());
         mock.with(|m| m.fail_tlb_flush = false);
         assert!(pool2.has_retained_recovery(10));
         assert_eq!(pool2.engines[0].unresolved_pd_migrations.len(), 1);

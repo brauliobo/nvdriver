@@ -32,6 +32,8 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
+#[cfg(not(nv_rs_edu_guest))]
+const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
@@ -1843,22 +1845,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn retire_removed_pci_engine(gpu_id: u32, stopping: bool) -> bool {
+pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
     unsafe extern "C" {
         fn nv_rs_pci_drain_removed_dma(pci: *mut core::ffi::c_void) -> i32;
-        fn nv_rs_rmapi_unmap_pci_dma(pci: *mut core::ffi::c_void);
-        fn nv_rs_rmapi_abandon_pci_dma(pci: *mut core::ffi::c_void);
+        fn nv_rs_rmapi_retire_pci_dma(pci: *mut core::ffi::c_void);
         fn nv_rs_pci_put(pci: *mut core::ffi::c_void);
     }
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     engines.retire_removed_pci(gpu_id, |pci| {
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
-            if stopping {
-                unsafe { nv_rs_rmapi_abandon_pci_dma(pci) };
-            }
             return false;
         }
-        unsafe { nv_rs_rmapi_unmap_pci_dma(pci) };
+        unsafe { nv_rs_rmapi_retire_pci_dma(pci) };
         if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
             node.recover_mem_mapper_map_pins(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine, gpu_id, true);
         }
@@ -3648,6 +3646,19 @@ impl Drop for TestRmapiNode {
     }
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
+    let node = test_rmapi_node();
+    let engines = test_engine_pool();
+    unsafe { (&mut *engines).set_test_unmap_recovery(42) };
+    let result = unsafe { nv_rs_rmapi_close(node.node, CLOSE_SHUTDOWN_OWNER) };
+    assert_eq!(result, EBUSY);
+    assert_eq!(unsafe { RMAPI_NODE_PTR }, node.node);
+    assert!(unsafe { (&*engines).has_retained_recovery(42) });
+    unsafe { (&mut *engines).clear_test_engine() };
+}
+
 /// Gives the GPU the lowest minor number no listed GPU has and returns it.
 ///
 /// # Safety
@@ -5255,9 +5266,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         if owner == CLOSE_SHUTDOWN_OWNER {
             #[cfg(not(nv_rs_edu_guest))]
             {
+                if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced() {
+                    return EBUSY;
+                }
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
-                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced();
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
                 build_versions::clear();
                 RMAPI_NODE_PTR = ptr::null_mut();

@@ -39,7 +39,20 @@ int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
     *phys = (uintptr_t)*cpu;
     return *cpu ? 0 : -ENOMEM;
 }
+int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *coherent)
+{
+    if (dev)
+        abort();
+    *coherent = false;
+    return nv_rs_uvm_alloc_pt_page(dma, cpu);
+}
 void nv_rs_uvm_free_pt_page(void *cpu) { free(cpu); }
+void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
+{
+    if (dev || dma != (uintptr_t)cpu || coherent || offset > 4096 - sizeof(val))
+        abort();
+    *(u64 *)((unsigned char *)cpu + offset) = val;
+}
 void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coherent)
 {
     (void)dev;
@@ -76,7 +89,6 @@ void nv_rs_uvm_fault_poll_start(void) {}
     }
 
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_write64_for_dev, void *, void *, u64, bool, u32, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
@@ -88,6 +100,8 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
+UNEXPECTED_KERNEL_CALL(void, put_pid, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
@@ -96,7 +110,6 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_write32_irq, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_abandon_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
@@ -134,6 +147,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_unmap_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)

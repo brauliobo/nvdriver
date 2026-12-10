@@ -312,13 +312,13 @@ impl Backend for Mock {
     }
     /// As `KernelUvmBackend::semaphore_pool_free`: the pages stay, owned by no file, while a
     /// page tree of the file may map them for a channel that was not confirmed stopped.
-    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
         if self.trees.iter().any(|tree| tree.hold.keeps_memory()) {
             self.log.push(format!("pool_disown {base:x}"));
+            Ok(status::OK)
         } else {
-            self.log.push(format!("pool_free {base:x}"));
+            Ok(self.step("pool_free", format!("pool_free {base:x}")))
         }
-        Ok(())
     }
     /// The eager path of `KernelUvmBackend::managed_map_cpu_gpu` (no replayable fault
     /// buffer): new pages go into every page tree of the file that takes new mappings, and on
@@ -2347,6 +2347,30 @@ fn an_unconfirmed_stop_holds_the_semaphore_pools_right_away() {
         .unwrap()
         .ranges()
         .all(|range| !matches!(range.kind, RangeKind::SemaphorePool { .. })));
+}
+
+#[test]
+fn semaphore_pool_va_stays_reserved_when_release_needs_retry() {
+    const BASE: u64 = 0x20_0000;
+    let (mut file, mut mock) = ready();
+    assert_eq!(pool(&mut file, &mut mock, BASE, 0x1000, &[], 0), 0);
+
+    mock.fail = Some(("pool_free", status::BUSY_RETRY));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, BASE, 0x1000),
+        status::BUSY_RETRY.0
+    );
+    assert_eq!(
+        pool(&mut file, &mut mock, BASE, 0x1000, &[], 0),
+        status::UVM_ADDRESS_IN_USE.0
+    );
+
+    mock.fail = None;
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, BASE, 0x1000),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, BASE, 0x1000, &[], 0), 0);
 }
 
 /// The eager managed mapping (no replayable fault buffer) maps new pages into every page tree
