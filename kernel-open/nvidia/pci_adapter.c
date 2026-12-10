@@ -22,6 +22,7 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-map-ops.h>
 #include <linux/pm_runtime.h>
 #include <linux/workqueue.h>
 #include <linux/vgaarb.h>
@@ -156,7 +157,6 @@ struct nv_rs_pci {
     bool aer_recovering;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
-    struct nv_rs_dma_context *abandoned_dma;
     bool retained_dma;
     bool gsp_dma_retained;
     bool devinit_dma_retained;
@@ -206,12 +206,11 @@ static void nv_rs_pci_release(struct kref *ref)
     claim->bar1 = p->bar1;
     claim->bar1_wc = p->bar1_wc;
     claim->bar2 = p->bar2;
-    claim->dma = p->abandoned_dma;
     claim->devinit_dma_retained = p->devinit_dma_retained;
     /* Keep the main registry entry visible until the claim is published or released. */
     if (!claim->dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
-    nvdriver_pci_release_claim(claim, p->removed_dma_drained);
+    nvdriver_pci_release_claim(claim);
     if (p->retained_dma) {
         struct nv_rs_pci **link;
         mutex_lock(&retained_lock);
@@ -539,6 +538,13 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 #ifndef NV_RS_PCI_HOST_FIXTURE
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
+}
+void nv_rs_pci_finish_remove(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->access);
+    if (p->claim->dma && !nv_rs_pci_confirm_removed_dma_locked(p))
+        nvdriver_pci_reap_claim_dma(p->claim);
+    mutex_unlock(&p->access);
 }
 /* The PCI core serializes probe and unbind with the device lock. On
  * deletion, only a PCI function already marked disconnected can be reaped. */
@@ -972,6 +978,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     memcpy(p->claim->name, "nvidia_rs", sizeof(p->claim->name));
     p->pdev = pci_dev_get(pdev);
     p->claim->pdev = p->pdev;
+    p->claim->direct_dma = nv_rs_pci_dma_is_direct(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
     error = pci_request_region(pdev, 0, p->claim->name);
@@ -1087,8 +1094,8 @@ void nv_rs_pci_abandon_dma_context(struct nv_rs_pci *p, struct nv_rs_dma_context
                                    struct nv_rs_dma_context **next)
 {
     mutex_lock(&p->access);
-    *next = p->abandoned_dma;
-    p->abandoned_dma = ctx;
+    *next = p->claim->dma;
+    p->claim->dma = ctx;
     p->dma_users--;
     nv_rs_pci_track_retained_dma_locked(p);
     mutex_unlock(&p->access);

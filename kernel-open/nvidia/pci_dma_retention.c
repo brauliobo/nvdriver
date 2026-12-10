@@ -2,6 +2,7 @@
 #ifndef NV_RS_PCI_HOST_FIXTURE
 #include <linux/device/bus.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-map-ops.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -32,21 +33,24 @@ int nvdriver_pci_drain_dma(struct pci_dev *pdev)
     return 0;
 }
 
+void nvdriver_pci_reap_claim_dma(struct nv_rs_pci_claim *claim)
+{
+    nv_rs_dma_context_reap_abandoned(claim->dma);
+    claim->dma = NULL;
+}
+
 static void nv_rs_pci_free_claim(struct nv_rs_pci_claim *claim)
 {
     struct pci_dev *pdev = claim->pdev;
-    bool retained = claim->dma || claim->devinit_dma_retained;
 
-    nv_rs_dma_context_reap_abandoned(claim->dma);
     if (claim->bar2) pci_iounmap(pdev, claim->bar2);
     if (claim->bar1_wc) iounmap(claim->bar1_wc);
     if (claim->bar1) pci_iounmap(pdev, claim->bar1);
     pci_iounmap(pdev, claim->bar0);
     pci_disable_device(pdev);
     pci_release_region(pdev, 0);
-    if (retained)
-        dev_info(&pdev->dev, "%s DMA cleanup complete; BAR0 released\n",
-                 claim->devinit_dma_retained ? "Devinit" : "Retained");
+    if (claim->devinit_dma_retained)
+        dev_info(&pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
     pci_dev_put(pdev);
     kfree(claim);
 }
@@ -69,23 +73,21 @@ static void nv_rs_pci_unpin_claim(void)
 #endif
 }
 
-void nvdriver_pci_release_claim(struct nv_rs_pci_claim *claim, bool drained)
+void nvdriver_pci_release_claim(struct nv_rs_pci_claim *claim)
 {
-    if (!claim->dma || drained) {
+    if (!claim->dma) {
         nv_rs_pci_free_claim(claim);
         return;
     }
     mutex_lock(&claim_lock);
-    if (!pci_dev_is_disconnected(claim->pdev)) {
-        nv_rs_pci_pin_claim();
+    nv_rs_pci_pin_claim();
+    if (claim->direct_dma)
         dev_warn(&claim->pdev->dev, "GSP DMA and BAR0 claim retained pending drain or disconnect\n");
-        claim->next = retained_claims;
-        retained_claims = claim;
-        mutex_unlock(&claim_lock);
-        return;
-    }
+    else
+        dev_warn(&claim->pdev->dev, "GSP DMA and BAR0 claim quarantined; original binding DMA configuration required\n");
+    claim->next = retained_claims;
+    retained_claims = claim;
     mutex_unlock(&claim_lock);
-    nv_rs_pci_free_claim(claim);
 }
 
 int nvdriver_pci_recover_claim(struct pci_dev *pdev)
@@ -97,10 +99,14 @@ int nvdriver_pci_recover_claim(struct pci_dev *pdev)
     for (link = &retained_claims; (claim = *link); link = &claim->next) {
         if (claim->pdev != pdev)
             continue;
-        if (!pci_dev_is_disconnected(pdev))
+        if (!claim->direct_dma || !nv_rs_pci_dma_is_direct(pdev))
+            error = -EBUSY;
+        else if (!pci_dev_is_disconnected(pdev))
             error = nvdriver_pci_drain_dma(pdev);
         if (!error) {
             *link = claim->next;
+            nvdriver_pci_reap_claim_dma(claim);
+            dev_info(&pdev->dev, "Retained DMA cleanup complete; releasing BAR0\n");
             nv_rs_pci_free_claim(claim);
             nv_rs_pci_unpin_claim();
         }
@@ -112,7 +118,6 @@ int nvdriver_pci_recover_claim(struct pci_dev *pdev)
 
 static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long event)
 {
-    /* DEL_DEVICE still has the DMA domain used to allocate the backing. */
     if (event == BUS_NOTIFY_UNBOUND_DRIVER ||
         (event == BUS_NOTIFY_DEL_DEVICE && pci_dev_is_disconnected(pdev)))
         nvdriver_pci_recover_claim(pdev);
@@ -120,6 +125,7 @@ static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
 EXPORT_SYMBOL_GPL(nvdriver_pci_drain_dma);
+EXPORT_SYMBOL_GPL(nvdriver_pci_reap_claim_dma);
 EXPORT_SYMBOL_GPL(nvdriver_pci_release_claim);
 EXPORT_SYMBOL_GPL(nvdriver_pci_recover_claim);
 

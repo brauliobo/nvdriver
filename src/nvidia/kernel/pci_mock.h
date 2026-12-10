@@ -68,7 +68,9 @@ struct nv_rs_pci;
 static inline bool nv_rs_gpu_pm_retry_dma_leases(struct nv_rs_pci *p) { (void)p; return true; }
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;};
+struct device {u64 mask,stream;bool locked;const void *dma_ops,*dma_range_map;bool iommu,dma_pending;};
+static inline const void *get_dma_ops(struct device *d) { return d->dma_ops; }
+static inline bool device_iommu_mapped(struct device *d) { return d->iommu; }
 static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)
@@ -81,7 +83,7 @@ struct pci_host_bridge {bool preserve_config;};
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
-unsigned int saves;
+unsigned int saves, pending_timeouts;
 int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
@@ -113,7 +115,8 @@ static unsigned int fixture_pci_claim_refs;
 enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
 static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
 {
-    (void)dev; (void)len; (void)address;
+    (void)len;
+    assert(!address || ((dev->dma_ops || dev->iommu) && !dev->dma_pending));
     kfree(cpu);
 }
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
@@ -222,7 +225,14 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 #endif
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
-    return !p->pending_timeout;
+    if (p->pending_timeouts) {
+        p->pending_timeouts--;
+        return false;
+    }
+    if (p->pending_timeout)
+        return false;
+    p->dev.dma_pending = false;
+    return true;
 }
 static void udelay(unsigned long us) { (void)us; }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)

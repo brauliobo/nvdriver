@@ -1562,5 +1562,6 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_pci_retire_gsp_dma(owner->pci);
+    nv_rs_pci_finish_remove(owner->pci);
     nv_rs_gpu_release_driver(owner->gpu);
 }

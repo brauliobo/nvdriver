@@ -224,6 +224,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
+    nv_rs_pci_finish_remove(lease);
     nv_rs_pci_put(lease);
     return error;
 }

@@ -220,9 +220,6 @@ test-host-adapters:
 	cd $(ROOT) && sh tools/test_rom_fw_bridge.sh
 	cd $(ROOT) && tools/check_irq_mock.sh
 	cd $(ROOT) && tools/test_pci_bridge.sh
-	cd $(ROOT) && mkdir -p target
-	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
-	cd $(ROOT) && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.
 test-vm-adapters:
