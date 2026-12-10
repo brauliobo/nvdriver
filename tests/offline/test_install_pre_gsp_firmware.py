@@ -14,6 +14,15 @@ STAGED = Path("target/firmware") / FIRMWARE
 RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 RETENTION = "nvidia_rs_dma_retention"
 BUILD_ID = ".note.gnu.build-id"
+LEGACY_IOCTL_SHIM = """
+from pathlib import Path
+
+def ioctl(fd, request, buffer):
+    if request != 0xc90046c8:
+        raise ValueError(f"unexpected ioctl request {request:#x}")
+    buffer[:] = Path("/work/cards").read_bytes()
+    return 0
+"""
 HOOKS = r"""
 make() {
     [ "${FAIL_BUILD:-0}" = 0 ] || return 96
@@ -339,6 +348,10 @@ class InstallPreGspFirmware(unittest.TestCase):
             built, note = self.module_with_build_id(work, "built", uvm_sysfs_compat=supports_compat, depends=RETENTION)
             for module in ("nvidia_rs", RETENTION):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
+            first_activation_failure = settings.get("FAIL_NEW_CORE") and not working_core and retention_refs is None
+            if first_activation_failure:
+                retention_image, retention_note = self.module_with_build_id(work, "replacement-retention")
+                shutil.copyfile(retention_image, work / f"kernel-open/{RETENTION}.ko")
             if boot_case and boot_case.startswith("kmod "):
                 core, _ = self.module_with_build_id(
                     work, "core", uvm_sysfs_compat=supports_compat, depends=f"{RETENTION},hwmon", extra_assembly=".text\n.quad retention_probe\n",
@@ -408,14 +421,7 @@ class InstallPreGspFirmware(unittest.TestCase):
                         struct.pack_into("<I", cards, index * 72 + 56, minor)
                     (work / "cards").write_bytes(cards)
                     (work / "fake-ioctl").mkdir()
-                    (work / "fake-ioctl/fcntl.py").write_text("""
-from pathlib import Path
-
-def ioctl(fd, request, buffer):
-    assert request == 0xc90046c8
-    buffer[:] = Path("/work/cards").read_bytes()
-    return 0
-""")
+                    (work / "fake-ioctl/fcntl.py").write_text(LEGACY_IOCTL_SHIM)
             if previous_core is not None:
                 installed = work / "modules/test-kernel/updates/nvdriver"
                 installed.mkdir(parents=True)
@@ -625,6 +631,34 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertTrue(binding.exists())
                 if settings.get("LEGACY_RUNNING_CORE"):
                     self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
+                return proc
+            if first_activation_failure:
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                pending = work / "run/nvdriver-activation.pending"
+                commands = work / "module-commands"
+                expected = [f"insmod {RETENTION}", "insmod nvidia_rs"]
+                self.assertFalse(core_note.exists())
+                self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                if settings.get("REPLACEMENT_CLAIMS") == "1":
+                    self.assertIn("without a zero reference count", proc.stderr)
+                    self.assertTrue(pending.is_file())
+                    self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
+                    self.assertEqual(commands.read_text().splitlines(), expected)
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), retention_note)
+                    (retention / "refcnt").write_text("0\n")
+                    (retention / "notes" / BUILD_ID).write_bytes(previous)
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("does not match", result.stderr)
+                    self.assertTrue(pending.is_file())
+                    self.assertEqual(commands.read_text().splitlines(), expected)
+                    (retention / "notes" / BUILD_ID).write_bytes(retention_note)
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("Previous driver activation restored", result.stderr)
+                self.assertFalse(retention.exists())
+                self.assertFalse(pending.exists())
+                self.assertEqual(commands.read_text().splitlines(), [*expected, f"rmmod {RETENTION}"])
                 return proc
             if settings.get("FAIL_NEW_CORE") and not working_core:
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -1106,6 +1140,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     )
                     self.assertIn("ALLOW_MODPROBE_INSTALL_BYPASS=1", result.stderr)
 
+    def test_retention_site_install_rule_requires_explicit_bypass(self):
+        for configure in ("0", "1"):
+            for module in ("nvidia-rs-dma-retention", "nvidia_rs_dma_*"):
+                with self.subTest(configure=configure, module=module):
+                    result = self.exercise(
+                        PACKS, saved_options=f"install {module} /bin/false\n", refuse_policy=True,
+                        working_core=True, retention_refs=1, persistenced=True, CONFIGURE_MODPROBE=configure,
+                        previous_core="matching",
+                    )
+                    self.assertIn("ALLOW_MODPROBE_INSTALL_BYPASS=1", result.stderr)
+        self.exercise(PACKS, saved_options=f"install {RETENTION} /bin/false\n", ALLOW_MODPROBE_INSTALL_BYPASS="1")
+
     def test_managed_install_rule_does_not_exempt_a_separate_site_rule(self):
         _, _, _, managed_config = self.exercise(PACKS, CONFIGURE_MODPROBE=None, BIND_DEV_NODES="1")
         self.exercise(PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config)
@@ -1152,6 +1198,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             with self.subTest(mapping=mapping, target=target):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               CHECK_GPU_ALIAS=mapping, BIND_DEV_NODES="1", MODPROBE_ARGS=f"pci_target={target}")
+
+    def test_legacy_ioctl_shim_rejects_an_unexpected_request_with_optimization(self):
+        result = subprocess.run(
+            ["python3", "-O", "-c", LEGACY_IOCTL_SHIM + "\nioctl(0, 0, bytearray())"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertIn("ValueError: unexpected ioctl request 0x0", result.stderr)
 
     def test_legacy_multi_gpu_alias_uses_the_control_inventory(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
@@ -1352,6 +1405,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 
     def test_old_retention_is_replaced_after_claims_drain(self):
         self.exercise(PACKS, retention_refs=0, previous_core="matching")
+
+    def test_failed_first_activation_restores_absent_retention_when_unpinned(self):
+        for configure in ("0", "1"):
+            for claims in ("0", "1"):
+                with self.subTest(configure=configure, claims=claims):
+                    self.exercise(PACKS, previous_core="matching", CONFIGURE_MODPROBE=configure,
+                                  FAIL_NEW_CORE="1", REPLACEMENT_CLAIMS=claims)
 
     def test_retention_only_rollback_restores_the_snapshot_when_unpinned(self):
         for claims in ("0", "1"):

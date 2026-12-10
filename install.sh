@@ -27,7 +27,9 @@ CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
 modprobe_conf=/etc/modprobe.d/nvdriver.conf
 managed_modprobe_header='# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)'
-managed_install_start='dir=/lib/modules/$(uname -r)/updates/nvdriver; helper=$dir/load_nvdriver_module.sh; set --'
+managed_install_dir='dir=/lib/modules/$(uname -r)/updates/nvdriver;'
+managed_install_start="$managed_install_dir "'helper=$dir/load_nvdriver_module.sh; set --'
+managed_retention_install="$managed_install_dir "'exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -71,7 +73,7 @@ explicit_policy_marker='# Explicit installer options'
 
 check_saved_module_policy() {
   local saved_policy directive module options name arg header managed_install= managed_options=
-  local saved_mode=default saved_compat=none effective_compat=none
+  local saved_mode=default saved_compat=none effective_compat=none managed_retention_rule=
   local -a saved_args=() explicit_args=()
   local -A explicit_options=()
   boot_args=()
@@ -82,6 +84,9 @@ check_saved_module_policy() {
           if [[ $directive = install && $module = nvidia_rs && $options = "$managed_install_start "* ]]; then
             managed_install=$options
             read -r saved_mode saved_compat _ <<< "${options#"$managed_install_start "}"
+          elif [[ $directive = install && $module = nvidia_rs_dma_retention &&
+                  $options = "$managed_retention_install" ]]; then
+            managed_retention_rule=$options
           elif [[ $directive = options && $module = nvidia_rs ]]; then
             managed_options=$options
             if ! parse_module_options "$options"; then
@@ -131,7 +136,7 @@ check_saved_module_policy() {
   saved_install_rule=0
   override_managed_compat=0
   while read -r directive module options; do
-    if [[ $directive = install && nvidia_rs == $module ]]; then
+    if [[ $directive = install && ( nvidia_rs == $module || nvidia_rs_dma_retention == $module ) ]]; then
       if [[ $module = nvidia_rs && -n $managed_install && $options = "$managed_install" ]]; then
         saved_install_rule=1
         managed_install=
@@ -139,8 +144,10 @@ check_saved_module_policy() {
           override_managed_compat=1
           if [[ $options =~ $runtime_default_pattern ]]; then saved_defaults_runtime=1; fi
         fi
+      elif [[ $module = nvidia_rs_dma_retention && -n $managed_retention_rule && $options = "$managed_retention_rule" ]]; then
+        managed_retention_rule=
       elif [[ ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
-        echo "ABORT: a saved nvidia_rs modprobe install rule applies." >&2
+        echo "ABORT: a saved modprobe install rule applies: $module." >&2
         echo "       Set ALLOW_MODPROBE_INSTALL_BYPASS=1 only if you intend to bypass it for the immediate load." >&2
         exit 1
       fi
@@ -622,7 +629,8 @@ read_installation_snapshot() {
 finish_rollback() {
   restore_installation || return
   if sudo test -f "$restore_dir/no-core"; then
-    sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" || {
+    sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" \
+      "$stage_dir/nvidia_rs_dma_retention.ko" || {
       echo "ABORT: recovery incomplete; could not restore DMA retention from $restore_dir." >&2
       return 1
     }
@@ -729,8 +737,11 @@ if [ -d /sys/module/nvidia_rs ]; then
   had_running_core=1
   saved_running_state=1
   sudo sh tools/load_nvdriver_module.sh --locked --save-pair "$restore_dir" "$INSTALL_DIR" "$INSTALL_DIR/nvidia_rs.ko"
-elif [[ $preflight_status = 0 && -d /sys/module/nvidia_rs_dma_retention ]]; then
-  read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
+elif [ "$preflight_status" = 0 ]; then
+  retention_refs=0
+  if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+    read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
+  fi
   if [ "$retention_refs" = 0 ]; then
     sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$INSTALL_DIR" \
       kernel-open/nvidia_rs_dma_retention.ko
@@ -915,7 +926,7 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
-    printf '%s\n' 'install nvidia_rs_dma_retention dir=/lib/modules/$(uname -r)/updates/nvdriver; exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
+    printf 'install nvidia_rs_dma_retention %s\n' "$managed_retention_install"
     printf '%s %s %q' "install nvidia_rs $managed_install_start" "$compat_mode" "$compat_arg"
     printf '%s' ' $CMDLINE_OPTS; mode=$1; compat=$2; shift 2;'
     printf ' runtime_default=%s;' "$boot_runtime_default"

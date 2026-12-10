@@ -264,6 +264,10 @@ stage_dma_retention_pair() (
     printf '%s\n' "$hashes" | "$@" tee "$dest/dma-retention-pair.sha256" >/dev/null
 )
 
+desktop_boot_uses_module_payload() {
+    [ -f "$1" ] && grep -Fxq '# nvdriver desktop boot payload v1' "$1"
+}
+
 stage_nvdriver_companions() (
     dest=$1
     shift

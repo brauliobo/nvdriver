@@ -1,4 +1,5 @@
 """Exercise desktop module installation and boot in a private namespace."""
+import gzip
 import hashlib
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ CORE = "nvidia_rs.ko"
 RETENTION = "nvidia_rs_dma_retention.ko"
 PAIR = (CORE, RETENTION)
 RECORD = "dma-retention-pair.sha256"
+UVM_BRIDGE = "nvidia_rs_uvm_bridge.ko"
 HOOKS = HOOKS + r'''
 install() {
     command install "$@" || return
@@ -24,11 +26,20 @@ install() {
         companions:*nvidia_rs_drm.ko*) return 84 ;;
     esac
 }
+python3() {
+    if [ "${FAIL_EXCHANGE:-}" = 1 ]; then
+        /work/sbin/nvidia-rs-boot.sh || return
+        return 86
+    fi
+    command python3 "$@"
+}
+ps() { :; }
 uname() { echo test-kernel; }
 depmod() {
     local status=0
     flock -n -E 89 /run/nvdriver-dma-retention.lock true || status=$?
     [ "$status" = 89 ] || return 90
+    if [ "${INTERRUPT_DEPMOD:-}" = 1 ]; then kill -KILL "$$"; fi
     return "${DEPMOD_STATUS:-0}"
 }
 mokutil() { :; }
@@ -92,6 +103,8 @@ class DesktopInstallModules(unittest.TestCase):
             directory.mkdir(parents=True)
         script = "install_desktop_boot.sh"
         (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
+        reload = "reload_stage1.sh"
+        (work / "tools" / reload).write_text(desktop_fixture_script((ROOT / "tools" / reload).read_text()))
         for script in ("sign_modules.sh", "dma_retention_module.sh"):
             shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
         sign_file = work / "sign-file"
@@ -160,6 +173,55 @@ class DesktopInstallModules(unittest.TestCase):
             self.assertEqual((self.installed / Path(relative).name).read_text(), "previous " + relative)
         self.assertFalse((self.work / "signed").exists())
         self.assertFalse(self.record.exists())
+
+    def test_installed_uvm_bridge_is_required_and_replaced(self):
+        bridge = self.installed / f"{UVM_BRIDGE}.gz"
+        bridge.write_bytes(gzip.compress(b"previous UVM bridge"))
+        result = self.run_script("/work/tools/install_desktop_boot.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(UVM_BRIDGE, result.stderr)
+        self.assertEqual(gzip.decompress(bridge.read_bytes()), b"previous UVM bridge")
+        self.assertFalse((self.work / "signed").exists())
+        self.assertFalse(self.record.exists())
+        source = self.work / "kernel-open/uvm_bridge" / UVM_BRIDGE
+        source.parent.mkdir()
+        source.write_bytes(b"updated UVM bridge")
+        self.install()
+        self.assertFalse(bridge.exists())
+        self.assertEqual((self.installed / UVM_BRIDGE).read_bytes(), b"updated UVM bridgesigned")
+
+    def legacy_boot_loader(self):
+        path = self.work / "sbin/nvidia-rs-boot.sh"
+        path.write_text('#!/bin/sh\ncat /work/modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko > /work/legacy-boot\n')
+        path.chmod(0o755)
+
+    def test_interrupted_publication_keeps_the_previous_boot_consumer_usable(self):
+        self.legacy_boot_loader()
+        result = self.run_script("/work/tools/install_desktop_boot.sh", FAIL_EXCHANGE="1")
+        self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
+        self.assertEqual((self.work / "legacy-boot").read_text(), "previous " + CORE)
+        self.assertFalse(self.record.exists())
+        self.install()
+        self.boot()
+        self.assertTrue(self.loads())
+
+    def test_boot_loader_is_published_even_if_depmod_is_interrupted(self):
+        self.legacy_boot_loader()
+        result = self.run_script("/work/tools/install_desktop_boot.sh", INTERRUPT_DEPMOD="1")
+        self.assertIn(result.returncode, (-9, 137), result.stdout + result.stderr)
+        self.assertTrue(self.record.is_file())
+        self.boot()
+        self.assertTrue(self.loads())
+        self.assertFalse((self.work / "legacy-boot").exists())
+
+    def test_stage1_reload_refuses_an_old_boot_consumer_before_publication(self):
+        self.legacy_boot_loader()
+        result = self.run_script("/work/tools/reload_stage1.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install_desktop_boot.sh", result.stderr)
+        self.assertEqual((self.installed / CORE).read_text(), "previous " + CORE)
+        self.assertFalse((self.work / "signed").exists())
+        self.assertFalse(self.loads())
 
     def test_complete_build_signs_and_records_the_installed_pair_before_depmod(self):
         self.install()

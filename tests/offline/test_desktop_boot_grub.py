@@ -71,7 +71,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.boot_loader = (work / "sbin/nvidia-rs-boot.sh").read_text()
+            self.boot_loader = next((work / "modules").glob("*/updates/nvidia-rs/nvidia-rs-boot.sh")).read_text()
             entries = (work / "etc/grub.d/42_nvidia_rs").read_text()
             linux_lines = [line for line in entries.splitlines() if line.startswith("\tlinux\t")]
             self.assertEqual(len(linux_lines), 2, entries)

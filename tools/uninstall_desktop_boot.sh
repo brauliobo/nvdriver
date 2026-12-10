@@ -12,7 +12,7 @@ DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 
 systemctl disable nvidia-rs-boot.service 2>/dev/null || true
 rm -f /etc/systemd/system/nvidia-rs-boot.service
-rm -f /usr/local/sbin/nvidia-rs-boot.sh
+rm -f /usr/local/sbin/nvidia-rs-boot.sh{,.previous}
 rm -f /etc/udev/rules.d/72-nvidia-rs.rules
 rm -f /etc/grub.d/42_nvidia_rs
 rm -f /etc/default/grub.d/42-nvidia-rs-saved.cfg
@@ -21,7 +21,7 @@ if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
                   nvidia_rs_modeset_bridge; do
         rm -f -- "$DEST_DIR/$module.ko"
     done
-    rm -f -- "$DEST_DIR"/{dma-retention-pair.sha256,dma-retention-install.paired,dma_retention_module.sh}
+    rm -f -- "$DEST_DIR"/{dma-retention-pair.sha256,dma-retention-install.paired,dma_retention_module.sh,nvidia-rs-boot.sh}
     rmdir --ignore-fail-on-non-empty -- "$DEST_DIR"
 fi
 

@@ -25,8 +25,15 @@ class DesktopUninstallTests(unittest.TestCase):
                 owned.extend(modules / name for name in (
                     "dma-retention-pair.sha256", "dma-retention-install.paired", "dma_retention_module.sh",
                 ))
-                for module in owned:
-                    module.touch()
+                launchers = work / "sbin"
+                launchers.mkdir()
+                owned.extend([
+                    modules / "nvidia-rs-boot.sh",
+                    launchers / "nvidia-rs-boot.sh",
+                    launchers / "nvidia-rs-boot.sh.previous",
+                ])
+                for path in owned:
+                    path.touch()
                 other = modules / "nvidia_rs_uvm_bridge.ko"
                 if shared:
                     other.write_bytes(b"separately built bridge")
@@ -41,7 +48,7 @@ class DesktopUninstallTests(unittest.TestCase):
                      "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                      "--dev", "/dev", "--tmpfs", "/etc", "--tmpfs", "/usr/local",
-                     "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
+                     "--bind", str(launchers), "/usr/local/sbin", "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                      "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",
                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
                      "/bin/bash", "/work/uninstall.sh"], capture_output=True, text=True, timeout=5,

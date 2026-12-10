@@ -16,7 +16,7 @@ class DesktopStockModulesTests(unittest.TestCase):
     def test_stage1_loads_stock_modules_in_their_installed_format(self):
         # Render the same here-document as the installer without installing its units or boot files.
         installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
-        template = installer.split("cat > /usr/local/sbin/nvidia-rs-boot.sh <<EOF\n", 1)[1]
+        template = installer.split('cat > "$stage_dir/nvidia-rs-boot.sh" <<EOF\n', 1)[1]
         template = template.split("\nEOF\n", 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

@@ -159,6 +159,12 @@ module_matches_mok() {
 }
 
 acquire_dma_retention_lock
+BOOT_LOADER=/usr/local/sbin/nvidia-rs-boot.sh
+if [[ -e "$BOOT_LOADER" ]] &&
+   { ! desktop_boot_uses_module_payload "$BOOT_LOADER" || [ ! -x "${MOD_DIR}/nvidia-rs-boot.sh" ]; }; then
+    echo "error: run tools/install_desktop_boot.sh before replacing the Stage 1 boot modules." >&2
+    exit 1
+fi
 PAIR_SOURCE="${REPO_ROOT}/kernel-open"
 BRIDGE_SOURCE="${PAIR_SOURCE}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
 if [ ! -f "${PAIR_SOURCE}/nvidia_rs.ko" ] && [ ! -f "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" ]; then
