@@ -5157,16 +5157,29 @@ fn channel(
 ) -> Result<u32, i32> {
     let l = objs::channel_layout(g);
     if p.len() < l.user_end {
+        trace(
+            b"channel refused: params short (bytes, user_end)\0",
+            p.len() as u32,
+            l.user_end as u32,
+            0,
+            0,
+        );
         return Ok(ST_INVALID_ARGUMENT);
     }
     if g.gmc() && !nv_rs_core::gpu::gsp_gmc::rm_layout::sub_device_id_valid(rd(p, l.sub_device_id))
     {
+        trace(
+            b"channel refused: subDeviceId\0",
+            rd(p, l.sub_device_id),
+            0,
+            0,
+            0,
+        );
         return Ok(ST_INVALID_ARGUMENT);
     }
     let userd_off = rd64(p, l.userd_offset);
-    let userd_h = node
-        .classes
-        .resolve_memory_handle(client, rd(p, l.h_userd_memory));
+    let userd_raw = rd(p, l.h_userd_memory);
+    let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
     let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
     let userd_pa = match userd {
@@ -5176,7 +5189,34 @@ fn channel(
             scatter_id: 0,
             ..
         }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
-        _ => return Ok(ST_INVALID_ARGUMENT),
+        other => {
+            // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
+            let (kind, bytes, scatter) = match other {
+                None => (0, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::Video {
+                    bytes, scatter_id, ..
+                }) => (1, bytes, scatter_id),
+                Some(nv_rs_core::rmapi::memory::Backing::Register { .. }) => (2, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::System { .. }) => (3, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::Virtual { .. }) => (4, 0, 0),
+                Some(_) => (5, 0, 0),
+            };
+            trace(
+                b"channel refused: USERD (hUserdMemory, resolved, kind, scatter)\0",
+                userd_raw,
+                userd_h,
+                kind,
+                scatter,
+            );
+            trace(
+                b"channel refused: USERD (bytes lo, bytes hi, offset lo, offset hi)\0",
+                bytes as u32,
+                (bytes >> 32) as u32,
+                userd_off as u32,
+                (userd_off >> 32) as u32,
+            );
+            return Ok(ST_INVALID_ARGUMENT);
+        }
     };
     let (mut err_pa, mut err_token, mut err_off, mut err_size, mut err_vram, mut err_mem) =
         (0u64, 0u64, 0u64, 0u64, false, 0u32);
