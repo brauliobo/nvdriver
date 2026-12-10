@@ -4,6 +4,7 @@
 //! and `RmEnableVgpuSriovSysmemDirtyPageTracking` for live VM migration.
 
 use super::{chip_arch::ArchFamily, registers::RegisterIo};
+use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
 pub const MAX_VF_VMMU_GFIDS: usize = 32;
@@ -29,7 +30,14 @@ fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
 }
 
 fn vmmu_reg_accessible(word: u32) -> bool {
-    word != u32::MAX && !matches!(word & 0xfff0_0000, 0xbadf_0000 | 0xbad0_0000)
+    word != u32::MAX && word & 0xfff0_0000 != 0xbad0_0000
+}
+
+fn read_vmmu_word(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {
+    let value = io.read32(offset)?;
+    vmmu_reg_accessible(value)
+        .then_some(value)
+        .ok_or(status::INVALID_STATE)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,14 +59,14 @@ impl VmmuGeometry {
         } else {
             REG_PFB_PRI_MMU_VMMU_CFG0_GH100
         };
-        if let Ok(cfg0) = io.read32(reg) {
+        if let Ok(cfg0) = read_vmmu_word(io, reg) {
             let code = cfg0 & 7;
             let segments_per_gfid = if turing_registers {
                 cfg0 >> 22
             } else {
                 cfg0 >> 16
             };
-            if vmmu_reg_accessible(cfg0) && code <= 5 && segments_per_gfid != 0 {
+            if code <= 5 && segments_per_gfid != 0 {
                 return Self {
                     segment_bytes: (32u64 << 20) << code,
                     segments_per_gfid,
@@ -87,6 +95,36 @@ impl VmmuGeometry {
         base: u64,
         bytes: u64,
     ) -> Result<(), NvStatus> {
+        let span = self.segment_span(gfid, base, bytes)?;
+        let (ctl, enable) = if self.turing_registers {
+            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102, 0x101)
+        } else {
+            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 0x1)
+        };
+        let value = read_vmmu_word(io, ctl)?;
+        if value & enable != enable {
+            io.write32(ctl, value | enable)?;
+        }
+
+        self.update_table(io, gfid, span, true)
+    }
+
+    pub fn clear(
+        self,
+        io: &mut impl RegisterIo,
+        gfid: u32,
+        base: u64,
+        bytes: u64,
+    ) -> Result<(), NvStatus> {
+        let span = self.segment_span(gfid, base, bytes)?;
+        self.update_table(io, gfid, span, false)
+    }
+
+    pub fn validate_span(self, gfid: u32, base: u64, bytes: u64) -> Result<(), NvStatus> {
+        self.segment_span(gfid, base, bytes).map(|_| ())
+    }
+
+    fn segment_span(self, gfid: u32, base: u64, bytes: u64) -> Result<(u32, u32, u32), NvStatus> {
         let start = base / self.segment_bytes;
         let end = start
             .checked_add(bytes / self.segment_bytes)
@@ -102,18 +140,16 @@ impl VmmuGeometry {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
 
-        let (ctl, enable) = if self.turing_registers {
-            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102, 0x101)
-        } else {
-            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 0x1)
-        };
-        let value = io.read32(ctl)?;
-        if vmmu_reg_accessible(value) && value & enable != enable {
-            io.write32(ctl, value | enable)?;
-        }
+        Ok((start as u32, end as u32, words))
+    }
 
-        let start = start as u32;
-        let end = end as u32;
+    fn update_table(
+        self,
+        io: &mut impl RegisterIo,
+        gfid: u32,
+        (start, end, words): (u32, u32, u32),
+        enable: bool,
+    ) -> Result<(), NvStatus> {
         for word in start / 32..=(end - 1) / 32 {
             let first = word * 32;
             let lo = start.saturating_sub(first);
@@ -121,14 +157,22 @@ impl VmmuGeometry {
             let mask = (u32::MAX << lo) & (u32::MAX >> (32 - hi));
             let off = (gfid * words + word) * 4;
             let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + off;
-            let value = io.read32(table)?;
-            io.write32(table, value | mask)?;
-            if !self.turing_registers {
+            let mut valid_update = None;
+            if enable && !self.turing_registers {
                 let valid = REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + off;
-                let value = io.read32(valid)?;
-                if vmmu_reg_accessible(value) && value & mask != mask {
-                    io.write32(valid, value | mask)?;
+                let value = read_vmmu_word(io, valid)?;
+                if value & mask != mask {
+                    valid_update = Some((valid, value | mask));
                 }
+            }
+            let value = if mask == u32::MAX {
+                0
+            } else {
+                read_vmmu_word(io, table)?
+            };
+            io.write32(table, if enable { value | mask } else { value & !mask })?;
+            if let Some((valid, value)) = valid_update {
+                io.write32(valid, value)?;
             }
         }
         Ok(())
@@ -314,10 +358,68 @@ mod tests {
             ]
         );
         assert_eq!(
+            config.validate_span(2, 63 * seg, 2 * seg),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
             config.program(&mut io, 2, 63 * seg, 2 * seg),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(io.writes.len(), 3);
+        io.writes.clear();
+        assert_eq!(config.clear(&mut io, 2, 31 * seg, 3 * seg), Ok(()));
+        assert_eq!(io.writes, [(0x001f_0010, 1), (0x001f_0014, 0)]);
+    }
+
+    #[test]
+    fn vmmu_rejects_inaccessible_enable_and_table_words() {
+        let mut io = Registers::default();
+        let ctl = REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102;
+        let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 4;
+        io.values.insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, 32 << 22);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        let seg = config.segment_bytes();
+
+        for inaccessible in [u32::MAX, 0xbadf_0101, 0xbad0_0000] {
+            io.values.insert(ctl, inaccessible);
+            assert_eq!(
+                config.program(&mut io, 1, 0, seg),
+                Err(status::INVALID_STATE)
+            );
+            assert!(io.writes.is_empty());
+
+            io.values.insert(ctl, 0x101);
+            io.values.insert(table, inaccessible);
+            assert_eq!(
+                config.program(&mut io, 1, 0, seg),
+                Err(status::INVALID_STATE)
+            );
+            assert_eq!(config.clear(&mut io, 1, 0, seg), Err(status::INVALID_STATE));
+            assert!(io.writes.is_empty());
+        }
+
+        io.values.insert(table, 2);
+        assert_eq!(config.program(&mut io, 1, 0, seg), Ok(()));
+        assert_eq!(io.writes, [(table, 3)]);
+    }
+
+    #[test]
+    fn ampere_can_replace_and_clear_fully_owned_vmmu_words() {
+        let mut io = Registers::default();
+        io.values
+            .insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, (64 << 22) | 1);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        let bytes = 64 * config.segment_bytes();
+        let first = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 8;
+        assert_eq!(config.program(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(config.program(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(io.values[&first], u32::MAX);
+        assert_eq!(io.values[&(first + 4)], u32::MAX);
+        assert_eq!(config.clear(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(
+            &io.writes[io.writes.len() - 2..],
+            &[(first, 0), (first + 4, 0)]
+        );
     }
 
     #[test]
@@ -339,11 +441,16 @@ mod tests {
             ]
         );
 
-        io.writes.clear();
-        io.values.insert(0x001f_0008, 0);
-        io.values.insert(0x001f_4008, 0xbadf_0000);
-        assert_eq!(config.program(&mut io, 1, 0, 32 << 20), Ok(()));
-        assert_eq!(io.writes, [(0x001f_0008, 1)]);
+        for inaccessible in [u32::MAX, 0xbadf_0000, 0xbad0_0000] {
+            io.writes.clear();
+            io.values.insert(0x001f_0008, 0);
+            io.values.insert(0x001f_4008, inaccessible);
+            assert_eq!(
+                config.program(&mut io, 1, 0, config.segment_bytes()),
+                Err(status::INVALID_STATE)
+            );
+            assert!(io.writes.is_empty());
+        }
     }
 
     #[test]
