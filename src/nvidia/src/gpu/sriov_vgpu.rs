@@ -165,14 +165,22 @@ impl VmmuGeometry {
             let mask = (u32::MAX << lo) & (u32::MAX >> (32 - hi));
             let off = (gfid * words + word) * 4;
             let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + off;
-            let value = read_vmmu_word(io, table)?;
-            io.write32(table, if enable { value | mask } else { value & !mask })?;
+            let mut valid_update = None;
             if enable && !self.turing_registers {
                 let valid = REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + off;
                 let value = read_vmmu_word(io, valid)?;
                 if value & mask != mask {
-                    io.write32(valid, value | mask)?;
+                    valid_update = Some((valid, value | mask));
                 }
+            }
+            let value = if mask == u32::MAX {
+                0
+            } else {
+                read_vmmu_word(io, table)?
+            };
+            io.write32(table, if enable { value | mask } else { value & !mask })?;
+            if let Some((valid, value)) = valid_update {
+                io.write32(valid, value)?;
             }
         }
         Ok(())
@@ -404,6 +412,25 @@ mod tests {
     }
 
     #[test]
+    fn ampere_can_replace_and_clear_fully_owned_vmmu_words() {
+        let mut io = Registers::default();
+        io.values
+            .insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, (64 << 22) | 1);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        let bytes = 64 * config.segment_bytes();
+        let first = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 8;
+        assert_eq!(config.program(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(config.program(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(io.values[&first], u32::MAX);
+        assert_eq!(io.values[&(first + 4)], u32::MAX);
+        assert_eq!(config.clear(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(
+            &io.writes[io.writes.len() - 2..],
+            &[(first, 0), (first + 4, 0)]
+        );
+    }
+
+    #[test]
     fn hopper_vmmu_programs_segment_valid_bits() {
         let mut io = Registers::default();
         io.values.insert(0x001f_a5f8, 64 << 16);
@@ -430,7 +457,7 @@ mod tests {
                 config.program(&mut io, 1, 0, config.segment_bytes()),
                 Err(status::INVALID_STATE)
             );
-            assert_eq!(io.writes, [(0x001f_0008, 1)]);
+            assert!(io.writes.is_empty());
         }
     }
 

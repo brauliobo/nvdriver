@@ -12,6 +12,9 @@ use nv_rs_core::vgpu_mediator::{
     VGPU_STATIC_DATA_BYTES,
 };
 
+#[cfg(not(nv_rs_edu_guest))]
+use crate::ga10x_gsp::EBUSY;
+
 const EINVAL: i32 = -22;
 const ENOMEM: i32 = -12;
 const EIO: i32 = -5;
@@ -192,29 +195,33 @@ impl VgpuHostBackend for KernelVgpuBackend {
         }
     }
 
-    fn hw_bar0_write32(&mut self, offset: u64, val: u32) {
+    fn hw_bar0_write32(&mut self, offset: u64, val: u32) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
-        if offset == 0x0003_0090 {
-            if let Some(vf_hw_token) =
-                crate::gsp_bringup::prepare_vf_doorbell(self.pf_gpu_id, self.gfid, val)
-            {
-                let rc =
-                    unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, 0x0003_0090, vf_hw_token) };
-                crate::gsp_bringup::post_vf_doorbell_diag(
-                    self.pf_gpu_id,
-                    self.gfid,
-                    val,
-                    vf_hw_token,
-                    rc == 0,
-                );
-            }
-            return;
+        if offset == nv_rs_core::vgpu_mediator::bar0_reg::VF_USERMODE_DOORBELL {
+            let tok = crate::gsp_bringup::prepare_vf_doorbell(self.pf_gpu_id, self.gfid, val)
+                .ok_or(EBUSY)?;
+            let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, tok) };
+            return if rc < 0 { Err(rc) } else { Ok(()) };
         }
-        let _ = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, val) };
+        let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, val) };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(())
+        }
     }
 
     fn inject_irq(&mut self, vector: u32) {
         unsafe { nv_rs_vgpu_cb_inject_irq(self.cb_ctx, vector) };
+    }
+
+    fn on_session_retire(&mut self, gfid: u32, _had_unpublished_reply: bool) -> Result<(), i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if !crate::gsp_bringup::retire_vf_guest_session(self.pf_gpu_id, gfid) {
+            return Err(EBUSY);
+        }
+        let _ = gfid;
+        Ok(())
     }
 
     fn get_static_data(&mut self, profile: &VgpuStaticProfile, offset: u32, out: &mut [u8]) -> u32 {
@@ -610,9 +617,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
             let aligned = offset & !3u64;
             let shift = ((offset & 3) * 8) as u32;
             let mask = if size == 1 { 0xffu32 } else { 0xffffu32 } << shift;
-            let cur = session.bar0_read32(aligned);
-            let next = (cur & !mask) | (((val as u32) << shift) & mask);
-            session.bar0_write32(aligned, next, &mut backend)
+            session.bar0_write32_masked(aligned, (val as u32) << shift, mask, &mut backend)
         }
         4 => session.bar0_write32(offset, val as u32, &mut backend),
         8 => session
@@ -620,24 +625,14 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
             .and_then(|()| session.bar0_write32(offset + 4, (val >> 32) as u32, &mut backend)),
         _ => Err(EINVAL),
     };
-    if session.setup_complete != prev_setup || offset == 0x0000_0f48 {
-        let hw_b2 = backend.hw_bar0_read32(0x0000_0f48).unwrap_or(0xdead_beef);
-        let hw_bs = backend.hw_bar0_read32(0x0000_0f50).unwrap_or(0xdead_beef);
-        let mut probe = [0u8; 8];
-        let fb_rc = backend.read_guest_fbmem(0, &mut probe).err().unwrap_or(0);
-        let w0 = u32::from_le_bytes([probe[0], probe[1], probe[2], probe[3]]);
-        let w1 = u32::from_le_bytes([probe[4], probe[5], probe[6], probe[7]]);
+    if session.setup_complete != prev_setup {
         unsafe {
-            if session.setup_complete != prev_setup {
-                nv_rs_vgpu_log_event(
-                    1,
-                    u32::from(session.setup_complete),
-                    session.msg_buf_aperture as u32,
-                    session.msg_buf_bar2_offset as u32,
-                );
-            }
-            nv_rs_vgpu_log_event(5, session.bar2_block, hw_b2, hw_bs);
-            nv_rs_vgpu_log_event(6, fb_rc as u32, w0, w1);
+            nv_rs_vgpu_log_event(
+                1,
+                u32::from(session.setup_complete),
+                session.msg_buf_aperture as u32,
+                0,
+            );
         }
     }
     if session.stats.rpc_calls != prev_rpc_calls {
@@ -665,7 +660,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
         Ok(()) => 0,
         Err(e) => {
             unsafe {
-                nv_rs_vgpu_log_event(3, offset as u32, val as u32, e as u32);
+                nv_rs_vgpu_log_event(3, offset as u32, 0, e as u32);
             }
             e
         }

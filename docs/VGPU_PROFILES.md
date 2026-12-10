@@ -47,7 +47,9 @@ Validate the guest span against the PF's VMMU segment table geometry before prog
 
 Discover the bound VF index and SR-IOV capacity from PCI. Admission also depends on the GFIDs representable by the VMMU table and runlist configuration, the available VRAM segments, and the ChID space common to the selected runlists. The software mediator lifetime is owned by the VFIO device. The shared PF state arbitrates overlapping resources, and firmware traffic still uses the PF's GSP queue lock.
 
-Hosts and guests choose RM handles independently. The PF must maintain a separate identity mapping for each VF, including internal clients that choose identical handles. Client and child handles sent to a shared GSP-RM namespace must map consistently for every operation that consumes or returns them. A test with equal guest handles on two VFs must exercise allocation, use, and teardown before the concurrent lease path is qualified.
+Hosts and guests choose RM handles independently. In R580, the firmware resource server assigns ordinary clients a GFID-specific handle range. Resources belong to the client that allocated them, so the same child handle can resolve to different objects under different client roots. The mediator must translate client references in RPC headers and payloads, including internal clients that choose identical handles, and translate replies back into guest identifiers. A test with equal guest handles on two VFs must exercise allocation, use, and teardown before the concurrent lease path is qualified.
+
+Stock initializes a per-GFID firmware plugin task before sending device RPCs in that context. The mediator currently programs VMMU and runlist state and sends RM requests on the PF queue with GFID zero. Until the firmware session is established, RM requests that require VF context, including zombie subcontext PDB setup, cannot be completed through that path.
 
 ## Evidence and qualification
 
