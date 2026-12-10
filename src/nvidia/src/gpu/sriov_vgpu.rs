@@ -21,6 +21,20 @@ pub const fn encode_tsg_gfid(header: u32, gfid: u8) -> u32 {
     (header & !0x0ff0) | ((gfid as u32) << 4)
 }
 
+pub fn reserved_pde_to_gpa(
+    entry: u64,
+    address_mask: u64,
+    vf_base: u64,
+    vf_bytes: u64,
+) -> Option<u64> {
+    let spa = (entry & address_mask) << 4;
+    let gpa = spa.checked_sub(vf_base)?;
+    if gpa >= vf_bytes {
+        return None;
+    }
+    Some((entry & !address_mask) | ((gpa >> 4) & address_mask))
+}
+
 fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
     matches!(
         family,
@@ -317,6 +331,28 @@ mod tests {
             self.writes.push((offset, value));
             self.values.insert(offset, value);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn reserved_pde_gpa_rewrite_preserves_flags_and_excludes_the_next_vf() {
+        let base = 0x8000_0000;
+        let bytes = 0x1000_0000;
+        for (mask, flags) in [
+            (0x0fff_ffff << 8, 0x8000_0000_0000_000a),
+            (0x1fff_ffff << 4, 9),
+        ] {
+            for gpa in [0, 0x1000, bytes - 0x1000] {
+                let entry = ((base + gpa) >> 4) | flags;
+                let rewritten = (gpa >> 4) | flags;
+                assert_eq!(
+                    reserved_pde_to_gpa(entry, mask, base, bytes),
+                    Some(rewritten)
+                );
+                assert_eq!(reserved_pde_to_gpa(rewritten, mask, base, bytes), None);
+            }
+            let next_vf = ((base + bytes) >> 4) | flags;
+            assert_eq!(reserved_pde_to_gpa(next_vf, mask, base, bytes), None);
         }
     }
 

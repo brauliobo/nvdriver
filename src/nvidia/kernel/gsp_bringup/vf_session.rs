@@ -36,6 +36,9 @@ struct GspVaSpace {
     client: u32,
     handle: u32,
     pde3: u64,
+    gfid: u32,
+    reserved_va_lo: u64,
+    reserved_levels: [(u64, u64, u8); 4],
 }
 
 #[derive(Clone, Copy)]
@@ -137,18 +140,29 @@ impl VfSession {
             .position(|c| c.handle != 0 && c.handle == client && c.gfid == gfid)
     }
 
-    fn record_vas(spaces: &mut [GspVaSpace], client: u32, handle: u32, pde3: u64) {
+    fn record_vas(spaces: &mut [GspVaSpace], space: GspVaSpace) {
         if let Some(i) = spaces
             .iter()
-            .position(|s| s.client == client && s.handle == handle)
+            .position(|s| s.client == space.client && s.handle == space.handle)
             .or_else(|| spaces.iter().position(|s| s.client == 0))
         {
-            spaces[i] = GspVaSpace {
-                client,
-                handle,
-                pde3,
-            };
+            spaces[i] = space;
         }
+    }
+
+    fn record_va_space_reserved(&mut self, space: GspVaSpace) {
+        Self::record_vas(&mut self.va_spaces, space);
+    }
+
+    fn record_device_default_vas_reserved(&mut self, space: GspVaSpace) {
+        Self::record_vas(&mut self.device_default_vas, space);
+    }
+
+    fn find_vf_vas_by_pde3(&self, gfid: u32, pde3: u64) -> Option<&GspVaSpace> {
+        self.va_spaces
+            .iter()
+            .chain(&self.device_default_vas)
+            .find(|s| s.client != 0 && s.gfid == gfid && s.pde3 == pde3)
     }
 
     fn channel_for_token(&self, gfid: u32, token: u32) -> Option<VfChannel> {
@@ -561,8 +575,11 @@ fn forward_vf_client_escape(
                     .iter()
                     .find(|s| s.client == src_client && s.handle == src)
             {
-                let pde3 = space.pde3;
-                VfSession::record_vas(&mut gpu.vf.va_spaces, client, object, pde3);
+                gpu.vf.record_va_space_reserved(GspVaSpace {
+                    client,
+                    handle: object,
+                    ..*space
+                });
             }
             st
         }
@@ -713,23 +730,27 @@ fn forward_vf_copy_server_reserved_pdes(
     }
     let client = gpu.vf.clients[i].handle;
     let device = gpu.vf.clients[i].device;
-    let mut block = [0u8; COPY_PDES_BYTES];
-    copy(&mut block, &params[..COPY_PDES_BYTES]);
-    for i in 0..(rd32(&block, 0x20) as usize).min(6) {
+    let Ok(mut backing) = ga10x_mem::params(COPY_PDES_BYTES) else {
+        return status::NO_MEMORY;
+    };
+    let block = backing.get();
+    copy(block, &params[..COPY_PDES_BYTES]);
+    let virt_lo = rd64(block, 0x10);
+    let mut levels = [(0, 0, 0); 4];
+    for i in 0..(rd32(block, 0x20) as usize).min(6) {
         let off = 0x28 + i * 24;
-        let size = rd64(&block, off + 8);
-        if size != 0 && rd32(&block, off + 16) == 1 {
-            let Some(spa) = slot.spa(rd64(&block, off), size) else {
+        let size = rd64(block, off + 8);
+        if size != 0 && rd32(block, off + 16) == 1 {
+            let Some(spa) = slot.spa(rd64(block, off), size) else {
                 return status::INVALID_ADDRESS;
             };
-            wr64(&mut block, off, spa);
+            wr64(block, off, spa);
+            if let Some(level) = levels.get_mut(i) {
+                *level = (spa, size, block[off + 20]);
+            }
         }
     }
-    let pde3 = if rd32(&block, 0x20) != 0 && rd32(&block, 0x38) == 1 {
-        rd64(&block, 0x28)
-    } else {
-        0
-    };
+    let pde3 = levels[0].0;
     let target = if object == 0 {
         if device == 0 {
             return status::OBJECT_NOT_FOUND;
@@ -749,27 +770,55 @@ fn forward_vf_copy_server_reserved_pdes(
     } else {
         object
     };
+    let pre_entries = reserved_pde_anchors(virt_lo, &levels).map(|addr| {
+        addr.map(|addr| host_pramin_read64(&gpu.mem, addr))
+            .unwrap_or(0)
+    });
     let st = rm_status(gpu.rm_control(
         client,
         target,
         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
-        &mut block,
+        block,
     ));
+    let rewrite = if st == NvStatus::OK {
+        convert_vf_reserved_pdes_to_gpa(
+            gpu,
+            gpu.vf.clients[i].gfid,
+            slot,
+            virt_lo,
+            &levels,
+            Some(pre_entries),
+        )
+    } else {
+        Ok(false)
+    };
     let free = if object == 0 {
         rm_status(gpu.rm_free(client, device, target))
     } else {
         NvStatus::OK
     };
-    if st == NvStatus::OK && pde3 != 0 {
+    if st == NvStatus::OK && rewrite.is_ok() && pde3 != 0 {
+        let space = GspVaSpace {
+            client,
+            handle: if object == 0 { device } else { object },
+            pde3,
+            gfid: gpu.vf.clients[i].gfid,
+            reserved_va_lo: virt_lo,
+            reserved_levels: levels,
+        };
         if object == 0 {
-            VfSession::record_vas(&mut gpu.vf.device_default_vas, client, device, pde3);
+            gpu.vf.record_device_default_vas_reserved(space);
         } else {
-            VfSession::record_vas(&mut gpu.vf.va_spaces, client, object, pde3);
+            gpu.vf.record_va_space_reserved(space);
         }
     }
     if st == NvStatus::OK {
         copy(&mut params[..0x28], &block[..0x28]);
-        free
+        if let Err(error) = rewrite {
+            rm_status(Err(error))
+        } else {
+            free
+        }
     } else {
         trace(gpu, 88, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, st.0);
         st
@@ -1147,17 +1196,23 @@ fn write_channel_memdesc(
     wr32(p, off + 20, cache);
 }
 
-fn patch_vf_channel_pdb_gpa(gpu: &Ga10xGpu, ch: VfChannel) -> bool {
+fn patch_vf_channel_pdb_gpa(gpu: &Ga10xGpu, ch: VfChannel) -> Result<bool, i32> {
     let Some(slot) = gpu.vf.slot(ch.gfid) else {
-        return false;
+        return Ok(false);
     };
     if ch.inst_spa == 0 {
-        return false;
+        return Ok(false);
     }
     let mut patched = false;
-    for off in core::iter::once(0x200).chain((0..64).map(|sc| 0x2a0 + sc * 16)) {
+    for off in [0x200, 0x210]
+        .into_iter()
+        .chain((0..64).map(|sc| 0x2a0 + sc * 16))
+    {
         let addr = ch.inst_spa + off;
         let entry = gpu.mem.rd64(addr);
+        if off == 0x210 && entry & 4 != 0 {
+            continue;
+        }
         let spa = entry & 0xff_ffff_f000;
         if entry & 3 == 0 && spa >= slot.base && spa - slot.base < slot.bytes {
             gpu.mem
@@ -1165,7 +1220,21 @@ fn patch_vf_channel_pdb_gpa(gpu: &Ga10xGpu, ch: VfChannel) -> bool {
             patched = true;
         }
     }
-    patched
+    let root = gpu.mem.rd64(ch.inst_spa + 0x200);
+    if root & 3 == 0
+        && let Some(pde3) = slot.spa(root & 0xff_ffff_f000, 1)
+        && let Some(space) = gpu.vf.find_vf_vas_by_pde3(ch.gfid, pde3)
+    {
+        patched |= convert_vf_reserved_pdes_to_gpa(
+            gpu,
+            ch.gfid,
+            slot,
+            space.reserved_va_lo,
+            &space.reserved_levels,
+            None,
+        )?;
+    }
+    Ok(patched)
 }
 
 #[inline(never)]
@@ -1253,8 +1322,10 @@ fn preempt_vf_runlist(regs: Regs, runlist: u32, changed: &mut bool) -> Result<()
 }
 
 fn patch_vf_channel_hw_gfid(gpu: &Ga10xGpu, ch: VfChannel) -> bool {
-    if patch_vf_channel_pdb_gpa(gpu, ch)
-        && (gpu.mem.fb_flush().is_err() || vf_tlb_invalidate(&gpu.mem, ch.gfid, 0).is_err())
+    let Ok(patched) = patch_vf_channel_pdb_gpa(gpu, ch) else {
+        return false;
+    };
+    if patched && (gpu.mem.fb_flush().is_err() || vf_tlb_invalidate(&gpu.mem, ch.gfid, 0).is_err())
     {
         return false;
     }
@@ -1754,5 +1825,98 @@ pub(crate) fn populate_vgpu_static_blobs(
     wr32(sd, 0x12e88 + 0x0c, 3840); // maxHResolution
     wr32(sd, 0x12e88 + 0x10, 2160); // maxVResolution
 
+    true
+}
+
+fn host_pramin_read64(mem: &Ga10xMem, addr: u64) -> u64 {
+    mem.rd64(addr)
+}
+
+fn reserved_pde_anchors(virt_lo: u64, levels: &[(u64, u64, u8); 4]) -> [Option<u64>; 3] {
+    let indices = [
+        (47, (virt_lo >> 47) & 3),
+        (38, (virt_lo >> 38) & 0x1ff),
+        (29, (virt_lo >> 29) & 0x1ff),
+    ];
+    indices.map(|(shift, idx)| {
+        levels.iter().find_map(|&(addr, bytes, level)| {
+            (addr != 0 && level == shift && idx * 8 < bytes).then_some(addr + idx * 8)
+        })
+    })
+}
+
+const PDE_ADDRESS: u64 = 0x0fff_ffff << 8;
+const BIG_PDE_ADDRESS: u64 = 0x1fff_ffff << 4;
+const VIDEO_APERTURE: u64 = 0x2;
+const APERTURE: u64 = 0x6;
+
+#[inline(never)]
+fn convert_vf_reserved_pdes_to_gpa(
+    gpu: &Ga10xGpu,
+    gfid: u32,
+    slot: VfVmmuSlot,
+    virt_lo: u64,
+    levels: &[(u64, u64, u8); 4],
+    pre_entries: Option<[u64; 3]>,
+) -> Result<bool, i32> {
+    let mut changed = false;
+    let mem = &gpu.mem;
+    for &(spa, bytes, shift) in levels {
+        if spa == 0 || !matches!(shift, 47 | 38 | 29 | 21) {
+            continue;
+        }
+        let stride = if shift == 21 { 16 } else { 8 };
+        for i in 0..(bytes / stride).min(512) {
+            let addr = spa + i * stride;
+            if shift == 21 {
+                let big = host_pramin_read64(mem, addr);
+                if matches!(big & 7, 1 | 2) {
+                    changed |= rewrite_vf_pde_address(mem, slot, addr, big, BIG_PDE_ADDRESS);
+                }
+            }
+            let addr = addr + stride - 8;
+            let entry = host_pramin_read64(mem, addr);
+            if entry & APERTURE == VIDEO_APERTURE {
+                changed |= rewrite_vf_pde_address(mem, slot, addr, entry, PDE_ADDRESS);
+            }
+        }
+    }
+    if let Some(pre) = pre_entries {
+        for (addr, entry) in reserved_pde_anchors(virt_lo, levels).into_iter().zip(pre) {
+            if let Some(addr) = addr
+                && entry & APERTURE == VIDEO_APERTURE
+                && (entry & PDE_ADDRESS) << 4 < slot.bytes
+            {
+                let current = host_pramin_read64(mem, addr);
+                if current & APERTURE != VIDEO_APERTURE
+                    || (current & PDE_ADDRESS) << 4 >= slot.bytes
+                {
+                    mem.wr64(addr, entry);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        mem.fb_flush()?;
+        vf_tlb_invalidate(mem, gfid, 0)?;
+        trace(gpu, 119, gfid, (virt_lo >> 20) as u32);
+    }
+    Ok(changed)
+}
+
+fn rewrite_vf_pde_address(
+    mem: &Ga10xMem,
+    slot: VfVmmuSlot,
+    addr: u64,
+    entry: u64,
+    mask: u64,
+) -> bool {
+    let Some(rewritten) =
+        nv_rs_core::gpu::sriov_vgpu::reserved_pde_to_gpa(entry, mask, slot.base, slot.bytes)
+    else {
+        return false;
+    };
+    mem.wr64(addr, rewritten);
     true
 }
