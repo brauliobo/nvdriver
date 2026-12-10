@@ -202,6 +202,17 @@ if sb_enabled; then
   done
 fi
 
+require_kernel_module_build_ids() {
+  local note
+  for note in /sys/module/*/notes/.note.gnu.build-id; do
+    if [ -r "$note" ]; then
+      return 0
+    fi
+  done
+  echo "ABORT: cannot verify module build IDs in sysfs. No loaded module exposes a readable build ID." >&2
+  return 1
+}
+
 unload_driver() {
   echo "== unload =="
   if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -247,7 +258,10 @@ unload_driver() {
 }
 
 acquire_sudo_dma_retention_lock
-require_loaded_module_build_id nvidia_rs
+require_kernel_module_build_ids
+if [ -d /sys/module/nvidia_rs ]; then
+  require_loaded_module_build_id nvidia_rs
+fi
 activation_status=0
 prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || activation_status=$?
 persistenced_pending=/run/nvdriver-persistenced.was-active
@@ -499,10 +513,19 @@ fi
 echo "== verify =="
 loaded=$(modinfo -n nvidia_rs)
 echo "module file: $loaded"
-if ! running_module_matches_build nvidia_rs "$INSTALL_DIR/nvidia_rs.ko"; then
-  echo "ABORT: loaded nvidia_rs build ID differs from freshly built module" >&2
-  exit 1
-fi
+verify_status=0
+running_module_matches_build nvidia_rs "$INSTALL_DIR/nvidia_rs.ko" || verify_status=$?
+case "$verify_status" in
+  0) ;;
+  1)
+    echo "ABORT: loaded nvidia_rs build ID differs from freshly built module" >&2
+    exit 1
+    ;;
+  *)
+    echo "ABORT: could not compare loaded nvidia_rs build ID with freshly built module." >&2
+    exit 1
+    ;;
+esac
 echo "nvdriver installed and verified."
 if [ -f "$persistenced_pending" ]; then
   if sudo systemctl start nvidia-persistenced 2>/dev/null; then

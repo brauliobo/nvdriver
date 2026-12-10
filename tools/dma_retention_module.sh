@@ -1,7 +1,6 @@
 #!/bin/sh
 
 require_loaded_module_build_id() {
-    [ -d "/sys/module/$1" ] || return 0
     if [ ! -r "/sys/module/$1/notes/.note.gnu.build-id" ]; then
         echo "ABORT: the kernel does not expose the loaded $1 build ID in sysfs." >&2
         return 2

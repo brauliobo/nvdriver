@@ -17,7 +17,9 @@ HOOKS = r"""
 make() { :; }
 uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() {
-    if [ -d /sys/module/nvidia_rs ]; then printf 'nvidia_rs 0 0\n'; fi
+    for module in nvidia nvidia_rs; do
+        if [ -d "/sys/module/$module" ]; then printf '%s 0 0\n' "$module"; fi
+    done
 }
 mokutil() { return 1; }
 mountpoint() { return 1; }
@@ -47,6 +49,7 @@ insmod() {
         printf '%s\n' "$@" > /work/modprobe-args
     fi
     mkdir -p "/sys/module/$module/notes"
+    if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
     objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"
 }
 rmmod() {
@@ -143,7 +146,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         return work / module, note
 
     def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
-                 saved_options=None, refuse_target=False, missing_note=False, persistenced=False, retry=False,
+                 saved_options=None, refuse_target=False, missing_note=None, persistenced=False, retry=False,
                  working_core=False, lock_mode=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -174,6 +177,14 @@ class InstallPreGspFirmware(unittest.TestCase):
                 shutil.copyfile(dependency, work / f"kernel-open/{RETENTION}.ko")
             previous_module, previous = self.module_with_build_id(work, "previous", uvm_sysfs_compat=True)
             self.assertNotEqual(previous, note)
+            if missing_note == "kernel":
+                stock = work / "sys/module/nvidia"
+                stock.mkdir()
+                (stock / "refcnt").write_text("0\n")
+            else:
+                notes = work / "sys/module/fixture/notes"
+                notes.mkdir(parents=True)
+                (notes / BUILD_ID).write_bytes(previous)
             if boot_case == "legacy kernel":
                 legacy = work / "modules/legacy-kernel/updates/nvdriver"
                 legacy.mkdir(parents=True)
@@ -188,7 +199,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             retention = work / "sys/module" / RETENTION
             if retention_refs is not None:
                 (retention / "notes").mkdir(parents=True)
-                if not missing_note:
+                if missing_note != RETENTION:
                     (retention / "notes" / BUILD_ID).write_bytes(previous)
                 (retention / "refcnt").write_text(f"{retention_refs}\n")
             core_note = work / "sys/module/nvidia_rs/notes" / BUILD_ID
@@ -226,7 +237,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     (stage / name).write_bytes(b"extracted")
 """)
             options = []
-            for name, value in {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", **settings}.items():
+            defaults = {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", "MISSING_NOTE": missing_note}
+            for name, value in {**defaults, **settings}.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
             sandbox = [
@@ -246,6 +258,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ]
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if missing_note == "nvidia_rs":
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("== verify ==", proc.stdout)
+                return proc
             if missing_note or refuse_target:
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertNotIn("== unload ==", proc.stdout)
@@ -465,8 +481,17 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(args, ['dyndbg="+p module fixture"', "runtime_engines=1"])
 
     def test_missing_sysfs_build_note_refuses_before_stopping_service(self):
-        result = self.exercise(PACKS, retention_refs=0, missing_note=True, persistenced=True)
+        result = self.exercise(PACKS, retention_refs=0, missing_note=RETENTION, persistenced=True)
         self.assertIn("does not expose the loaded", result.stderr)
+
+    def test_first_install_requires_module_build_ids_before_unloading_stock(self):
+        result = self.exercise(PACKS, missing_note="kernel", persistenced=True, UNLOAD_STOCK="1")
+        self.assertIn("cannot verify module build IDs in sysfs", result.stderr)
+
+    def test_missing_build_note_after_load_is_not_a_mismatch(self):
+        result = self.exercise(PACKS, missing_note="nvidia_rs")
+        self.assertIn("does not expose the loaded nvidia_rs build ID", result.stderr)
+        self.assertNotIn("build ID differs", result.stderr)
 
     def test_saved_target_requires_an_explicit_immediate_target(self):
         for configure in ("0", "1"):
