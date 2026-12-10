@@ -47,8 +47,8 @@ bool nv_rs_gpu_module_init_committed(void){return true;}
 bool nv_rs_is_runtime_kthread(void){return false;}
 unsigned fixture_module_pins(void){return atomic_load(&fixture_module_references);}
 void fixture_fail_module_gets(unsigned n){atomic_store(&fixture_failed_module_gets,n);}
-void *fixture_pci_create(void){struct nv_rs_pci*p=calloc(1,sizeof(*p));if(!p)return NULL;mutex_init(&p->aer_dma_lock);p->refs=1;p->mask=DMA_BIT_MASK(40);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;mock_pci=p;return p;}
-int fixture_pci_close(void *value){struct nv_rs_pci*p=value;if(p->refs!=1||p->dma_users||mock_live_allocations)return -EBUSY;assert(!pthread_mutex_destroy(&p->aer_dma_lock.value));free(p);return 0;}
+void *fixture_pci_create(void){struct nv_rs_pci*p=calloc(1,sizeof(*p));if(!p)return NULL;p->refs=1;p->mask=DMA_BIT_MASK(40);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;mock_pci=p;return p;}
+int fixture_pci_close(void *value){struct nv_rs_pci*p=value;if(p->refs!=1||p->dma_users||mock_live_allocations)return -EBUSY;free(p);return 0;}
 unsigned fixture_live_dma(void){return mock_live_allocations;}
 
 unsigned fixture_full_barriers(void){return mock_full_barriers;}
@@ -98,20 +98,9 @@ void fixture_pci_set_quiesce_error(int error){mock_quiesce_error=error;}
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){return fixture_pci_quiesce_dma_inner(p);}
 void fixture_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 {
-    mutex_lock(&p->aer_dma_lock);
     atomic_store(&p->aer_recovering, recovering);
-    mutex_unlock(&p->aer_dma_lock);
 }
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { return (uintptr_t)p > 4096 && atomic_load(&p->aer_recovering); }
-bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *p)
-{
-    mutex_lock(&p->aer_dma_lock);
-    if (!nv_rs_pci_is_aer_recovering(p))
-        return true;
-    mutex_unlock(&p->aer_dma_lock);
-    return false;
-}
-void nv_rs_pci_unlock_aer_dma(struct nv_rs_pci *p) { mutex_unlock(&p->aer_dma_lock); }
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
 int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*fn)(void *), void *ctx)
 {

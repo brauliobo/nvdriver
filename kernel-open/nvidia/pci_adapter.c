@@ -179,7 +179,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
-    struct mutex aer_dma_lock;
+    raw_spinlock_t aer_publish_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -1054,7 +1054,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
-    mutex_init(&p->aer_dma_lock);
+    raw_spin_lock_init(&p->aer_publish_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -1215,37 +1215,31 @@ bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 {
     return p && READ_ONCE(p->suspend_dma_revoked);
 }
+static void nv_rs_pci_publish_aer_recovering(struct nv_rs_pci *p, bool recovering)
+{
+    unsigned long flags;
+
+    raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
+    smp_store_release(&p->aer_recovering, recovering);
+    raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
+}
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 {
     if (recovering) {
-        smp_store_release(&p->aer_recovering, true);
+        nv_rs_pci_publish_aer_recovering(p, true);
         pci_clear_master(p->pdev);
     }
 
-    mutex_lock(&p->aer_dma_lock);
     mutex_lock(&p->access);
     if (recovering)
         pci_clear_master(p->pdev); /* Serialize with any Bus Master enable already admitted. */
     else
-        smp_store_release(&p->aer_recovering, false);
+        nv_rs_pci_publish_aer_recovering(p, false);
     mutex_unlock(&p->access);
-    mutex_unlock(&p->aer_dma_lock);
 }
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
-}
-bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *p)
-{
-    mutex_lock(&p->aer_dma_lock);
-    if (!nv_rs_pci_is_aer_recovering(p))
-        return true;
-    mutex_unlock(&p->aer_dma_lock);
-    return false;
-}
-void nv_rs_pci_unlock_aer_dma(struct nv_rs_pci *p)
-{
-    mutex_unlock(&p->aer_dma_lock);
 }
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {
@@ -1859,8 +1853,11 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
                                     void (*before_write)(void *), void *ctx, bool boot)
 {
     int error = 0;
+    unsigned long flags = 0;
     if (!p || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
+    if (boot)
+        raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (p->suspend_dma_revoked || (boot && nv_rs_pci_is_aer_recovering(p)))
@@ -1872,6 +1869,8 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
             before_write(ctx);
         writel(value, p->bar0 + offset);
     }
+    if (boot)
+        raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
     return error;
 }
@@ -1893,19 +1892,21 @@ static int nv_rs_pci_call_if_live(struct nv_rs_pci *p, void (*fn)(void *),
                                   void *ctx, bool reject_aer)
 {
     int error = 0;
+    unsigned long flags = 0;
+
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
+    if (reject_aer)
+        raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (p->suspend_dma_revoked || (reject_aer && nv_rs_pci_is_aer_recovering(p)))
         error = -EIO;
-    else if (fn) {
-        if (reject_aer && nv_rs_pci_is_aer_recovering(p))
-            error = -EIO;
-        else
-            fn(ctx);
-    }
+    else if (fn)
+        fn(ctx);
+    if (reject_aer)
+        raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
     return error;
 }
@@ -1919,15 +1920,19 @@ int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*fn)(void *), vo
     return nv_rs_pci_call_if_live(p, fn, ctx, true);
 }
 static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst,
-                                                   u32 value, const u64 *generation)
+                                                   u32 value, const u64 *generation, bool reject_aer)
 {
     int error = 0;
+    unsigned long flags = 0;
+
     if (!p || !dst)
         return -EINVAL;
     mutex_lock(&p->access);
+    if (reject_aer)
+        raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (p->suspend_dma_revoked || (generation && nv_rs_pci_is_aer_recovering(p)))
+    else if (p->suspend_dma_revoked || (reject_aer && nv_rs_pci_is_aer_recovering(p)))
         error = -EIO;
     else if (generation && *generation != p->suspend_dma_gen)
         error = -ESTALE;
@@ -1937,18 +1942,19 @@ static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst
 #else
         smp_store_release(dst, value);
 #endif
+    if (reject_aer)
+        raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
     return error;
 }
-int nv_rs_pci_store_u32_release_unless_suspend_revoked(struct nv_rs_pci *p,
-                                                       u32 *dst, u32 value)
+int nv_rs_pci_store_queue_word(struct nv_rs_pci *p, u32 *dst, u32 value, bool reject_aer)
 {
-    return nv_rs_pci_store_u32_release_if_dma_live(p, dst, value, NULL);
+    return nv_rs_pci_store_u32_release_if_dma_live(p, dst, value, NULL, reject_aer);
 }
 int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *p, u32 *dst,
                                        u32 value, u64 generation)
 {
-    return nv_rs_pci_store_u32_release_if_dma_live(p, dst, value, &generation);
+    return nv_rs_pci_store_u32_release_if_dma_live(p, dst, value, &generation, true);
 }
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *p, u64 offset, u64 *value)
 {

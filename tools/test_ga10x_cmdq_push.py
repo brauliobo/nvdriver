@@ -122,9 +122,11 @@ impl G {
         let shm = Rc::clone(&self.shm);
         let head_off = self.queues.cmdq_write_ptr();
         let mut doorbell_head = None;
-        let result = self.push_with(function, payload, seq, || false, |g, off, value| g.shm_wr32(off, value), || {
-            doorbell_head = Some(Self::read32(&shm.borrow(), head_off));
-            Ok(())
+        let result = self.push_with(function, payload, seq, || false, |g, off, value| {
+            Self::push_commit_with(|| g.shm_wr32(off, value), || {
+                doorbell_head = Some(Self::read32(&shm.borrow(), head_off));
+                Ok(())
+            })
         });
         self.doorbell_heads.extend(doorbell_head);
         result

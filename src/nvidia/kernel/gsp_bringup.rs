@@ -3255,17 +3255,18 @@ pub(crate) fn test_queue_commit_gate(pci: *mut c_void) -> Result<(), i32> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32) -> Result<(), i32> {
+pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32, reject_aer: bool) -> Result<(), i32> {
     #[cfg(not(test))]
     {
         unsafe extern "C" {
-            fn nv_rs_pci_store_u32_release_unless_suspend_revoked(
+            fn nv_rs_pci_store_queue_word(
                 pci: *mut c_void,
                 dst: *mut u32,
                 value: u32,
+                reject_aer: bool,
             ) -> i32;
         }
-        match unsafe { nv_rs_pci_store_u32_release_unless_suspend_revoked(pci, dst, value) } {
+        match unsafe { nv_rs_pci_store_queue_word(pci, dst, value, reject_aer) } {
             0 => Ok(()),
             rc => Err(rc),
         }
@@ -3273,13 +3274,21 @@ pub(crate) fn pci_store_queue_word(pci: *mut c_void, dst: *mut u32, value: u32) 
     #[cfg(test)]
     {
         test_queue_commit_gate(pci)?;
-        core::sync::atomic::fence(Ordering::Release);
-        unsafe { ptr::write_volatile(dst, value) };
+        if reject_aer && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
+            return Err(-5);
+        }
+        unsafe { store_queue_word_release(dst, value) };
         if let Some(hook) = TEST_AFTER_QUEUE_STORE.with(|slot| slot.take()) {
             hook();
         }
         Ok(())
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn store_queue_word_release(dst: *mut u32, value: u32) {
+    core::sync::atomic::fence(Ordering::Release);
+    unsafe { ptr::write_volatile(dst, value) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3632,12 +3641,12 @@ fn pci_write32_checked(
         if test_pci_is_removed(pci) {
             return Err(-19);
         }
-        if boot && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
-            return Err(-5);
-        }
         if before_write.is_some() {
             test_queue_commit_gate(pci)?;
         } else if pci_is_suspend_dma_revoked(pci) {
+            return Err(-5);
+        }
+        if boot && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
         }
         if test_pci_write(pci, offset, value, || {

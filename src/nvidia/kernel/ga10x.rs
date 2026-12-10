@@ -2996,7 +2996,10 @@ fn open_with(
     });
     sync_acpi_fn(pci);
     if level >= 9 && (self_booted || is_runtime_kthread()) {
-        let (park_err, dma_live) = if published.is_ok() {
+        let recovering = unsafe { nv_rs_pci_is_aer_recovering(pci) };
+        let (park_err, dma_live) = if recovering {
+            (EIO, false)
+        } else if published.is_ok() {
             park_fn()
         } else {
             (0, !unsafe { nv_rs_pci_is_aer_recovering(pci) })
@@ -5523,50 +5526,59 @@ mod tests {
         use crate::gsp_bringup::{test_with_pci_read_hook, test_with_pci_register_writes};
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
+        unsafe extern "C" {
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        }
+
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
         let gpu_id = 0x1006;
-        let pci = unsafe { fixture_pci_create() };
-        let slot = &SLOTS[0];
-        let generation = slot.reserve(pci, gpu_id, 75, 1);
-        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-        gpu.get().gpu_id = gpu_id;
-        gpu.get().pci = pci;
-        let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true);
-        gsp.get().fw_family = GspFirmwareChipFamily::Gb20x;
-        gsp.get().running = true;
-        gpu.get().gsp = gsp.into_raw();
-        assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
+        for recover_before_park in [false, true] {
+            let pci = unsafe { fixture_pci_create() };
+            let slot = &SLOTS[0];
+            let generation = slot.reserve(pci, gpu_id, 75, 1);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true);
+            gsp.get().fw_family = GspFirmwareChipFamily::Gb20x;
+            gsp.get().running = true;
+            gpu.get().gsp = gsp.into_raw();
+            assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
 
-        let mailbox0 = 0x11_0040;
-        let regs = [(0, 0x1b00_00a1), (0x11_1388, 0x10), (mailbox0, 0x8000_0000)];
-        let writes = test_with_pci_register_writes(pci, regs, None, || {
-            test_with_pci_read_hook(
-                pci,
-                mailbox0,
-                1,
-                || panic!("AER must not poll the unload RPC mailbox"),
-                || {
-                    assert_eq!(
-                        open_with(
-                            pci,
-                            gpu_id,
-                            9,
-                            || panic!("booted GPU must reuse its active generation"),
-                            |_, _, _| Ok(true),
-                            |_| {},
-                            || true,
-                            || (0, false),
-                            |_, _| true,
-                        ),
-                        Ok(())
-                    );
-                },
-            );
-        });
-        assert_eq!(writes, [(0x008a_1d5c, 0), (0x008a_1d58, 0)]);
-        assert_slot_released(slot);
-        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            let mailbox0 = 0x11_0040;
+            let regs = [(0, 0x1b00_00a1), (0x11_1388, 0x10), (mailbox0, 0x8000_0000)];
+            let writes = test_with_pci_register_writes(pci, regs, None, || {
+                test_with_pci_read_hook(
+                    pci,
+                    mailbox0,
+                    1,
+                    || panic!("AER must not poll the unload RPC mailbox"),
+                    || {
+                        assert_eq!(
+                            open_with(
+                                pci,
+                                gpu_id,
+                                9,
+                                || panic!("booted GPU must reuse its active generation"),
+                                |_, _, _| Ok(true),
+                                |pci| unsafe { fixture_pci_set_aer_recovering(pci, recover_before_park) },
+                                || true,
+                                || {
+                                    assert!(!recover_before_park);
+                                    (0, false)
+                                },
+                                |_, _| true,
+                            ),
+                            if recover_before_park { Err(EIO) } else { Ok(()) }
+                        );
+                    },
+                );
+            });
+            assert_eq!(writes, [(0x008a_1d5c, 0), (0x008a_1d58, 0)]);
+            assert_slot_released(slot);
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
         reset_slots_for_test();
     }
 

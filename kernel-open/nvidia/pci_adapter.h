@@ -57,8 +57,6 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci);
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering);
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci);
-bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *pci);
-void nv_rs_pci_unlock_aer_dma(struct nv_rs_pci *pci);
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
 void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
@@ -98,7 +96,7 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
-/* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
+/* Checked BAR0 write with a non-sleeping callback serialized against AER and suspend. */
 int nv_rs_pci_write32_boot(struct nv_rs_pci *pci, u64 offset, u32 value,
                          void (*before_write)(void *), void *ctx);
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
@@ -110,14 +108,12 @@ int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *pci, u64 of
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
                                           void (*fn)(void *),
                                           void *ctx);
-/* Also refuses a lease in AER recovery (-EIO). */
+/* Runs the callback with IRQs disabled and serializes it against AER recovery (-EIO). */
 int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx);
 /* Perform a release store `*dst = value` under p->access iff the PCI lease is
  * neither removed (-ENODEV) nor suspend-DMA-revoked (-EIO), serializing shared
  * queue write-pointer commits against suspend DMA revocation. */
-int nv_rs_pci_store_u32_release_unless_suspend_revoked(struct nv_rs_pci *pci,
-                                                       u32 *dst,
-                                                       u32 value);
+int nv_rs_pci_store_queue_word(struct nv_rs_pci *pci, u32 *dst, u32 value, bool reject_aer);
 /* Publish session state under p->access only for the current live DMA generation. */
 int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *pci, u32 *dst,
                                        u32 value, u64 generation);

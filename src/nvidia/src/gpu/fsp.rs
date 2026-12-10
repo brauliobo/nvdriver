@@ -227,32 +227,40 @@ pub struct Reply {
     pub error: u32,
 }
 
-/// Takes the FSP's reply out of the message queue; `None` while there is none.
-pub fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply>, NvStatus> {
+pub struct PendingReply {
+    head: u32,
+    tail: u32,
+}
+
+pub fn poll_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<PendingReply>, NvStatus> {
     let head = io.read32(MSGQ_HEAD)?;
     let tail = io.read32(MSGQ_TAIL)?;
-    if head == tail {
-        return Ok(None);
-    }
-    let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
-    let mut w = [0u32; 5];
-    if (20..=CHANNEL_BYTES).contains(&bytes) {
-        io.write32(EMEMC, EMEMC_AINCR)?;
-        for v in w.iter_mut() {
-            *v = io.read32(EMEMD)?;
+    Ok((head != tail).then_some(PendingReply { head, tail }))
+}
+
+impl PendingReply {
+    pub fn take(self, io: &mut impl RegisterIo) -> core::result::Result<Reply, NvStatus> {
+        let Self { head, tail } = self;
+        let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
+        let mut w = [0u32; 5];
+        if (20..=CHANNEL_BYTES).contains(&bytes) {
+            io.write32(EMEMC, EMEMC_AINCR)?;
+            for v in w.iter_mut() {
+                *v = io.read32(EMEMD)?;
+            }
         }
+        // TAIL = HEAD: the packet was received
+        io.write32(MSGQ_TAIL, head)?;
+        io.write32(MSGQ_HEAD, head)?;
+        if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
+            return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+        }
+        Ok(Reply {
+            task_id: w[2],
+            command: w[3],
+            error: w[4],
+        })
     }
-    // TAIL = HEAD: the packet was received
-    io.write32(MSGQ_TAIL, head)?;
-    io.write32(MSGQ_HEAD, head)?;
-    if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
-        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
-    }
-    Ok(Some(Reply {
-        task_id: w[2],
-        command: w[3],
-        error: w[4],
-    }))
 }
 
 /// `_kfspIsGspTargetMaskReleased`: the GSP's registers answer the CPU again (`0xbadf41xx` or 0 while they are
@@ -270,6 +278,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::vec;
     use std::vec::Vec;
+
+    fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply>, NvStatus> {
+        poll_reply(io)?.map(|reply| reply.take(io)).transpose()
+    }
 
     fn fmc_elf(parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut names = vec![0u8];
