@@ -266,12 +266,19 @@ const EMPTY: Mirror = Mirror {
     class: 0,
     next: 0,
 };
-const MAX_MIRRORS: usize = 4096;
 const MIRROR_BUCKETS_LEN: usize = 2048;
+/// A CUDA context takes 54, and all GPUs share the table: enough for two GPUs with as many contexts as
+/// `ga10x_objects` has channel groups for (85 each, 9,180 mirrors).
+const MAX_MIRRORS: usize = 16384;
+// hash chains store `slot_index + 1` in a u16
+const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
 static mut MIRROR_BUCKETS: [u16; MIRROR_BUCKETS_LEN] = [0; MIRROR_BUCKETS_LEN];
 static mut MIRROR_HI: usize = 0;
+
+static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
@@ -4963,6 +4970,17 @@ fn post_alloc(
                     } else {
                         node.gpu_nice.mark_tsg_needs_sync(client, object);
                     }
+                } else if !GPU_NICE_FULL_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    // gpu_nice is full (more processes than it tracks, or several busy GPUs): the group keeps
+                    // GSP-RM's default schedule, as with the stock driver. ponytail: said once per load
+                    crate::ga10x_gsp::note(
+                        g.pci,
+                        b"gpu_nice: no room to track a channel group, it keeps the default schedule (client, object)\0",
+                        u64::from(client),
+                        u64::from(object),
+                        0,
+                        0,
+                    );
                 }
             } else if is_gsp_channel_class(class) && par.class == 0xa06c {
                 let _ = crate::rmapi_node::on_channel_alloc(

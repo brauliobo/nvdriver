@@ -771,7 +771,7 @@ fn mm_initialize_follows_uvm_api_mm_initialize() {
         mm(&mut caller, &ENV, MmTarget::Other(&mut target)),
         0x1_0006
     );
-    assert!(matches!(caller, File::Uninitialized));
+    assert!(matches!(caller, File::Uninitialized { .. }));
     // With MMU notifiers: the caller becomes the mm file; a second one is refused
     // (UVM_VA_SPACE_MM_STATE_ALIVE), and a typed caller fails uvm_fd_type_init.
     assert_eq!(mm(&mut caller, &MM_ENV, MmTarget::Other(&mut target)), 0);
@@ -781,7 +781,7 @@ fn mm_initialize_follows_uvm_api_mm_initialize() {
         mm(&mut second, &MM_ENV, MmTarget::Other(&mut target)),
         status::INVALID_STATE.0
     );
-    assert!(matches!(second, File::Uninitialized));
+    assert!(matches!(second, File::Uninitialized { .. }));
     assert_eq!(mm(&mut caller, &MM_ENV, MmTarget::Other(&mut target)), 0x17);
     assert_eq!(mm(&mut target, &MM_ENV, MmTarget::Caller), 0x17);
     assert_eq!(mm(&mut target, &ENV, MmTarget::Caller), 0x1_0006);
@@ -2590,7 +2590,7 @@ fn mmap_and_release_follow_uvm_mmap_and_uvm_release() {
             "release_gpu 0",
         ]
     );
-    assert!(matches!(file, File::Uninitialized));
+    assert!(matches!(file, File::Uninitialized { .. }));
 }
 
 #[test]
@@ -5067,6 +5067,189 @@ fn r620_userspace_on_r580_abi_uses_12_byte_uvm_unregister_channel() {
     let log = mock.taken();
     assert_eq!(log.first().map(String::as_str), Some("stop_channel 9060"));
     assert_eq!(log.last().map(String::as_str), Some("release_channel 9060"));
+}
+
+/// `UVM_INITIALIZE` on the kernel's file type; returns rmStatus.
+fn kernel_initialize<const R: usize, const C: usize>(
+    file: &mut KernelFile<R, C>,
+    mock: &mut Mock,
+    flags: u64,
+) -> u32 {
+    let mut block = [0u8; 0x10];
+    put64(&mut block, 0, flags);
+    put32(&mut block, 8, 0xdead_beef);
+    let returned = file.ioctl(&ENV, mock, ioctl::UVM_INITIALIZE, &mut block, false, None);
+    assert_eq!(returned, Ok(0));
+    ioctl::get32(&block, 8)
+}
+
+/// `UVM_INITIALIZE` on the host model's file type; returns rmStatus.
+fn initialize(file: &mut TestFile, mock: &mut Mock, flags: u64) -> u32 {
+    call(
+        file,
+        mock,
+        ioctl::UVM_INITIALIZE,
+        &[(0, &flags.to_le_bytes())],
+    )
+    .0
+}
+
+#[test]
+fn init_flags_mask_follows_the_negotiated_rm_major() {
+    // UVM_INIT_FLAGS_MASK per stock release: 0x3 in 580.178.04 (uvm_types.h:69-71) and in
+    // 590.44.01, 595.112.07 and 595.112.13 (uvm_types.h:62-64); 0x7 in 610.43.02, 615.71.09,
+    // 620.70.06 and 620.73.04 (uvm_types.h:63-69). No major known: the 580.178.04 mask.
+    for major in [None, Some(580), Some(590), Some(595)] {
+        assert_eq!(
+            ioctl::init_flags_mask_for_rm_major(major),
+            ioctl::INIT_FLAGS_MASK,
+            "{major:?}"
+        );
+    }
+    for major in [Some(610), Some(615), Some(620)] {
+        assert_eq!(
+            ioctl::init_flags_mask_for_rm_major(major),
+            ioctl::INIT_FLAGS_MASK_R610,
+            "{major:?}"
+        );
+    }
+}
+
+#[test]
+fn r610_kernel_file_takes_the_r610_init_flags_mask() {
+    // 610.43.02 and 620.73.04 uvm_types.h:68-69 add UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS (0x4)
+    // and widen UVM_INIT_FLAGS_MASK to 0x7. uvm_va_space_create refuses other bits with
+    // NV_ERR_INVALID_ARGUMENT (620.73.04 uvm_va_space.c:253-256).
+    let mut mock = Mock::default();
+    for major in [610, 615, 620] {
+        for flags in [0x4u64, 0x7] {
+            let mut file = KernelFile::<16, 4>::new();
+            file.set_r615_uvm_free(true);
+            file.latch_init_flags_mask(Some(major));
+            assert_eq!(
+                kernel_initialize(&mut file, &mut mock, flags),
+                0,
+                "{major} {flags:#x}"
+            );
+            assert!(file.is_va_space());
+            // uvm_api_initialize on the VA space (uvm.c:978): the flags were kept as passed.
+            assert_eq!(kernel_initialize(&mut file, &mut mock, flags), 0);
+            assert_eq!(kernel_initialize(&mut file, &mut mock, flags & 3), ARGUMENT);
+        }
+        let mut file = KernelFile::<16, 4>::new();
+        file.set_r615_uvm_free(true);
+        file.latch_init_flags_mask(Some(major));
+        assert_eq!(kernel_initialize(&mut file, &mut mock, 0x8), ARGUMENT);
+        assert!(!file.is_va_space());
+    }
+    // A file opened without a negotiated major keeps 580.178.04's mask.
+    let mut r580_file = KernelFile::<16, 4>::new();
+    assert_eq!(r580_file.init_flags_mask(), ioctl::INIT_FLAGS_MASK);
+    assert_eq!(kernel_initialize(&mut r580_file, &mut mock, 0x4), ARGUMENT);
+    assert!(!r580_file.is_va_space());
+    assert_eq!(kernel_initialize(&mut r580_file, &mut mock, 0x3), 0);
+}
+
+#[test]
+fn r610_file_takes_the_r610_init_flags_mask() {
+    // The host model: the mask latched before UVM_INITIALIZE is checked and moves into the VA space.
+    let mut mock = Mock::default();
+    for flags in [0x4u64, 0x7] {
+        let mut file = TestFile::open();
+        file.set_r615_uvm_free(true);
+        file.latch_init_flags_mask(Some(620));
+        assert_eq!(initialize(&mut file, &mut mock, flags), 0, "{flags:#x}");
+        assert!(file.va_space().is_some() && file.r615_uvm_free());
+        assert_eq!(file.init_flags_mask(), ioctl::INIT_FLAGS_MASK_R610);
+        assert_eq!(initialize(&mut file, &mut mock, flags), 0);
+        assert_eq!(initialize(&mut file, &mut mock, flags & 3), ARGUMENT);
+    }
+    let mut file = TestFile::open();
+    file.latch_init_flags_mask(Some(610));
+    assert_eq!(initialize(&mut file, &mut mock, 0x8), ARGUMENT);
+    assert!(file.va_space().is_none());
+    assert_eq!(file.init_flags_mask(), ioctl::INIT_FLAGS_MASK_R610);
+    let mut r580_file = TestFile::open();
+    assert_eq!(initialize(&mut r580_file, &mut mock, 0x4), ARGUMENT);
+    assert!(r580_file.va_space().is_none());
+}
+
+#[test]
+fn r595_layout_latched_file_refuses_disable_pageable_access() {
+    // 590.44.01, 595.112.07 and 595.112.13 uvm_types.h:62-64 keep UVM_INIT_FLAGS_MASK at 0x3 and
+    // have no DISABLE_PAGEABLE_ACCESS; 595.112.07 uvm_va_space.c:191 refuses other bits. Yet
+    // nv_rs_uvm_file_init sets the UVM_FREE/UVM_UNREGISTER_CHANNEL layout latch for every
+    // negotiated major >= 590, so that latch alone must not widen the mask.
+    let mut mock = Mock::default();
+    let mut kernel_file = KernelFile::<16, 4>::new();
+    kernel_file.set_r615_uvm_free(true);
+    assert_eq!(
+        kernel_initialize(&mut kernel_file, &mut mock, 0x4),
+        ARGUMENT
+    );
+    assert!(!kernel_file.is_va_space());
+    assert_eq!(kernel_initialize(&mut kernel_file, &mut mock, 0x3), 0);
+    let mut file = TestFile::open();
+    file.set_r615_uvm_free(true);
+    assert_eq!(initialize(&mut file, &mut mock, 0x4), ARGUMENT);
+    assert!(file.va_space().is_none());
+    assert_eq!(initialize(&mut file, &mut mock, 0x3), 0);
+    // The same with the mask latched from the R590/R595 majors, as nv_rs_uvm_file_init does.
+    for major in [590, 595] {
+        let mut kernel_file = KernelFile::<16, 4>::new();
+        kernel_file.set_r615_uvm_free(true);
+        kernel_file.latch_init_flags_mask(Some(major));
+        assert_eq!(
+            kernel_initialize(&mut kernel_file, &mut mock, 0x4),
+            ARGUMENT,
+            "{major}"
+        );
+        assert!(!kernel_file.is_va_space());
+        let mut file = TestFile::open();
+        file.set_r615_uvm_free(true);
+        file.latch_init_flags_mask(Some(major));
+        assert_eq!(initialize(&mut file, &mut mock, 0x4), ARGUMENT, "{major}");
+        assert!(file.va_space().is_none() && file.r615_uvm_free());
+    }
+}
+
+#[test]
+fn r610_disable_pageable_access_turns_pageable_mem_access_off() {
+    // 620.73.04 uvm_va_space.c:198-199: the flag leaves pageable.access_enabled false, which
+    // UVM_PAGEABLE_MEM_ACCESS (uvm.c:1007) and UVM_PAGEABLE_MEM_ACCESS_ON_GPU (uvm_gpu.c:4241)
+    // report. MM_ENV is a system with an mm association and pageable access (ATS or HMM).
+    let mut mock = Mock::default();
+    for (flags, expected) in [(0u64, 1u8), (0x4, 0)] {
+        let mut file = TestFile::open();
+        file.set_r615_uvm_free(true);
+        file.latch_init_flags_mask(Some(620));
+        let fill = flags.to_le_bytes();
+        let init = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &fill)],
+        );
+        assert_eq!(init.0, 0, "{flags:#x}");
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS,
+            &[(0, &[0xff; 4])],
+        );
+        assert_eq!((result, block[0]), (0, expected), "{flags:#x}");
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &UUID_A), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, expected), "{flags:#x}");
+    }
 }
 
 /// `KernelFile::mmap` uses the same VMA rules as `File::mmap`; only the

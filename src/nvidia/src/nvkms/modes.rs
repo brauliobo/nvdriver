@@ -974,10 +974,14 @@ impl EdidTimings<'_> {
         };
 
         // 1. Base-block Detailed Timing Descriptors (4 slots at bytes 54..126).
+        // Before EDID 1.4, feature byte bit 1 marked the first DTD as preferred.
+        // In 1.4 the first DTD is preferred and the bit describes its native format.
+        let preferred_dtd = edid[19] >= 4 || edid[24] & 0x02 != 0;
         let mut slot = 0usize;
         while slot < 4 {
             let off = 54 + slot * 18;
-            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0) {
+            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0 && preferred_dtd)
+            {
                 if offer(m) {
                     return true;
                 }
@@ -1517,6 +1521,40 @@ mod tests {
                 Ok(())
             );
             assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        }
+    }
+
+    #[test]
+    fn preferred_dtd_follows_the_feature_byte_for_legacy_edids() {
+        let mut edid = virtual_edid();
+        // Make room for a second DTD. CTA 1080p120 uses the 1080p60 raster at twice the clock.
+        edid.copy_within(54..108, 72);
+        edid[72..74].copy_from_slice(&29_700u16.to_le_bytes()); // 297 MHz in 10 kHz units.
+        for (revision, feature, first_preferred) in [
+            (1, 0, 0),
+            (1, 2, 1),
+            (2, 0, 0),
+            (2, 2, 1),
+            (3, 0, 0),
+            (3, 2, 1),
+            (4, 0, 1),
+            (4, 2, 1),
+        ] {
+            edid[19] = revision;
+            edid[24] = feature;
+            update_block_checksum(&mut edid);
+            for (index, refresh_mhz, preferred) in [(0, 60_000, first_preferred), (1, 120_000, 0)] {
+                let mut mode = NvkmsModeTiming::default();
+                assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+                assert_eq!(
+                    (mode.hdisplay, mode.vdisplay, mode.refresh_mhz),
+                    (1920, 1080, refresh_mhz)
+                );
+                assert_eq!(
+                    mode.preferred, preferred,
+                    "EDID 1.{revision}, feature {feature:#04x}, mode index {index}"
+                );
+            }
         }
     }
 

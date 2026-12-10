@@ -636,6 +636,10 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// Latched at UVM file open when the calling process unambiguously negotiated R615+ on
     /// `/dev/nvidiactl`: selects the 16-byte `UVM_FREE_PARAMS` layout for this file only (#849).
     r615_uvm_free: bool,
+    /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks, latched at UVM file open from the
+    /// calling process's negotiated RM major ([`ioctl::init_flags_mask_for_rm_major`]). 0x3
+    /// unless that major is R610+; independent of `r615_uvm_free`, which R595 also sets.
+    init_flags_mask: u64,
 }
 
 /// `uvm_api_range_invalid_aligned`.
@@ -807,12 +811,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             user_channel_stops_are_immediate: false,
             unstopped_gpus: 0,
             r615_uvm_free: false,
+            init_flags_mask: ioctl::INIT_FLAGS_MASK,
         }
     }
 
     /// `uvm_va_space_mm_enabled`.
     fn mm_enabled(&self, environment: &Environment) -> bool {
         self.flags & ioctl::INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0 && environment.va_space_mm
+    }
+
+    /// `uvm_va_space_pageable_mem_access_supported` (580.178.04 `uvm_va_space.c:2133-2147`), and
+    /// R610+'s `va_space->pageable.access_enabled` (610.43.02 and 620.73.04
+    /// `uvm_va_space.c:189-203`), which is also false when the caller passed
+    /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`. Only a file opened by a process that negotiated
+    /// R610+ can carry that flag ([`ioctl::init_flags_mask_for_rm_major`]); R590/R595 files,
+    /// which share the R615+ `UVM_FREE` layout latch, cannot.
+    fn pageable_access(&self, environment: &Environment) -> bool {
+        self.mm_enabled(environment)
+            && environment.pageable_memory
+            && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS == 0
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
@@ -2738,7 +2755,13 @@ pub enum MmTarget<'a, const R: usize, const C: usize> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum File<const R: usize, const C: usize> {
-    Uninitialized,
+    /// The per-file latches set at open, which `UVM_INITIALIZE` hands to the VA space:
+    /// `r615_uvm_free` ([`File::set_r615_uvm_free`]) and `init_flags_mask`
+    /// ([`File::latch_init_flags_mask`]), which `UVM_INITIALIZE` checks the flags against.
+    Uninitialized {
+        r615_uvm_free: bool,
+        init_flags_mask: u64,
+    },
     VaSpace(VaSpace<R, C>),
     /// A file that `UVM_MM_INITIALIZE` turned into the holder of an mm reference.
     Mm,
@@ -2807,7 +2830,10 @@ fn mmap_va_space<const R: usize, const C: usize>(
 impl<const R: usize, const C: usize> File<R, C> {
     /// `uvm_open`.
     pub const fn open() -> Self {
-        Self::Uninitialized
+        Self::Uninitialized {
+            r615_uvm_free: false,
+            init_flags_mask: ioctl::INIT_FLAGS_MASK,
+        }
     }
 
     /// nvidia_rs: see `KernelFile::external_object`.
@@ -2823,24 +2849,61 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     pub fn r615_uvm_free(&self) -> bool {
-        self.va_space().is_some_and(|v| v.r615_uvm_free)
+        match self {
+            Self::Uninitialized { r615_uvm_free, .. } => *r615_uvm_free,
+            Self::VaSpace(va_space) => va_space.r615_uvm_free,
+            Self::Mm => false,
+        }
     }
 
     pub fn set_r615_uvm_free(&mut self, enabled: bool) {
-        if let Self::VaSpace(va_space) = self {
-            va_space.r615_uvm_free = enabled;
+        match self {
+            Self::Uninitialized { r615_uvm_free, .. } => *r615_uvm_free = enabled,
+            Self::VaSpace(va_space) => va_space.r615_uvm_free = enabled,
+            Self::Mm => {}
+        }
+    }
+
+    /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks on this file.
+    pub fn init_flags_mask(&self) -> u64 {
+        match self {
+            Self::Uninitialized {
+                init_flags_mask, ..
+            } => *init_flags_mask,
+            Self::VaSpace(va_space) => va_space.init_flags_mask,
+            Self::Mm => ioctl::INIT_FLAGS_MASK,
+        }
+    }
+
+    /// Latches the `UVM_INIT_FLAGS_MASK` of the RM major the opening process negotiated
+    /// ([`ioctl::init_flags_mask_for_rm_major`]).
+    pub fn latch_init_flags_mask(&mut self, negotiated_major: Option<u32>) {
+        let mask = ioctl::init_flags_mask_for_rm_major(negotiated_major);
+        match self {
+            Self::Uninitialized {
+                init_flags_mask, ..
+            } => *init_flags_mask = mask,
+            Self::VaSpace(va_space) => va_space.init_flags_mask = mask,
+            Self::Mm => {}
         }
     }
 
     /// `uvm_api_initialize`.
     fn initialize(&mut self, flags: u64) -> NvStatus {
         match self {
-            Self::Uninitialized => {
+            Self::Uninitialized {
+                r615_uvm_free,
+                init_flags_mask,
+            } => {
+                let (r615_uvm_free, init_flags_mask) = (*r615_uvm_free, *init_flags_mask);
                 // uvm_va_space_create.
-                if flags & !ioctl::INIT_FLAGS_MASK != 0 {
+                if flags & !init_flags_mask != 0 {
                     return status::INVALID_ARGUMENT;
                 }
-                *self = Self::VaSpace(VaSpace::new(flags));
+                let mut va_space = VaSpace::new(flags);
+                va_space.r615_uvm_free = r615_uvm_free;
+                va_space.init_flags_mask = init_flags_mask;
+                *self = Self::VaSpace(va_space);
                 status::OK
             }
             Self::VaSpace(va_space) if va_space.flags == flags => status::OK,
@@ -2868,7 +2931,7 @@ impl<const R: usize, const C: usize> File<R, C> {
         if !va_space.mm_enabled(environment) {
             return status::WARN_NOTHING_TO_DO;
         }
-        if !matches!(self, Self::Uninitialized) {
+        if !matches!(self, Self::Uninitialized { .. }) {
             return IN_USE;
         }
         match va_space.mm_state {
@@ -2971,7 +3034,7 @@ impl<const R: usize, const C: usize> File<R, C> {
         if let Self::VaSpace(va_space) = self {
             va_space.destroy(backend)?;
         }
-        *self = Self::Uninitialized;
+        *self = Self::open();
         Ok(())
     }
 }
@@ -2998,6 +3061,16 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
 
     pub fn set_r615_uvm_free(&mut self, enabled: bool) {
         self.va_space.r615_uvm_free = enabled;
+    }
+
+    /// See [`File::init_flags_mask`].
+    pub fn init_flags_mask(&self) -> u64 {
+        self.va_space.init_flags_mask
+    }
+
+    /// See [`File::latch_init_flags_mask`]; `nv_rs_uvm_file_init` calls it at open.
+    pub fn latch_init_flags_mask(&mut self, negotiated_major: Option<u32>) {
+        self.va_space.init_flags_mask = ioctl::init_flags_mask_for_rm_major(negotiated_major);
     }
 
     /// nvidia_rs: the RM memory object behind `[va, va + len)`, which must lie inside one external mapping:
@@ -3041,7 +3114,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                     let flags = get64(block, 0);
                     match self.kind {
                         0 => {
-                            if flags & !ioctl::INIT_FLAGS_MASK != 0 {
+                            if flags & !self.init_flags_mask() != 0 {
                                 status::INVALID_ARGUMENT
                             } else {
                                 self.va_space.flags = flags;
@@ -3163,17 +3236,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
             ioctl::UVM_FREE if r615 || self.r615_uvm_free => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
-                // uvm_va_space_pageable_mem_access_supported.
-                block[0] = u8::from(self.mm_enabled(environment) && environment.pageable_memory);
+                // uvm_va_space_pageable_mem_access_supported (620.73.04 uvm.c:1007: pageable.access_enabled).
+                block[0] = u8::from(self.pageable_access(environment));
                 status::OK
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {
-                // uvm_api_pageable_mem_access_on_gpu (uvm_gpu.c:3848).
+                // uvm_api_pageable_mem_access_on_gpu (uvm_gpu.c:3848; 620.73.04 uvm_gpu.c:4241).
                 if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
                     status::INVALID_DEVICE
                 } else {
-                    block[16] =
-                        u8::from(self.mm_enabled(environment) && environment.pageable_memory);
+                    block[16] = u8::from(self.pageable_access(environment));
                     status::OK
                 }
             }

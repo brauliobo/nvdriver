@@ -2424,7 +2424,14 @@ impl Ga10xGsp {
         let q = self.queues;
         let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
         let r = self.shm_rd32(q.msgq_read_ptr()) % q.count;
-        (w + q.count - r) % q.count
+        fw::queue_used_normalized(w, r, q.count)
+    }
+
+    #[inline]
+    fn msgq_used_from(&self, rptr: u32) -> u32 {
+        let q = self.queues;
+        let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
+        fw::queue_used_normalized(w, rptr, q.count)
     }
 
     fn recv_aborted(&self, boot_wait: bool) -> bool {
@@ -2441,12 +2448,16 @@ impl Ga10xGsp {
         if self.recv_aborted(boot_wait) {
             return Err(EIO);
         }
+        // The serialized host consumer owns the read cursor. Sample it
+        // once per receive; continue to acquire-read producer availability.
+        let q = self.queues;
+        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
         if timeout_us == 0 {
-            if self.msgq_used() < 1 {
+            if self.msgq_used_from(rptr) < 1 {
                 return Ok(None);
             }
         } else if !poll_sleep(timeout_us, || {
-            self.recv_aborted(boot_wait) || self.msgq_used() >= 1
+            self.recv_aborted(boot_wait) || self.msgq_used_from(rptr) >= 1
         }) {
             return Ok(None);
         } else if self.recv_aborted(boot_wait) {
@@ -2454,8 +2465,6 @@ impl Ga10xGsp {
         }
         let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);
-        let q = self.queues;
-        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm_read(q.msgq_entry(rptr), &mut head)?;
         let rpc = match fw::parse_reply_abi(&head, abi) {
@@ -2469,14 +2478,14 @@ impl Ga10xGsp {
         };
         if timeout_us == 0 {
             let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
-            if self.msgq_used() < pages {
+            if self.msgq_used_from(rptr) < pages {
                 if pages == 0 || pages > max_pages || pages >= q.count {
                     return self.drop_message(rptr, &head, boot_wait);
                 }
                 return Ok(None);
             }
         } else if !poll_sleep(1_000_000, || {
-            self.recv_aborted(boot_wait) || self.msgq_used() >= pages
+            self.recv_aborted(boot_wait) || self.msgq_used_from(rptr) >= pages
         }) {
             return self.drop_message(rptr, &head, boot_wait);
         } else if self.recv_aborted(boot_wait) {

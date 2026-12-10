@@ -2519,4 +2519,50 @@ mod ada_class_tests {
         assert_eq!(cls.compute, 0xc9c0);
         assert_eq!(cls.copy_engine, 0xc7b5);
     }
+    /// Every GSP architecture decodes to a non-Null family with a boot mode and
+    /// a firmware path for the base release; pre-GSP architectures stay Null.
+    #[test]
+    fn gsp_family_from_boot_id_covers_every_gsp_architecture() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_image::{firmware_filename_for_release, GspFwRelease};
+        let boot = |arch: u32, implementation: u32| {
+            BootId::decode(0, ((arch << 4) | implementation) << 20)
+        };
+        // PMC_BOOT_42 architecture numbers and the implementations that select
+        // each family in GspFirmwareChipFamily::from_boot_id.
+        let cases: &[(u32, &[u32])] = &[
+            (0x16, &[0, 7, 8]), // Turing: Tu10x, Tu11x
+            (0x17, &[0, 1]),    // Ampere: Ga100, Ga10x
+            (0x19, &[0]),       // Ada: Ad10x
+            (0x18, &[0]),       // Hopper: Gh100
+            (0x1a, &[0, 0xb]),  // Blackwell1: Gb10x, Gb10y
+            (0x1b, &[0, 0xb]),  // Blackwell2: Gb20x, Gb20y
+            (0x1c, &[0]),       // Rubin: Gb20x
+        ];
+        for &(arch, implementations) in cases {
+            for &implementation in implementations {
+                let family = GspFirmwareChipFamily::from_boot_id(&boot(arch, implementation));
+                assert!(
+                    !matches!(family, GspFirmwareChipFamily::Null),
+                    "arch {arch:#x} implementation {implementation:#x}"
+                );
+                assert!(family.boot_mode().is_some(), "{family:?}");
+                let path = firmware_filename_for_release(family, GspFwRelease::V580_178_04)
+                    .unwrap_or_else(|| panic!("{family:?} has no base firmware path"));
+                assert!(
+                    path.contains(family.gsp_firmware_name()),
+                    "{path} {family:?}"
+                );
+            }
+        }
+        for arch in [0x11u32, 0x12, 0x13, 0x14, 0x15] {
+            assert!(
+                matches!(
+                    GspFirmwareChipFamily::from_boot_id(&boot(arch, 0)),
+                    GspFirmwareChipFamily::Null
+                ),
+                "pre-GSP arch {arch:#x}"
+            );
+        }
+    }
 }

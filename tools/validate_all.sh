@@ -49,6 +49,7 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step board_reference python3 tests/offline/test_board_reference.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
