@@ -6789,6 +6789,51 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
     }
 
+    fn release_semsurf_event_reservations(
+        waiters: &mut [Option<SemSurfWaiter>],
+        event: event::OsEvent,
+        os: &mut dyn OsMemory,
+    ) {
+        for waiter in waiters.iter_mut().flatten() {
+            if waiter.os_record == event.serial && waiter.client == event.client {
+                waiter.release_event_reservation(os);
+                waiter.event_reservation = 0;
+            }
+        }
+    }
+
+    pub(super) fn free_os_event(
+        &mut self,
+        file: u64,
+        admin: bool,
+        top: &mut [u8],
+        os: &mut dyn OsMemory,
+    ) -> Result<(), NvStatus> {
+        if let Some(event) = self.events.free_os_event(file, admin, top)? {
+            Self::release_semsurf_event_reservations(
+                self.semsurf_waiters.as_mut_slice(),
+                event,
+                os,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn purge_os_events(
+        &mut self,
+        os: &mut dyn OsMemory,
+        matches: impl FnMut(event::OsEvent) -> bool,
+    ) {
+        let waiters = self.semsurf_waiters.as_mut_slice();
+        self.events.purge_os_events(matches, |event| {
+            Self::release_semsurf_event_reservations(waiters, event, os)
+        });
+    }
+
+    pub(super) fn purge_client_os_events(&mut self, os: &mut dyn OsMemory, client: u32) {
+        self.purge_os_events(os, |record| record.client == client);
+    }
+
     pub fn add_semsurf_waiter(
         &mut self,
         mut waiter: SemSurfWaiter,
@@ -10023,7 +10068,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return;
         }
         self.remove_semsurf_bindings(engine, |b| b.client == client);
-        self.events.purge_client(client);
+        self.purge_client_os_events(os, client);
         for slot in self.spaces.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client) {
                 *slot = None;

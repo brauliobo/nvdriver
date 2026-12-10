@@ -13824,7 +13824,7 @@ pub(in crate::rmapi) mod pr10_tests {
             0
         );
         let retained_owner = 0xfeed_face_0001u64;
-        assert!(node.retain_client_owner(cl, retained_owner));
+        assert!(node.retain_client_owner(&mut os, cl, retained_owner));
         assert!(node.client_owned_by(cl, retained_owner));
         let mut owners_buf = [0u32; 4];
         assert_eq!(node.clients_of_owner(retained_owner, &mut owners_buf), 1);

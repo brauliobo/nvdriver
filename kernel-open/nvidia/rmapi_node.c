@@ -614,6 +614,7 @@ struct nv_rs_unix_event {
 };
 
 #define NV_RS_SEMSURF_EVENTS_MAX 512
+#define NV_RS_SEMSURF_EVENTS_EMPTY_FILE_RESERVE 128
 #define NV_RS_SEMSURF_EVENTS_PER_FILE 128
 static unsigned int nv_rs_semsurf_events_outstanding;
 
@@ -9121,10 +9122,14 @@ u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner)
 {
     struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_semsurf_event *event;
+    unsigned int outstanding, limit;
 
     lockdep_assert_held(&nv_rs_rmapi_lock);
-    if (nv_rs_semsurf_events_outstanding >= NV_RS_SEMSURF_EVENTS_MAX ||
-        refcount_read(&context->semsurf_event_refs) > NV_RS_SEMSURF_EVENTS_PER_FILE)
+    outstanding = refcount_read(&context->semsurf_event_refs) - 1;
+    limit       = NV_RS_SEMSURF_EVENTS_MAX;
+    if (outstanding)
+        limit -= NV_RS_SEMSURF_EVENTS_EMPTY_FILE_RESERVE;
+    if (nv_rs_semsurf_events_outstanding >= limit || outstanding >= NV_RS_SEMSURF_EVENTS_PER_FILE)
         return 0;
 
     event = kmalloc(sizeof(*event), GFP_KERNEL);

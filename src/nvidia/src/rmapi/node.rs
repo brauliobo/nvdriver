@@ -4472,8 +4472,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 return match self
                     .classes
-                    .events
-                    .free_os_event(caller.owner, caller.admin, top)
+                    .free_os_event(caller.owner, caller.admin, top, os)
                 {
                     Ok(()) => 0,
                     Err(_) => EINVAL,
@@ -4601,7 +4600,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // A freed client's OS events are purged (`_nv054153rm`).
                 if freed.client && freed.status == status::OK {
                     self.gpu_nice.remove_client(client_h);
-                    self.classes.events.purge_client(client_h);
+                    self.classes.purge_client_os_events(os, client_h);
                 }
                 freed.status
             }
@@ -6275,14 +6274,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         owner: u64,
     ) -> usize {
-        for index in 0..self.classes.events.os.len() {
-            if self.classes.events.os[index]
-                .is_some_and(|record| self.server.client_owner(record.client) == Some(owner))
-            {
-                self.classes.events.os[index] = None;
-            }
-        }
-        self.classes.events.purge_file(owner);
+        self.classes.purge_os_events(os, |record| {
+            record.file == owner
+                || record.client == 0
+                || self.server.client_owner(record.client) == Some(owner)
+        });
         // Unpin any exported memory backings held by this closing FD owner; release any
         // orphaned backing whose source handle was already freed before import.
         let total_slots = self.exports.slots.len();
@@ -6318,8 +6314,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
     /// OS event records so memory objects and DMA mappings stay pinned across close.
-    pub fn retain_client_owner(&mut self, client: u32, retained_owner: u64) -> bool {
-        self.classes.events.purge_client(client);
+    pub fn retain_client_owner(
+        &mut self,
+        os: &mut dyn OsMemory,
+        client: u32,
+        retained_owner: u64,
+    ) -> bool {
+        self.classes.purge_client_os_events(os, client);
         self.server.set_client_owner(client, retained_owner)
     }
 
@@ -6331,7 +6332,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
     ) -> bool {
         self.gpu_nice.remove_client(client);
-        self.classes.events.purge_client(client);
+        self.classes.purge_client_os_events(os, client);
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,

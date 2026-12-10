@@ -9614,6 +9614,70 @@ fn register_waiter_services_release_during_threshold_write() {
 }
 
 #[test]
+fn semsurf_event_file_close_releases_reservation_and_preserves_waiter_update() {
+    let mut node = Box::new(Node::new());
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let who = Caller {
+        pid: 42,
+        ..caller(321, false, 1)
+    };
+    let event_file = Caller {
+        owner: who.owner + 1,
+        ..who
+    };
+    let replacement_file = Caller {
+        owner: who.owner + 2,
+        ..who
+    };
+    let (client, surface, pages) = monitored_surface(&mut node, &mut os, &mut eng, who);
+    let fd = 21;
+    let notification = alloc_os_event_for(&mut node, &mut os, &mut eng, event_file, client, fd);
+    let mut register = [0; 32];
+    register[8..16].copy_from_slice(&10u64.to_le_bytes());
+    register[16..24].copy_from_slice(&11u64.to_le_bytes());
+    register[24..32].copy_from_slice(&notification.to_le_bytes());
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            client,
+            surface,
+            0x00da_0003,
+            0,
+            &mut register,
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        os.semsurf_event_reservations,
+        [(1, event_file.owner)].into()
+    );
+
+    assert_eq!(node.close_full(&mut os, &mut eng, event_file.owner), 0);
+    assert!(os.semsurf_event_reservations.is_empty());
+    assert!(node.classes.has_semsurf_waiters());
+    assert!(os.atomic_unpins.is_empty());
+    assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
+    alloc_os_event_for(&mut node, &mut os, &mut eng, replacement_file, client, fd);
+
+    os.write_u64(pages, 0, 10);
+    assert_eq!(
+        node.classes
+            .poll_semsurf_waiters(None, &mut os, &mut [FiredSemWaiter::default()]),
+        0
+    );
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.read_u64(pages, 0), 11);
+    assert_eq!(os.atomic_unpins, [pages]);
+    assert!(os.signaled_events.is_empty());
+    assert!(os.posted_event_files.is_empty());
+    assert!(os.posted_semsurf_errors.is_empty());
+}
+
+#[test]
 fn unregister_waiter_releases_backing_after_os_event_free() {
     for reallocate_fd in [false, true] {
         let mut node = Box::new(Node::new());
@@ -9638,7 +9702,9 @@ fn unregister_waiter_releases_backing_after_os_event_free() {
         );
         assert_eq!(os.atomic_pins, [pages]);
         assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
+        assert_eq!(os.semsurf_event_reservations, [(1, who.owner)].into());
         free_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
+        assert!(os.semsurf_event_reservations.is_empty());
         if reallocate_fd {
             alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
         }

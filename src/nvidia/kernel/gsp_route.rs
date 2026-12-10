@@ -1506,7 +1506,7 @@ pub(crate) fn pre(
                         ev_data_words: 0,
                     };
                     let _ = queue_or_defer_kcb(g, m.gpu, cb, &mut kcb_ring_full);
-                } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                } else if let Some(os) = events.record_by_serial(e.client, e.record) {
                     unsafe { nv_rs_rmapi_file_post(os.file) };
                 }
             }
@@ -6831,7 +6831,7 @@ unsafe fn gpu_events(
                                 );
                             }
                         } else if let Some(os) =
-                            events.os.iter().flatten().find(|o| o.serial == e.record)
+                            events.record_by_serial(e.client, e.record)
                         {
                             nv_rs_rmapi_file_post(os.file);
                         }
@@ -6906,7 +6906,7 @@ unsafe fn gpu_events(
                                     requeue_disp = true;
                                 }
                             } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
+                                events.record_by_serial(e.client, e.record)
                             {
                                 nv_rs_rmapi_file_post(os.file);
                             }
@@ -6929,7 +6929,7 @@ unsafe fn gpu_events(
                                     requeue_disp = true;
                                 }
                             } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
+                                events.record_by_serial(e.client, e.record)
                             {
                                 nv_rs_rmapi_file_post(os.file);
                             }
@@ -6960,7 +6960,7 @@ unsafe fn gpu_events(
                                             requeue_disp = true;
                                         }
                                     } else if let Some(os) =
-                                        events.os.iter().flatten().find(|o| o.serial == e.record)
+                                        events.record_by_serial(e.client, e.record)
                                     {
                                         nv_rs_rmapi_file_post(os.file);
                                     }
@@ -7017,7 +7017,7 @@ unsafe fn gpu_events(
                         g.ev.requeue_pending(fired_bits);
                     }
                 }
-            } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+            } else if let Some(os) = events.record_by_serial(e.client, e.record) {
                 nv_rs_rmapi_file_post(os.file);
             }
         }
