@@ -3606,6 +3606,9 @@ fn pci_write32_checked(
     run_test_write_hook(pci, offset, false);
     #[cfg(test)]
     {
+        if test_pci_is_removed(pci) {
+            return Err(-19);
+        }
         if boot && unsafe { nv_rs_pci_is_aer_recovering(pci) } {
             return Err(-5);
         }
@@ -3613,9 +3616,6 @@ fn pci_write32_checked(
             test_queue_commit_gate(pci)?;
         } else if pci_is_suspend_dma_revoked(pci) {
             return Err(-5);
-        }
-        if test_pci_is_removed(pci) {
-            return Err(-19);
         }
         if test_pci_write(pci, offset, value, || {
             if let Some(run) = before_write {
@@ -3663,16 +3663,9 @@ fn mark_suspend_teardown_skipped(gpu_id: u32) {
 /// [`nv_rs_gpu_pm_quarantine_state_for_pci`].
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32, pci: *mut c_void, nonblocking: bool) -> i32 {
-    if nonblocking {
-        let Some(_node_guard) = NodeLockGuard::try_acquire() else {
-            return -16;
-        };
-        retry_dma_leases(pci);
-    } else {
-        nv_rs_gpu_pm_retry_dma_leases(pci);
-    }
-    if nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()) == PM_QUARANTINE_NONE {
+pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32, pci: *mut c_void) -> i32 {
+    nv_rs_gpu_pm_retry_dma_leases(pci);
+    if nv_rs_gpu_pm_quarantine_state(gpu_id, pci) == PM_QUARANTINE_NONE {
         0
     } else {
         -5
@@ -6521,11 +6514,11 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(gpu_a, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a, ptr::null_mut(), false), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a, ptr::null_mut()), -5);
 
         // Unaffected GPU stays clean.
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b, ptr::null_mut()), PM_QUARANTINE_NONE);
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b, ptr::null_mut(), false), 0);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b, ptr::null_mut()), 0);
         assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_b, false), 0);
 
         reset_native_quarantine_for_test();
@@ -6561,7 +6554,7 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(active_gpu, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu, ptr::null_mut(), false), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu, ptr::null_mut()), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu, ptr::null_mut()), PM_QUARANTINE_NONE);
 
         reset_native_quarantine_for_test();
@@ -6598,7 +6591,7 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, ptr::null_mut(), false), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, ptr::null_mut()), -5);
 
         reset_native_quarantine_for_test();
     }
@@ -6610,6 +6603,31 @@ mod tests {
         fn fixture_pci_set_quiesce_error(error: i32);
         fn fixture_live_dma() -> u32;
         fn fixture_reap_abandoned_dma(pci: *mut c_void) -> u32;
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn boot_write_returns_enodev_for_removed_recovering_lease() {
+        unsafe extern "C" {
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        }
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let writes = test_with_pci_register_writes(pci, [], None, || {
+            assert_eq!(pci_write32_boot(pci, 0x50, 1), Ok(()));
+            unsafe { fixture_pci_set_aer_recovering(pci, true) };
+            assert_eq!(pci_write32_boot(pci, 0x50, 2), Err(-5));
+            test_mark_pci_removed(pci);
+            let recovering = pci_write32_boot(pci, 0x50, 3);
+            test_revoke_pci_for_suspend(pci);
+            let revoked = pci_write32_boot(pci, 0x50, 4);
+            test_clear_pci_suspend_revoked(pci);
+            test_clear_pci_removed(pci);
+            assert_eq!((recovering, revoked), (Err(-19), Err(-19)));
+        });
+        assert_eq!(writes, [(0x50, 1)]);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -6708,6 +6726,9 @@ mod tests {
         );
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id, original), PM_QUARANTINE_PERMANENT);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id, replacement), PM_QUARANTINE_NONE);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, original), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, replacement), 0);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, ptr::null_mut()), -5);
         crate::ga10x::test_native_quarantine_boot_admission(
             gpu_id, original, original_dsn, replacement, replacement_dsn,
         );

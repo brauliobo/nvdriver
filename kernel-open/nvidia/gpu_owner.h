@@ -27,7 +27,8 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
 bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
-int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id, unsigned long deadline);
+int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id,
+                                 unsigned long deadline, bool skip_teardown);
 void nv_rs_gpu_owner_aer_teardown_join(struct nv_rs_gpu_owner *owner);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.

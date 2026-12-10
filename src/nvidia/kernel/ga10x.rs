@@ -4055,7 +4055,7 @@ mod tests {
             );
 
             if drain_before_remove {
-                assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, pci, false), EIO);
+                assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, pci), EIO);
                 assert!(slot.gpu.load(Ordering::Relaxed).is_null());
                 assert_eq!(
                     nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()),
@@ -4071,7 +4071,7 @@ mod tests {
             assert_eq!(slot.snapshot().kind(), expected);
             assert!(retry_retained_dma(pci));
             assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()), PM_QUARANTINE_NONE);
-            assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, pci, false), 0);
+            assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, pci), 0);
             assert_eq!(reserve_boot_slot(pci, gpu_id, dsn, 1).err(), Some(EBUSY));
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             assert_slot_released(slot);

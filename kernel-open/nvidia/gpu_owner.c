@@ -42,6 +42,7 @@ struct nv_rs_gpu_owner {
     struct completion aer_teardown_done;
     unsigned long aer_teardown_deadline;
     u32 aer_teardown_gpu_id;
+    bool aer_skip_teardown;
     int aer_teardown_error;
 #endif
     bool retiring_dma;
@@ -1170,18 +1171,20 @@ static void nv_rs_gpu_owner_aer_teardown_work(struct work_struct *work)
     struct nv_rs_gpu_owner *owner = container_of(work, struct nv_rs_gpu_owner, aer_teardown);
 
     owner->aer_teardown_error = nv_rs_gpu_pm_aer_quiesce(owner->aer_teardown_gpu_id,
-                                                        owner->aer_teardown_deadline, false);
+                                                        owner->aer_teardown_deadline, owner->aer_skip_teardown);
     complete_all(&owner->aer_teardown_done);
 }
 
-int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id, unsigned long deadline)
+int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id,
+                                 unsigned long deadline, bool skip_teardown)
 {
-    lockdep_assert_held(&owner->diagnostic_open);
+    device_lock_assert(nv_rs_pci_device(owner->pci));
     if (!time_before(jiffies, deadline) || !completion_done(&owner->aer_teardown_done))
         return -ETIMEDOUT;
 
     owner->aer_teardown_deadline = deadline;
     owner->aer_teardown_gpu_id = gpu_id;
+    owner->aer_skip_teardown    = skip_teardown;
     reinit_completion(&owner->aer_teardown_done);
     queue_work(system_unbound_wq, &owner->aer_teardown);
     if (!nv_rs_aer_wait_teardown(&owner->aer_teardown_done, deadline))

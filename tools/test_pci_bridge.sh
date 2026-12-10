@@ -15,7 +15,10 @@ if [ -z "${RUSTC:-}" ]; then
 fi
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
-cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/pci-mock/aer_recovery_fixture.c -o "$TASK_OUT/aer-recovery-fixture"
+sed -n '/^static pci_ers_result_t nv_rs_aer_error_detected(/,/^static void nv_rs_aer_resume(/{ /^static void nv_rs_aer_resume(/!p; }' \
+    kernel-open/nvidia/pci_driver.c > "$TASK_OUT/aer_callbacks.inc"
+cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia -I "$TASK_OUT" \
+    tests/pci-mock/aer_recovery_fixture.c -o "$TASK_OUT/aer-recovery-fixture"
 "$TASK_OUT/aer-recovery-fixture"
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
 "$TASK_OUT/rebar-fixture-video"
