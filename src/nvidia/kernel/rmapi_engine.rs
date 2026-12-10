@@ -11812,7 +11812,7 @@ mod tests {
     #[test]
     fn maxwell_uvm_unmap_retries_failed_pte_clear_across_pde_boundary() {
         let mock = MockPraminGuard::install();
-        mock.with(|m| m.mmu_ctrl_val = 0);
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
         let mut eng = LiveEngine::new();
         eng.active      = true;
         eng.pci         = mock.pci();
