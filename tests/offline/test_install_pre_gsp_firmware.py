@@ -1,5 +1,6 @@
 """Exercise installer configuration and pre-GSP firmware staging in a private namespace."""
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +15,7 @@ RETENTION = "nvidia_rs_dma_retention"
 BUILD_ID = ".note.gnu.build-id"
 HOOKS = r"""
 make() { :; }
-uname() { echo test-kernel; }
+uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() { :; }
 mokutil() { return 1; }
 mountpoint() { return 1; }
@@ -95,6 +96,10 @@ class InstallPreGspFirmware(unittest.TestCase):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
             previous_module, previous = self.module_with_build_id(work, "previous")
             self.assertNotEqual(previous, note)
+            if boot_case == "legacy kernel":
+                legacy = work / "modules/legacy-kernel/updates/nvdriver"
+                legacy.mkdir(parents=True)
+                shutil.copyfile(previous_module, legacy / "nvidia_rs.ko")
             retention = work / "sys/module" / RETENTION
             if retention_refs is not None:
                 (retention / "notes").mkdir(parents=True)
@@ -194,9 +199,21 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             stub = work / tool
             stub.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> /work/boot-loads\n')
             stub.chmod(0o755)
+        modprobe = work / "modprobe"
+        modprobe.write_text(
+            '#!/bin/sh\n'
+            'set -e\n'
+            'test -f /lib/modules/legacy-kernel/updates/nvdriver/nvidia_rs.ko\n'
+            'printf "modprobe %s\\n" "$*" >> /work/boot-loads\n'
+        )
+        modprobe.chmod(0o755)
+        kernel = "legacy-kernel" if case == "legacy kernel" else "test-kernel"
+        options = [line.removeprefix("options nvidia_rs ") for line in config
+                   if line.startswith("options nvidia_rs ")]
+        options = " ".join([*options, "runtime_engines=1"])
         boot = subprocess.run(
-            [*sandbox, "--setenv", "PATH", "/work:/usr/bin:/bin", "/bin/bash", "-c",
-             command.replace("$CMDLINE_OPTS", "runtime_engines=1")],
+            [*sandbox, "--setenv", "PATH", "/work:/usr/bin:/bin", "--setenv", "TEST_KERNEL", kernel,
+             "/bin/bash", "-c", command.replace("$CMDLINE_OPTS", options)],
             capture_output=True, text=True, timeout=15,
         )
         loads = work / "boot-loads"
@@ -206,9 +223,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertFalse(loads.exists())
         else:
             self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+            if case == "legacy kernel":
+                self.assertEqual(loads.read_text().splitlines(), [
+                    "modprobe --ignore-install nvidia_rs runtime_engines=1 pci_target=* runtime_engines=1",
+                ])
+                return
             path = "/lib/modules/test-kernel/updates/nvdriver"
             self.assertEqual(loads.read_text().splitlines(), [
-                f"insmod {path}/{RETENTION}.ko", f"insmod {path}/nvidia_rs.ko runtime_engines=1",
+                f"insmod {path}/{RETENTION}.ko", f"insmod {path}/nvidia_rs.ko {options}",
             ])
 
     def assert_extracts_missing_packs(self, staged, families):
@@ -257,6 +279,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_boot_defers_activation_with_pinned_old_retention(self):
         self.exercise(PACKS, retention_refs=1, boot_case="complete", CONFIGURE_MODPROBE="1")
 
+    def test_boot_uses_legacy_modprobe_when_the_kernel_has_no_helper(self):
+        self.exercise(PACKS, boot_case="legacy kernel", CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+
     def test_uvm_sysfs_compat_install_options(self):
         cases = (
             ("standalone defaults", None, None, {}, ["uvm_sysfs_compat=1"]),
@@ -279,7 +304,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertIsNotNone(config)
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
-                    self.assertEqual(saved, [loaded])
+                    self.assertEqual(saved, [[arg for arg in loaded if not arg.startswith("uvm_sysfs_compat=")]])
+                    command, = (line for line in config.splitlines() if line.startswith("install nvidia_rs "))
+                    self.assertEqual([arg for arg in shlex.split(command) if arg.startswith("uvm_sysfs_compat=")],
+                                     expected)
 
 
 if __name__ == "__main__":

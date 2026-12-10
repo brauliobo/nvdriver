@@ -286,10 +286,25 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
   fi
 fi
 sudo install -d -m 0755 "$INSTALL_DIR"
+stage_dma_retention_pair kernel-open "$INSTALL_DIR" sudo
+verify_dma_retention_pair "$INSTALL_DIR"
+for ko in "${KO_FILES[@]:2}"; do
+  sudo install -m 0644 "$ko" "$INSTALL_DIR/"
+done
+sudo depmod -a "$KREL"
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
   sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$INSTALL_DIR/"
+  read -r -a boot_args <<< "$MODPROBE_ARGS"
+  common_args=()
+  staged_args=()
+  for arg in "${boot_args[@]}"; do
+    case "$arg" in
+      uvm_sysfs_compat=*) staged_args+=("$arg") ;;
+      *)                 common_args+=("$arg") ;;
+    esac
+  done
   {
     cat <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
@@ -303,9 +318,16 @@ install nvidia_drm /bin/false
 install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
-install nvidia_rs /bin/sh /lib/modules/$(uname -r)/updates/nvdriver/load_nvdriver_module.sh --staged $CMDLINE_OPTS
 EOF
-    printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
+    printf '%s' 'install nvidia_rs helper=/lib/modules/$(uname -r)/updates/nvdriver/load_nvdriver_module.sh;'
+    printf '%s' ' if [ -f "$helper" ]; then exec /bin/sh "$helper" --staged'
+    if [ "${#staged_args[@]}" -gt 0 ]; then
+      printf ' %q' "${staged_args[@]}"
+    fi
+    printf '%s\n' ' $CMDLINE_OPTS; fi; exec modprobe --ignore-install nvidia_rs $CMDLINE_OPTS'
+    if [ "${#common_args[@]}" -gt 0 ]; then
+      printf 'options nvidia_rs %s\n' "${common_args[*]}"
+    fi
     if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
       echo "options nvidia_rs_drm modeset=1"
     fi
@@ -326,12 +348,6 @@ EOF
     fi
   } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
 fi
-
-stage_dma_retention_pair kernel-open "$INSTALL_DIR" sudo
-for ko in "${KO_FILES[@]:2}"; do
-  sudo install -m 0644 "$ko" "$INSTALL_DIR/"
-done
-sudo depmod -a "$KREL"
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
@@ -395,7 +411,6 @@ fi
 
 echo "== reload =="
 retention_ko=$INSTALL_DIR/nvidia_rs_dma_retention.ko
-verify_dma_retention_pair "$INSTALL_DIR"
 if prepare_dma_retention replace "$retention_ko" sudo; then
   sudo modprobe nvidia_rs_dma_retention
 elif [ "$?" = 2 ]; then

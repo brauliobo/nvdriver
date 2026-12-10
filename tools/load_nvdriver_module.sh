@@ -9,8 +9,8 @@ tool_dir=$(dirname "$tool_path")
 . "$tool_dir/dma_retention_module.sh"
 if [ "$1" = --staged ]; then
     shift
-    module=$(dma_retention_pair_member "$tool_dir" nvidia_rs -maxdepth 1)
-    retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention -maxdepth 1)
+    module=$(dma_retention_pair_member "$tool_dir" nvidia_rs)
+    retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)
     verify_dma_retention_pair "$tool_dir" "${module##*/}" "${retention_ko##*/}"
 else
     module=$1

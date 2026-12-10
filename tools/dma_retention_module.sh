@@ -21,8 +21,7 @@ running_module_matches_build() (
 
 dma_retention_pair_member() (
     dir=$1 name=$2
-    shift 2
-    module=$(find "$dir" "$@" -name weak-updates -prune -o \
+    module=$(find -H "$dir" -maxdepth 1 \
         \( -name "$name.ko" -o -name "$name.ko.gz" -o -name "$name.ko.xz" -o -name "$name.ko.zst" \) -print) ||
         return 1
     if [ ! -f "$module" ]; then

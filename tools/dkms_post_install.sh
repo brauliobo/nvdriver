@@ -2,12 +2,12 @@
 set -eu
 
 kernel_dir=$1
+module_dir=$kernel_dir$2
 tool_dir=$(dirname "$0")
 . "$tool_dir/dma_retention_module.sh"
 
-module=$(dma_retention_pair_member "$kernel_dir" nvidia_rs)
-module_dir=${module%/*}
-retention=$(dma_retention_pair_member "$module_dir" nvidia_rs_dma_retention -maxdepth 1)
+module=$(dma_retention_pair_member "$module_dir" nvidia_rs)
+retention=$(dma_retention_pair_member "$module_dir" nvidia_rs_dma_retention)
 entry_dir=$kernel_dir/updates/nvdriver
 
 record=$(mktemp "$module_dir/.dma-retention-pair.XXXXXX")
