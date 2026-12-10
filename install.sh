@@ -287,24 +287,24 @@ unload_driver() {
 acquire_sudo_dma_retention_lock
 check_saved_module_policy
 require_kernel_module_build_ids
-if [ -d /sys/module/nvidia_rs ]; then
-  require_loaded_module_build_id nvidia_rs
-fi
 preflight_status=0
 prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || preflight_status=$?
 persistenced_pending=/run/nvdriver-persistenced.was-active
 persistenced_was_active=0
 dev_nodes_were_bound=0
 case "$preflight_status" in
-  0)
-    restore_dir=$(mktemp -d)
-    trap 'rm -rf "$restore_dir"' EXIT
-    sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$INSTALL_DIR/nvidia_rs.ko"
-    unload_driver
-    ;;
-  2) ;;
+  0|2) ;;
   *) exit "$preflight_status" ;;
 esac
+restore_dir=/run/nvdriver-core-rollback
+had_running_core=0
+if [ -d /sys/module/nvidia_rs ]; then
+  had_running_core=1
+  sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$INSTALL_DIR/nvidia_rs.ko"
+fi
+if [ "$preflight_status" = 0 ]; then
+  unload_driver
+fi
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
@@ -529,7 +529,7 @@ sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]
 case "$activation_status" in
   0) ;;
   2)
-    if sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir"; then
+    if [ "$had_running_core" = 1 ] && sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir"; then
       if [ "$dev_nodes_were_bound" = 1 ]; then
         sudo bash tools/bind_dev_nodes.sh --bind || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
       fi
@@ -583,5 +583,6 @@ if [ -f "$persistenced_pending" ]; then
   restart_persistenced
 fi
 
+sudo rm -rf -- "$restore_dir"
 release_sudo_dma_retention_lock
 install_volta_forever

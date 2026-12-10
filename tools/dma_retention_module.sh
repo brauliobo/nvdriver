@@ -7,25 +7,34 @@ require_loaded_module_build_id() {
     fi
 }
 
-running_module_matches_build() (
-    require_loaded_module_build_id "$1" || return 2
+copy_module_image() {
+    case "$1" in
+        *.ko.gz)  gzip -dc -- "$1" > "$2" ;;
+        *.ko.xz)  xz -dc -- "$1" > "$2" ;;
+        *.ko.zst) zstd -dc -- "$1" > "$2" ;;
+        *)        cp -- "$1" "$2" ;;
+    esac
+}
+
+module_matches_build_id() (
     work=$(mktemp -d) || return 2
     trap 'rm -rf "$work"' EXIT
-    module=$2
+    module=$1
     case "$module" in
-        *.ko.gz)  compressor=gzip ;;
-        *.ko.xz)  compressor=xz ;;
-        *.ko.zst) compressor=zstd ;;
-        *)        compressor= ;;
+        *.ko.gz|*.ko.xz|*.ko.zst)
+            copy_module_image "$module" "$work/module.ko" || return 2
+            module=$work/module.ko
+            ;;
     esac
-    if [ -n "$compressor" ]; then
-        "$compressor" -dc -- "$module" > "$work/module.ko" || return 2
-        module=$work/module.ko
-    fi
     objcopy --only-section=.note.gnu.build-id -O binary "$module" "$work/note" || return 2
     [ -s "$work/note" ] || return 2
-    cmp -s "$work/note" "/sys/module/$1/notes/.note.gnu.build-id"
+    cmp -s "$work/note" "$2"
 )
+
+running_module_matches_build() {
+    require_loaded_module_build_id "$1" || return 2
+    module_matches_build_id "$2" "/sys/module/$1/notes/.note.gnu.build-id"
+}
 
 dma_retention_pair_member() (
     dir=$1 name=$2
@@ -76,31 +85,40 @@ save_dma_retention_core() (
     shift
     core=/sys/module/nvidia_rs
     retention=/sys/module/nvidia_rs_dma_retention
-    [ -e "$retention/holders/nvidia_rs" ] || return 0
+    [ -d "$core" ] || return 0
 
+    require_loaded_module_build_id nvidia_rs || return 1
+    mkdir -p -m 0700 -- "$dir" || return 1
+    work=$(mktemp -d "$dir/.save.XXXXXX") || return 1
+    trap 'rm -rf "$work"' EXIT
+    cp -- "$core/notes/.note.gnu.build-id" "$work/core-build-id" || return 1
     installed=$(modinfo -n nvidia_rs 2>/dev/null) || installed=
-    for module in "$installed" "$@"; do
+    for module in "$dir/nvidia_rs.ko" "$installed" "$@"; do
         [ -f "$module" ] || continue
         case "$module" in *.ko|*.ko.gz|*.ko.xz|*.ko.zst) ;; *) continue ;; esac
-        saved="$dir/nvidia_rs.ko${module##*.ko}"
-        cp -- "$module" "$saved" || return 1
-        if running_module_matches_build nvidia_rs "$saved"; then
+        copy_module_image "$module" "$work/nvidia_rs.ko" || return 1
+        if module_matches_build_id "$work/nvidia_rs.ko" "$work/core-build-id"; then
             for parameter in "$core"/parameters/*; do
                 [ -r "$parameter" ] || continue
-                cp -- "$parameter" "$dir/parameter.${parameter##*/}" || return 1
+                cp -- "$parameter" "$work/parameter.${parameter##*/}" || return 1
             done
-            cp -- "$retention/notes/.note.gnu.build-id" "$dir/retention-build-id"
+            if [ -e "$retention/holders/nvidia_rs" ]; then
+                cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
+            fi
+            rm -f -- "$dir"/parameter.* "$dir/retention-build-id" || return 1
+            mv -- "$work"/* "$dir/"
             return "$?"
         fi
-        rm -- "$saved" || return 1
     done
-    return 0
+    echo "ABORT: No on-disk nvidia_rs module matches the loaded build ID." >&2
+    return 1
 )
 
 restore_dma_retention_core() (
     dir=$1 target=${2:-}
     cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id || return 1
-    module=$(dma_retention_pair_member "$dir" nvidia_rs) || return 1
+    module=$dir/nvidia_rs.ko
+    [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
     set --
     for parameter in "$dir"/parameter.*; do
         [ -f "$parameter" ] || continue

@@ -63,6 +63,9 @@ unbind() {
     rmdir "/sys/bus/pci/drivers/nvidia_rs/$bdf"
     if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
         printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
+        if [ "${DROP_SAVED_CORE:-}" = 1 ]; then
+            rm /run/nvdriver-core-rollback/nvidia_rs.ko
+        fi
     fi
 }
 insmod() {
@@ -243,7 +246,10 @@ class InstallPreGspFirmware(unittest.TestCase):
             if previous_core is not None:
                 installed = work / "modules/test-kernel/updates/nvdriver"
                 installed.mkdir(parents=True)
-                shutil.copyfile(previous_module if previous_core == "matching" else built, installed / "nvidia_rs.ko")
+                disk_core = previous_module
+                if previous_core == "different":
+                    disk_core, _ = self.module_with_build_id(work, "unrelated")
+                shutil.copyfile(disk_core, installed / "nvidia_rs.ko")
                 params = core_note.parent.parent / "parameters"
                 params.mkdir()
                 (params / "pci_target").write_text("0000:01:00.0\n")
@@ -313,28 +319,22 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if saved_during_build is not None:
                     self.assertEqual((work / "policy-reads").read_text().splitlines(), ["unlocked", "locked"])
                 return proc
-            if pin_on_unbind:
+            if working_core and previous_core == "different":
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertNotIn("installed and verified", proc.stdout)
-                self.assertEqual(list(tmp.iterdir()), [])
-                self.assertEqual((work / "unbind-events").read_text(), "0000:01:00.0\n")
-                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
-                restored = previous_core == "matching"
-                self.assertEqual((retention / "refcnt").read_text(), f"{1 + restored}\n")
-                expected = ["rmmod nvidia_rs", "insmod nvidia_rs"] if restored else ["rmmod nvidia_rs"]
-                self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
-                self.assertEqual(core_note.exists(), restored)
-                self.assertEqual((work / "service-active").exists(), restored and persistenced)
-                events = work / "service-events"
-                self.assertEqual(events.read_text().splitlines() if events.exists() else [],
-                                 (["stop", "start"] if restored else ["stop"]) if persistenced else [])
-                if restored:
-                    self.assertEqual(core_note.read_bytes(), previous)
-                    self.assertIn("previous nvidia_rs core restored", proc.stderr)
-                    self.assertEqual((work / "modprobe-args").read_text(), "pci_target=0000:01:00.0\n")
-                else:
-                    self.assertIn("nvidia_rs core is unloaded", proc.stderr)
-                    self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
+                self.assertIn("No on-disk nvidia_rs module matches the loaded build ID", proc.stderr)
+                self.assertNotIn("== unload ==", proc.stdout)
+                self.assertNotIn("== install ==", proc.stdout)
+                self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), disk_core.read_bytes())
+                self.assertFalse((installed / f"{RETENTION}.ko").exists())
+                self.assertEqual(core_note.read_bytes(), previous)
+                self.assertTrue(binding.is_dir())
+                self.assertTrue((work / "service-active").exists())
+                self.assertFalse((work / "service-events").exists())
+                self.assertFalse((work / "module-commands").exists())
+                return proc
+            if pin_on_unbind and not retry:
+                self.assert_refused_activation(work, proc, previous, persistenced,
+                                               restored=settings.get("DROP_SAVED_CORE") != "1")
                 return proc
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
@@ -372,12 +372,19 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
                 self.assertTrue((work / "service-active").exists())
                 if retry:
-                    (retention / "refcnt").write_text(f"{int(working_core)}\n")
+                    rollback_core = work / "run/nvdriver-core-rollback/nvidia_rs.ko"
+                    self.assertEqual(rollback_core.read_bytes(), previous_module.read_bytes())
+                    (retention / "refcnt").write_text("1\n")
                     result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                             capture_output=True, text=True, timeout=15)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
-                    self.assertTrue((work / "service-active").exists())
+                    if pin_on_unbind:
+                        self.assert_refused_activation(work, result, previous, persistenced, restored=True)
+                        self.assertEqual(rollback_core.read_bytes(), previous_module.read_bytes())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
+                        self.assertTrue((work / "service-active").exists())
+                        self.assertFalse(rollback_core.exists())
                     self.assertFalse((work / "run/nvdriver-persistenced.was-active").exists())
             else:
                 self.assertFalse((work / "service-events").exists())
@@ -393,6 +400,30 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             return (args.read_text().splitlines() if args.exists() else [], installed,
                     modprobe_args.read_text().splitlines() if modprobe_args.exists() else [],
                     config.read_text() if config.exists() else None)
+
+    def assert_refused_activation(self, work, proc, previous, persistenced, restored):
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("installed and verified", proc.stdout)
+        self.assertEqual(list((work / "tmp").iterdir()), [])
+        self.assertEqual((work / "unbind-events").read_text(), "0000:01:00.0\n")
+        retention = work / "sys/module" / RETENTION
+        self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
+        self.assertEqual((retention / "refcnt").read_text(), f"{1 + restored}\n")
+        expected = ["rmmod nvidia_rs", "insmod nvidia_rs"] if restored else ["rmmod nvidia_rs"]
+        self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
+        core_note = work / "sys/module/nvidia_rs/notes" / BUILD_ID
+        self.assertEqual(core_note.exists(), restored)
+        self.assertEqual((work / "service-active").exists(), restored and persistenced)
+        events = work / "service-events"
+        self.assertEqual(events.read_text().splitlines() if events.exists() else [],
+                         (["stop", "start"] if restored else ["stop"]) if persistenced else [])
+        if restored:
+            self.assertEqual(core_note.read_bytes(), previous)
+            self.assertIn("previous nvidia_rs core restored", proc.stderr)
+            self.assertEqual((work / "modprobe-args").read_text(), "pci_target=0000:01:00.0\n")
+        else:
+            self.assertIn("nvidia_rs core is unloaded", proc.stderr)
+            self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
 
     def assert_boot_activation(self, work, sandbox, case, retention_refs, previous_module, supports_compat):
         config = (work / "modprobe.conf").read_text().splitlines()
@@ -621,13 +652,28 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(args, ["runtime_engines=1", "unpriv-profiling=0"])
 
     def test_persistenced_stays_active_until_deferred_activation_is_retried(self):
-        self.exercise(PACKS, retention_refs=2, working_core=True, persistenced=True, retry=True)
+        self.exercise(PACKS, retention_refs=2, working_core=True, persistenced=True, retry=True,
+                      previous_core="matching")
+
+    def test_deferred_retry_restores_saved_core_when_unbind_pins_retention(self):
+        self.exercise(PACKS, retention_refs=2, working_core=True, persistenced=True, retry=True,
+                      previous_core="matching", pin_on_unbind=True)
+
+    def test_unmatched_running_core_refuses_before_replacing_installed_core(self):
+        for refs in (1, 2):
+            with self.subTest(refs=refs):
+                self.exercise(PACKS, retention_refs=refs, working_core=True, persistenced=True,
+                              previous_core="different")
 
     def test_unbind_pins_retention_after_preflight(self):
-        for previous_core, persistenced in (("matching", True), ("matching", False), ("different", True), (None, True)):
-            with self.subTest(previous_core=previous_core, persistenced=persistenced):
+        for persistenced in (True, False):
+            with self.subTest(persistenced=persistenced):
                 self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
-                              previous_core=previous_core, persistenced=persistenced)
+                              previous_core="matching", persistenced=persistenced)
+
+    def test_refused_activation_fails_when_the_saved_core_is_missing(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
+                      previous_core="matching", persistenced=True, DROP_SAVED_CORE="1")
 
     def test_activation_restricts_permissions_on_an_existing_lock(self):
         self.exercise(PACKS, lock_mode=0o644)

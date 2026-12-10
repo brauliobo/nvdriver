@@ -113,7 +113,9 @@ prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
 restore_dir=$(mktemp -d) || exit 1
 trap 'rm -rf "$restore_dir"' EXIT
-sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$KO" kernel-open/nvidia_rs.ko || exit 1
+if [ -e /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs ]; then
+    sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$KO" kernel-open/nvidia_rs.ko || exit 1
+fi
 
 REBIND=0
 PERSISTED=0

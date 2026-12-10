@@ -62,7 +62,7 @@ class TestDevLoopScripts(unittest.TestCase):
             params.mkdir(parents=True)
             (params / "uvm_sysfs_compat").write_text("Y\n")
             (root / "driver.ko").touch()
-            if previous_core:
+            if previous_core or retention_build == "matching":
                 prior = root / "old/nvidia_rs.ko"
                 prior.parent.mkdir()
                 shutil.copyfile(shutil.which("true"), prior)
@@ -87,8 +87,11 @@ class TestDevLoopScripts(unittest.TestCase):
                 subprocess.run(["objcopy", "-j", note.name, "-O", "binary", retention_ko, note], check=True)
                 if retention_build != "matching":
                     note.write_bytes(b"previous build ID")
-                (loaded / "holders/nvidia_rs").mkdir(parents=True)
-                (loaded / "refcnt").write_text("2\n" if retention_build == "pinned" else "1\n")
+                if retention_build == "unpinned":
+                    (loaded / "refcnt").write_text("0\n")
+                else:
+                    (loaded / "holders/nvidia_rs").mkdir(parents=True)
+                    (loaded / "refcnt").write_text("2\n" if retention_build == "pinned" else "1\n")
             for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
                 source = (REPO / "tools" / name).read_text()
                 for directory in ("sys", "run"):
@@ -157,8 +160,8 @@ class TestDevLoopScripts(unittest.TestCase):
             if retention_build == "pins on unbind":
                 self.assertEqual((root / "sys/module/nvidia_rs_dma_retention/refcnt").read_text(),
                                  f"{1 + previous_core}\n")
-                self.assertEqual(params.parent.is_dir(), previous_core)
-                self.assertEqual((root / "service-active").exists(), previous_core and persistenced)
+                self.assertTrue(params.parent.is_dir())
+                self.assertEqual((root / "service-active").exists(), persistenced)
             elif retention_build == "pinned":
                 self.assertTrue(params.parent.is_dir())
                 self.assertTrue(binding.is_dir())
@@ -210,7 +213,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 proc = self.exercise_reload(retention_build="pins on unbind", previous_core=previous_core,
                                             persistenced=persistenced)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                self.assertIn("rmmod nvidia_rs\n", proc.stdout)
+                self.assertEqual("rmmod nvidia_rs\n" in proc.stdout, previous_core)
                 self.assertNotIn("rmmod nvidia_rs_dma_retention", proc.stdout)
                 self.assertNotIn("insmod ./nvidia_rs_dma_retention.ko", proc.stdout)
                 self.assertNotIn("insmod driver.ko", proc.stdout)
@@ -227,8 +230,8 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertIn("previous nvidia_rs core restored", proc.stderr)
                     self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
                 else:
-                    self.assertIn("nvidia_rs core is unloaded", proc.stderr)
-                    self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
+                    self.assertIn("does not expose the loaded nvidia_rs build ID", proc.stderr)
+                    self.assertNotIn("service:stop", proc.stdout)
 
     def test_dev_reload_reports_settle_failure_after_alias_restore(self):
         for status in (1, 124):
