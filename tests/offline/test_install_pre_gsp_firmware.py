@@ -164,7 +164,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         return work / module, note
 
     def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
-                 saved_options=None, refuse_target=False, missing_note=None, persistenced=False, retry=False,
+                 saved_options=None, refuse_options=False, missing_note=None, persistenced=False, retry=False,
                  working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -289,7 +289,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("== verify ==", proc.stdout)
                 return proc
-            if missing_note or refuse_target:
+            if missing_note or refuse_options:
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertNotIn("== unload ==", proc.stdout)
                 self.assertFalse((work / "module-commands").exists())
@@ -547,13 +547,27 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         for configure in ("0", "1"):
             with self.subTest(configure=configure):
                 result = self.exercise(PACKS, saved_options="options nvidia-rs pci_target=0000:01:00.0\n",
-                                       refuse_target=True, CONFIGURE_MODPROBE=configure, MODPROBE_ARGS="runtime_engines=1")
+                                       refuse_options=True, CONFIGURE_MODPROBE=configure,
+                                       MODPROBE_ARGS="runtime_engines=1 unpriv_profiling=0")
                 self.assertIn("saved nvidia_rs pci_target", result.stderr)
+
+    def test_saved_profiling_requires_an_explicit_immediate_value(self):
+        for configure in ("0", "1"):
+            with self.subTest(configure=configure):
+                result = self.exercise(PACKS, saved_options="options nvidia-rs unpriv-profiling=0\n",
+                                       refuse_options=True, CONFIGURE_MODPROBE=configure,
+                                       MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0")
+                self.assertIn("saved nvidia_rs unpriv_profiling", result.stderr)
 
     def test_explicit_immediate_target_is_passed_to_insmod(self):
         _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs pci_target=0000:01:00.0\n",
                                       MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0")
         self.assertEqual(args, ["runtime_engines=1", "pci_target=0000:01:00.0"])
+
+    def test_explicit_immediate_profiling_is_passed_to_insmod(self):
+        _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs unpriv_profiling=0\n",
+                                      MODPROBE_ARGS="runtime_engines=1 unpriv-profiling=0")
+        self.assertEqual(args, ["runtime_engines=1", "unpriv-profiling=0"])
 
     def test_persistenced_stays_active_until_deferred_activation_is_retried(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, persistenced=True, retry=True)

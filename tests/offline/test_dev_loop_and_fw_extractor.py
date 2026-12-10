@@ -70,6 +70,11 @@ class TestDevLoopScripts(unittest.TestCase):
                 note.parent.mkdir()
                 subprocess.run(["objcopy", "-j", note.name, "-O", "binary", prior, note], check=True)
                 (params / "pci_target").write_text("*\n")
+                for name, value in (("sriov_reveal_armed", "N"), ("sriov_bdfs", "0000:01:00.0"),
+                                    ("sriov_vfs", "4"), ("sriov_unhide_msix", "N")):
+                    parameter = params / name
+                    parameter.write_text(value + "\n")
+                    parameter.chmod(0o444)
             if persistenced:
                 (root / "service-active").touch()
             retention_ko = root / "nvidia_rs_dma_retention.ko"
@@ -215,6 +220,10 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertTrue(core.split()[1].endswith("/nvidia_rs.ko"))
                     self.assertIn("pci_target=0000:01:00.0", core)
                     self.assertNotIn("pci_target=*", core)
+                    self.assertFalse(any(arg.startswith("sriov_reveal_armed=") for arg in core.split()))
+                    self.assertIn("sriov_bdfs=0000:01:00.0", core.split())
+                    self.assertIn("sriov_vfs=4", core.split())
+                    self.assertIn("sriov_unhide_msix=N", core.split())
                     self.assertIn("previous nvidia_rs core restored", proc.stderr)
                     self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
                 else:

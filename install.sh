@@ -44,26 +44,38 @@ fi
 boot_args=()
 option_text=${MODPROBE_ARGS//$'\n'/ }
 option_pattern='^[[:space:]]*(([^[:space:]"]|"[^"]*")+)([[:space:]]|$)'
-explicit_target=0
-saved_target_pattern="(^|[[:space:]])[\"']?pci[-_]target="
+declare -A explicit_options=()
 while [[ $option_text =~ $option_pattern ]]; do
   option=${BASH_REMATCH[1]}
   option_text=${option_text:${#BASH_REMATCH[0]}}
   arg=${option//\"/}
   boot_args+=("$arg")
-  [[ $arg != pci[_-]target=* ]] || explicit_target=1
+  case "$arg" in
+    pci[_-]target=*|unpriv[_-]profiling=*)
+      name=${arg%%=*}
+      explicit_options[${name//-/_}]=1
+      ;;
+  esac
 done
 if [[ $option_text =~ [^[:space:]] ]]; then
   echo "ABORT: invalid quoting in MODPROBE_ARGS." >&2
   exit 1
 fi
-if [ "$explicit_target" = 0 ]; then
+required_options=()
+for name in pci_target unpriv_profiling; do
+  [[ ${explicit_options[$name]:-0} = 1 ]] || required_options+=("$name")
+done
+if [ "${#required_options[@]}" -gt 0 ]; then
   saved_options=$(sudo modprobe -c)
   while read -r directive module options; do
-    if [[ $directive = options && $module = nvidia[_-]rs && $options =~ $saved_target_pattern ]]; then
-      echo "ABORT: saved nvidia_rs pci_target requires an explicit pci_target in MODPROBE_ARGS." >&2
-      exit 1
-    fi
+    [[ $directive = options && $module = nvidia[_-]rs ]] || continue
+    for name in "${required_options[@]}"; do
+      saved_option_pattern="(^|[[:space:]])[\"']?${name/_/[-_]}="
+      if [[ $options =~ $saved_option_pattern ]]; then
+        echo "ABORT: saved nvidia_rs $name requires an explicit $name in MODPROBE_ARGS." >&2
+        exit 1
+      fi
+    done
   done <<< "$saved_options"
 fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}

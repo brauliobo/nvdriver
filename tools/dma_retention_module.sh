@@ -105,9 +105,10 @@ restore_dma_retention_core() (
     for parameter in "$dir"/parameter.*; do
         [ -f "$parameter" ] || continue
         name=${parameter##*/parameter.}
-        if [ -n "$target" ] && [ "$name" = pci_target ]; then
-            continue
-        fi
+        case "$name" in
+            sriov_reveal_armed) continue ;;
+            pci_target) [ -z "$target" ] || continue ;;
+        esac
         value=$(cat "$parameter") || return 1
         [ "$value" = '(null)' ] || set -- "$@" "$name=$value"
     done
