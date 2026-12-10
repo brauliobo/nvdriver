@@ -2397,50 +2397,12 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
         return;
     }
     if cmd == 0x2080_0170 && p.len() >= 4 {
-        let n = (fw::rd32(p, 0).unwrap_or(0) as usize).min((p.len() - 4) / 4);
-        let mut k = 0usize;
-        for i in 0..n {
-            let t = fw::rd32(p, 4 + 4 * i).unwrap_or(0);
-            if g.mem.engine_exposed(t) {
-                let _ = fw::wr32(p, 4 + 4 * k, t);
-                k += 1;
-            }
-        }
-        for i in k..n {
-            let _ = fw::wr32(p, 4 + 4 * i, 0);
-        }
-        let _ = fw::wr32(p, 0, k as u32);
+        nv_rs_core::gpu::gsp_split_turing::filter_engine_list(g.mem.exposed_engines(), p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
-        let (mut present, mut rd, mut wr) = (0u64, None, None);
-        for i in 0..64usize {
-            if i >= 10 || !g.mem.engine_exposed(9 + i as u32) {
-                p[2 * i] = 0;
-                p[2 * i + 1] = 0;
-                continue;
-            }
-            if p[2 * i] == 0 && p[2 * i + 1] == 0 {
-                continue;
-            }
-            present |= 1 << i;
-            if p[2 * i] & 0x01 == 0 {
-                if rd.is_none() {
-                    rd = Some(i);
-                } else if wr.is_none() {
-                    wr = Some(i);
-                }
-            }
-        }
-        // 615: `kceAssignCeCaps_GP100` (AD10x) adds the NVLink caps, SYSMEM_READ/WRITE among them, only with a
-        // KernelNvlink, which this board has not; stock answers e2 for the async CEs [O]
-        if !g.gmc() {
-            if let Some(i) = rd {
-                p[2 * i] |= 0x04; // SYSMEM_READ
-            }
-            if let Some(i) = wr {
-                p[2 * i] |= 0x08; // SYSMEM_WRITE
-            }
-        }
-        let _ = fw::wr64(p, 0x80, present);
+        let engines = g.mem.exposed_engines();
+        // Preserve the 580 assignment policy; GMC does not synthesize
+        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
     }
 }
 
@@ -2455,16 +2417,16 @@ pub(crate) fn set_page_directory(
     vas: u32,
     root: u64,
     sysmem: bool,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 0x20];
-    let e = |_| EINVAL;
+    let e = |_| (EINVAL, false);
     fw::wr64(&mut p, 0, root).map_err(e)?;
     fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;
     fw::wr32(&mut p, 0x1c, u32::MAX).map_err(e)?;
-    g.rm_control(client, device, 0x0080_1813, &mut p)
+    g.rm_page_directory_control(client, device, 0x0080_1813, &mut p)
 }
 
 /// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (0x00801814: hVASpace, subDeviceId).
@@ -2474,11 +2436,11 @@ pub(crate) fn unset_page_directory(
     client: u32,
     device: u32,
     vas: u32,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 8];
-    fw::wr32(&mut p, 0, vas).map_err(|_| EINVAL)?;
-    fw::wr32(&mut p, 4, 1).map_err(|_| EINVAL)?;
-    g.rm_control(client, device, 0x0080_1814, &mut p)
+    fw::wr32(&mut p, 0, vas).map_err(|_| (EINVAL, false))?;
+    fw::wr32(&mut p, 4, 1).map_err(|_| (EINVAL, false))?;
+    g.rm_page_directory_control(client, device, 0x0080_1814, &mut p)
 }
 
 /// `NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO` for the CPU clocks, as NVIDIA's kernel side

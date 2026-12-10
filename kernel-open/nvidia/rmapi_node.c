@@ -226,6 +226,33 @@ extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
 
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_uvm_reclaim_backings(void);
+extern bool nv_rs_uvm_drain_deferred_work(void);
+void nv_rs_uvm_queue_backing_reclaim(bool retry);
+
+static void nv_rs_uvm_backing_reclaim_workfn(struct work_struct *work)
+{
+    nv_rs_uvm_reclaim_backings();
+    if (nv_rs_uvm_drain_deferred_work())
+        nv_rs_uvm_queue_backing_reclaim(true);
+}
+
+static DECLARE_DELAYED_WORK(nv_rs_uvm_backing_reclaim_work, nv_rs_uvm_backing_reclaim_workfn);
+static DEFINE_SPINLOCK(nv_rs_uvm_backing_reclaim_lock);
+static bool nv_rs_uvm_backing_reclaim_stopping;
+
+void nv_rs_uvm_queue_backing_reclaim(bool retry)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_uvm_backing_reclaim_lock, flags);
+    if (!nv_rs_uvm_backing_reclaim_stopping)
+        schedule_delayed_work(&nv_rs_uvm_backing_reclaim_work, retry ? msecs_to_jiffies(100) : 0);
+    spin_unlock_irqrestore(&nv_rs_uvm_backing_reclaim_lock, flags);
+}
+#endif
+
 /* PID identity and lifetime wrappers for the Rust build-version table. */
 struct pid *nv_rs_rmapi_current_tgid(bool retain);
 struct pid *nv_rs_rmapi_current_tgid(bool retain)
@@ -3890,22 +3917,26 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
 }
 
-void nv_rs_rmapi_os_abandon_pages(u64 token)
+static void nv_rs_rmapi_abandon_pages_locked(u64 token)
 {
-    void *alloc;
+    void *alloc = nv_rs_alloc_reg_abandon(token);
     u64 maps = 0;
 
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_alloc_reg_abandon(token);
     /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
      * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
      * buffers while the GPU may still write through them. */
     while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
         maps++;
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (alloc)
         pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
                 token, maps);
+}
+
+void nv_rs_rmapi_os_abandon_pages(u64 token)
+{
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_abandon_pages_locked(token);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 void nv_rs_rmapi_os_release_retained(u64 token)
@@ -4325,6 +4356,57 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
 #endif
     return dma_need_sync(dev, dma_addr);
 }
+
+#ifndef NV_RS_PCI_TEST_EDU
+u32 nv_rs_uvm_pin_system_root(u32 gpu_id, u64 phys, struct device **dev_out, u64 *dma_out);
+u32 nv_rs_uvm_pin_system_root(u32 gpu_id, u64 phys, struct device **dev_out, u64 *dma_out)
+{
+    struct device *dev;
+    struct page *page;
+    dma_addr_t dma;
+    u32 status = NV_RS_STATUS_NOT_SUPPORTED;
+
+    if (offset_in_page(phys) || !pfn_valid(PHYS_PFN(phys)))
+        return NV_RS_STATUS_INVALID_ADDRESS;
+    page = pfn_to_page(PHYS_PFN(phys));
+    if (PageSlab(page))
+        return NV_RS_STATUS_INVALID_ADDRESS;
+
+    dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (!dev)
+        return NV_RS_STATUS_INVALID_ADDRESS;
+    if (!dev_is_dma_coherent(dev))
+        goto out_dev;
+
+    get_page(page);
+    dma = dma_map_page_attrs(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+    if (dma_mapping_error(dev, dma)) {
+        status = NV_RS_STATUS_INVALID_ADDRESS;
+        goto out_page;
+    }
+    if (!nv_rs_dma_addr_needs_sync(dev, dma, page, 0)) {
+        __module_get(THIS_MODULE);
+        *dev_out = dev;
+        *dma_out = dma;
+        return 0;
+    }
+    dma_unmap_page_attrs(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+out_page:
+    put_page(page);
+out_dev:
+    put_device(dev);
+    return status;
+}
+
+void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma);
+void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma)
+{
+    dma_unmap_page_attrs(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+    put_page(pfn_to_page(PHYS_PFN(phys)));
+    put_device(dev);
+    module_put(THIS_MODULE);
+}
+#endif
 
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
@@ -9585,8 +9667,13 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
                      stop_err);
     }
     if (dev) {
-        nv_rs_rmapi_allocs_unmap_dev(dev);
-        nv_rs_uvm_unmap_gpu_dev(dev);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (!pdev)
+#endif
+        {
+            nv_rs_rmapi_allocs_unmap_dev(dev);
+            nv_rs_uvm_unmap_gpu_dev(dev);
+        }
         put_device(dev);
     }
     if (minor >= 0) {
@@ -9612,6 +9699,24 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
     nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL);
 }
+
+void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
+{
+    struct device *dev = nv_rs_pci_device(pci);
+
+    nv_rs_rmapi_allocs_unmap_dev(dev);
+    nv_rs_uvm_unmap_gpu_dev(dev);
+}
+
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci)
+{
+    struct device *dev = nv_rs_pci_device(pci);
+
+    nv_rs_rmapi_allocs_unmap_dev(dev);
+    nv_rs_uvm_retire_pci_dma(dev);
+}
+#endif
 
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
 {
@@ -9985,8 +10090,22 @@ bool nv_rs_rmapi_owns_standard_nodes(void)
            (nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered);
 }
 
+void nv_rs_rmapi_stop_backing_reclaim(void)
+{
+#ifndef NV_RS_PCI_TEST_EDU
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_uvm_backing_reclaim_lock, flags);
+    nv_rs_uvm_backing_reclaim_stopping = true;
+    spin_unlock_irqrestore(&nv_rs_uvm_backing_reclaim_lock, flags);
+    cancel_delayed_work_sync(&nv_rs_uvm_backing_reclaim_work);
+#endif
+}
+
 void nv_rs_rmapi_node_exit(void)
 {
+    int status;
+
     if (!nv_rs_rmapi_state)
         return;
     smp_store_release(&nv_rs_std_major_ready, false);
@@ -9996,6 +10115,10 @@ void nv_rs_rmapi_node_exit(void)
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
+#endif
+    nv_rs_rmapi_stop_backing_reclaim();
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_uvm_reclaim_backings();
 #endif
     {
         unsigned long flags;
@@ -10054,6 +10177,12 @@ void nv_rs_rmapi_node_exit(void)
     }
     misc_deregister(&nv_rs_rmapi_device);
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
+    status = nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
+    if (status) {
+        pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
+               status);
+        return;
+    }
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
     {
@@ -10079,7 +10208,6 @@ void nv_rs_rmapi_node_exit(void)
     }
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
-    nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
     nv_rs_rmapi_trim_page_pools(0);
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();

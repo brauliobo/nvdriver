@@ -867,8 +867,7 @@ static int check_crtc_crc32_errno(int fd, uint32_t crtc_id, int expected_errno)
 
 static int check_crtc_crc32(int fd, struct smoke_result *r)
 {
-	struct drm_nvidia_get_crtc_crc32_params v1;
-	struct drm_nvidia_get_crtc_crc32_v2_params v2;
+	struct drm_mode_crtc crtc = { .crtc_id = r->first_crtc_id };
 
 	if (r->first_crtc_id == 0)
 		return 0;
@@ -880,24 +879,12 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 		       check_crtc_crc32_errno(fd, 0, ENOENT);
 	}
 
-	memset(&v1, 0, sizeof(v1));
-	v1.crtc_id = r->first_crtc_id;
-	/* In the unsupported-operation path, v2 reports supported=0. */
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == 0 || errno != EOPNOTSUPP)
+	/* Before modeset, stock NVKMS rejects CRC queries on inactive heads. */
+	if (!check_crtc_crc32_errno(fd, r->first_crtc_id, ENODEV))
 		return 0;
 
-	memset(&v2, 0, sizeof(v2));
-	v2.crtc_id = r->first_crtc_id;
-	/* Pre-fill nonzero sentinels to prove the ioctl actively writes supported=0. */
-	v2.crc32.compositorCrc32.supported = 1;
-	v2.crc32.rasterGeneratorCrc32.supported = 1;
-	v2.crc32.outputCrc32.supported = 1;
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) != 0)
-		return 0;
-
-	return (v2.crc32.compositorCrc32.supported == 0 &&
-		v2.crc32.rasterGeneratorCrc32.supported == 0 &&
-		v2.crc32.outputCrc32.supported == 0);
+	/* ENODEV alone does not distinguish an inactive head from a lost device. */
+	return ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && !crtc.mode_valid;
 }
 
 static int check_unique_id(int fd, const char *drm_path, struct smoke_result *r)

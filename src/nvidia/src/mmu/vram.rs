@@ -193,6 +193,29 @@ pub fn maxwell_local_memory_range_bytes(raw: u32) -> u64 {
 /// Sizes outside 64 MiB..=4 TiB are treated as unreadable.
 const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64 << 42);
 
+/// Reviewed VRAM sizing procedure. This is a component selection, not a
+/// claim that an unknown device implements these registers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VramSizing {
+    MaxwellFbpa { gm20x: bool },
+    LocalMemoryRange,
+    FbSizeMbWithGa100Fallback,
+}
+
+impl VramSizing {
+    pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
+        use crate::gpu::chip_arch::ArchFamily as A;
+        match family {
+            A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
+            A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
+            A::Pascal | A::Volta | A::Turing => Self::LocalMemoryRange,
+            A::Ampere | A::Ada | A::Hopper | A::Blackwell1 | A::Blackwell2 | A::Rubin => {
+                Self::FbSizeMbWithGa100Fallback
+            }
+        }
+    }
+}
+
 /// 3-tier VRAM sizing across Maxwell–Blackwell:
 /// - Maxwell (`GM10x`/`GM20x`): `_nv005925rm` wires `_nv041677rm` (NOT_SUPPORTED, no read); the
 ///   size is the per-FBPA `NV_PFBPA_CSTATUS` sum of `_nv043986rm`/`_nv043987rm`
@@ -205,15 +228,23 @@ const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64
 /// - Ampere+ (`GA100+`, `_nv041678rm`): `0x1183a4` (MB in `[19:0]` `<< 20`).
 pub fn read_vram_bytes_for_family(
     family: crate::gpu::chip_arch::ArchFamily,
+    read32: impl FnMut(u32) -> Option<u32>,
+) -> Option<u64> {
+    read_vram_bytes(VramSizing::for_family(family), read32)
+}
+
+/// Reuse a reviewed sizing implementation independently of the GPU family.
+/// Callers must establish hardware compatibility before supplying a reader.
+pub fn read_vram_bytes(
+    sizing: VramSizing,
     mut read32: impl FnMut(u32) -> Option<u32>,
 ) -> Option<u64> {
-    use crate::gpu::chip_arch::ArchFamily;
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
-    let bytes = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
+    let bytes = match sizing {
+        VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.
-            match read_maxwell_fb_bytes(family == ArchFamily::Maxwell2, &mut read32)
+            match read_maxwell_fb_bytes(gm20x, &mut read32)
                 .filter(|b| VRAM_BYTES_PLAUSIBLE.contains(b))
             {
                 Some(bytes) => bytes,
@@ -222,15 +253,8 @@ pub fn read_vram_bytes_for_family(
                 }
             }
         }
-        ArchFamily::Pascal | ArchFamily::Volta | ArchFamily::Turing => {
-            usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
-        }
-        ArchFamily::Ampere
-        | ArchFamily::Ada
-        | ArchFamily::Hopper
-        | ArchFamily::Blackwell1
-        | ArchFamily::Blackwell2
-        | ArchFamily::Rubin => {
+        VramSizing::LocalMemoryRange => usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?),
+        VramSizing::FbSizeMbWithGa100Fallback => {
             // GA100 (PMC_BOOT_42 chip 0x170) keeps `kmemsysReadUsableFbSize_GP102`: its 0x1183a4 is a
             // priv error. GA102 and later use `_GA102`, which has no fallback.
             match read32(0x0011_83a4).filter(|&v| valid(v)) {

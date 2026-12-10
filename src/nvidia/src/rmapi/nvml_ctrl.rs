@@ -2477,7 +2477,7 @@ pub fn parse_clk_info_v2_khz(params: &[u8]) -> (Option<u32>, Option<u32>) {
 /// Extracts `(gpu_util_pct, mem_util_pct)` from a successful
 /// `0x2080_a097` (`NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2`) reply.
 pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
-    if params.len() < 1168 || get(params, 0x48c) == 0 {
+    if params.len() < 1168 || (get(params, 0x488) == 0 && get(params, 0x48c) == 0) {
         return (None, None);
     }
     let num_domains = (get(params, 0) as usize).min(32);
@@ -2853,6 +2853,11 @@ mod tests {
         put(&mut util, 20, 0x10);
         put(&mut util, 24, 17);
         put(&mut util, 0x48c, 1);
+        assert_eq!(parse_perf_util_v2_pct(&util), (Some(42), Some(17)));
+
+        // GSP-RM 580.178.04 (e.g. AD106M) and GP100 stock populate samplingPeriodUs (+0x488) with bValid=0.
+        put(&mut util, 0x48c, 0);
+        put(&mut util, 0x488, 200_000);
         assert_eq!(parse_perf_util_v2_pct(&util), (Some(42), Some(17)));
 
         // Invalid / short buffers return None.

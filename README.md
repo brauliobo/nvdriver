@@ -388,6 +388,16 @@ steady-state gain, `unlock_ada_tensor` is refused (`plm=0xffffff8f`), `gpu-unloc
 `+400/+4000` offsets accepted unchanged then CUDA 700 (bounds not measured), `desktop_drm_smoke` 17/19, ~184 MiB less
 VRAM, occasional D2D dip.
 
+### GeForce RTX 4090 (AD102, 24 GB), Void Linux, kernel 7.3.1 — [full report](docs/FIELD-REPORT-rtx-4090-ad102-615.md)
+
+Single card, bare metal, display GPU, on the GMCAPI path with GSP-RM 615.71.09 and the installed 615.71.09 stack, on
+`master` plus open PRs (listed in the report). With the 615 userspace the CUDA parity suite passes with every digest
+equal to stock 615; in the trial's `perf` steps FP16 GEMM measured 169.7–172.4 TFLOPS against 170–173 on stock.
+Stage 1 (`nvidia_rs` + modeset bridge + stock 615 `nvidia-modeset`/`nvidia-drm`) runs Xorg with the stock DDX on three
+1080p monitors at 144 Hz with vsync, sddm and an Openbox session, OpenGL 4.6 as a normal user, Vulkan (`vkcube`, a
+game under Proton for ~30 min) and `hwmon` from the RUSD buffer. Still open: `cuInit` 999 in the desktop
+configuration, VDPAU and one Vulkan client (`libplacebo`).
+
 ---
 
 ## Documentation

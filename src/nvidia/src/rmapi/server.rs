@@ -215,6 +215,13 @@ struct Client {
     gpus_overflow: bool,
 }
 
+impl Client {
+    /// Whether the client was allocated through file `owner`.
+    fn owned_by(&self, owner: u64) -> bool {
+        self.owner == owner
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Resource {
     instance_id: u64,
@@ -263,6 +270,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
+        0x0073_1369 => Some(64),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
         0x2080_012f => Some(1_824),
@@ -666,7 +674,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {
         let mut count = 0usize;
         for client in self.clients.iter().flatten() {
-            if client.owner == owner && count < out.len() {
+            if client.owned_by(owner) && count < out.len() {
                 out[count] = client.handle;
                 count += 1;
             }
@@ -676,7 +684,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Visits every client handle allocated through `owner`, without any fixed buffer cap.
     pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
         for client in self.clients.iter().flatten() {
-            if client.owner == owner {
+            if client.owned_by(owner) {
                 f(client.handle);
             }
         }
@@ -688,7 +696,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
-        self.client_owner(handle) == Some(caller.owner)
+        self.client_slot(handle)
+            .is_some_and(|slot| self.slot_owned_by(slot, caller.owner))
     }
     /// Records that `handle` (a live client) has bound resources, backings, DMA mappings, or
     /// GSP state reachable by `gpu_id`.
@@ -802,7 +811,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if self.clients[dst_client_slot].is_none_or(|c| c.owner != caller.owner) {
+        if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
         if !self.object_exists(dst_client, dst_parent) {
@@ -914,7 +923,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         share_type: u16,
         action: u16,
     ) -> NvStatus {
-        if self.client_owner(client) != Some(caller.owner) {
+        if !self.client_owned_by(client, caller) {
             return status::INVALID_CLIENT;
         }
         let Some(slot) = self.resource_slot(client, handle) else {
@@ -978,7 +987,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if self.clients[dst_client_slot].is_none_or(|c| c.owner != caller.owner) {
+        if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
         if !self.object_exists(dst_client, dst_parent) {
@@ -1232,10 +1241,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(client_slot) = self.client_slot(request.root) else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        let client = self.clients[client_slot].expect("client slot is live");
-        if client.owner != caller.owner {
+        if !self.slot_owned_by(client_slot, caller.owner) {
             return status::INVALID_CLIENT;
         }
+        let client = self.clients[client_slot].expect("client slot is live");
         // _nv056299rm from here on.
         if descriptor.flags & CLASS_KERNEL_PRIVILEGED != 0
             || (descriptor.flags & CLASS_PRIVILEGED != 0 && !caller.admin)
@@ -1442,8 +1451,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(client_slot) = self.client_slot(root) else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        let client = self.clients[client_slot].expect("client slot is live");
-        if client.owner != caller.owner {
+        if !self.slot_owned_by(client_slot, caller.owner) {
             return status::INVALID_CLIENT;
         }
         let Some(parent_obj) = self.object(root, parent) else {
@@ -1696,22 +1704,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             status,
             client: false,
         };
-        let Some(client_slot) = self.client_slot(root) else {
-            return fail(status::INVALID_OBJECT_HANDLE);
+        let (client_slot, target) = match self.free_target(Some(caller.owner), root, object) {
+            Ok(target) => target,
+            Err(status) => return fail(status),
         };
-        if self.clients[client_slot].is_some_and(|client| client.owner != caller.owner) {
-            return fail(status::INVALID_CLIENT);
-        }
-        if object == root {
+        let Some(slot) = target else {
             self.free_client(client_slot, objects);
             return Freed {
                 status: status::OK,
                 client: true,
             };
-        }
-        let Some(slot) = self.resource_slot(root, object) else {
-            // Compatibility mode of serverFreeResourceTreeLockAndFindResource.
-            return fail(status::OK);
         };
         self.build_free_order(root, Some(slot), objects);
         self.destroy_listed(Some(slot), objects);
@@ -1727,10 +1729,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 continue;
             };
             let object = resource.object();
-            let real_free = match target {
-                None => true,
-                Some(ancestor) => self.is_in_subtree(slot, ancestor),
-            };
+            let real_free = self.is_freed(slot, target);
             let nested = objects.nested_free(&object);
             if real_free {
                 let _ = self.remove_resource_at(slot);
@@ -1787,12 +1786,86 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         true
     }
 
+    /// In pending-free-list order, the high-priority resources (class record `freePriority` 1)
+    /// whose parent is not high-priority, below `handle` (`handle == client`: in the whole client),
+    /// that a free of `handle` through file `owner` (`None`: any) would free. Invalidated dependants
+    /// outside the subtree are not listed. Changes nothing but the scratch list, which a free
+    /// rebuilds: the caller frees them from the returned copy. Out of memory: the ones found so far.
+    pub fn high_priority_free_roots<O: Objects>(
+        &mut self,
+        owner: Option<u64>,
+        client: u32,
+        handle: u32,
+        objects: &O,
+    ) -> DynVec<u32, A> {
+        let mut roots = DynVec::new();
+        let Ok((_, target)) = self.free_target(owner, client, handle) else {
+            return roots;
+        };
+        self.build_free_order(client, target, objects);
+        for position in 0..self.order.len() {
+            let slot = self.order[position];
+            if target == Some(slot) {
+                break;
+            }
+            let Some(resource) = self.resources[slot] else {
+                continue;
+            };
+            if !resource.high_priority || !self.is_freed(slot, target) {
+                continue;
+            }
+            let parent_high = self
+                .resource_meta(resource.client, resource.parent)
+                .is_some_and(|(_, _, high)| high);
+            if !parent_high && !roots.try_push(resource.handle) {
+                break;
+            }
+        }
+        roots
+    }
+
+    /// Whether `slot` holds a client allocated through file `owner`.
+    fn slot_owned_by(&self, slot: usize, owner: u64) -> bool {
+        self.clients[slot].is_some_and(|client| client.owned_by(owner))
+    }
+
+    /// What a free of `handle` (`handle == client`: the whole client) through file `owner` (`None`: any) frees: the
+    /// client's slot and the resource's (`None`: the whole client). `Err` is the status [`Self::free`] returns
+    /// instead; a handle that is not a resource is `OK` (compatibility mode of
+    /// serverFreeResourceTreeLockAndFindResource).
+    fn free_target(
+        &self,
+        owner: Option<u64>,
+        client: u32,
+        handle: u32,
+    ) -> Result<(usize, Option<usize>), NvStatus> {
+        let Some(client_slot) = self.client_slot(client) else {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        };
+        if owner.is_some_and(|owner| !self.slot_owned_by(client_slot, owner)) {
+            return Err(status::INVALID_CLIENT);
+        }
+        if handle == client {
+            return Ok((client_slot, None));
+        }
+        match self.resource_slot(client, handle) {
+            Some(slot) => Ok((client_slot, Some(slot))),
+            None => Err(status::OK),
+        }
+    }
+
+    /// Whether a free of `target` (`None`: the whole client) frees the listed `slot`, rather than
+    /// only invalidating it as a dependant outside the subtree.
+    fn is_freed(&self, slot: usize, target: Option<usize>) -> bool {
+        target.is_none_or(|ancestor| self.is_in_subtree(slot, ancestor))
+    }
+
     /// Frees every client that was allocated through `owner` (`rm_cleanup_file_private`).
     /// Returns how many clients were freed.
     pub fn close_owner<O: Objects>(&mut self, owner: u64, objects: &mut O) -> usize {
         let mut freed = 0;
         for slot in 0..self.clients.len() {
-            if self.clients[slot].is_some_and(|client| client.owner == owner) {
+            if self.slot_owned_by(slot, owner) {
                 self.free_client(slot, objects);
                 freed += 1;
             }
@@ -1850,7 +1923,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.client_slot(request.client) else {
             return ControlPlan::Done(status::INVALID_CLIENT);
         };
-        if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
+        if !self.slot_owned_by(slot, caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
         // a GSS-legacy command of the 615 interface goes to GSP-RM before any table lookup

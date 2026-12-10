@@ -44,8 +44,10 @@ typedef uint64_t resource_size_t;
 #define IS_ENABLED(option) NV_RS_IS_ENABLED_1(option)
 #endif
 static unsigned int fixture_pci_module_refs;
+static bool fixture_pci_module_going;
 #define THIS_MODULE NULL
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define try_module_get(m) (!fixture_pci_module_going && (__module_get(m), true))
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
 #define DEFINE_MUTEX(name) struct mutex name = {0}
@@ -62,6 +64,7 @@ typedef struct { bool held; } raw_spinlock_t;
 } while (0)
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
+static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask,stream;bool locked;};

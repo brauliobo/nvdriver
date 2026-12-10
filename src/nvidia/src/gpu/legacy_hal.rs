@@ -1263,8 +1263,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 0,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -2438,7 +2438,7 @@ mod tests {
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x0000_0501_2345_6000,
             pdb_is_sysmem: true,
             all_va: true,
@@ -2447,7 +2447,8 @@ mod tests {
             sys_membar: true,
             ack_type: 1,
             cache_level: 0,
-        });
+        };
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(params);
         assert_eq!(
             ops[0],
             MmioOp::Write32 {
@@ -2460,6 +2461,14 @@ mod tests {
             MmioOp::Write32 {
                 reg: 0x100cec,
                 val: 0x0000_0005
+            }
+        );
+        assert_eq!(
+            ops[3],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15,
             }
         );
 
@@ -2822,17 +2831,14 @@ mod tests {
         assert!(space < run);
     }
 
-    /// The recorded idle `NV_PFB_PRI_MMU_CTRL` of a P100 (`0x0020_8001`) has space and an
-    /// empty PRI FIFO: an invalidate is sent and found done at once. The legacy poll of
-    /// `encode_tlb_invalidate_mmio` (bit 15 clear) never matches it, so it always runs out.
     #[test]
-    fn pascal_invalidate_done_is_pri_fifo_empty_set() {
-        use mmu_v2_pascal::{invalidate_done, invalidate_space};
+    fn pascal_invalidate_requires_fifo_empty() {
+        use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};
         let idle = 0x0020_8001;
-        assert!(invalidate_space(idle) && invalidate_done(idle));
-        assert!(!invalidate_space(0x0000_8001) && !invalidate_done(0x0020_0001));
-        assert!(!invalidate_space(u32::MAX) && !invalidate_done(u32::MAX));
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        assert!(invalidate_space(idle));
+        assert!(!invalidate_space(0x0000_8001));
+        assert!(!invalidate_space(u32::MAX));
+        let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x1000,
             pdb_is_sysmem: false,
             all_va: true,
@@ -2841,11 +2847,16 @@ mod tests {
             sys_membar: true,
             ack_type: 1,
             cache_level: 0,
-        });
+        };
+        let ops = encode_tlb_invalidate_mmio(params);
         let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
             panic!("the fourth op is the poll");
         };
-        assert_ne!(idle & mask, expect);
+        assert!(invalidate_done(idle));
+        assert!(!invalidate_done(0x0001_0000));
+        assert!(!invalidate_done(u32::MAX));
+        assert_eq!(idle & mask, expect);
+        assert_ne!(0x0001_0000 & mask, expect);
     }
 
     #[test]

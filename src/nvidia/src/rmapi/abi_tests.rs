@@ -120,6 +120,7 @@ fn resized_controls_differ_between_the_tables() {
     // (command, 580.178.04 size, 615.71.09 size): from the two closed objects' export tables.
     for (cmd, s580, s615) in [
         (0x0073_010c, 16, 20),
+        (0x0073_1369, 60, 64),
         (0x2080_0102, 564, 580),
         (0x2080_0110, 132, 68),
         (0x2080_012f, 1464, 1664),
@@ -136,6 +137,34 @@ fn resized_controls_differ_between_the_tables() {
             "{cmd:#010x}"
         );
     }
+    // Display ABI size helpers agree with both 580 and every compiled-in GMCAPI profile.
+    assert_eq!(abi::dp_get_caps_param_size(Abi::R580), 60);
+    assert_eq!(abi::dp_get_caps_param_size(Abi::Gmc), 64);
+    assert_eq!(abi::system_get_active_param_size(Abi::R580), 16);
+    assert_eq!(abi::system_get_active_param_size(Abi::Gmc), 20);
+    struct ResetProfile;
+    impl Drop for ResetProfile {
+        fn drop(&mut self) {
+            crate::profile::set_thread_override(None);
+        }
+    }
+    let _reset = ResetProfile;
+    for profile in crate::profile::PROFILES {
+        crate::profile::set_thread_override(Some(Some(profile)));
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x0073_1369).unwrap().param_size,
+            abi::dp_get_caps_param_size(Abi::Gmc),
+            "profile {}",
+            profile.version
+        );
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x0073_010c).unwrap().param_size,
+            abi::system_get_active_param_size(Abi::Gmc),
+            "profile {}",
+            profile.version
+        );
+    }
+    drop(_reset);
     // 0x3d0f is a real method in 615 (OS-Unix), synthetic in the 580 interface
     assert_eq!(
         control_info_in(Abi::Gmc, 0x0000_3d0f).unwrap().param_size,

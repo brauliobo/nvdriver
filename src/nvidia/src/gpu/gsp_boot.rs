@@ -1763,16 +1763,11 @@ impl GspFirmwareChipFamily {
 
     /// Matches `nv_firmware_for_chip_family(NV_FIRMWARE_TYPE_GSP, ...)` in 580.178.04 `nv-firmware.h`.
     pub const fn gsp_firmware_name(self) -> &'static str {
-        match self {
-            Self::Null => "",
-            Self::Tu10x | Self::Tu11x | Self::Ga100 => "gsp_tu10x",
-            Self::Ga10x
-            | Self::Ad10x
-            | Self::Gh100
-            | Self::Gb10x
-            | Self::Gb20x
-            | Self::Gb10y
-            | Self::Gb20y => "gsp_ga10x",
+        use super::gsp_image::FirmwareContainer;
+        match FirmwareContainer::for_family(self) {
+            None => "",
+            Some(FirmwareContainer::Tu10x) => "gsp_tu10x",
+            Some(FirmwareContainer::Ga10x) => "gsp_ga10x",
         }
     }
 }
