@@ -1087,11 +1087,17 @@ bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p)
 }
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 {
+    if (recovering) {
+        smp_store_release(&p->aer_recovering, true);
+        pci_clear_master(p->pdev);
+    }
+
     mutex_lock(&p->aer_dma_lock);
     mutex_lock(&p->access);
     if (recovering)
-        pci_clear_master(p->pdev);
-    smp_store_release(&p->aer_recovering, recovering);
+        pci_clear_master(p->pdev); /* Serialize with any Bus Master enable already admitted. */
+    else
+        smp_store_release(&p->aer_recovering, false);
     mutex_unlock(&p->access);
     mutex_unlock(&p->aer_dma_lock);
 }
@@ -1127,7 +1133,7 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable, bool ae
 
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
-    } else if (enable && (p->suspend_dma_revoked || (p->aer_recovering && !aer_restore))) {
+    } else if (enable && (p->suspend_dma_revoked || (!aer_restore && nv_rs_pci_is_aer_recovering(p)))) {
         error = -EACCES;
     } else if (enable) {
         u16 cmd;
@@ -1747,7 +1753,7 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (p->suspend_dma_revoked || (boot && p->aer_recovering))
+    else if (p->suspend_dma_revoked || (boot && nv_rs_pci_is_aer_recovering(p)))
         error = -EIO;
     else if (p->length < 4 || offset > p->length - 4)
         error = -ERANGE;
@@ -1773,9 +1779,8 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
 {
     return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL);
 }
-int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
-                                          void (*fn)(void *),
-                                          void *ctx)
+static int nv_rs_pci_call_if_live(struct nv_rs_pci *p, void (*fn)(void *),
+                                  void *ctx, bool reject_aer)
 {
     int error = 0;
     if (!p)
@@ -1783,12 +1788,21 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (READ_ONCE(p->suspend_dma_revoked))
+    else if (p->suspend_dma_revoked || (reject_aer && nv_rs_pci_is_aer_recovering(p)))
         error = -EIO;
     else if (fn)
         fn(ctx);
     mutex_unlock(&p->access);
     return error;
+}
+int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
+                                          void (*fn)(void *), void *ctx)
+{
+    return nv_rs_pci_call_if_live(p, fn, ctx, false);
+}
+int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*fn)(void *), void *ctx)
+{
+    return nv_rs_pci_call_if_live(p, fn, ctx, true);
 }
 static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst,
                                                    u32 value, const u64 *generation)
@@ -1799,7 +1813,7 @@ static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (p->suspend_dma_revoked || (generation && p->aer_recovering))
+    else if (p->suspend_dma_revoked || (generation && nv_rs_pci_is_aer_recovering(p)))
         error = -EIO;
     else if (generation && *generation != p->suspend_dma_gen)
         error = -ESTALE;

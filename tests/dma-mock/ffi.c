@@ -113,6 +113,18 @@ bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *p)
 }
 void nv_rs_pci_unlock_aer_dma(struct nv_rs_pci *p) { mutex_unlock(&p->aer_dma_lock); }
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
+int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*fn)(void *), void *ctx)
+{
+    if (!p)
+        return -EINVAL;
+    if (p->removed)
+        return -ENODEV;
+    if (nv_rs_pci_is_aer_recovering(p))
+        return -EIO;
+    if (fn)
+        fn(ctx);
+    return 0;
+}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)
 {

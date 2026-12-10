@@ -20,7 +20,7 @@ use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use crate::gpu::normalize_dsn as valid_dsn;
 #[cfg(not(test))]
 use crate::pci::nv_rs_pci_store_u32_release_for_gen;
-use crate::pci::nv_rs_pci_suspend_dma_gen;
+use crate::pci::{nv_rs_pci_call_while_operational, nv_rs_pci_suspend_dma_gen};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -38,11 +38,6 @@ unsafe extern "C" {
     fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
     fn nv_rs_runtime_park(pci: *mut c_void, dma_live: *mut bool) -> i32;
     fn nv_rs_is_runtime_kthread() -> bool;
-    fn nv_rs_pci_call_unless_suspend_revoked(
-        pci: *mut c_void,
-        callback: Option<unsafe extern "C" fn(*mut c_void)>,
-        context: *mut c_void,
-    ) -> i32;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
@@ -2688,9 +2683,6 @@ fn reserve_boot_slot(
             slot.reclaim_drained_detached_quarantine(state.gpu_id());
         }
     }
-    if SLOTS.iter().any(|slot| slot.snapshot().0 == pack_slot_state(QUARANTINED_DETACHED, gpu_id)) {
-        return Err(EBUSY);
-    }
     let slot = SLOTS
         .iter()
         .find(|s| s.snapshot().kind() == FREE)
@@ -2915,7 +2907,6 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_rm_api_unlock();
             (rc, dma_live)
         },
-        || unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, None, ptr::null_mut()) },
         ga10x_gsp::retry_ga100_hbm_baseline_restore,
     )
 }
@@ -2930,7 +2921,6 @@ fn open_with(
     sync_acpi_fn: impl FnOnce(*mut c_void),
     is_runtime_kthread: impl FnOnce() -> bool,
     park_fn: impl FnOnce() -> (i32, bool),
-    check_unrevoked_fn: impl FnOnce() -> i32,
     restore_fn: impl Fn(*mut c_void, u32) -> bool,
 ) -> Result<(), i32> {
     let active_generation = {
@@ -2972,7 +2962,7 @@ fn open_with(
         end_res.result()?;
     } else {
         published?;
-        let rc = check_unrevoked_fn();
+        let rc = unsafe { nv_rs_pci_call_while_operational(pci, None, ptr::null_mut()) };
         if rc != 0 {
             return Err(rc);
         }
@@ -3724,9 +3714,9 @@ mod tests {
 
         assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
         assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
-        for dsn in capacity + 2..=capacity + 10 {
-            assert_eq!(reserve_boot_slot(pci, gpu_id, dsn, 1).err(), Some(EBUSY));
-        }
+        let (replacement, _) = reserve_boot_slot(pci, gpu_id, capacity + 2, 1).unwrap();
+        assert!(!ptr::eq(replacement, slot));
+        replacement.release();
         assert_eq!(detached_records().filter(|r| r.key.load(Ordering::Relaxed) != 0).count(), capacity as usize);
         reserve_boot_slot(pci, gpu_id + 1, 1, 1).unwrap().0.release();
 
@@ -3753,6 +3743,56 @@ mod tests {
         assert_eq!(slot.pci_token.load(Ordering::Relaxed), 0);
         assert!(!slot.detached_unconfirmed_stop.load(Ordering::Relaxed));
         assert!(!slot.boot_teardown_skipped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn replacement_boot_and_teardown_preserve_detached_dma_owner() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let gpu_id = 0x105;
+        let original = unsafe { fixture_pci_create() };
+        let replacement = unsafe { fixture_pci_create() };
+        let (old_slot, _) = reserve_boot_slot(original, gpu_id, 11, 1).unwrap();
+        retain_dma(old_slot, original, gpu_id);
+        finish_remove(gpu_id);
+        let old_gpu = old_slot.gpu.load(Ordering::Relaxed);
+        assert!(!old_gpu.is_null());
+
+        let (new_slot, _) = reserve_boot_slot(replacement, gpu_id, 22, 1).unwrap();
+        assert!(!ptr::eq(old_slot, new_slot));
+        assert!(retry_retained_dma(replacement));
+        assert_eq!(old_slot.gpu.load(Ordering::Relaxed), old_gpu);
+        assert_eq!(unsafe { fixture_pci_close(original) }, EBUSY);
+
+        new_slot.publish(gpu_id, ACTIVE);
+        assert_eq!(
+            end_with(gpu_id, None, true, |_, _| unreachable!(), |slot, _| {
+                assert!(ptr::eq(slot, new_slot));
+                retain_dma(slot, replacement, gpu_id);
+                Ga10xEndOutcome::Quarantined
+            }),
+            Ga10xEndOutcome::Quarantined
+        );
+        finish_remove(gpu_id);
+        assert!(retry_retained_dma(replacement));
+        assert_slot_released(new_slot);
+        assert_eq!(old_slot.gpu.load(Ordering::Relaxed), old_gpu);
+        assert_eq!(unsafe { fixture_pci_close(replacement) }, 0);
+        assert_eq!(reserve_boot_slot(original, gpu_id, 11, 1).err(), Some(EBUSY));
+
+        for (offset, slot) in SLOTS.iter().enumerate().skip(1) {
+            slot.reserve(ptr::without_provenance_mut(offset), gpu_id + offset as u32, 1, 1);
+        }
+        let other_gpu_id = gpu_id + MAX_GPUS as u32;
+        let other_pci = ptr::without_provenance_mut(MAX_GPUS);
+        assert_eq!(reserve_boot_slot(other_pci, other_gpu_id, 1, 1).err(), Some(-28));
+        assert!(retry_retained_dma(original));
+        assert_slot_released(old_slot);
+        let (reused, _) = reserve_boot_slot(other_pci, other_gpu_id, 1, 1).unwrap();
+        assert!(ptr::eq(reused, old_slot));
+        assert_eq!(reserve_boot_slot(original, gpu_id, 11, 1).err(), Some(EBUSY));
+        reset_slots_for_test();
+        assert_eq!(unsafe { fixture_pci_close(original) }, 0);
     }
 
     #[test]
@@ -4021,7 +4061,9 @@ mod tests {
         assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
 
         for dsn in overflow_dsn + 1..=overflow_dsn + MAX_GPUS as u64 {
-            assert_eq!(reserve_boot_slot(pci, gpu_id, dsn, 1).err(), Some(EBUSY));
+            let (replacement, _) = reserve_boot_slot(pci, gpu_id, dsn, 1).unwrap();
+            assert!(!ptr::eq(replacement, slot));
+            replacement.release();
         }
         for other in 1..MAX_GPUS {
             reserve_boot_slot(pci, gpu_id + other as u32, 1, 1).unwrap();
@@ -4840,7 +4882,6 @@ mod tests {
                     parked = true;
                     (0, true)
                 },
-                || 0,
                 |_, _| true,
             );
         });
@@ -4868,7 +4909,6 @@ mod tests {
 
         let mut booted_again = false;
         let mut parked_again = false;
-        let mut unrevoked_checked = false;
         let concurrent_res = open_with(
             pci,
             gpu_id,
@@ -4884,16 +4924,11 @@ mod tests {
                 parked_again = true;
                 (0, true)
             },
-            || {
-                unrevoked_checked = true;
-                0
-            },
             |_, _| true,
         );
         assert_eq!(concurrent_res, Ok(()));
         assert!(!booted_again);
         assert!(!parked_again);
-        assert!(unrevoked_checked);
         assert_eq!(slot.snapshot().0, pack_slot_state(ACTIVE, gpu_id));
 
         test_with_pci_register_writes(pci, regs, None, || {
@@ -4906,23 +4941,29 @@ mod tests {
     }
 
     #[test]
-    fn level8_diagnostic_open_allows_missing_facts_on_a_live_lease() {
+    fn level8_diagnostic_open_rechecks_aer_after_facts_publication() {
+        unsafe extern "C" {
+            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        }
+
         let _guard = test_quarantine_lock();
-        for check in [0, EIO] {
+        let pci = unsafe { fixture_pci_create() };
+        for (published, recovering, expected) in [(false, false, Ok(())), (true, true, Err(EIO))] {
             let result = open_with(
-                ptr::null_mut(),
+                pci,
                 0x105,
                 8,
                 || Ok(1),
-                |_, _, _| Ok(false),
-                |_| {},
+                |_, _, _| Ok(published),
+                |pci| unsafe { fixture_pci_set_aer_recovering(pci, recovering) },
                 || false,
                 || panic!("direct open never parks"),
-                || check,
                 |_, _| true,
             );
-            assert_eq!(result, if check == 0 { Ok(()) } else { Err(check) });
+            assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
+            assert_eq!(result, expected);
         }
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
@@ -4979,7 +5020,6 @@ mod tests {
             |_| revoked.set(false),
             || false,
             || panic!("direct open never parks"),
-            || if revoked.get() { EIO } else { 0 },
             |_, _| true,
         );
         assert!(!revoked.get());
@@ -5037,7 +5077,6 @@ mod tests {
                         parked = true;
                         (0, true)
                     },
-                    || panic!("failed publication cannot report success"),
                     |_, _| true,
                 );
                 assert_eq!(result, Err(expected));
@@ -5396,7 +5435,6 @@ mod tests {
                             |_| {},
                             || true,
                             || (0, false),
-                            || panic!("parked runtime worker does not complete a diagnostic open"),
                             |_, _| true,
                         ),
                         Ok(())

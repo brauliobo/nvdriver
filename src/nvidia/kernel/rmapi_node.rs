@@ -175,15 +175,8 @@ pub(crate) unsafe fn ga10x_facts(
     uuid: Option<[u8; 16]>,
     mobile: bool,
 ) -> Result<bool, i32> {
-    unsafe extern "C" {
-        fn nv_rs_pci_call_unless_suspend_revoked(
-            pci: *mut c_void,
-            callback: Option<unsafe extern "C" fn(*mut c_void)>,
-            context: *mut c_void,
-        ) -> i32;
-    }
     ga10x_facts_with(pci, gpu_id, base, last, uuid, mobile, |pci, callback, context| unsafe {
-        nv_rs_pci_call_unless_suspend_revoked(pci, Some(callback), context)
+        crate::pci::nv_rs_pci_call_while_operational(pci, Some(callback), context)
     })
 }
 
@@ -231,6 +224,12 @@ fn ga10x_facts_with(
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 #[test]
 fn ga10x_facts_are_published_inside_the_pci_guard() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+    }
+
     let _fixture_guard = crate::gsp_bringup::test_quarantine_lock();
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     let mut storage = unsafe { crate::ga10x_gsp::Heap::<Node>::zeroed() }.unwrap();
@@ -250,6 +249,13 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
         assert_eq!(nv_rs_rmapi_gpu_add(node, &gpu), 0);
     }
     let initial = read_facts();
+    let pci = unsafe { fixture_pci_create() };
+    unsafe { fixture_pci_set_aer_recovering(pci, true) };
+    assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
+    assert_eq!(unsafe { ga10x_facts(pci, gpu_id, base, last, Some(uuid), true) }, Err(-5));
+    assert_eq!(read_facts(), initial);
+    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+
     assert_eq!(
         ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_, _, _| -5),
         Err(-5)

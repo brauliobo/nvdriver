@@ -105,6 +105,8 @@ int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *pci, u64 of
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
                                           void (*fn)(void *),
                                           void *ctx);
+/* Also refuses a lease in AER recovery (-EIO). */
+int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx);
 /* Perform a release store `*dst = value` under p->access iff the PCI lease is
  * neither removed (-ENODEV) nor suspend-DMA-revoked (-EIO), serializing shared
  * queue write-pointer commits against suspend DMA revocation. */

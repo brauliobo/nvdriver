@@ -11,12 +11,25 @@ struct before_write_ctx {
     struct nv_rs_pci *lease;
     unsigned int *calls;
 };
-static void record_before_write(void *raw)
+static void record_operational(void *raw)
 {
     struct before_write_ctx *ctx = raw;
     assert(ctx->lease->access.held);
-    assert(mmio[1] == 0);
     record_call_unless_revoked(ctx->calls);
+}
+
+static void record_before_write(void *raw)
+{
+    assert(mmio[1] == 0);
+    record_operational(raw);
+}
+static struct nv_rs_pci *aer_lease;
+static void expect_early_aer_stop(struct pci_dev *pdev)
+{
+    assert(nv_rs_pci_is_aer_recovering(aer_lease));
+    assert(!aer_lease->aer_dma_lock.held);
+    assert(!aer_lease->access.held);
+    pdev->master_clear_hook = NULL;
 }
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
@@ -100,10 +113,17 @@ int main(void){
  CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE && p.master);
  CHECK(nv_rs_pci_lock_aer_dma(lease) && lease->aer_dma_lock.held && p.master);
  nv_rs_pci_unlock_aer_dma(lease);
+ aer_lease = lease;
+ p.master_clear_hook = expect_early_aer_stop;
  nv_rs_pci_set_aer_recovering(lease, true);
- CHECK(nv_rs_pci_is_aer_recovering(lease) && !p.master);
- u32 boot_slot = 1;
+ CHECK(!p.master_clear_hook && nv_rs_pci_is_aer_recovering(lease) && !p.master);
+ unsigned int operational_calls = 0;
+ struct before_write_ctx operational_ctx = { lease, &operational_calls };
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
+ CHECK(nv_rs_pci_call_while_operational(lease, record_operational, &operational_ctx) == -EIO && operational_calls == 0);
+ CHECK(nv_rs_pci_call_while_operational(lease, NULL, NULL) == -EIO);
+ CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, NULL, NULL));
+ u32 boot_slot = 1;
  CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &boot_slot, 2, nv_rs_pci_suspend_dma_gen(lease)) == -EIO && boot_slot == 1);
  CHECK(!nv_rs_pci_lock_aer_dma(lease) && !lease->aer_dma_lock.held);
  CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES && !p.master);
@@ -112,6 +132,8 @@ int main(void){
  CHECK(!nv_rs_pci_aer_restore_bus_master(lease) && p.master);
  nv_rs_pci_set_aer_recovering(lease, false);
  CHECK(!nv_rs_pci_is_aer_recovering(lease) && p.master);
+ CHECK(!nv_rs_pci_call_while_operational(lease, record_operational, &operational_ctx) && operational_calls == 1);
+ CHECK(!nv_rs_pci_call_while_operational(lease, NULL, NULL));
  CHECK(!nv_rs_pci_store_u32_release_for_gen(lease, &boot_slot, 2, nv_rs_pci_suspend_dma_gen(lease)) && boot_slot == 2);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  generation++;
