@@ -123,16 +123,22 @@ check_saved_module_policy() {
     echo "ABORT: cannot read saved nvidia_rs options. Supply them in MODPROBE_ARGS and make the modprobe configuration readable." >&2
     return 1
   fi
-  local runtime_default=0
+  local runtime_default=0 policy_sets_runtime=0 saved_defaults_runtime=0
+  local runtime_default_pattern='; runtime_default=1;'
   [[ -n ${MODPROBE_ARGS:-} || ${explicit_options[runtime_engines]:-0} = 1 ]] || runtime_default=1
   boot_runtime_default=$runtime_default
   effective_compat=$compat_arg
   saved_install_rule=0
+  override_managed_compat=0
   while read -r directive module options; do
-    if [[ $directive = install && nvidia_rs = $module ]]; then
-      if [[ $options = "$managed_install" ]]; then
+    if [[ $directive = install && nvidia_rs == $module ]]; then
+      if [[ $module = nvidia_rs && -n $managed_install && $options = "$managed_install" ]]; then
         saved_install_rule=1
         managed_install=
+        if [[ $saved_mode = force && $compat_arg != "$saved_compat" ]]; then
+          override_managed_compat=1
+          if [[ $options =~ $runtime_default_pattern ]]; then saved_defaults_runtime=1; fi
+        fi
       elif [[ ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
         echo "ABORT: a saved nvidia_rs modprobe install rule applies." >&2
         echo "       Set ALLOW_MODPROBE_INSTALL_BYPASS=1 only if you intend to bypass it for the immediate load." >&2
@@ -154,11 +160,15 @@ check_saved_module_policy() {
         uvm_sysfs_compat)
           [[ $compat_mode = force ]] || effective_compat="uvm_sysfs_compat${arg#"${arg%%=*}"}"
           ;;
-        runtime_engines) runtime_default=0 ;;
+        runtime_engines) runtime_default=0; policy_sets_runtime=1 ;;
       esac
       [[ $name = uvm_sysfs_compat || ${explicit_options[$name]:-0} = 1 ]] || boot_args+=("$arg")
     done
   done <<< "$saved_policy"
+  if [[ $CONFIGURE_MODPROBE = 0 && $saved_defaults_runtime = 1 &&
+        ${explicit_options[runtime_engines]:-0} = 0 && $policy_sets_runtime = 0 ]]; then
+    runtime_default=1
+  fi
   modprobe_args=("${requested_args[@]}")
   if [[ $saved_install_rule = 0 && $runtime_default = 1 ]]; then
     modprobe_args+=(runtime_engines=1)
@@ -320,16 +330,16 @@ require_kernel_module_build_ids() {
 unload_driver() {
   echo "== unload =="
   if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-    sudo touch "$persistenced_pending"
-    sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+    sudo touch "$persistenced_pending" || return
+    sudo systemctl stop nvidia-persistenced || return
   fi
   apply_aliases --unbind "${saved_aliases[@]}" || return
-  unbind_nvdriver
+  unbind_nvdriver || return
   if [ "$UNLOAD_STOCK" = "1" ]; then
     for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
       # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
       # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
-      module_list=$(lsmod)
+      module_list=$(lsmod) || return
       if grep -q "^$m " <<<"$module_list"; then
         if [ "$CONFIGURE_MODPROBE" = "1" ]; then
           sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
@@ -349,7 +359,11 @@ unbind_nvdriver() {
   if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
       [ -e "$dev" ] || continue
-      echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+      printf '%s\n' "${dev##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null || return
+      if [ -e "$dev" ]; then
+        echo "ABORT: ${dev##*/} is still bound to nvidia_rs." >&2
+        return 1
+      fi
     done
   fi
 }
@@ -358,10 +372,10 @@ unload_nvdriver() {
   local m module_list
   for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
-    module_list=$(lsmod)
+    module_list=$(lsmod) || return
     if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m" || return; fi
   done
-  module_list=$(lsmod)
+  module_list=$(lsmod) || return
   if grep -q '^nvidia_rs ' <<<"$module_list"; then
     echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
     echo "       sudo fuser -v /dev/nvidia*" >&2
@@ -394,9 +408,32 @@ apply_aliases() {
 }
 
 gpu_minor() {
-  local info=/proc/driver/nvidia/gpus/$1/information
-  [ -r "$info" ] || return 1
-  awk '/^Device Minor:[[:space:]]*[0-9]+$/ { print $NF; found=1 } END { exit !found }' "$info"
+  local bdf=$1 info=/proc/driver/nvidia/gpus/$1/information
+  local device=/sys/bus/pci/drivers/nvidia_rs/$1 node path minor
+  for node in /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]* /sys/class/nvidia-rs-compat/nvidia[0-9]*; do
+    if [ "$node/device" -ef "$device" ]; then
+      printf '%s\n' "${node##*[!0-9]}"
+      return
+    fi
+  done
+  if [ -r "$info" ] &&
+     minor=$(awk '/^Device Minor:[[:space:]]*[0-9]+$/ { print $NF; found=1 } END { exit !found }' "$info"); then
+    printf '%s\n' "$minor"
+    return
+  fi
+  # Older drivers expose no PCI parent for these misc devices.
+  local -a bindings=() nodes=()
+  for path in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
+    if [ -e "$path" ]; then bindings+=("$path"); fi
+  done
+  for node in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
+    if [ -c "$node" ]; then nodes+=("$node"); fi
+  done
+  if [[ ${#bindings[@]} = 1 && ${bindings[0]##*/} = "$bdf" && ${#nodes[@]} = 1 ]]; then
+    printf '%s\n' "${nodes[0]##*gpu}"
+    return
+  fi
+  return 1
 }
 
 snapshot_aliases() {
@@ -569,7 +606,15 @@ read_installation_snapshot() {
 
 finish_rollback() {
   restore_installation || return
-  restore_previous_core || return
+  if sudo test -f "$restore_dir/no-core"; then
+    sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" || {
+      echo "ABORT: recovery incomplete; could not restore DMA retention from $restore_dir." >&2
+      return 1
+    }
+    restart_persistenced || return
+  else
+    restore_previous_core || return
+  fi
   install_committed=1
   sudo rm -f "$activation_pending" || return
   sudo rm -rf -- "$stage_dir" || return
@@ -588,7 +633,7 @@ remove_replacement() {
     mapfile -t aliases <<< "$mounted"
     apply_aliases --unbind "${aliases[@]}" || return
   fi
-  unbind_nvdriver
+  unbind_nvdriver || return
   unload_nvdriver
 }
 
@@ -617,7 +662,6 @@ saved_aliases=()
 declare -A alias_devices=()
 recover_pending_activation() {
   [ -e "$activation_pending" ] || return 0
-  sudo test -f "$restore_dir/core-build-id"
   read_installation_snapshot
   read_saved_aliases
   bindings=$(sudo cat "$binding_snapshot")
@@ -664,9 +708,18 @@ case "$preflight_status" in
   *) exit "$preflight_status" ;;
 esac
 had_running_core=0
+saved_running_state=0
 if [ -d /sys/module/nvidia_rs ]; then
   had_running_core=1
+  saved_running_state=1
   sudo sh tools/load_nvdriver_module.sh --locked --save-pair "$restore_dir" "$INSTALL_DIR" "$INSTALL_DIR/nvidia_rs.ko"
+elif [[ $preflight_status = 0 && -d /sys/module/nvidia_rs_dma_retention ]]; then
+  read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
+  if [ "$retention_refs" = 0 ]; then
+    sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$INSTALL_DIR" \
+      kernel-open/nvidia_rs_dma_retention.ko
+    saved_running_state=1
+  fi
 fi
 
 sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
@@ -758,25 +811,31 @@ if [ "$preflight_status" = 0 ]; then
     printf '%s\n' "${saved_bindings[@]}" | sudo tee "$binding_snapshot" >/dev/null
     snapshot_aliases | sudo tee "$alias_snapshot" >/dev/null
     read_saved_aliases
+  fi
+  if [ "$saved_running_state" = 1 ]; then
+    if [ "$had_running_core" = 0 ]; then
+      sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null
+    fi
     sudo rm -f "$replacement_build_id" "$dependency_restore_pending"
     printf '%s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" |
       sudo tee "$installation_snapshot" >/dev/null
     sudo touch "$activation_pending"
   fi
-  unload_driver
+  unload_driver || rollback_activation "$?"
 fi
 exchange_module_directories "$stage_dir" "$INSTALL_DIR" sudo || rollback_activation "$?"
 sudo depmod -a "$KREL" || rollback_activation "$?"
 
 activate_staged_install() {
   echo "== reload =="
-  if [ "$had_running_core" = 1 ]; then
+  if [ "$saved_running_state" = 1 ]; then
     sudo objcopy --only-section=.note.gnu.build-id -O binary "$INSTALL_DIR/nvidia_rs.ko" "$replacement_build_id" ||
       rollback_activation "$?"
     sudo test -s "$replacement_build_id" || rollback_activation "$?"
   fi
   activation_attempted=1
-  if [[ $CONFIGURE_MODPROBE = 0 && ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
+  if [[ $CONFIGURE_MODPROBE = 0 && $override_managed_compat = 0 &&
+        ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
     if [ "$saved_install_rule" = 0 ]; then
       sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention || rollback_activation "$?"
     fi

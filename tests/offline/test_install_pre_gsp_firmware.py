@@ -102,6 +102,7 @@ modinfo() {
 unbind() {
     read -r bdf
     printf '%s\n' "$bdf" >> /work/unbind-events
+    [ "${FAIL_TEARDOWN:-}" != unbind ] || return 88
     rmdir "/sys/bus/pci/drivers/nvidia_rs/$bdf"
     if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
         printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
@@ -130,10 +131,14 @@ insmod() {
             local name=${option%%=*}
             printf '%s\n' "${option#*=}" > "/sys/module/nvidia_rs/parameters/${name//-/_}"
         done
-        if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then
-            local gpu_b=/proc/driver/nvidia/gpus/0000:02:00.0
-            printf 'Device Minor: \t 0\n' > "$gpu_b/information"
-        fi
+        case "${CHECK_GPU_ALIAS:-}" in
+            proc)
+                local gpu_b=/proc/driver/nvidia/gpus/0000:02:00.0
+                printf 'Device Minor: \t 0\n' > "$gpu_b/information" ;;
+            sysfs|legacy)
+                mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
+                ln -sfn /sys/bus/pci/drivers/nvidia_rs/0000:02:00.0 /sys/class/misc/nvidia-rs-rmapi-gpu0/device ;;
+        esac
         if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
             mkdir /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs
             printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
@@ -152,6 +157,7 @@ insmod() {
 }
 rmmod() {
     printf 'rmmod %s\n' "$1" >> /work/module-commands
+    [ "${FAIL_TEARDOWN:-}" != "$1" ] || return 88
     if [ "$1" = nvidia_rs ]; then
         local retention=/sys/module/nvidia_rs_dma_retention
         if [ -d "$retention/holders/nvidia_rs" ]; then
@@ -163,14 +169,14 @@ rmmod() {
     fi
     rm -r "/sys/module/$1"
     if [ "$1" = nvidia_rs ] && [ "${INTERRUPT_AFTER_CORE_UNLOAD:-}" = 1 ]; then
-        return 87
+        kill -KILL "$$"
     fi
 }
 sudo() {
     case "$1:${!#}" in
         -n:*) shift; sudo "$@" ;;
         rmmod:nvidia_rs)
-            [ "${INTERRUPT_BEFORE_CORE_UNLOAD:-0}" = 0 ] || return 88
+            if [ "${INTERRUPT_BEFORE_CORE_UNLOAD:-0}" = 1 ]; then kill -KILL "$$"; fi
             "$@" ;;
         modprobe:-c|rmmod:*) "$@" ;;
         tee:/sys/bus/pci/drivers/nvidia_rs/unbind) unbind ;;
@@ -202,10 +208,10 @@ sudo() {
             case "$3" in
                 --list-bound)
                     if [ -f /work/nvidiactl-mounted ]; then printf 'nvidiactl\n'; fi
-                    if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then printf 'nvidia1\n'; fi
+                    if [ -n "${CHECK_GPU_ALIAS:-}" ]; then printf 'nvidia1\n'; fi
                     if [ -f /work/nvidia-modeset-mounted ]; then printf 'nvidia-modeset\n'; fi ;;
                 --bind)
-                    if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then
+                    if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
                         printf '%s\n' "$*" >> /work/gpu-alias-events
                         return
                     fi
@@ -221,13 +227,14 @@ sudo() {
                     touch /work/nvidiactl-mounted
                     echo bind >> /work/alias-events ;;
                 --unbind)
-                    if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then
+                    if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
                         printf '%s\n' "$*" >> /work/gpu-alias-events
                         return
                     fi
                     [ "$4:$5:$#" = --only:nvidiactl:5 ] || [ "$4:$5:${6:-}:$#" = --only:nvidiactl:nvidia-modeset:6 ] || return 99
                     rm -f /work/nvidiactl-mounted /work/nvidia-modeset-mounted
-                    echo unmount >> /work/alias-events ;;
+                    echo unmount >> /work/alias-events
+                    [ "${FAIL_TEARDOWN:-}" != aliases ] || return 88 ;;
                 *) return 98 ;;
             esac ;;
         depmod:*)
@@ -375,12 +382,21 @@ class InstallPreGspFirmware(unittest.TestCase):
                 if not settings.get("LEGACY_RUNNING_CORE"):
                     (retention / "holders/nvidia_rs").mkdir(parents=True)
             (work / "proc-driver").mkdir()
-            if settings.get("CHECK_GPU_ALIAS") == "1":
+            alias_mapping = settings.get("CHECK_GPU_ALIAS")
+            if alias_mapping:
                 for minor, bdf in enumerate(("0000:01:00.0", "0000:02:00.0")):
-                    (binding.parent / bdf).mkdir(exist_ok=True)
-                    gpu = work / "proc-driver/nvidia/gpus" / bdf
-                    gpu.mkdir(parents=True)
-                    (gpu / "information").write_text(f"Device Minor: \t {minor}\n")
+                    device = binding.parent / bdf
+                    device.mkdir(exist_ok=True)
+                    if alias_mapping == "proc":
+                        gpu = work / "proc-driver/nvidia/gpus" / bdf
+                        gpu.mkdir(parents=True)
+                        (gpu / "information").write_text(f"Device Minor: \t {minor}\n")
+                    elif alias_mapping == "sysfs":
+                        node = work / f"sys/class/misc/nvidia-rs-rmapi-gpu{minor}"
+                        node.mkdir(parents=True)
+                        (node / "device").symlink_to(f"/sys/bus/pci/drivers/nvidia_rs/{bdf}")
+                if alias_mapping == "legacy":
+                    binding.rmdir()
             if previous_core is not None:
                 installed = work / "modules/test-kernel/updates/nvdriver"
                 installed.mkdir(parents=True)
@@ -395,11 +411,12 @@ class InstallPreGspFirmware(unittest.TestCase):
                 shutil.copyfile(previous_module, installed / f"{RETENTION}.ko")
                 (installed / "dma-retention-pair.sha256").write_bytes(subprocess.check_output(
                     ["sha256sum", "nvidia_rs.ko", f"{RETENTION}.ko"], cwd=installed))
-                params = core_note.parent.parent / "parameters"
-                params.mkdir()
-                (params / "pci_target").write_text("0000:01:00.0\n")
-                if previous_core == "same as replacement":
-                    (params / "runtime_engines").write_text("N\n")
+                if working_core:
+                    params = core_note.parent.parent / "parameters"
+                    params.mkdir()
+                    (params / "pci_target").write_text("0000:01:00.0\n")
+                    if previous_core == "same as replacement":
+                        (params / "runtime_engines").write_text("N\n")
             for name in settings.get("LOADED_DESKTOP", "").split():
                 shutil.copyfile(previous_module, installed / f"{name}.ko")
                 module = work / "sys/module" / name
@@ -472,6 +489,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
                 *options,
             ]
+            if alias_mapping == "legacy":
+                sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-gpu1"]
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
             if settings.get("INTERRUPT_AFTER_ACTIVATION"):
@@ -505,7 +524,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual((work / "nvidiactl-mounted").exists(), mounted_alias)
                 self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
                 return result
-            if settings.get("CHECK_GPU_ALIAS") == "1":
+            if alias_mapping:
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual((work / "gpu-alias-events").read_text().splitlines(), [
                     "bash tools/bind_dev_nodes.sh --unbind --only nvidia1",
@@ -532,21 +551,36 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                                  ["unmount", "bind"] if mounted_alias else ["bind default"])
                 return proc
             if interrupted == "core still loaded":
-                self.assertEqual(proc.returncode, 88, proc.stdout + proc.stderr)
-                prior = (installed / "dma-retention-pair.sha256").read_bytes()
-                self.assertTrue(core_note.exists())
+                self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
+                self.assertEqual(core_note.read_bytes(), previous)
                 self.assertFalse(binding.exists())
                 self.assertFalse((work / "service-active").exists())
                 result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                         capture_output=True, text=True, timeout=15)
-                self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Previous driver activation restored", result.stderr)
                 self.assertTrue(binding.exists())
                 self.assertTrue((work / "service-active").exists())
                 self.assertTrue((work / "nvidiactl-mounted").exists())
-                self.assertNotIn("files updated on disk", result.stderr)
-                self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), prior)
+                self.assertFalse((work / "run/nvdriver-activation.pending").exists())
                 return result
+            if settings.get("FAIL_TEARDOWN"):
+                self.assertEqual(proc.returncode, 88, proc.stdout + proc.stderr)
+                self.assertEqual(core_note.read_bytes(), previous)
+                self.assertTrue(binding.exists())
+                self.assertTrue((work / "service-active").exists())
+                self.assertTrue((work / "nvidiactl-mounted").exists())
+                self.assertFalse((work / "run/nvdriver-activation.pending").exists())
+                self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
+                self.assertTrue((installed / "previous-install").exists())
+                operations = work / "module-commands"
+                if settings["FAIL_TEARDOWN"] == "nvidia_rs":
+                    self.assertEqual(operations.read_text().splitlines(), [
+                        "rmmod nvidia_rs_drm", "rmmod nvidia_rs_modeset", "rmmod nvidia_rs",
+                        "insmod nvidia_rs_modeset", "insmod nvidia_rs_drm",
+                    ])
+                else:
+                    self.assertFalse(operations.exists())
+                return proc
             if settings.get("FAIL_PAIR_STAGE") or settings.get("FAIL_PAIR_SWITCH"):
                 self.assertEqual(proc.returncode, 1 if settings.get("FAIL_PAIR_STAGE") else 90,
                                  proc.stdout + proc.stderr)
@@ -564,6 +598,29 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertTrue(binding.exists())
                 if settings.get("LEGACY_RUNNING_CORE"):
                     self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
+                return proc
+            if settings.get("FAIL_NEW_CORE") and not working_core:
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                pinned = settings.get("REPLACEMENT_CLAIMS") == "1"
+                expected = [f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"]
+                if not pinned:
+                    expected += [f"rmmod {RETENTION}", f"insmod {RETENTION}"]
+                self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
+                self.assertFalse(core_note.exists())
+                self.assertTrue((installed / "previous-install").exists())
+                pending = work / "run/nvdriver-activation.pending"
+                self.assertEqual(pending.exists(), pinned)
+                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note if pinned else previous)
+                if pinned:
+                    snapshot = work / "run/nvdriver-core-rollback"
+                    self.assertTrue((snapshot / "no-core").is_file())
+                    self.assertEqual((snapshot / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                    (retention / "refcnt").write_text("0\n")
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("Previous driver activation restored", result.stderr)
+                    self.assertFalse(pending.exists())
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
                 return proc
             if settings.get("FAIL_NEW_CORE"):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -648,7 +705,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertTrue((work / "service-active").exists())
                 return proc
             if interrupted:
-                self.assertEqual(proc.returncode, 87, proc.stdout + proc.stderr)
+                self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
                 rollback = work / "run/nvdriver-core-rollback"
                 self.assertEqual((rollback / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
                 self.assertFalse(core_note.exists())
@@ -1013,7 +1070,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 
     def test_site_install_rule_requires_explicit_bypass(self):
         for configure in ("0", "1"):
-            for module in ("nvidia-rs", "nvidia-r*"):
+            for module in ("nvidia-rs", "nvidia-r*", "nvidia[-_]r[!a-q]"):
                 with self.subTest(configure=configure, module=module):
                     result = self.exercise(
                         PACKS, saved_options=f"install {module} /bin/false\n", refuse_policy=True,
@@ -1051,9 +1108,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, CONFIGURE_MODPROBE="0", managed_config=config, CHECK_MANAGED_RULE="1",
                       MODPROBE_ARGS="pci_target=0000:02:00.0")
 
+    def test_explicit_compat_overrides_only_the_conflicting_saved_value(self):
+        _, _, _, config = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", MODPROBE_ARGS="uvm_sysfs_compat=1 ga10x_gsp=0",
+        )
+        config = config.replace("runtime_default=0;", "runtime_default=1;")
+        _, _, args, rewritten = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="0", managed_config=config, MODPROBE_ARGS="uvm-sysfs-compat=0",
+            saved_options="options nvidia_rs unpriv_profiling=0\n",
+        )
+        self.assertCountEqual(args, ["uvm_sysfs_compat=0", "ga10x_gsp=0", "unpriv_profiling=0", "runtime_engines=1"])
+        self.assertIsNone(rewritten)
+
     def test_activation_binds_the_retained_gpu_at_its_new_minor(self):
-        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
-                      CHECK_GPU_ALIAS="1", BIND_DEV_NODES="1", MODPROBE_ARGS="pci_target=0000:02:00.0")
+        for mapping in ("proc", "sysfs", "legacy"):
+            with self.subTest(mapping=mapping):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              CHECK_GPU_ALIAS=mapping, BIND_DEV_NODES="1", MODPROBE_ARGS="pci_target=0000:02:00.0")
 
     def test_interrupted_activation_retries_depmod_and_restores_aliases(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="same as replacement",
@@ -1112,9 +1183,16 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
                       previous_core="matching", persistenced=True, DROP_SAVED_CORE="1")
 
-    def test_interrupted_teardown_with_loaded_core_cannot_defer_successfully(self):
+    def test_interrupted_teardown_with_loaded_core_restores_on_retry(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
                       previous_core="matching", persistenced=True, mounted_alias=True, interrupted="core still loaded")
+
+    def test_partial_teardown_recovers_immediately(self):
+        for failure in ("aliases", "unbind", "nvidia_rs"):
+            with self.subTest(failure=failure):
+                desktop = "nvidia_rs_modeset nvidia_rs_drm" if failure == "nvidia_rs" else ""
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              persistenced=True, mounted_alias=True, FAIL_TEARDOWN=failure, LOADED_DESKTOP=desktop)
 
     def test_failed_pair_staging_or_switch_preserves_the_published_pair(self):
         for failure in ("FAIL_PAIR_STAGE", "FAIL_PAIR_SWITCH"):
@@ -1238,7 +1316,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(installed, {"gv100.fw": b"staged"})
 
     def test_old_retention_is_replaced_after_claims_drain(self):
-        self.exercise(PACKS, retention_refs=0)
+        self.exercise(PACKS, retention_refs=0, previous_core="matching")
+
+    def test_retention_only_rollback_restores_the_snapshot_when_unpinned(self):
+        for claims in ("0", "1"):
+            with self.subTest(claims=claims):
+                self.exercise(PACKS, retention_refs=0, previous_core="matching",
+                              FAIL_NEW_CORE="1", REPLACEMENT_CLAIMS=claims)
 
     def test_boot_loads_the_staged_pair_and_refuses_mixed_files(self):
         for case in ("complete", "nvidia_rs", RETENTION, "missing record"):

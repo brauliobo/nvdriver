@@ -9371,6 +9371,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     node->misc.minor = MISC_DYNAMIC_MINOR;
     node->misc.name = node->name;
     node->misc.fops = &nv_rs_rmapi_gpu_operations;
+    node->misc.parent = desc->dev;
     node->misc.mode = 0666;
     mutex_lock(&nv_rs_rmapi_lock);
     node->read32 = desc->read32;

@@ -54,10 +54,10 @@ case "$mode" in
         save_dma_retention_core "$dir" "$pair_dir" pair "" "$@"
         ;;
     --save-retention)
-        save_loaded_retention "$1" "$2" "$1" "$3"
+        save_dma_retention_only "$@"
         ;;
     --restore-retention)
-        restore_saved_retention "$1" 1
+        restore_saved_retention "$1" 1 "${2:-}"
         ;;
     --restore-core|--restore-pair)
         restore_pair=0

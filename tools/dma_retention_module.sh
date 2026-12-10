@@ -131,7 +131,7 @@ save_dma_retention_core() (
         done
     fi
     rm -rf -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" \
-        "$dir/no-retention" || return 1
+        "$dir/no-core" "$dir/no-retention" || return 1
     for name in $(nvdriver_companion_modules); do
         rm -rf -- "$dir/$name" || return 1
     done
@@ -164,6 +164,18 @@ save_loaded_retention() (
     fi
 )
 
+save_dma_retention_only() (
+    dir=$1 pair_dir=$2
+    mkdir -p -m 0700 -- "$dir" || return 1
+    work=$(mktemp -d "$dir/.save.XXXXXX") || return 1
+    trap 'rm -rf "$work"' EXIT
+    save_loaded_retention "$dir" "$pair_dir" "$work" "${3:-}" || return 1
+    touch "$work/no-core" || return 1
+    rm -f -- "$dir/core-build-id" "$dir/retention-build-id" "$dir/no-retention" \
+        "$dir/nvidia_rs_dma_retention.ko" || return 1
+    mv -- "$work"/* "$dir/"
+)
+
 save_matching_module_image() (
     name=$1 note=$2 destination=$3
     shift 3
@@ -180,11 +192,20 @@ save_matching_module_image() (
 )
 
 restore_saved_retention() (
-    dir=$1 replace=$2
+    dir=$1 replace=$2 introduced=${3:-}
     sysfs=/sys/module/nvidia_rs_dma_retention
     if [ -f "$dir/no-retention" ]; then
         [ -d "$sysfs" ] || return 0
-        [ "$replace" = 1 ] && rmmod nvidia_rs_dma_retention
+        [ "$replace" = 1 ] || return 1
+        if [ -n "$introduced" ] && ! running_module_matches_build nvidia_rs_dma_retention "$introduced"; then
+            echo "ABORT: loaded DMA retention module does not match $introduced." >&2
+            return 1
+        fi
+        if ! retention_has_refcount 0; then
+            echo "ABORT: cannot remove DMA retention without a zero reference count." >&2
+            return 1
+        fi
+        rmmod nvidia_rs_dma_retention
     elif ! cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
         [ "$replace" = 1 ] || return 1
         retention=$dir/nvidia_rs_dma_retention.ko
@@ -243,6 +264,15 @@ stage_dma_retention_pair() (
     printf '%s\n' "$hashes" | "$@" tee "$dest/dma-retention-pair.sha256" >/dev/null
 )
 
+stage_nvdriver_companions() (
+    dest=$1
+    shift
+    install -m 0644 "$@" "$dest/" || return
+    for file do
+        cmp -- "$file" "$dest/${file##*/}" || return
+    done
+)
+
 verify_dma_retention_pair() (
     if hashes=$(dma_retention_pair_hashes "$@") &&
         [ "$hashes" = "$(cat "$1/dma-retention-pair.sha256")" ]; then
@@ -259,6 +289,11 @@ copy_verified_dma_retention_pair() (
     verify_dma_retention_pair "$dest" "$module" "$retention"
 )
 
+retention_has_refcount() (
+    read -r refs < /sys/module/nvidia_rs_dma_retention/refcnt || return 1
+    [ "$refs" = "$1" ] || return 2
+)
+
 prepare_dma_retention() (
     mode=$1 staged=$2
     if [ ! -f "$staged" ] || [ ! -r "$staged" ]; then
@@ -273,12 +308,14 @@ prepare_dma_retention() (
             echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2
             return 1
         fi
-        read -r refs < "$sysfs/refcnt" || return 1
         replaceable_refs=0
         if [ "$mode" = preflight ] && [ -e "$sysfs/holders/nvidia_rs" ]; then
             replaceable_refs=1
         fi
-        if [ "$refs" != "$replaceable_refs" ]; then
+        refcount_status=0
+        retention_has_refcount "$replaceable_refs" || refcount_status=$?
+        [ "$refcount_status" -ne 1 ] || return 1
+        if [ "$refcount_status" -eq 2 ]; then
             if [ "$mode" = preflight ]; then
                 echo "Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred." \
                     "nvidia_rs_dma_retention is pinned." >&2
