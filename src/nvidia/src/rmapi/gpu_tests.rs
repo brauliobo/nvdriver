@@ -4850,7 +4850,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     //    RM_ALLOC_MEMORY (class 0x3f, 0x10000 B) inside eglCreateContext as a normal
     //    user, and stock RM permits it ([O] ioctl trace, round 38: root status 0x0;
     //    uid-1000 got 0x1b here and eglCreateContext failed with EGL_BAD_ALLOC).
-    //    CPU mapping past the 64 KiB compatibility window still requires admin.
+    //    CPU mapping requires admin.
     assert_eq!(
         alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
         status::OK.0
@@ -6695,7 +6695,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
 
@@ -6724,7 +6724,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
     }
@@ -6768,7 +6768,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
         let (st, disp_caps) = alloc(&mut node, &who, disp, 0xc773, &[]);
@@ -6780,7 +6780,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
     }
@@ -6827,7 +6827,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
         // Blackwell CA DispCapabilities (0xca73) maps BAR0 0x640000 (4 KiB).
@@ -6840,7 +6840,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
 
@@ -6854,7 +6854,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
 
@@ -6922,7 +6922,7 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
-                compat_window: false,
+                admin_only: false,
             }
         );
 
@@ -8046,15 +8046,22 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         status::INVALID_PARAM_STRUCT.0
     );
 
-    // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
-    // (the GL eglCreateContext path) but may only map the 64 KiB compatibility
-    // window, not the whole BAR0 aperture.
+    // Class 0x3f permits non-admin allocation and requires admin for CPU mapping.
+    let non_admin = caller(10, false, 1);
+    node.gpus.facts_mut(0x0100).unwrap().bars = Some(PciBars {
+        bar0: 0xa900_0000,
+        bar0_size: 0x1_0000,
+        bar1: 0,
+        bar1_size: 0,
+        bar2: 0,
+        bar2_size: 0,
+    });
     assert_eq!(
         alloc_obj(
             &mut node,
             &mut os,
             &mut engine,
-            user,
+            non_admin,
             uclient,
             0x101,
             0x207,
@@ -8064,7 +8071,11 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         ),
         0
     );
-    let non_admin = caller(10, false, 1);
+    assert_eq!(
+        node.classes.memory.find(uclient, 0x207).unwrap().size,
+        0x100_0000
+    );
+
     let mut reg_map = [0u8; 56];
     reg_map[0..4].copy_from_slice(&uclient.to_le_bytes());
     reg_map[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -8081,28 +8092,18 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         &mut [],
         &mut writes,
     );
-    assert_eq!(u32::from_le_bytes(reg_map[40..44].try_into().unwrap()), 0);
-    // Anything past the 64 KiB window is refused for the non-admin client.
-    let mut reg_high = [0u8; 56];
-    reg_high[0..4].copy_from_slice(&uclient.to_le_bytes());
-    reg_high[4..8].copy_from_slice(&0x101u32.to_le_bytes());
-    reg_high[8..12].copy_from_slice(&0x207u32.to_le_bytes());
-    reg_high[16..24].copy_from_slice(&0x1_0000u64.to_le_bytes());
-    reg_high[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    assert_eq!(word(&reg_map, 40), status::INSUFFICIENT_PERMISSIONS.0);
     exec(
         &mut node,
         &mut os,
         &mut engine,
-        non_admin,
+        user,
         escape::RM_MAP_MEMORY,
-        &mut reg_high,
+        &mut reg_map,
         &mut [],
         &mut writes,
     );
-    assert_eq!(
-        u32::from_le_bytes(reg_high[40..44].try_into().unwrap()),
-        status::INSUFFICIENT_PERMISSIONS.0
-    );
+    assert_eq!(word(&reg_map, 40), status::OK.0);
 
     // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
     // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)
@@ -9332,6 +9333,7 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
     ok_3f[12..16].copy_from_slice(&0x3fu32.to_le_bytes());
     ok_3f[16..20].copy_from_slice(&(1u32 << 16).to_le_bytes()); // NVOS02_FLAGS_ALLOC_NONE
     ok_3f[24..32].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes()); // nonzero input addr
+    ok_3f[32..40].copy_from_slice(&0xffffu64.to_le_bytes());
     assert_eq!(
         node.execute_full(
             &mut os,
@@ -14731,7 +14733,7 @@ mod pr10_tests {
             bar2_size: 0x200_0000,
         };
         // R3-T1: unverified FB_GET_INFO_V2 indices (0x3c..=0x44) stay rejected with INVALID_ARGUMENT.
-        for bad_idx in [0x3cu32, 0x40, 0x44] {
+        for bad_idx in 0x3cu32..=0x44 {
             let mut fb_params = [0u8; 12];
             fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
             fb_params[4..8].copy_from_slice(&bad_idx.to_le_bytes());
