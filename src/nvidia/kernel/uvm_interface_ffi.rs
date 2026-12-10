@@ -820,13 +820,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         if iface.take_completed_retiring_session(session) {
             return NvStatus::OK.0;
         }
+        let was_retiring = iface.session_is_retiring(session);
         if let Err(st) = iface.begin_channel_scope_destroy(scope) {
             return st.0;
         }
         let st = retire_channel_scope(iface, scope);
         if iface.parent_ready_to_destroy(parent) {
-            let count = finish_retiring_parent(iface, parent, &mut ab_bufs, st != NvStatus::OK);
-            (st, count)
+            let (finish_st, count) =
+                finish_retiring_parent(iface, parent, &mut ab_bufs, was_retiring || st != NvStatus::OK);
+            if st == NvStatus::OK && finish_st == NvStatus::OK && was_retiring {
+                iface.take_completed_retiring_session(session);
+            }
+            (if st == NvStatus::OK { finish_st } else { st }, count)
         } else {
             (if st == NvStatus::OK { status::BUSY_RETRY } else { st }, 0)
         }
@@ -1265,7 +1270,8 @@ fn finish_retiring_parents() {
             let Some(parent) = iface.next_parent_ready_to_destroy() else {
                 return;
             };
-            finish_retiring_parent(iface, parent, &mut ab_bufs, true)
+            let (_, count) = finish_retiring_parent(iface, parent, &mut ab_bufs, true);
+            count
         };
         free_retired_access_bits_bufs(&ab_bufs[..count]);
     }
@@ -1277,7 +1283,7 @@ fn finish_retiring_parent(
     parent: UvmDestroyParent,
     ab_bufs: &mut [MaybeUninit<(u32, u64, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
     acknowledge_session: bool,
-) -> usize {
+) -> (NvStatus, usize) {
     match parent {
         UvmDestroyParent::Device(device) => {
             while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
@@ -1285,19 +1291,19 @@ fn finish_retiring_parent(
             }
             let count = iface.collect_access_bits_bufs_for_device(device, ab_bufs);
             iface.device_destroy(device);
-            count
+            (NvStatus::OK, count)
         }
         UvmDestroyParent::Session(session) => {
             while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
                 unsafe { teardown_p2p_devices(iface, dev1, dev2) };
             }
             let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);
-            if acknowledge_session {
-                iface.complete_retiring_session(session);
+            let st = if acknowledge_session {
+                iface.complete_retiring_session(session)
             } else {
-                iface.session_destroy(session);
-            }
-            count
+                iface.session_destroy(session)
+            };
+            (st, count)
         }
     }
 }

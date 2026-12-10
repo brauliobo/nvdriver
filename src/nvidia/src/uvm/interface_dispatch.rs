@@ -551,12 +551,17 @@ impl SessionCompletions {
         }
     }
 
-    fn record(&mut self, session: u64) {
-        if self.len == MAX_UVM_SESSION_COMPLETIONS {
-            self.remove_at(0);
+    fn is_full(&self) -> bool {
+        self.len == MAX_UVM_SESSION_COMPLETIONS
+    }
+
+    fn record(&mut self, session: u64) -> bool {
+        if self.is_full() {
+            return false;
         }
         self.handles[self.len] = session;
         self.len += 1;
+        true
     }
 
     fn take(&mut self, session: u64) -> bool {
@@ -1052,6 +1057,12 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .any(|slot| slot.handle == session)
     }
 
+    pub fn session_is_retiring(&self, session: u64) -> bool {
+        self.sessions.iter().flatten().any(|slot| {
+            slot.handle == session && matches!(slot.state, SessionState::Retiring { .. })
+        })
+    }
+
     pub fn take_completed_retiring_session(&mut self, session: u64) -> bool {
         self.session_completions.take(session)
     }
@@ -1078,7 +1089,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let Some(slot) = find_first_slot(&mut self.sessions, |slot| slot.handle == session) else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
-        let retired = slot.take().unwrap();
+        if await_acknowledgment
+            && slot.is_some_and(|retired| matches!(retired.state, SessionState::Retiring { acknowledge: true }))
+            && !self.session_completions.record(session)
+        {
+            return status::BUSY_RETRY;
+        }
+        *slot = None;
         for idx in 0..MAX_UVM_DEVICES {
             if let Some(d) = self.devices[idx] {
                 if d.session_handle == session {
@@ -1090,11 +1107,6 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             if p2p.is_some_and(|p| p.session_handle == session) {
                 *p2p = None;
             }
-        }
-        if await_acknowledgment
-            && matches!(retired.state, SessionState::Retiring { acknowledge: true })
-        {
-            self.session_completions.record(session);
         }
         NvStatus::OK
     }
@@ -1516,7 +1528,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .sessions
             .iter()
             .flatten()
-            .filter(|slot| matches!(slot.state, SessionState::Retiring { .. }))
+            .filter(|slot| match slot.state {
+                SessionState::Active => false,
+                SessionState::Retiring { acknowledge } => !acknowledge || !self.session_completions.is_full(),
+            })
             .map(|slot| UvmDestroyParent::Session(slot.handle))
             .chain(
                 self.devices
@@ -3873,28 +3888,36 @@ mod tests {
     #[test]
     fn unread_session_completions_are_bounded_and_leave_room_for_all_live_sessions() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
-        let completed: [u64; MAX_UVM_SESSION_COMPLETIONS * 3] = core::array::from_fn(|_| {
+        let retire = |reg: &mut UvmInterfaceRegistry| {
             let (session, _) = reg.session_create().unwrap();
             let scope = UvmChannelScope::Parent(UvmDestroyParent::Session(session));
             reg.begin_channel_scope_destroy(scope).unwrap();
+            session
+        };
+        let completed: [u64; MAX_UVM_SESSION_COMPLETIONS] = core::array::from_fn(|_| {
+            let session = retire(&mut reg);
             assert_eq!(reg.complete_retiring_session(session), NvStatus::OK);
             assert!(!reg.has_session(session));
             session
         });
-        for _ in 0..MAX_UVM_SESSIONS {
-            reg.session_create().unwrap();
-        }
+        let waiting: [u64; MAX_UVM_SESSIONS] = core::array::from_fn(|_| {
+            let session = retire(&mut reg);
+            assert_eq!(reg.complete_retiring_session(session), status::BUSY_RETRY);
+            assert!(reg.has_session(session));
+            assert!(!reg.take_completed_retiring_session(session));
+            session
+        });
         assert_eq!(
             reg.session_create().err(),
             Some(NV_ERR_INSUFFICIENT_RESOURCES)
         );
-        let (dropped, retained) = completed.split_at(completed.len() - MAX_UVM_SESSION_COMPLETIONS);
-        for &session in dropped {
-            assert!(!reg.take_completed_retiring_session(session));
-        }
-        for &session in retained {
+        assert!(reg.next_parent_ready_to_destroy().is_none());
+        for (&session, waiting) in completed.iter().zip(waiting) {
             assert!(reg.take_completed_retiring_session(session));
             assert!(!reg.take_completed_retiring_session(session));
+            assert_eq!(reg.complete_retiring_session(waiting), NvStatus::OK);
+            assert!(!reg.has_session(waiting));
+            assert!(reg.take_completed_retiring_session(waiting));
         }
     }
 

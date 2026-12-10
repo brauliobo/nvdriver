@@ -6618,6 +6618,7 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    system_roots: None,
                 });
             }
             (table, client, 0xc56f_0001, 0xc56f_0002)

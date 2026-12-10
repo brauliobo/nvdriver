@@ -1655,8 +1655,12 @@ impl LiveEngine {
             };
             Ok((table, u64::from(walk.small_pte_index), 0x4000))
         } else {
-            let slot = (va >> 21) & 0xff;
-            let table = self.uvm_v2_small_pt_checked(pde0 + slot * 16 + 8)?;
+            let table = if pde0 == 0 {
+                self.walk_v2_pte4k_with_slot_checked(pdb, va)?.map_or(0, |(_, table)| table)
+            } else {
+                let slot = (va >> 21) & 0xff;
+                self.uvm_v2_small_pt_checked(pde0 + slot * 16 + 8)?
+            };
             Ok((table, (va >> 12) & 0x1ff, 512))
         }
     }
@@ -3272,6 +3276,16 @@ impl LiveEngine {
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
             return status::INVALID_ARGUMENT;
         }
+        let prior_pte = |r: &FailedPteRestore| {
+            r.pdb == pde3 && r.pde0 == 0 && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
+        };
+        let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
+        let Some(capacity) = other_ptes.checked_add(page_count as usize) else {
+            return status::NO_MEMORY;
+        };
+        if !self.failed_pte_restores.reserve_total(capacity) {
+            return status::NO_MEMORY;
+        }
         if !restore_sparse {
             self.retry_unresolved_pt_detaches_for_pdb(pde3);
         }
@@ -3311,6 +3325,13 @@ impl LiveEngine {
                             }
                         }
                         Err((st, may_have_stored)) => {
+                            self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                            for j in i..chunk {
+                                self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
+                            }
+                            for j in idx + chunk..page_count {
+                                self.record_failed_unmap_pte(pde3, 0, va_base + j * 0x1000, 0);
+                            }
                             if may_have_stored {
                                 mutated_pte = true;
                                 if restore_sparse {
@@ -4334,9 +4355,9 @@ impl LiveEngine {
 
     /// Installs an active UVM root and optionally copies the canonical RM vidmem branch.
     ///
-    /// RM's GPFIFO and channel control VAs lie in PDE3 slot 0 (0..128 TiB). On set, that
-    /// slot comes from the RM default root even when the active root is in sysmem. Slots
-    /// 1..3 belong to the destination. Unset supplies no copy source because the default
+    /// RM's GPFIFO and channel control VAs lie in PDE3 slot 0 (0..128 TiB). On set, the RM
+    /// default root supplies that slot only when the new root is vidmem-backed. Slots 1..3
+    /// belong to the destination. Unset supplies no copy source because the default
     /// root already owns the RM branch. Slot-0 recovery follows the last vidmem root across
     /// sysmem to the next vidmem root.
     ///
@@ -12087,6 +12108,7 @@ mod tests {
         // `unresolved_pt_detaches` needs to grow, then allow 1 allocation for
         // `empty_tables.push` and fail `unresolved_pt_detaches.reserve_total`.
         assert!(eng.free_pt_4k.reserve_total(1));
+        assert!(eng.failed_pte_restores.reserve_total(1));
         eng.unresolved_pt_detaches.clear_and_free();
         assert_eq!(eng.unresolved_pt_detaches.cap(), 0);
         {
@@ -14576,6 +14598,53 @@ mod tests {
         assert!(!eng2.pending_unmap_invalidation);
         assert!(mock.with(|m| m.tlb_flushes) > flushes_before);
         eng2.clear_and_free();
+    }
+
+    #[test]
+    fn checked_unmap_keeps_uncleared_ptes_after_confirmed_invalidations() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x20_0000 - 3 * 0x1000;
+        let other_va = 0x40_0000;
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x40_0000, 5 * 0x1000, 0), status::OK);
+        assert_eq!(eng.map_vram_in_pdb(pdb, other_va, 0x60_0000, 0x1000, 0), status::OK);
+        let first_pte = eng.walk_v2_pte4k_checked(pdb, va).unwrap().unwrap() + 509 * 8;
+        let next_leaf = eng.walk_v2_pte4k_checked(pdb, 0x20_0000).unwrap().unwrap();
+        let flushes = mock.with(|m| m.tlb_flushes);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(eng.unmap_in_pdb_checked(pdb, va, 5 * 0x1000, false), status::NO_MEMORY);
+            assert_eq!(mock.with(|m| m.tlb_flushes), flushes);
+            assert_ne!(mock.with(|m| m.read64(first_pte)), 0);
+        }
+        mock.with(|m| m.fail_write_phys = Some(first_pte + 8));
+        assert_eq!(eng.unmap_in_pdb_checked(pdb, va, 5 * 0x1000, false), status::INVALID_STATE);
+        assert_eq!(mock.with(|m| m.tlb_flushes), flushes + 1);
+        assert!(!eng.pending_unmap_invalidation);
+        assert_eq!(mock.with(|m| m.read64(first_pte)), 0);
+        assert_ne!(mock.with(|m| m.read64(first_pte + 8)), 0);
+        let restores = eng.failed_pte_restores.as_slice().to_vec();
+        assert_eq!(
+            restores.iter().map(|r| (r.pdb, r.va, r.state)).collect::<Vec<_>>(),
+            core::array::from_fn::<_, 4, _>(|i| (pdb, va + (i as u64 + 1) * 0x1000, PteRecoveryState::UnmapClear))
+        );
+        assert_eq!(eng.unmap_in_pdb_checked(pdb, other_va, 0x1000, false), status::OK);
+        assert_eq!(eng.failed_pte_restores.as_slice(), restores);
+
+        mock.with(|m| m.fail_write_phys = None);
+        assert!(eng.deactivate());
+        assert!(eng.failed_pte_restores.is_empty());
+        for pte in [first_pte + 8, first_pte + 16, next_leaf, next_leaf + 8] {
+            assert_eq!(mock.with(|m| m.read64(pte)), 0);
+        }
+        eng.clear_and_free();
     }
 
     #[test]
@@ -17541,7 +17610,7 @@ mod tests {
             status::INVALID_OBJECT_HANDLE.0
         );
 
-        let held: [u64; MAX_UVM_SESSION_COMPLETIONS * 2] =
+        let held: [u64; MAX_UVM_SESSION_COMPLETIONS] =
             core::array::from_fn(|i| complete(0x100_0000 + i as u64 * 0x10000));
         let live: [u64; MAX_UVM_SESSIONS - 1] =
             core::array::from_fn(|_| unsafe { test_iface_registry() }.session_create().unwrap().0);
@@ -17552,17 +17621,17 @@ mod tests {
             Some(status::INSUFFICIENT_RESOURCES)
         );
         unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(unsafe { test_iface_registry() }.has_session(deferred));
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::BUSY_RETRY.0);
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(deferred) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
         let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(live[0]) }, status::OK.0);
-        let (dropped, retained) = held.split_at(held.len() + 1 - MAX_UVM_SESSION_COMPLETIONS);
-        for &session in dropped {
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_session_destroy(session) },
-                status::INVALID_OBJECT_HANDLE.0
-            );
-        }
-        for handle in retained.iter().chain(&live[1..]).copied().chain([deferred, replacement]) {
+        for handle in held[1..].iter().chain(&live).copied().chain([replacement]) {
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
         }
     }
