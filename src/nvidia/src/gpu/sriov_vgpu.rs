@@ -413,6 +413,17 @@ mod tests {
                 (0x001f_4008, u32::MAX)
             ]
         );
+
+        for inaccessible in [u32::MAX, 0xbadf_0000, 0xbad0_0000] {
+            io.writes.clear();
+            io.values.insert(0x001f_0008, 0);
+            io.values.insert(0x001f_4008, inaccessible);
+            assert_eq!(
+                config.program(&mut io, 1, 0, config.segment_bytes()),
+                Err(status::INVALID_STATE)
+            );
+            assert_eq!(io.writes, [(0x001f_0008, 1)]);
+        }
     }
 
     #[test]
