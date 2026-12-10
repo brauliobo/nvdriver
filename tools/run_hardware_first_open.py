@@ -187,7 +187,7 @@ try:
     report["steps"].append(step)
     if step["exit_code"] != 0:
         raise RuntimeError("release failed")
-    step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
+    step = run("sh", str(ROOT / "tools/load_nvdriver_module.sh"), str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
                *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
                *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),

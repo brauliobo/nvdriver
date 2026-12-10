@@ -102,6 +102,9 @@ if [ "$UNLOAD" = "1" ]; then
       sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
     fi
   done
+  if [ -d /sys/module/nvidia_rs_dma_retention ] && [ ! -d /sys/module/nvidia_rs ]; then
+    sudo rmmod nvidia_rs_dma_retention || echo "WARN: nvidia_rs_dma_retention remains loaded for pending DMA cleanup." >&2
+  fi
 fi
 
 echo "== remove modules =="

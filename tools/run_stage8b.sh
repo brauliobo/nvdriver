@@ -62,7 +62,7 @@ cleanup_nvidia_rs() {
     teardown_nvidia_rs || true
 }
 trap cleanup_nvidia_rs EXIT
-sudo insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
+sudo sh tools/load_nvdriver_module.sh kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
 INSMOD_DONE=1
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
     echo nvidia_rs | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null

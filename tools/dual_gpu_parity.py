@@ -210,7 +210,7 @@ def main() -> int:
     rust_ms = 0.0
     cleanup_errors: list[str] = []
     try:
-        sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={RUST_BDF} runtime_engines=1")
+        sh(f"sudo sh {ROOT}/tools/load_nvdriver_module.sh {ROOT}/kernel-open/nvidia_rs.ko pci_target={RUST_BDF} runtime_engines=1")
         insmod_done = True
         if not Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver").exists():
             sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{RUST_BDF}/driver_override >/dev/null")

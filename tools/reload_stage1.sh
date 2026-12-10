@@ -161,6 +161,7 @@ module_matches_mok() {
 # required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
 for pair in \
+    "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko:${MOD_DIR}/nvidia_rs_dma_retention.ko" \
     "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
     "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko:${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
     repo_ko="${pair%%:*}"
@@ -182,16 +183,19 @@ if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     bash "${REPO_ROOT}/tools/sign_modules.sh" "${SIGN_TARGETS[@]}"
 fi
-if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs.ko"
-fi
+for module in nvidia_rs nvidia_rs_dma_retention; do
+    if [ -f "${REPO_ROOT}/kernel-open/${module}.ko" ]; then
+        install -d -m 0755 "${MOD_DIR}"
+        install -m 0644 "${REPO_ROOT}/kernel-open/${module}.ko" "${MOD_DIR}/${module}.ko"
+    fi
+done
 if [ -f "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" ]; then
     install -d -m 0755 "${MOD_DIR}"
     install -m 0644 "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
         "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
 fi
-for inst_ko in "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
+for module in nvidia_rs_dma_retention nvidia_rs nvidia_rs_modeset_bridge; do
+    inst_ko="${MOD_DIR}/${module}.ko"
     if ! module_matches_mok "${inst_ko}"; then
         echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${inst_ko}" >&2
         exit 1
@@ -296,7 +300,7 @@ MASK
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-insmod "${MOD_DIR}/nvidia_rs.ko" \
+sh "${REPO_ROOT}/tools/load_nvdriver_module.sh" "${MOD_DIR}/nvidia_rs.ko" \
     compat_chardev_major=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \

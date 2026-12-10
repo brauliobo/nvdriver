@@ -107,18 +107,14 @@ static int dev_infos,dev_warns;
 #define dev_warn(d,...) ((void)(d),++dev_warns)
 static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
-struct nv_rs_dma_context {
-    struct nv_rs_dma_context *next;
-    void *backing;
-};
-static inline unsigned int nv_rs_dma_context_reap_abandoned(struct nv_rs_dma_context *ctx)
+typedef u64 dma_addr_t;
+#define mutex_destroy(m) ((void)(m))
+static unsigned int fixture_pci_claim_refs;
+enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
+static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
 {
-    if (!ctx)
-        return 0;
-    assert(!ctx->next && ctx->backing);
-    kfree(ctx->backing);
-    kfree(ctx);
-    return 1;
+    (void)dev; (void)len; (void)address;
+    kfree(cpu);
 }
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}

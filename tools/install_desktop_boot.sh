@@ -17,6 +17,7 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 desktop_modules=(
+    "${KERNEL_OPEN}/nvidia_rs_dma_retention.ko"
     "${KERNEL_OPEN}/nvidia_rs.ko"
     "${KERNEL_OPEN}/nvidia_rs_modeset.ko"
     "${KERNEL_OPEN}/nvidia_rs_drm.ko"
@@ -30,7 +31,7 @@ for module in "${desktop_modules[@]}"; do
     fi
 done
 
-echo "=== 1. MOK-signing all 5 nvidia_rs modules ==="
+echo "=== 1. MOK-signing nvidia_rs modules ==="
 bash "${REPO_ROOT}/tools/sign_modules.sh" "${desktop_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock kernel/nvidia-580-open untouched) ==="
@@ -115,6 +116,9 @@ modprobe drm_ttm_helper || true
 modprobe video || true
 
 if [ ! -d /sys/module/nvidia_rs ]; then
+    if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
+        insmod "\${MOD_DIR}/nvidia_rs_dma_retention.ko"
+    fi
     insmod "\${MOD_DIR}/nvidia_rs.ko" \\
         compat_chardev_major=1 \\
         pci_target="\${PCI_BDF}" \\

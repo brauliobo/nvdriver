@@ -169,7 +169,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     rmmod_wait nvidia_rs || exit 1
 fi
 
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo sh tools/load_nvdriver_module.sh "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }

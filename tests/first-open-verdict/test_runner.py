@@ -65,7 +65,7 @@ class FirstOpenVerdict(unittest.TestCase):
                         output += 'nvidia_rs inventory 000a00 140000a1\n'
                 elif state['logs'] > 1 and inventory:
                     output = 'nvidia_rs inventory 000a00 140000a1\n'
-            elif command[0] == 'insmod':
+            elif command[0] == 'sh' and Path(command[1]).name == 'load_nvdriver_module.sh':
                 state['loaded'] = True
             elif command == ['rmmod', 'nvidia_rs']:
                 state['loaded'] = False

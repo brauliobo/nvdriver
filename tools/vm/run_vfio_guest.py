@@ -657,7 +657,7 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if sh /repo/tools/load_nvdriver_module.sh /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"

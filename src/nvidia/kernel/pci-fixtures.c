@@ -46,51 +46,62 @@ static void retain_gsp_dma_through_failed_removal(bool disconnect, bool exiting)
 {
     struct nv_rs_dma_context *ctx;
     struct nv_rs_pci *replacement;
-    struct pci_dev p = initial();
+    struct pci_dev p = initial(), other = initial();
     struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
     unsigned int master_clears;
 
     ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
     CHECK(ctx);
-    ctx->backing = kzalloc(32, GFP_KERNEL);
-    CHECK(ctx->backing);
+    ctx->device = &p.dev;
+    ctx->pci_abandoned = true;
+    ctx->slots[0].cpu = kzalloc(32, GFP_KERNEL);
+    CHECK(ctx->slots[0].cpu);
     p.pcie = true;
     CHECK(!nv_rs_pci_open(&p, &owner.pci));
     CHECK(!nv_rs_pci_dma_acquire(owner.pci, 32));
     CHECK(!nv_rs_pci_quiesce_retained_dma(owner.pci));
-    nv_rs_pci_abandon_dma_context(owner.pci, ctx, &ctx->next);
-    CHECK(!ctx->next && !fixture_pci_module_refs);
-    fixture_pci_module_going = exiting;
+    nv_rs_pci_abandon_dma_context(owner.pci, ctx, &ctx->next_abandoned);
+    CHECK(!ctx->next_abandoned && !fixture_pci_module_refs);
 
+    fixture_pci_module_going = exiting;
     p.pending_timeout = true;
     p.dev.locked = true;
+    master_clears = p.master_clears;
     nv_rs_gpu_owner_remove(&owner);
-    CHECK(owner.base_released && owner.pci->refs.count == 1);
-    CHECK(owner.pci->abandoned_dma == ctx && p.region && allocations == 3 && !fixture_pci_module_refs);
+    CHECK(p.master_clears == master_clears + 1);
+    CHECK(owner.base_released && !retained_pci && !fixture_pci_module_refs);
+    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
     p.driver = NULL;
-    CHECK(nv_rs_pci_recover_retained(&p, false) == -ETIMEDOUT);
-    CHECK(owner.pci->abandoned_dma == ctx && p.region && allocations == 3 && !fixture_pci_module_refs);
+    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
+    CHECK(p.master_clears == master_clears + 2);
+    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
 
     p.driver = &own;
     master_clears = p.master_clears;
     fixture_pci_module_going = true;
     CHECK(nv_rs_pci_open(&p, &replacement) == -ENODEV && !replacement);
-    fixture_pci_module_going = exiting;
     CHECK(p.master_clears == master_clears);
+    CHECK(!nvdriver_pci_recover_claim(&other) && p.master_clears == master_clears);
     if (disconnect) {
         p.driver = NULL;
-        CHECK(!nv_rs_pci_recover_retained(&p, true));
-        CHECK(owner.pci->abandoned_dma == ctx && p.region);
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        CHECK(p.region && p.mappings && allocations == 3);
         p.disconnected = true;
-        CHECK(nv_rs_pci_recover_retained(&p, true) == -EAGAIN);
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
         CHECK(p.master_clears == master_clears);
     } else {
+        fixture_pci_module_going = false;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
         p.pending_timeout = false;
-        CHECK(nv_rs_pci_open(&p, &replacement) == -EAGAIN && !replacement);
+        CHECK(!nv_rs_pci_open(&p, &replacement));
+        CHECK(!retained_claims && !fixture_pci_claim_refs && allocations == 2);
+        nv_rs_pci_mark_removed(replacement);
+        nv_rs_pci_put(replacement);
     }
     clean(&p);
     fixture_pci_module_going = false;
-    CHECK(!p.master && fixture_pci_module_refs == 0);
+    CHECK(!p.master && !fixture_pci_module_refs && !fixture_pci_claim_refs);
 }
 
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
@@ -140,7 +151,7 @@ int main(void){
  nv_rs_pci_timer_irq_unlock(second_lease,second_flags);
  CHECK(!second_lease->timer_irq.held);
  nv_rs_pci_put(second_lease);
- CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==1);
+ CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==2);
  u64 mapped=1,physical=2,extent=3;
  CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
@@ -382,6 +393,7 @@ int main(void){
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  retain_gsp_dma_through_failed_removal(true, true);
+ retain_gsp_dma_through_failed_removal(false, true);
  retain_gsp_dma_through_failed_removal(false, false);
  retain_gsp_dma_through_failed_removal(true, false);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;

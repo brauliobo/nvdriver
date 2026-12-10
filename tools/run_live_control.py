@@ -46,7 +46,7 @@ def main():
         'pci_before': before,
     }
     try:
-        r = subprocess.run(['insmod', str(module), 'pci_target='], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(['sh', str(R / 'tools/load_nvdriver_module.sh'), str(module), 'pci_target='], capture_output=True, text=True, timeout=30)
         runs.append({'command': 'insmod', 'exit_code': r.returncode, 'stderr': r.stderr})
         r.check_returncode()
         loaded = True

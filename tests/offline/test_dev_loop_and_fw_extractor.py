@@ -45,7 +45,7 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def exercise_reload(self, settle_status=0):
+    def exercise_reload(self, settle_status=0, retention_loaded=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -59,6 +59,11 @@ class TestDevLoopScripts(unittest.TestCase):
             params.mkdir(parents=True)
             (params / "uvm_sysfs_compat").write_text("Y\n")
             (root / "driver.ko").touch()
+            (root / "nvidia_rs_dma_retention.ko").touch()
+            if retention_loaded:
+                (root / "sys/module/nvidia_rs_dma_retention").mkdir()
+            loader = (REPO / "tools/load_nvdriver_module.sh").read_text()
+            (tools / "load_nvdriver_module.sh").write_text(loader.replace("/sys/", f"{root}/sys/"))
             (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
@@ -68,9 +73,11 @@ class TestDevLoopScripts(unittest.TestCase):
             commands = {
                 "sudo": 'case "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
+                'sh) exec "$@" ;;\n'
                 'insmod|bash) printf "%s\\n" "$*" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
+                "insmod": 'printf "insmod %s\\n" "$*"\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": "exit 1\n",
                 "ls": "exit 0\n",
@@ -88,13 +95,16 @@ class TestDevLoopScripts(unittest.TestCase):
             return proc
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
-        proc = self.exercise_reload()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
-        self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
-                         ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
-        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
-        self.assertIn("health:post", proc.stdout)
+        for retention_loaded in (False, True):
+            with self.subTest(retention_loaded=retention_loaded):
+                proc = self.exercise_reload(retention_loaded=retention_loaded)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                loads = [line for line in proc.stdout.splitlines() if line.startswith("insmod ")]
+                self.assertEqual(loads[:-1], [] if retention_loaded else ["insmod ./nvidia_rs_dma_retention.ko"])
+                self.assertEqual([arg for arg in loads[-1].split() if arg.startswith("uvm_sysfs_compat=")],
+                                 ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                self.assertIn("health:post", proc.stdout)
 
     def test_dev_reload_reports_settle_failure_after_alias_restore(self):
         for status in (1, 124):

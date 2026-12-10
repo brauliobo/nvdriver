@@ -14,7 +14,7 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-#define NV_RS_DMA_SLOTS 64
+#include "dma_context_storage.h"
 #define NV_RS_DMA_MAX_MASK_BITS 64
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
@@ -26,22 +26,6 @@
  * host fragmentation, which can still fail a request with -ENOMEM.
  */
 #define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
-struct nv_rs_dma_slot {
-    u64 token, bytes, alignment;
-    size_t allocated;
-    void *cpu;
-    dma_addr_t dma;
-    bool mapped;
-};
-struct nv_rs_dma_context {
-    struct device *device;
-    struct nv_rs_pci *pci;
-    bool pci_abandoned;
-    struct nv_rs_dma_context *next_abandoned;
-    struct mutex lock;
-    u64 mask;
-    struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
-};
 static atomic64_t nv_rs_dma_next_token = ATOMIC64_INIT(1);
 static u64 allocate_token(void)
 {
@@ -148,19 +132,6 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     context_destroy(ctx);
     return 0;
 }
-static unsigned int release_context_allocations(struct nv_rs_dma_context *ctx)
-{
-    unsigned int i, count = 0;
-
-    for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
-        struct nv_rs_dma_slot *s = &ctx->slots[i];
-        if (!s->cpu) continue;
-        dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
-        memset(s, 0, sizeof(*s));
-        ++count;
-    }
-    return count;
-}
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
 {
     unsigned int count;
@@ -171,24 +142,11 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
         mutex_unlock(&ctx->lock);
         return -ENODEV;
     }
-    count = release_context_allocations(ctx);
+    count = nv_rs_dma_release_context_allocations(ctx);
     mutex_unlock(&ctx->lock);
     if (freed) *freed = count;
     context_destroy(ctx);
     return 0;
-}
-unsigned int nv_rs_dma_context_reap_abandoned(struct nv_rs_dma_context *ctx)
-{
-    unsigned int freed = 0;
-
-    while (ctx) {
-        struct nv_rs_dma_context *next = ctx->next_abandoned;
-
-        freed += release_context_allocations(ctx);
-        context_destroy(ctx);
-        ctx = next;
-    }
-    return freed;
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 {
@@ -226,12 +184,10 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
         mutex_unlock(&ctx->lock);
         return 0;
     }
-    /* Verify PCIe DMA quiescence (bus master cleared + pending transactions
-     * drained) before releasing the PCI lease. If quiescence cannot be
-     * verified, fail closed and keep the PCI lease so BAR0 cannot pass to a
-     * new owner while the device may still be mastering DMA. */
+    /* An active lease still needs a verified drain. A removed lease can hand
+     * off the context while keeping both the BAR claim and backing reserved. */
     quiesce_err = nv_rs_pci_quiesce_retained_dma(pci);
-    if (quiesce_err) {
+    if (quiesce_err && !nv_rs_pci_is_removed(pci)) {
         mutex_unlock(&ctx->lock);
         dev_warn_ratelimited(ctx->device,
                  "nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n",
@@ -242,7 +198,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     ctx->pci_abandoned = true;
     mutex_unlock(&ctx->lock);
     dev_warn(ctx->device,
-             "nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n",
+             "nvidia_rs: quarantined DMA context retaining %u allocations; backing held until removal and drain\n",
              live);
     nv_rs_pci_abandon_dma_context(pci, ctx, &ctx->next_abandoned);
     nv_rs_pci_put(pci);

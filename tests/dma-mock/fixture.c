@@ -99,12 +99,12 @@ static void abandon_pci_on_quarantine(void)
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
  CHECK(mock_live_allocations==before+1);
- device.removed=true;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&mock_live_allocations==before+1);
- mock_quiesce_error=0;
+ device.removed=true;
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  device.removed=false;
+ mock_quiesce_error=0;
  CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
  CHECK(mock_live_allocations==before+1);
  /* Idempotent second call must not underflow refs; abandonment is terminal for all DMA operations. */

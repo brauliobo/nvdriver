@@ -86,7 +86,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 (fake_root / "target" / "compat32-rust-driver").write_bytes(b"fake-bin")
 
                 def fake_run(cmd, **_kwargs):
-                    if cmd[0] == "insmod":
+                    if cmd[0] == "sh" and Path(cmd[1]).name == "load_nvdriver_module.sh":
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[0] == "rmmod":
                         raise rmmod_exc

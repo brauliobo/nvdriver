@@ -314,7 +314,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ## `580.178.04` Subsystem Parity & Kernel Modules
 
-`nvdriver` ships 4 standalone Linux kernel modules (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`), covering 100% of Linux UVM ioctls (`73/73`), `2,107/2,107` RM controls dispatched (plus R620 userspace RM/channel translation `#514`/`#519`), native VRAM `dma-buf` export by RM handle and CUDA address (`#148`), and 1,717+ passing Rust unit/oracle tests:
+`nvdriver` ships five Linux kernel modules (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_dma_retention.ko` for PCI DMA cleanup across driver unload, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`), covering 100% of Linux UVM ioctls (`73/73`), `2,107/2,107` RM controls dispatched (plus R620 userspace RM/channel translation `#514`/`#519`), native VRAM `dma-buf` export by RM handle and CUDA address (`#148`), and 1,717+ passing Rust unit/oracle tests:
 
 | Domain | Ported Subsystems (`src/nvidia/src/` & `kernel-open/`) |
 | :--- | :--- |

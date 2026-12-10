@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from emulated_qemu import qemu_command
 from run_vfio_guest import stage_busybox  # noqa: E402
 
-PROJECT_MODULES = ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
+PROJECT_MODULES = ("nvidia_rs_dma_retention.ko", "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
 PROJECT_MODULE_NAMES = {Path(m).stem.replace("-", "_") for m in PROJECT_MODULES}
 
 
@@ -180,7 +180,7 @@ def main() -> int:
             check=True,
         )
 
-    for ko in ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"):
+    for ko in PROJECT_MODULES:
         if not (ROOT / "kernel-open" / ko).exists():
             print(f"ERROR: missing kernel-open/{ko}; run 'make modules' first", file=sys.stderr)
             return 2
@@ -219,6 +219,7 @@ shutdown_guest() {{
 }}
 echo NV_RS_DESKTOP_VM_START
 {dep_lines}
+insmod /mods/nvidia_rs_dma_retention.ko || {{ echo NV_RS_MOD_FAIL nvidia_rs_dma_retention; shutdown_guest; }}
 insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; shutdown_guest; }}
 insmod /mods/nvidia_rs_modeset.ko virtual_display=1 virtual_heads={virtual_heads} || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; shutdown_guest; }}
 insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; shutdown_guest; }}
@@ -232,7 +233,7 @@ else
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_FAIL exit=$smoke_rc
 fi
-if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs; then
+if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs && rmmod nvidia_rs_dma_retention; then
     echo NV_RS_DESKTOP_CLEAN_UNLOAD
 else
     echo NV_RS_DESKTOP_UNLOAD_FAIL
