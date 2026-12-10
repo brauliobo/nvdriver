@@ -292,7 +292,8 @@ impl VfSession {
         let ch = self.channels.iter().find(|ch| {
             ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid && ch.runlist == runlist
         })?;
-        (ch.phase == VfChannelPhase::Allocated).then_some(*ch)
+        let client = self.client(gfid, ch.client)?;
+        (ch.phase == VfChannelPhase::Allocated && !self.clients[client].root_free_unconfirmed).then_some(*ch)
     }
 }
 
@@ -1827,6 +1828,7 @@ pub(crate) fn populate_vgpu_static_blobs(
     }
     let _lock = NodeLockGuard::acquire();
     let Some(gpu) = pf(gpu_id) else { return false };
+    let Ok(geometry) = VmmuGeometry::read(&mut bar0(gpu.pci), ArchFamily::Ampere) else { return false };
     let info = &gpu.mem.info;
     let (client, dev, subdev, uuid) = (info.client, info.device, info.subdevice, info.uuid);
     if client == 0 || dev == 0 || subdev == 0 {
@@ -2033,7 +2035,7 @@ pub(crate) fn populate_vgpu_static_blobs(
 
     // VGPU_STATIC_PROPERTIES_v29_03 (off=0x1dc0, size=0x20)
     wr32(sd, 0x1dc0 + 0x08, 64); // channelCount
-    wr64(sd, 0x1dd0, vmmu_geometry(gpu).segment_bytes());
+    wr64(sd, 0x1dd0, geometry.segment_bytes());
     wr32(sd, 0x1dc0 + 0x18, 2); // firstAsyncCEIdx
 
     // VGPU_GET_LATENCY_BUFFER_SIZE_v27_02 (off=0xab40, 84 * 12 bytes = 1008)
@@ -2204,6 +2206,7 @@ mod tests {
     fn retiring_slot_keeps_reservation_and_refuses_doorbells() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         vf.slots[1] = ready_slot();
+        vf.clients[0] = VfClient { gfid: 1, handle: 1, ..vf.clients[0] };
         let ch = &mut vf.channels[0];
         ch.client = 1;
         ch.gfid = 1;
@@ -2285,6 +2288,7 @@ mod tests {
         ] {
             let mut vf: VfSession = unsafe { core::mem::zeroed() };
             vf.slots[1] = ready_slot();
+            vf.clients[0] = VfClient { gfid: 1, handle: 1, ..vf.clients[0] };
             let method  = sys.alloc(0x1000).unwrap();
             let ch      = VfChannel {
                 client: 1,
@@ -2317,6 +2321,7 @@ mod tests {
     fn pending_channel_does_not_resolve_to_another_runlist() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         vf.slots[1] = ready_slot();
+        vf.clients[0] = VfClient { gfid: 1, handle: 1, ..vf.clients[0] };
         let ch = &mut vf.channels[0];
         ch.client = 1;
         ch.gfid = 1;
@@ -2327,6 +2332,8 @@ mod tests {
         };
         assert!(vf.channel_for_token(1, 0).is_some());
         assert!(vf.channel_for_token(1, 1 << 16).is_none());
+        vf.clients[0].root_free_unconfirmed = true;
+        assert!(vf.channel_for_token(1, 0).is_none());
     }
 
     #[test]
