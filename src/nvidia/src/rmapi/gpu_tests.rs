@@ -11861,6 +11861,7 @@ pub(in crate::rmapi) mod pr10_tests {
         self, Backing, MappingContext, NoOs, OsMemory, OsToken, VideoRegion,
     };
     use alloc::vec;
+    use std::collections::BTreeMap;
 
     mod mem_mapper_tests {
         include!("mem_mapper_tests.rs");
@@ -11886,7 +11887,10 @@ pub(in crate::rmapi) mod pr10_tests {
         user_unmaps: Vec<(OsToken, u64)>,
         pub(in crate::rmapi) signaled_events: Vec<u64>,
         pub(in crate::rmapi) posted_event_files: Vec<u64>,
-        pub(in crate::rmapi) posted_semsurf_errors: Vec<(u64, u32, nv_rs_abi::NvStatus)>,
+        next_semsurf_reservation: u64,
+        pub(in crate::rmapi) semsurf_event_reservations: BTreeMap<u64, u64>,
+        pub(in crate::rmapi) posted_semsurf_errors: Vec<(u64, u64, u32, nv_rs_abi::NvStatus)>,
+        pub(in crate::rmapi) refuse_semsurf_reservation: bool,
         pub(in crate::rmapi) fail_retain_shared: bool,
         fail_user_map: bool,
         fail_match_offset: bool,
@@ -12285,8 +12289,33 @@ pub(in crate::rmapi) mod pr10_tests {
         fn post_os_event_file(&mut self, file: u64) {
             self.posted_event_files.push(file);
         }
-        fn post_semsurf_error(&mut self, _: u64, file: u64, handle: u32, error: nv_rs_abi::NvStatus) {
-            self.posted_semsurf_errors.push((file, handle, error));
+        fn reserve_semsurf_event(&mut self, file: u64) -> Result<u64, nv_rs_abi::NvStatus> {
+            if self.refuse_semsurf_reservation {
+                return Err(status::NO_MEMORY);
+            }
+            self.next_semsurf_reservation += 1;
+            let reservation = self.next_semsurf_reservation;
+            self.semsurf_event_reservations.insert(reservation, file);
+            Ok(reservation)
+        }
+        fn release_semsurf_event(&mut self, reservation: u64) {
+            assert!(self
+                .semsurf_event_reservations
+                .remove(&reservation)
+                .is_some());
+        }
+        fn post_semsurf_error(
+            &mut self,
+            reservation: u64,
+            handle: u32,
+            error: nv_rs_abi::NvStatus,
+        ) {
+            let file = self
+                .semsurf_event_reservations
+                .remove(&reservation)
+                .unwrap();
+            self.posted_semsurf_errors
+                .push((reservation, file, handle, error));
         }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
             self.ctl_fds

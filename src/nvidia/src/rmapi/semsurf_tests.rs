@@ -5001,6 +5001,26 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     reg[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg[16..24].copy_from_slice(&20u64.to_le_bytes());
     reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
+    os.refuse_semsurf_reservation = true;
+    assert_eq!(
+        ctrl_with_flags(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            0xdaa0,
+            0x00da_0003,
+            0,
+            &mut reg
+        ),
+        status::NO_MEMORY.0
+    );
+    assert!(!node.classes.has_semsurf_waiters());
+    assert!(os.semsurf_event_reservations.is_empty());
+    assert_eq!(os.atomic_unpins, [tok_64]);
+    os.refuse_semsurf_reservation = false;
+
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -5016,6 +5036,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         0
     );
     assert!(node.classes.has_semsurf_waiters());
+    assert_eq!(os.semsurf_event_reservations, [(1, who.owner)].into());
     os.atomic_unpins.clear();
     os.signaled_events.clear();
     os.posted_event_files.clear();
@@ -5050,6 +5071,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     assert_eq!(os.signaled_events, [event_fd]);
     assert_eq!(os.posted_event_files, [who.owner]);
     assert!(os.posted_semsurf_errors.is_empty());
+    assert!(os.semsurf_event_reservations.is_empty());
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
     assert!(!node.classes.has_semsurf_waiters());
@@ -5177,7 +5199,11 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     assert!(os.posted_event_files.is_empty());
     assert_eq!(
         os.posted_semsurf_errors,
-        [(who.owner, event_handle, status::INVALID_STATE)]
+        [(3, who.owner, event_handle, status::INVALID_STATE)]
+    );
+    assert_eq!(
+        os.semsurf_event_reservations,
+        [(2, who.owner), (4, who.owner)].into()
     );
     assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
     assert_eq!(
@@ -5224,10 +5250,11 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     assert_eq!(
         os.posted_semsurf_errors,
         [
-            (who.owner, event_handle, status::INVALID_STATE),
-            (who.owner, event_handle, status::INSUFFICIENT_RESOURCES),
+            (2, who.owner, event_handle, status::INVALID_STATE),
+            (4, who.owner, event_handle, status::INSUFFICIENT_RESOURCES),
         ]
     );
+    assert!(os.semsurf_event_reservations.is_empty());
     assert!(os.signaled_events.is_empty());
     assert!(os.posted_event_files.is_empty());
     assert!(!node.classes.has_semsurf_waiters());
@@ -5275,8 +5302,9 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     assert!(os.posted_event_files.is_empty());
     assert_eq!(
         os.posted_semsurf_errors,
-        [(who.owner, event_handle, status::INSUFFICIENT_RESOURCES)]
+        [(5, who.owner, event_handle, status::INSUFFICIENT_RESOURCES)]
     );
+    assert!(os.semsurf_event_reservations.is_empty());
     assert_eq!(
         os.read_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF),
         20

@@ -6248,7 +6248,7 @@ impl SemSurfWaiter {
                 os.post_os_event_file(event.file);
             }
         } else if event.file != 0 {
-            os.post_semsurf_error(self.event_reservation, event.file, event.fd, completion_status);
+            os.post_semsurf_error(self.event_reservation, event.fd, completion_status);
         }
         event.file
     }
@@ -6709,9 +6709,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
         if waiter.os_record != 0
-            && self.events.record_by_serial(waiter.client, waiter.os_record).is_some_and(|event| event.file != 0)
+            && let Some(event) = self
+                .events
+                .record_by_serial(waiter.client, waiter.os_record)
+            && event.file != 0
         {
-            waiter.event_reservation = os.reserve_semsurf_event()?;
+            waiter.event_reservation = os.reserve_semsurf_event(event.file)?;
         }
         self.semsurf_waiters.insert(waiter).ok_or_else(|| {
             waiter.release_event_reservation(os);
