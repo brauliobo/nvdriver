@@ -808,12 +808,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     let (st, count) = {
         let _guard = unsafe { LockGuard::acquire() };
         let iface = unsafe { iface_mut() };
+        if iface.take_completed_retiring_session(session) {
+            return NvStatus::OK.0;
+        }
         if let Err(st) = iface.begin_channel_scope_destroy(scope) {
-            return if iface.take_completed_retiring_session(session) { NvStatus::OK.0 } else { st.0 };
+            return st.0;
         }
         let st = retire_channel_scope(iface, scope);
         if iface.parent_ready_to_destroy(parent) {
-            (st, finish_retiring_parent(iface, parent, &mut ab_bufs))
+            let count = finish_retiring_parent(iface, parent, &mut ab_bufs);
+            if st == NvStatus::OK {
+                iface.take_completed_retiring_session(session);
+            }
+            (st, count)
         } else {
             (if st == NvStatus::OK { status::BUSY_RETRY } else { st }, 0)
         }
@@ -1246,11 +1253,7 @@ fn finish_retiring_parents() {
             let Some(parent) = iface.next_parent_ready_to_destroy() else {
                 return;
             };
-            let count = finish_retiring_parent(iface, parent, &mut ab_bufs);
-            if let UvmDestroyParent::Session(session) = parent {
-                iface.record_completed_retiring_session(session);
-            }
-            count
+            finish_retiring_parent(iface, parent, &mut ab_bufs)
         };
         free_retired_access_bits_bufs(&ab_bufs[..count]);
     }
@@ -1276,7 +1279,7 @@ fn finish_retiring_parent(
                 unsafe { teardown_p2p_devices(iface, dev1, dev2) };
             }
             let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);
-            iface.session_destroy(session);
+            iface.complete_retiring_session(session);
             count
         }
     }
@@ -1374,7 +1377,7 @@ unsafe fn set_duplicated_page_directory(
         }
         let previous = rmapi_node::vaspace_page_directory(client, handle);
         let update = rmapi_node::set_vaspace_page_directory_staged(
-            client, handle, Some(root.phys), num_entries, !root.vidmem,
+            client, handle, Some(root.phys), num_entries, !root.vidmem, false,
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {

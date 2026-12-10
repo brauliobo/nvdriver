@@ -16619,6 +16619,11 @@ mod tests {
         assert_eq!(dma, test_system_root_dma(phys));
         let previous = PageDir { address: dma, entries: 4, sysmem: true };
         assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(previous));
+        assert_eq!(
+            unsafe { crate::rmapi_node::set_vaspace_page_directory(client, vas, None, true) },
+            status::BUSY_RETRY,
+        );
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, vas) }, Some(previous));
         let mut failed_dma = 0;
         mock.with(|m| m.mmu_ctrl_post_trigger_val = Some(0x0001_0000));
         assert_eq!(
@@ -17370,11 +17375,12 @@ mod tests {
         );
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
-        let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
         assert_eq!(
             unsafe { test_iface_registry() }.session_create().err(),
             Some(status::INSUFFICIENT_RESOURCES)
         );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
+        let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(held[0]) },
             status::INVALID_OBJECT_HANDLE.0

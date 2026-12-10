@@ -108,6 +108,7 @@ fn free_children(children: *mut u32) {
 struct SysmemPageTree {
     active: bool,
     v3: bool,
+    gsp_backed: bool,
     globals_mapped: bool,
     hold: TreeHold,
     token: u64,
@@ -127,6 +128,7 @@ impl SysmemPageTree {
         Self {
             active: false,
             v3: false,
+            gsp_backed: false,
             globals_mapped: false,
             hold: TreeHold::Normal,
             token: 0,
@@ -187,6 +189,7 @@ impl SysmemPageTree {
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
+            self.gsp_backed = crate::ga10x::is_ga10x(gpu_id);
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
             self.root_phys = self.pages.as_slice()[root].phys;
@@ -265,6 +268,7 @@ impl SysmemPageTree {
         }
         self.token = 0;
         self.rm_space_id = 0;
+        self.gsp_backed = false;
         self.gpu_id = 0;
         self.root_phys = 0;
         self.active = false;
@@ -364,6 +368,8 @@ impl SysmemPageTree {
                     return Err(result);
                 }
                 self.hold = TreeHold::PendingRootRetirement;
+            } else if self.gsp_backed {
+                return Err(status::BUSY_RETRY);
             }
         }
         if matches!(self.hold, TreeHold::PendingUnset | TreeHold::PendingRootRetirement) {
@@ -791,7 +797,7 @@ fn rm_system_root_in_use(id: u64, gpu: u32, root: u64) -> bool {
 }
 
 fn retry_tree_removal(tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable) -> Result<(), NvStatus> {
-    let gpu_id = tree.gpu_id;
+    let gsp_backed = tree.gsp_backed;
     tree.retry_failed_removal(
         pools,
         |token| {
@@ -800,11 +806,11 @@ fn retry_tree_removal(tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable)
             unsafe {
                 let id = rmapi_node::uvm_rm_space_id(client, handle);
                 let root = rmapi_node::vaspace_page_directory(client, handle);
-                (root.is_some() || (id != 0 && crate::ga10x::is_ga10x(gpu_id))).then_some((id, root))
+                (root.is_some() || (id != 0 && gsp_backed)).then_some((id, root))
             }
         },
         |token| unsafe {
-            rmapi_node::set_vaspace_page_directory((token >> 32) as u32, token as u32, None)
+            rmapi_node::set_vaspace_page_directory((token >> 32) as u32, token as u32, None, gsp_backed)
         },
         rm_system_root_in_use,
         invalidate_semaphore_tlb,
@@ -1000,14 +1006,16 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
+        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys), false) })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
+        let tree = find_tree_mut(gpu_va_space);
+        let gsp_backed = tree.as_ref().is_some_and(|tree| tree.gsp_backed);
+        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
+        if let Some(tree) = tree {
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
             tree.finish_va_space_removal(st, pools, rm_system_root_in_use, invalidate_semaphore_tlb);
             #[cfg(not(feature = "host"))]
@@ -2692,8 +2700,20 @@ mod tests {
         assert_eq!(tree.alloc_page(0), Some(0));
         tree.root_phys = tree.pages.as_slice()[0].phys;
         let root = tree.root_phys;
+        tree.gsp_backed = true;
         let current = |_| Some((9, None));
         tree.finish_va_space_removal(status::INVALID_STATE, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+
+        for unrelated in [None, Some((10, None))] {
+            assert_eq!(
+                tree.retry_failed_removal(
+                    &mut pools, |_| unrelated, |_| unreachable!(), |_, _, _| unreachable!(), |_, _| unreachable!(),
+                ),
+                Err(status::BUSY_RETRY),
+            );
+            assert_eq!(tree.hold, TreeHold::PendingUnset);
+            assert_eq!(tree.pages.len(), 1);
+        }
 
         assert_eq!(tree.retry_failed_removal(
             &mut pools, current, |token| {

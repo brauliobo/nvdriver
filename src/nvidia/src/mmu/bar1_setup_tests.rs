@@ -592,7 +592,9 @@ struct Recorder {
     bar2_drops: Vec<(u32, u32)>,
     next_bar2: u32,
     bind_status: u32,
+    bind_timeout: NvStatus,
     bar1_block: u32,
+    fail_bar1_enable: bool,
     bar1_block_read: Option<Result<u32, NvStatus>>,
     mmu_control: u32,
     invalidate_ack_remaining: usize,
@@ -626,7 +628,9 @@ impl Recorder {
             bar2_drops: Vec::new(),
             next_bar2: 0,
             bind_status: 0,
+            bind_timeout: NvStatus::OK,
             bar1_block: 0,
+            fail_bar1_enable: false,
             bar1_block_read: None,
             mmu_control: 0x20_8001,
             invalidate_ack_remaining: 0,
@@ -664,6 +668,9 @@ impl bar2_setup::Io for Recorder {
         self.bar0.push(format!("W {offset:x} {value:x}"));
         if offset == BAR1_BLOCK {
             self.bar1_block = value;
+            if self.fail_bar1_enable && value & BAR1_BLOCK_ENABLE != 0 {
+                return Err(INVALID_STATE);
+            }
         }
         if offset == FLUSH {
             self.flush_commands += 1;
@@ -778,7 +785,7 @@ impl Io for Recorder {
     }
     fn bind_timeout_start(&mut self) {}
     fn bind_timeout_check(&mut self) -> NvStatus {
-        NvStatus::OK
+        self.bind_timeout
     }
 }
 impl crate::gpu::registers::RegisterIo for Recorder {
@@ -2281,6 +2288,64 @@ fn checked_init_releases_an_unplaced_level_without_touching_bar2() {
         assert!(io.bar2.is_empty());
         assert_eq!(io.heap.free_ranges(), heap.free_ranges());
     }
+}
+
+#[test]
+fn checked_destroy_waits_after_a_submitted_bind_write_errors() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    io.fail_bar1_enable = true;
+    assert_eq!(space.init_checked(&mut io, &plan), Err(INVALID_STATE));
+    assert!(!space.is_bound());
+    assert_ne!(io.bar1_block & BAR1_BLOCK_ENABLE, 0);
+    let root = space.root().unwrap();
+
+    io.bind_status = BAR1_BIND_BUSY;
+    io.bind_timeout = bar2_setup::TIMEOUT;
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.bar1_block & BAR1_BLOCK_ENABLE, 0);
+    assert!(!io.released.contains(&root));
+
+    io.bind_status = 0;
+    assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+    assert!(io.released.contains(&root));
+}
+
+#[test]
+fn checked_destroy_waits_after_an_unchecked_unbind_clears_the_claim() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    let root = space.root().unwrap();
+
+    unbind(&mut io).unwrap();
+    space.unbound();
+    io.bind_status = BAR1_BIND_BUSY;
+    io.bind_timeout = bar2_setup::TIMEOUT;
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(!io.released.contains(&root));
+
+    io.bind_status = 0;
+    assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+    assert!(io.released.contains(&root));
 }
 
 #[test]

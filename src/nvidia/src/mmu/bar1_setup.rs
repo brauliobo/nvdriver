@@ -384,6 +384,7 @@ pub struct Space {
     created: bool,
     init_confirmation: Confirmation,
     bound: bool,
+    bind_retirement_pending: bool,
     failed: bool,
     checked_teardown: bool,
     destroying: bool,
@@ -592,6 +593,7 @@ impl Space {
             created: false,
             init_confirmation: Confirmation::Unconfirmed,
             bound: false,
+            bind_retirement_pending: false,
             failed: false,
             checked_teardown: false,
             destroying: false,
@@ -1066,6 +1068,7 @@ impl Space {
         flush_read(io, plan)?;
         bus_flush(io, policy)?;
         let bind = bind_word(self.inputs.instance_block);
+        self.bind_retirement_pending = true;
         io.write32(BAR1_BLOCK, bind)?;
         io.write_combine_flush();
         self.bound = true;
@@ -2193,7 +2196,7 @@ impl Space {
             self.top_level_released = false;
             self.upper_count = index as u8 + 1;
         }
-        if policy == Invalidate::Checked && self.bound {
+        if policy == Invalidate::Checked && self.bind_retirement_pending {
             let value = read_bind_register(io, BAR1_BLOCK, policy)?;
             io.write32(BAR1_BLOCK, value & 0x4fff_ffff)?;
             if read_bind_register(io, BAR1_BLOCK, policy)? & BAR1_BLOCK_ENABLE != 0 {
@@ -2203,6 +2206,7 @@ impl Space {
                 return Err(bar2_setup::TIMEOUT);
             }
             self.unbound();
+            self.bind_retirement_pending = false;
         }
         if self.upper_count != 0 {
             let root = self.upper_level(0)?;

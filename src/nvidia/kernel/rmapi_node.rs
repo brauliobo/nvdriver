@@ -1570,8 +1570,10 @@ pub(crate) unsafe fn set_vaspace_page_directory(
     client: u32,
     handle: u32,
     root_phys: Option<u64>,
+    require_gsp_unset: bool,
 ) -> nv_rs_abi::NvStatus {
-    unsafe { set_vaspace_page_directory_full(client, handle, root_phys, 512, true) }
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, 512, true, require_gsp_unset) }
+        .status()
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1615,7 +1617,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     entries: u32,
     sysmem: bool,
 ) -> NvStatus {
-    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem) }.status()
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem, false) }.status()
 }
 
 /// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
@@ -1627,6 +1629,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
     root_phys: Option<u64>,
     entries: u32,
     sysmem: bool,
+    require_gsp_unset: bool,
 ) -> PageDirectoryUpdate {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
@@ -1635,11 +1638,17 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
         }
         let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir { address, entries, sysmem });
         if dir.is_none() {
-            if let Some(reply) = crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
-                let update = PageDirectoryUpdate::from_gsp(reply);
-                if update.status() != NvStatus::OK {
-                    return update;
+            match crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
+                Some(reply) => {
+                    let update = PageDirectoryUpdate::from_gsp(reply);
+                    if update.status() != NvStatus::OK {
+                        return update;
+                    }
                 }
+                None if require_gsp_unset => {
+                    return PageDirectoryUpdate::Confirmed(nv_rs_core::rmapi::status::BUSY_RETRY);
+                }
+                None => {}
             }
         }
         let previous = (&*ptr).classes.page_directory(client, handle);

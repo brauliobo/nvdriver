@@ -1003,11 +1003,7 @@ impl PraminBar1Io<'_> {
         let page = self.pages.get((u64::from(relative) / PAGE) as usize).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let window = u64::from(PRAMIN_WINDOW_REGISTER);
         if self.saved_window.is_none() {
-            let saved = pci_read32_checked(self.pci, window)?;
-            if saved == u32::MAX {
-                return Err(nv_rs_core::rmapi::status::INVALID_STATE);
-            }
-            *self.saved_window = Some(saved);
+            *self.saved_window = Some(read_pri32(self.pci, PRAMIN_WINDOW_REGISTER)?);
         }
         let address = page + (u64::from(relative) % PAGE);
         let start = u64::from(PRAMIN) + (address & 0xffff);
@@ -1416,6 +1412,18 @@ pub(crate) fn runtime_hold_fixture() -> (DeferredRuntimeHold, u64, u64) {
 mod runtime_hold_tests {
     use super::*;
 
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_fault_size_lock() -> i32;
+        fn fixture_fault_size_unlock();
+        fn fixture_register_accesses() -> u32;
+        fn fixture_vram_enable(scrub: bool);
+        fn fixture_vram_disable();
+        fn fixture_vram_window_value() -> u32;
+        fn fixture_vram_word(physical: u64) -> u32;
+    }
+
     #[test]
     fn bar2_slot_cleanup_failure_reports_retirement_error_and_keeps_diagnostic_eligible() {
         // Case 1: Outer cleanup succeeded, BAR2 slot cleanup failed -> Retirement(-5) + NOTE_DESTROY.
@@ -1473,14 +1481,52 @@ mod runtime_hold_tests {
     }
 
     #[test]
+    fn runtime_bar1_saves_only_a_valid_pramin_window() {
+        unsafe {
+            let pci = fixture_pci_create();
+            assert_eq!(fixture_fault_size_lock(), 0);
+            fixture_vram_enable(false);
+            let mut pages = [0; BAR2_SLOTS as usize];
+            pages[0] = 0x1_0000;
+            let mut io = PraminBar1Io {
+                pci,
+                pages: &pages,
+                pool: &mut Bar1LevelPool { pages: [0; POOL], used: [false; POOL] },
+                saved_window: &mut None,
+                default_us: 0,
+                deadline_ns: 0,
+            };
+
+            for rejected in [0xbad0_0100, u32::MAX] {
+                pci_write32_checked(pci, u64::from(PRAMIN_WINDOW_REGISTER), rejected).unwrap();
+                let before = fixture_register_accesses();
+                assert_eq!(
+                    io.write_words(BAR2_BASE_RUNTIME, core::iter::once(0x1234)),
+                    Err(nv_rs_core::rmapi::status::INVALID_STATE),
+                );
+                assert_eq!(*io.saved_window, None);
+                io.restore_window().unwrap();
+                assert_eq!(fixture_register_accesses() - before, 1);
+            }
+
+            let valid = 0xa000_0070;
+            pci_write32_checked(pci, u64::from(PRAMIN_WINDOW_REGISTER), valid).unwrap();
+            assert_eq!(io.write_words(BAR2_BASE_RUNTIME, core::iter::once(0x1234)), Ok(()));
+            assert_eq!(*io.saved_window, None);
+            assert_eq!(fixture_vram_window_value(), valid);
+            assert_eq!(fixture_vram_word(pages[0]), 0x1234);
+
+            fixture_vram_disable();
+            fixture_fault_size_unlock();
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[test]
     fn runtime_bar1_mmio_refuses_rejected_invalidate_acknowledgements() {
         use crate::gpu::{GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver};
 
         unsafe extern "C" {
-            fn fixture_pci_create() -> *mut c_void;
-            fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn fixture_fault_size_lock() -> i32;
-            fn fixture_fault_size_unlock();
             fn fixture_tlb_config(fail: bool, busy: bool);
             fn fixture_tlb_set_ack(ack: u32);
             fn fixture_tlb_disable();
