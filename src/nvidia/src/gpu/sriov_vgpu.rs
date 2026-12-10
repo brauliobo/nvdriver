@@ -52,14 +52,6 @@ impl VmmuGeometry {
         self.segment_bytes
     }
 
-    fn segment_words(self) -> u32 {
-        self.segments_per_gfid.div_ceil(32).clamp(1, 32)
-    }
-
-    pub fn framebuffer_bytes(self) -> u64 {
-        u64::from(self.segments_per_gfid.min(self.segment_words() * 32)) * self.segment_bytes
-    }
-
     pub fn read(io: &mut impl RegisterIo, family: ArchFamily, static_segment_bytes: u64) -> Self {
         let turing_registers = vmmu_uses_turing_regs(family);
         let reg = if turing_registers {
@@ -137,7 +129,7 @@ impl VmmuGeometry {
         let end = start
             .checked_add(bytes / self.segment_bytes)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let words = self.segment_words();
+        let words = self.segments_per_gfid.div_ceil(32).clamp(1, 32);
         if gfid == 0
             || gfid as usize >= MAX_VF_VMMU_GFIDS
             || start == end

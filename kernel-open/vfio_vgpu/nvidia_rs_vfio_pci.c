@@ -12,7 +12,6 @@
 #include <linux/err.h>
 #include <linux/eventfd.h>
 #include <linux/io.h>
-#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -27,6 +26,8 @@
 
 #define NV_RS_VFIO_DEFAULT_BOOT42 0x196000a1U /* AD106 A1 */
 #define NV_RS_VFIO_MAX_IRQ_VECTORS 16U
+#define NV_RS_VFIO_USERMODE_OFF 0x30000ULL
+#define NV_RS_VFIO_USERMODE_SIZE 0x10000ULL
 
 static unsigned int vgpu_boot42 = NV_RS_VFIO_DEFAULT_BOOT42;
 module_param(vgpu_boot42, uint, 0644);
@@ -37,13 +38,6 @@ static unsigned int vgpu_vram_mb;
 module_param(vgpu_vram_mb, uint, 0644);
 MODULE_PARM_DESC(vgpu_vram_mb, "Guest VRAM size in MiB (0 = auto from VF BAR1)");
 
-enum nv_rs_vgpu_profile_field {
-	VGPU_VRAM_MB,
-	VGPU_BAR1_MB,
-	VGPU_PLUGIN_HEAP_MB,
-	VGPU_PROFILE_FIELDS,
-};
-
 struct nv_rs_vfio_vdev {
 	struct vfio_pci_core_device core_vdev;
 	struct mutex lock;
@@ -53,71 +47,9 @@ struct nv_rs_vfio_vdev {
 	resource_size_t bar0_len;
 	void __iomem *bar3_io;
 	resource_size_t bar3_len;
-	struct nv_rs_vgpu *vf;
-	struct nv_rs_vgpu_profile active;
-	u64 bar1_limit;
-	unsigned int profile_mb[VGPU_PROFILE_FIELDS];
+	int vf_handle;
+	bool attached;
 };
-
-struct nv_rs_vgpu_profile_attr {
-	struct device_attribute dev_attr;
-	enum nv_rs_vgpu_profile_field field;
-};
-
-static ssize_t nv_rs_vgpu_profile_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct nv_rs_vgpu_profile_attr *setting = container_of(attr, struct nv_rs_vgpu_profile_attr, dev_attr);
-	struct nv_rs_vfio_vdev *nv_vdev = dev_get_drvdata(dev);
-	unsigned int mb;
-
-	mutex_lock(&nv_vdev->lock);
-	mb = nv_vdev->profile_mb[setting->field];
-	mutex_unlock(&nv_vdev->lock);
-	return sysfs_emit(buf, "%u\n", mb);
-}
-
-static ssize_t nv_rs_vgpu_profile_store(struct device *dev, struct device_attribute *attr,
-				       const char *buf, size_t count)
-{
-	struct nv_rs_vgpu_profile_attr *setting = container_of(attr, struct nv_rs_vgpu_profile_attr, dev_attr);
-	struct nv_rs_vfio_vdev *nv_vdev = dev_get_drvdata(dev);
-	unsigned int mb;
-	int ret;
-
-	ret = kstrtouint(buf, 10, &mb);
-	if (ret)
-		return ret;
-	if (setting->field == VGPU_BAR1_MB && mb &&
-	    (!is_power_of_2(mb) || ((u64)mb << 20) > pci_resource_len(to_pci_dev(dev), 1)))
-		return -EINVAL;
-	if (setting->field == VGPU_PLUGIN_HEAP_MB && mb && mb < 64)
-		return -EINVAL;
-
-	mutex_lock(&nv_vdev->lock);
-	if (nv_vdev->active.vram_bytes)
-		ret = -EBUSY;
-	else
-		nv_vdev->profile_mb[setting->field] = mb;
-	mutex_unlock(&nv_vdev->lock);
-	return ret ? (ssize_t)ret : (ssize_t)count;
-}
-
-#define NV_RS_PROFILE_ATTR(name, value) \
-	static struct nv_rs_vgpu_profile_attr nv_rs_profile_##name = { \
-		.dev_attr = __ATTR(name, 0644, nv_rs_vgpu_profile_show, nv_rs_vgpu_profile_store), \
-		.field = value, \
-	}
-NV_RS_PROFILE_ATTR(vgpu_vram_mb, VGPU_VRAM_MB);
-NV_RS_PROFILE_ATTR(vgpu_bar1_mb, VGPU_BAR1_MB);
-NV_RS_PROFILE_ATTR(vgpu_plugin_heap_mb, VGPU_PLUGIN_HEAP_MB);
-
-static struct attribute *nv_rs_vfio_attrs[] = {
-	&nv_rs_profile_vgpu_vram_mb.dev_attr.attr,
-	&nv_rs_profile_vgpu_bar1_mb.dev_attr.attr,
-	&nv_rs_profile_vgpu_plugin_heap_mb.dev_attr.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(nv_rs_vfio);
 
 static int nv_rs_vfio_dma_read(void *opaque, u64 gpa, void *dst, size_t len)
 {
@@ -247,6 +179,8 @@ static int nv_rs_vfio_init_dev(struct vfio_device *core_vdev)
 
 	mutex_init(&nv_vdev->lock);
 	spin_lock_init(&nv_vdev->irq_lock);
+	nv_vdev->vf_handle = -1;
+	nv_vdev->attached = false;
 	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++)
 		nv_vdev->irq_triggers[i] = NULL;
 
@@ -270,49 +204,43 @@ static void nv_rs_vfio_disable_hw_reset(struct pci_dev *pdev)
 	pdev->dev_flags |= PCI_DEV_FLAGS_NO_FLR_RESET;
 }
 
-static u64 nv_rs_vfio_bar1_size(struct pci_dev *pdev)
-{
-	return pci_resource_len(pdev, 1) ?: 256ULL << 20;
-}
-
-static int nv_rs_vfio_attach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
+static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
 {
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
 	struct pci_dev *pf = pci_physfn(pdev);
-	struct nv_rs_vgpu *vf;
+	u64 bar1_size_bytes;
+	u64 vram_bytes;
 	u32 pf_gpu_id;
+	u32 gfid;
 	int vf_id;
+	int ret;
+
+	bar1_size_bytes = (u64)pci_resource_len(pdev, 1);
+	if (!bar1_size_bytes)
+		bar1_size_bytes = 256ULL << 20;
+	vram_bytes = vgpu_vram_mb ? ((u64)vgpu_vram_mb << 20) : bar1_size_bytes;
 
 	vf_id = pci_iov_vf_id(pdev);
 	if (vf_id < 0)
 		return vf_id;
+	gfid = (u32)vf_id + 1;
 	pf_gpu_id = (((u32)pci_domain_nr(pf->bus) & 0xffffU) << 16) |
 		    ((u32)pf->bus->number << 8) | (u32)PCI_SLOT(pf->devfn);
 
-	vf = nv_rs_vgpu_attach_vf(pf_gpu_id, (u32)vf_id + 1, &nv_vdev->active,
-				   &nv_rs_vfio_host_cbs, nv_vdev);
-	if (IS_ERR(vf))
-		return PTR_ERR(vf);
-	nv_vdev->vf = vf;
-	return 0;
-}
-
-static int nv_rs_vfio_detach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
-{
-	struct nv_rs_vgpu *vf = nv_vdev->vf;
-
-	nv_vdev->vf = NULL;
-	return vf ? nv_rs_vgpu_detach_vf(vf) : 0;
-}
-
-static int nv_rs_vfio_reset_mediator(struct nv_rs_vfio_vdev *nv_vdev)
-{
-	int ret;
-
 	mutex_lock(&nv_vdev->lock);
-	ret = nv_rs_vfio_detach_mediator(nv_vdev);
-	if (!ret)
-		ret = nv_rs_vfio_attach_mediator(nv_vdev);
+	if (nv_vdev->attached && nv_vdev->vf_handle >= 0) {
+		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+		nv_vdev->vf_handle = -1;
+		nv_vdev->attached = false;
+	}
+	ret = nv_rs_vgpu_attach_vf(pf_gpu_id, gfid, vram_bytes,
+				   bar1_size_bytes, vgpu_boot42,
+				   &nv_rs_vfio_host_cbs, nv_vdev);
+	if (ret >= 0) {
+		nv_vdev->vf_handle = ret;
+		nv_vdev->attached = true;
+		ret = 0;
+	}
 	mutex_unlock(&nv_vdev->lock);
 	return ret;
 }
@@ -322,7 +250,6 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 	struct nv_rs_vfio_vdev *nv_vdev =
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
-	unsigned int vram_mb;
 	int ret;
 
 	nv_rs_vfio_disable_hw_reset(pdev);
@@ -348,20 +275,29 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 			nv_vdev->bar3_len = 0;
 	}
 
-	mutex_lock(&nv_vdev->lock);
-	vram_mb = nv_vdev->profile_mb[VGPU_VRAM_MB] ?: READ_ONCE(vgpu_vram_mb);
-	nv_vdev->bar1_limit = (u64)nv_vdev->profile_mb[VGPU_BAR1_MB] << 20;
-	nv_vdev->active = (struct nv_rs_vgpu_profile) {
-		.vram_bytes = vram_mb ? (u64)vram_mb << 20 : nv_rs_vfio_bar1_size(pdev),
-		.bar1_bytes = nv_vdev->bar1_limit ?: nv_rs_vfio_bar1_size(pdev),
-		.plugin_heap_bytes = (u64)nv_vdev->profile_mb[VGPU_PLUGIN_HEAP_MB] << 20,
-		.boot42 = READ_ONCE(vgpu_boot42),
-	};
-	ret = nv_rs_vfio_attach_mediator(nv_vdev);
-	if (ret)
-		nv_vdev->active.vram_bytes = 0;
-	mutex_unlock(&nv_vdev->lock);
-	if (ret) {
+	{
+		u16 cmd = 0;
+		u32 b1 = 0xdeadbeefU, b3 = 0xdeadbeefU, b0_0 = 0xdeadbeefU;
+		void __iomem *b1_io = NULL;
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (nv_vdev->bar0_io)
+			b0_0 = ioread32(nv_vdev->bar0_io + 0);
+		if (nv_vdev->bar3_io)
+			b3 = ioread32(nv_vdev->bar3_io + 0);
+		if (pci_resource_len(pdev, 1) >= 4096) {
+			b1_io = ioremap(pci_resource_start(pdev, 1), 4096);
+			if (b1_io) {
+				b1 = ioread32(b1_io);
+				iounmap(b1_io);
+			}
+		}
+		dev_info(&pdev->dev,
+			 "open_probe cmd=0x%04x boot0=0x%08x bar1[0]=0x%08x bar3[0]=0x%08x\n",
+			 cmd, b0_0, b1, b3);
+	}
+
+	ret = nv_rs_vfio_reattach_mediator(nv_vdev);
+	if (ret < 0) {
 		if (nv_vdev->bar3_io) {
 			iounmap(nv_vdev->bar3_io);
 			nv_vdev->bar3_io = NULL;
@@ -376,6 +312,23 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 		return ret;
 	}
 
+	if (pci_resource_len(pdev, 1) >= 4096) {
+		void __iomem *b1_io = ioremap(pci_resource_start(pdev, 1), 4096);
+		if (b1_io) {
+			u32 orig = ioread32(b1_io);
+			u32 rb = orig;
+			if (orig != 0xffffffffU && (orig & 0xfff00000U) != 0xbad00000U) {
+				iowrite32(0xa55a4321U, b1_io);
+				rb = ioread32(b1_io);
+				iowrite32(orig, b1_io);
+			}
+			dev_info(&pdev->dev,
+				 "post_vmmu_bar1 orig=0x%08x rb=0x%08x\n",
+				 orig, rb);
+			iounmap(b1_io);
+		}
+	}
+
 	vfio_pci_core_finish_enable(&nv_vdev->core_vdev);
 	return 0;
 }
@@ -384,14 +337,14 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 {
 	struct nv_rs_vfio_vdev *nv_vdev =
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
-	int ret;
 
 	mutex_lock(&nv_vdev->lock);
-	ret = nv_rs_vfio_detach_mediator(nv_vdev);
-	nv_vdev->active.vram_bytes = 0;
+	if (nv_vdev->attached && nv_vdev->vf_handle >= 0) {
+		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+		nv_vdev->vf_handle = -1;
+		nv_vdev->attached = false;
+	}
 	mutex_unlock(&nv_vdev->lock);
-	if (ret)
-		dev_err(&nv_vdev->core_vdev.pdev->dev, "could not retire vGPU resources: %d\n", ret);
 
 	if (nv_vdev->bar3_io) {
 		iounmap(nv_vdev->bar3_io);
@@ -412,8 +365,6 @@ static int nv_rs_vfio_get_region_info_caps(struct vfio_device *core_vdev,
 					   struct vfio_region_info *info,
 					   struct vfio_info_cap *caps)
 {
-	struct nv_rs_vfio_vdev *nv_vdev =
-		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 	int ret;
 
 	ret = vfio_pci_ioctl_get_region_info(core_vdev, info, caps);
@@ -434,16 +385,6 @@ static int nv_rs_vfio_get_region_info_caps(struct vfio_device *core_vdev,
 		info->flags |=
 			VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 		info->cap_offset = 0;
-	} else if (info->index == VFIO_PCI_BAR1_REGION_INDEX && nv_vdev->bar1_limit < info->size &&
-		   nv_vdev->bar1_limit) {
-		info->size = nv_vdev->bar1_limit;
-		if (caps->buf) {
-			kfree(caps->buf);
-			caps->buf = NULL;
-			caps->size = 0;
-			info->flags &= ~(VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_CAPS);
-			info->cap_offset = 0;
-		}
 	}
 	return 0;
 }
@@ -562,7 +503,7 @@ static long nv_rs_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 
 	if (cmd == VFIO_DEVICE_RESET)
-		return nv_rs_vfio_reset_mediator(nv_vdev);
+		return nv_rs_vfio_reattach_mediator(nv_vdev);
 
 	if (cmd == VFIO_DEVICE_SET_IRQS)
 		return nv_rs_vfio_handle_set_irqs(nv_vdev, arg);
@@ -596,7 +537,7 @@ static ssize_t nv_rs_vfio_bar0_read(struct nv_rs_vfio_vdev *nv_vdev,
 	loff_t off = *ppos & VFIO_PCI_OFFSET_MASK;
 	size_t done = 0;
 
-	if (!nv_vdev->vf)
+	if (!nv_vdev->attached || nv_vdev->vf_handle < 0)
 		return -ENODEV;
 	if (off < 0 || (u64)off >= (u64)bar_len)
 		return -EINVAL;
@@ -616,7 +557,7 @@ static ssize_t nv_rs_vfio_bar0_read(struct nv_rs_vfio_vdev *nv_vdev,
 		else
 			width = 1;
 
-		rc = nv_rs_vgpu_bar0_read(nv_vdev->vf, (u64)off, width,
+		rc = nv_rs_vgpu_bar0_read(nv_vdev->vf_handle, (u64)off, width,
 					  &val);
 		if (rc < 0)
 			return done ? (ssize_t)done : rc;
@@ -655,7 +596,7 @@ static ssize_t nv_rs_vfio_bar0_write(struct nv_rs_vfio_vdev *nv_vdev,
 	loff_t off = *ppos & VFIO_PCI_OFFSET_MASK;
 	size_t done = 0;
 
-	if (!nv_vdev->vf)
+	if (!nv_vdev->attached || nv_vdev->vf_handle < 0)
 		return -ENODEV;
 	if (off < 0 || (u64)off >= (u64)bar_len)
 		return -EINVAL;
@@ -692,7 +633,7 @@ static ssize_t nv_rs_vfio_bar0_write(struct nv_rs_vfio_vdev *nv_vdev,
 			val = v8;
 		}
 
-		rc = nv_rs_vgpu_bar0_write(nv_vdev->vf, (u64)off, width,
+		rc = nv_rs_vgpu_bar0_write(nv_vdev->vf_handle, (u64)off, width,
 					   val);
 		if (rc < 0)
 			return done ? (ssize_t)done : rc;
@@ -704,32 +645,16 @@ static ssize_t nv_rs_vfio_bar0_write(struct nv_rs_vfio_vdev *nv_vdev,
 	return (ssize_t)done;
 }
 
-static size_t nv_rs_vfio_region_count(const struct nv_rs_vfio_vdev *nv_vdev, u64 pos, size_t count)
-{
-	u64 offset = pos & VFIO_PCI_OFFSET_MASK;
-	u64 limit = nv_vdev->bar1_limit;
-
-	if (limit && VFIO_PCI_OFFSET_TO_INDEX(pos) == VFIO_PCI_BAR1_REGION_INDEX)
-		return min_t(u64, count, limit - min(offset, limit));
-	return count;
-}
-
 static ssize_t nv_rs_vfio_read(struct vfio_device *core_vdev, char __user *buf,
 			       size_t count, loff_t *ppos)
 {
 	struct nv_rs_vfio_vdev *nv_vdev =
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
-	ssize_t ret;
 
-	if (VFIO_PCI_OFFSET_TO_INDEX(*ppos) == VFIO_PCI_BAR0_REGION_INDEX) {
-		mutex_lock(&nv_vdev->lock);
-		ret = nv_rs_vfio_bar0_read(nv_vdev, buf, count, ppos);
-		mutex_unlock(&nv_vdev->lock);
-		return ret;
-	}
+	if (VFIO_PCI_OFFSET_TO_INDEX(*ppos) == VFIO_PCI_BAR0_REGION_INDEX)
+		return nv_rs_vfio_bar0_read(nv_vdev, buf, count, ppos);
 
-	count = nv_rs_vfio_region_count(nv_vdev, *ppos, count);
-	return count ? vfio_pci_core_read(core_vdev, buf, count, ppos) : 0;
+	return vfio_pci_core_read(core_vdev, buf, count, ppos);
 }
 
 static ssize_t nv_rs_vfio_write(struct vfio_device *core_vdev,
@@ -738,30 +663,28 @@ static ssize_t nv_rs_vfio_write(struct vfio_device *core_vdev,
 {
 	struct nv_rs_vfio_vdev *nv_vdev =
 		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
-	ssize_t ret;
 
-	if (VFIO_PCI_OFFSET_TO_INDEX(*ppos) == VFIO_PCI_BAR0_REGION_INDEX) {
-		mutex_lock(&nv_vdev->lock);
-		ret = nv_rs_vfio_bar0_write(nv_vdev, buf, count, ppos);
-		mutex_unlock(&nv_vdev->lock);
-		return ret;
-	}
+	if (VFIO_PCI_OFFSET_TO_INDEX(*ppos) == VFIO_PCI_BAR0_REGION_INDEX)
+		return nv_rs_vfio_bar0_write(nv_vdev, buf, count, ppos);
 
-	count = nv_rs_vfio_region_count(nv_vdev, *ppos, count);
-	return count ? vfio_pci_core_write(core_vdev, buf, count, ppos) : 0;
+	return vfio_pci_core_write(core_vdev, buf, count, ppos);
 }
 
 static int nv_rs_vfio_mmap(struct vfio_device *core_vdev,
 			   struct vm_area_struct *vma)
 {
-	struct nv_rs_vfio_vdev *nv_vdev =
-		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
 	u64 pgoff_bytes = (u64)vma->vm_pgoff << PAGE_SHIFT;
 	u64 index = VFIO_PCI_OFFSET_TO_INDEX(pgoff_bytes);
-	size_t len = vma->vm_end - vma->vm_start;
 
-	if (index == VFIO_PCI_BAR0_REGION_INDEX || nv_rs_vfio_region_count(nv_vdev, pgoff_bytes, len) < len)
-		return -EINVAL;
+	if (index == VFIO_PCI_BAR0_REGION_INDEX) {
+		u64 off = pgoff_bytes & VFIO_PCI_OFFSET_MASK;
+		u64 len = (u64)(vma->vm_end - vma->vm_start);
+
+		if (len == 0 || off < NV_RS_VFIO_USERMODE_OFF ||
+		    off + len < off ||
+		    off + len > NV_RS_VFIO_USERMODE_OFF + NV_RS_VFIO_USERMODE_SIZE)
+			return -EINVAL;
+	}
 
 	return vfio_pci_core_mmap(core_vdev, vma);
 }
@@ -848,7 +771,6 @@ static struct pci_driver nv_rs_vfio_pci_driver = {
 	.driver_managed_dma = true,
 	.err_handler = &nv_rs_vfio_err_handlers,
 	.driver = {
-		.dev_groups = nv_rs_vfio_groups,
 		.pm = &nv_rs_vfio_pm_ops,
 	},
 };
