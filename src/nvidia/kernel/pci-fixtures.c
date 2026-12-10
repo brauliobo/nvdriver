@@ -86,10 +86,11 @@ static void reclaim_iommu_dma_during_unbind(void)
 
 static void quarantine_iommu_dma_after_failed_unbind_drain(void)
 {
-    struct pci_dev p = initial();
+    static struct pci_dev p;
     struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
     unsigned int master_clears;
 
+    p = initial();
     p.pcie = true;
     p.dev.iommu = true;
     CHECK(!nv_rs_pci_open(&p, &owner.pci));
@@ -110,11 +111,10 @@ static void quarantine_iommu_dma_after_failed_unbind_drain(void)
     CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
 
     p.disconnected = true;
-    p.dev.iommu = true;
     p.dev.dma_pending = false;
     nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
-    CHECK(p.master_clears == master_clears + 2 && !retained_claims && !fixture_pci_claim_refs);
-    clean(&p);
+    CHECK(p.master_clears == master_clears + 2 && retained_claims && retained_claims->dma);
+    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
 }
 
 static void retain_gsp_dma_through_failed_removal(bool disconnect, bool exiting)
@@ -152,6 +152,10 @@ static void retain_gsp_dma_through_failed_removal(bool disconnect, bool exiting)
         nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
         CHECK(p.region && p.mappings && allocations == 3);
         p.disconnected = true;
+        p.dev.iommu = true;
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+        p.dev.iommu = false;
         nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
         CHECK(p.master_clears == master_clears);
     } else {
@@ -458,10 +462,10 @@ int main(void){
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  reclaim_iommu_dma_during_unbind();
- quarantine_iommu_dma_after_failed_unbind_drain();
  retain_gsp_dma_through_failed_removal(true, true);
  retain_gsp_dma_through_failed_removal(false, true);
  retain_gsp_dma_through_failed_removal(false, false);
  retain_gsp_dma_through_failed_removal(true, false);
+ quarantine_iommu_dma_after_failed_unbind_drain();
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }
