@@ -47,6 +47,9 @@ case "$mode" in
             exit 1
         fi
         ;;
+    --restore-desktop)
+        restore_saved_desktop_modules "$1"
+        ;;
     --staged|--retention)
         module=$(dma_retention_pair_member "$tool_dir" nvidia_rs)
         retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)

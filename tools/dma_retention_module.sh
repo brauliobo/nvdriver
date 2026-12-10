@@ -94,29 +94,38 @@ save_dma_retention_core() (
     work=$(mktemp -d "$dir/.save.XXXXXX") || return 1
     trap 'rm -rf "$work"' EXIT
     cp -- "$core/notes/.note.gnu.build-id" "$work/core-build-id" || return 1
-    installed=$(modinfo -n nvidia_rs 2>/dev/null) || installed=
-    for module in "$dir/nvidia_rs.ko" "$installed" "$@"; do
-        [ -f "$module" ] || continue
-        case "$module" in *.ko|*.ko.gz|*.ko.xz|*.ko.zst) ;; *) continue ;; esac
-        copy_module_image "$module" "$work/nvidia_rs.ko" || return 1
-        if module_matches_build_id "$work/nvidia_rs.ko" "$work/core-build-id"; then
-            for parameter in "$core"/parameters/*; do
-                [ -r "$parameter" ] || continue
-                cp -- "$parameter" "$work/parameter.${parameter##*/}" || return 1
-            done
-            if [ -e "$retention/holders/nvidia_rs" ] || { [ -n "$pair_dir" ] && [ -d "$retention" ]; }; then
-                cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
-                if [ -n "$pair_dir" ]; then
-                    save_retention_image "$dir" "$pair_dir" "$work" || return 1
-                fi
-            fi
-            rm -f -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" || return 1
-            mv -- "$work"/* "$dir/"
-            return "$?"
+    save_matching_module_image nvidia_rs "$work/core-build-id" "$work/nvidia_rs.ko" \
+        "$dir/nvidia_rs.ko" "$@" || return 1
+    save_module_parameters nvidia_rs "$work" || return 1
+    if [ -e "$retention/holders/nvidia_rs" ] || { [ -n "$pair_dir" ] && [ -d "$retention" ]; }; then
+        cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
+        if [ -n "$pair_dir" ]; then
+            save_retention_image "$dir" "$pair_dir" "$work" || return 1
         fi
+    else
+        touch "$work/no-retention" || return 1
+    fi
+    if [ -n "$pair_dir" ]; then
+        for name in nvidia_rs_modeset nvidia_rs_drm; do
+            [ -d "/sys/module/$name" ] || continue
+            mkdir "$work/$name" || return 1
+            require_loaded_module_build_id "$name" || return 1
+            save_matching_module_image "$name" "/sys/module/$name/notes/.note.gnu.build-id" \
+                "$work/$name/$name.ko" "$dir/$name/$name.ko" "$pair_dir/$name.ko" \
+                "$pair_dir/$name.ko.gz" "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" || return 1
+            save_module_parameters "$name" "$work/$name" || return 1
+        done
+    fi
+    rm -rf -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" \
+        "$dir/no-retention" "$dir/nvidia_rs_modeset" "$dir/nvidia_rs_drm" || return 1
+    mv -- "$work"/* "$dir/"
+)
+
+save_module_parameters() (
+    for parameter in "/sys/module/$1"/parameters/*; do
+        [ -r "$parameter" ] || continue
+        cp -- "$parameter" "$2/parameter.${parameter##*/}" || return 1
     done
-    echo "ABORT: No on-disk nvidia_rs module matches the loaded build ID." >&2
-    return 1
 )
 
 save_retention_image() (
@@ -133,7 +142,7 @@ save_matching_module_image() (
     installed=$(modinfo -n "$name" 2>/dev/null) || installed=
     for module in "$installed" "$@"; do
         [ -f "$module" ] || continue
-        copy_module_image "$module" "$destination" || return 1
+        copy_module_image "$module" "$destination" || continue
         if module_matches_build_id "$destination" "$note"; then
             return 0
         fi
@@ -146,12 +155,29 @@ restore_dma_retention_core() (
     dir=$1 target=${2:-} restore_pair=${3:-0}
     module=$dir/nvidia_rs.ko
     [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
-    if ! cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id; then
+    if [ ! -f "$dir/no-retention" ] &&
+       ! cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id; then
         [ "$restore_pair" = 1 ] || return 1
         retention=$dir/nvidia_rs_dma_retention.ko
         [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
         prepare_dma_retention load "$retention" || return 1
     fi
+    restore_saved_module "$dir" nvidia_rs "$target"
+)
+
+restore_saved_desktop_modules() (
+    for name in nvidia_rs_modeset nvidia_rs_drm; do
+        [ -d "$1/$name" ] && [ ! -d "/sys/module/$name" ] || continue
+        if ! restore_saved_module "$1/$name" "$name" ""; then
+            echo "ABORT: rollback incomplete; could not restore $name." >&2
+            return 1
+        fi
+    done
+)
+
+restore_saved_module() (
+    dir=$1 target=$3
+    module=$dir/$2.ko
     set --
     for parameter in "$dir"/parameter.*; do
         [ -f "$parameter" ] || continue

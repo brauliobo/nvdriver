@@ -21,7 +21,7 @@ make() {
 }
 uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() {
-    for module in nvidia nvidia_rs; do
+    for module in nvidia nvidia_rs nvidia_rs_modeset nvidia_rs_drm; do
         if [ -d "/sys/module/$module" ]; then printf '%s 0 0\n' "$module"; fi
     done
 }
@@ -87,7 +87,9 @@ insmod() {
     module=${module%.ko}
     printf 'insmod %s\n' "$module" >> /work/module-commands
     if [ "$module" = nvidia_rs ]; then
-        [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
+        if [ ! -f /run/nvdriver-core-rollback/no-retention ]; then
+            [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
+        fi
         if [ "${FAIL_NEW_CORE:-0}" = 1 ] && cmp -s "$filename" /work/built.ko; then
             printf '%s\n' "${REPLACEMENT_CLAIMS:-0}" > /sys/module/nvidia_rs_dma_retention/refcnt
             return 1
@@ -99,6 +101,12 @@ insmod() {
             printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
         fi
     fi
+    case "$module" in
+        nvidia_rs_modeset|nvidia_rs_drm)
+            [ "${FAIL_RESTORE_DESKTOP:-}" != "$module" ] || return 1
+            shift
+            printf '%s\n' "$@" > "/work/$module-args" ;;
+    esac
     mkdir -p "/sys/module/$module/notes"
     if [ "$module" = nvidia_rs_dma_retention ]; then printf '0\n' > "/sys/module/$module/refcnt"; fi
     if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
@@ -137,6 +145,7 @@ sudo() {
         mktemp:/lib/modules/*|chmod:/lib/modules/*|rm:/lib/modules/*) "$@" ;;
         python3:/lib/modules/*)
             [ "${FAIL_PAIR_SWITCH:-0}" = 0 ] || return 90
+            if [[ ${FAIL_PAIR_RECOVERY:-0} = 1 && -f /work/depmod-events ]]; then return 91; fi
             "$@" ;;
         sh:*) shift; bash "$@" ;;
         tee:/lib/modules/*) "$@" ;;
@@ -147,7 +156,9 @@ sudo() {
         bash:--bind)
             touch /work/nvidiactl-mounted
             echo bind >> /work/alias-events ;;
-        install:*|systemctl:*|depmod:*) return 0 ;;
+        depmod:*)
+            sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko >> /work/depmod-events ;;
+        install:*|systemctl:*) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
 }
@@ -280,7 +291,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 core_note.parent.mkdir(parents=True)
                 core_note.write_bytes(previous)
                 binding.mkdir(parents=True)
-                (retention / "holders/nvidia_rs").mkdir(parents=True)
+                if not settings.get("LEGACY_RUNNING_CORE"):
+                    (retention / "holders/nvidia_rs").mkdir(parents=True)
             if previous_core is not None:
                 installed = work / "modules/test-kernel/updates/nvdriver"
                 installed.mkdir(parents=True)
@@ -294,6 +306,15 @@ class InstallPreGspFirmware(unittest.TestCase):
                 params = core_note.parent.parent / "parameters"
                 params.mkdir()
                 (params / "pci_target").write_text("0000:01:00.0\n")
+            for name in settings.get("LOADED_DESKTOP", "").split():
+                shutil.copyfile(previous_module, installed / f"{name}.ko")
+                module = work / "sys/module" / name
+                (module / "notes").mkdir(parents=True)
+                (module / "notes" / BUILD_ID).write_bytes(previous)
+                (module / "refcnt").write_text("0\n")
+                (module / "parameters").mkdir()
+                parameter = "virtual_display" if name == "nvidia_rs_modeset" else "modeset"
+                (module / "parameters" / parameter).write_text("Y\n")
             if saved_options is not None:
                 (modprobe_config / "10-site.conf").write_text(saved_options)
             if managed_config is not None:
@@ -381,18 +402,46 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings.get("FAIL_PAIR_STAGE"):
                     self.assertFalse((work / "module-commands").exists())
                     self.assertTrue(binding.exists())
+                if settings.get("LEGACY_RUNNING_CORE"):
+                    self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
                 return proc
             if settings.get("FAIL_NEW_CORE"):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 pinned = settings.get("REPLACEMENT_CLAIMS") == "1"
-                expected = ["rmmod nvidia_rs", f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"]
+                desktop = settings.get("LOADED_DESKTOP", "").split()
+                expected = [f"rmmod {name}" for name in reversed(desktop)]
+                expected += ["rmmod nvidia_rs", f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"]
                 if not pinned:
                     expected.extend([f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"])
+                    failure = settings.get("FAIL_RESTORE_DESKTOP")
+                    for name in desktop:
+                        expected.append(f"insmod {name}")
+                        if name == failure:
+                            self.assertIn(f"rollback incomplete; could not restore {name}", proc.stderr)
+                            break
+                        param = "virtual_display" if name == "nvidia_rs_modeset" else "modeset"
+                        self.assertEqual((work / f"{name}-args").read_text(), f"{param}=Y\n")
+                    restored = set(desktop[:desktop.index(failure)]) if failure else set(desktop)
+                    for name in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+                        self.assertEqual((work / "sys/module" / name).exists(), name in restored)
                 self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
                 self.assertEqual(core_note.exists(), not pinned)
                 self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note if pinned else previous)
                 if not pinned:
                     self.assertEqual(core_note.read_bytes(), previous)
+                displaced = list((work / "modules").glob(".nvdriver.*"))
+                depmod = (work / "depmod-events").read_text().splitlines()
+                if settings.get("FAIL_PAIR_RECOVERY"):
+                    self.assertEqual(len(displaced), 1)
+                    self.assertEqual((displaced[0] / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertIn("could not restore the previous installation", proc.stderr)
+                    self.assertEqual(len(depmod), 1)
+                else:
+                    self.assertEqual(displaced, [])
+                    self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                    self.assertEqual(len(depmod), 2)
+                    self.assertNotEqual(depmod[0], depmod[1])
                 return proc
             if interrupted:
                 self.assertEqual(proc.returncode, 87, proc.stdout + proc.stderr)
@@ -848,6 +897,25 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               FAIL_NEW_CORE="1", REPLACEMENT_CLAIMS=refs)
 
+    def test_failed_install_restores_only_loaded_desktop_modules_in_dependency_order(self):
+        for loaded, failure in (
+            ("nvidia_rs_modeset", ""),
+            ("nvidia_rs_modeset nvidia_rs_drm", ""),
+            ("nvidia_rs_modeset nvidia_rs_drm", "nvidia_rs_modeset"),
+            ("nvidia_rs_modeset nvidia_rs_drm", "nvidia_rs_drm"),
+        ):
+            with self.subTest(loaded=loaded, failure=failure):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              FAIL_NEW_CORE="1", LOADED_DESKTOP=loaded, FAIL_RESTORE_DESKTOP=failure)
+
+    def test_failed_directory_restore_keeps_the_displaced_installation(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      FAIL_NEW_CORE="1", FAIL_PAIR_RECOVERY="1")
+
+    def test_failed_switch_restores_a_pre_retention_core(self):
+        self.exercise(PACKS, working_core=True, previous_core="matching",
+                      LEGACY_RUNNING_CORE="1", FAIL_PAIR_SWITCH="1")
+
     def test_interrupted_teardown_restores_the_saved_core(self):
         for persistenced in (True, False):
             with self.subTest(persistenced=persistenced):
@@ -962,10 +1030,36 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertIsNotNone(config)
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
-                    self.assertEqual(saved, [[arg for arg in loaded if not arg.startswith("uvm_sysfs_compat=")]])
+                    self.assertEqual(saved, [["runtime_engines=1"]] if name == "explicit override" else [])
                     command, = (line for line in config.splitlines() if line.startswith("install nvidia_rs "))
                     self.assertEqual([arg for arg in shlex.split(command) if arg.startswith("uvm_sysfs_compat=")],
                                      expected)
+
+    def test_rerun_preserves_forced_compat_and_keeps_site_options_out_of_generated_config(self):
+        site = "options nvidia_rs uvm_sysfs_compat=1 unpriv_profiling=1\n"
+        _, _, _, config = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", saved_options=site,
+            MODPROBE_ARGS="uvm_sysfs_compat=0 pci_target=0000:01:00.0",
+        )
+        _, _, args, rewritten = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", managed_config=config,
+            saved_options=site.replace("unpriv_profiling=1", "unpriv_profiling=0"),
+        )
+        self.assertIn("force uvm_sysfs_compat=0", rewritten)
+        self.assertIn("options nvidia_rs pci_target=0000:01:00.0", rewritten)
+        self.assertNotIn("unpriv_profiling", rewritten)
+        self.assertIn("unpriv_profiling=0", args)
+        self.assertIn("uvm_sysfs_compat=0", args)
+        self.assertIn("pci_target=0000:01:00.0", args)
+
+    def test_rerun_site_compat_overrides_saved_default_without_persisting_the_site_value(self):
+        _, _, _, config = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        _, _, args, rewritten = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", managed_config=config,
+            saved_options="options nvidia_rs uvm-sysfs-compat=0\n",
+        )
+        self.assertIn("default uvm_sysfs_compat=1", rewritten)
+        self.assertIn("uvm_sysfs_compat=0", args)
 
     def test_multiline_modprobe_args_reach_immediate_load_and_managed_config(self):
         expected = ["runtime_engines=1", "pci_target=0000:01:00.0"]
