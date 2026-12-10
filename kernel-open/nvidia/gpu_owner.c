@@ -26,7 +26,7 @@
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
-extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id);
+extern bool nv_rs_gpu_pm_retry_dma_leases(struct nv_rs_pci *lease);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -1278,11 +1278,15 @@ static void schedule_retry(void *opaque)
     pr_warn_ratelimited("nvidia_rs: retaining removed GPU for cleanup retry\n");
     queue_delayed_work(cleanup_queue, &owner->retry, msecs_to_jiffies(100));
 }
+static bool complete_dma_retirement(struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_gpu_pm_retry_dma_leases(owner->pci) && nv_rs_pci_retired_dma_ready(owner->pci);
+}
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
     if (owner->retiring_dma) {
-        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+        if (!complete_dma_retirement(owner)) {
             schedule_retry(owner);
             return;
         }
@@ -1518,7 +1522,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
-    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+    if (!complete_dma_retirement(owner)) {
         owner->retiring_dma = true;
         schedule_retry(owner);
     } else {

@@ -30,7 +30,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -110,6 +110,8 @@ pub fn gsp_abi() -> GspAbiVersion {
 }
 
 unsafe extern "C" {
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    fn nv_rs_pci_is_aer_recovering(pci: *mut c_void) -> bool;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
@@ -2254,6 +2256,10 @@ impl NodeLockGuard {
         TEST_NODE_LOCK.try_lock().ok().map(|guard| Self { _guard: guard })
     }
 
+    pub(crate) fn acquire_until(_deadline: usize) -> Option<Self> {
+        Self::try_acquire()
+    }
+
     pub(crate) fn test_available() -> bool {
         Self::try_acquire().is_some()
     }
@@ -2268,6 +2274,18 @@ impl NodeLockGuard {
         }
         unsafe { nv_rs_rmapi_node_lock() };
         Self
+    }
+
+    #[inline]
+    pub(crate) fn acquire_until(deadline: usize) -> Option<Self> {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock_until(deadline: usize) -> i32;
+        }
+        if unsafe { nv_rs_rmapi_node_lock_until(deadline) } != 0 {
+            Some(Self)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -2373,6 +2391,7 @@ impl DmaQuarantineSet {
     #[inline(never)]
     fn record(&self, gpu_id: u32, device: NativeDeviceIdentity) {
         let key = u64::from(gpu_id) + 1;
+        let mut same_address = None;
         for entry in &self.entries {
             let state = match entry.key.compare_exchange(
                 0,
@@ -2388,14 +2407,28 @@ impl DmaQuarantineSet {
                 }
                 Err(state) => state,
             };
-            if state & !QUARANTINE_FLAGS == key {
-                if state == (key | QUARANTINE_PUBLISHING) || (state == key && entry.identity() != device) {
-                    entry.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
-                }
+            if state & !QUARANTINE_FLAGS != key {
+                continue;
+            }
+            same_address = Some(entry);
+            if state & QUARANTINE_ADDRESS_WIDE != 0 {
                 return;
             }
+            if state == key {
+                let previous = entry.identity();
+                if previous.matches(device) {
+                    if previous != device && (previous.dsn == 0 || previous.dsn != device.dsn) {
+                        entry.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
+                    }
+                    return;
+                }
+            }
         }
-        self.overflow.store(true, Ordering::Release);
+        if let Some(entry) = same_address {
+            entry.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
+        } else {
+            self.overflow.store(true, Ordering::Release);
+        }
     }
 
     #[inline(never)]
@@ -2420,10 +2453,10 @@ impl DmaQuarantineSet {
     }
 }
 
-const DMA_RETIRED: u64 = 1 << 63;
+const DMA_RETIRED: usize = 1;
 
 struct DmaRetirementSlot<T> {
-    key: AtomicU64,
+    key: AtomicUsize,
     dma: UnsafeCell<Option<T>>,
 }
 
@@ -2433,21 +2466,21 @@ unsafe impl<T: Send> Sync for DmaRetirementSlot<T> {}
 impl<T> DmaRetirementSlot<T> {
     const fn new() -> Self {
         Self {
-            key: AtomicU64::new(0),
+            key: AtomicUsize::new(0),
             dma: UnsafeCell::new(None),
         }
     }
 
-    fn reserve(&self, gpu_id: u32) -> Option<DmaReservation<'_, T>> {
-        let key = u64::from(gpu_id) + 1;
+    fn reserve(&self, pci: *mut c_void) -> Option<DmaReservation<'_, T>> {
+        let key = pci.addr();
         self.key
             .compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed)
             .ok()?;
         Some(DmaReservation { slot: self, key })
     }
 
-    fn retry(&self, gpu_id: u32, abandon: impl FnOnce(&mut T) -> bool) -> bool {
-        let key = u64::from(gpu_id) + 1;
+    fn retry(&self, pci: *mut c_void, abandon: impl FnOnce(&mut T) -> bool) -> bool {
+        let key = pci.addr();
         if self
             .key
             .compare_exchange(DMA_RETIRED | key, key, Ordering::AcqRel, Ordering::Relaxed)
@@ -2469,7 +2502,7 @@ impl<T> DmaRetirementSlot<T> {
 
 struct DmaReservation<'a, T> {
     slot: &'a DmaRetirementSlot<T>,
-    key: u64,
+    key: usize,
 }
 
 impl<T> DmaReservation<'_, T> {
@@ -2497,21 +2530,25 @@ static NATIVE_DMA_RETIREMENTS: [DmaRetirementSlot<LinuxDma>; MAX_QUARANTINED_GPU
 struct NativeDma {
     dma: LinuxDma,
     identity: NativeDeviceIdentity,
+    gpu_id: u32,
     retirement: DmaReservation<'static, LinuxDma>,
 }
 
 impl NativeDma {
     fn open(pci: *mut c_void, gpu_id: u32) -> Result<Self, i32> {
+        if pci.is_null() {
+            return Err(-19);
+        }
         let retirement = NATIVE_DMA_RETIREMENTS
             .iter()
-            .find_map(|slot| slot.reserve(gpu_id))
+            .find_map(|slot| slot.reserve(pci))
             .ok_or(-28)?;
         let dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
-        Ok(Self { dma, identity: NativeDeviceIdentity::read(pci), retirement })
+        Ok(Self { dma, identity: NativeDeviceIdentity::read(pci), gpu_id, retirement })
     }
 
     fn gpu_id(&self) -> u32 {
-        (self.retirement.key - 1) as u32
+        self.gpu_id
     }
 
     #[inline(never)]
@@ -2547,23 +2584,26 @@ impl DerefMut for NativeDma {
     }
 }
 
-fn retry_dma_leases(gpu_id: u32) -> bool {
+fn retry_dma_leases(pci: *mut c_void) -> bool {
+    if pci.is_null() {
+        return true;
+    }
     let mut drained = true;
     for slot in &NATIVE_DMA_RETIREMENTS {
-        drained &= slot.retry(gpu_id, |dma| dma.abandon_pci().is_ok());
+        drained &= slot.retry(pci, |dma| dma.abandon_pci().is_ok());
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
-        drained &= crate::ga10x::retry_retained_dma(gpu_id);
+        drained &= crate::ga10x::retry_retained_dma(pci);
     }
     drained
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
+pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(pci: *mut c_void) -> bool {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
-    retry_dma_leases(gpu_id)
+    retry_dma_leases(pci)
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
@@ -3477,7 +3517,12 @@ pub(crate) fn pci_write32_unless_revoked(
     offset: u32,
     value: u32,
 ) -> Result<(), i32> {
-    pci_write32_checked(pci, offset, value, None, ptr::null_mut())
+    pci_write32_checked(pci, offset, value, None, ptr::null_mut(), false)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_write32_boot(pci: *mut c_void, offset: u32, value: u32) -> Result<(), i32> {
+    pci_write32_checked(pci, offset, value, None, ptr::null_mut(), true)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3486,6 +3531,7 @@ pub(crate) fn pci_write32_after_unless_revoked<F: FnOnce()>(
     offset: u32,
     value: u32,
     before_write: F,
+    boot: bool,
 ) -> Result<(), i32> {
     unsafe extern "C" fn run<F: FnOnce()>(ctx: *mut c_void) {
         let before_write = unsafe { &mut *ctx.cast::<Option<F>>() };
@@ -3493,7 +3539,7 @@ pub(crate) fn pci_write32_after_unless_revoked<F: FnOnce()>(
     }
 
     let mut ctx = Some(before_write);
-    pci_write32_checked(pci, offset, value, Some(run::<F>), ptr::from_mut(&mut ctx).cast())
+    pci_write32_checked(pci, offset, value, Some(run::<F>), ptr::from_mut(&mut ctx).cast(), boot)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3503,9 +3549,17 @@ fn pci_write32_checked(
     value: u32,
     before_write: Option<unsafe extern "C" fn(*mut c_void)>,
     ctx: *mut c_void,
+    boot: bool,
 ) -> Result<(), i32> {
     unsafe extern "C" {
         fn nv_rs_pci_write32_after_unless_suspend_revoked(
+            pci: *mut c_void,
+            offset: u64,
+            value: u32,
+            before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+            ctx: *mut c_void,
+        ) -> i32;
+        fn nv_rs_pci_write32_boot(
             pci: *mut c_void,
             offset: u64,
             value: u32,
@@ -3517,6 +3571,9 @@ fn pci_write32_checked(
     run_test_write_hook(pci, offset, false);
     #[cfg(test)]
     {
+        if boot && unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+            return Err(-5);
+        }
         if before_write.is_some() {
             test_queue_commit_gate(pci)?;
         } else if pci_is_suspend_dma_revoked(pci) {
@@ -3534,7 +3591,8 @@ fn pci_write32_checked(
             return Ok(());
         }
     }
-    match unsafe { nv_rs_pci_write32_after_unless_suspend_revoked(pci, u64::from(offset), value, before_write, ctx) } {
+    let write = if boot { nv_rs_pci_write32_boot } else { nv_rs_pci_write32_after_unless_suspend_revoked };
+    match unsafe { write(pci, u64::from(offset), value, before_write, ctx) } {
         0 => Ok(()),
         rc => Err(rc),
     }
@@ -3548,6 +3606,10 @@ fn pci_write32_checked(
 pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
+    mark_suspend_teardown_skipped(gpu_id);
+}
+
+fn mark_suspend_teardown_skipped(gpu_id: u32) {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
         session.quarantine_skipped();
@@ -3566,14 +3628,14 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 /// [`nv_rs_gpu_pm_quarantine_state_for_pci`].
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32, nonblocking: bool) -> i32 {
+pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32, pci: *mut c_void, nonblocking: bool) -> i32 {
     if nonblocking {
         let Some(_node_guard) = NodeLockGuard::try_acquire() else {
             return -16;
         };
-        retry_dma_leases(gpu_id);
+        retry_dma_leases(pci);
     } else {
-        nv_rs_gpu_pm_retry_dma_leases(gpu_id);
+        nv_rs_gpu_pm_retry_dma_leases(pci);
     }
     if nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()) == PM_QUARANTINE_NONE {
         0
@@ -3598,9 +3660,8 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     #[cfg(not(nv_rs_edu_guest))]
     crate::gsp_route::forget_gpu(gpu_id, None);
     let native_ok = teardown_gsp_rm(gpu_id);
+    #[cfg(not(nv_rs_edu_guest))]
     if removing {
-        retry_dma_leases(gpu_id);
-        #[cfg(not(nv_rs_edu_guest))]
         crate::ga10x::finish_remove(gpu_id);
     }
     cleanup_status(ga10x, native_ok)
@@ -3612,13 +3673,25 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
 /// if firmware stop cannot be confirmed via MMIO with DMA disabled.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_aer_quiesce(gpu_id: u32) -> i32 {
+pub extern "C" fn nv_rs_gpu_pm_aer_quiesce(gpu_id: u32, deadline: usize, skip_teardown: bool) -> i32 {
+    if skip_teardown {
+        let Some(_node_guard) = NodeLockGuard::acquire_until(deadline) else {
+            return -110;
+        };
+        mark_suspend_teardown_skipped(gpu_id);
+        return 0;
+    }
     #[cfg(not(nv_rs_edu_guest))]
-    let ga10x = crate::ga10x::quiesce_without_dma(gpu_id);
+    let ga10x = crate::ga10x::quiesce_without_dma(gpu_id, deadline);
+    #[cfg(not(nv_rs_edu_guest))]
+    if ga10x == Err(-110) {
+        return -110;
+    }
     #[cfg(nv_rs_edu_guest)]
     let ga10x = Ok(());
-    #[cfg(not(test))]
-    let _node_guard = NodeLockGuard::acquire();
+    let Some(_node_guard) = NodeLockGuard::acquire_until(deadline) else {
+        return -110;
+    };
     #[cfg(not(nv_rs_edu_guest))]
     crate::gsp_route::forget_gpu(gpu_id, None);
     cleanup_status(ga10x, teardown_gsp_rm_without_dma(gpu_id))
@@ -5298,27 +5371,28 @@ mod tests {
     #[test]
     fn retired_native_dma_keeps_its_context_until_abandonment_succeeds() {
         let slot = DmaRetirementSlot::new();
-        let gpu_id = 7;
+        let original = ptr::without_provenance_mut(8);
+        let replacement = ptr::without_provenance_mut(16);
         let context = 42;
-        slot.reserve(gpu_id)
+        slot.reserve(original)
             .unwrap()
             .abandon_or_retain(context, |dma| {
                 assert_eq!(*dma, context);
                 false
             });
 
-        slot.retry(gpu_id + 1, |_| unreachable!());
-        slot.retry(gpu_id, |dma| {
+        slot.retry(replacement, |_| unreachable!());
+        slot.retry(original, |dma| {
             assert_eq!(*dma, context);
             false
         });
-        assert!(slot.reserve(gpu_id + 1).is_none());
+        assert!(slot.reserve(replacement).is_none());
 
-        slot.retry(gpu_id, |dma| {
+        slot.retry(original, |dma| {
             assert_eq!(*dma, context);
             true
         });
-        assert!(slot.reserve(gpu_id + 1).is_some());
+        assert!(slot.reserve(replacement).is_some());
     }
 
     #[test]
@@ -6329,26 +6403,27 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn successive_native_dma_failures_consume_one_entry_per_pci_address() {
+    fn native_dma_quarantine_preserves_distinct_serials_until_capacity_is_exhausted() {
         let set = DmaQuarantineSet::new();
         let address = 0x100;
-        let original = NativeDeviceIdentity { dsn: 1, config: 0 };
-        let replacement = NativeDeviceIdentity { dsn: 2, config: 0 };
-        set.record(address, original);
-        set.record(address, original);
-        assert!(!set.is_quarantined(address, Some(replacement)));
+        let device = |dsn| NativeDeviceIdentity { dsn, config: 0 };
+        set.record(address, device(1));
+        set.record(address, device(1));
+        set.record(address, NativeDeviceIdentity { dsn: 1, config: 1 });
+        set.record(address, device(2));
+        assert!(set.is_quarantined(address, Some(device(1))));
+        assert!(set.is_quarantined(address, Some(device(2))));
+        assert!(!set.is_quarantined(address, Some(device(3))));
 
-        for dsn in 2..=MAX_QUARANTINED_GPUS as u64 * 2 {
-            let device = NativeDeviceIdentity { dsn, config: 0 };
-            set.record(address, device);
-            assert!(set.is_quarantined(address, Some(device)));
+        for dsn in 3..=MAX_QUARANTINED_GPUS as u64 {
+            assert!(!set.is_quarantined(address, Some(device(dsn))));
+            set.record(address, device(dsn));
+            assert!(set.is_quarantined(address, Some(device(dsn))));
         }
-        assert!(set.is_quarantined(address, Some(original)));
-        assert!(set.is_quarantined(address, Some(NativeDeviceIdentity { dsn: u64::MAX - 1, config: 0 })));
-        for unrelated in 0..MAX_QUARANTINED_GPUS as u32 - 1 {
-            assert!(!set.is_quarantined(unrelated, Some(original)));
-            set.record(unrelated, original);
-        }
+        let healthy = device(MAX_QUARANTINED_GPUS as u64 + 2);
+        assert!(!set.is_quarantined(address, Some(healthy)));
+        set.record(address, device(MAX_QUARANTINED_GPUS as u64 + 1));
+        assert!(set.is_quarantined(address, Some(healthy)));
         assert!(!set.is_quarantined(address + 1, None));
     }
 
@@ -6402,11 +6477,11 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(gpu_a, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a, false), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_a, ptr::null_mut(), false), -5);
 
         // Unaffected GPU stays clean.
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b, ptr::null_mut()), PM_QUARANTINE_NONE);
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b, false), 0);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b, ptr::null_mut(), false), 0);
         assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_b, false), 0);
 
         reset_native_quarantine_for_test();
@@ -6442,10 +6517,19 @@ mod tests {
             nv_rs_gpu_pm_quarantine_state(active_gpu, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu, false), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu, ptr::null_mut(), false), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu, ptr::null_mut()), PM_QUARANTINE_NONE);
 
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn aer_quiescence_refuses_contended_rmapi_even_without_a_native_session() {
+        let _guard = test_quarantine_lock();
+        let node = NodeLockGuard::acquire();
+        assert_eq!(nv_rs_gpu_pm_aer_quiesce(0x20014, usize::MAX, false), -110);
+        drop(node);
+        assert_eq!(nv_rs_gpu_pm_aer_quiesce(0x20014, usize::MAX, false), 0);
     }
 
     #[test]
@@ -6464,13 +6548,13 @@ mod tests {
             pool.sessions[0].family = ArchFamily::Blackwell2;
         }
         assert!(has_session_for(gpu_id));
-        assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id), -5);
+        assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id, usize::MAX, false), -5);
         assert!(!has_session_for(gpu_id));
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_id, ptr::null_mut()),
             PM_QUARANTINE_PERMANENT
         );
-        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, false), -5);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, ptr::null_mut(), false), -5);
 
         reset_native_quarantine_for_test();
     }
@@ -6504,34 +6588,39 @@ mod tests {
             unsafe { fixture_pci_set_quiesce_error(error) };
             let mut dma = NativeDma::open(pci, gpu_id).unwrap();
             let wpr = DmaBuffer::allocate(&mut dma, 0x1000).unwrap();
+            let cmdq = DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64).unwrap();
+            let msgq = DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64).unwrap();
             unsafe {
                 let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
                 session.gpu_id = gpu_id;
                 session.pci = pci;
                 session.family = ArchFamily::Blackwell2;
+                session.workspace = HeapWorkspace::allocate().unwrap().into_raw();
+                session.cmdq_dma = Some(cmdq);
+                session.msgq_dma = Some(msgq);
                 session.wpr_dma = Some(wpr);
                 session.dma = Some(dma);
                 session.active.store(1, Ordering::Release);
             }
             test_with_pci_register_writes(pci, [(0x11_1388, cpuctl)], None, || {
-                assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id), expected);
+                assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id, usize::MAX, false), expected);
             });
             assert!(!has_session_for(gpu_id));
             if expected == 0 {
                 assert_eq!(unsafe { fixture_live_dma() }, 0);
                 assert_eq!(nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, pci, false), PM_QUARANTINE_NONE);
             } else {
-                assert_eq!(unsafe { fixture_live_dma() }, 1);
+                assert_eq!(unsafe { fixture_live_dma() }, 3);
                 assert_eq!(
                     nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, pci, false),
                     PM_QUARANTINE_PERMANENT
                 );
                 if error == 0 {
-                    assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
+                    assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 3);
                 } else {
                     unsafe { fixture_pci_set_quiesce_error(0) };
                     for slot in &NATIVE_DMA_RETIREMENTS {
-                        assert!(slot.retry(gpu_id, |dma| unsafe { dma.force_close().is_ok() }));
+                        assert!(slot.retry(pci, |dma| unsafe { dma.force_close().is_ok() }));
                     }
                 }
                 assert_eq!(unsafe { fixture_live_dma() }, 0);
@@ -6563,7 +6652,7 @@ mod tests {
             session.active.store(1, Ordering::Release);
         }
         test_with_pci_register_writes(original, [(0x11_1388, 0)], None, || {
-            assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id), -5);
+            assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id, usize::MAX, false), -5);
         });
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, original, false),
@@ -6586,15 +6675,58 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
+    fn retired_native_dma_retry_ignores_quarantine_of_a_replacement_at_the_same_address() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        let gpu_id = 0x20015;
+        let original = unsafe { fixture_pci_create() };
+        let replacement = unsafe { fixture_pci_create() };
+        unsafe {
+            fixture_pci_set_dsn(original, 1);
+            fixture_pci_set_dsn(replacement, 2);
+        }
+        for pci in [original, replacement] {
+            let mut dma = NativeDma::open(pci, gpu_id).unwrap();
+            DmaBuffer::allocate(&mut dma, 4096).unwrap();
+            unsafe { fixture_pci_set_quiesce_error(-110) };
+            dma.retire();
+            assert!(!nv_rs_gpu_pm_retry_dma_leases(pci));
+            unsafe { fixture_pci_set_quiesce_error(0) };
+            if pci == original {
+                assert!(nv_rs_gpu_pm_retry_dma_leases(original));
+            }
+        }
+        unsafe { fixture_pci_set_quiesce_error(-110) };
+        assert!(nv_rs_gpu_pm_retry_dma_leases(original));
+        assert!(!nv_rs_gpu_pm_retry_dma_leases(replacement));
+        unsafe { fixture_pci_set_quiesce_error(0) };
+        assert!(nv_rs_gpu_pm_retry_dma_leases(replacement));
+        for pci in [original, replacement] {
+            assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
+        }
+        for pci in [original, replacement] {
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+        reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
     fn aer_native_active_session_does_not_publish_unload_command() {
         let _guard = test_quarantine_lock();
         reset_native_quarantine_for_test();
         crate::ga10x::reset_slots_for_test();
         let pci = unsafe { fixture_pci_create() };
         let head_reg = cmdq_head_reg(0).unwrap();
+        let msg_head = msgq_head_reg(0).unwrap();
 
-        for allow_dma in [false, true] {
+        for allow_dma in [true, false] {
             let gpu_id = 0x20013 + u32::from(allow_dma);
+            let mut dma = NativeDma::open(pci, gpu_id).unwrap();
+            let cmdq = DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64).unwrap();
+            let msgq = DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64).unwrap();
+            let (cmd_cpu, bytes) = unsafe { dma.shared_cpu_ptr(&cmdq.backing, &cmdq.mapping) }.unwrap();
+            assert_eq!(bytes, GSP_RING_BYTES);
             unsafe {
                 let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
                 session.gpu_id = gpu_id;
@@ -6602,25 +6734,44 @@ mod tests {
                 session.family = ArchFamily::Blackwell2;
                 session.engine.reset(RingIndices::new(GSP_RING_PAGES), 1);
                 session.workspace = HeapWorkspace::allocate().unwrap().into_raw();
+                session.cmdq_dma = Some(cmdq);
+                session.msgq_dma = Some(msgq);
+                session.dma = Some(dma);
                 session.active.store(1, Ordering::Release);
             }
+            let initial = unsafe { core::slice::from_raw_parts(cmd_cpu, bytes) }.to_vec();
             let writes = test_with_pci_register_writes(
                 pci,
-                [(0x11_1388, 0x10), (NV_PGSP_CMDQ_TAIL_0, 0), (msgq_head_reg(0).unwrap(), 0)],
+                [(0x11_1388, 0), (NV_PGSP_CMDQ_TAIL_0, 0), (msg_head, 0)],
                 None,
                 || {
-                    if allow_dma {
-                        nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
-                    } else {
-                        assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id), 0);
-                    }
+                    assert_eq!(
+                        if allow_dma {
+                            nv_rs_gpu_pm_suspend_cleanup(gpu_id, false)
+                        } else {
+                            nv_rs_gpu_pm_aer_quiesce(gpu_id, usize::MAX, false)
+                        },
+                        -5
+                    );
                 },
             );
+            assert_eq!(unsafe { fixture_live_dma() }, 2);
+            let ring = unsafe { core::slice::from_raw_parts(cmd_cpu, bytes) };
+            if allow_dma {
+                let header = match gsp_abi() {
+                    GspAbiVersion::R580 => unpack_message(&ring[..MSG_PAGE_BYTES]).unwrap().1,
+                    GspAbiVersion::R620 => unpack_message_620(&ring[..MSG_PAGE_BYTES], false).unwrap().1,
+                };
+                assert_eq!(header.function, func::UNLOADING_GUEST_DRIVER);
+            } else {
+                assert_eq!(ring, initial);
+            }
+            assert_eq!(writes.iter().filter(|(offset, _)| *offset == head_reg).count(), usize::from(allow_dma));
             assert_eq!(writes.contains(&(head_reg, 1)), allow_dma);
             assert!(!has_session_for(gpu_id));
+            assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 2);
         }
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_native_quarantine_for_test();
     }
-
 }

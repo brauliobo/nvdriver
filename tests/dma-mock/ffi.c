@@ -1,11 +1,9 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
-#define nv_rs_dma_context_abandon_pci fixture_dma_context_abandon_pci_inner
 #define nv_rs_pci_quiesce_dma fixture_pci_quiesce_dma_inner
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_pci_quiesce_dma
-#undef nv_rs_dma_context_abandon_pci
 #undef nv_rs_dma_context_close
 static unsigned fixture_close_failures;
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
@@ -13,33 +11,12 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
     if (fixture_close_failures) { fixture_close_failures--; return -EBUSY; }
     return fixture_dma_context_close_inner(context);
 }
-int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *context)
-{
-    struct nv_rs_pci *pci = context ? context->pci : NULL;
-    int status = fixture_dma_context_abandon_pci_inner(context);
-
-    if (!status && pci && nv_rs_dma_context_live(context)) {
-        assert(!pci->abandoned_dma);
-        pci->abandoned_dma = context;
-    }
-    return status;
-}
 unsigned fixture_reap_abandoned_dma(struct nv_rs_pci *pci)
 {
-    struct nv_rs_dma_context *context = pci->abandoned_dma;
-    unsigned freed = 0;
+    struct nv_rs_dma_context *contexts = pci->abandoned_dma;
 
-    assert(context && context->pci_abandoned);
-    for (unsigned i = 0; i < NV_RS_DMA_SLOTS; ++i) {
-        struct nv_rs_dma_slot *slot = &context->slots[i];
-        if (!slot->cpu) continue;
-        dma_free_coherent(context->device, slot->allocated, slot->cpu, slot->dma);
-        slot->cpu = NULL;
-        ++freed;
-    }
     pci->abandoned_dma = NULL;
-    if (fixture_dma_context_close_inner(context)) abort();
-    return freed;
+    return nv_rs_dma_context_reap_abandoned(contexts);
 }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
@@ -49,6 +26,12 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci){assert(!pci->removed);}
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci)
 {
     return pci->removed && !fixture_dma_pending ? 0 : -EBUSY;
+}
+int fixture_reap_removed_dma(struct nv_rs_pci *pci)
+{
+    if (pci->dma_users || nv_rs_pci_drain_removed_dma(pci))
+        return -EBUSY;
+    return (int)fixture_reap_abandoned_dma(pci);
 }
 static atomic_uint fixture_module_references;
 static atomic_uint fixture_failed_module_gets;
@@ -119,7 +102,7 @@ void fixture_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
     atomic_store(&p->aer_recovering, recovering);
     mutex_unlock(&p->aer_dma_lock);
 }
-bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { return p && atomic_load(&p->aer_recovering); }
+bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { return (uintptr_t)p > 4096 && atomic_load(&p->aer_recovering); }
 bool nv_rs_pci_lock_aer_dma(struct nv_rs_pci *p)
 {
     mutex_lock(&p->aer_dma_lock);
@@ -199,6 +182,13 @@ int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offs
   before_write(ctx);
  }
  return nv_rs_pci_write32(p,offset,value);
+}
+int nv_rs_pci_write32_boot(struct nv_rs_pci *p, u64 offset, u32 value,
+                         void (*before_write)(void *), void *ctx)
+{
+    if (nv_rs_pci_is_aer_recovering(p))
+        return -EIO;
+    return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, before_write, ctx);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
 {

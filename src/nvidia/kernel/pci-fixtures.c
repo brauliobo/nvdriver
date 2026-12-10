@@ -103,8 +103,12 @@ int main(void){
  nv_rs_pci_set_aer_recovering(lease, true);
  CHECK(nv_rs_pci_is_aer_recovering(lease) && !p.master);
  CHECK(!nv_rs_pci_lock_aer_dma(lease) && !lease->aer_dma_lock.held);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES && !p.master);
+ CHECK(nv_rs_pci_write32_boot(lease, 4, 0xdeadbeef, NULL, NULL) == -EIO);
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
+ CHECK(!nv_rs_pci_aer_restore_bus_master(lease) && p.master);
  nv_rs_pci_set_aer_recovering(lease, false);
- CHECK(!nv_rs_pci_is_aer_recovering(lease) && !p.master);
+ CHECK(!nv_rs_pci_is_aer_recovering(lease) && p.master);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  generation++;
  nv_rs_pci_revoke_bus_master_for_suspend(lease);

@@ -8,6 +8,7 @@ struct pci_dev;
 struct device;
 struct task_struct;
 struct nv_rs_pci;
+struct nv_rs_dma_context;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
@@ -37,8 +38,12 @@ int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
+void nv_rs_pci_abandon_dma_context(struct nv_rs_pci *pci, struct nv_rs_dma_context *ctx,
+                                   struct nv_rs_dma_context **next);
+bool nv_rs_pci_retired_dma_ready(struct nv_rs_pci *pci);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci);
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen);
 /* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
  * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
@@ -89,6 +94,8 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
+int nv_rs_pci_write32_boot(struct nv_rs_pci *pci, u64 offset, u32 value,
+                         void (*before_write)(void *), void *ctx);
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* The callback runs with the access mutex held, before publishing the MMIO write. */
 int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value,

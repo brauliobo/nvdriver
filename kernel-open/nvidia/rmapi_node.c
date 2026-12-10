@@ -2,6 +2,7 @@
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
+#include <linux/jiffies.h>
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cache.h>
@@ -260,6 +261,22 @@ int nv_rs_rmapi_node_trylock(void)
     return mutex_trylock(&nv_rs_rmapi_lock);
 }
 void nv_rs_rmapi_node_unlock(void);
+int nv_rs_rmapi_node_lock_until(unsigned long deadline);
+int nv_rs_rmapi_node_lock_until(unsigned long deadline)
+{
+    long remaining = deadline - jiffies;
+
+    if (remaining <= 0)
+        return 0;
+    if (!wait_event_timeout(nv_rs_rmapi_unlock_wait,
+                            time_before(jiffies, deadline) && nv_rs_rmapi_node_trylock(),
+                            remaining))
+        return 0;
+    if (time_before(jiffies, deadline))
+        return 1;
+    nv_rs_rmapi_node_unlock();
+    return 0;
+}
 void nv_rs_rmapi_node_unlock(void)
 {
     mutex_unlock(&nv_rs_rmapi_lock);

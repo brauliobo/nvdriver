@@ -308,8 +308,8 @@ impl LinuxDma {
         Ok(())
     }
     /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
-    /// physical memory while dropping the `nv_rs_pci` lease after verifying
-    /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).
+    /// physical memory under the PCI lease until removal and drain. Transfers
+    /// ownership after verifying PCIe DMA quiescence.
     /// Returns `Err` and retains the context handle if quiescence fails.
     pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;

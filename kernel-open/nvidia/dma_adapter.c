@@ -37,6 +37,7 @@ struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
     bool pci_abandoned;
+    struct nv_rs_dma_context *next_abandoned;
     struct mutex lock;
     u64 mask;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
@@ -147,15 +148,10 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     context_destroy(ctx);
     return 0;
 }
-int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
+static unsigned int release_context_allocations(struct nv_rs_dma_context *ctx)
 {
     unsigned int i, count = 0;
-    if (!ctx) return -EINVAL;
-    mutex_lock(&ctx->lock);
-    if (ctx->pci_abandoned) {
-        mutex_unlock(&ctx->lock);
-        return -ENODEV;
-    }
+
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
         struct nv_rs_dma_slot *s = &ctx->slots[i];
         if (!s->cpu) continue;
@@ -163,10 +159,36 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
         memset(s, 0, sizeof(*s));
         ++count;
     }
+    return count;
+}
+int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
+{
+    unsigned int count;
+
+    if (!ctx) return -EINVAL;
+    mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) {
+        mutex_unlock(&ctx->lock);
+        return -ENODEV;
+    }
+    count = release_context_allocations(ctx);
     mutex_unlock(&ctx->lock);
     if (freed) *freed = count;
     context_destroy(ctx);
     return 0;
+}
+unsigned int nv_rs_dma_context_reap_abandoned(struct nv_rs_dma_context *ctx)
+{
+    unsigned int freed = 0;
+
+    while (ctx) {
+        struct nv_rs_dma_context *next = ctx->next_abandoned;
+
+        freed += release_context_allocations(ctx);
+        context_destroy(ctx);
+        ctx = next;
+    }
+    return freed;
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 {
@@ -222,7 +244,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     dev_warn(ctx->device,
              "nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n",
              live);
-    nv_rs_pci_dma_release(pci);
+    nv_rs_pci_abandon_dma_context(pci, ctx, &ctx->next_abandoned);
     nv_rs_pci_put(pci);
     return 0;
 }
