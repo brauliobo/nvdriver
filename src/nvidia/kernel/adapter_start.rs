@@ -780,6 +780,7 @@ struct Upper<'a> {
     graphics: Option<Result<(), i32>>,
     acr: Option<Result<(), i32>>,
     pmu: Option<Result<(), i32>>,
+    runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
 }
 
 /// Levels 5 and 6 inside the BAR2 step, with level 7, level 8 or level 9.
@@ -805,7 +806,7 @@ fn upper_levels(
     plan: &bar2_setup::Plan,
     computed: &placement::Placement,
     upper: &mut Upper<'_>,
-) -> Result<(), i32> {
+) -> Option<bar1_bringup::RuntimeRetirement> {
     let pci = guard.pci_token();
     upper.ran = true;
     let acr = upper.level >= 8;
@@ -821,14 +822,14 @@ fn upper_levels(
     };
     let Some(firmware) = upper.firmware else {
         top_not_run(pci);
-        return Ok(());
+        return None;
     };
     let nvdec = nvdec_bringup::run(lease, guard, firmware);
     upper.nvdec = Some(nvdec.map(|_| ()));
     let Ok(nvdec_present) = nvdec else {
         unsafe { nv_rs_bringup_note(pci, fifo_bringup::NOTE_STAGE, fifo_bringup::STAGE_NOT_RUN) };
         top_not_run(pci);
-        return Ok(());
+        return None;
     };
     let mut heap = computed.heap_after_test().ok();
     if !acr {
@@ -840,7 +841,7 @@ fn upper_levels(
             gr_bringup::not_run(pci);
             Err(-95)
         }));
-        return Ok(());
+        return None;
     }
     let mut placed = None;
     if let Some((after, first)) = heap
@@ -859,7 +860,7 @@ fn upper_levels(
             placed,
             acr: None,
             result: None,
-            runtime_retirement: Ok(()),
+            runtime_retirement: None,
             skip_reset: None,
             falcons_started: false,
         };
@@ -894,7 +895,7 @@ fn upper_levels(
         }
         Err(_) => acr_bringup::not_run(pci),
     }
-    Ok(())
+    None
 }
 
 /// Bring-up level 4: the BAR2 part of the GV100 KernelBus InitLocked body
@@ -985,14 +986,15 @@ pub(super) fn bar1_diagnostic_status(
     bar2_setup.map_err(|_| -95).and(runtime_retirement)
 }
 
-fn finish_bar2_bringup(
-    outcome: Result<(), bar2_setup::Error>,
-    runtime_retirement: Result<(), i32>,
+fn finish_stage_teardown(
+    runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
     teardown: impl FnOnce() -> Result<(), i32>,
 ) -> Result<(), i32> {
-    teardown()?;
-    outcome.map_err(|_| -5)?;
-    runtime_retirement
+    let teardown_result = teardown();
+    if let Some(retirement) = runtime_retirement {
+        return retirement.startup.and(Err(retirement.error));
+    }
+    teardown_result
 }
 
 #[inline(never)]
@@ -1059,11 +1061,15 @@ fn bar2_bringup(
         bar2_diag_verify(pci, &mut io, &mut window, &plan);
     }
     let runtime_retirement = match (upper, &outcome) {
-        (Some(upper), Ok(())) => upper_levels(lease, guard, &plan, &computed, upper),
-        _ => Ok(()),
+        (Some(upper), Ok(())) => {
+            upper.runtime_retirement = upper_levels(lease, guard, &plan, &computed, upper);
+            upper.runtime_retirement
+        }
+        _ => None,
     };
     if let Some(bar1) = bar1 {
-        *bar1 = Some(match bar1_diagnostic_status(outcome, runtime_retirement) {
+        let retired = runtime_retirement.map_or(Ok(()), |retirement| Err(retirement.error));
+        *bar1 = Some(match bar1_diagnostic_status(outcome, retired) {
             Ok(()) => bar1_bringup::run(guard, &plan, &computed, default_us),
             Err(error) => {
                 bar1_bringup::not_run(pci);
@@ -1071,25 +1077,42 @@ fn bar2_bringup(
             }
         });
     }
-    finish_bar2_bringup(outcome, runtime_retirement, || {
-        let mut io = Bar2Io {
-            registers: guard,
-            default_us,
-            deadline_ns: 0,
-        };
-        let torn_down = bar2_setup::teardown(&mut io, &mut window, &plan);
-        note(
-            NOTE_BAR2_TEARDOWN,
-            match torn_down {
-                Ok(()) => 0,
-                Err(error) => bar2_error_code(error),
-            },
-        );
-        unsafe { nv_rs_pci_bar2_unmap(pci) };
-        guard.write(PRAMIN_WINDOW_REGISTER, saved_window)?;
-        torn_down.map_err(|_| -5)
-    })?;
+    teardown_bar2(guard, default_us, saved_window, &mut window, &plan, runtime_retirement)?;
+    outcome.map_err(|_| -5)?;
     Ok(computed.heap_after_test().ok())
+}
+
+#[inline(never)]
+fn teardown_bar2(
+    guard: &mut LockedGpuRegisters,
+    default_us: u32,
+    saved_window: u32,
+    window: &mut pramin::Window,
+    plan: &bar2_setup::Plan,
+    runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
+) -> Result<(), i32> {
+    let pci = guard.pci_token();
+    let mut io = Bar2Io {
+        registers: guard,
+        default_us,
+        deadline_ns: 0,
+    };
+    let torn_down = if runtime_retirement.is_some() {
+        bar2_setup::unbind_checked(&mut io)
+    } else {
+        bar2_setup::teardown(&mut io, window, plan)
+    };
+    let status = torn_down.map_or_else(bar2_error_code, |()| 0);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_BAR2_TEARDOWN, status);
+        nv_rs_pci_bar2_unmap(pci);
+    }
+    let restored = guard.write(PRAMIN_WINDOW_REGISTER, saved_window);
+    #[cfg(not(nv_rs_edu_guest))]
+    if let (Ok(()), Some(retirement)) = (torn_down, runtime_retirement) {
+        unsafe { crate::rmapi_node::confirm_runtime_bar2_disabled(retirement.slot) };
+    }
+    restored.and(torn_down.map_err(|_| -5))
 }
 
 /// Unified owner of the GPU lock interval and hardware bring-up stages for
@@ -1149,6 +1172,7 @@ struct StageOwner<'a> {
     graphics_result: Option<Result<(), i32>>,
     acr_result: Option<Result<(), i32>>,
     pmu_result: Option<Result<(), i32>>,
+    runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
     bar1_result: Option<Result<(), i32>>,
     upper_ran: bool,
     stage_errno: Option<i32>,
@@ -1194,6 +1218,7 @@ impl<'a> StageOwner<'a> {
             graphics_result: None,
             acr_result: None,
             pmu_result: None,
+            runtime_retirement: None,
             bar1_result: None,
             upper_ran: false,
             stage_errno: None,
@@ -1384,6 +1409,7 @@ impl<'a> StageOwner<'a> {
             graphics: None,
             acr: None,
             pmu: None,
+            runtime_retirement: None,
         };
         let mut bar1: Option<Result<(), i32>> = None;
         let bar2 = if self.level >= 4 && outcome == Ok(NvStatus::OK) {
@@ -1459,6 +1485,7 @@ impl<'a> StageOwner<'a> {
         self.graphics_result = graphics;
         self.acr_result = acr;
         self.pmu_result = pmu;
+        self.runtime_retirement = upper.runtime_retirement;
         self.bar1_result = bar1;
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
@@ -1517,8 +1544,7 @@ impl<'a> StageOwner<'a> {
         init_outcome: Option<Result<NvStatus, NvStatus>>,
         load_outcome: Option<Result<NvStatus, NvStatus>>,
     ) -> Result<(), i32> {
-        let teardown_result = self.teardown();
-        teardown_result?;
+        finish_stage_teardown(self.runtime_retirement, || self.teardown())?;
         if let Some(errno) = self.stage_errno {
             return Err(errno);
         }
@@ -3278,10 +3304,16 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn bar2_bringup_finishes_teardown_before_returning_runtime_retirement_error() {
-        for (teardown, expected) in [(Ok(()), Err(-16)), (Err(-5), Err(-5)), (Err(-19), Err(-19))] {
+    fn stage_finishes_teardown_before_returning_runtime_startup_or_retirement_error() {
+        for (startup, teardown, expected) in [
+            (Ok(()), Ok(()), Err(-16)),
+            (Ok(()), Err(-5), Err(-16)),
+            (Err(-19), Ok(()), Err(-19)),
+            (Err(-19), Err(-5), Err(-19)),
+        ] {
             let mut torn_down = false;
-            let result = super::finish_bar2_bringup(Ok(()), Err(-16), || {
+            let retirement = super::bar1_bringup::RuntimeRetirement { startup, error: -16, slot: 0 };
+            let result = super::finish_stage_teardown(Some(retirement), || {
                 torn_down = true;
                 teardown
             });

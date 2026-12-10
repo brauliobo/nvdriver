@@ -29,6 +29,7 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 /// Value of NV_PBUS_BAR2_BLOCK the bind writes is `bar2::encode_bind`.
 const BAR2_BLOCK: u32 = 0x1714;
 const BIND_STATUS: u32 = 0x1710;
+const BAR2_BIND_BUSY: u32 = 0xc;
 const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
 const PRAMIN_BYTES: u64 = 0x10_0000;
@@ -652,10 +653,14 @@ fn bind<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
     )
     .map_err(|_| Error::Address)?;
     io.write32(BAR2_BLOCK, value).map_err(Error::Register)?;
+    wait_for_bind(io)
+}
+
+fn wait_for_bind<I: Io>(io: &mut I) -> Result<(), Error> {
     io.write_combine_flush();
     io.timeout_start(Wait::Bind);
     let mut last = NvStatus::OK;
-    while io.read32(BIND_STATUS).map_err(Error::Register)? & 0xc != 0 {
+    while io.read32(BIND_STATUS).map_err(Error::Register)? & BAR2_BIND_BUSY != 0 {
         if last == TIMEOUT {
             return Err(Error::Timeout(Wait::Bind));
         }
@@ -938,7 +943,7 @@ pub fn unbind_checked<I: Io>(io: &mut I) -> Result<(), Error> {
     if unbind_readback(io)? & 0x8000_0000 != 0 {
         return Err(Error::Register(NvStatus::STATE_IN_USE));
     }
-    Ok(())
+    wait_for_bind(io)
 }
 
 fn unbind_readback<I: Io>(io: &mut I) -> Result<u32, Error> {

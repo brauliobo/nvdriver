@@ -2541,6 +2541,11 @@ pub(crate) unsafe fn complete_runtime_bar1(slot: usize, deferred: Option<crate::
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn confirm_runtime_bar2_disabled(slot: usize) {
+    unsafe { with_runtime_bar1_engines(|engines| engines.confirm_runtime_bar2_disabled(slot)) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
     let gsp_retired = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
@@ -3647,15 +3652,23 @@ impl Drop for TestRmapiNode {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap()
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
+    const GPU_ID: u32 = 0xec00_0111;
+    let _lock = lock_test_engine_pool();
     let node = test_rmapi_node();
     let engines = test_engine_pool();
-    unsafe { (&mut *engines).set_test_unmap_recovery(42) };
+    unsafe { (&mut *engines).set_test_unmap_recovery(GPU_ID) };
     let result = unsafe { nv_rs_rmapi_close(node.node, CLOSE_SHUTDOWN_OWNER) };
     assert_eq!(result, EBUSY);
     assert_eq!(unsafe { RMAPI_NODE_PTR }, node.node);
-    assert!(unsafe { (&*engines).has_retained_recovery(42) });
+    assert!(unsafe { (&*engines).has_retained_recovery(GPU_ID) });
     unsafe { (&mut *engines).clear_test_engine() };
 }
 

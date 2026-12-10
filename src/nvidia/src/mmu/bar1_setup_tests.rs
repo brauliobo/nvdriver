@@ -593,6 +593,8 @@ struct Recorder {
     mmu_control: u32,
     invalidate_ack_remaining: usize,
     mmu_control_after_invalidate: Option<u32>,
+    invalidate_commands: usize,
+    stall_on_invalidate: Option<usize>,
     flush_commands: usize,
     flush_busy_at: Option<usize>,
     fail_commit: bool,
@@ -621,6 +623,8 @@ impl Recorder {
             mmu_control: 0x20_8001,
             invalidate_ack_remaining: 0,
             mmu_control_after_invalidate: None,
+            invalidate_commands: 0,
+            stall_on_invalidate: None,
             flush_commands: 0,
             flush_busy_at: None,
             fail_commit: false,
@@ -650,6 +654,12 @@ impl bar2_setup::Io for Recorder {
         self.bar0.push(format!("W {offset:x} {value:x}"));
         if offset == FLUSH {
             self.flush_commands += 1;
+        }
+        if offset == 0x10_0cbc {
+            if self.stall_on_invalidate == Some(self.invalidate_commands) {
+                self.mmu_control = 0x1_0000;
+            }
+            self.invalidate_commands += 1;
         }
         if self.fail_commit && offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -2217,15 +2227,77 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
 }
 
 #[test]
+fn checked_init_retains_root_when_second_level_placement_stalls() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero_checked(&mut io, &plan).unwrap();
+    let root_slot = io.next_bar2;
+    io.stall_on_invalidate = Some(io.invalidate_commands + 1);
+    assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+    let (root, second) = (io.levels[0], io.levels[1]);
+    assert_eq!(space.root(), Some(root));
+    assert!(io.released.is_empty());
+
+    io.mmu_control = 0x1_0000;
+    assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+    assert!(io.released.is_empty());
+    assert!(io.bar2_drops.is_empty());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    assert_eq!(io.released, [second, root]);
+    assert_eq!(
+        io.bar2_drops,
+        [
+            (root_slot + PAGE as u32, PAGE as u32),
+            (root_slot, PAGE as u32)
+        ]
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn mailbox_invalidate_timeout_requires_checked_destroy() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero_checked(&mut io, &plan).unwrap();
+    io.stall_on_invalidate = Some(io.invalidate_commands + 4);
+    assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+    assert!(space.needs_destroy());
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(io.released.is_empty());
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
 fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_destroys() {
     struct BindTimeoutIo {
         inner: Recorder,
         bound: bool,
+        busy: bool,
     }
     impl bar2_setup::Io for BindTimeoutIo {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             match offset {
-                BIND_STATUS => Ok(3),
+                BIND_STATUS => Ok(if self.busy { 3 } else { 0 }),
                 BAR1_BLOCK => Ok(if self.bound { 0x8000_0100 } else { 0x100 }),
                 _ => self.inner.read32(offset),
             }
@@ -2299,6 +2371,7 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
     let mut stock_io = BindTimeoutIo {
         inner: Recorder::new(untouched),
         bound: false,
+        busy: true,
     };
     stock_io.inner.mmu_control = 0x1_0000;
     let mut stock_space = Space::new(inputs);
@@ -2317,6 +2390,7 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
     let mut checked_io = BindTimeoutIo {
         inner: Recorder::new(untouched),
         bound: false,
+        busy: true,
     };
     checked_io.inner.mmu_control = 0x20_8001;
     let mut checked_space = Space::new(inputs);
@@ -2365,6 +2439,14 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
     checked_io.inner.bar0.clear();
     assert_eq!(
         checked_space.destroy_checked(&mut checked_io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(checked_space.root(), root);
+    assert!(!checked_io.inner.released.contains(&root.unwrap()));
+    assert!(!checked_io.bound);
+    checked_io.busy = false;
+    assert_eq!(
+        checked_space.destroy_checked(&mut checked_io, &plan),
         Ok(())
     );
     assert!(checked_io
@@ -2372,9 +2454,7 @@ fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_dest
         .bar0
         .iter()
         .any(|event| event == "W 100cbc 800000c5"));
-    unbind(&mut checked_io).unwrap();
     assert!(!checked_io.bound);
-    checked_space.unbound();
     assert_eq!(checked_space.root(), None);
     assert!(!checked_space.is_bound());
     assert_eq!(checked_io.inner.heap.free_ranges(), untouched.free_ranges());

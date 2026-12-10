@@ -348,6 +348,23 @@ impl SysmemPageTree {
         Ok(())
     }
 
+    fn close_owner(
+        &mut self,
+        pools: &mut SemaphorePoolTable,
+        invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
+    ) -> bool {
+        let pending = self.hold == TreeHold::PendingInvalidation;
+        if pending && self.retry_detached_invalidation(pools, invalidate).is_ok() {
+            return false;
+        }
+        self.token = 0;
+        if self.hold.takes_new_mappings() {
+            self.hold = TreeHold::Kept;
+        }
+        self.owner = KEPT_OWNER;
+        pending
+    }
+
     fn references_semaphore_pools(&self) -> bool {
         self.semaphore_pools.iter().any(Option::is_some)
     }
@@ -2313,30 +2330,50 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         };
         let _ = (&mut *file).release(&mut backend);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        pools.release_file_pools(owner);
-        // managed pages go only once unmapped from every tree of the file, a kept one included
+        // Managed pages go only once unmapped from every tree of the file.
         free_managed_ranges_for_owner(owner, true);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        let mut pending = false;
         for tree in trees.iter_mut().filter(|tree| tree.active && tree.owner == owner) {
-            tree.token = 0;
-            if tree.hold.takes_new_mappings() {
-                tree.hold = TreeHold::Kept;
-            }
-            tree.owner = KEPT_OWNER;
+            pending |= tree.close_owner(pools, invalidate_semaphore_tlb);
         }
+        pools.release_file_pools(owner);
+        #[cfg(not(feature = "host"))]
+        if pending {
+            crate::uvm_interface_ffi::queue_backing_reclaim();
+        }
+        #[cfg(feature = "host")]
+        let _ = pending;
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
 
-/// Drains any pending GPU TLB flushes and deferred managed-range page frees
-/// scheduled when `vma_closed` contended on `nv_rs_rmapi_lock`.
+/// Drains deferred GPU TLB flushes and page frees. Returns whether detached
+/// page trees still require a checked invalidation.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
+pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
     drain_deferred_tlb_and_frees(true);
+    unsafe {
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+        retry_pending_tree_invalidations(trees.as_mut_slice(), pools, invalidate_semaphore_tlb)
+    }
+}
+
+fn retry_pending_tree_invalidations(
+    trees: &mut [SysmemPageTree],
+    pools: &mut SemaphorePoolTable,
+    invalidate: impl Fn(u32, u64) -> Result<(), NvStatus>,
+) -> bool {
+    let mut pending = false;
+    for tree in trees.iter_mut().filter(|tree| tree.active && tree.hold == TreeHold::PendingInvalidation) {
+        pending |= tree.retry_detached_invalidation(pools, &invalidate).is_err();
+    }
+    pending
 }
 
 /// # Safety
@@ -2449,6 +2486,47 @@ mod tests {
         assert_eq!(pools.pools.as_slice()[index].tree_refs, 0);
         assert_eq!(pools.release_pool(index, &mut [], |_, _| unreachable!()), Ok(()));
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn closing_file_retires_pending_tree_only_after_checked_invalidation() {
+        use nv_rs_core::rmapi::status::TIMEOUT;
+
+        for confirmed_on_close in [true, false] {
+            let owner = 1;
+            let mut pools = SemaphorePoolTable::new();
+            assert_eq!(pools.alloc(owner, PAGE_4K, PAGE_4K), status::OK);
+            let index = pools.find_pool(owner, PAGE_4K).unwrap();
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = owner;
+            tree.gpu_id = 3;
+            tree.root_phys = 0x8000;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            add_reference(&mut pools, index, &mut tree);
+            tree.finish_va_space_removal(status::OK, &mut pools, |_, _| Err(TIMEOUT));
+
+            assert_eq!(tree.close_owner(&mut pools, |gpu, root| {
+                assert_eq!((gpu, root), (3, 0x8000));
+                confirmed_on_close.then_some(()).ok_or(TIMEOUT)
+            }), !confirmed_on_close);
+            pools.release_file_pools(owner);
+            assert_eq!(tree.active, !confirmed_on_close);
+            if !confirmed_on_close {
+                assert_eq!(tree.owner, KEPT_OWNER);
+                let trees = slice::from_mut(&mut tree);
+                assert!(retry_pending_tree_invalidations(trees, &mut pools, |_, _| Err(TIMEOUT)));
+                assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
+                assert!(!pools.pools.as_slice()[index].pages.is_empty());
+                assert!(!retry_pending_tree_invalidations(trees, &mut pools, |gpu, root| {
+                    assert_eq!((gpu, root), (3, 0x8000));
+                    Ok(())
+                }));
+            }
+            assert!(!tree.active);
+            assert!(pools.pools.as_slice()[index].pages.is_empty());
+            pools.pools.clear_and_free();
+        }
     }
 
     #[test]

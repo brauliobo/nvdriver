@@ -48,7 +48,7 @@
 //! "command failed" path); PMU PostUnload is not run.
 use crate::{
     acr_bringup::{self, AcrIo, Placed, Prepared, WhileLoaded},
-    bar1_bringup::RuntimeHoldError,
+    bar1_bringup::{RuntimeHoldError, RuntimeRetirement},
     device_software,
     dma::LinuxDma,
     fifo_bringup::Between,
@@ -1616,7 +1616,7 @@ pub(crate) struct Level<'a> {
     pub(crate) acr: Option<Result<(), i32>>,
     /// This level's own result; `None` when the ACR level did not call it.
     pub(crate) result: Option<Result<(), i32>>,
-    pub(crate) runtime_retirement: Result<(), i32>,
+    pub(crate) runtime_retirement: Option<RuntimeRetirement>,
     /// Graphics+15ab, once the level read it.
     pub(crate) skip_reset: Option<bool>,
     /// The Graphics level completed its StateUnload after a Falcon start.
@@ -1637,7 +1637,7 @@ impl Between for Level<'_> {
             fixed: None,
             storage: None,
             result: None,
-            runtime_retirement: Ok(()),
+            runtime_retirement: None,
             falcons_started: false,
         };
         self.acr = Some(acr_bringup::run(
@@ -1700,7 +1700,7 @@ struct Inner<'a> {
     /// Storage of the `Persist`.
     storage: Option<Storage>,
     result: Option<Result<(), i32>>,
-    runtime_retirement: Result<(), i32>,
+    runtime_retirement: Option<RuntimeRetirement>,
     falcons_started: bool,
 }
 
@@ -2003,31 +2003,31 @@ fn apply_gv100_ce_pce2lce_setup<R: RegisterIo, D: FnMut(u32)>(
 fn level_status(
     steps: u32,
     runtime_hold: Result<(), RuntimeHoldError>,
-) -> (Result<(), i32>, Result<(), i32>) {
+) -> (Result<(), i32>, Option<RuntimeRetirement>) {
     match runtime_hold {
-        Err(RuntimeHoldError::Startup(error)) => (Err(error), Ok(())),
-        Err(RuntimeHoldError::Retirement { startup, error }) => (startup.and(Err(error)), Err(error)),
-        Ok(()) if steps == STEPS_ALL => (Ok(()), Ok(())),
-        Ok(()) => (Err(-5), Ok(())),
+        Err(RuntimeHoldError::Startup(error)) => (Err(error), None),
+        Err(RuntimeHoldError::Retirement(retirement)) => (retirement.startup.and(Err(retirement.error)), Some(retirement)),
+        Ok(()) if steps == STEPS_ALL => (Ok(()), None),
+        Ok(()) => (Err(-5), None),
     }
 }
 
 #[cfg(test)]
 mod retirement_tests {
-    use super::{RuntimeHoldError, STEPS_ALL, level_status};
+    use super::{RuntimeHoldError, RuntimeRetirement, STEPS_ALL, level_status};
     use crate::adapter_start::bar1_diagnostic_status;
 
     #[test]
     fn runtime_retirement_failure_blocks_bar1_after_graphics_success() {
-        assert_eq!(level_status(STEPS_ALL, Ok(())), (Ok(()), Ok(())));
+        assert!(matches!(level_status(STEPS_ALL, Ok(())), (Ok(()), None)));
         let error = -16;
         for (startup, expected) in [(Ok(()), Err(-16)), (Err(-19), Err(-19))] {
-            let runtime_hold = Err(RuntimeHoldError::Retirement { startup, error });
+            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot: 0 }));
             let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
 
             assert_eq!(result, expected);
-            assert_eq!(runtime_retirement, Err(error));
-            assert_eq!(bar1_diagnostic_status(Ok(()), runtime_retirement), Err(error));
+            assert_eq!(runtime_retirement.unwrap().error, error);
+            assert_eq!(bar1_diagnostic_status(Ok(()), Err(runtime_retirement.unwrap().error)), Err(error));
         }
     }
 
@@ -2049,7 +2049,7 @@ mod retirement_tests {
         }
 
         let mut runtime_result = Ok(());
-        assert_eq!(level_status(STEPS_ALL, runtime_result), (Ok(()), Ok(())));
+        assert!(matches!(level_status(STEPS_ALL, runtime_result), (Ok(()), None)));
         let mut regs = FailingRegs;
         let ce_ready = super::apply_gv100_ce_pce2lce_setup(
             &mut regs,
@@ -2059,7 +2059,7 @@ mod retirement_tests {
         );
         assert!(!ce_ready);
         assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
-        assert_eq!(level_status(STEPS_ALL, runtime_result), (Err(-5), Ok(())));
+        assert!(matches!(level_status(STEPS_ALL, runtime_result), (Err(-5), None)));
     }
 }
 

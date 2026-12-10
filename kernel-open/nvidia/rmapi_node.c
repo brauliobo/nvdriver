@@ -226,17 +226,20 @@ static DEFINE_MUTEX(nv_rs_rmapi_lock);
 
 #ifndef NV_RS_PCI_TEST_EDU
 extern void nv_rs_uvm_reclaim_backings(void);
+extern bool nv_rs_uvm_drain_deferred_work(void);
+void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
 static void nv_rs_uvm_backing_reclaim_workfn(struct work_struct *work)
 {
     nv_rs_uvm_reclaim_backings();
+    if (nv_rs_uvm_drain_deferred_work())
+        nv_rs_uvm_queue_backing_reclaim(true);
 }
 
 static DECLARE_DELAYED_WORK(nv_rs_uvm_backing_reclaim_work, nv_rs_uvm_backing_reclaim_workfn);
 static DEFINE_SPINLOCK(nv_rs_uvm_backing_reclaim_lock);
 static bool nv_rs_uvm_backing_reclaim_stopping;
 
-void nv_rs_uvm_queue_backing_reclaim(bool retry);
 void nv_rs_uvm_queue_backing_reclaim(bool retry)
 {
     unsigned long flags;

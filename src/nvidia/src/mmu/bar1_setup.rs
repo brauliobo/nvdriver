@@ -93,6 +93,7 @@ const DIRECTORY: u64 = 1 << 29;
 pub const BAR1_BLOCK: u32 = 0x1704;
 pub const BAR1_BLOCK_ENABLE: u32 = 1 << 31;
 pub const BIND_STATUS: u32 = 0x1710;
+const BAR1_BIND_BUSY: u32 = 3;
 const FLUSH: u32 = 0x7_0000;
 /// Line the bind loop passes to its timeout check.
 pub const BIND_LINE: u32 = 0x1b8a;
@@ -410,6 +411,7 @@ impl Confirmation {
 enum FailedInitLevel {
     None = 0,
     Placed,
+    Cleared,
     Dropped,
 }
 
@@ -744,19 +746,50 @@ impl Space {
         Ok(Ok(level))
     }
 
-    pub fn release_failed_init_level_after_bar2_retirement<I: Io>(
+    pub fn release_failed_init_levels_after_bar2_retirement<I: Io>(
         &mut self,
         io: &mut I,
     ) -> Result<(), NvStatus> {
-        if self.failed_init_level_state == FailedInitLevel::Placed {
-            io.bar2_drop(self.failed_init_level.bar2, PAGE as u32)?;
-            self.failed_init_level_state = FailedInitLevel::Dropped;
+        self.retire_failed_init_levels(io, None)
+    }
+
+    fn retire_failed_init_levels<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: Option<&Plan>,
+    ) -> Result<(), NvStatus> {
+        if self.created {
+            return Ok(());
         }
-        if self.failed_init_level_state == FailedInitLevel::Dropped {
+        loop {
+            if self.failed_init_level_state == FailedInitLevel::None {
+                self.failed_init_level = if self.directories[0].present {
+                    self.directories[0].present = false;
+                    self.directories[0].level
+                } else if self.upper_count != 0 {
+                    self.upper_count -= 1;
+                    self.upper[usize::from(self.upper_count)]
+                } else {
+                    return Ok(());
+                };
+                self.failed_init_level_state = FailedInitLevel::Placed;
+            }
+            if self.failed_init_level_state == FailedInitLevel::Placed {
+                if let Some(plan) = plan {
+                    let at = plan
+                        .entry_offset(u64::from(self.failed_init_level.bar2))
+                        .map_err(status)?;
+                    publish_bar2_entry(io, plan, at, bar2_setup::SPARSE_PTE, Invalidate::Checked)?;
+                }
+                self.failed_init_level_state = FailedInitLevel::Cleared;
+            }
+            if self.failed_init_level_state == FailedInitLevel::Cleared {
+                io.bar2_drop(self.failed_init_level.bar2, PAGE as u32)?;
+                self.failed_init_level_state = FailedInitLevel::Dropped;
+            }
             io.release_level(self.failed_init_level.address)?;
             self.failed_init_level_state = FailedInitLevel::None;
         }
-        Ok(())
     }
 
     fn copy_run<I: Io>(
@@ -869,7 +902,9 @@ impl Space {
             let level = match self.level(io, plan, policy)? {
                 Ok(level) => level,
                 Err(status) => {
-                    self.unwind_create(io, plan)?;
+                    if policy == Invalidate::Stock {
+                        self.unwind_create(io, plan)?;
+                    }
                     return Ok(Err(status));
                 }
             };
@@ -897,10 +932,12 @@ impl Space {
             let level = match self.level(io, plan, policy)? {
                 Ok(level) => level,
                 Err(status) => {
-                    if full != 0 {
-                        Self::fill_run(io, plan, lowest.bar2, (full * 8) as u32)?;
+                    if policy == Invalidate::Stock {
+                        if full != 0 {
+                            Self::fill_run(io, plan, lowest.bar2, (full * 8) as u32)?;
+                        }
+                        self.unwind_create(io, plan)?;
                     }
-                    self.unwind_create(io, plan)?;
                     return Ok(Err(status));
                 }
             };
@@ -962,17 +999,10 @@ impl Space {
         if self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if self.failed_init_level_state != FailedInitLevel::None {
-            if policy == Invalidate::Stock {
-                return Err(NvStatus::INVALID_ARGUMENT);
-            }
-            if self.failed_init_level_state == FailedInitLevel::Placed {
-                let at = plan
-                    .entry_offset(u64::from(self.failed_init_level.bar2))
-                    .map_err(status)?;
-                publish_bar2_entry(io, plan, at, bar2_setup::SPARSE_PTE, policy)?;
-            }
-            self.release_failed_init_level_after_bar2_retirement(io)?;
+        if policy == Invalidate::Checked {
+            self.retire_failed_init_levels(io, Some(plan))?;
+        } else if self.failed_init_level_state != FailedInitLevel::None || self.upper_count != 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
         if policy == Invalidate::Checked && self.block_placed && !self.block_zero.satisfies(policy)
         {
@@ -982,11 +1012,14 @@ impl Space {
             Ok(Ok(root)) => root,
             Ok(Err(status)) => return Ok(status),
             Err(err) => {
-                self.release_init_levels(io);
+                if policy == Invalidate::Stock {
+                    self.release_init_levels(io);
+                }
                 return Err(err);
             }
         };
         self.created = true;
+        self.checked_teardown = policy == Invalidate::Checked;
         if self.inputs.mailbox {
             let limit = self.heap_limit().min(MAILBOX_LIMIT - 1);
             let va = self
@@ -1014,19 +1047,11 @@ impl Space {
         io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
         io.write_combine_flush();
         self.bound = true;
-        self.checked_teardown = policy == Invalidate::Checked;
-        io.bind_timeout_start();
-        let mut last = NvStatus::OK;
-        while io.read32(BIND_STATUS)? & 3 != 0 {
-            if last == bar2_setup::TIMEOUT {
-                if matches!(policy, Invalidate::Checked) {
-                    return Ok(bar2_setup::TIMEOUT);
-                }
-                // kbusDestroyBar1 _nv039357rm; the register keeps its value.
+        if !wait_for_bind(io)? {
+            if policy == Invalidate::Stock {
                 self.destroy(io, plan)?;
-                return Ok(bar2_setup::TIMEOUT);
             }
-            last = io.bind_timeout_check();
+            return Ok(bar2_setup::TIMEOUT);
         }
         self.checked_teardown = false;
         self.init_confirmation = policy.confirmation();
@@ -2140,6 +2165,16 @@ impl Space {
             self.top_level_released = false;
             self.upper_count = index as u8 + 1;
         }
+        if policy == Invalidate::Checked && self.bound {
+            unbind(io)?;
+            if io.read32(BAR1_BLOCK)? & BAR1_BLOCK_ENABLE != 0 {
+                return Err(crate::rmapi::status::INVALID_STATE);
+            }
+            if !wait_for_bind(io)? {
+                return Err(bar2_setup::TIMEOUT);
+            }
+            self.unbound();
+        }
         if self.upper_count != 0 {
             let root = self.upper_level(0)?;
             if !self.top_level_released {
@@ -2177,6 +2212,18 @@ impl Space {
     pub fn unbound(&mut self) {
         self.bound = false;
     }
+}
+
+fn wait_for_bind<I: Io>(io: &mut I) -> Result<bool, NvStatus> {
+    io.bind_timeout_start();
+    let mut last = NvStatus::OK;
+    while io.read32(BIND_STATUS)? & BAR1_BIND_BUSY != 0 {
+        if last == bar2_setup::TIMEOUT {
+            return Ok(false);
+        }
+        last = io.bind_timeout_check();
+    }
+    Ok(true)
 }
 
 /// KernelBus+478 _nv039617rm: 0x1704 is read and written back with the mode
