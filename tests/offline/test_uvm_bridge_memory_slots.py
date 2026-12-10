@@ -144,6 +144,7 @@ static bool filter_failed;
 static unsigned page_frees;
 static unsigned filter_calls;
 static unsigned handoffs;
+static unsigned release_calls;
 static bool g_bridge_lock;
 static u64 handed_handle[2];
 static size_t handed_pages[2][4];
@@ -202,6 +203,12 @@ static u32 nv_rs_uvm_iface_retain_channel_pages(u64 handle, size_t userd_cpu, si
     handed_pages[handoffs][2] = gpfifo_cpu;
     handed_pages[handoffs++][3] = gpfifo_size;
     return NV_OK;
+}
+
+static void nv_rs_uvm_iface_release_session_completions(void)
+{
+    assert(!g_bridge_lock && page_frees == 3 && handoffs == 1);
+    ++release_calls;
 }
 
 static u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out)
@@ -388,10 +395,10 @@ int main(void)
         assert(reserved->pages.userd_cpu);
         struct nv_rs_bridge_chan_pages live_pages = live->pages;
         assert(reserved && reserved->used && reserved->handle == 0);
-        page_frees = filter_calls = handoffs = 0;
+        page_frees = filter_calls = handoffs = release_calls = 0;
 
         nv_rs_uvm_bridge_exit();
-        assert(filter_calls == 1);
+        assert(filter_calls == 1 && release_calls == 1);
         assert(page_frees == 3 && handoffs == 1);
         assert_handoff(0, tracked_handle, live_pages);
         assert_slot_cleared(live);

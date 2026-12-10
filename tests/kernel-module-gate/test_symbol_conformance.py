@@ -23,7 +23,7 @@ class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
         uvm_syms = [f"nvUvmInterfaceSym{i:02d}" for i in range(76)]
         rust_syms = [f"nv_rs_uvm_iface_sym{i:02d}" for i in range(76)]
-        rust_syms += ["nv_rs_uvm_iface_filter_live_channels", "nv_rs_uvm_iface_retain_channel_pages"]
+        rust_syms += sorted(uvm_check.REQUIRED_BRIDGE_HELPERS)
         crc = "0x12345678" if modversions else "0x00000000"
         return {
             "stock_uvm_ko": "/fake/nvidia-uvm.ko",
@@ -98,7 +98,7 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertTrue(report["checks"]["r620_access_bits_handlers_wired"])
 
     def test_uvm_rejects_wrong_bridge_helper_with_correct_import_count(self) -> None:
-        for helper in ("nv_rs_uvm_iface_filter_live_channels", "nv_rs_uvm_iface_retain_channel_pages"):
+        for helper in sorted(uvm_check.REQUIRED_BRIDGE_HELPERS):
             with self.subTest(helper=helper):
                 inputs = self._uvm_base_inputs(modversions=False)
                 replacement = "nv_rs_uvm_iface_unrelated"

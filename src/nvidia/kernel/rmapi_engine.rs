@@ -17375,12 +17375,8 @@ mod tests {
         );
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
-        assert_eq!(
-            unsafe { test_iface_registry() }.session_create().err(),
-            Some(status::INSUFFICIENT_RESOURCES)
-        );
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
         let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(held[0]) },
             status::INVALID_OBJECT_HANDLE.0
@@ -17389,6 +17385,62 @@ mod tests {
         for handle in held[1..].iter().copied().chain(live).chain([replacement]) {
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
         }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_session_destroy_retry_observes_completion_until_bridge_exit() {
+        use crate::uvm_interface_ffi::{
+            clear_iface_storage, nv_rs_uvm_iface_release_session_completions,
+            nv_rs_uvm_iface_session_destroy, nv_rs_uvm_reclaim_backings, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_dispatch::{UvmChannelScope, UvmDestroyParent};
+
+        let _fixture = UvmFfiFixture::new();
+        let defer = || {
+            let iface = unsafe { test_iface_registry() };
+            let (session, _) = iface.session_create().unwrap();
+            let scope = UvmChannelScope::Parent(UvmDestroyParent::Session(session));
+            iface.begin_channel_scope_destroy(scope).unwrap();
+            session
+        };
+
+        let acknowledged = defer();
+        let unacknowledged = defer();
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(acknowledged) }, status::OK.0);
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(acknowledged) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
+
+        let retiring = defer();
+        unsafe { nv_rs_uvm_iface_release_session_completions() };
+        assert!(unsafe { test_iface_registry() }.has_session(retiring));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(unacknowledged) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert!(!unsafe { test_iface_registry() }.has_session(retiring));
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(retiring) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
+
+        let next = defer();
+        unsafe { nv_rs_uvm_reclaim_backings() };
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(next) }, status::OK.0);
+
+        let retiring_at_shutdown = defer();
+        unsafe {
+            clear_iface_storage();
+            nv_rs_uvm_reclaim_backings();
+        }
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_session_destroy(retiring_at_shutdown) },
+            status::INVALID_OBJECT_HANDLE.0
+        );
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

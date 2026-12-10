@@ -2484,7 +2484,7 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
-        crate::uvm_interface_ffi::clear_pma_storage();
+        crate::uvm_interface_ffi::clear_iface_storage();
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
             free_managed_range_slot(slot, true);

@@ -2,7 +2,7 @@
 //!
 //! Implements the exact lifecycle, ref-counting, error codes, and C-ABI struct filling of
 //! `/usr/src/nvidia-srv-580.178.04/nvidia/nv_uvm_interface.c` across all supported NVIDIA
-//! architectures (Maxwell through Blackwell) without heap allocation.
+//! architectures (Maxwell through Blackwell).
 
 use super::device::{ARCH_VOLTA, ARCH_VOLTA2};
 use super::va_space::GpuProperties;
@@ -30,7 +30,6 @@ pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub const MAX_UVM_GPUS: usize = 16;
 pub const MAX_UVM_SESSIONS: usize = 32;
-const MAX_UVM_SESSION_RECORDS: usize = MAX_UVM_SESSIONS + 64;
 pub const MAX_UVM_DEVICES: usize = 64;
 pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
@@ -535,14 +534,14 @@ struct SessionSlot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionState {
     Active,
-    Retiring,
-    AwaitingAcknowledgment,
+    Retiring { acknowledge: bool },
 }
 
-impl SessionSlot {
-    fn is_live(self) -> bool {
-        self.state != SessionState::AwaitingAcknowledgment
-    }
+pub trait SessionCompletionStorage {
+    fn reserve(&mut self, additional: usize) -> bool;
+    fn push_reserved(&mut self, session: u64);
+    fn take(&mut self, session: u64) -> bool;
+    fn clear(&mut self, keep_capacity: bool);
 }
 
 #[derive(Clone, Copy)]
@@ -835,9 +834,10 @@ struct CslContextSlot {
 }
 
 /// RM-side state backing all `nvUvmInterface*` exports.
-pub struct UvmInterfaceRegistry<S: PmaStorage> {
+pub struct UvmInterfaceRegistry<S: PmaStorage, C: SessionCompletionStorage> {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
-    sessions: [Option<SessionSlot>; MAX_UVM_SESSION_RECORDS],
+    sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
+    session_completions: C,
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
     address_spaces: [Option<AddressSpaceSlot>; MAX_UVM_ADDRESS_SPACES],
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
@@ -865,15 +865,17 @@ pub struct UvmInterfaceRegistry<S: PmaStorage> {
     next_gpu_va: u64,
 }
 
-impl<S: PmaStorage> UvmInterfaceRegistry<S> {
-    pub const fn with_pma_storage(
+impl<S: PmaStorage, C: SessionCompletionStorage> UvmInterfaceRegistry<S, C> {
+    pub const fn with_storage(
         ats_supported: bool,
         conf_computing_enabled: bool,
         pma: S,
+        session_completions: C,
     ) -> Self {
         Self {
             gpus: [None; MAX_UVM_GPUS],
-            sessions: [None; MAX_UVM_SESSION_RECORDS],
+            sessions: [None; MAX_UVM_SESSIONS],
+            session_completions,
             devices: [None; MAX_UVM_DEVICES],
             address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
@@ -991,52 +993,49 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// `nvUvmInterfaceSessionCreate` (`nv_uvm_interface.c:198-218`).
     pub fn session_create(&mut self) -> Result<(u64, UvmPlatformInfo), NvStatus> {
-        if self
+        let index = self
             .sessions
             .iter()
-            .flatten()
-            .filter(|slot| slot.is_live())
-            .count()
-            >= MAX_UVM_SESSIONS
-        {
-            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+            .position(Option::is_none)
+            .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
+        if !self.session_completions.reserve(MAX_UVM_SESSIONS) {
+            return Err(status::NO_MEMORY);
         }
         let handle = self.alloc_handle();
-        for slot in &mut self.sessions {
-            if slot.is_none() {
-                *slot = Some(SessionSlot {
-                    handle,
-                    state: SessionState::Active,
-                });
-                return Ok((
-                    handle,
-                    UvmPlatformInfo {
-                        ats_supported: u8::from(self.ats_supported),
-                        conf_computing_enabled: u8::from(self.conf_computing_enabled),
-                    },
-                ));
-            }
-        }
-        Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        self.sessions[index] = Some(SessionSlot {
+            handle,
+            state: SessionState::Active,
+        });
+        Ok((
+            handle,
+            UvmPlatformInfo {
+                ats_supported: u8::from(self.ats_supported),
+                conf_computing_enabled: u8::from(self.conf_computing_enabled),
+            },
+        ))
     }
 
     pub fn has_session(&self, session: u64) -> bool {
         self.sessions
             .iter()
             .flatten()
-            .any(|slot| slot.handle == session && slot.is_live())
+            .any(|slot| slot.handle == session)
     }
 
     pub fn take_completed_retiring_session(&mut self, session: u64) -> bool {
-        let Some(slot) = self.sessions.iter_mut().find(|slot| {
-            slot.is_some_and(|s| {
-                s.handle == session && s.state == SessionState::AwaitingAcknowledgment
-            })
-        }) else {
-            return false;
-        };
-        *slot = None;
-        true
+        self.session_completions.take(session)
+    }
+
+    pub fn release_session_completions(&mut self, keep_active_capacity: bool) {
+        let mut has_active = false;
+        for slot in self.sessions.iter_mut().flatten() {
+            match &mut slot.state {
+                SessionState::Active => has_active = true,
+                SessionState::Retiring { acknowledge } => *acknowledge = false,
+            }
+        }
+        self.session_completions
+            .clear(keep_active_capacity && has_active);
     }
 
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
@@ -1049,28 +1048,28 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     fn finish_session_destroy(&mut self, session: u64, await_acknowledgment: bool) -> NvStatus {
-        for slot in &mut self.sessions {
-            if slot.is_some_and(|s| s.handle == session && s.is_live()) {
-                *slot = await_acknowledgment.then_some(SessionSlot {
-                    handle: session,
-                    state: SessionState::AwaitingAcknowledgment,
-                });
-                for idx in 0..MAX_UVM_DEVICES {
-                    if let Some(d) = self.devices[idx] {
-                        if d.session_handle == session {
-                            self.device_destroy(d.handle);
-                        }
-                    }
+        let Some(slot) = find_first_slot(&mut self.sessions, |slot| slot.handle == session) else {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        };
+        let retired = slot.take().unwrap();
+        for idx in 0..MAX_UVM_DEVICES {
+            if let Some(d) = self.devices[idx] {
+                if d.session_handle == session {
+                    self.device_destroy(d.handle);
                 }
-                for p2p in self.p2p_objects.iter_mut() {
-                    if p2p.is_some_and(|p| p.session_handle == session) {
-                        *p2p = None;
-                    }
-                }
-                return NvStatus::OK;
             }
         }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        for p2p in self.p2p_objects.iter_mut() {
+            if p2p.is_some_and(|p| p.session_handle == session) {
+                *p2p = None;
+            }
+        }
+        if await_acknowledgment
+            && matches!(retired.state, SessionState::Retiring { acknowledge: true })
+        {
+            self.session_completions.push_reserved(session);
+        }
+        NvStatus::OK
     }
 
     /// `nvUvmInterfaceDeviceCreate` (`nv_uvm_interface.c:232-256`).
@@ -1079,9 +1078,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .sessions
             .iter()
             .flatten()
-            .find(|slot| slot.handle == session && slot.is_live())
+            .find(|slot| slot.handle == session)
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-        if session_slot.state == SessionState::Retiring {
+        if matches!(session_slot.state, SessionState::Retiring { .. }) {
             return Err(status::INVALID_STATE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
@@ -1414,9 +1413,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     .sessions
                     .iter_mut()
                     .flatten()
-                    .find(|slot| slot.handle == session && slot.is_live())
+                    .find(|slot| slot.handle == session)
                     .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-                slot.state = SessionState::Retiring;
+                if slot.state == SessionState::Active {
+                    slot.state = SessionState::Retiring { acknowledge: true };
+                }
             }
         }
         for device in self.devices.iter_mut().flatten() {
@@ -1488,7 +1489,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .sessions
             .iter()
             .flatten()
-            .filter(|slot| slot.state == SessionState::Retiring)
+            .filter(|slot| matches!(slot.state, SessionState::Retiring { .. }))
             .map(|slot| UvmDestroyParent::Session(slot.handle))
             .chain(
                 self.devices
@@ -3342,7 +3343,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         NvStatus::OK
     }
 
-    pub fn clear_pma_storage(&mut self) {
+    pub fn clear_storage(&mut self) {
+        self.release_session_completions(false);
         self.pma.clear();
     }
 
@@ -3830,16 +3832,70 @@ fn find_first_slot<T: Copy>(
 
 #[cfg(test)]
 mod tests {
-    type UvmInterfaceRegistry = super::UvmInterfaceRegistry<TestPmaStorage>;
+    type UvmInterfaceRegistry = super::UvmInterfaceRegistry<TestPmaStorage, std::vec::Vec<u64>>;
+
+    impl SessionCompletionStorage for std::vec::Vec<u64> {
+        fn reserve(&mut self, additional: usize) -> bool {
+            self.try_reserve(additional).is_ok()
+        }
+
+        fn push_reserved(&mut self, session: u64) {
+            self.push(session);
+        }
+
+        fn take(&mut self, session: u64) -> bool {
+            let Some(index) = self.iter().rposition(|&completed| completed == session) else {
+                return false;
+            };
+            self.swap_remove(index);
+            true
+        }
+
+        fn clear(&mut self, keep_capacity: bool) {
+            if keep_capacity {
+                self.clear();
+            } else {
+                *self = Self::new();
+            }
+        }
+    }
 
     impl UvmInterfaceRegistry {
         fn new(ats: bool, confidential: bool) -> Self {
-            Self::with_pma_storage(ats, confidential, TestPmaStorage::default())
+            Self::with_storage(
+                ats,
+                confidential,
+                TestPmaStorage::default(),
+                std::vec::Vec::new(),
+            )
         }
     }
 
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn unacknowledged_completions_leave_room_for_all_live_sessions() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let completed: [u64; 96] = core::array::from_fn(|_| {
+            let (session, _) = reg.session_create().unwrap();
+            let scope = UvmChannelScope::Parent(UvmDestroyParent::Session(session));
+            reg.begin_channel_scope_destroy(scope).unwrap();
+            assert_eq!(reg.complete_retiring_session(session), NvStatus::OK);
+            assert!(!reg.has_session(session));
+            session
+        });
+        for _ in 0..MAX_UVM_SESSIONS {
+            reg.session_create().unwrap();
+        }
+        assert_eq!(
+            reg.session_create().err(),
+            Some(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        for session in completed {
+            assert!(reg.take_completed_retiring_session(session));
+        }
+    }
 
     #[test]
     fn active_page_directory_follows_aperture_and_unset_restores_default() {

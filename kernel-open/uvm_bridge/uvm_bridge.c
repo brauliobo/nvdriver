@@ -25,6 +25,7 @@ extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
 extern u32 nv_rs_uvm_iface_session_destroy(u64 session);
+extern void nv_rs_uvm_iface_release_session_completions(void);
 extern u32 nv_rs_uvm_iface_device_create(u64 session, const u8 *uuid, u64 *device_out);
 extern void nv_rs_uvm_iface_device_destroy(u64 device);
 extern u32 nv_rs_uvm_iface_get_gpu_info(const u8 *uuid, const void *client_info, void *out_info);
@@ -1878,6 +1879,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 				bridge_chan_free_pages(pages);
 		}
 	}
+	nv_rs_uvm_iface_release_session_completions();
 }
 
 static int __init nv_rs_uvm_bridge_init(void)

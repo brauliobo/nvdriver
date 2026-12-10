@@ -32,7 +32,8 @@ use nv_rs_core::uvm::interface_abi::{
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::uvm::interface_dispatch::UvmSysmemReclaim;
 use nv_rs_core::uvm::interface_dispatch::{
-    PmaRange, PmaStorage, UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmPageDirectoryRoot,
+    PmaRange, PmaStorage, SessionCompletionStorage, UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor,
+    UvmGpuPlatformInfo, UvmPageDirectoryRoot,
     UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES,
     NV_ERR_NOT_SUPPORTED,
 };
@@ -49,7 +50,7 @@ unsafe extern "C" {
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
     nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
 pub(crate) type UvmInterfaceRegistry =
-    nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<KernelPmaStorage>;
+    nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<KernelPmaStorage, AutoKernelVec<u64>>;
 static mut UVM_IFACE: UvmInterfaceRegistry = new_iface_registry();
 
 pub(crate) struct KernelPmaStorage {
@@ -58,13 +59,14 @@ pub(crate) struct KernelPmaStorage {
 }
 
 pub(crate) const fn new_iface_registry() -> UvmInterfaceRegistry {
-    UvmInterfaceRegistry::with_pma_storage(
+    UvmInterfaceRegistry::with_storage(
         false,
         false,
         KernelPmaStorage {
             entries: AutoKernelVec::new(),
             free_batch: AutoKernelVec::new(),
         },
+        AutoKernelVec::new(),
     )
 }
 
@@ -102,8 +104,37 @@ impl PmaStorage for KernelPmaStorage {
     }
 }
 
-pub(crate) unsafe fn clear_pma_storage() {
-    unsafe { iface_mut().clear_pma_storage() };
+impl SessionCompletionStorage for AutoKernelVec<u64> {
+    fn reserve(&mut self, additional: usize) -> bool {
+        self.0.reserve(additional)
+    }
+
+    fn push_reserved(&mut self, session: u64) {
+        self.0.push(session).unwrap();
+    }
+
+    fn take(&mut self, session: u64) -> bool {
+        let Some(index) = self.0.iter().rposition(|&completed| completed == session) else {
+            return false;
+        };
+        let last = self.0.pop().unwrap();
+        if let Some(slot) = self.0.as_mut_slice().get_mut(index) {
+            *slot = last;
+        }
+        true
+    }
+
+    fn clear(&mut self, keep_capacity: bool) {
+        if keep_capacity {
+            self.0.clear();
+        } else {
+            self.0.clear_and_free();
+        }
+    }
+}
+
+pub(crate) unsafe fn clear_iface_storage() {
+    unsafe { iface_mut().clear_storage() };
 }
 #[cfg(not(nv_rs_edu_guest))]
 static mut RETAINED_BRIDGE_CHAN_PAGES: [Option<RetainedBridgeChanPages>; UVM_INST_SCRATCH_LEN] =
@@ -828,6 +859,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     free_retired_access_bits_bufs(&ab_bufs[..count]);
     finish_retiring_parents();
     st.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_release_session_completions() {
+    let _guard = unsafe { LockGuard::acquire() };
+    unsafe { iface_mut() }.release_session_completions(true);
 }
 
 #[unsafe(no_mangle)]
