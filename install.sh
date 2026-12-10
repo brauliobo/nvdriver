@@ -216,11 +216,15 @@ require_kernel_module_build_ids() {
 unload_driver() {
   echo "== unload =="
   if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+    persistenced_was_active=1
     sudo touch "$persistenced_pending"
     sudo systemctl stop nvidia-persistenced 2>/dev/null || true
   fi
   for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-    if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
+    if mountpoint -q "$f" 2>/dev/null; then
+      dev_nodes_were_bound=1
+      sudo umount "$f" 2>/dev/null || true
+    fi
   done
   if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
@@ -262,13 +266,20 @@ require_kernel_module_build_ids
 if [ -d /sys/module/nvidia_rs ]; then
   require_loaded_module_build_id nvidia_rs
 fi
-activation_status=0
-prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || activation_status=$?
+preflight_status=0
+prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || preflight_status=$?
 persistenced_pending=/run/nvdriver-persistenced.was-active
-case "$activation_status" in
-  0) unload_driver ;;
+persistenced_was_active=0
+dev_nodes_were_bound=0
+case "$preflight_status" in
+  0)
+    restore_dir=$(mktemp -d)
+    trap 'rm -rf "$restore_dir"' EXIT
+    sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$INSTALL_DIR/nvidia_rs.ko"
+    unload_driver
+    ;;
   2) ;;
-  *) exit "$activation_status" ;;
+  *) exit "$preflight_status" ;;
 esac
 
 echo "== install =="
@@ -472,18 +483,35 @@ EOF
   fi
 fi
 
-if [ "$activation_status" = 0 ]; then
-  echo "== reload =="
-  sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || activation_status=$?
+restart_persistenced() {
+  if sudo systemctl start nvidia-persistenced 2>/dev/null; then
+    sudo rm "$persistenced_pending"
+  else
+    echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+  fi
+}
+
+if [ "$preflight_status" = 2 ]; then
+  release_sudo_dma_retention_lock
+  echo "WARN: nvdriver files updated on disk." \
+    "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
+  install_volta_forever
+  exit 0
 fi
+
+echo "== reload =="
+activation_status=0
+sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || activation_status=$?
 case "$activation_status" in
   0) ;;
   2)
-    release_sudo_dma_retention_lock
-    echo "WARN: nvdriver files updated on disk." \
-      "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
-    install_volta_forever
-    exit 0
+    if sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir"; then
+      if [ "$dev_nodes_were_bound" = 1 ]; then
+        sudo bash tools/bind_dev_nodes.sh --bind || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
+      fi
+      [ "$persistenced_was_active" = 0 ] || restart_persistenced
+    fi
+    exit 1
     ;;
   *) exit "$activation_status" ;;
 esac
@@ -528,11 +556,7 @@ case "$verify_status" in
 esac
 echo "nvdriver installed and verified."
 if [ -f "$persistenced_pending" ]; then
-  if sudo systemctl start nvidia-persistenced 2>/dev/null; then
-    sudo rm "$persistenced_pending"
-  else
-    echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
-  fi
+  restart_persistenced
 fi
 
 release_sudo_dma_retention_lock

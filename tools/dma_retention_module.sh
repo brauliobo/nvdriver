@@ -71,6 +71,50 @@ insmod_with_supported_nvdriver_args() (
     insmod "$module" "$@"
 )
 
+save_dma_retention_core() (
+    dir=$1
+    shift
+    core=/sys/module/nvidia_rs
+    retention=/sys/module/nvidia_rs_dma_retention
+    [ -e "$retention/holders/nvidia_rs" ] || return 0
+
+    installed=$(modinfo -n nvidia_rs 2>/dev/null) || installed=
+    for module in "$installed" "$@"; do
+        [ -f "$module" ] || continue
+        case "$module" in *.ko|*.ko.gz|*.ko.xz|*.ko.zst) ;; *) continue ;; esac
+        saved="$dir/nvidia_rs.ko${module##*.ko}"
+        cp -- "$module" "$saved" || return 1
+        if running_module_matches_build nvidia_rs "$saved"; then
+            for parameter in "$core"/parameters/*; do
+                [ -r "$parameter" ] || continue
+                cp -- "$parameter" "$dir/parameter.${parameter##*/}" || return 1
+            done
+            cp -- "$retention/notes/.note.gnu.build-id" "$dir/retention-build-id"
+            return "$?"
+        fi
+        rm -- "$saved" || return 1
+    done
+    return 0
+)
+
+restore_dma_retention_core() (
+    dir=$1 target=${2:-}
+    cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id || return 1
+    module=$(dma_retention_pair_member "$dir" nvidia_rs) || return 1
+    set --
+    for parameter in "$dir"/parameter.*; do
+        [ -f "$parameter" ] || continue
+        name=${parameter##*/parameter.}
+        if [ -n "$target" ] && [ "$name" = pci_target ]; then
+            continue
+        fi
+        value=$(cat "$parameter") || return 1
+        [ "$value" = '(null)' ] || set -- "$@" "$name=$value"
+    done
+    [ -z "$target" ] || set -- "$@" "pci_target=$target"
+    insmod_with_supported_nvdriver_args "$module" "$@"
+)
+
 stage_dma_retention_pair() (
     source=$1 dest=$2
     shift 2
@@ -121,8 +165,12 @@ prepare_dma_retention() (
             replaceable_refs=1
         fi
         if [ "$refs" != "$replaceable_refs" ]; then
-            echo "Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred." \
-                "nvidia_rs_dma_retention is pinned." >&2
+            if [ "$mode" = preflight ]; then
+                echo "Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred." \
+                    "nvidia_rs_dma_retention is pinned." >&2
+            else
+                echo "ABORT: nvidia_rs_dma_retention is pinned and cannot be replaced." >&2
+            fi
             return 2
         fi
         [ "$mode" = preflight ] && return 0

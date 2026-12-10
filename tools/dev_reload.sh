@@ -111,11 +111,17 @@ rmmod_wait() {
 acquire_sudo_dma_retention_lock || exit 1
 prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
+restore_dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$restore_dir"' EXIT
+sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$KO" kernel-open/nvidia_rs.ko || exit 1
+
 REBIND=0
+PERSISTED=0
 if [ -e /sys/module/nvidia_rs ]; then
-    PERSISTED=0
-    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
-    sudo systemctl stop nvidia-persistenced 2>/dev/null
+    if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        PERSISTED=1
+        sudo systemctl stop nvidia-persistenced 2>/dev/null
+    fi
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
@@ -173,7 +179,27 @@ if [ -e /sys/module/nvidia_rs ]; then
     rmmod_wait nvidia_rs || exit 1
 fi
 
-sudo sh tools/load_nvdriver_module.sh --locked "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+activation_status=0
+sudo sh tools/load_nvdriver_module.sh --locked "$KO" "$@" || activation_status=$?
+case "$activation_status" in
+    0) ;;
+    2)
+        if sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
+            release_sudo_dma_retention_lock || exit 1
+            sudo udevadm settle || echo "udev settle failed" >&2
+            if [ "$REBIND" -ne 0 ]; then
+                sudo bash tools/bind_dev_nodes.sh --bind || echo "failed to rebind /dev/nvidia* node aliases" >&2
+            fi
+            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced
+        fi
+        exit 1
+        ;;
+    *)
+        echo "insmod failed"
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+        exit 1
+        ;;
+esac
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }

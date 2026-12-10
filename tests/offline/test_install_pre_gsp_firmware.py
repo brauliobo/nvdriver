@@ -38,7 +38,21 @@ modprobe() {
         *) return 1 ;;
     esac
 }
-modinfo() { if [ "$1" = -n ]; then echo fixture; else /work/host-tools/modinfo "$@"; fi; }
+modinfo() {
+    if [ "$1" = -n ]; then
+        echo /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko
+    else
+        /work/host-tools/modinfo "$@"
+    fi
+}
+unbind() {
+    read -r bdf
+    printf '%s\n' "$bdf" >> /work/unbind-events
+    rmdir "/sys/bus/pci/drivers/nvidia_rs/$bdf"
+    if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
+        printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
+    fi
+}
 insmod() {
     local filename=$1 module=${1##*/}
     module=${module%.ko}
@@ -47,6 +61,10 @@ insmod() {
         [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
         shift
         printf '%s\n' "$@" > /work/modprobe-args
+        if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
+            mkdir /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs
+            printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
+        fi
     fi
     mkdir -p "/sys/module/$module/notes"
     if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
@@ -69,7 +87,7 @@ sudo() {
     case "$1:${!#}" in
         -n:*) shift; sudo "$@" ;;
         modprobe:-c|rmmod:*) "$@" ;;
-        tee:/sys/bus/pci/drivers/nvidia_rs/unbind) cat >> /work/unbind-events ;;
+        tee:/sys/bus/pci/drivers/nvidia_rs/unbind) unbind ;;
         install:/lib/firmware/*|install:/lib/modules/*) "$@" ;;
         sh:*) shift; bash "$@" ;;
         tee:/lib/modules/*) "$@" ;;
@@ -147,7 +165,7 @@ class InstallPreGspFirmware(unittest.TestCase):
 
     def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
                  saved_options=None, refuse_target=False, missing_note=None, persistenced=False, retry=False,
-                 working_core=False, lock_mode=None, **settings):
+                 working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             tmp = work / "tmp"
@@ -209,6 +227,13 @@ class InstallPreGspFirmware(unittest.TestCase):
                 core_note.write_bytes(previous)
                 binding.mkdir(parents=True)
                 (retention / "holders/nvidia_rs").mkdir(parents=True)
+            if previous_core is not None:
+                installed = work / "modules/test-kernel/updates/nvdriver"
+                installed.mkdir(parents=True)
+                shutil.copyfile(previous_module if previous_core == "matching" else built, installed / "nvidia_rs.ko")
+                params = core_note.parent.parent / "parameters"
+                params.mkdir()
+                (params / "pci_target").write_text("0000:01:00.0\n")
             if saved_options is not None:
                 (modprobe_config / "10-site.conf").write_text(saved_options)
             if persistenced:
@@ -238,6 +263,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 """)
             options = []
             defaults = {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", "MISSING_NOTE": missing_note}
+            if pin_on_unbind:
+                defaults["PIN_ON_UNBIND"] = "1"
             for name, value in {**defaults, **settings}.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
@@ -267,6 +294,29 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertNotIn("== unload ==", proc.stdout)
                 self.assertFalse((work / "module-commands").exists())
                 self.assertFalse((work / "service-events").exists())
+                return proc
+            if pin_on_unbind:
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("installed and verified", proc.stdout)
+                self.assertEqual(list(tmp.iterdir()), [])
+                self.assertEqual((work / "unbind-events").read_text(), "0000:01:00.0\n")
+                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
+                restored = previous_core == "matching"
+                self.assertEqual((retention / "refcnt").read_text(), f"{1 + restored}\n")
+                expected = ["rmmod nvidia_rs", "insmod nvidia_rs"] if restored else ["rmmod nvidia_rs"]
+                self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
+                self.assertEqual(core_note.exists(), restored)
+                self.assertEqual((work / "service-active").exists(), restored and persistenced)
+                events = work / "service-events"
+                self.assertEqual(events.read_text().splitlines() if events.exists() else [],
+                                 (["stop", "start"] if restored else ["stop"]) if persistenced else [])
+                if restored:
+                    self.assertEqual(core_note.read_bytes(), previous)
+                    self.assertIn("previous nvidia_rs core restored", proc.stderr)
+                    self.assertEqual((work / "modprobe-args").read_text(), "pci_target=0000:01:00.0\n")
+                else:
+                    self.assertIn("nvidia_rs core is unloaded", proc.stderr)
+                    self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
                 return proc
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
@@ -507,6 +557,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 
     def test_persistenced_stays_active_until_deferred_activation_is_retried(self):
         self.exercise(PACKS, retention_refs=2, working_core=True, persistenced=True, retry=True)
+
+    def test_unbind_pins_retention_after_preflight(self):
+        for previous_core, persistenced in (("matching", True), ("matching", False), ("different", True), (None, True)):
+            with self.subTest(previous_core=previous_core, persistenced=persistenced):
+                self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
+                              previous_core=previous_core, persistenced=persistenced)
 
     def test_activation_restricts_permissions_on_an_existing_lock(self):
         self.exercise(PACKS, lock_mode=0o644)

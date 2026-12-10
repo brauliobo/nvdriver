@@ -29,6 +29,17 @@ load_core_dependencies() (
 mode=$1
 shift
 case "$mode" in
+    --save-core)
+        save_dma_retention_core "$@"
+        ;;
+    --restore-core)
+        if restore_dma_retention_core "$@"; then
+            echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
+        else
+            echo "ABORT: nvidia_rs core is unloaded and nvidia_rs_dma_retention is pinned." >&2
+            exit 1
+        fi
+        ;;
     --staged|--retention)
         module=$(dma_retention_pair_member "$tool_dir" nvidia_rs)
         retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)
