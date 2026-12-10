@@ -407,33 +407,43 @@ apply_aliases() {
   sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 }
 
-gpu_minor() {
-  local bdf=$1 info=/proc/driver/nvidia/gpus/$1/information
-  local device=/sys/bus/pci/drivers/nvidia_rs/$1 node path minor
-  for node in /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]* /sys/class/nvidia-rs-compat/nvidia[0-9]*; do
-    if [ "$node/device" -ef "$device" ]; then
-      printf '%s\n' "${node##*[!0-9]}"
-      return
+read_legacy_gpu_minors() {
+  local path bdf slot minor inventory
+  local -A unique_bdf_by_slot=()
+  for path in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
+    [ -e "$path" ] || continue
+    bdf=${path##*/}
+    slot=${bdf%.*}
+    if [[ ${unique_bdf_by_slot[$slot]+present} ]]; then
+      unique_bdf_by_slot[$slot]=
+    else
+      unique_bdf_by_slot[$slot]=$bdf
     fi
   done
-  if [ -r "$info" ] &&
-     minor=$(awk '/^Device Minor:[[:space:]]*[0-9]+$/ { print $NF; found=1 } END { exit !found }' "$info"); then
-    printf '%s\n' "$minor"
-    return
-  fi
-  # Older drivers expose no PCI parent for these misc devices.
-  local -a bindings=() nodes=()
-  for path in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
-    if [ -e "$path" ]; then bindings+=("$path"); fi
+  inventory=$(sudo timeout 5 python3 tools/read_nvdriver_gpu_minors.py) || return
+  while read -r slot minor; do
+    [ -n "$slot" ] || continue
+    bdf=${unique_bdf_by_slot[$slot]:-}
+    [[ -n $bdf && ! ${gpu_minors[$bdf]+present} ]] || continue
+    gpu_minors[$bdf]=$minor
+  done <<< "$inventory"
+}
+
+read_gpu_minors() {
+  local driver=/sys/bus/pci/drivers/nvidia_rs node device bdf legacy=0
+  gpu_minors=()
+  for node in /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]*; do
+    [ -e "$node" ] || continue
+    if [ ! -e "$node/device" ]; then
+      legacy=1
+      continue
+    fi
+    device=$(readlink -f "$node/device") || return
+    bdf=${device##*/}
+    [ "$device" -ef "$driver/$bdf" ] || continue
+    gpu_minors[$bdf]=${node##*gpu}
   done
-  for node in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-    if [ -c "$node" ]; then nodes+=("$node"); fi
-  done
-  if [[ ${#bindings[@]} = 1 && ${bindings[0]##*/} = "$bdf" && ${#nodes[@]} = 1 ]]; then
-    printf '%s\n' "${nodes[0]##*gpu}"
-    return
-  fi
-  return 1
+  [ "$legacy" = 0 ] || read_legacy_gpu_minors
 }
 
 snapshot_aliases() {
@@ -441,10 +451,10 @@ snapshot_aliases() {
   local -A gpu_by_alias=()
   mounted=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || return
   if [[ $mounted =~ (^|$'\n')nvidia[0-9] ]]; then
+    read_gpu_minors || return
     for bdf in "${saved_bindings[@]}"; do
-      if minor=$(gpu_minor "$bdf"); then
-        gpu_by_alias[nvidia$minor]=$bdf
-      fi
+      minor=${gpu_minors[$bdf]:-}
+      [[ -z $minor ]] || gpu_by_alias[nvidia$minor]=$bdf
     done
   fi
   while IFS= read -r alias; do
@@ -475,7 +485,7 @@ read_saved_aliases() {
 }
 
 bind_saved_aliases() {
-  local phase=$1 alias bdf minor
+  local phase=$1 alias bdf minor mapped=0
   local -a aliases=()
   for alias in "${saved_aliases[@]}"; do
     bdf=${alias_devices[$alias]}
@@ -488,7 +498,12 @@ bind_saved_aliases() {
       fi
     fi
     if [ -n "$bdf" ]; then
-      if ! minor=$(gpu_minor "$bdf"); then
+      if [ "$mapped" = 0 ]; then
+        read_gpu_minors || return
+        mapped=1
+      fi
+      minor=${gpu_minors[$bdf]:-}
+      if [ -z "$minor" ]; then
         echo "ABORT: could not resolve the current GPU minor for $bdf." >&2
         return 1
       fi
@@ -660,6 +675,7 @@ replacement_build_id=$restore_dir/replacement-build-id
 saved_bindings=()
 saved_aliases=()
 declare -A alias_devices=()
+declare -A gpu_minors=()
 recover_pending_activation() {
   [ -e "$activation_pending" ] || return 0
   read_installation_snapshot

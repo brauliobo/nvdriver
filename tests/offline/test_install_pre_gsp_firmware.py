@@ -2,6 +2,7 @@
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -131,14 +132,12 @@ insmod() {
             local name=${option%%=*}
             printf '%s\n' "${option#*=}" > "/sys/module/nvidia_rs/parameters/${name//-/_}"
         done
-        case "${CHECK_GPU_ALIAS:-}" in
-            proc)
-                local gpu_b=/proc/driver/nvidia/gpus/0000:02:00.0
-                printf 'Device Minor: \t 0\n' > "$gpu_b/information" ;;
-            sysfs|legacy)
-                mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
-                ln -sfn /sys/bus/pci/drivers/nvidia_rs/0000:02:00.0 /sys/class/misc/nvidia-rs-rmapi-gpu0/device ;;
-        esac
+        if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
+            local gpu_b
+            read -r gpu_b < /sys/module/nvidia_rs/parameters/pci_target
+            mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
+            ln -sfn "/sys/bus/pci/drivers/nvidia_rs/$gpu_b" /sys/class/misc/nvidia-rs-rmapi-gpu0/device
+        fi
         if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
             mkdir /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs
             printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
@@ -160,6 +159,7 @@ rmmod() {
     [ "${FAIL_TEARDOWN:-}" != "$1" ] || return 88
     if [ "$1" = nvidia_rs ]; then
         local retention=/sys/module/nvidia_rs_dma_retention
+        rm -rf /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]*
         if [ -d "$retention/holders/nvidia_rs" ]; then
             rmdir "$retention/holders/nvidia_rs"
             printf '%s\n' "$(($(cat "$retention/refcnt") - 1))" > "$retention/refcnt"
@@ -194,6 +194,8 @@ sudo() {
             fi
             "$@" ;;
         mktemp:/lib/modules/*|chmod:/lib/modules/*|rm:/lib/modules/*) "$@" ;;
+        timeout:tools/read_nvdriver_gpu_minors.py)
+            PYTHONPATH=/work/fake-ioctl "$@" ;;
         python3:/lib/modules/*)
             [ "${FAIL_PAIR_SWITCH:-0}" = 0 ] || return 90
             if [[ ${FAIL_PAIR_RECOVERY:-0} = 1 && -f /work/depmod-events ]]; then return 91; fi
@@ -384,19 +386,36 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "proc-driver").mkdir()
             alias_mapping = settings.get("CHECK_GPU_ALIAS")
             if alias_mapping:
-                for minor, bdf in enumerate(("0000:01:00.0", "0000:02:00.0")):
-                    device = binding.parent / bdf
-                    device.mkdir(exist_ok=True)
-                    if alias_mapping == "proc":
-                        gpu = work / "proc-driver/nvidia/gpus" / bdf
-                        gpu.mkdir(parents=True)
-                        (gpu / "information").write_text(f"Device Minor: \t {minor}\n")
-                    elif alias_mapping == "sysfs":
-                        node = work / f"sys/class/misc/nvidia-rs-rmapi-gpu{minor}"
-                        node.mkdir(parents=True)
-                        (node / "device").symlink_to(f"/sys/bus/pci/drivers/nvidia_rs/{bdf}")
+                gpu_bdfs = ((1, "0000:02:00.0"),) if alias_mapping == "legacy" else (
+                    (0, "0000:02:00.0"), (1, "0000:01:00.0"),
+                )
                 if alias_mapping == "legacy":
                     binding.rmdir()
+                for minor, bdf in gpu_bdfs:
+                    device = binding.parent / bdf
+                    device.mkdir(exist_ok=True)
+                    node = work / f"sys/class/misc/nvidia-rs-rmapi-gpu{minor}"
+                    node.mkdir(parents=True)
+                    if alias_mapping == "sysfs":
+                        (node / "device").symlink_to(f"/sys/bus/pci/drivers/nvidia_rs/{bdf}")
+                if settings.get("AMBIGUOUS_PCI_SLOT"):
+                    (binding.parent / "0000:01:00.1").mkdir()
+                if alias_mapping != "sysfs":
+                    cards = bytearray(32 * 72)
+                    for index, (minor, bdf) in enumerate(gpu_bdfs):
+                        domain, bus, slot = (int(value, 16) for value in bdf.split(".")[0].split(":"))
+                        struct.pack_into("<B3xIBB", cards, index * 72, 1, domain, bus, slot)
+                        struct.pack_into("<I", cards, index * 72 + 56, minor)
+                    (work / "cards").write_bytes(cards)
+                    (work / "fake-ioctl").mkdir()
+                    (work / "fake-ioctl/fcntl.py").write_text("""
+from pathlib import Path
+
+def ioctl(fd, request, buffer):
+    assert request == 0xc90046c8
+    buffer[:] = Path("/work/cards").read_bytes()
+    return 0
+""")
             if previous_core is not None:
                 installed = work / "modules/test-kernel/updates/nvdriver"
                 installed.mkdir(parents=True)
@@ -489,8 +508,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
                 *options,
             ]
-            if alias_mapping == "legacy":
-                sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-gpu1"]
+            if alias_mapping and alias_mapping != "sysfs":
+                sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-ctl"]
+                shutil.copyfile(ROOT / "tools/read_nvdriver_gpu_minors.py", work / "tools/read_nvdriver_gpu_minors.py")
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
             if settings.get("INTERRUPT_AFTER_ACTIVATION"):
@@ -525,6 +545,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
                 return result
             if alias_mapping:
+                if settings.get("AMBIGUOUS_PCI_SLOT"):
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("could not identify the PCI device for nvidia1", proc.stderr)
+                    self.assertFalse((work / "gpu-alias-events").exists())
+                    self.assertFalse((work / "unbind-events").exists())
+                    self.assertEqual(core_note.read_bytes(), previous)
+                    return proc
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual((work / "gpu-alias-events").read_text().splitlines(), [
                     "bash tools/bind_dev_nodes.sh --unbind --only nvidia1",
@@ -1121,10 +1148,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIsNone(rewritten)
 
     def test_activation_binds_the_retained_gpu_at_its_new_minor(self):
-        for mapping in ("proc", "sysfs", "legacy"):
-            with self.subTest(mapping=mapping):
+        for mapping, target in (("sysfs", "0000:01:00.0"), ("legacy", "0000:02:00.0")):
+            with self.subTest(mapping=mapping, target=target):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
-                              CHECK_GPU_ALIAS=mapping, BIND_DEV_NODES="1", MODPROBE_ARGS="pci_target=0000:02:00.0")
+                              CHECK_GPU_ALIAS=mapping, BIND_DEV_NODES="1", MODPROBE_ARGS=f"pci_target={target}")
+
+    def test_legacy_multi_gpu_alias_uses_the_control_inventory(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      CHECK_GPU_ALIAS="legacy-multi", BIND_DEV_NODES="1", MODPROBE_ARGS="pci_target=0000:01:00.0")
+
+    def test_legacy_gpu_alias_refuses_an_ambiguous_pci_slot_before_teardown(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching", AMBIGUOUS_PCI_SLOT="1",
+                      CHECK_GPU_ALIAS="legacy-multi", BIND_DEV_NODES="1", MODPROBE_ARGS="pci_target=0000:01:00.0")
 
     def test_interrupted_activation_retries_depmod_and_restores_aliases(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="same as replacement",
