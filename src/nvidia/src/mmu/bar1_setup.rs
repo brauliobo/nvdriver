@@ -82,6 +82,8 @@
 //! first one's address and counts) have no counterpart.
 #![allow(clippy::needless_range_loop)]
 use super::bar2_setup::{self, status, Plan};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::rmapi::status::INVALID_STATE;
 use core::num::NonZeroU8;
 use nv_rs_abi::NvStatus;
 
@@ -2232,13 +2234,19 @@ impl Space {
 fn wait_for_bind<I: Io>(io: &mut I) -> Result<bool, NvStatus> {
     io.bind_timeout_start();
     let mut last = NvStatus::OK;
-    while io.read32(BIND_STATUS)? & BAR1_BIND_BUSY != 0 {
+    loop {
+        let word = io.read32(BIND_STATUS)?;
+        if is_pri_error(word) {
+            return Err(INVALID_STATE);
+        }
+        if word & BAR1_BIND_BUSY == 0 {
+            return Ok(true);
+        }
         if last == bar2_setup::TIMEOUT {
             return Ok(false);
         }
         last = io.bind_timeout_check();
     }
-    Ok(true)
 }
 
 /// KernelBus+478 _nv039617rm: 0x1704 is read and written back with the mode

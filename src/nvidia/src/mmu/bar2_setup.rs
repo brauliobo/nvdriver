@@ -22,6 +22,8 @@
 //! produced. The caller must hold the GPU attached and out of reset, own the
 //! framebuffer ranges named by the plan, and serialize every PRAMIN user.
 use super::{bar2, pramin, ramin, Aperture, Architecture, Protection, Pte, K4};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::rmapi::status::INVALID_STATE;
 use nv_rs_abi::NvStatus;
 
 /// Status of an expired original timeout check.
@@ -653,20 +655,26 @@ fn bind<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
     )
     .map_err(|_| Error::Address)?;
     io.write32(BAR2_BLOCK, value).map_err(Error::Register)?;
-    wait_for_bind(io)
+    wait_for_bind(io, false)
 }
 
-fn wait_for_bind<I: Io>(io: &mut I) -> Result<(), Error> {
+fn wait_for_bind<I: Io>(io: &mut I, checked: bool) -> Result<(), Error> {
     io.write_combine_flush();
     io.timeout_start(Wait::Bind);
     let mut last = NvStatus::OK;
-    while io.read32(BIND_STATUS).map_err(Error::Register)? & BAR2_BIND_BUSY != 0 {
+    loop {
+        let word = io.read32(BIND_STATUS).map_err(Error::Register)?;
+        if checked && is_pri_error(word) {
+            return Err(Error::Register(INVALID_STATE));
+        }
+        if word & BAR2_BIND_BUSY == 0 {
+            return Ok(());
+        }
         if last == TIMEOUT {
             return Err(Error::Timeout(Wait::Bind));
         }
         last = io.timeout_check(Wait::Bind);
     }
-    Ok(())
 }
 
 /// 018613 through 039553: flush register write and poll.
@@ -943,7 +951,7 @@ pub fn unbind_checked<I: Io>(io: &mut I) -> Result<(), Error> {
     if unbind_readback(io)? & 0x8000_0000 != 0 {
         return Err(Error::Register(NvStatus::STATE_IN_USE));
     }
-    wait_for_bind(io)
+    wait_for_bind(io, true)
 }
 
 fn unbind_readback<I: Io>(io: &mut I) -> Result<u32, Error> {

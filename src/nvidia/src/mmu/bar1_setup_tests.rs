@@ -590,6 +590,7 @@ struct Recorder {
     fail_release_level: bool,
     bar2_drops: Vec<(u32, u32)>,
     next_bar2: u32,
+    bind_status: u32,
     mmu_control: u32,
     invalidate_ack_remaining: usize,
     mmu_control_after_invalidate: Option<u32>,
@@ -620,6 +621,7 @@ impl Recorder {
             fail_release_level: false,
             bar2_drops: Vec::new(),
             next_bar2: 0,
+            bind_status: 0,
             mmu_control: 0x20_8001,
             invalidate_ack_remaining: 0,
             mmu_control_after_invalidate: None,
@@ -643,6 +645,7 @@ impl Recorder {
 impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
+            BIND_STATUS => self.bind_status,
             0x10_0c80 => self.mmu_control,
             FLUSH if self.flush_busy_at == Some(self.flush_commands) => 3,
             _ => 0,
@@ -2328,6 +2331,39 @@ fn mailbox_invalidate_timeout_requires_checked_destroy() {
     io.mmu_control = 0x20_8001;
     space.destroy_checked(&mut io, &plan).unwrap();
     assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn checked_bind_and_destroy_reject_pri_status_and_keep_the_root() {
+    use crate::rmapi::status::INVALID_STATE;
+
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    };
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        io.bind_status = invalid;
+        assert_eq!(space.init_checked(&mut io, &plan), Err(INVALID_STATE));
+        let root = space.root().unwrap();
+        assert!(space.is_bound());
+
+        assert_eq!(space.destroy_checked(&mut io, &plan), Err(INVALID_STATE));
+        assert_eq!(space.root(), Some(root));
+        assert!(space.is_bound());
+        assert!(!io.released.contains(&root));
+
+        io.bind_status = 0xc;
+        assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+        assert_eq!(space.root(), None);
+        assert!(!space.is_bound());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
 }
 
 #[test]

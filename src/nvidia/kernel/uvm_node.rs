@@ -616,6 +616,8 @@ fn v3_tables(_gpu_id: u32) -> bool {
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
+static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
+const PENDING_TREE_RETRY_BATCH: usize = 8;
 
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
 /// address, so nothing a later file does finds or reuses them.
@@ -2399,18 +2401,30 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
     unsafe {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        retry_pending_tree_invalidations(trees.as_mut_slice(), pools, invalidate_semaphore_tlb)
+        let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
+        retry_pending_tree_invalidations(trees.as_mut_slice(), pools, cursor, invalidate_semaphore_tlb)
     }
 }
 
 fn retry_pending_tree_invalidations(
     trees: &mut [SysmemPageTree],
     pools: &mut SemaphorePoolTable,
-    invalidate: impl Fn(u32, u64) -> Result<(), NvStatus>,
+    cursor: &mut usize,
+    mut invalidate: impl FnMut(u32, u64) -> Result<(), NvStatus>,
 ) -> bool {
     let mut pending = false;
-    for tree in trees.iter_mut().filter(|tree| tree.active && tree.hold == TreeHold::PendingInvalidation) {
-        pending |= tree.retry_detached_invalidation(pools, &invalidate).is_err();
+    let mut remaining = PENDING_TREE_RETRY_BATCH;
+    for index in (*cursor..trees.len()).chain(0..*cursor) {
+        let tree = &mut trees[index];
+        if !tree.active || tree.hold != TreeHold::PendingInvalidation {
+            continue;
+        }
+        if remaining == 0 {
+            *cursor = index;
+            return true;
+        }
+        remaining -= 1;
+        pending |= tree.retry_detached_invalidation(pools, &mut invalidate).is_err();
     }
     pending
 }
@@ -2450,6 +2464,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         }
         pools.pools.clear_and_free();
         trees.clear_and_free();
+        *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR) = 0;
     }
 }
 
@@ -2641,10 +2656,11 @@ mod tests {
             if !confirmed_on_close {
                 assert_eq!(tree.owner, KEPT_OWNER);
                 let trees = slice::from_mut(&mut tree);
-                assert!(retry_pending_tree_invalidations(trees, &mut pools, |_, _| Err(TIMEOUT)));
+                let mut cursor = 0;
+                assert!(retry_pending_tree_invalidations(trees, &mut pools, &mut cursor, |_, _| Err(TIMEOUT)));
                 assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
                 assert!(!pools.pools.as_slice()[index].pages.is_empty());
-                assert!(!retry_pending_tree_invalidations(trees, &mut pools, |gpu, root| {
+                assert!(!retry_pending_tree_invalidations(trees, &mut pools, &mut cursor, |gpu, root| {
                     assert_eq!((gpu, root), (3, 0x8000));
                     Ok(())
                 }));
@@ -2653,6 +2669,50 @@ mod tests {
             assert!(pools.pools.as_slice()[index].pages.is_empty());
             pools.pools.clear_and_free();
         }
+    }
+
+    #[test]
+    fn detached_invalidation_retries_resume_after_a_bounded_pass() {
+        const BATCH: usize = PENDING_TREE_RETRY_BATCH;
+        let mut pools = SemaphorePoolTable::new();
+        assert_eq!(pools.alloc(1, PAGE_4K, PAGE_4K), status::OK);
+        let pool = pools.find_pool(1, PAGE_4K).unwrap();
+        let mut trees: [_; BATCH + 2] = core::array::from_fn(|index| {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.root_phys = (index as u64 + 1) * PAGE_4K;
+            add_reference(&mut pools, pool, &mut tree);
+            tree.finish_va_space_removal(status::OK, &mut pools, |_, _| Err(status::BUSY_RETRY));
+            tree
+        });
+        pools.release_file_pools(1);
+
+        let mut cursor = 0;
+        let mut calls = 0;
+        assert!(retry_pending_tree_invalidations(&mut trees, &mut pools, &mut cursor, |_, _| {
+            calls += 1;
+            Err(status::BUSY_RETRY)
+        }));
+        assert_eq!(calls, BATCH);
+        assert!(trees.iter().all(|tree| tree.active && tree.hold == TreeHold::PendingInvalidation));
+        assert_eq!(pools.pools.as_slice()[pool].tree_refs, trees.len());
+
+        calls = 0;
+        assert!(retry_pending_tree_invalidations(&mut trees, &mut pools, &mut cursor, |_, root| {
+            let index = (BATCH + calls) % (BATCH + 2);
+            assert_eq!(root, (index as u64 + 1) * PAGE_4K);
+            calls += 1;
+            Ok(())
+        }));
+        assert_eq!(calls, BATCH);
+        assert_eq!(pools.pools.as_slice()[pool].tree_refs, 2);
+        assert!(!pools.pools.as_slice()[pool].pages.is_empty());
+
+        assert!(!retry_pending_tree_invalidations(&mut trees, &mut pools, &mut cursor, |_, _| Ok(())));
+        assert!(trees.iter().all(|tree| !tree.active));
+        assert_eq!(pools.pools.as_slice()[pool].tree_refs, 0);
+        assert!(pools.pools.as_slice()[pool].pages.is_empty());
+        pools.pools.clear_and_free();
     }
 
     #[test]

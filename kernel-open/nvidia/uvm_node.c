@@ -67,6 +67,7 @@ int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
 bool nv_rs_uvm_drain_deferred_work(void);
+extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
 bool nv_rs_uvm_drain_deferred_work(void)
 {
@@ -83,7 +84,8 @@ bool nv_rs_uvm_drain_deferred_work(void)
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
     (void)work;
-    nv_rs_uvm_drain_deferred_work();
+    if (nv_rs_uvm_drain_deferred_work())
+        nv_rs_uvm_queue_backing_reclaim(true);
 }
 
 static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);

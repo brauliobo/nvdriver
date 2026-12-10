@@ -359,6 +359,21 @@ fn checked_unbind_waits_for_bar2_pending_and_outstanding() {
 }
 
 #[test]
+fn checked_unbind_rejects_pri_status_before_using_the_busy_mask() {
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        let mut model = Model::new(0x7fff0);
+        model.block = 0x8000_0100;
+        model.bind = [4, invalid, 3].into();
+        assert_eq!(
+            unbind_checked(&mut model),
+            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+        );
+        assert_eq!(model.bind.front(), Some(&3));
+        assert_eq!(unbind_checked(&mut model), Ok(()));
+    }
+}
+
+#[test]
 fn polling_loops_stop_as_the_original_does() {
     let plan = Plan::new(small()).unwrap();
     let run = |model: &mut Model| init_locked(model, &mut primed(0x7fff0), &plan);
