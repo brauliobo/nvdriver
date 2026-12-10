@@ -70,8 +70,9 @@ class InstallPreGspFirmware(unittest.TestCase):
         subprocess.run(["as", "-o", obj], input=f'.text\n.ascii "{name}"\n',
                        text=True, cwd=work, check=True)
         subprocess.run(["ld", "-r", "--build-id", obj, "-o", module], cwd=work, check=True)
-        note = subprocess.check_output(["objcopy", "-j", BUILD_ID, "-O", "binary", module, "/proc/self/fd/1"],
-                                       cwd=work)
+        note_file = work / f"{name}.build-id"
+        subprocess.run(["objcopy", "-j", BUILD_ID, "-O", "binary", module, note_file], cwd=work, check=True)
+        note = note_file.read_bytes()
         if not note:
             raise ValueError(f"missing build ID in {module}")
         return work / module, note
@@ -79,6 +80,8 @@ class InstallPreGspFirmware(unittest.TestCase):
     def exercise(self, staged, extract="1", retention_refs=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
+            tmp = work / "tmp"
+            tmp.mkdir()
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module").mkdir(parents=True)
@@ -127,12 +130,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                "--setenv", "TMPDIR", "/work/tmp",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
                 *options,
                 "/bin/bash", "/work/install.sh",
             ], capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(list(tmp.iterdir()), [])
             if retention_refs is not None:
                 updated = work / "modules/test-kernel/updates/nvdriver"
                 for module in ("nvidia_rs", RETENTION):

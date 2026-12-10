@@ -50,10 +50,13 @@ sb_enabled() { mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; }
 # mokutil exits non-zero when the key IS enrolled; under pipefail a plain pipeline would read as "not enrolled"
 mok_enrolled() { local out; out=$(mokutil --test-key "$MOK_DER" 2>/dev/null || true); grep -q 'is already enrolled' <<<"$out"; }
 
-running_module_matches_build() {
-  objcopy --only-section=.note.gnu.build-id -O binary "kernel-open/$1.ko" /proc/self/fd/1 |
-    cmp -s - "/sys/module/$1/notes/.note.gnu.build-id"
-}
+running_module_matches_build() (
+  local note
+  note=$(mktemp) || return
+  trap 'rm -f "$note"' EXIT
+  objcopy --only-section=.note.gnu.build-id -O binary "kernel-open/$1.ko" "$note" &&
+    cmp -s "$note" "/sys/module/$1/notes/.note.gnu.build-id"
+)
 
 has_volta_gpu() {
   local dev vendor id
