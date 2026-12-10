@@ -3184,10 +3184,19 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32, pci: *mut c_void) -
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void, nonblocking: bool) -> u32 {
-    if GSP_DMA_QUARANTINE.is_quarantined(gpu_id, Some(NativeDeviceIdentity::read(pci))) {
+    let _node_guard = if nonblocking {
+        let Some(guard) = NodeLockGuard::try_acquire() else {
+            return PM_QUARANTINE_UNCONFIRMED;
+        };
+        guard
+    } else {
+        NodeLockGuard::acquire()
+    };
+    let device = NativeDeviceIdentity::read(pci);
+    if GSP_DMA_QUARANTINE.is_quarantined(gpu_id, Some(device)) {
         return PM_QUARANTINE_PERMANENT;
     }
-    crate::ga10x::quarantine_state_for_pci(gpu_id, pci, nonblocking)
+    crate::ga10x::quarantine_state_for_device(gpu_id, device.dsn, device.config)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3602,6 +3611,38 @@ pub(crate) fn pci_write32_boot(pci: *mut c_void, offset: u32, value: u32) -> Res
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_write32_pair_boot(pci: *mut c_void, first: u32, second: u32, value: u32) -> Result<(), i32> {
+    #[cfg(test)]
+    {
+        run_test_write_hook(pci, first, false);
+        if crate::ga10x::pci_is_removed(pci) {
+            return Err(-19);
+        }
+        if pci_is_suspend_dma_revoked(pci) || unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
+            return Err(-5);
+        }
+        if test_pci_write(pci, first, value, || {}) {
+            assert!(test_pci_write(pci, second, value, || {}));
+            run_test_write_hook(pci, first, true);
+            run_test_write_hook(pci, second, true);
+            return Ok(());
+        }
+    }
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_pci_write32_pair_boot(pci: *mut c_void, first: u64, second: u64, value: u32) -> i32;
+        }
+        match unsafe { nv_rs_pci_write32_pair_boot(pci, u64::from(first), u64::from(second), value) } {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
+    }
+    #[cfg(test)]
+    Err(-22)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pci_write32_after_unless_revoked<F: FnOnce()>(
     pci: *mut c_void,
     offset: u32,
@@ -3647,7 +3688,7 @@ fn pci_write32_checked(
     run_test_write_hook(pci, offset, false);
     #[cfg(test)]
     {
-        if test_pci_is_removed(pci) {
+        if crate::ga10x::pci_is_removed(pci) {
             return Err(-19);
         }
         if before_write.is_some() {
@@ -6710,6 +6751,28 @@ mod tests {
             test_clear_pci_removed(pci);
             assert_eq!((recovering, revoked), (Err(-19), Err(-19)));
         });
+        assert_eq!(writes, [(0x50, 1)]);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn checked_write_rejects_c_side_removal_before_callback_or_register_write() {
+        unsafe extern "C" {
+            fn fixture_pci_remove(pci: *mut c_void);
+        }
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut callbacks = 0;
+        let writes = test_with_pci_register_writes(pci, [], None, || {
+            assert_eq!(pci_write32_after_unless_revoked(pci, 0x50, 1, || callbacks += 1, true), Ok(()));
+            unsafe { fixture_pci_remove(pci) };
+            for boot in [false, true] {
+                assert_eq!(pci_write32_after_unless_revoked(pci, 0x50, 2, || callbacks += 1, boot), Err(-19));
+            }
+        });
+        assert_eq!(callbacks, 1);
         assert_eq!(writes, [(0x50, 1)]);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }

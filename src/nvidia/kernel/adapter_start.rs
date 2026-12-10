@@ -2008,10 +2008,9 @@ fn prepare_gp100_runtime_flush(
     owner_slot: usize,
     guard: &mut LockedGpuRegisters,
 ) -> Result<(PascalFlushPage, Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>), i32> {
+    let baseline = guard.refresh_gp100_hbm_baseline()?;
     PascalFlushOwnerStore::prepare(owner_slot, guard)?;
-    let (page, baseline) = match guard.refresh_gp100_hbm_baseline().and_then(|baseline| {
-        PascalFlushPage::allocate(owner_slot, guard).map(|page| (page, baseline))
-    }) {
+    let page = match PascalFlushPage::allocate(owner_slot, guard) {
         Ok(verified) => verified,
         Err(error) => {
             PascalFlushOwnerStore::cancel(owner_slot, guard.pci_token());
@@ -3331,11 +3330,32 @@ mod pm_verify_tests {
         let lease = prepare();
         let mut guard = unsafe { lease.lock_register_io() }.unwrap();
         let before = unsafe { fixture_register_accesses() };
-        for _ in 0..2 {
-            assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
-        }
-        assert_eq!(unsafe { fixture_register_accesses() }, before);
+        assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
         assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_register_accesses() }, before);
+
+        super::PascalFlushOwnerStore::prepare(0, &mut guard).unwrap();
+        let page = super::PascalFlushPage::allocate(0, &mut guard).unwrap();
+        assert!(super::PascalFlushOwnerStore::retain_reserved(page).is_ok());
+        let before = unsafe { fixture_register_accesses() };
+        let allocations = unsafe { fixture_live_dma() };
+        assert_eq!(allocations, 1);
+        assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
+        assert_eq!(unsafe { fixture_register_accesses() }, before);
+        assert_eq!(unsafe { fixture_live_dma() }, allocations);
+
+        let mut page = {
+            let flags = super::PascalFlushOwnerStore::lock();
+            let owners = unsafe { &mut *super::PASCAL_FLUSH_OWNERS.0.get() };
+            let retained = owners[0].take();
+            super::PascalFlushOwnerStore::unlock(flags);
+            let Some(super::PascalFlushOwnerState::Retained(page)) = retained else {
+                panic!("same-owner flush page must remain retained");
+            };
+            assert_eq!(page.pci, pci);
+            page
+        };
+        unsafe { page.dma.force_close() }.unwrap();
         unsafe { fixture_pci_set_dsn(pci, dsn) };
         assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
         lease.clear_gp100_hbm_baseline();

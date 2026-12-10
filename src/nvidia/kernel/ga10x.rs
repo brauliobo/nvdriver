@@ -36,7 +36,7 @@ unsafe extern "C" {
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
-    fn nv_rs_runtime_park(pci: *mut c_void, dma_live: *mut bool) -> i32;
+    fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
@@ -2864,6 +2864,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
         Ok((mut h, rm)) => {
             if slot.snapshot().kind() != BOOTING
                 || crate::gsp_bringup::gsp_dma_quarantined(gpu_id, cur_dsn, cur_identity)
+                || unsafe { nv_rs_pci_is_aer_recovering(pci) }
                 || pci_is_removed(pci)
                 || unsafe { boot_dma_invalidated_for_pci(pci, suspend_gen) }
             {
@@ -2969,10 +2970,9 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         || unsafe { nv_rs_is_runtime_kthread() },
         || unsafe {
             nv_rs_rm_api_lock();
-            let mut dma_live = true;
-            let rc = nv_rs_runtime_park(pci, &mut dma_live);
+            let rc = nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
-            (rc, dma_live)
+            rc
         },
         ga10x_gsp::retry_ga100_hbm_baseline_restore,
     )
@@ -2987,7 +2987,7 @@ fn open_with(
     publish_fn: impl FnOnce(*mut c_void, u32, u64) -> Result<bool, i32>,
     sync_acpi_fn: impl FnOnce(*mut c_void),
     is_runtime_kthread: impl FnOnce() -> bool,
-    park_fn: impl FnOnce() -> (i32, bool),
+    park_fn: impl FnOnce() -> i32,
     restore_fn: impl Fn(*mut c_void, u32) -> bool,
 ) -> Result<(), i32> {
     let active_generation = {
@@ -3004,27 +3004,31 @@ fn open_with(
     });
     sync_acpi_fn(pci);
     if level >= 9 && (self_booted || is_runtime_kthread()) {
-        let recovering = unsafe { nv_rs_pci_is_aer_recovering(pci) };
-        let (park_err, dma_live) = if recovering {
-            (EIO, false)
+        let park_err = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+            EIO
         } else if published.is_ok() {
             park_fn()
         } else {
-            (0, !unsafe { nv_rs_pci_is_aer_recovering(pci) })
+            0
         };
-        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
-        // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
-        // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
-        let end_res = if dma_live {
-            let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-            let res = end_with_restore(gpu_id, Some(generation), false, restore_fn);
-            if res != Ga10xEndOutcome::NotOwned {
-                crate::gsp_route::forget_gpu(gpu_id, None);
+        let mut node_guard = Some(crate::gsp_bringup::NodeLockGuard::acquire());
+        let end_res = end_with(gpu_id, Some(generation), false, restore_fn, |slot, restore| {
+            let Some(gpu) = claim_active_for_teardown(slot, gpu_id) else {
+                return Ga10xEndOutcome::Quarantined;
+            };
+            if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+                finish_active_teardown_without_dma(
+                    slot, gpu_id, gpu, restore, stop_events_for_aer, node_guard.take().unwrap(),
+                    || Some(crate::gsp_bringup::NodeLockGuard::acquire()),
+                )
+            } else {
+                finish_active_teardown(slot, gpu_id, gpu, false, restore, Ga10xGpu::teardown)
             }
-            res
-        } else {
-            quiesce_without_dma_with(gpu_id, Some(generation), restore_fn, stop_events_for_aer, None)
-        };
+        });
+        if node_guard.is_some() && end_res != Ga10xEndOutcome::NotOwned {
+            crate::gsp_route::forget_gpu(gpu_id, None);
+        }
+        drop(node_guard);
         published?;
         if park_err < 0 {
             return Err(park_err);
@@ -3108,21 +3112,33 @@ fn quiesce_without_dma_with(
             let Some(gpu) = claim_active_for_teardown(slot, gpu_id) else {
                 return Ga10xEndOutcome::Quarantined;
             };
-            drop(node_guard);
-            let events_closed = stop_events(gpu.as_ref());
-            let Some(_node_guard) = acquire() else {
-                slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
-                slot.save_lost_hbm_baseline();
-                slot.publish_teardown(gpu_id, QUARANTINED_PERMANENT);
-                return Ga10xEndOutcome::TimedOut;
-            };
-            let outcome = finish_active_teardown(slot, gpu_id, gpu, false, restore, |gpu| {
-                gpu.teardown_without_dma(events_closed)
-            });
-            crate::gsp_route::forget_gpu(gpu_id, None);
-            outcome
+            finish_active_teardown_without_dma(slot, gpu_id, gpu, restore, stop_events, node_guard, acquire)
         },
     )
+}
+
+fn finish_active_teardown_without_dma(
+    slot: &Slot,
+    gpu_id: u32,
+    gpu: Heap<Ga10xGpu>,
+    restore: impl Fn(*mut c_void, u32) -> bool,
+    stop_events: impl FnOnce(&Ga10xGpu) -> bool,
+    node_guard: crate::gsp_bringup::NodeLockGuard,
+    acquire: impl FnOnce() -> Option<crate::gsp_bringup::NodeLockGuard>,
+) -> Ga10xEndOutcome {
+    drop(node_guard);
+    let events_closed = stop_events(gpu.as_ref());
+    let Some(_node_guard) = acquire() else {
+        slot.gpu.store(gpu.into_raw(), Ordering::Relaxed);
+        slot.save_lost_hbm_baseline();
+        slot.publish_teardown(gpu_id, QUARANTINED_PERMANENT);
+        return Ga10xEndOutcome::TimedOut;
+    };
+    let outcome = finish_active_teardown(slot, gpu_id, gpu, false, restore, |gpu| {
+        gpu.teardown_without_dma(events_closed)
+    });
+    crate::gsp_route::forget_gpu(gpu_id, None);
+    outcome
 }
 
 fn end_with_restore(
@@ -3311,23 +3327,7 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
-pub(crate) fn quarantine_state_for_pci(gpu_id: u32, pci: *mut c_void, nonblocking: bool) -> u32 {
-    use crate::gsp_bringup::{NodeLockGuard, PM_QUARANTINE_UNCONFIRMED};
-
-    let dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let identity = pci_identity(pci);
-    let _node_guard = if nonblocking {
-        let Some(guard) = NodeLockGuard::try_acquire() else {
-            return PM_QUARANTINE_UNCONFIRMED;
-        };
-        guard
-    } else {
-        NodeLockGuard::acquire()
-    };
-    quarantine_state_for_device(gpu_id, dsn, identity)
-}
-
-fn quarantine_state_for_device(gpu_id: u32, dsn: u64, identity: u64) -> u32 {
+pub(crate) fn quarantine_state_for_device(gpu_id: u32, dsn: u64, identity: u64) -> u32 {
     use crate::gsp_bringup::PM_QUARANTINE_PERMANENT;
 
     let dsn = valid_dsn(dsn);
@@ -3420,17 +3420,26 @@ mod tests {
         reset_native_quarantine_for_test();
         reset_slots_for_test();
         let gpu_id = 0x20042;
+        let quarantined = gpu_id + 1;
+        assert!(crate::gsp_bringup::record_gsp_stop_refusal(quarantined, 0, 0, 0));
         {
             let _node_guard = NodeLockGuard::acquire();
-            assert_eq!(
-                nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, ptr::null_mut(), true),
-                PM_QUARANTINE_UNCONFIRMED
-            );
+            for id in [gpu_id, quarantined] {
+                assert_eq!(
+                    nv_rs_gpu_pm_quarantine_state_for_pci(id, ptr::null_mut(), true),
+                    PM_QUARANTINE_UNCONFIRMED
+                );
+            }
         }
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, ptr::null_mut(), true),
             PM_QUARANTINE_NONE
         );
+        assert_eq!(
+            nv_rs_gpu_pm_quarantine_state_for_pci(quarantined, ptr::null_mut(), true),
+            PM_QUARANTINE_PERMANENT
+        );
+        reset_native_quarantine_for_test();
     }
 
     #[test]
@@ -5008,7 +5017,7 @@ mod tests {
                 || false,
                 || {
                     parked = true;
-                    (0, true)
+                    0
                 },
                 |_, _| true,
             );
@@ -5050,7 +5059,7 @@ mod tests {
             || false,
             || {
                 parked_again = true;
-                (0, true)
+                0
             },
             |_, _| true,
         );
@@ -5203,7 +5212,7 @@ mod tests {
                     || worker,
                     || {
                         parked = true;
-                        (0, true)
+                        0
                     },
                     |_, _| true,
                 );
@@ -5574,7 +5583,8 @@ mod tests {
                                 || true,
                                 || {
                                     assert!(!recover_before_park);
-                                    (0, false)
+                                    unsafe { fixture_pci_set_aer_recovering(pci, true) };
+                                    0
                                 },
                                 |_, _| true,
                             ),

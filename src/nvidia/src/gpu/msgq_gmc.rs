@@ -111,6 +111,28 @@ pub struct Msgq {
     rx_linked: bool,
 }
 
+pub struct PreparedTx<'a>(&'a mut Msgq);
+
+impl PreparedTx<'_> {
+    pub fn header(&self) -> [u8; TX_HEADER_BYTES] {
+        self.0.tx.to_bytes()
+    }
+
+    pub fn link(self, regs: &mut impl Regs, reg_head: u32, reg_tail: u32) -> Result<(), i32> {
+        regs.write_checked(reg_head, 0, || self.commit(reg_head, reg_tail))
+    }
+
+    fn commit(self, reg_head: u32, reg_tail: u32) {
+        let queue = self.0;
+        queue.tx_linked = true;
+        queue.tx_write_ptr = 0;
+        queue.rx_avail = 0;
+        queue.tx_free = queue.tx.msg_count;
+        queue.reg_tx_head = reg_head;
+        queue.reg_tx_tail = reg_tail;
+    }
+}
+
 impl Msgq {
     /// `msgqInit`: all zero.
     pub const fn new() -> Self {
@@ -163,16 +185,33 @@ impl Msgq {
         reg_tail: u32,
         write_header: impl FnOnce(&[u8; TX_HEADER_BYTES]) -> bool,
     ) -> i32 {
-        if self.tx_linked {
-            return -1;
+        let tx = match self.prepare_tx(size, msg_size, hdr_align, entry_align) {
+            Ok(tx) => tx,
+            Err(err) => return err,
+        };
+        if write_header(&tx.header()) {
+            tx.link(regs, reg_head, reg_tail)
+                .map_or_else(|err| err, |()| 0)
+        } else {
+            tx.commit(reg_head, reg_tail);
+            -1
         }
-        if msg_size < MSG_SIZE_MIN || msg_size > size {
-            return -1;
+    }
+
+    pub fn prepare_tx(
+        &mut self,
+        size: u32,
+        msg_size: u32,
+        hdr_align: u32,
+        entry_align: u32,
+    ) -> Result<PreparedTx<'_>, i32> {
+        if self.tx_linked || msg_size < MSG_SIZE_MIN || msg_size > size {
+            return Err(-1);
         }
         if !(META_MIN_ALIGN..=META_MAX_ALIGN).contains(&hdr_align)
             || !(META_MIN_ALIGN..=META_MAX_ALIGN).contains(&entry_align)
         {
-            return -1;
+            return Err(-1);
         }
         // portMemSet(&tx) and entryOff happen before the size check, as in the reference
         let entry_off = align_up(TX_HEADER_BYTES as u32, 1 << entry_align);
@@ -181,7 +220,7 @@ impl Msgq {
             ..TxHeader::default()
         };
         if size < entry_off.wrapping_add(msg_size) {
-            return -1;
+            return Err(-1);
         }
         self.tx = TxHeader {
             version_major: VERSION_MAJOR,
@@ -191,21 +230,7 @@ impl Msgq {
             msg_count: (size - entry_off) / msg_size,
             entry_off,
         };
-        let status = if write_header(&self.tx.to_bytes()) {
-            if let Err(err) = regs.write_checked(reg_head, 0, || {}) {
-                return err;
-            }
-            0
-        } else {
-            -1
-        };
-        self.tx_linked = true;
-        self.tx_write_ptr = 0;
-        self.rx_avail = 0;
-        self.tx_free = self.tx.msg_count;
-        self.reg_tx_head = reg_head;
-        self.reg_tx_tail = reg_tail;
-        status
+        Ok(PreparedTx(self))
     }
 
     /// `msgqRxLink` with the peer's header already read from its backing store (`their`); 0 or the reference's

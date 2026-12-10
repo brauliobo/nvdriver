@@ -774,7 +774,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
-int nv_rs_runtime_park(struct nv_rs_pci *pci, bool *dma_live)
+int nv_rs_runtime_park(struct nv_rs_pci *pci)
 {
     int ev;
     while ((ev = nv_rs_runtime_park_wait(pci)) > 0) {
@@ -783,7 +783,6 @@ int nv_rs_runtime_park(struct nv_rs_pci *pci, bool *dma_live)
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
     }
-    *dma_live = !nv_rs_pci_is_aer_recovering(pci);
     return ev;
 }
 

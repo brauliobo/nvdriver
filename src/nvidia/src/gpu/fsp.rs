@@ -232,7 +232,9 @@ pub struct PendingReply {
     tail: u32,
 }
 
-pub fn poll_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<PendingReply>, NvStatus> {
+pub fn poll_reply(
+    io: &mut impl RegisterIo,
+) -> core::result::Result<Option<PendingReply>, NvStatus> {
     let head = io.read32(MSGQ_HEAD)?;
     let tail = io.read32(MSGQ_TAIL)?;
     Ok((head != tail).then_some(PendingReply { head, tail }))
@@ -240,6 +242,14 @@ pub fn poll_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Pendi
 
 impl PendingReply {
     pub fn take(self, io: &mut impl RegisterIo) -> core::result::Result<Reply, NvStatus> {
+        let reply = self.read(io)?;
+        reply.take(|tail, head, cursor| {
+            io.write32(tail, cursor)?;
+            io.write32(head, cursor)
+        })
+    }
+
+    pub fn read(self, io: &mut impl RegisterIo) -> core::result::Result<ReadReply, NvStatus> {
         let Self { head, tail } = self;
         let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
         let mut w = [0u32; 5];
@@ -249,9 +259,22 @@ impl PendingReply {
                 *v = io.read32(EMEMD)?;
             }
         }
-        // TAIL = HEAD: the packet was received
-        io.write32(MSGQ_TAIL, head)?;
-        io.write32(MSGQ_HEAD, head)?;
+        Ok(ReadReply { head, words: w })
+    }
+}
+
+pub struct ReadReply {
+    head: u32,
+    words: [u32; 5],
+}
+
+impl ReadReply {
+    pub fn take(
+        self,
+        acknowledge: impl FnOnce(u32, u32, u32) -> core::result::Result<(), NvStatus>,
+    ) -> core::result::Result<Reply, NvStatus> {
+        acknowledge(MSGQ_TAIL, MSGQ_HEAD, self.head)?;
+        let w = self.words;
         if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
             return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
         }
