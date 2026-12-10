@@ -10,8 +10,11 @@ PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw")
 FIRMWARE = Path("nvidia-rs/580.178.04")
 STAGED = Path("target/firmware") / FIRMWARE
 RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
+RETENTION = "nvidia_rs_dma_retention"
+BUILD_ID = ".note.gnu.build-id"
 HOOKS = r"""
 make() { :; }
+uname() { echo test-kernel; }
 lsmod() { :; }
 mokutil() { return 1; }
 mountpoint() { return 1; }
@@ -19,11 +22,21 @@ systemctl() { return 1; }
 modinfo() { echo fixture; }
 sudo() {
     case "$1:${!#}" in
-        install:/lib/firmware/*) "$@" ;;
+        install:/lib/firmware/*|install:/lib/modules/*) "$@" ;;
+        rmmod:nvidia_rs_dma_retention)
+            printf '%s\n' "$*" >> /work/rmmod-args
+            [ "$(cat /sys/module/nvidia_rs_dma_retention/refcnt)" = 0 ] || return 1
+            rm -r /sys/module/nvidia_rs_dma_retention ;;
         modprobe:*)
             if [ "$2" = nvidia_rs ]; then
                 shift 2
                 printf '%s\n' "$@" > /work/modprobe-args
+                for module in nvidia_rs nvidia_rs_dma_retention; do
+                    if [ ! -d "/sys/module/$module" ]; then
+                        mkdir -p "/sys/module/$module/notes"
+                        cp /work/built-note "/sys/module/$module/notes/.note.gnu.build-id"
+                    fi
+                done
             fi ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
@@ -50,13 +63,38 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", **settings):
+    @staticmethod
+    def module_with_build_id(work, name):
+        module = name + ".ko"
+        obj = name + ".o"
+        subprocess.run(["as", "-o", obj], input=f'.text\n.ascii "{name}"\n',
+                       text=True, cwd=work, check=True)
+        subprocess.run(["ld", "-r", "--build-id", obj, "-o", module], cwd=work, check=True)
+        note = subprocess.check_output(["objcopy", "-j", BUILD_ID, "-O", "binary", module, "/proc/self/fd/1"],
+                                       cwd=work)
+        if not note:
+            raise ValueError(f"missing build ID in {module}")
+        return work / module, note
+
+    def exercise(self, staged, extract="1", retention_refs=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS)
-            (work / "sys/module/nvidia_rs").mkdir(parents=True)
-            (work / "sys/module/nvidia_rs/srcversion").write_text("fixture\n")
+            (work / "sys/module").mkdir(parents=True)
+            (work / "kernel-open").mkdir()
+            (work / "modules").mkdir()
+            built, note = self.module_with_build_id(work, "built")
+            for module in ("nvidia_rs", RETENTION):
+                shutil.copyfile(built, work / f"kernel-open/{module}.ko")
+            (work / "built-note").write_bytes(note)
+            if retention_refs is not None:
+                _, previous = self.module_with_build_id(work, "previous")
+                self.assertNotEqual(previous, note)
+                retention = work / "sys/module" / RETENTION
+                (retention / "notes").mkdir(parents=True)
+                (retention / "notes" / BUILD_ID).write_bytes(previous)
+                (retention / "refcnt").write_text(f"{retention_refs}\n")
             (work / "firmware").mkdir()
             obj = work / "src" / RM_OBJECT
             obj.parent.mkdir(parents=True)
@@ -83,7 +121,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if value is not None:
                     options.extend(["--setenv", name, value])
             proc = subprocess.run([
-                *self.sandbox, "--dev", "/dev", "--ro-bind", str(work / "sys"), "/sys",
+                *self.sandbox, "--dev", "/dev", "--proc", "/proc", "--bind", str(work / "sys"), "/sys",
+                "--bind", str(work / "modules"), "/usr/lib/modules",
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
@@ -94,6 +133,21 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "/bin/bash", "/work/install.sh",
             ], capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            if retention_refs is not None:
+                updated = work / "modules/test-kernel/updates/nvdriver"
+                for module in ("nvidia_rs", RETENTION):
+                    self.assertEqual((updated / f"{module}.ko").read_bytes(), built.read_bytes())
+                if retention_refs:
+                    self.assertIn("files updated on disk", proc.stderr)
+                    self.assertIn("outstanding DMA claims drain", proc.stderr)
+                    self.assertIn("host restarts", proc.stderr)
+                    self.assertNotIn("installed and verified", proc.stdout + proc.stderr)
+                    self.assertFalse((work / "rmmod-args").exists())
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
+                else:
+                    self.assertEqual((work / "rmmod-args").read_text().splitlines(), [f"rmmod {RETENTION}"])
+                    self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note)
+                    self.assertIn("installed and verified", proc.stdout)
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
@@ -133,6 +187,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
+
+    def test_pinned_old_retention_defers_activation(self):
+        self.exercise(PACKS, retention_refs=1)
+
+    def test_old_retention_is_replaced_after_claims_drain(self):
+        self.exercise(PACKS, retention_refs=0)
 
     def test_uvm_sysfs_compat_install_options(self):
         cases = (
