@@ -36,10 +36,33 @@ dma_retention_pair_hashes() (
     sha256sum "${2:-nvidia_rs.ko}" "${3:-nvidia_rs_dma_retention.ko}"
 )
 
+record_dma_retention_install() (
+    entry_dir=$1
+    shift
+    "$@" install -D -m 0644 /dev/null "$entry_dir/dma-retention-install.paired"
+)
+
+with_supported_nvdriver_args() (
+    module=$1
+    shift
+    parameters=$(modinfo -p "$module") || exit 1
+    if ! printf '%s\n' "$parameters" | grep -q '^uvm_sysfs_compat:'; then
+        for arg do
+            shift
+            case "$arg" in
+                uvm_sysfs_compat=*) ;;
+                *) set -- "$@" "$arg" ;;
+            esac
+        done
+    fi
+    "$@"
+)
+
 stage_dma_retention_pair() (
     source=$1 dest=$2
     shift 2
     hashes=$(dma_retention_pair_hashes "$source") || return 1
+    record_dma_retention_install "$dest" "$@" || return 1
     "$@" install -m 0644 "$source/nvidia_rs.ko" "$source/nvidia_rs_dma_retention.ko" "$dest/" || return 1
     printf '%s\n' "$hashes" | "$@" tee "$dest/dma-retention-pair.sha256" >/dev/null
 )

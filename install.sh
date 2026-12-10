@@ -285,23 +285,22 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
-sudo install -d -m 0755 "$INSTALL_DIR"
 stage_dma_retention_pair kernel-open "$INSTALL_DIR" sudo
 verify_dma_retention_pair "$INSTALL_DIR"
+sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$INSTALL_DIR/"
 for ko in "${KO_FILES[@]:2}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
 done
 sudo depmod -a "$KREL"
 
+read -r -a boot_args <<< "$MODPROBE_ARGS"
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
-  sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$INSTALL_DIR/"
-  read -r -a boot_args <<< "$MODPROBE_ARGS"
   common_args=()
-  staged_args=()
+  compat_args=()
   for arg in "${boot_args[@]}"; do
     case "$arg" in
-      uvm_sysfs_compat=*) staged_args+=("$arg") ;;
+      uvm_sysfs_compat=*) compat_args+=("$arg") ;;
       *)                 common_args+=("$arg") ;;
     esac
   done
@@ -319,12 +318,15 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
-    printf '%s' 'install nvidia_rs helper=/lib/modules/$(uname -r)/updates/nvdriver/load_nvdriver_module.sh;'
-    printf '%s' ' if [ -f "$helper" ]; then exec /bin/sh "$helper" --staged'
-    if [ "${#staged_args[@]}" -gt 0 ]; then
-      printf ' %q' "${staged_args[@]}"
+    printf '%s' 'install nvidia_rs dir=/lib/modules/$(uname -r)/updates/nvdriver;'
+    printf '%s' ' helper=$dir/load_nvdriver_module.sh; set --'
+    if [ "${#compat_args[@]}" -gt 0 ]; then
+      printf ' %q' "${compat_args[@]}"
     fi
-    printf '%s\n' ' $CMDLINE_OPTS; fi; exec modprobe --ignore-install nvidia_rs $CMDLINE_OPTS'
+    printf '%s' ' $CMDLINE_OPTS; if [ -f "$helper" ]; then exec /bin/sh "$helper" --staged "$@"; fi;'
+    printf '%s' ' if [ -e "$dir/dma-retention-install.paired" ]; then'
+    printf '%s' ' echo "ABORT: incomplete paired nvdriver installation in $dir." >&2; exit 1; fi;'
+    printf '%s\n' ' exec modprobe --ignore-install nvidia_rs "$@"'
     if [ "${#common_args[@]}" -gt 0 ]; then
       printf 'options nvidia_rs %s\n' "${common_args[*]}"
     fi
@@ -425,8 +427,7 @@ if ! running_module_matches_build nvidia_rs_dma_retention "$retention_ko"; then
   echo "ABORT: loaded nvidia_rs_dma_retention build ID differs from staged module" >&2
   exit 1
 fi
-# shellcheck disable=SC2086
-sudo modprobe nvidia_rs $MODPROBE_ARGS
+with_supported_nvdriver_args "$INSTALL_DIR/nvidia_rs.ko" sudo modprobe nvidia_rs "${boot_args[@]}"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset

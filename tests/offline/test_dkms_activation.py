@@ -41,16 +41,12 @@ class DkmsActivation(unittest.TestCase):
             ):
                 installed = install_tree / kernel / directory
                 installed.mkdir(parents=True)
-                config = (
-                    'set -e\n'
-                    'override_dest_module_location() { printf "%s\\n" "$destination"; }\n'
-                    '. ./dkms.conf\n'
-                    'test -n "${POST_INSTALL:-}"\n'
-                    './$POST_INSTALL\n'
-                )
                 stage = install_tree / kernel / "updates/nvdriver"
+                result = installer.run_dkms_hook(install_tree, kernel, f"/{directory}", "PRE_INSTALL")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((stage / "dma-retention-install.paired").is_file())
+                self.assertFalse((stage / HELPERS[0]).exists())
                 if stage != installed:
-                    stage.mkdir(parents=True)
                     for module in PAIR:
                         (stage / f"{module}.ko").write_bytes(b"previous manual install")
                 record = installed / "dma-retention-pair.sha256"
@@ -66,12 +62,7 @@ class DkmsActivation(unittest.TestCase):
                             content = fixture.read_bytes()
                             file.write_bytes(gzip.compress(content) if compress else content)
                             files.append(file)
-                        result = subprocess.run(
-                            ["bash", "-c", config], cwd=installer.ROOT,
-                            env={"PATH": "/usr/bin:/bin", "install_tree": str(install_tree),
-                                 "kernelver": kernel, "destination": f"/{directory}"},
-                            capture_output=True, text=True, timeout=15,
-                        )
+                        result = installer.run_dkms_hook(install_tree, kernel, f"/{directory}", "POST_INSTALL")
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(record.read_text().splitlines(), [
                             f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}" for file in files
