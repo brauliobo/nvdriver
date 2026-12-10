@@ -84,7 +84,9 @@ check_saved_module_policy() {
             managed_install=$options
             managed_compat=${options#"$managed_install_start "}
             managed_compat=${managed_compat%%' $CMDLINE_OPTS;' *}
-            if [[ $managed_compat = '$CMDLINE_OPTS;'* ]]; then managed_compat=; fi
+            case "$managed_compat" in
+              force\ *|default\ *) managed_compat=${managed_compat#* } ;;
+            esac
             break
           fi
         done
@@ -339,19 +341,19 @@ bind_dev_nodes() {
 }
 
 restore_previous_core() {
-  sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" || return
+  sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" || return
   if [ -f "$dev_nodes_pending" ]; then
     bind_dev_nodes || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
   fi
   if [ -f "$persistenced_pending" ]; then
     restart_persistenced
   fi
+  sudo rm -f "$activation_pending"
 }
 
 rollback_activation() {
   local status=$1
-  if [ "$had_running_core" = 1 ] && [ ! -d /sys/module/nvidia_rs ] &&
-    sudo cmp -s "$restore_dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id; then
+  if [ "$had_running_core" = 1 ] && [ ! -d /sys/module/nvidia_rs ]; then
     restore_previous_core || exit "$status"
   fi
   exit "$status"
@@ -362,9 +364,10 @@ check_saved_module_policy
 persistenced_pending=/run/nvdriver-persistenced.was-active
 dev_nodes_pending=/run/nvdriver-devnodes.was-bound
 restore_dir=/run/nvdriver-core-rollback
-if [ ! -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_dma_retention ]; then
+activation_pending=/run/nvdriver-activation.pending
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
   read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
-  if [ "$retention_refs" != 0 ] && sudo test -f "$restore_dir/core-build-id"; then
+  if [ ! -d /sys/module/nvidia_rs ] && [ "$retention_refs" != 0 ] && sudo test -f "$restore_dir/core-build-id"; then
     restore_previous_core
     exit 1
   fi
@@ -373,17 +376,33 @@ require_kernel_module_build_ids
 preflight_status=0
 prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || preflight_status=$?
 case "$preflight_status" in
-  0|2) ;;
+  0) ;;
+  2)
+    bound_gpus=(/sys/bus/pci/drivers/nvidia_rs/????:*:*.*)
+    if [ -e "$activation_pending" ] || [ -e "$persistenced_pending" ] || [ -e "$dev_nodes_pending" ] ||
+      { [ -d /sys/module/nvidia_rs ] && [ ! -e "${bound_gpus[0]}" ]; }; then
+      echo "ABORT: an interrupted activation still needs recovery and DMA claims prevent replacement." >&2
+      exit 1
+    fi
+    ;;
   *) exit "$preflight_status" ;;
 esac
 had_running_core=0
 if [ -d /sys/module/nvidia_rs ]; then
   had_running_core=1
-  sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$INSTALL_DIR/nvidia_rs.ko"
+  sudo sh tools/load_nvdriver_module.sh --locked --save-pair "$restore_dir" "$INSTALL_DIR" "$INSTALL_DIR/nvidia_rs.ko"
 fi
-if [ "$preflight_status" = 0 ]; then
-  unload_driver
-fi
+
+sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
+stage_dir=$(sudo mktemp -d /lib/modules/.nvdriver.XXXXXX)
+trap 'sudo rm -rf -- "$stage_dir"' EXIT
+sudo chmod 0755 "$stage_dir"
+stage_dma_retention_pair kernel-open "$stage_dir" sudo
+verify_dma_retention_pair "$stage_dir"
+sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$stage_dir/"
+for ko in "${KO_FILES[@]:2}"; do
+  sudo install -m 0644 "$ko" "$stage_dir/"
+done
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
@@ -450,23 +469,37 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
-stage_dma_retention_pair kernel-open "$INSTALL_DIR" sudo || rollback_activation "$?"
-verify_dma_retention_pair "$INSTALL_DIR" || rollback_activation "$?"
-sudo install -m 0644 tools/load_nvdriver_module.sh tools/dma_retention_module.sh "$INSTALL_DIR/" || rollback_activation "$?"
-for ko in "${KO_FILES[@]:2}"; do
-  sudo install -m 0644 "$ko" "$INSTALL_DIR/"
-done
-sudo depmod -a "$KREL"
+if [ "$preflight_status" = 0 ]; then
+  sudo touch "$activation_pending"
+  unload_driver
+fi
+sudo python3 - "$stage_dir" "$INSTALL_DIR" <<'PYTHON' || rollback_activation "$?"
+import ctypes
+import os
+import sys
+
+source, destination = map(os.fsencode, sys.argv[1:])
+if os.path.lexists(destination):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, source, -100, destination, 2) != 0:
+        raise OSError(ctypes.get_errno(), "could not exchange installed module directories")
+else:
+    os.rename(source, destination)
+PYTHON
+sudo depmod -a "$KREL" || rollback_activation "$?"
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
   common_args=()
-  compat_args=()
+  compat_mode=default
+  [[ ${explicit_options[uvm_sysfs_compat]:-0} = 0 ]] || compat_mode=force
+  compat_arg=none
   for arg in "${boot_args[@]}"; do
-    case "$arg" in
-      uvm_sysfs_compat=*) compat_args+=("$arg") ;;
-      *)                 common_args+=("$arg") ;;
-    esac
+    if [[ $(module_option_name "$arg") = uvm_sysfs_compat ]]; then
+      compat_arg="uvm_sysfs_compat${arg#"${arg%%=*}"}"
+    else
+      common_args+=("$arg")
+    fi
   done
   {
     printf '%s\n' "$managed_modprobe_header"
@@ -483,16 +516,19 @@ install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
     printf '%s\n' 'install nvidia_rs_dma_retention dir=/lib/modules/$(uname -r)/updates/nvdriver; exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
-    printf '%s' "install nvidia_rs $managed_install_start"
-    if [ "${#compat_args[@]}" -gt 0 ]; then
-      printf ' %q' "${compat_args[@]}"
-    fi
-    printf '%s' ' $CMDLINE_OPTS; if [ -f "$helper" ]; then exec /bin/sh "$helper" --staged "$@"; fi;'
+    printf '%s %s %q' "install nvidia_rs $managed_install_start" "$compat_mode" "$compat_arg"
+    printf '%s' ' $CMDLINE_OPTS; mode=$1; compat=$2; shift 2;'
+    printf '%s' ' for arg do shift; case "$arg" in'
+    printf '%s' ' uvm_sysfs_compat|uvm-sysfs-compat|uvm_sysfs_compat=*|uvm-sysfs-compat=*)'
+    printf '%s' ' [ "$mode" = force ] || compat=uvm_sysfs_compat${arg#"${arg%%=*}"};;'
+    printf '%s' ' *) set -- "$@" "$arg";; esac; done;'
+    printf '%s' ' if [ -f "$helper" ]; then'
+    printf '%s' ' [ "$compat" = none ] || set -- "$compat" "$@"; exec /bin/sh "$helper" --staged "$@"; fi;'
     printf '%s' ' incomplete() { echo "ABORT: incomplete paired nvdriver installation in $dir." >&2; exit 1; };'
     printf '%s' ' [ ! -e "$dir/dma-retention-install.paired" ] || incomplete;'
     printf '%s' ' deps=$(modinfo -F depends nvidia_rs) || exit 1;'
     printf '%s' ' case ",$deps," in *,nvidia_rs_dma_retention,*) incomplete;; esac;'
-    printf '%s\n' ' exec modprobe --ignore-install nvidia_rs "$@"'
+    printf '%s\n' ' [ "$compat" = none ] || set -- "$@" "$compat"; exec modprobe --ignore-install nvidia_rs "$@"'
     if [ "${#common_args[@]}" -gt 0 ]; then
       printf 'options nvidia_rs'
       for arg in "${common_args[@]}"; do
@@ -639,6 +675,6 @@ if [ -f "$persistenced_pending" ]; then
   restart_persistenced
 fi
 
-sudo rm -rf -- "$restore_dir"
+sudo rm -rf -- "$restore_dir" "$activation_pending"
 release_sudo_dma_retention_lock
 install_volta_forever

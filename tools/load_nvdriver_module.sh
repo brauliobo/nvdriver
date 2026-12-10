@@ -30,13 +30,20 @@ mode=$1
 shift
 case "$mode" in
     --save-core)
+        dir=$1
+        shift
+        save_dma_retention_core "$dir" "" "$@"
+        ;;
+    --save-pair)
         save_dma_retention_core "$@"
         ;;
-    --restore-core)
-        if restore_dma_retention_core "$@"; then
+    --restore-core|--restore-pair)
+        restore_pair=0
+        [ "$mode" != --restore-pair ] || restore_pair=1
+        if restore_dma_retention_core "$1" "${2:-}" "$restore_pair"; then
             echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
         else
-            echo "ABORT: nvidia_rs core is unloaded and nvidia_rs_dma_retention is pinned." >&2
+            echo "ABORT: nvidia_rs core is unloaded; the previous module pair could not be restored." >&2
             exit 1
         fi
         ;;

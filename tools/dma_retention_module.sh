@@ -70,7 +70,9 @@ insmod_with_supported_nvdriver_args() (
     for arg do
         shift
         case "$arg" in
-            uvm_sysfs_compat=*) [ "$compat" = 1 ] || continue ;;
+            uvm_sysfs_compat|uvm-sysfs-compat|uvm_sysfs_compat=*|uvm-sysfs-compat=*)
+                [ "$compat" = 1 ] || continue ;;
+
         esac
         case "$arg" in
             *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
@@ -81,8 +83,8 @@ insmod_with_supported_nvdriver_args() (
 )
 
 save_dma_retention_core() (
-    dir=$1
-    shift
+    dir=$1 pair_dir=$2
+    shift 2
     core=/sys/module/nvidia_rs
     retention=/sys/module/nvidia_rs_dma_retention
     [ -d "$core" ] || return 0
@@ -102,10 +104,13 @@ save_dma_retention_core() (
                 [ -r "$parameter" ] || continue
                 cp -- "$parameter" "$work/parameter.${parameter##*/}" || return 1
             done
-            if [ -e "$retention/holders/nvidia_rs" ]; then
+            if [ -e "$retention/holders/nvidia_rs" ] || { [ -n "$pair_dir" ] && [ -d "$retention" ]; }; then
                 cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
+                if [ -n "$pair_dir" ]; then
+                    save_retention_image "$dir" "$pair_dir" "$work" || return 1
+                fi
             fi
-            rm -f -- "$dir"/parameter.* "$dir/retention-build-id" || return 1
+            rm -f -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" || return 1
             mv -- "$work"/* "$dir/"
             return "$?"
         fi
@@ -114,11 +119,39 @@ save_dma_retention_core() (
     return 1
 )
 
+save_retention_image() (
+    dir=$1 pair_dir=$2 work=$3
+    name=nvidia_rs_dma_retention
+    save_matching_module_image "$name" "$work/retention-build-id" "$work/$name.ko" \
+        "$dir/$name.ko" "$pair_dir/$name.ko" "$pair_dir/$name.ko.gz" \
+        "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" "kernel-open/$name.ko"
+)
+
+save_matching_module_image() (
+    name=$1 note=$2 destination=$3
+    shift 3
+    installed=$(modinfo -n "$name" 2>/dev/null) || installed=
+    for module in "$installed" "$@"; do
+        [ -f "$module" ] || continue
+        copy_module_image "$module" "$destination" || return 1
+        if module_matches_build_id "$destination" "$note"; then
+            return 0
+        fi
+    done
+    echo "ABORT: No on-disk $name module matches the loaded build ID." >&2
+    return 1
+)
+
 restore_dma_retention_core() (
-    dir=$1 target=${2:-}
-    cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id || return 1
+    dir=$1 target=${2:-} restore_pair=${3:-0}
     module=$dir/nvidia_rs.ko
     [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
+    if ! cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id; then
+        [ "$restore_pair" = 1 ] || return 1
+        retention=$dir/nvidia_rs_dma_retention.ko
+        [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
+        prepare_dma_retention load "$retention" || return 1
+    fi
     set --
     for parameter in "$dir"/parameter.*; do
         [ -f "$parameter" ] || continue

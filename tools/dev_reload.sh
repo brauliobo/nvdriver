@@ -6,6 +6,7 @@
 # NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
 # pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
 # (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
+# Set NV_RS_DEV_RELOAD_PREVIOUS_KO to a saved image if rebuilding overwrote the loaded core's file.
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
@@ -26,10 +27,6 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-    [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-done
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -40,6 +37,17 @@ set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+
+acquire_sudo_dma_retention_lock || exit 1
+binding=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
+if [ -d /sys/module/nvidia_rs ] && [ ! -e "$binding" ]; then
+    echo "refusing: $NV_RS_DEV_RELOAD_BDF is no longer bound to nvidia_rs" >&2
+    exit 1
+fi
+for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+    [ -e "$d" ] || continue
+    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+done
 
 RELOAD_MODESET=0
 RELOAD_DRM=0
@@ -108,13 +116,24 @@ rmmod_wait() {
     return 0
 }
 
-acquire_sudo_dma_retention_lock || exit 1
 prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
 restore_dir=$(mktemp -d) || exit 1
 trap 'rm -rf "$restore_dir"' EXIT
+save_companion() {
+    name=$1
+    require_loaded_module_build_id "$name" || return 1
+    save_matching_module_image "$name" "/sys/module/$name/notes/.note.gnu.build-id" \
+        "$restore_dir/$name.ko" "$previous_dir/$name.ko" "$2"
+}
+
 if [ -e /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs ]; then
-    sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$KO" kernel-open/nvidia_rs.ko || exit 1
+    previous_ko=${NV_RS_DEV_RELOAD_PREVIOUS_KO:-$KO}
+    previous_dir=$(dirname "$previous_ko")
+    sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" \
+        "$previous_ko" "$KO" kernel-open/nvidia_rs.ko || exit 1
+    [ "$RELOAD_MODESET" -eq 0 ] || save_companion nvidia_rs_modeset "$MODESET_KO" || exit 1
+    [ "$RELOAD_DRM" -eq 0 ] || save_companion nvidia_rs_drm "$DRM_KO" || exit 1
 fi
 
 REBIND=0
@@ -161,25 +180,21 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
     fi
-    # Every PCI domain, not only 0000.
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
-        UNBIND=$!
-        i=0
-        while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
-        if kill -0 "$UNBIND" 2>/dev/null; then
-            echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
-            sudo journalctl -k --no-pager --since "$STAMP" | tail -20
-            exit 1
-        fi
-        if ! wait "$UNBIND" || [ -e "$d" ]; then
-            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
-            sudo journalctl -k --no-pager --since "$STAMP" | tail -20
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-            exit 1
-        fi
-    done
+    printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
+    UNBIND=$!
+    i=0
+    while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+    if kill -0 "$UNBIND" 2>/dev/null; then
+        echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+        exit 1
+    fi
+    if ! wait "$UNBIND" || [ -e "$binding" ]; then
+        echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+        exit 1
+    fi
     rmmod_wait nvidia_rs || exit 1
 fi
 
@@ -188,15 +203,9 @@ sudo sh tools/load_nvdriver_module.sh --locked "$KO" "$@" || activation_status=$
 case "$activation_status" in
     0) ;;
     2)
-        if sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
-            release_sudo_dma_retention_lock || exit 1
-            sudo udevadm settle || echo "udev settle failed" >&2
-            if [ "$REBIND" -ne 0 ]; then
-                sudo bash tools/bind_dev_nodes.sh --bind || echo "failed to rebind /dev/nvidia* node aliases" >&2
-            fi
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced
-        fi
-        exit 1
+        sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" "$NV_RS_DEV_RELOAD_BDF" || exit 1
+        MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
+        DRM_KO="$restore_dir/nvidia_rs_drm.ko"
         ;;
     *)
         echo "insmod failed"
@@ -243,11 +252,11 @@ restore_persistence_on_exit() {
 trap restore_persistence_on_exit EXIT
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "failed to restore nvidia_rs_modeset" >&2; exit 1; }
 fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "failed to restore nvidia_rs_drm" >&2; exit 1; }
 fi
 release_sudo_dma_retention_lock || exit 1
 UDEV_FAILED=0
@@ -260,6 +269,7 @@ if [ "$REBIND" -ne 0 ]; then
     sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
 restore_persistence || exit 1
+[ "$activation_status" -eq 0 ] || exit 1
 [ "$UDEV_FAILED" -eq 0 ] || exit 3
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

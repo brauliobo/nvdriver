@@ -66,7 +66,7 @@ modprobe() {
 }
 modinfo() {
     if [ "$1" = -n ]; then
-        echo /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko
+        echo "/lib/modules/test-kernel/updates/nvdriver/$2.ko"
     else
         /work/host-tools/modinfo "$@"
     fi
@@ -88,6 +88,10 @@ insmod() {
     printf 'insmod %s\n' "$module" >> /work/module-commands
     if [ "$module" = nvidia_rs ]; then
         [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
+        if [ "${FAIL_NEW_CORE:-0}" = 1 ] && cmp -s "$filename" /work/built.ko; then
+            printf '%s\n' "${REPLACEMENT_CLAIMS:-0}" > /sys/module/nvidia_rs_dma_retention/refcnt
+            return 1
+        fi
         shift
         printf '%s\n' "$@" > /work/modprobe-args
         if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
@@ -96,6 +100,7 @@ insmod() {
         fi
     fi
     mkdir -p "/sys/module/$module/notes"
+    if [ "$module" = nvidia_rs_dma_retention ]; then printf '0\n' > "/sys/module/$module/refcnt"; fi
     if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
     objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"
 }
@@ -118,9 +123,21 @@ rmmod() {
 sudo() {
     case "$1:${!#}" in
         -n:*) shift; sudo "$@" ;;
+        rmmod:nvidia_rs)
+            [ "${INTERRUPT_BEFORE_CORE_UNLOAD:-0}" = 0 ] || return 88
+            "$@" ;;
         modprobe:-c|rmmod:*) "$@" ;;
         tee:/sys/bus/pci/drivers/nvidia_rs/unbind) unbind ;;
-        install:/lib/firmware/*|install:/lib/modules/*) "$@" ;;
+        install:/lib/modules/.nvdriver.*/|install:/lib/firmware/*|install:/lib/modules/*)
+            if [[ ${FAIL_PAIR_STAGE:-0} = 1 && $4 = kernel-open/nvidia_rs.ko ]]; then
+                command install -m 0644 "$4" "${!#}"
+                return 89
+            fi
+            "$@" ;;
+        mktemp:/lib/modules/*|chmod:/lib/modules/*|rm:/lib/modules/*) "$@" ;;
+        python3:/lib/modules/*)
+            [ "${FAIL_PAIR_SWITCH:-0}" = 0 ] || return 90
+            "$@" ;;
         sh:*) shift; bash "$@" ;;
         tee:/lib/modules/*) "$@" ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
@@ -223,7 +240,7 @@ class InstallPreGspFirmware(unittest.TestCase):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
             if boot_case and boot_case.startswith("kmod "):
                 core, _ = self.module_with_build_id(
-                    work, "core", depends=f"{RETENTION},hwmon", extra_assembly=".text\n.quad retention_probe\n",
+                    work, "core", uvm_sysfs_compat=supports_compat, depends=f"{RETENTION},hwmon", extra_assembly=".text\n.quad retention_probe\n",
                 )
                 dependency, _ = self.module_with_build_id(
                     work, "dependency", extra_assembly='.section __ksymtab_strings,"a"\n.asciz "retention_probe"\n',
@@ -271,6 +288,9 @@ class InstallPreGspFirmware(unittest.TestCase):
                 if previous_core == "different":
                     disk_core, _ = self.module_with_build_id(work, "unrelated")
                 shutil.copyfile(disk_core, installed / "nvidia_rs.ko")
+                shutil.copyfile(previous_module, installed / f"{RETENTION}.ko")
+                (installed / "dma-retention-pair.sha256").write_bytes(subprocess.check_output(
+                    ["sha256sum", "nvidia_rs.ko", f"{RETENTION}.ko"], cwd=installed))
                 params = core_note.parent.parent / "parameters"
                 params.mkdir()
                 (params / "pci_target").write_text("0000:01:00.0\n")
@@ -312,7 +332,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             if pin_on_unbind:
                 defaults["PIN_ON_UNBIND"] = "1"
             if interrupted:
-                defaults["INTERRUPT_AFTER_CORE_UNLOAD"] = "1"
+                point = "BEFORE" if interrupted == "core still loaded" else "AFTER"
+                defaults[f"INTERRUPT_{point}_CORE_UNLOAD"] = "1"
             if activation_copy_failure:
                 defaults["ACTIVATION_COPY_FAILURE"] = activation_copy_failure
             for name, value in {**defaults, **settings}.items():
@@ -335,6 +356,44 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ]
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if interrupted == "core still loaded":
+                self.assertEqual(proc.returncode, 88, proc.stdout + proc.stderr)
+                prior = (installed / "dma-retention-pair.sha256").read_bytes()
+                self.assertTrue(core_note.exists())
+                self.assertFalse(binding.exists())
+                self.assertFalse((work / "service-active").exists())
+                result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                        capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("interrupted activation still needs recovery", result.stderr)
+                self.assertNotIn("files updated on disk", result.stderr)
+                self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), prior)
+                return result
+            if settings.get("FAIL_PAIR_STAGE") or settings.get("FAIL_PAIR_SWITCH"):
+                self.assertEqual(proc.returncode, 1 if settings.get("FAIL_PAIR_STAGE") else 90,
+                                 proc.stdout + proc.stderr)
+                for name in ("nvidia_rs", RETENTION):
+                    self.assertEqual((installed / f"{name}.ko").read_bytes(), previous_module.read_bytes())
+                subprocess.run(["sha256sum", "-c", "dma-retention-pair.sha256"], cwd=installed, check=True,
+                               capture_output=True)
+                self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
+                self.assertEqual(core_note.read_bytes(), previous)
+                if settings.get("FAIL_PAIR_STAGE"):
+                    self.assertFalse((work / "module-commands").exists())
+                    self.assertTrue(binding.exists())
+                return proc
+            if settings.get("FAIL_NEW_CORE"):
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                pinned = settings.get("REPLACEMENT_CLAIMS") == "1"
+                expected = ["rmmod nvidia_rs", f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"]
+                if not pinned:
+                    expected.extend([f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"])
+                self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
+                self.assertEqual(core_note.exists(), not pinned)
+                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note if pinned else previous)
+                if not pinned:
+                    self.assertEqual(core_note.read_bytes(), previous)
+                return proc
             if interrupted:
                 self.assertEqual(proc.returncode, 87, proc.stdout + proc.stderr)
                 rollback = work / "run/nvdriver-core-rollback"
@@ -386,7 +445,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertNotIn("== unload ==", proc.stdout)
                 self.assertNotIn("== install ==", proc.stdout)
                 self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), disk_core.read_bytes())
-                self.assertFalse((installed / f"{RETENTION}.ko").exists())
+                self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
                 self.assertEqual(core_note.read_bytes(), previous)
                 self.assertTrue(binding.is_dir())
                 self.assertTrue((work / "service-active").exists())
@@ -493,7 +552,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertEqual((work / "modprobe-args").read_text(), "pci_target=0000:01:00.0\n")
         else:
             self.assertIn("nvidia_rs core is unloaded", proc.stderr)
-            self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
+            self.assertIn("previous module pair could not be restored", proc.stderr)
 
     def assert_boot_activation(self, work, sandbox, case, retention_refs, previous_module, supports_compat):
         config = (work / "modprobe.conf").read_text().splitlines()
@@ -580,7 +639,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
             if case == "legacy kernel":
                 self.assertEqual(loads.read_text().splitlines(), [
-                    f"modprobe --ignore-install nvidia_rs uvm_sysfs_compat=0 {options}",
+                    f"modprobe --ignore-install nvidia_rs {options} uvm_sysfs_compat=0",
                 ])
                 return
             lines = loads.read_text().splitlines()
@@ -623,6 +682,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             (work / name).chmod(0o755)
         with (work / "modprobe.conf").open("a") as config:
             config.write('install hwmon echo hwmon >> /work/boot-loads\n')
+            if case in ("kmod override", "kmod site"):
+                config.write("options nvidia-rs uvm_sysfs_compat=1 uvm-sysfs-compat=1\n")
         boot = subprocess.run(
             [*sandbox, "--ro-bind", modprobe, "/work/modprobe",
              "--setenv", "PATH", "/work:/usr/bin:/bin:/usr/sbin",
@@ -636,8 +697,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertFalse(loads.exists())
         else:
             self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+            compat = {"kmod override": ["uvm_sysfs_compat=0"], "kmod site": ["uvm_sysfs_compat=1"]}
             self.assertEqual(loads.read_text().splitlines(), [
-                RETENTION, "hwmon", "nvidia_rs", 'dyndbg="+p module fixture"', "runtime_engines=1",
+                RETENTION, "hwmon", "nvidia_rs", *compat.get(case, []),
+                'dyndbg="+p module fixture"', "runtime_engines=1",
             ])
 
     def test_kmod_dispatches_the_verified_retention_dependency(self):
@@ -648,6 +711,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     MODPROBE_ARGS='dyndbg="+p module fixture" runtime_engines=1',
                 )
                 self.assertEqual(args, ['dyndbg="+p module fixture"', "runtime_engines=1"])
+
+    def test_kmod_dispatch_resolves_both_compat_spellings(self):
+        for case, options in (("kmod override", " uvm-sysfs-compat=0"), ("kmod site", "")):
+            with self.subTest(case=case):
+                self.exercise(PACKS, boot_case=case, CONFIGURE_MODPROBE="1",
+                              MODPROBE_ARGS='dyndbg="+p module fixture" runtime_engines=1' + options)
 
     def test_missing_sysfs_build_note_refuses_before_stopping_service(self):
         result = self.exercise(PACKS, retention_refs=0, missing_note=RETENTION, persistenced=True)
@@ -763,6 +832,21 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_refused_activation_fails_when_the_saved_core_is_missing(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
                       previous_core="matching", persistenced=True, DROP_SAVED_CORE="1")
+
+    def test_interrupted_teardown_with_loaded_core_cannot_defer_successfully(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
+                      previous_core="matching", persistenced=True, mounted_alias=True, interrupted="core still loaded")
+
+    def test_failed_pair_staging_or_switch_preserves_the_published_pair(self):
+        for failure in ("FAIL_PAIR_STAGE", "FAIL_PAIR_SWITCH"):
+            with self.subTest(failure=failure):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching", **{failure: "1"})
+
+    def test_failed_core_load_restores_the_old_pair_only_when_replacement_has_no_claims(self):
+        for refs in ("0", "1"):
+            with self.subTest(refs=refs):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              FAIL_NEW_CORE="1", REPLACEMENT_CLAIMS=refs)
 
     def test_interrupted_teardown_restores_the_saved_core(self):
         for persistenced in (True, False):
