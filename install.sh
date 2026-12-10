@@ -367,7 +367,7 @@ unload_nvdriver() {
 restart_persistenced() {
   [ -f "$persistenced_pending" ] || return 0
   local bdf
-  for bdf in "${saved_bindings[@]}"; do
+  for bdf; do
     if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/$bdf" ]; then
       echo "ABORT: recovery incomplete; the binding for $bdf is required by nvidia-persistenced." >&2
       return 1
@@ -381,11 +381,45 @@ restart_persistenced() {
   fi
 }
 
+apply_aliases() {
+  local mode=$1
+  shift
+  [ "$#" -gt 0 ] || return 0
+  sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+}
+
 apply_saved_aliases() {
   local -a aliases
   mapfile -t aliases < "$dev_nodes_pending" || return
-  [ "${#aliases[@]}" -gt 0 ] || return 0
-  sudo bash tools/bind_dev_nodes.sh "$1" --only "${aliases[@]}"
+  apply_aliases "$1" "${aliases[@]}"
+}
+
+activate_device_aliases() {
+  [ "$BIND_DEV_NODES" = 1 ] || return 0
+  local -a saved_aliases=() aliases=()
+  local alias
+  if [ -f "$dev_nodes_pending" ]; then
+    mapfile -t saved_aliases < "$dev_nodes_pending" || return
+  fi
+  if [ "${#saved_aliases[@]}" -eq 0 ]; then
+    if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
+      echo "WARN: stock nvidia is still loaded; /dev/nvidia* aliases will bind after reboot." >&2
+      return 0
+    fi
+    sudo bash tools/bind_dev_nodes.sh --bind
+    return
+  fi
+  for alias in "${saved_aliases[@]}"; do
+    if [[ $alias = nvidia-modeset && ( $LOAD_DESKTOP_KMS != 1 || $HAS_MODESET_KO != 1 ) ]]; then
+      continue
+    fi
+    if [[ $alias = nvidia[0-9]* && ${#activation_bindings[@]} -lt ${#saved_bindings[@]} &&
+          ! -e /sys/class/misc/nvidia-rs-rmapi-gpu${alias#nvidia} ]]; then
+      continue
+    fi
+    aliases+=("$alias")
+  done
+  apply_aliases --bind "${aliases[@]}"
 }
 
 restore_saved_aliases() {
@@ -397,13 +431,28 @@ restore_saved_aliases() {
   sudo rm "$dev_nodes_pending"
 }
 
-restore_saved_bindings() {
+require_bindings() {
   local driver=/sys/bus/pci/drivers/nvidia_rs bdf
-  for bdf in "${saved_bindings[@]}"; do
+  for bdf; do
     if [ ! -e "$driver/$bdf" ] &&
        ! { printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null && [ -e "$driver/$bdf" ]; }; then
       echo "ABORT: recovery incomplete; could not restore the nvidia_rs binding for $bdf." >&2
       return 1
+    fi
+  done
+}
+
+select_activation_bindings() {
+  local target='*' arg bdf
+  for arg in "${boot_args[@]}"; do
+    if [[ $(module_option_name "$arg") = pci_target && $arg = *=* ]]; then
+      target=${arg#*=}
+    fi
+  done
+  activation_bindings=()
+  for bdf in "${saved_bindings[@]}"; do
+    if [[ $target = '*' || ,$target, = *",$bdf,"* ]]; then
+      activation_bindings+=("$bdf")
     fi
   done
 }
@@ -415,10 +464,11 @@ restore_previous_core() {
     echo "ABORT: recovery incomplete; the loaded DMA retention module differs from the snapshot." >&2
     return 1
   fi
-  restore_saved_bindings || return
+  sudo rm -f "$replacement_build_id" || return
+  require_bindings "${saved_bindings[@]}" || return
   sudo sh tools/load_nvdriver_module.sh --locked --restore-desktop "$restore_dir" || return
   restore_saved_aliases || return
-  restart_persistenced || return
+  restart_persistenced "${saved_bindings[@]}" || return
   sudo rm -f "$activation_pending"
 }
 
@@ -461,18 +511,27 @@ clean_install_stage() {
   return "$status"
 }
 
+remove_replacement() {
+  local mounted
+  local -a aliases=()
+  if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+    sudo touch "$persistenced_pending" || return
+    sudo systemctl stop nvidia-persistenced || return
+  fi
+  mounted=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || return
+  if [ -n "$mounted" ]; then
+    mapfile -t aliases <<< "$mounted"
+    apply_aliases --unbind "${aliases[@]}" || return
+  fi
+  unbind_nvdriver
+  unload_nvdriver
+}
+
 rollback_activation() {
   local status=$1
-  if [[ $replacement_running = 1 ]]; then
-    if [ -f "$dev_nodes_pending" ] && ! apply_saved_aliases --unbind; then
-      echo "ABORT: rollback incomplete; could not unmount replacement device aliases." >&2
-      exit "$status"
-    fi
-    unbind_nvdriver
-    if ! unload_nvdriver; then
-      echo "ABORT: rollback incomplete; the replacement core or display modules remain loaded." >&2
-      exit "$status"
-    fi
+  if [[ $replacement_running = 1 ]] && ! remove_replacement; then
+    echo "ABORT: rollback incomplete; could not remove the replacement activation." >&2
+    exit "$status"
   fi
   if [[ $had_running_core = 1 && ! -d /sys/module/nvidia_rs ]]; then
     restore_previous_core || exit "$status"
@@ -487,19 +546,26 @@ dev_nodes_pending=/run/nvdriver-devnodes.was-bound
 restore_dir=/run/nvdriver-core-rollback
 activation_pending=/run/nvdriver-activation.pending
 binding_snapshot=$restore_dir/pci-bindings
+replacement_build_id=$restore_dir/replacement-build-id
 saved_bindings=()
 if [ -e "$activation_pending" ] && sudo test -f "$restore_dir/core-build-id"; then
-  if [ ! -d /sys/module/nvidia_rs ] ||
-     sudo cmp -s "$restore_dir/core-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id; then
-    if sudo test -f "$binding_snapshot"; then
-      bindings=$(sudo cat "$binding_snapshot")
-      if [ -n "$bindings" ]; then mapfile -t saved_bindings <<< "$bindings"; fi
+  if [ -d /sys/module/nvidia_rs ]; then
+    loaded_build_id=/sys/module/nvidia_rs/notes/.note.gnu.build-id
+    if sudo cmp -s "$replacement_build_id" "$loaded_build_id"; then
+      remove_replacement
+    elif ! sudo cmp -s "$restore_dir/core-build-id" "$loaded_build_id"; then
+      echo "ABORT: an interrupted activation still needs recovery; a different nvidia_rs core is loaded." >&2
+      exit 1
+    elif ! sudo sh tools/load_nvdriver_module.sh --locked --check-saved-core-options "$restore_dir"; then
+      remove_replacement
     fi
-    restore_previous_core
-    echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
-    exit 1
   fi
-  echo "ABORT: an interrupted activation still needs recovery; a different nvidia_rs core is loaded." >&2
+  if sudo test -f "$binding_snapshot"; then
+    bindings=$(sudo cat "$binding_snapshot")
+    if [ -n "$bindings" ]; then mapfile -t saved_bindings <<< "$bindings"; fi
+  fi
+  restore_previous_core
+  echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
   exit 1
 fi
 require_kernel_module_build_ids
@@ -614,6 +680,7 @@ if [ "$preflight_status" = 0 ]; then
     if [ -n "$aliases" ]; then
       printf '%s\n' "$aliases" | sudo tee "$dev_nodes_pending" >/dev/null
     fi
+    sudo rm -f "$replacement_build_id"
     sudo touch "$activation_pending"
   fi
   unload_driver
@@ -624,6 +691,11 @@ sudo depmod -a "$KREL" || rollback_activation "$?"
 
 activate_staged_install() {
   echo "== reload =="
+  if [ "$had_running_core" = 1 ]; then
+    sudo objcopy --only-section=.note.gnu.build-id -O binary "$INSTALL_DIR/nvidia_rs.ko" "$replacement_build_id" ||
+      rollback_activation "$?"
+    sudo test -s "$replacement_build_id" || rollback_activation "$?"
+  fi
   sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || rollback_activation "$?"
   replacement_running=1
   echo "== verify =="
@@ -642,7 +714,8 @@ activate_staged_install() {
       rollback_activation "$verify_status"
       ;;
   esac
-  restore_saved_bindings || rollback_activation "$?"
+  select_activation_bindings
+  require_bindings "${activation_bindings[@]}" || rollback_activation "$?"
   if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
     if [ "$HAS_MODESET_KO" = "1" ]; then
       sudo modprobe nvidia_rs_modeset || rollback_activation "$?"
@@ -659,10 +732,8 @@ activate_staged_install() {
 
 if [ "$preflight_status" = 0 ]; then
   activate_staged_install
-  if [ -f "$dev_nodes_pending" ]; then
-    apply_saved_aliases --bind || rollback_activation "$?"
-  fi
-  restart_persistenced || rollback_activation "$?"
+  activate_device_aliases || rollback_activation "$?"
+  restart_persistenced "${activation_bindings[@]}" || rollback_activation "$?"
   sudo rm -f "$dev_nodes_pending" "$activation_pending"
   install_committed=1
 fi
@@ -799,16 +870,6 @@ if [ "$preflight_status" = 2 ]; then
     "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
   install_volta_forever
   exit 0
-fi
-
-if [ "$BIND_DEV_NODES" = "1" ] && [ "$had_running_core" = 0 ]; then
-  if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
-    # bind_dev_nodes.sh refuses to cover the stock driver's nodes.
-    echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
-    echo "      On a host that keeps stock nvidia for another GPU, run ./uninstall.sh (or remove /etc/modprobe.d/nvdriver.conf and disable nvdriver-devnodes.service) before rerunning with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
-  else
-    sudo bash tools/bind_dev_nodes.sh --bind
-  fi
 fi
 
 echo "nvdriver installed and verified."

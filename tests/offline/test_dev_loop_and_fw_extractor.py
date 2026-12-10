@@ -62,7 +62,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         persisted=False, bind_status=0, health_status=0, start_status=0,
                         verify_status=0, insmod_status=0, fresh=False, display_status=None,
                         restore_health_status=0, start_timeout=False, settle_status=0,
-                        restore_state="live", unbind_status=0, pci_unbind_status=0,
+                        restore_state="live", unbind_status=0, pci_unbind_status=0, replacement_claims=0,
                         drm_status=None, selected_bound=True, previous_explicit=False,
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
                         corrupt_installed_companion=False, pci_rebind_status=0):
@@ -135,9 +135,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 loaded = root / "sys/module/nvidia_rs_dma_retention"
                 (loaded / "notes").mkdir(parents=True)
                 note = loaded / "notes/.note.gnu.build-id"
-                read_module_build_id(retention_ko, note)
+                old_retention = retention_ko
                 if retention_build != "matching":
-                    note.write_bytes(b"previous build ID")
+                    old_retention = root / "old/nvidia_rs_dma_retention.ko"
+                    old_retention.parent.mkdir(exist_ok=True)
+                    distinct_image = root / "previous_retention.ko"
+                    write_module_with_build_id(distinct_image)
+                    shutil.copyfile(distinct_image, old_retention)
+                read_module_build_id(old_retention, note)
                 if retention_build == "unpinned":
                     (loaded / "refcnt").write_text("0\n")
                 else:
@@ -199,14 +204,20 @@ class TestDevLoopScripts(unittest.TestCase):
                           '*/nvidia_rs_dma_retention.ko)\n'
                           '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
                           '  mkdir -p "$retention/notes" "$retention/holders"\n'
+                          '  echo 0 > "$retention/refcnt"\n'
                           '  objcopy -j .note.gnu.build-id -O binary "$1" "$retention/notes/.note.gnu.build-id";;\n'
                           'driver.ko)\n'
-                          '  [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
+                          '  if [ "$TEST_INSMOD_STATUS" -ne 0 ]; then\n'
+                          '    echo "$TEST_REPLACEMENT_CLAIMS" > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt"\n'
+                          '    exit "$TEST_INSMOD_STATUS"\n'
+                          '  fi\n'
                           '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
                           '*/nvidia_rs.ko)\n'
                           '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
-                          '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" "$retention/holders/nvidia_rs"\n'
-                          '  echo 2 > "$retention/refcnt"; touch "$TEST_ROOT/inserted" ;;\n'
+                          '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" || exit\n'
+                          '  if [ -d "$retention" ]; then\n'
+                          '    mkdir "$retention/holders/nvidia_rs"; echo 2 > "$retention/refcnt"\n'
+                          '  fi; touch "$TEST_ROOT/inserted" ;;\n'
                           'esac\n',
                 "rmmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
                          'printf "rmmod %s\\n" "$*"\n'
@@ -268,7 +279,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_STATUS=str(pci_unbind_status),
                        TEST_PCI_REBIND_STATUS=str(pci_rebind_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
-                       TEST_INSMOD_STATUS=str(insmod_status),
+                       TEST_INSMOD_STATUS=str(insmod_status), TEST_REPLACEMENT_CLAIMS=str(replacement_claims),
                        TEST_DISPLAY_STATUS=str(display_status or 0), TEST_DRM_STATUS=str(drm_status or 0),
                        TEST_PIN_ON_UNBIND=str(int(retention_build == "pins on unbind")),
                        TEST_LOSE_BINDING=str(int(lose_binding_under_lock)),
@@ -342,6 +353,17 @@ class TestDevLoopScripts(unittest.TestCase):
             "rmmod nvidia_rs", "rmmod nvidia_rs_dma_retention", "insmod ./nvidia_rs_dma_retention.ko",
         ])
         self.assertEqual(commands[3].split()[:2], ["insmod", "driver.ko"])
+
+    def test_failed_core_insert_restores_unpinned_retention_and_saved_core(self):
+        proc, _ = self.exercise_reload(retention_build="unpinned", insmod_status=87)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        commands = [line.split()[1] for line in proc.stdout.splitlines()
+                    if line.startswith(("rmmod ", "insmod "))]
+        self.assertEqual([Path(command).name for command in commands], [
+            "nvidia_rs", "nvidia_rs_dma_retention", "nvidia_rs_dma_retention.ko", "driver.ko",
+            "nvidia_rs_dma_retention", "nvidia_rs_dma_retention.ko", "nvidia_rs.ko",
+        ])
+        self.assertNotEqual(commands[2], commands[5])
 
     def test_dev_reload_unbind_pins_retention_after_preflight(self):
         for previous_core, persistenced in ((True, True), (True, False), (False, True)):
@@ -516,7 +538,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("start nvidia-persistenced", calls)
 
     def test_does_not_start_persistence_when_new_core_insertion_fails(self):
-        proc, calls = self.exercise_reload(persisted=True, insmod_status=1)
+        proc, calls = self.exercise_reload(persisted=True, insmod_status=1, replacement_claims=1)
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("start nvidia-persistenced", calls)
 

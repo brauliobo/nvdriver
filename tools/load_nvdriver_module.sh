@@ -30,12 +30,14 @@ mode=$1
 shift
 case "$mode" in
     --save-core)
-        dir=$1
-        shift
-        save_dma_retention_core "$dir" "" "$@"
+        dir=$1 pair_dir=$2 retention_candidate=$3
+        shift 3
+        save_dma_retention_core "$dir" "$pair_dir" core "$retention_candidate" "$@"
         ;;
     --save-pair)
-        save_dma_retention_core "$@"
+        dir=$1 pair_dir=$2
+        shift 2
+        save_dma_retention_core "$dir" "$pair_dir" pair "" "$@"
         ;;
     --restore-core|--restore-pair)
         restore_pair=0
@@ -49,6 +51,14 @@ case "$mode" in
         ;;
     --check-saved-retention)
         restore_saved_retention "$1" 0
+        ;;
+    --check-saved-core-options)
+        for parameter in "$1"/parameter.*; do
+            [ -f "$parameter" ] || continue
+            name=${parameter##*/parameter.}
+            [ "$name" != sriov_reveal_armed ] || continue
+            cmp -s "$parameter" "/sys/module/nvidia_rs/parameters/$name" || exit 1
+        done
         ;;
     --restore-desktop)
         restore_saved_desktop_modules "$1"

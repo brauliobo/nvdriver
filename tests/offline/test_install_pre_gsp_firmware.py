@@ -90,6 +90,11 @@ insmod() {
         fi
         shift
         printf '%s\n' "$@" > /work/modprobe-args
+        mkdir -p /sys/module/nvidia_rs/parameters
+        for option in "$@"; do
+            local name=${option%%=*}
+            printf '%s\n' "${option#*=}" > "/sys/module/nvidia_rs/parameters/${name//-/_}"
+        done
         if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
             mkdir /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs
             printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
@@ -134,6 +139,9 @@ sudo() {
             read -r bdf
             [ "${FAIL_REBIND:-0}" = 0 ] || return 1
             mkdir -p "/sys/bus/pci/drivers/nvidia_rs/$bdf" ;;
+        rm:/run/nvdriver-activation.pending)
+            if [ -n "${INTERRUPT_AFTER_ACTIVATION:-}" ]; then kill -KILL "$$"; fi
+            "$@" ;;
         install:/lib/modules/.nvdriver.*/|install:/lib/firmware/*|install:/lib/modules/*)
             if [[ ${FAIL_PAIR_STAGE:-0} = 1 && $4 = kernel-open/nvidia_rs.ko ]]; then
                 command install -m 0644 "$4" "${!#}"
@@ -150,21 +158,27 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
             cat >/dev/null ;;
-        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cat:/run/*|tee:/run/*|cmp:*) "$@" ;;
+        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cat:/run/*|tee:/run/*|objcopy:/run/*|cmp:*) "$@" ;;
         bash:*)
             case "$3" in
                 --list-bound)
-                    if [ -f /work/nvidiactl-mounted ]; then printf 'nvidiactl\n'; fi ;;
+                    if [ -f /work/nvidiactl-mounted ]; then printf 'nvidiactl\n'; fi
+                    if [ -f /work/nvidia-modeset-mounted ]; then printf 'nvidia-modeset\n'; fi ;;
                 --bind)
-                    if [ "$#" -eq 3 ]; then return 0; fi
+                    if [ "$#" -eq 3 ]; then
+                        if [ "${CHECK_ALIAS_POLICY:-0}" = 1 ]; then
+                            touch /work/nvidiactl-mounted
+                            echo 'bind default' >> /work/alias-events
+                        fi
+                        return 0
+                    fi
                     [ "$4:$5:$#" = --only:nvidiactl:5 ] || return 99
                     [ "${FAIL_RESTORE_ALIAS:-0}" = 0 ] || return 1
                     touch /work/nvidiactl-mounted
                     echo bind >> /work/alias-events ;;
                 --unbind)
-                    [ "$4:$5:$#" = --only:nvidiactl:5 ] || return 99
-                    [ "$(cat /run/nvdriver-devnodes.was-bound)" = nvidiactl ] || return 99
-                    rm -f /work/nvidiactl-mounted
+                    [ "$4:$5:$#" = --only:nvidiactl:5 ] || [ "$4:$5:${6:-}:$#" = --only:nvidiactl:nvidia-modeset:6 ] || return 99
+                    rm -f /work/nvidiactl-mounted /work/nvidia-modeset-mounted
                     echo unmount >> /work/alias-events ;;
                 *) return 98 ;;
             esac ;;
@@ -312,6 +326,9 @@ class InstallPreGspFirmware(unittest.TestCase):
                 disk_core = previous_module
                 if previous_core == "different":
                     disk_core, _ = self.module_with_build_id(work, "unrelated")
+                elif previous_core == "same as replacement":
+                    disk_core = built
+                    core_note.write_bytes(note)
                 shutil.copyfile(disk_core, installed / "nvidia_rs.ko")
                 shutil.copyfile(previous_module, installed / f"{RETENTION}.ko")
                 (installed / "dma-retention-pair.sha256").write_bytes(subprocess.check_output(
@@ -319,6 +336,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 params = core_note.parent.parent / "parameters"
                 params.mkdir()
                 (params / "pci_target").write_text("0000:01:00.0\n")
+                if previous_core == "same as replacement":
+                    (params / "runtime_engines").write_text("N\n")
             for name in settings.get("LOADED_DESKTOP", "").split():
                 shutil.copyfile(previous_module, installed / f"{name}.ko")
                 module = work / "sys/module" / name
@@ -338,6 +357,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (work / "service-active").touch()
             if mounted_alias:
                 (work / "nvidiactl-mounted").touch()
+            if settings.get("CHECK_ALIAS_POLICY") == "1" and mounted_alias:
+                (work / "nvidia-modeset-mounted").touch()
             (work / "firmware").mkdir()
             obj = work / "src" / RM_OBJECT
             obj.parent.mkdir(parents=True)
@@ -390,6 +411,34 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ]
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if settings.get("INTERRUPT_AFTER_ACTIVATION"):
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                pending = work / "run/nvdriver-activation.pending"
+                self.assertTrue(pending.exists())
+                self.assertEqual(core_note.read_bytes(), note)
+                self.assertIn("runtime_engines=1", (work / "modprobe-args").read_text())
+                if settings["INTERRUPT_AFTER_ACTIVATION"] == "legacy marker":
+                    (work / "run/nvdriver-core-rollback/replacement-build-id").unlink()
+                result = subprocess.run(
+                    [*sandbox, "--unsetenv", "INTERRUPT_AFTER_ACTIVATION", "/bin/bash", "/work/install.sh"],
+                    capture_output=True, text=True, timeout=15)
+                self.assertIn("Previous driver activation restored", result.stderr)
+                self.assertEqual(core_note.read_bytes(), note)
+                self.assertIn("runtime_engines=N", (work / "modprobe-args").read_text())
+                self.assertFalse(pending.exists())
+                return result
+            if settings.get("CHECK_PCI_TARGET") == "1":
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(binding.exists())
+                self.assertEqual((work / "service-events").read_text().splitlines(), ["stop", "start"])
+                return proc
+            if settings.get("CHECK_ALIAS_POLICY") == "1":
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue((work / "nvidiactl-mounted").exists())
+                self.assertFalse((work / "nvidia-modeset-mounted").exists())
+                self.assertEqual((work / "alias-events").read_text().splitlines(),
+                                 ["unmount", "bind"] if mounted_alias else ["bind default"])
+                return proc
             if interrupted == "core still loaded":
                 self.assertEqual(proc.returncode, 88, proc.stdout + proc.stderr)
                 prior = (installed / "dma-retention-pair.sha256").read_bytes()
@@ -992,6 +1041,25 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_failed_switch_restores_a_pre_retention_core(self):
         self.exercise(PACKS, working_core=True, previous_core="matching",
                       LEGACY_RUNNING_CORE="1", FAIL_PAIR_SWITCH="1")
+
+    def test_interrupted_same_build_activation_replays_saved_runtime_options(self):
+        for phase in ("recorded replacement", "legacy marker"):
+            with self.subTest(phase=phase):
+                self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,
+                              previous_core="same as replacement", INTERRUPT_AFTER_ACTIVATION=phase,
+                              MODPROBE_ARGS="runtime_engines=1")
+
+    def test_activation_restarts_persistence_without_excluded_pci_binding(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      persistenced=True, CHECK_PCI_TARGET="1", FAIL_REBIND="1",
+                      MODPROBE_ARGS="pci-target=0000:02:00.0,0000:03:00.0")
+
+    def test_activation_skips_disabled_modeset_alias_and_binds_when_no_aliases_were_saved(self):
+        for mounted_alias in (True, False):
+            with self.subTest(mounted_alias=mounted_alias):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              mounted_alias=mounted_alias, CHECK_ALIAS_POLICY="1", BIND_DEV_NODES="1",
+                              LOAD_DESKTOP_KMS="0")
 
     def test_interrupted_teardown_restores_the_saved_core(self):
         for persistenced in (True, False):

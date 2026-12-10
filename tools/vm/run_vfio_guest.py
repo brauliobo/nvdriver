@@ -1306,7 +1306,6 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = hole64_gb_for(bdfs)
@@ -1324,6 +1323,7 @@ def main() -> int:
         pcie_switch=use_pcie_switch(bdfs),
     )
 
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     t0 = time.monotonic()
     timed_out = False
     try:

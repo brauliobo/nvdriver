@@ -87,8 +87,8 @@ nvdriver_companion_modules() {
 }
 
 save_dma_retention_core() (
-    dir=$1 pair_dir=$2
-    shift 2
+    dir=$1 pair_dir=$2 scope=$3 retention_candidate=$4
+    shift 4
     core=/sys/module/nvidia_rs
     retention=/sys/module/nvidia_rs_dma_retention
     [ -d "$core" ] || return 0
@@ -103,13 +103,11 @@ save_dma_retention_core() (
     save_module_parameters nvidia_rs "$work" || return 1
     if [ -d "$retention" ]; then
         cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
-        if [ -n "$pair_dir" ]; then
-            save_retention_image "$dir" "$pair_dir" "$work" || return 1
-        fi
+        save_retention_image "$dir" "$pair_dir" "$work" "$retention_candidate" || return 1
     else
         touch "$work/no-retention" || return 1
     fi
-    if [ -n "$pair_dir" ]; then
+    if [ "$scope" = pair ]; then
         for name in $(nvdriver_companion_modules); do
             [ -d "/sys/module/$name" ] || continue
             mkdir "$work/$name" || return 1
@@ -140,7 +138,7 @@ save_retention_image() (
     name=nvidia_rs_dma_retention
     save_matching_module_image "$name" "$work/retention-build-id" "$work/$name.ko" \
         "$dir/$name.ko" "$pair_dir/$name.ko" "$pair_dir/$name.ko.gz" \
-        "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" "kernel-open/$name.ko"
+        "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" "kernel-open/$name.ko" "${4:-}"
 )
 
 save_matching_module_image() (
