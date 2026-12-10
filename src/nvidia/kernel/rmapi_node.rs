@@ -200,6 +200,15 @@ pub(crate) unsafe fn ga10x_facts(
     }
 }
 
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+pub(crate) unsafe fn vf_video_region_free(gpu_id: u32, base: u64, last: u64) -> bool {
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    let region = nv_rs_core::rmapi::memory::Extent { base, last };
+    node.classes.memory.video_heap_stats(gpu_id, region).is_ok_and(|(used, _)| used == 0)
+}
+
 /// The GPU's RUSD buffer, linked to the GSP-RM just booted (`gsp_route::rusd_link`). The caller holds the RM API
 /// node's lock.
 #[cfg(not(nv_rs_edu_guest))]

@@ -57,6 +57,13 @@ use nv_rs_core::{
 };
 use nv_rs_core::le::idx;
 
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[allow(dead_code)]
+mod vf_session;
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[allow(unused_imports)]
+pub(crate) use vf_session::*;
+
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
 const GSP_SCRATCH_BYTES: usize = 2 * MSG_PAGE_BYTES;

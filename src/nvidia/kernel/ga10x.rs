@@ -266,6 +266,8 @@ pub(crate) struct Ga10xGpu {
     pub mem: Ga10xMem,
     pub sys: SysPool,
     pub objs: Objects,
+    #[cfg(not(test))]
+    pub vf: crate::gsp_bringup::VfSession,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -589,7 +591,7 @@ impl Ga10xGpu {
         nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
     }
 
-    fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
+    pub(crate) fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
         if len > SCRATCH_BYTES {
             return Err(EINVAL);
         }
@@ -599,9 +601,14 @@ impl Ga10xGpu {
     }
 
     /// The RPC with the payload in `scratch[..tx_len]`; the reply replaces it. `(rpc_result, reply bytes)`.
-    fn rpc_scratch(&mut self, function: u32, tx_len: usize) -> Result<(u32, usize), i32> {
+    pub(crate) fn rpc_scratch(&mut self, function: u32, tx_len: usize) -> Result<(u32, usize), i32> {
         self.rpc_scratch_staged(function, tx_len)
             .map_err(|(e, _)| e)
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn rpc_reply(&self, len: usize) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.scratch, len.min(SCRATCH_BYTES)) }
     }
 
     /// Staged variant of [`Self::rpc_scratch`] returning `Err((errno, published))`.
@@ -1546,6 +1553,8 @@ impl Ga10xGpu {
                 let e = 0xc + stride * i;
                 let t = fw::rd32(b, e + 8).unwrap_or(u32::MAX) as usize;
                 let rl = fw::rd32(b, e + 12).unwrap_or(0);
+                #[cfg(not(test))]
+                self.vf.record_runlist(rl, fw::rd32(b, e + 44).unwrap_or(0), fw::rd32(b, e + 56).unwrap_or(0));
                 if t < self.runlist.len() {
                     self.runlist[t] = rl as u8;
                     self.runlist_valid[t] = true;

@@ -87,6 +87,32 @@ impl VmmuGeometry {
         base: u64,
         bytes: u64,
     ) -> Result<(), NvStatus> {
+        let span = self.segment_span(gfid, base, bytes)?;
+        let (ctl, enable) = if self.turing_registers {
+            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102, 0x101)
+        } else {
+            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 0x1)
+        };
+        let value = io.read32(ctl)?;
+        if vmmu_reg_accessible(value) && value & enable != enable {
+            io.write32(ctl, value | enable)?;
+        }
+
+        self.update_table(io, gfid, span, true)
+    }
+
+    pub fn clear(
+        self,
+        io: &mut impl RegisterIo,
+        gfid: u32,
+        base: u64,
+        bytes: u64,
+    ) -> Result<(), NvStatus> {
+        let span = self.segment_span(gfid, base, bytes)?;
+        self.update_table(io, gfid, span, false)
+    }
+
+    fn segment_span(self, gfid: u32, base: u64, bytes: u64) -> Result<(u32, u32, u32), NvStatus> {
         let start = base / self.segment_bytes;
         let end = start
             .checked_add(bytes / self.segment_bytes)
@@ -102,18 +128,16 @@ impl VmmuGeometry {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
 
-        let (ctl, enable) = if self.turing_registers {
-            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102, 0x101)
-        } else {
-            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 0x1)
-        };
-        let value = io.read32(ctl)?;
-        if vmmu_reg_accessible(value) && value & enable != enable {
-            io.write32(ctl, value | enable)?;
-        }
+        Ok((start as u32, end as u32, words))
+    }
 
-        let start = start as u32;
-        let end = end as u32;
+    fn update_table(
+        self,
+        io: &mut impl RegisterIo,
+        gfid: u32,
+        (start, end, words): (u32, u32, u32),
+        enable: bool,
+    ) -> Result<(), NvStatus> {
         for word in start / 32..=(end - 1) / 32 {
             let first = word * 32;
             let lo = start.saturating_sub(first);
@@ -122,8 +146,8 @@ impl VmmuGeometry {
             let off = (gfid * words + word) * 4;
             let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + off;
             let value = io.read32(table)?;
-            io.write32(table, value | mask)?;
-            if !self.turing_registers {
+            io.write32(table, if enable { value | mask } else { value & !mask })?;
+            if enable && !self.turing_registers {
                 let valid = REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + off;
                 let value = io.read32(valid)?;
                 if value & mask != mask && value & 0xfff0_0000 != 0xbadf_0000 {
@@ -318,6 +342,9 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(io.writes.len(), 3);
+        io.writes.clear();
+        assert_eq!(config.clear(&mut io, 2, 31 * seg, 3 * seg), Ok(()));
+        assert_eq!(io.writes, [(0x001f_0010, 1), (0x001f_0014, 0)]);
     }
 
     #[test]
