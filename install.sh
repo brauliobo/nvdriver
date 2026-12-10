@@ -25,6 +25,9 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+modprobe_conf=/etc/modprobe.d/nvdriver.conf
+managed_modprobe_header='# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)'
+managed_install_start='dir=/lib/modules/$(uname -r)/updates/nvdriver; helper=$dir/load_nvdriver_module.sh; set --'
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -66,17 +69,29 @@ for name in pci_target unpriv_profiling; do
   [[ ${explicit_options[$name]:-0} = 1 ]] || required_options+=("$name")
 done
 check_saved_module_policy() {
-  local saved_policy directive module options name saved_option_pattern
-  if [[ $CONFIGURE_MODPROBE = 1 && ${#required_options[@]} = 0 ]]; then
-    return 0
+  local saved_policy directive module options name saved_option_pattern header managed_install=
+  if [[ $CONFIGURE_MODPROBE = 1 && -r $modprobe_conf ]]; then
+    {
+      if IFS= read -r header && [[ $header = "$managed_modprobe_header" ]]; then
+        while read -r directive module options; do
+          if [[ $directive = install && $module = nvidia_rs && $options = "$managed_install_start "* ]]; then
+            managed_install=$options
+            break
+          fi
+        done
+      fi
+    } < "$modprobe_conf"
   fi
   saved_policy=$(sudo modprobe -c)
   while read -r directive module options; do
-    if [[ $directive = install && nvidia_rs = $module && $CONFIGURE_MODPROBE != 1 &&
-          ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
-      echo "ABORT: a saved nvidia_rs modprobe install rule applies." >&2
-      echo "       Set ALLOW_MODPROBE_INSTALL_BYPASS=1 only if you intend to bypass it for the immediate load." >&2
-      exit 1
+    if [[ $directive = install && nvidia_rs = $module ]]; then
+      if [[ $module = nvidia_rs && $options = "$managed_install" ]]; then
+        managed_install=
+      elif [[ ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
+        echo "ABORT: a saved nvidia_rs modprobe install rule applies." >&2
+        echo "       Set ALLOW_MODPROBE_INSTALL_BYPASS=1 only if you intend to bypass it for the immediate load." >&2
+        exit 1
+      fi
     fi
     [[ $directive = options && $module = nvidia[_-]rs ]] || continue
     for name in "${required_options[@]}"; do
@@ -239,7 +254,6 @@ require_kernel_module_build_ids() {
 unload_driver() {
   echo "== unload =="
   if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-    persistenced_was_active=1
     sudo touch "$persistenced_pending"
     sudo systemctl stop nvidia-persistenced 2>/dev/null || true
   fi
@@ -284,19 +298,43 @@ unload_driver() {
   fi
 }
 
+restart_persistenced() {
+  if sudo systemctl start nvidia-persistenced 2>/dev/null; then
+    sudo rm "$persistenced_pending"
+  else
+    echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+  fi
+}
+
+restore_previous_core() {
+  sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir"
+  if [ "$dev_nodes_were_bound" = 1 ]; then
+    sudo bash tools/bind_dev_nodes.sh --bind || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
+  fi
+  if [ -f "$persistenced_pending" ]; then
+    restart_persistenced
+  fi
+}
+
 acquire_sudo_dma_retention_lock
 check_saved_module_policy
+persistenced_pending=/run/nvdriver-persistenced.was-active
+restore_dir=/run/nvdriver-core-rollback
+dev_nodes_were_bound=0
+if [ ! -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
+  if [ "$retention_refs" != 0 ]; then
+    restore_previous_core
+    exit 1
+  fi
+fi
 require_kernel_module_build_ids
 preflight_status=0
 prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || preflight_status=$?
-persistenced_pending=/run/nvdriver-persistenced.was-active
-persistenced_was_active=0
-dev_nodes_were_bound=0
 case "$preflight_status" in
   0|2) ;;
   *) exit "$preflight_status" ;;
 esac
-restore_dir=/run/nvdriver-core-rollback
 had_running_core=0
 if [ -d /sys/module/nvidia_rs ]; then
   had_running_core=1
@@ -390,8 +428,8 @@ if [ "$CONFIGURE_MODPROBE" = "1" ]; then
     esac
   done
   {
+    printf '%s\n' "$managed_modprobe_header"
     cat <<'EOF'
-# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
 blacklist nouveau
 blacklist nvidia
 blacklist nvidia_drm
@@ -404,8 +442,7 @@ install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
     printf '%s\n' 'install nvidia_rs_dma_retention dir=/lib/modules/$(uname -r)/updates/nvdriver; exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
-    printf '%s' 'install nvidia_rs dir=/lib/modules/$(uname -r)/updates/nvdriver;'
-    printf '%s' ' helper=$dir/load_nvdriver_module.sh; set --'
+    printf '%s' "install nvidia_rs $managed_install_start"
     if [ "${#compat_args[@]}" -gt 0 ]; then
       printf ' %q' "${compat_args[@]}"
     fi
@@ -429,7 +466,7 @@ EOF
     if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
       echo "options nvidia_rs_drm modeset=1"
     fi
-  } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+  } | sudo tee "$modprobe_conf" >/dev/null
   {
     echo "nvidia_rs"
     if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
@@ -507,14 +544,6 @@ EOF
   fi
 fi
 
-restart_persistenced() {
-  if sudo systemctl start nvidia-persistenced 2>/dev/null; then
-    sudo rm "$persistenced_pending"
-  else
-    echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
-  fi
-}
-
 if [ "$preflight_status" = 2 ]; then
   release_sudo_dma_retention_lock
   echo "WARN: nvdriver files updated on disk." \
@@ -529,11 +558,8 @@ sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]
 case "$activation_status" in
   0) ;;
   2)
-    if [ "$had_running_core" = 1 ] && sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir"; then
-      if [ "$dev_nodes_were_bound" = 1 ]; then
-        sudo bash tools/bind_dev_nodes.sh --bind || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
-      fi
-      [ "$persistenced_was_active" = 0 ] || restart_persistenced
+    if [ "$had_running_core" = 1 ]; then
+      restore_previous_core
     fi
     exit 1
     ;;

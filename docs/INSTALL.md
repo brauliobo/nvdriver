@@ -143,7 +143,7 @@ What `./install.sh` does automatically:
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. Supply any saved `pci_target` or `unpriv_profiling` options explicitly for the immediate load. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
-| `ALLOW_MODPROBE_INSTALL_BYPASS=1` | `CONFIGURE_MODPROBE=0 ALLOW_MODPROBE_INSTALL_BYPASS=1 ./install.sh` | Bypass a saved `modprobe install` rule for the immediate `nvidia_rs` load. With `CONFIGURE_MODPROBE=0`, a matching rule stops the installer unless you set this option. |
+| `ALLOW_MODPROBE_INSTALL_BYPASS=1` | `ALLOW_MODPROBE_INSTALL_BYPASS=1 ./install.sh` | Bypass a saved `modprobe install` rule for the immediate `nvidia_rs` load. A matching site rule stops the installer unless you set this option. The installer's own rule in `nvdriver.conf` also requires the option with `CONFIGURE_MODPROBE=0`. |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)

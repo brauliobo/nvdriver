@@ -97,6 +97,9 @@ rmmod() {
         [ "$(cat "/sys/module/$1/refcnt")" = 0 ] || return 1
     fi
     rm -r "/sys/module/$1"
+    if [ "$1" = nvidia_rs ] && [ "${INTERRUPT_AFTER_CORE_UNLOAD:-}" = 1 ]; then
+        return 87
+    fi
 }
 sudo() {
     case "$1:${!#}" in
@@ -179,8 +182,8 @@ class InstallPreGspFirmware(unittest.TestCase):
         return work / module, note
 
     def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
-                 saved_options=None, saved_during_build=None, refuse_policy=False, missing_note=None,
-                 persistenced=False, retry=False,
+                 saved_options=None, managed_config=None, saved_during_build=None, refuse_policy=False,
+                 missing_note=None, persistenced=False, retry=False, interrupted=None,
                  working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -255,6 +258,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (params / "pci_target").write_text("0000:01:00.0\n")
             if saved_options is not None:
                 (modprobe_config / "10-site.conf").write_text(saved_options)
+            if managed_config is not None:
+                (modprobe_config / "nvdriver.conf").write_text(managed_config)
             if saved_during_build is not None:
                 (work / "policy-during-build").write_text(saved_during_build)
             if persistenced:
@@ -286,6 +291,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             defaults = {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", "MISSING_NOTE": missing_note}
             if pin_on_unbind:
                 defaults["PIN_ON_UNBIND"] = "1"
+            if interrupted:
+                defaults["INTERRUPT_AFTER_CORE_UNLOAD"] = "1"
             for name, value in {**defaults, **settings}.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
@@ -306,6 +313,24 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ]
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if interrupted:
+                self.assertEqual(proc.returncode, 87, proc.stdout + proc.stderr)
+                rollback = work / "run/nvdriver-core-rollback"
+                self.assertEqual((rollback / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
+                self.assertFalse(core_note.exists())
+                if interrupted == "mismatched":
+                    (rollback / "retention-build-id").write_bytes(note)
+                elif interrupted == "missing":
+                    (rollback / "nvidia_rs.ko").unlink()
+                result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                        capture_output=True, text=True, timeout=15)
+                restored = interrupted == "matching"
+                self.assert_refused_activation(work, result, previous, persistenced, restored)
+                self.assertNotIn("is deferred", result.stderr)
+                self.assertNotIn("== install ==", result.stdout)
+                pending = work / "run/nvdriver-persistenced.was-active"
+                self.assertEqual(pending.exists(), persistenced and not restored)
+                return result
             if missing_note == "nvidia_rs":
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("== verify ==", proc.stdout)
@@ -611,14 +636,32 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertIn("saved nvidia_rs unpriv_profiling", result.stderr)
 
     def test_site_install_rule_requires_explicit_bypass(self):
-        for module in ("nvidia-rs", "nvidia-r*"):
-            with self.subTest(module=module):
-                result = self.exercise(
-                    PACKS, saved_options=f"install {module} /bin/false\n", refuse_policy=True,
-                    working_core=True, retention_refs=1, persistenced=True,
-                    MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0 unpriv_profiling=0",
-                )
+        for configure in ("0", "1"):
+            for module in ("nvidia-rs", "nvidia-r*"):
+                with self.subTest(configure=configure, module=module):
+                    result = self.exercise(
+                        PACKS, saved_options=f"install {module} /bin/false\n", refuse_policy=True,
+                        working_core=True, retention_refs=1, persistenced=True, CONFIGURE_MODPROBE=configure,
+                        MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0 unpriv_profiling=0",
+                    )
+                    self.assertIn("ALLOW_MODPROBE_INSTALL_BYPASS=1", result.stderr)
+
+    def test_managed_install_rule_does_not_exempt_a_separate_site_rule(self):
+        _, _, _, managed_config = self.exercise(PACKS, CONFIGURE_MODPROBE=None, BIND_DEV_NODES="1")
+        self.exercise(PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config)
+        managed_rule, = (line for line in managed_config.splitlines() if line.startswith("install nvidia_rs "))
+        site = "install nvidia_rs /bin/false\n"
+        for rule in (site, managed_rule + "\n"):
+            with self.subTest(rule=rule):
+                result = self.exercise(PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config,
+                                       saved_options=rule, refuse_policy=True)
                 self.assertIn("ALLOW_MODPROBE_INSTALL_BYPASS=1", result.stderr)
+        _, _, args, config = self.exercise(
+            PACKS, CONFIGURE_MODPROBE=None, managed_config=managed_config, saved_options=site,
+            ALLOW_MODPROBE_INSTALL_BYPASS="1",
+        )
+        self.assertEqual(args, ["runtime_engines=1"])
+        self.assertIsNotNone(config)
 
     def test_explicit_site_install_rule_bypass_leaves_configuration_untouched(self):
         _, _, args, config = self.exercise(
@@ -630,6 +673,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_rechecks_policy_saved_during_build_under_activation_lock(self):
         cases = (
             ("0", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
+            ("1", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
             ("0", "options nvidia_rs unpriv_profiling=0", "saved nvidia_rs unpriv_profiling"),
             ("1", "options nvidia_rs pci_target=0000:01:00.0", "saved nvidia_rs pci_target"),
         )
@@ -675,6 +719,18 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
                       previous_core="matching", persistenced=True, DROP_SAVED_CORE="1")
 
+    def test_interrupted_teardown_restores_the_saved_core(self):
+        for persistenced in (True, False):
+            with self.subTest(persistenced=persistenced):
+                self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
+                              previous_core="matching", persistenced=persistenced, interrupted="matching")
+
+    def test_interrupted_teardown_fails_without_a_matching_saved_core(self):
+        for interrupted in ("missing", "mismatched"):
+            with self.subTest(interrupted=interrupted):
+                self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
+                              previous_core="matching", persistenced=True, interrupted=interrupted)
+
     def test_activation_restricts_permissions_on_an_existing_lock(self):
         self.exercise(PACKS, lock_mode=0o644)
 
@@ -710,9 +766,6 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
 
-    def test_pinned_old_retention_defers_activation(self):
-        self.exercise(PACKS, retention_refs=1)
-
     def test_old_retention_is_replaced_after_claims_drain(self):
         self.exercise(PACKS, retention_refs=0)
 
@@ -722,7 +775,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.exercise(PACKS, boot_case=case, CONFIGURE_MODPROBE="1")
 
     def test_boot_defers_activation_with_pinned_old_retention(self):
-        self.exercise(PACKS, retention_refs=1, boot_case="complete", CONFIGURE_MODPROBE="1")
+        self.exercise(PACKS, retention_refs=2, boot_case="complete", CONFIGURE_MODPROBE="1",
+                      working_core=True, previous_core="matching")
 
     def test_boot_refuses_incomplete_dkms_install(self):
         self.exercise(PACKS, boot_case="incomplete DKMS", CONFIGURE_MODPROBE="1")
