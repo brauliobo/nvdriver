@@ -16732,6 +16732,39 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn uvm_channel_allocate_ffi_rejects_hardware_binding_without_roots() {
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_channel_allocate, test_iface_registry};
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        for (pde3, pde0) in [(0, 0), (0, 0x2000_1000), (0x2000_0000, 0)] {
+            let fixture = UvmFfiFixture::new();
+            let vas = fixture.create_vas(pde3, pde0);
+            let tsg = unsafe {
+                test_iface_registry()
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                    .unwrap()
+            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+            let allocate = |userd_phys| {
+                let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, u64::MAX);
+                let st = unsafe {
+                    nv_rs_uvm_iface_channel_allocate(
+                        tsg, &params, userd_phys, 0x4000, 0x1000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
+                    )
+                };
+                (st, channel, bar0)
+            };
+
+            let (st, channel, _) = allocate(0x3000);
+            assert_eq!((st, channel), (status::INVALID_STATE.0, 0));
+            assert!(!unsafe { test_iface_registry().has_channel(tsg + 1) });
+            assert_eq!(allocate(0), (status::OK.0, tsg + 2, 0));
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_channel_ffi_keeps_channel_registered_until_parent_retry_succeeds() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_channel_destroy, nv_rs_uvm_iface_filter_live_channels,

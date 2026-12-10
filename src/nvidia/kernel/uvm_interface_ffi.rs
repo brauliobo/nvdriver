@@ -1673,7 +1673,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             Err(st) => return st.0,
         };
         let Some((va_space, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
-            tsg_hw.filter(|&(_, gpu_id, _, pde3, pde0, ..)| bind && gpu_id != 0 && pde3 != 0 && pde0 != 0)
+            tsg_hw.filter(|&(_, gpu_id, ..)| bind && gpu_id != 0)
         else {
             *channel_out = h;
             *hw_runlist_out = 1;
@@ -1682,7 +1682,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             return NvStatus::OK.0;
         };
 
-        if bar0 == 0 {
+        if bar0 == 0 || pde3 == 0 || pde0 == 0 {
             let _ = iface.channel_destroy(h);
             return status::INVALID_STATE.0;
         }
