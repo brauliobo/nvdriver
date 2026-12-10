@@ -634,13 +634,21 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfile: Optional[str] = None) -> str:
-    """Constructs the QEMU `-device vfio-pci,...` argument."""
+PCI_ID_PROPERTIES = ("device-id", "sub-vendor-id", "sub-device-id")
+
+
+def build_vfio_device_arg(
+    bdf: str, bus: str, *, rombar_off: bool = False, romfile: str | None = None,
+    pci_ids: dict[str, int] | None = None,
+) -> str:
+    """Construct the QEMU VFIO device argument."""
     parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
     if rombar_off:
         parts.append("rombar=0")
     if romfile:
         parts.append(f"romfile={romfile.replace(',', ',,')}")
+    if pci_ids:
+        parts.extend(f"x-pci-{name}={value:#06x}" for name, value in pci_ids.items())
     return ",".join(parts)
 
 
@@ -713,14 +721,24 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+        with tempfile.TemporaryDirectory(dir=VMLINUZ.parent) as workdir:
+            image = Path(workdir) / "vmlinuz"
+            with image.open("wb") as output:
+                subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=output, check=True)
+            image.replace(VMLINUZ)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
+        stock_modules = ("nvidia.ko", "nvidia-uvm.ko")
+        stock_paths = [resolve_host_kmod_kind(kbase, f"updates/dkms/{name}") for name in stock_modules]
+        stock_dir = "/repo/target/stock-580-kmods"
+        if all(src is not None for _, src in stock_paths):
+            for name, (kind, src) in zip(stock_modules, stock_paths, strict=True):
+                stage_host_kmod(kind, src, fs / "kmods" / name)
+            stock_dir = "/kmods"
         load_block = f"""
-STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
-[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
+STOCK_DIR="{stock_dir}"
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
@@ -948,6 +966,7 @@ def build_qemu_cmd(
     rombar_off: bool = False,
     romfile: Optional[str] = None,
     pcie_switch: bool = True,
+    pci_ids: dict[str, int] | None = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -975,14 +994,14 @@ def build_qemu_cmd(
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile, pci_ids=pci_ids),
             ]
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile, pci_ids=pci_ids),
             ]
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
@@ -1237,6 +1256,9 @@ def main() -> int:
         default=None,
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
+    ap.add_argument("--mediated-vf", action="store_true", help="Use one VF already bound to nvidia_rs_vfio_pci")
+    for name in PCI_ID_PROPERTIES:
+        ap.add_argument(f"--pci-{name}", type=lambda value: int(value, 0), help="Override a mediated VF's guest PCI ID")
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
@@ -1266,6 +1288,12 @@ def main() -> int:
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    pci_ids = {name: value for name in PCI_ID_PROPERTIES
+               if (value := getattr(args, f"pci_{name.replace('-', '_')}")) is not None}
+    if args.mediated_vf and (not args.bdf or len(bdfs) != 1 or not _BDF_RE.fullmatch(bdfs[0])):
+        ap.error("--mediated-vf requires one explicit VF BDF")
+    if pci_ids and (not args.mediated_vf or any(not 0 < value < 0xffff for value in pci_ids.values())):
+        ap.error("PCI ID overrides require --mediated-vf and IDs between 0x0001 and 0xfffe")
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
@@ -1302,7 +1330,12 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    if args.mediated_vf:
+        bdf = bdfs[0]
+        if bound_driver(bdf) != "nvidia_rs_vfio_pci" or not (Path("/sys/bus/pci/devices") / bdf / "physfn").is_symlink():
+            ap.error(f"{bdf} must be an SR-IOV VF bound to nvidia_rs_vfio_pci")
+    else:
+        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = hole64_gb_for(bdfs)
@@ -1318,6 +1351,7 @@ def main() -> int:
         rombar_off=args.rombar_off,
         romfile=args.romfile,
         pcie_switch=use_pcie_switch(bdfs),
+        pci_ids=pci_ids,
     )
 
     t0 = time.monotonic()

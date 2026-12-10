@@ -12,11 +12,9 @@ use nv_rs_core::vgpu_mediator::{
     VGPU_STATIC_DATA_BYTES,
 };
 
-const MAX_VGPU_VFS: usize = 16;
 const EINVAL: i32 = -22;
 const ENOMEM: i32 = -12;
-const ENODEV: i32 = -19;
-const EBUSY: i32 = -16;
+const EIO: i32 = -5;
 
 unsafe extern "C" {
     fn nv_rs_vgpu_kvzalloc(size: usize) -> *mut c_void;
@@ -37,8 +35,14 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
-struct VgpuSlot {
-    in_use: bool,
+pub struct VgpuLeaseProfile {
+    vram_bytes: u64,
+    bar1_bytes: u64,
+    plugin_heap_bytes: u64,
+    boot42: u32,
+}
+
+struct VgpuLease {
     blobs_ready: bool,
     pf_gpu_id: u32,
     gfid: u32,
@@ -47,23 +51,6 @@ struct VgpuSlot {
     static_data: *mut u8,
     gr_static: *mut u8,
 }
-
-impl VgpuSlot {
-    const fn empty() -> Self {
-        Self {
-            in_use: false,
-            blobs_ready: false,
-            pf_gpu_id: 0,
-            gfid: 0,
-            cb_ctx: ptr::null_mut(),
-            session: ptr::null_mut(),
-            static_data: ptr::null_mut(),
-            gr_static: ptr::null_mut(),
-        }
-    }
-}
-
-static mut VGPU_SLOTS: [VgpuSlot; MAX_VGPU_VFS] = [const { VgpuSlot::empty() }; MAX_VGPU_VFS];
 
 fn forward_pf_escape(
     pf_gpu_id: u32,
@@ -85,7 +72,7 @@ struct KernelVgpuBackend {
 }
 
 impl KernelVgpuBackend {
-    fn new(slot: &mut VgpuSlot) -> Self {
+    fn new(slot: &mut VgpuLease) -> Self {
         Self {
             pf_gpu_id: slot.pf_gpu_id,
             gfid: slot.gfid,
@@ -456,39 +443,21 @@ impl VgpuHostBackend for KernelVgpuBackend {
     }
 }
 
-unsafe fn slot_mut(vf_handle: i32) -> Option<&'static mut VgpuSlot> {
-    if vf_handle < 0 || (vf_handle as usize) >= MAX_VGPU_VFS {
-        return None;
-    }
-    let slots = unsafe { &mut *ptr::addr_of_mut!(VGPU_SLOTS) };
-    let slot = &mut slots[vf_handle as usize];
-    if slot.in_use && !slot.session.is_null() {
-        Some(slot)
-    } else {
-        None
-    }
-}
-
-/// Allocates and attaches a VF mediator session. Returns `vf_handle >= 0` or `-errno`.
-///
+/// Allocates and attaches a VF mediator session.
 /// # Safety
-/// Caller serializes access via `vgpu_bridge.c` mutex and keeps `cb_ctx` valid until detach.
+/// The caller serializes this lease, retains `cb_ctx` until detach, and passes a readable
+/// profile and a writable `lease_out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     pf_gpu_id: u32,
     gfid: u32,
-    vram_bytes: u64,
-    bar1_size_bytes: u64,
-    boot42_override: u32,
+    requested: &VgpuLeaseProfile,
     cb_ctx: *mut c_void,
+    lease_out: *mut *mut c_void,
 ) -> i32 {
-    if cb_ctx.is_null() {
+    if cb_ctx.is_null() || lease_out.is_null() {
         return EINVAL;
     }
-    let slots = unsafe { &mut *ptr::addr_of_mut!(VGPU_SLOTS) };
-    let Some(idx) = slots.iter().position(|s| !s.in_use) else {
-        return EBUSY;
-    };
     let raw = unsafe { nv_rs_vgpu_kvzalloc(mem::size_of::<VgpuSession>()) };
     if raw.is_null() {
         return ENOMEM;
@@ -506,84 +475,87 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         }
         return ENOMEM;
     }
+    let lease = unsafe { nv_rs_vgpu_kvzalloc(mem::size_of::<VgpuLease>()) }.cast::<VgpuLease>();
+    if lease.is_null() {
+        unsafe {
+            nv_rs_vgpu_kvfree(gr_ptr.cast());
+            nv_rs_vgpu_kvfree(sd_ptr.cast());
+            nv_rs_vgpu_kvfree(raw);
+        }
+        return ENOMEM;
+    }
     let session_ptr = raw.cast::<VgpuSession>();
     // `nv_rs_vgpu_kvzalloc` returns zero-initialized storage; initialize fields in-place
     // so neither a 4 KiB stack temporary nor a GOT `memset` relocation is emitted.
     let profile = VgpuStaticProfile::ga106_vgpu(
-        vram_bytes,
-        if boot42_override != 0 {
-            Some(boot42_override)
-        } else {
-            None
-        },
+        requested.vram_bytes,
+        (requested.boot42 != 0).then_some(requested.boot42),
     )
-    .with_bar1_size(bar1_size_bytes);
-    if !crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, profile.vram_bytes) {
-        unsafe {
-            nv_rs_vgpu_kvfree(sd_ptr.cast());
-            nv_rs_vgpu_kvfree(gr_ptr.cast());
-            nv_rs_vgpu_kvfree(raw);
-        }
-        return ENODEV;
+    .with_bar1_size(requested.bar1_bytes);
+    unsafe {
+        lease.write(VgpuLease {
+            blobs_ready: false,
+            pf_gpu_id,
+            gfid,
+            cb_ctx,
+            session: session_ptr,
+            static_data: sd_ptr,
+            gr_static: gr_ptr,
+        });
     }
-    unsafe { (&mut *session_ptr).init_in_place(gfid, profile) };
-
-    slots[idx] = VgpuSlot {
-        in_use: true,
-        blobs_ready: false,
+    if let Err(err) = crate::gsp_bringup::provision_vf_vmmu(
         pf_gpu_id,
         gfid,
-        cb_ctx,
-        session: session_ptr,
-        static_data: sd_ptr,
-        gr_static: gr_ptr,
-    };
-    idx as i32
+        profile.vram_bytes,
+        requested.plugin_heap_bytes,
+    ) {
+        unsafe { free_lease(lease) };
+        return err;
+    }
+    unsafe {
+        (&mut *session_ptr).init_in_place(gfid, profile);
+        lease_out.write(lease.cast());
+    }
+    0
+}
+
+unsafe fn free_lease(lease: *mut VgpuLease) {
+    let slot = unsafe { &*lease };
+    unsafe {
+        nv_rs_vgpu_kvfree(slot.static_data.cast());
+        nv_rs_vgpu_kvfree(slot.gr_static.cast());
+        nv_rs_vgpu_kvfree(slot.session.cast());
+        nv_rs_vgpu_kvfree(lease.cast());
+    }
 }
 
 /// Detaches and frees a VF mediator session, unprovisioning its VMMU mapping.
-///
 /// # Safety
-/// Caller holds the vGPU bridge lock and passes a valid `vf_handle`.
+/// The caller owns the lease and has excluded concurrent accesses.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(vf_handle: i32) -> i32 {
-    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
-        return ENODEV;
-    };
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(lease: *mut c_void) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
-    {
-        let _ = crate::gsp_bringup::unprovision_vf_vmmu(slot.pf_gpu_id, slot.gfid);
+    let retired = {
+        let slot = unsafe { &*lease.cast::<VgpuLease>() };
+        crate::gsp_bringup::unprovision_vf_vmmu(slot.pf_gpu_id, slot.gfid)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let retired = false;
+    unsafe { free_lease(lease.cast()) };
+    if retired {
+        0
+    } else {
+        EIO
     }
-    let ptr = slot.session.cast::<c_void>();
-    let sd_ptr = slot.static_data.cast::<c_void>();
-    let gr_ptr = slot.gr_static.cast::<c_void>();
-    slot.in_use = false;
-    slot.blobs_ready = false;
-    slot.cb_ctx = ptr::null_mut();
-    slot.session = ptr::null_mut();
-    slot.static_data = ptr::null_mut();
-    slot.gr_static = ptr::null_mut();
-    unsafe {
-        if !sd_ptr.is_null() {
-            nv_rs_vgpu_kvfree(sd_ptr);
-        }
-        if !gr_ptr.is_null() {
-            nv_rs_vgpu_kvfree(gr_ptr);
-        }
-        if !ptr.is_null() {
-            nv_rs_vgpu_kvfree(ptr);
-        }
-    }
-    0
 }
 
 /// Traps a VF BAR0 read of `size` bytes (`1`, `2`, `4`, or `8`) at `offset`.
 ///
 /// # Safety
-/// Caller holds the vGPU bridge lock and passes a valid non-null `val_out`.
+/// Caller holds the VF's lease lock and passes a valid non-null `val_out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
-    vf_handle: i32,
+    lease: *mut c_void,
     offset: u64,
     size: u32,
     val_out: *mut u64,
@@ -591,9 +563,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
     if val_out.is_null() {
         return EINVAL;
     }
-    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
-        return ENODEV;
-    };
+    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
     let session = unsafe { &mut *slot.session };
     let mut backend = KernelVgpuBackend::new(slot);
     let val = match size {
@@ -622,17 +592,15 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
 /// Traps a VF BAR0 write of `size` bytes (`1`, `2`, `4`, or `8`) at `offset`.
 ///
 /// # Safety
-/// Caller holds the vGPU bridge lock.
+/// Caller holds the VF's lease lock and passes a live lease.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
-    vf_handle: i32,
+    lease: *mut c_void,
     offset: u64,
     size: u32,
     val: u64,
 ) -> i32 {
-    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
-        return ENODEV;
-    };
+    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
     let session = unsafe { &mut *slot.session };
     let mut backend = KernelVgpuBackend::new(slot);
     let prev_rpc_calls = session.stats.rpc_calls;
@@ -707,12 +675,10 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_write(
 /// Invokes a doorbell token directly on a VF mediator session.
 ///
 /// # Safety
-/// Caller holds the vGPU bridge lock.
+/// Caller holds the VF's lease lock and passes a live lease.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_vgpu_ffi_handle_doorbell(vf_handle: i32, token: u32) -> i32 {
-    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
-        return ENODEV;
-    };
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_handle_doorbell(lease: *mut c_void, token: u32) -> i32 {
+    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
     let session = unsafe { &mut *slot.session };
     let mut backend = KernelVgpuBackend::new(slot);
     match session.handle_doorbell(token, &mut backend) {
@@ -724,12 +690,10 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_handle_doorbell(vf_handle: i32, token: u
 /// Latches `vector` in the VF's virtual interrupt leaf and triggers host IRQ injection.
 ///
 /// # Safety
-/// Caller holds the vGPU bridge lock.
+/// Caller holds the VF's lease lock and passes a live lease.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_vgpu_ffi_inject_irq(vf_handle: i32, vector: u32) -> i32 {
-    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
-        return ENODEV;
-    };
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_inject_irq(lease: *mut c_void, vector: u32) -> i32 {
+    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
     let session = unsafe { &mut *slot.session };
     let mut backend = KernelVgpuBackend::new(slot);
     session.inject_hw_vector(vector, &mut backend);
@@ -739,19 +703,17 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_inject_irq(vf_handle: i32, vector: u32) 
 /// Reports the VF's configured BAR1 offset & size.
 ///
 /// # Safety
-/// Caller holds the vGPU bridge lock and passes valid non-null output pointers.
+/// Caller holds the VF's lease lock and passes valid non-null output pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar1_info(
-    vf_handle: i32,
+    lease: *mut c_void,
     offset_out: *mut u64,
     size_out: *mut u64,
 ) -> i32 {
     if offset_out.is_null() || size_out.is_null() {
         return EINVAL;
     }
-    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
-        return ENODEV;
-    };
+    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
     let session = unsafe { &*slot.session };
     unsafe {
         ptr::write(offset_out, 0);
