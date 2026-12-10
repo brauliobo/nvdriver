@@ -333,7 +333,7 @@ impl Slot {
         if pending_hbm != 0 && ga10x_gsp::retry_ga100_hbm_baseline_restore(pci, pending_hbm) {
             pending_hbm = 0;
         }
-        if gmc && matches!(rm, Ok(()) | Err(BootRmError::OrderlyRemoval)) {
+        if gmc && pending_hbm == 0 && !matches!(rm, Err(BootRmError::Setup(_))) {
             gmc_rearm(
                 gpu_id,
                 self.dsn.load(Ordering::Relaxed),
@@ -346,7 +346,10 @@ impl Slot {
         if pending_hbm != 0 {
             ENODEV
         } else {
-            EIO
+            match rm {
+                Err(BootRmError::Setup(e)) => e,
+                _ => EIO,
+            }
         }
     }
 
@@ -634,12 +637,19 @@ const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 enum BootRmError {
     OrderlyRemoval,
+    PciRecovery,
     Setup(i32),
 }
 
-impl From<i32> for BootRmError {
-    fn from(error: i32) -> Self {
-        Self::Setup(error)
+impl BootRmError {
+    fn from_setup(gsp: &Ga10xGsp, error: i32) -> Self {
+        if matches!(error, EIO | ENODEV) && gsp.pci_recovery_aborted_boot() {
+            Self::PciRecovery
+        } else if error == EIO && gsp.orderly_boot_cancelled() {
+            Self::OrderlyRemoval
+        } else {
+            Self::Setup(error)
+        }
     }
 }
 
@@ -1757,7 +1767,7 @@ impl Ga10xGpu {
     /// of { size, alignment }; GR0's kept. Also queries `0x20800a2a` (`max_subctx` at `+0x164`) and
     /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`. Then the global buffers.
     #[inline(never)]
-    fn gr_buffer_info(&mut self) -> Result<(), BootRmError> {
+    fn gr_buffer_info(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_gmc::rm_layout;
         // NV2080_CTRL_INTERNAL_STATIC_KGR_GET_INFO_PARAMS: 0xe80 bytes on 580, 4032 on 615 (infoList 58 -> 63)
         let info_len = if self.gmc() {
@@ -1766,14 +1776,7 @@ impl Ga10xGpu {
             0xe80
         };
         let mut p = crate::ga10x_mem::params(info_len)?;
-        self.internal_control(0x2080_0a32, &mut p.get()[..0x680])
-            .map_err(|error| {
-                if error == EIO && unsafe { (*self.gsp).orderly_boot_cancelled() } {
-                    BootRmError::OrderlyRemoval
-                } else {
-                    BootRmError::Setup(error)
-                }
-            })?;
+        self.internal_control(0x2080_0a32, &mut p.get()[..0x680])?;
         {
             let b = p.get();
             for i in 0..GR_ENGINE_IDS {
@@ -1960,10 +1963,16 @@ impl Ga10xGpu {
     }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), BootRmError> {
+        self.boot_rm_setup()
+            .map_err(|e| BootRmError::from_setup(unsafe { &*self.gsp }, e))
+    }
+
+    #[inline(never)]
+    fn boot_rm_setup(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
         let mut pci = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
-            return Err(ENODEV.into());
+            return Err(ENODEV);
         }
         let ga100 = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
@@ -2945,6 +2954,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     match r {
         Ok((mut h, rm)) => {
             if slot.snapshot().kind() != BOOTING
+                || matches!(rm, Err(BootRmError::OrderlyRemoval | BootRmError::PciRecovery))
                 || crate::gsp_bringup::gsp_dma_quarantined(gpu_id, cur_dsn, cur_identity)
                 || unsafe { nv_rs_pci_is_aer_recovering(pci) }
                 || pci_is_removed(pci)
@@ -2952,11 +2962,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
             {
                 return Err(slot.retire_lost_boot(h, gpu_id, suspend_gen, rm));
             }
-            if let Err(error) = rm {
-                let e = match error {
-                    BootRmError::OrderlyRemoval => EIO,
-                    BootRmError::Setup(e) => e,
-                };
+            if let Err(BootRmError::Setup(e)) = rm {
                 ga10x_gsp::error(
                     pci,
                     b"kernel-side RM setup failed: GSP-RM unloaded (error)\0",
@@ -3495,6 +3501,10 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    unsafe extern "C" {
+        fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+    }
 
     #[test]
     fn aer_quarantine_lookup_refuses_contended_state_without_waiting_for_node_lock() {
@@ -5171,9 +5181,6 @@ mod tests {
 
     #[test]
     fn level8_diagnostic_open_rechecks_aer_after_facts_publication() {
-        unsafe extern "C" {
-            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
-        }
 
         let _guard = test_quarantine_lock();
         let pci = unsafe { fixture_pci_create() };
@@ -5200,9 +5207,6 @@ mod tests {
         use crate::gsp_bringup::{test_with_pci_read_hook, test_with_pci_register_writes};
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
-        unsafe extern "C" {
-            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
-        }
 
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
@@ -5441,12 +5445,56 @@ mod tests {
     }
 
     #[test]
+    fn pci_recovery_rearms_gmc_rm_setup_only_for_a_recorded_abort_with_clean_teardown() {
+        use crate::gsp_bringup::test_with_pci_register_writes;
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let (gpu_id, dsn) = (0x1002, 70);
+        for (aborted, stopped) in [(false, true), (true, true), (true, false)] {
+            let pci = unsafe { fixture_pci_create() };
+            let slot = &SLOTS[0];
+            let generation = slot.reserve(pci, gpu_id, dsn, 1);
+            assert!(!gmc_tried_before(gpu_id, dsn, 1));
+            let mut gsp = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
+            gsp.get().fw_family = GspFirmwareChipFamily::Ad10x;
+            unsafe { fixture_pci_set_aer_recovering(pci, true) };
+            if aborted {
+                assert_eq!(gsp.get().test_with_live_boot(|| panic!("AER admitted the boot operation")), Err(EIO));
+            }
+            let rm = BootRmError::from_setup(gsp.get(), EIO);
+            assert_eq!(matches!(rm, BootRmError::PciRecovery), aborted);
+            let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            gpu.get().gpu_id = gpu_id;
+            gpu.get().pci = pci;
+            gpu.get().gsp = gsp.into_raw();
+            let regs = [
+                (0, if stopped { 0x1900_00a1 } else { u32::MAX }), (0x1f_a828, 0),
+                (0x11_00f4, 0x8000_0000), (0x11_0048, 0), (0x11_03c0, 0),
+                (0x84_00f4, 0x8000_0000), (0x84_0048, 0), (0x84_03c0, 0),
+            ];
+            test_with_pci_register_writes(pci, regs, None, || {
+                assert_eq!(slot.retire_lost_boot(gpu, gpu_id, 0, Err(rm)), if stopped { EIO } else { ENODEV });
+            });
+            assert_eq!(gmc_tried_before(gpu_id, dsn, 1), !(aborted && stopped));
+            gmc_rearm(gpu_id, dsn, 1);
+            if !stopped {
+                finish_remove(gpu_id);
+                assert!(retry_retained_dma(pci));
+                assert_eq!(unsafe { fixture_reap_abandoned_dma(pci) }, 1);
+            }
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+            reset_native_quarantine_for_test();
+        }
+    }
+
+    #[test]
     fn aer_aborted_ada_boot_rearms_gmc_only_after_confirmed_cleanup() {
         use crate::gsp_bringup::test_with_pci_register_writes;
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
-        unsafe extern "C" {
-            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
-        }
 
         let _guard = test_quarantine_lock();
         reset_native_quarantine_for_test();
@@ -5635,9 +5683,6 @@ mod tests {
         use crate::gsp_bringup::{test_with_pci_read_hook, test_with_pci_register_writes};
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
-        unsafe extern "C" {
-            fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
-        }
 
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
