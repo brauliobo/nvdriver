@@ -193,8 +193,8 @@ struct nv_rs_pci {
     struct nv_rs_pci *next_retained;
     bool retained_dma;
     bool gsp_dma_retained;
+    bool dma_module_pin;
     bool devinit_dma_retained;
-    bool devinit_dma_pinned;
     bool removed_dma_drained;
     unsigned int dma_bits;
     unsigned int dma_users;
@@ -234,7 +234,7 @@ static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     struct nv_rs_pci_claim *claim = p->claim;
-    bool pinned = p->devinit_dma_pinned;
+    bool pinned = p->dma_module_pin;
 
     claim->bar0 = p->bar0;
     claim->bar1 = p->bar1;
@@ -244,6 +244,9 @@ static void nv_rs_pci_release(struct kref *ref)
     /* Keep the main registry entry visible until the claim is published or released. */
     if (!claim->dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
+    if (p->retained_dma && !claim->dma)
+        dev_info(&p->pdev->dev, "%s DMA cleanup complete; releasing BAR0\n",
+                 p->devinit_dma_retained ? "Devinit" : "Retained");
     nvdriver_pci_release_claim(claim);
     if (p->retained_dma) {
         struct nv_rs_pci **link;
@@ -1261,6 +1264,15 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable, bool ae
         error = -EACCES;
     } else if (enable) {
         u16 cmd;
+
+        /* Acquire the pin before enabling DMA. A failed readback can still
+         * leave mastering enabled, so keep it through PCI lease retirement. */
+        if (!p->dma_module_pin) {
+            if (!try_module_get(THIS_MODULE))
+                return -ENODEV;
+            p->dma_module_pin = true;
+            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
+        }
         pci_set_master(p->pdev);
         if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
             cmd == U16_MAX || !(cmd & PCI_COMMAND_MASTER))
@@ -1372,13 +1384,25 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
     return nv_rs_pci_quiesce_dma_context(p, true);
 }
 
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
+{
+    kref_get(&p->refs);
+    mutex_lock(&p->access);
+    nv_rs_pci_track_retained_dma_locked(p);
+    mutex_unlock(&p->access);
+}
+
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
 {
-    /* Called under the same GPU operation lock that serializes removal. */
     mutex_lock(&p->access);
     if (!p->devinit_dma_retained) {
+        /* Devinit can inherit Bus Master. The first-open lease pins the module
+         * until its PCI lease takes over responsibility for retained DMA. */
+        if (!p->dma_module_pin) {
+            __module_get(THIS_MODULE);
+            p->dma_module_pin = true;
+        }
         p->devinit_dma_retained = true;
-        p->devinit_dma_pinned = try_module_get(THIS_MODULE);
         nv_rs_pci_track_retained_dma_locked(p);
         dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
     }

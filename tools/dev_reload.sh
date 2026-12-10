@@ -123,6 +123,15 @@ rmmod_wait() {
     return 0
 }
 
+apply_saved_aliases() (
+    mode=$1
+    set -f
+    # The helper only emits validated basenames; keep splitting local to this subshell.
+    # shellcheck disable=SC2086
+    set -- $SAVED_ALIASES
+    sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+)
+
 prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
 restore_dir=$(mktemp -d) || exit 1
@@ -154,21 +163,57 @@ restore_companions() {
     fi
 }
 
+restore_persistence() {
+    [ "$PERSISTED" -ne 0 ] || return 0
+    PERSISTED=0
+    # A daemon start can open GPU nodes, so recheck passive host safety first.
+    if ! sh tools/dev_health.sh pre; then
+        echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
+    # The pre-load check allows a missing core. Restoration requires a live one.
+    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
+       [ "$core_state" != live ]; then
+        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
+    # Bound the client wait. A timed-out systemd job may still be active;
+    # fail closed without probing GPU nodes or retrying the start.
+    sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
+    start_rc=$?
+    if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
+        echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
+        return 1
+    fi
+    if [ "$start_rc" -ne 0 ] ||
+       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        echo "failed to restore nvidia-persistenced after core reload" >&2
+        return 1
+    fi
+}
+
+abort_reload() {
+    release_sudo_dma_retention_lock && restore_persistence
+    exit 1
+}
+
 recover_loaded_core() {
     if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
         printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
             echo "failed to restore the binding for $NV_RS_DEV_RELOAD_BDF" >&2
     fi
     restore_companions "$restore_dir/nvidia_rs_modeset.ko" "$restore_dir/nvidia_rs_drm.ko"
-    [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
-    release_sudo_dma_retention_lock
-    [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-    exit 1
+    [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+    abort_reload
 }
 
-REBIND=0
 PERSISTED=0
+SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
+    SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
+        echo "cannot snapshot device aliases; no reload attempted" >&2
+        exit 1
+    }
     if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
         PERSISTED=1
         sudo systemctl stop nvidia-persistenced 2>/dev/null
@@ -178,36 +223,37 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
         # Nothing was torn down yet: put the service back.
-        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-        exit 1
+        abort_reload
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
-    if mountpoint -q /dev/nvidiactl 2>/dev/null || mountpoint -q /dev/nvidia-uvm 2>/dev/null; then
-        REBIND=1
-    fi
-    if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
+    if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
-        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-        exit 1
+        if [ -n "$SAVED_ALIASES" ]; then
+            apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
+        fi
+        abort_reload
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
-        if ! rmmod_wait nvidia_rs_drm; then
-            [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-            exit 1
+        rmmod_rc=0
+        rmmod_wait nvidia_rs_drm || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            # A timed-out worker may still unregister devices; do not race it.
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+            abort_reload
         fi
     fi
     if [ "$RELOAD_MODESET" -ne 0 ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            if [ "$rmmod_rc" -ne 124 ] && [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$restore_dir/nvidia_rs_drm.ko" $DRM_ARGS || echo "failed to restore nvidia_rs_drm after nvidia_rs_modeset rmmod failure" >&2
             fi
-            [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
-            exit 1
+            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+            abort_reload
         fi
     fi
     if [ "$selected_bound" -ne 0 ]; then
@@ -252,34 +298,6 @@ case "$activation_status" in
         ;;
 esac
 
-restore_persistence() {
-    [ "$PERSISTED" -ne 0 ] || return 0
-    PERSISTED=0
-    # A daemon start can open GPU nodes, so recheck passive host safety first.
-    if ! sh tools/dev_health.sh pre; then
-        echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
-        return 1
-    fi
-    # The pre-load check allows a missing core. Restoration requires a live one.
-    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
-       [ "$core_state" != live ]; then
-        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
-        return 1
-    fi
-    # Bound the client wait. A timed-out systemd job may still be active;
-    # fail closed without probing GPU nodes or retrying the start.
-    sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
-    start_rc=$?
-    if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
-        echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
-        return 1
-    fi
-    if [ "$start_rc" -ne 0 ] ||
-       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-        echo "failed to restore nvidia-persistenced after core reload" >&2
-        return 1
-    fi
-}
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
@@ -296,8 +314,8 @@ if ! sudo udevadm settle; then
     UDEV_FAILED=1
 fi
 # Restore requested aliases before reporting a settle failure.
-if [ "$REBIND" -ne 0 ]; then
-    sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+if [ -n "$SAVED_ALIASES" ]; then
+    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
 restore_persistence || exit 1
 [ "$activation_status" -eq 0 ] || exit 1

@@ -2141,8 +2141,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match self.classes.record_dma_map(rec) {
             Ok(Some(old)) => {
                 if let Some(old_backing) = old.phys_backing {
-                    Self::unpin_and_release_backing_raw(
-                        &mut self.classes,
+                    self.classes.unpin_and_release_backing(
                         os,
                         engine,
                         old.phys_gpu,
@@ -2224,14 +2223,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes.memory.rollback_dma_va(slot, prev);
             }
             if let Some(b) = rec.phys_backing {
-                Self::unpin_and_release_backing_raw(
-                    &mut self.classes,
-                    os,
-                    engine,
-                    rec.phys_gpu,
-                    rec.phys_size,
-                    b,
-                );
+                self.classes
+                    .unpin_and_release_backing(os, engine, rec.phys_gpu, rec.phys_size, b);
             }
             return;
         }
@@ -2281,8 +2274,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.rollback_dma_va_table_after_pending(dma_va_slot, Some(&old));
                 if removed_full {
                     if let Some(old_b) = old.phys_backing {
-                        Self::unpin_and_release_backing_raw(
-                            &mut self.classes,
+                        self.classes.unpin_and_release_backing(
                             os,
                             engine,
                             old.phys_gpu,
@@ -2295,14 +2287,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes.memory.rollback_dma_va(slot, prev);
             }
             if let Some(b) = rec.phys_backing {
-                Self::unpin_and_release_backing_raw(
-                    &mut self.classes,
-                    os,
-                    engine,
-                    rec.phys_gpu,
-                    rec.phys_size,
-                    b,
-                );
+                self.classes
+                    .unpin_and_release_backing(os, engine, rec.phys_gpu, rec.phys_size, b);
             }
             return;
         }
@@ -2322,8 +2308,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(Some(old)) => {
                 self.rollback_dma_va_table_after_pending(dma_va_slot, Some(&old));
                 if let Some(old_b) = old.phys_backing {
-                    Self::unpin_and_release_backing_raw(
-                        &mut self.classes,
+                    self.classes.unpin_and_release_backing(
                         os,
                         engine,
                         old.phys_gpu,
@@ -2445,14 +2430,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) {
         let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
         self.classes.discard_unconfirmed_dma_map(pin.slot);
-        Self::unpin_and_release_backing_raw(
-            &mut self.classes,
-            os,
-            engine,
-            gpu,
-            pin.phys_size,
-            backing,
-        );
+        self.classes
+            .unpin_and_release_backing(os, engine, gpu, pin.phys_size, backing);
     }
 
     /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
@@ -2668,8 +2647,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .consume_dma_map(old.client, old.dma, old.memory, old.va, old.size);
             self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
             if let Some(old_b) = old.phys_backing {
-                Self::unpin_and_release_backing_raw(
-                    &mut self.classes,
+                self.classes.unpin_and_release_backing(
                     os,
                     engine,
                     old.phys_gpu,
@@ -2677,8 +2655,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     old_b,
                 );
             }
-            Self::unpin_and_release_backing_raw(
-                &mut self.classes,
+            self.classes.unpin_and_release_backing(
                 os,
                 engine,
                 plan.phys_gpu,
@@ -2695,8 +2672,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .demote_dma_map_pending(&old, full_span, engine.has_engine());
         self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
-        Self::unpin_and_release_backing_raw(
-            &mut self.classes,
+        self.classes.unpin_and_release_backing(
             os,
             engine,
             plan.phys_gpu,
@@ -2743,6 +2719,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if prep_st != status::OK {
             return Ok(prep_st);
         }
+        let result = self.map_prepared_video_scatter(os, engine, plan, kind, read_only, volatile);
+        engine.finish_space_map(plan.gpu, plan.space_pdb, result == Ok(status::OK));
+        result
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_prepared_video_scatter(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<NvStatus, NvStatus> {
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
@@ -2786,9 +2778,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return Ok(st);
                     }
                     if mapped_bytes == 0 && !failed_unconfirmed && failed_touched {
-                        return Err(
-                            self.retire_failed_touched_exact_remap(os, engine, plan, old, st)
-                        );
+                        let err = self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
+                        return Err(err);
                     }
                     // Failed exact remap that already touched PTEs: retire the FULL old/new span
                     // so untouched trailing extents (e.g. extent 2 of 3) are never orphaned and
@@ -2821,8 +2812,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .consume_dma_map(old.client, old.dma, old.memory, old.va, old.size);
                         self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
                         if let Some(old_b) = old.phys_backing {
-                            Self::unpin_and_release_backing_raw(
-                                &mut self.classes,
+                            self.classes.unpin_and_release_backing(
                                 os,
                                 engine,
                                 old.phys_gpu,
@@ -2830,8 +2820,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 old_b,
                             );
                         }
-                        Self::unpin_and_release_backing_raw(
-                            &mut self.classes,
+                        self.classes.unpin_and_release_backing(
                             os,
                             engine,
                             plan.phys_gpu,
@@ -2865,8 +2854,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 Some(&superseded),
                             );
                             if let Some(old_b) = superseded.phys_backing {
-                                Self::unpin_and_release_backing_raw(
-                                    &mut self.classes,
+                                self.classes.unpin_and_release_backing(
                                     os,
                                     engine,
                                     superseded.phys_gpu,
@@ -3028,8 +3016,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 match self.classes.record_dma_map(record) {
                     Ok(Some(old)) => {
                         if let Some(old_backing) = old.phys_backing {
-                            Self::unpin_and_release_backing_raw(
-                                &mut self.classes,
+                            self.classes.unpin_and_release_backing(
                                 os,
                                 engine,
                                 old.phys_gpu,
@@ -3060,20 +3047,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             )
                         };
                         if undo == status::OK {
-                            self.classes.memory.unpin_export(plan.phys_gpu, backing);
-                            if !self.classes.memory.has_backing_ref(plan.phys_gpu, backing) {
-                                self.classes.memory.release_video_scatter(backing);
-                                let tmp = memory::Object {
-                                    client: 0,
-                                    handle: 0,
-                                    gpu: plan.phys_gpu,
-                                    size: plan.size,
-                                    backing,
-                                    p2p: 0,
-                                    duped: false,
-                                };
-                                memory::release(&tmp, os);
-                            }
+                            self.classes.unpin_and_release_backing(
+                                os,
+                                engine,
+                                plan.phys_gpu,
+                                plan.size,
+                                backing,
+                            );
                             self.classes
                                 .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
                             rollback_va_table(self);
@@ -3113,8 +3093,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                         Some(&old),
                                     );
                                     if let Some(old_backing) = old.phys_backing {
-                                        Self::unpin_and_release_backing_raw(
-                                            &mut self.classes,
+                                        self.classes.unpin_and_release_backing(
                                             os,
                                             engine,
                                             old.phys_gpu,
@@ -3177,8 +3156,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(Some(old)) => {
                             self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
                             if let Some(old_backing) = old.phys_backing {
-                                Self::unpin_and_release_backing_raw(
-                                    &mut self.classes,
+                                self.classes.unpin_and_release_backing(
                                     os,
                                     engine,
                                     old.phys_gpu,
@@ -3208,8 +3186,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return self.retire_failed_touched_exact_remap(os, engine, plan, old, st);
                     }
                     rollback_va_table(self);
-                    Self::unpin_and_release_backing_raw(
-                        &mut self.classes,
+                    self.classes.unpin_and_release_backing(
                         os,
                         engine,
                         plan.phys_gpu,
@@ -3218,8 +3195,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                 } else {
                     rollback_va_table(self);
-                    Self::unpin_and_release_backing_raw(
-                        &mut self.classes,
+                    self.classes.unpin_and_release_backing(
                         os,
                         engine,
                         plan.phys_gpu,
@@ -3342,8 +3318,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             if removed_full {
                 if let Some(b) = removed_rec.phys_backing {
-                    Self::unpin_and_release_backing_raw(
-                        &mut self.classes,
+                    self.classes.unpin_and_release_backing(
                         os,
                         engine,
                         removed_rec.phys_gpu,
@@ -5284,6 +5259,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
+                    event_reservation: 0,
                     order: 0,
                     threshold_pending: false,
                 };
@@ -5323,6 +5299,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     index,
                     wait_val,
                     notify_handle,
+                    os,
                 ) {
                     self.classes.update_semsurf_threshold(&rec, index, os);
                     status::OK
@@ -5458,7 +5435,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
-            self.classes.release_unreferenced(&mem, os);
+            self.classes.release_backing_if_unreferenced(
+                os,
+                engine,
+                mem.gpu,
+                mem.size,
+                mem.backing,
+            );
         }
     }
 
@@ -5663,50 +5646,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     #[inline(never)]
-    fn unpin_and_release_backing_raw(
-        classes: &mut GpuClasses<R, A>,
-        os: &mut dyn OsMemory,
-        engine: &mut dyn Engine,
-        gpu: u32,
-        size: u64,
-        backing: Backing,
-    ) {
-        classes.memory.unpin_export(gpu, backing);
-        // a GPU's RUSD buffer is only freed by `rusd_release`
-        if matches!(backing, Backing::System { pages, .. } if classes.rusd.is_buffer(gpu, pages)) {
-            return;
-        }
-        if !classes.memory.has_backing_ref(gpu, backing) {
-            if let Backing::Video {
-                offset,
-                bytes,
-                scatter_id,
-                ..
-            } = backing
-            {
-                let _ = classes
-                    .memory
-                    .visit_video_extents(offset, bytes, scatter_id, |ext| {
-                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                        engine.async_scrub_video_memory(gpu, ext.base, len);
-                        Ok(())
-                    });
-            }
-            classes.memory.release_video_scatter(backing);
-            let tmp = memory::Object {
-                client: 0,
-                handle: 0,
-                gpu,
-                size,
-                backing,
-                p2p: 0,
-                duped: false,
-            };
-            memory::release(&tmp, os);
-        }
-    }
-
-    #[inline(never)]
     fn release_exported_object(
         classes: &mut GpuClasses<R, A>,
         os: &mut dyn OsMemory,
@@ -5717,14 +5656,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             classes.rusd.remove_object(c, h);
         }
         if let Some(ref mem) = exp.mem {
-            Self::unpin_and_release_backing_raw(
-                classes,
-                os,
-                engine,
-                mem.gpu,
-                mem.size,
-                mem.backing,
-            );
+            classes.unpin_and_release_backing(os, engine, mem.gpu, mem.size, mem.backing);
         }
     }
 

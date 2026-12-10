@@ -1677,20 +1677,14 @@ impl Ga10xMem {
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
-    pub fn engine_exposed(&self, t: u32) -> bool {
-        if self.ce_class_db {
-            // every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
-            // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116 and on a GB205
-            return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
-                &self.info.engine_caps,
-                self.ce_stubbed,
-                t,
-            );
-        }
-        if t == 0x26 || t == 0xd || t >= 96 {
-            return false;
-        }
-        self.info.engine_caps[(t / 32) as usize] & (1 << (t % 32)) != 0
+    pub fn exposed_engines(&self) -> nv_rs_core::gpu::gsp_split_turing::ExposedEngines {
+        use nv_rs_core::gpu::gsp_split_turing::{ExposedEngines, ExposurePolicy};
+        let policy = if self.ce_class_db {
+            ExposurePolicy::ClassDatabase { stubbed_ce_mask: self.ce_stubbed }
+        } else {
+            ExposurePolicy::LegacySplit
+        };
+        ExposedEngines::from_report(&self.info.engine_caps, policy)
     }
 }
 

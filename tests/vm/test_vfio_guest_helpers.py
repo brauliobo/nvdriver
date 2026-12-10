@@ -463,6 +463,23 @@ class Hole64Tests(unittest.TestCase):
             self.assertEqual(vfio.hole64_gb_for(["0000:b8:00.0"], sysfs=root), 512)
             self.assertEqual(vfio.hole64_gb_for(["0000:b8:00.0", "0000:15:00.0"], sysfs=root), 1024)
 
+    def test_pcie_switch_only_for_bars_up_to_64g(self) -> None:
+        # SeaBIOS misplaces a 128 GiB BAR behind the virtual x3130 switch ("can't claim; no compatible
+        # bridge window"), so GPUs with a BAR larger than 64 GiB get their own root ports.
+        small = [16 << 20, 0, 16 << 30, 0, 32 << 20]
+        gb202 = [64 << 20, 0, 128 << 30, 0, 32 << 20]
+        a100 = [16 << 20, 0, 64 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": small, "0000:02:00.0": small,
+                                    "0000:15:00.0": gb202, "0000:b8:00.0": gb202,
+                                    "0000:81:00.0": a100, "0000:82:00.0": a100})
+            self.assertTrue(vfio.use_pcie_switch(["0000:81:00.0", "0000:82:00.0"], sysfs=root))
+            self.assertTrue(vfio.use_pcie_switch(["0000:01:00.0", "0000:02:00.0"], sysfs=root))
+            self.assertFalse(vfio.use_pcie_switch(["0000:15:00.0", "0000:b8:00.0"], sysfs=root))
+            self.assertFalse(vfio.use_pcie_switch(["0000:01:00.0", "0000:b8:00.0"], sysfs=root))
+            self.assertFalse(vfio.use_pcie_switch(["0000:01:00.0"], sysfs=root))
+            self.assertTrue(vfio.use_pcie_switch(["0000:01:00.0", "0000:09:00.0"], sysfs=root))
+
     def test_unreadable_resource_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 128)
@@ -515,6 +532,15 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("vfio-pci,host=0000:b2:00.0,bus=sw_dn0", joined)
         self.assertIn("vfio-pci,host=0000:b3:00.0,bus=sw_dn1", joined)
         self.assertIn("q35-pcihost.pci-hole64-size=128G", joined)
+
+    def test_multi_gpu_without_switch_gets_one_root_port_each(self) -> None:
+        cmd = self._cmd(["0000:15:00.0", "0000:b8:00.0"], hole64_gb=1024, pcie_switch=False)
+        joined = " ".join(cmd)
+        self.assertNotIn("x3130-upstream", joined)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1", joined)
+        self.assertIn("pcie-root-port,id=rp1,slot=2,chassis=2", joined)
+        self.assertIn("vfio-pci,host=0000:15:00.0,bus=rp0", joined)
+        self.assertIn("vfio-pci,host=0000:b8:00.0,bus=rp1", joined)
 
     def test_boot_artifacts_and_mounts_are_wired(self) -> None:
         joined = " ".join(self._cmd(["0000:01:00.0"]))

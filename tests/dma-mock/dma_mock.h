@@ -37,7 +37,7 @@ struct nv_rs_pci {
     struct device dev;
     u64 mask, dsn;
     unsigned refs, dma_users, bits;
-    bool removed;
+    bool removed, bus_master;
     struct nv_rs_dma_context *abandoned_dma;
 };
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}

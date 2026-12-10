@@ -223,7 +223,7 @@ class TorchMath(unittest.TestCase):
             patch.object(parity.torch.backends.cudnn, "version", return_value=None),
             patch.object(parity.torch.cuda.nccl, "version", return_value=(2, 21)),
             patch.object(parity.torch.cuda, "get_device_name", return_value="fixture"),
-            patch.object(parity, "run_single_gpu_suite", return_value={}),
+            patch.object(parity, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": True}),
             patch.object(parity.mp, "get_context", return_value=SimpleNamespace(Queue=lambda: results)),
             patch.object(parity.mp, "spawn", side_effect=fake_spawn),
             patch.object(parity.dist, "is_available", return_value=True),

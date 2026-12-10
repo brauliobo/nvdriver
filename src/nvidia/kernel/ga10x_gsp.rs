@@ -41,6 +41,10 @@ unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
+    fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
+    fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
+                               handle: *const c_void, version: *const u8, version_len: u32);
+
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_text(
@@ -166,6 +170,7 @@ struct RevocationCheckedPciRegIo<'a> {
     write_failed: Option<&'a Cell<bool>>,
     boot_aer_aborted: Option<&'a Cell<bool>>,
     gmc_check_aer: bool,
+    gmc_tx_deadline: Option<u64>,
     gmc_status_boot: Option<BootTransport<'a>>,
 }
 
@@ -186,6 +191,7 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
             write_failed,
             boot_aer_aborted: None,
             gmc_check_aer: false,
+            gmc_tx_deadline: None,
             gmc_status_boot: None,
         }
     }
@@ -664,6 +670,9 @@ impl msgq_gmc::Regs for RevocationCheckedPciRegIo<'_> {
     }
 
     fn write_checked(&mut self, reg: u32, value: u32, before_write: impl FnOnce()) -> Result<(), i32> {
+        if self.gmc_tx_deadline.is_some_and(|end| now_ns() > end) {
+            return Err(ETIMEDOUT);
+        }
         let check_aer = self.gmc_check_aer || self.boot_aer_aborted.is_some();
         let boot = self.gmc_status_boot;
         let write = || {
@@ -819,6 +828,7 @@ pub(crate) struct Ga10xGsp {
     dma_open: bool,
     bus_master: BootBusMaster,
     suspend_gen: u64,
+    provenance_id: u64,
     tearing_down: bool,
     teardown_write_failed: Cell<bool>,
     /// Set only when the boot path itself aborted because the boot slot was cancelled
@@ -1881,9 +1891,49 @@ impl Ga10xGsp {
         }
     }
 
+    fn begin_provenance(&mut self) {
+        self.provenance_id = unsafe { nv_rs_provenance_begin(self.pci, self.suspend_gen) };
+    }
+
+    fn observe_staged(&self, role: u32, handle: *mut c_void) {
+        if self.provenance_id == 0 { return; }
+        let version = if self.gmc {
+            nv_rs_core::profile::current().version.as_bytes()
+        } else {
+            self.booted_driver_version()
+        };
+        // This handle remains owned by the caller until release_firmware.
+        unsafe { nv_rs_provenance_staged(self.pci, self.provenance_id, role, handle,
+                                        version.as_ptr(), version.len() as u32) };
+    }
+
+    /// Facts already read by the existing owner. These partial observations
+    /// do not constitute a complete topology or board-limit digest.
+    pub(crate) fn observe_startup(&self, pci: &PciInfo, info: &fw::StaticInfo) {
+        let id = self.provenance_id;
+        if id == 0 { return; }
+        let chip = self.boot_id;
+        let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
+        let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
+        self.note(b"provenance v1 identity (attempt, chip, product, subsystem)\0",
+                  id, u64::from(chip.chip_id), product, subsystem);
+        self.note(b"provenance v1 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+                  id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
+                  u64::from(pci.revision), u64::from(self.gmc));
+        self.note(b"provenance v1 engine report (attempt, caps0, caps1, caps2)\0",
+                  id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
+        self.note(b"provenance v1 memory (attempt, fb bytes, heap base, heap limit)\0",
+                  id, info.fb_length, info.heap_base, info.heap_limit);
+        self.note(b"provenance v1 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+                  id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
+        self.note(b"provenance v1 limits (attempt, pma bytes, max user va, split vas)\0",
+                  id, info.pma_total, pci.max_user_va, u64::from(info.split_vas));
+    }
+
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
+        self.begin_provenance();
         if self.gmc {
             return self.gsprm_load_gmc();
         }
@@ -1937,6 +1987,9 @@ impl Ga10xGsp {
             }
         }
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+        if r.is_ok() {
+            self.observe_staged(0, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         r
     }
@@ -1958,6 +2011,9 @@ impl Ga10xGsp {
                 )
             })?;
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+        if r.is_ok() {
+            self.observe_staged(0, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         r?;
         let (data, size, handle) = self
@@ -1981,6 +2037,9 @@ impl Ga10xGsp {
             &mut self.ucodes,
             bytes,
         );
+        if r.is_ok() {
+            self.observe_staged(1, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         let (pages, runs) = r.inspect_err(|&e| {
             self.error(
@@ -2789,6 +2848,56 @@ impl fw::LargeRpcIo for Ga10xGsp {
     }
 }
 
+/// [`fw::LargeRpcIo`] adapter for GMCAPI-generation RM RPCs (`CONTINUATION_RECORD` `0x47`).
+struct GmcLargeRpcIo<'a> {
+    gsp: &'a mut Ga10xGsp,
+    max: usize,
+    /// Shared reply deadline across all fragments of one logical large RPC.
+    end: u64,
+    boot: bool,
+}
+
+impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
+    fn take_seq(&mut self) -> u32 {
+        let s = self.gsp.rpc_seq;
+        self.gsp.rpc_seq = self.gsp.rpc_seq.wrapping_add(1);
+        s
+    }
+
+    fn push_record(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        seq: u32,
+    ) -> core::result::Result<(), (i32, bool)> {
+        self.gsp.push_gmc_record(function, payload, seq, self.max, self.boot, Some(self.end))
+    }
+
+    fn wait_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+    ) -> core::result::Result<(u32, usize), i32> {
+        self.gsp
+            .wait_gmc_record(function, seq, rx, self.max, self.end, self.boot)
+    }
+
+    fn mark_stale_record(&mut self, function: u32, seq: u32) {
+        self.gsp.mark_stale(function, seq);
+    }
+
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+        self.gsp.error(
+            b"gmc: large rpc reply ended early (fn, len, tx_len)\0",
+            u64::from(function),
+            joined as u64,
+            tx_len as u64,
+            0,
+        );
+    }
+}
+
 impl Ga10xGsp {
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
@@ -3163,51 +3272,72 @@ impl Ga10xGsp {
         })
     }
 
-    /// 615: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
-    /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests). The
-    /// message buffer is zeroed before the header is written (`rpcWriteCommonHeader`), so the tail of the last queue
-    /// element is zero. The reply payload replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`.
-    /// Errors carry whether the request was published, as [`Self::rpc_inplace_staged`]'s do.
+    /// Stages and sends one RM RPC record over the MCTP/NVDM command queue (`_kgspRpcSendMessage` with
+    /// `NVDM_TYPE_RM_RPC`). The message buffer is zeroed before the header is written (`rpcWriteCommonHeader`
+    /// for record 0; zeroed `rpc_message_header_v` for `CONTINUATION_RECORD` per `rpc.c` `_issueRpcLarge`),
+    /// so the tail of the last queue element is zero.
+    ///
+    /// A failed submission leaves the command head unpublished.
     #[inline(never)]
-    fn rpc_gmc(
+    fn push_gmc_record(
         &mut self,
         function: u32,
-        buf: &mut [u8],
-        tx_len: usize,
-    ) -> Result<(u32, usize), (i32, bool)> {
-        use nv_rs_core::gpu::gsp_rpc::{RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
-        let max = gsp_gmc::gmc::max_rpc_size() as usize;
-        if tx_len + RPC_HEADER_BYTES > max {
+        payload: &[u8],
+        seq: u32,
+        max: usize,
+        boot: bool,
+        deadline: Option<u64>,
+    ) -> Result<(), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::{func, RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
+        if payload.len() + RPC_HEADER_BYTES > max {
             return Err((E2BIG, false));
         }
-        let boot = self.boot_rm_rpc(function);
-        let abort = boot.then_some(Self::hs_poll_aborted as fn(&Self) -> bool);
-        // before the request is staged: the drain below uses the same element scratch
-        self.gmc_head_settled(abort).map_err(|e| (e, false))?;
-        let seq = self.rpc_seq;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let msg = &mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + max];
         fw::zero(msg);
-        RpcHeader::request(function, tx_len as u32, seq, 0)
-            .encode(msg)
-            .map_err(|_| (EINVAL, false))?;
+        let hdr = if function == func::CONTINUATION_RECORD {
+            RpcHeader::continuation(payload.len() as u32, seq)
+        } else {
+            RpcHeader::request(function, payload.len() as u32, seq, 0)
+        };
+        hdr.encode(msg).map_err(|_| (EINVAL, false))?;
         fw::copy(
-            &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + tx_len],
-            &buf[..tx_len],
+            &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()],
+            payload,
         );
         let submission = if boot { GmcSubmission::Boot } else { GmcSubmission::Rpc };
-        self.send_gmc(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + tx_len) as u32, submission)
-            .map_err(|e| (e, false))?;
-        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.send_gmc_until(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + payload.len()) as u32, submission, deadline)
+            .map_err(|e| (e, false))
+    }
+
+    /// Waits for one RM RPC reply record `(function, seq)` over the MCTP/NVDM status queue
+    /// (`_kgspRpcRecvPoll`) until `end`, copying up to `rx.len()` payload bytes into `rx` and
+    /// returning `(rpc_result, payload_bytes)`. Marks `(function, seq)` stale if the wait aborts
+    /// before the reply arrives so any late reply is dropped by [`Self::rpc_event_gmc`].
+    #[inline(never)]
+    fn wait_gmc_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+        max: usize,
+        end: u64,
+        boot: bool,
+    ) -> Result<(u32, usize), i32> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        let abort = boot.then_some(Self::hs_poll_aborted as fn(&Self) -> bool);
         loop {
             if abort.is_some_and(|check| check(self)) {
-                return Err((EIO, true));
+                self.mark_stale(function, seq);
+                return Err(EIO);
             }
             match self.drain_gmc(function, seq, end, &mut DrainOut::default(), abort) {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(e) => return Err((e, true)),
+                Err(e) => {
+                    self.mark_stale(function, seq);
+                    return Err(e);
+                }
             }
             if now_ns() > end {
                 self.error(
@@ -3218,24 +3348,98 @@ impl Ga10xGsp {
                     0,
                 );
                 self.dump_gmc();
-                return Err((ETIMEDOUT, true));
+                self.mark_stale(function, seq);
+                return Err(ETIMEDOUT);
             }
             sleep_us(20);
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
-        // the reply is read from its own record only: a length past the record is a malformed reply
+        // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
         let payload = status_payload(elem);
-        let m = fw::RpcReply::parse(payload).map_err(|_| (EIO, true))?;
-        if m.length as usize > payload.len() {
-            return Err((EIO, true));
-        }
-        let n = (m.length as usize)
-            .saturating_sub(RPC_HEADER_BYTES)
-            .min(max - RPC_HEADER_BYTES);
-        let c = n.min(buf.len());
+        let m = match fw::RpcReply::parse(payload) {
+            Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => m,
+            _ => return Err(EIO),
+        };
+        let n = m.payload_len();
+        let c = n.min(rx.len());
         let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
-        fw::copy(&mut buf[..c], &elem[from..from + c]);
+        fw::copy(&mut rx[..c], &elem[from..from + c]);
         Ok((m.result, n))
+    }
+
+    /// Multi-record GMCAPI RM RPC (`CONTINUATION_RECORD` `0x47`), matching stock `rpc.c` `_issueRpcLarge`
+    /// and paralleling 580's [`Self::rpc_large`] using the caller's scratch buffer (no large stack arrays).
+    #[inline(never)]
+    fn rpc_gmc_large(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+        max: usize,
+        max_payload: usize,
+        boot: bool,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        let buf_len = buf.len();
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        let mut io = GmcLargeRpcIo {
+            gsp: self,
+            max,
+            end,
+            boot,
+        };
+        fw::rpc_large_for(&mut io, function, buf, tx_len, max_payload).map_err(|e| match e {
+            fw::LargeRpcErr::TooLarge => (E2BIG, false),
+            fw::LargeRpcErr::Push(e, pushed) => (e, pushed),
+            fw::LargeRpcErr::Wait(e) => (e, true),
+            fw::LargeRpcErr::Overflow(len) => {
+                self.error(
+                    b"gmc: large rpc reply does not fit the buffer (fn, len, buf)\0",
+                    u64::from(function),
+                    len as u64,
+                    buf_len as u64,
+                    0,
+                );
+                (EIO, true)
+            }
+        })
+    }
+
+    /// 615+: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
+    /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests).
+    /// Requests larger than a single queue element are fragmented across `CONTINUATION_RECORD` (`0x47`)
+    /// records via [`Self::rpc_gmc_large`], matching stock `rpc.c` `_issueRpcLarge`. The reply payload
+    /// replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`. Errors carry whether the
+    /// request was published, as [`Self::rpc_inplace_staged`]'s do.
+    #[inline(never)]
+    fn rpc_gmc(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+        let Some(max_payload) = max.checked_sub(RPC_HEADER_BYTES).filter(|&m| m > 0) else {
+            return Err((E2BIG, false));
+        };
+        if tx_len > max_payload
+            && fw::rpc_records_for(tx_len, max_payload) > fw::RPC_LARGE_MAX_RECORDS
+        {
+            return Err((E2BIG, false));
+        }
+        // before the request is staged: the drain below uses the same element scratch
+        let boot = self.boot_rm_rpc(function);
+        let abort = boot.then_some(Self::hs_poll_aborted as fn(&Self) -> bool);
+        self.gmc_head_settled(abort).map_err(|e| (e, false))?;
+        if tx_len > max_payload {
+            return self.rpc_gmc_large(function, buf, tx_len, max, max_payload, boot);
+        }
+        let seq = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        self.push_gmc_record(function, &buf[..tx_len], seq, max, boot, None)?;
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.wait_gmc_record(function, seq, buf, max, end, boot)
+            .map_err(|e| (e, true))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
@@ -5168,6 +5372,20 @@ impl Ga10xGsp {
     /// reference waits up to 1 s per element; here the whole record gets 1 s per element.
     #[inline(never)]
     fn send_gmc(&mut self, nvdm_type: u8, size: u32, submission: GmcSubmission) -> Result<(), i32> {
+        self.send_gmc_until(nvdm_type, size, submission, None)
+    }
+
+    #[inline(never)]
+    fn send_gmc_until(
+        &mut self,
+        nvdm_type: u8,
+        size: u32,
+        submission: GmcSubmission,
+        deadline: Option<u64>,
+    ) -> Result<(), i32> {
+        if deadline.is_some_and(|end| now_ns() > end) {
+            return Err(ETIMEDOUT);
+        }
         if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
             return Err(EIO);
         }
@@ -5175,7 +5393,8 @@ impl Ga10xGsp {
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let elements =
             msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
-        let end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let record_end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let end = deadline.map_or(record_end, |end| end.min(record_end));
         let boot = matches!(submission, GmcSubmission::Boot).then_some(BootTransport {
             pci: self.pci,
             gpu_id: self.gpu_id,
@@ -5211,6 +5430,7 @@ impl Ga10xGsp {
         );
         regs.gmc_check_aer = matches!(submission, GmcSubmission::Suspend);
         regs.boot_aer_aborted = boot.map(|boot| boot.aer_aborted);
+        regs.gmc_tx_deadline = deadline;
         let r = msgq_gmc::stage_command(
             &mut self.mq,
             &mut regs,
@@ -5244,6 +5464,14 @@ impl Ga10xGsp {
             if e == msgq_gmc::QueueError::Memory {
                 self.error(
                     b"gmc: command queue: shared memory write failed (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
+            } else if matches!(e, msgq_gmc::QueueError::Register(_)) {
+                self.error(
+                    b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
                     u64::from(size),
                     0,
@@ -5525,6 +5753,28 @@ impl Ga10xGsp {
                 return Ok(());
             }
         };
+        if self.take_stale(m.function, m.sequence) {
+            if m.result != 0 {
+                self.error(
+                    b"gmc: dropped reply carried an error (function, result, private, seq)\0",
+                    u64::from(m.function),
+                    u64::from(m.result),
+                    u64::from(m.result_private),
+                    u64::from(m.sequence),
+                );
+            }
+            return Ok(());
+        }
+        if m.function == nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD {
+            self.note(
+                b"gmc: unsolicited continuation record dropped (result, seq, len)\0",
+                u64::from(m.result),
+                u64::from(m.sequence),
+                u64::from(m.length),
+                0,
+            );
+            return Ok(());
+        }
         if m.function == function::EVENT_RUN_CPU_SEQUENCER {
             self.error(b"gmc: GSP_RUN_CPU_SEQUENCER received (no CPU sequencer on the GMCAPI path): ignored (length)\0", u64::from(m.length), 0, 0, 0);
             return Ok(());
@@ -6188,12 +6438,39 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    let queues    = fw::Queues::new(3 * GSP_PAGE);
+    let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp       = state.get();
+    gsp.queues    = queues;
+    gsp.shm_cpu   = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem      = elem.as_mut_ptr();
+    gsp.running   = published;
+    // A queued zeroed record has no valid RPC header or page count.
+    shm[queues.msgq_write_ptr() as usize / 4] = u32::from(published);
+    let pci = unsafe { tests::fixture_pci_create() };
+    gsp.pci = pci;
+    gsp.regs = Regs(pci);
+    let mut result = None;
+    crate::gsp_bringup::test_with_pci_register_writes(pci, [], None, || result = Some(run(gsp)));
+    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), u32::from(published));
+    assert!(!gsp.running);
+    assert_eq!(unsafe { tests::fixture_pci_close(pci) }, 0);
+    result.unwrap()
+}
+
+#[cfg(test)]
 #[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();
     let gsp = state.get();
+    let pci = unsafe { tests::fixture_pci_create() };
+    gsp.pci = pci;
     gsp.suspend_gen = 1;
-    unsafe { gsp.bus_master.enable(gsp.pci) }.unwrap();
+    unsafe { gsp.bus_master.enable(pci) }.unwrap();
     assert!(gsp.fini().dma_closed);
     assert!(gsp.bus_master.may_be_enabled());
 
@@ -6201,6 +6478,7 @@ fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     gsp.sysmem_flush_programmed = true;
     assert!(!gsp.fini().dma_closed);
     assert!(gsp.sysmem_flush.live);
+    assert_eq!(unsafe { tests::fixture_pci_close(pci) }, 0);
 }
 
 pub(crate) struct BootFailure {
@@ -6402,8 +6680,8 @@ mod tests {
     }
 
     unsafe extern "C" {
-        fn fixture_pci_create() -> *mut c_void;
-        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        pub(super) fn fixture_pci_create() -> *mut c_void;
+        pub(super) fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
     }
 
@@ -6792,7 +7070,7 @@ mod tests {
 
     #[test]
     fn revoked_fsp_polls_return_on_the_first_probe() {
-        let pci = ptr::without_provenance_mut(0x4000_9200);
+        let pci = unsafe { fixture_pci_create() };
         crate::gsp_bringup::test_revoke_pci_for_suspend(pci);
         let mut io = RevocationCheckedPciRegIo::new(pci);
         let mut probes = 0;
@@ -6822,6 +7100,7 @@ mod tests {
             Err(EIO)
         );
         crate::gsp_bringup::test_clear_pci_suspend_revoked(pci);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
@@ -6867,7 +7146,7 @@ mod tests {
 
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
-        let pci = ptr::without_provenance_mut(7);
+        let pci = unsafe { fixture_pci_create() };
         let gpu_id = 0x3a04;
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
@@ -6920,6 +7199,7 @@ mod tests {
         assert!(gsp.boot_cancelled.get());
         assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
         reset_slots_for_test();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
@@ -7319,7 +7599,7 @@ mod tests {
 
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
-        let pci = ptr::without_provenance_mut(7);
+        let pci = unsafe { fixture_pci_create() };
         let gpu_id = 0x3a06;
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
@@ -7348,6 +7628,7 @@ mod tests {
         assert!(gsp.boot_cancelled.get());
         assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
         reset_slots_for_test();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
@@ -7399,7 +7680,7 @@ mod tests {
 
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
-        let pci = ptr::without_provenance_mut(7);
+        let pci = unsafe { fixture_pci_create() };
         let gpu_id = 0x3a09;
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
@@ -7422,6 +7703,7 @@ mod tests {
         });
         assert!(gsp.boot_cancelled.get());
         reset_slots_for_test();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
@@ -7437,7 +7719,7 @@ mod tests {
             (function::UNLOADING_GUEST_DRIVER, true, Ok((0, 1))),
         ] {
             reset_slots_for_test();
-            let pci = ptr::without_provenance_mut(7);
+            let pci = unsafe { fixture_pci_create() };
             let mut state = alloc_state().unwrap();
             let gsp = state.get();
             Ga10xGsp::new_into(gsp, pci, GPU_ID);
@@ -7461,6 +7743,7 @@ mod tests {
             assert_eq!(gsp.wait(opcode, 1, &mut reply, 1000), expected);
             assert_eq!(shm[queues.msgq_read_ptr() as usize / 4], 1);
             assert_eq!(reply, if expected.is_ok() { [0x19] } else { [0] });
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         }
         reset_slots_for_test();
     }
@@ -7922,7 +8205,7 @@ mod tests {
 
     #[test]
     fn msgq_refuses_to_deliver_or_drop_a_record_if_retirement_loses_revocation_race() {
-        let pci = ptr::without_provenance_mut::<c_void>(7);
+        let pci = unsafe { fixture_pci_create() };
         let q = fw::Queues::new(QUEUE_BYTES);
         let mut shm = std::vec![0u32; q.total_bytes() as usize / 4];
         let mut elem = std::vec![0; fw::MAX_ELEMENT_BYTES];
@@ -7952,11 +8235,12 @@ mod tests {
             shm[q.msgq_read_ptr() as usize / 4] = 0;
         }
         gsp.elem = ptr::null_mut();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
     fn boot_mmio_write_cannot_cross_suspend_revocation() {
-        let pci = ptr::without_provenance_mut::<c_void>(8);
+        let pci = unsafe { fixture_pci_create() };
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
         Ga10xGsp::new_into(gsp, pci, 0);
@@ -7967,11 +8251,12 @@ mod tests {
             crate::gsp_bringup::test_clear_pci_suspend_revoked(pci);
         });
         assert_eq!(write, None);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
     fn revoked_lease_suppresses_pending_msgq_and_drain_rearm_until_recovery() {
-        let fake_pci = core::ptr::without_provenance_mut::<c_void>(0x4000_9000);
+        let fake_pci = unsafe { fixture_pci_create() };
         let q = fw::Queues::new(QUEUE_BYTES);
         let shm_len = (QUEUE_BYTES as usize) * 2;
         let mut shm = std::vec![0u32; shm_len / 4];
@@ -8016,6 +8301,7 @@ mod tests {
         let drained = gsp.drain_events_with(|| rearms += 1);
         assert_eq!(drained, 0);
         assert_eq!(rearms, 1);
+        assert_eq!(unsafe { fixture_pci_close(fake_pci) }, 0);
     }
 
     #[test]
@@ -9077,6 +9363,54 @@ mod tests {
         });
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
+    }
+
+    #[test]
+    fn gmc_fragmentation_stops_publishing_at_boot_cancellation() {
+        use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_read_hook, test_with_pci_register_writes};
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let gpu_id = 0x3a0c;
+        let generation = test_reserve_boot_slot(pci, gpu_id);
+        let mut state = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, false);
+        let gsp = state.get();
+        gsp.running = true;
+        gsp.alloc_elem_for_test();
+        let (cmd, _) = Ga10xGsp::stat_queue_offset_gmc();
+        let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+        let elements = msgq_gmc::bytes_to_elements((ELEM_PAYLOAD + max) as u32);
+        let size = (elements + 1) * GSP_PAGE as u32;
+        gsp.shm.alloc_into(&mut gsp.dma, cmd + u64::from(size)).unwrap();
+        let head = msgq_gmc::gsp_queue_head(0);
+        let tail = msgq_gmc::gsp_queue_tail(0);
+        let mut regs = RevocationCheckedPciRegIo::new(pci);
+        let tx_len = max - RPC_HEADER_BYTES + 1;
+        let mut buf = std::vec![0x35; tx_len];
+        let function = function::GSP_RM_CONTROL;
+        let first_seq = gsp.rpc_seq;
+
+        let writes = test_with_pci_register_writes(pci, [(tail, 0)], None, || {
+            assert_eq!(gsp.mq.tx_create(&mut regs, size, GSP_PAGE as u32, 4, 12, head, tail, |_| true), 0);
+            test_with_pci_read_hook(pci, tail, 0, move || {
+                assert_eq!(end(gpu_id, true), Err(EIO));
+            }, || {
+                assert_eq!(gsp.rpc_gmc(function, &mut buf, tx_len), Err((EIO, true)));
+            });
+        });
+        assert_eq!(writes, [(head, 0), (head, elements)]);
+        assert!(gsp.orderly_boot_cancelled());
+        assert!(gsp.take_stale(function, first_seq));
+        assert!(!gsp.take_stale(nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD, first_seq.wrapping_add(1)));
+        unsafe { gsp.bus_master.confirm_disabled_for_gen(pci, gsp.suspend_gen) }.unwrap();
+        gsp.free_all();
+        gsp.dma.close_in_place().unwrap();
+        gsp.release_os();
+        reset_slots_for_test();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]

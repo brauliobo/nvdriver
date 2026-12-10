@@ -220,88 +220,98 @@ pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
     }
 }
 
+/// Firmware container format is independent of the chip's boot mechanism.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareContainer {
+    Tu10x,
+    Ga10x,
+}
+
+impl FirmwareContainer {
+    /// Existing evidence-backed chip-to-container association, not admission.
+    pub const fn for_family(family: GspFirmwareChipFamily) -> Option<Self> {
+        use GspFirmwareChipFamily as F;
+        match family {
+            F::Null => None,
+            F::Tu10x | F::Tu11x | F::Ga100 => Some(Self::Tu10x),
+            F::Ga10x | F::Ad10x | F::Gh100 | F::Gb10x | F::Gb20x | F::Gb10y | F::Gb20y => {
+                Some(Self::Ga10x)
+            }
+        }
+    }
+}
+
+/// Static file set shared by the string and FFI paths. No allocation,
+/// filename guessing, ABI fallback, or signature policy changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareFiles {
+    pub image: &'static str,
+    pub image_cstr: &'static [u8],
+    pub ucodes_cstr: Option<&'static [u8]>,
+}
+
+macro_rules! files {
+    ($release:literal, $kind:literal, $ucodes:expr) => {
+        FirmwareFiles {
+            image: concat!("nvidia/", $release, "/gsp_", $kind, ".bin"),
+            image_cstr: concat!("nvidia/", $release, "/gsp_", $kind, ".bin\0").as_bytes(),
+            ucodes_cstr: if $ucodes {
+                Some(concat!("nvidia/", $release, "/ucodes_", $kind, ".bin\0").as_bytes())
+            } else {
+                None
+            },
+        }
+    };
+}
+
+impl FirmwareFiles {
+    /// Reuse a reviewed container independently of the whole GPU family.
+    pub const fn for_container(container: FirmwareContainer, release: GspFwRelease) -> Self {
+        use FirmwareContainer as C;
+        use GspFwRelease as R;
+        match (container, release) {
+            (C::Tu10x, R::V580_178_04) => files!("580.178.04", "tu10x", false),
+            (C::Tu10x, R::V580_196_07) => files!("580.196.07", "tu10x", false),
+            (C::Tu10x, R::V620_70_06) => files!("620.70.06", "tu10x", true),
+            (C::Tu10x, R::V620_73_04) => files!("620.73.04", "tu10x", true),
+            (C::Tu10x, R::V620_85_02) => files!("620.85.02", "tu10x", true),
+            (C::Ga10x, R::V580_178_04) => files!("580.178.04", "ga10x", false),
+            (C::Ga10x, R::V580_196_07) => files!("580.196.07", "ga10x", false),
+            (C::Ga10x, R::V620_70_06) => files!("620.70.06", "ga10x", true),
+            (C::Ga10x, R::V620_73_04) => files!("620.73.04", "ga10x", true),
+            (C::Ga10x, R::V620_85_02) => files!("620.85.02", "ga10x", true),
+        }
+    }
+
+    pub const fn for_family(family: GspFirmwareChipFamily, release: GspFwRelease) -> Option<Self> {
+        match FirmwareContainer::for_family(family) {
+            Some(container) => Some(Self::for_container(container, release)),
+            None => None,
+        }
+    }
+}
+
+const fn default_release(abi: GspAbiVersion) -> GspFwRelease {
+    match abi {
+        GspAbiVersion::R580 => GspFwRelease::V580_178_04,
+        GspAbiVersion::R620 => GspFwRelease::V620_70_06,
+    }
+}
+
 /// Returns the Linux `request_firmware` relative path for `(family, abi)`.
 pub const fn firmware_filename_for_abi(
     family: GspFirmwareChipFamily,
     abi: GspAbiVersion,
 ) -> Option<&'static str> {
-    match (family, abi) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R580,
-        ) => Some("nvidia/580.178.04/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R620,
-        ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R580,
-        ) => Some("nvidia/580.178.04/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R620,
-        ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
-        (GspFirmwareChipFamily::Null, _) => None,
-    }
+    firmware_filename_for_release(family, default_release(abi))
 }
 
-/// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI.
+/// Returns the NUL-terminated path for `(family, abi)`.
 pub const fn firmware_filename_cstr_for_abi(
     family: GspFirmwareChipFamily,
     abi: GspAbiVersion,
 ) -> Option<&'static [u8]> {
-    match (family, abi) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R580,
-        ) => Some(b"nvidia/580.178.04/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R620,
-        ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R580,
-        ) => Some(b"nvidia/580.178.04/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R620,
-        ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
-        (GspFirmwareChipFamily::Null, _) => None,
-    }
+    firmware_filename_cstr_for_release(family, default_release(abi))
 }
 
 /// Returns the Linux `request_firmware` relative path for `(family, release)`.
@@ -309,236 +319,31 @@ pub const fn firmware_filename_for_release(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<&'static str> {
-    match (family, release) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_178_04,
-        ) => Some("nvidia/580.178.04/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_196_07,
-        ) => Some("nvidia/580.196.07/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_70_06,
-        ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_73_04,
-        ) => Some("nvidia/620.73.04/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_85_02,
-        ) => Some("nvidia/620.85.02/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_178_04,
-        ) => Some("nvidia/580.178.04/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_196_07,
-        ) => Some("nvidia/580.196.07/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_70_06,
-        ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_73_04,
-        ) => Some("nvidia/620.73.04/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_85_02,
-        ) => Some("nvidia/620.85.02/gsp_ga10x.bin"),
-        (GspFirmwareChipFamily::Null, _) => None,
+    match FirmwareFiles::for_family(family, release) {
+        Some(files) => Some(files.image),
+        None => None,
     }
 }
 
-/// Returns the NUL-terminated `ucodes_*.bin` firmware path for `(family, release)` (R620 only).
+/// Returns the NUL-terminated `ucodes_*.bin` firmware path (R620 only).
 pub const fn ucodes_filename_cstr_for_release(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<&'static [u8]> {
-    match (family, release) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/ucodes_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/ucodes_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/ucodes_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/ucodes_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/ucodes_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/ucodes_ga10x.bin\0"),
-        _ => None,
+    match FirmwareFiles::for_family(family, release) {
+        Some(files) => files.ucodes_cstr,
+        None => None,
     }
 }
 
-/// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI.
+/// Returns the NUL-terminated firmware path for direct C FFI.
 pub const fn firmware_filename_cstr_for_release(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<&'static [u8]> {
-    match (family, release) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_178_04,
-        ) => Some(b"nvidia/580.178.04/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_196_07,
-        ) => Some(b"nvidia/580.196.07/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_178_04,
-        ) => Some(b"nvidia/580.178.04/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_196_07,
-        ) => Some(b"nvidia/580.196.07/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/gsp_ga10x.bin\0"),
-        (GspFirmwareChipFamily::Null, _) => None,
+    match FirmwareFiles::for_family(family, release) {
+        Some(files) => Some(files.image_cstr),
+        None => None,
     }
 }
 

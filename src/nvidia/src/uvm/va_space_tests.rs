@@ -33,6 +33,7 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
+    pool_free_failure: Option<NvStatus>,
     known: Vec<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -67,11 +68,12 @@ impl Mock {
         tree.mapped.clone()
     }
     fn step(&mut self, name: &'static str, text: String) -> NvStatus {
-        self.log.push(text);
-        match self.fail {
-            Some((failing, result)) if failing == name => result,
+        let outcome = match self.fail {
+            Some((failing, result)) if failing == name || failing == text => result,
             _ => status::OK,
-        }
+        };
+        self.log.push(text);
+        outcome
     }
     fn taken(&mut self) -> Vec<String> {
         core::mem::take(&mut self.log)
@@ -312,13 +314,14 @@ impl Backend for Mock {
     }
     /// As `KernelUvmBackend::semaphore_pool_free`: the pages stay, owned by no file, while a
     /// page tree of the file may map them for a channel that was not confirmed stopped.
-    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
         if self.trees.iter().any(|tree| tree.hold.keeps_memory()) {
             self.log.push(format!("pool_disown {base:x}"));
+            Ok(status::OK)
         } else {
-            self.log.push(format!("pool_free {base:x}"));
+            let result = self.step("pool_free", format!("pool_free {base:x}"));
+            Ok(self.pool_free_failure.unwrap_or(result))
         }
-        Ok(())
     }
     /// The eager path of `KernelUvmBackend::managed_map_cpu_gpu` (no replayable fault
     /// buffer): new pages go into every page tree of the file that takes new mappings, and on
@@ -2347,6 +2350,84 @@ fn an_unconfirmed_stop_holds_the_semaphore_pools_right_away() {
         .unwrap()
         .ranges()
         .all(|range| !matches!(range.kind, RangeKind::SemaphorePool { .. })));
+}
+
+#[test]
+fn semaphore_pool_va_stays_reserved_when_release_needs_retry() {
+    const BASE: u64 = 0x20_0000;
+    let (mut file, mut mock) = ready();
+    assert_eq!(pool(&mut file, &mut mock, BASE, 0x1000, &[], 0), 0);
+
+    mock.fail = Some(("pool_free", status::BUSY_RETRY));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, BASE, 0x1000),
+        status::BUSY_RETRY.0
+    );
+    assert_eq!(
+        pool(&mut file, &mut mock, BASE, 0x1000, &[], 0),
+        status::UVM_ADDRESS_IN_USE.0
+    );
+
+    mock.fail = None;
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, BASE, 0x1000),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, BASE, 0x1000, &[], 0), 0);
+}
+
+#[test]
+fn semaphore_pool_allocation_retries_failed_rollback_at_the_same_range() {
+    const BASE: u64 = 0x20_0000;
+    const BYTES: u64 = 0x2000;
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    mock.taken();
+
+    mock.fail = Some((
+        "pool_map_user 200000 102 ReadWriteAtomic false",
+        status::NO_MEMORY,
+    ));
+    mock.pool_free_failure = Some(status::BUSY_RETRY);
+    assert_eq!(
+        pool(&mut file, &mut mock, BASE, BYTES, &[], 0),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "pool_alloc 200000 2000",
+            "pool_map_kernel 200000 0",
+            "pool_map_user 200000 101 ReadWriteAtomic false",
+            "pool_map_kernel 200000 1",
+            "pool_map_user 200000 102 ReadWriteAtomic false",
+            "pool_free 200000",
+        ]
+    );
+
+    assert_eq!(pool(&mut file, &mut mock, BASE, BYTES / 2, &[], 0), IN_USE);
+    assert!(mock.taken().is_empty());
+    assert_eq!(
+        pool(&mut file, &mut mock, BASE, BYTES, &[], 0),
+        status::BUSY_RETRY.0
+    );
+    assert_eq!(mock.taken(), ["pool_free 200000"]);
+
+    mock.fail = None;
+    mock.pool_free_failure = None;
+    assert_eq!(pool(&mut file, &mut mock, BASE, BYTES, &[], 0), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "pool_free 200000",
+            "pool_alloc 200000 2000",
+            "pool_map_kernel 200000 0",
+            "pool_map_user 200000 101 ReadWriteAtomic false",
+            "pool_map_kernel 200000 1",
+            "pool_map_user 200000 102 ReadWriteAtomic false",
+        ]
+    );
 }
 
 /// The eager managed mapping (no replayable fault buffer) maps new pages into every page tree

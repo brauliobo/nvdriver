@@ -377,7 +377,7 @@ pub trait Backend {
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable>;
     /// `uvm_mem_free`. While a GPU VA space of the file is held or kept
     /// (`hold_gpu_va_space`, `keep_gpu_va_space`), the pool stays allocated instead.
-    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable>;
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<NvStatus, Unavailable>;
     /// The page-table range and the single "SKED reflected" PTE of
     /// `uvm_map_sked_reflected_range`.
     fn map_sked_reflected(
@@ -522,6 +522,9 @@ pub enum RangeKind {
         read_only: u32,
         /// The one GPU allowed to cache the pool.
         owner: Option<u8>,
+    },
+    RetiringSemaphorePool {
+        retry_allocation: bool,
     },
 }
 
@@ -1410,7 +1413,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                     *owner = None;
                 }
-                RangeKind::SemaphorePool { .. } if !keep => {
+                RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. }
+                    if !keep =>
+                {
                     backend.semaphore_pool_unmap_user(range.start, token)?;
                 }
                 _ => {}
@@ -1600,7 +1605,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::SemaphorePool {
                 cpu_mapped: true, ..
             } => return Ok(status::INVALID_ARGUMENT),
-            RangeKind::SemaphorePool { .. } => backend.semaphore_pool_free(base)?,
+            RangeKind::SemaphorePool { .. } => {
+                self.ranges[index] = Some(Range {
+                    kind: RangeKind::RetiringSemaphorePool {
+                        retry_allocation: false,
+                    },
+                    ..range
+                });
+                return self.retire_semaphore_pool(backend, index, base);
+            }
+            RangeKind::RetiringSemaphorePool { .. } => {
+                return self.retire_semaphore_pool(backend, index, base);
+            }
             RangeKind::SkedReflected { gpu } => {
                 if let Some(token) = gpu.and_then(|gpu| self.gpu_va_space(gpu)) {
                     backend.unmap_sked_reflected(token, base, length)?;
@@ -1612,6 +1628,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.remove_range(index);
         Ok(status::OK)
+    }
+
+    fn retire_semaphore_pool(
+        &mut self,
+        backend: &mut impl Backend,
+        index: usize,
+        base: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let result = backend.semaphore_pool_free(base)?;
+        if result == status::OK {
+            self.remove_range(index);
+        }
+        Ok(result)
     }
 
     /// `uvm_unmap_external_in_range` + `uvm_ext_gpu_map_split` (`uvm_map_external.c`):
@@ -1765,6 +1794,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if count > ioctl::MAX_GPUS as u64 {
             return Ok(status::INVALID_ARGUMENT);
         }
+        let end = base + length - 1;
+        if let Some(index) = self.find(base) {
+            if matches!(self.ranges[index], Some(Range {
+                start, end: old_end, kind: RangeKind::RetiringSemaphorePool { retry_allocation: true }
+            }) if start == base && old_end == end)
+            {
+                let result = self.retire_semaphore_pool(backend, index, base)?;
+                if result != status::OK {
+                    return Ok(result);
+                }
+            }
+        }
         // The range enters the tree before the attributes are looked at.
         let empty = RangeKind::SemaphorePool {
             cpu_mapped: false,
@@ -1772,7 +1813,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             read_only: 0,
             owner: None,
         };
-        let index = match self.insert(base, base + length - 1, empty) {
+        let index = match self.insert(base, end, empty) {
             Ok(index) => index,
             Err(result) => return Ok(result),
         };
@@ -1814,7 +1855,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let range = Range {
             start: base,
-            end: base + length - 1,
+            end,
             kind,
         };
         self.ranges[index] = Some(range);
@@ -1839,8 +1880,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if result != status::OK {
-            backend.semaphore_pool_free(base)?;
-            self.remove_range(index);
+            self.ranges[index] = Some(Range {
+                kind: RangeKind::RetiringSemaphorePool {
+                    retry_allocation: true,
+                },
+                ..range
+            });
+            self.retire_semaphore_pool(backend, index, base)?;
         }
         Ok(result)
     }
@@ -2628,7 +2674,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             match *entry {
                 Some(Range {
                     start,
-                    kind: RangeKind::SemaphorePool { .. },
+                    kind: RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. },
                     ..
                 }) => {
                     backend.semaphore_pool_free(start)?;

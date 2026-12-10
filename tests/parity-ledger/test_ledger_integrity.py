@@ -15,8 +15,12 @@ Fails if:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -41,6 +45,28 @@ REQUIRED_DOMAINS = (
 )
 
 FILE_PATH_RE = re.compile(r"(?:src|kernel-open|tools|tests|docs)/[A-Za-z0-9_./-]+\.(?:rs|c|h|py|sh|md)")
+
+
+class LedgerValidationOrderTest(unittest.TestCase):
+    def test_stale_ledger_stops_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            tools = root / "tools"
+            tools.mkdir()
+            shutil.copy(ROOT / "tools" / "validate_all.sh", tools)
+            (tools / "build_parity_ledger.py").write_text("raise SystemExit(4)\n")
+            stock = root / "stock"
+            (stock / "nvidia").mkdir(parents=True)
+            (stock / "nvidia" / "nv-kernel.o_binary").touch()
+            result = subprocess.run(
+                ["bash", str(tools / "validate_all.sh"), "--offline"],
+                env=dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(stock)),
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                "FAIL parity_ledger_strict (see target/validate-logs/parity_ledger_strict.log)",
+            ])
 
 
 class RelocatedNvKmsTableTest(unittest.TestCase):

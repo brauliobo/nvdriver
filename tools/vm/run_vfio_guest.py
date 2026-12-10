@@ -862,6 +862,13 @@ DEFAULT_PHYS_BITS_LIMIT = 39
 DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
 
 
+def _bar_sizes(bdf: str, sysfs: str) -> Iterable[int]:
+    for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
+        start, end = (int(v, 16) for v in line.split()[:2])
+        if end > start:
+            yield end - start + 1
+
+
 def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> int:
     """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
     sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
@@ -870,14 +877,27 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
     total = 0
     for bdf in bdfs:
         try:
-            for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
-                start, end = (int(v, 16) for v in line.split()[:2])
-                if end > start:
-                    total += end - start + 1
+            for size in _bar_sizes(bdf, sysfs):
+                total += size
         except (OSError, ValueError):
             continue
     need = 1 << max(0, (2 * total - 1).bit_length() - 30) if total else 0
     return max(floor, need)
+
+
+def use_pcie_switch(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> bool:
+    """SeaBIOS misplaces a 128 GiB BAR behind the x3130 switch, so guests with a GPU BAR
+    larger than 64 GiB get one root port per GPU. A 64 GiB BAR1 (A100 40 GB) keeps the switch."""
+    if len(bdfs) < 2:
+        return False
+    for bdf in bdfs:
+        try:
+            largest = max(_bar_sizes(bdf, sysfs), default=0)
+        except (OSError, ValueError):
+            continue
+        if largest > (64 << 30):
+            return False
+    return True
 
 
 def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
@@ -927,6 +947,7 @@ def build_qemu_cmd(
     cpu: str | None = None,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    pcie_switch: bool = True,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -943,8 +964,8 @@ def build_qemu_cmd(
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
-    if len(bdfs) >= 2:
-        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
+    if len(bdfs) >= 2 and pcie_switch:
+        # Place the VFIO devices behind a common virtual PCIe switch so
         # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
         qemu_cmd += [
             "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
@@ -1296,6 +1317,7 @@ def main() -> int:
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
+        pcie_switch=use_pcie_switch(bdfs),
     )
 
     t0 = time.monotonic()
