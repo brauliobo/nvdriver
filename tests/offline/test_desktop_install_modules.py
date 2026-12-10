@@ -66,7 +66,9 @@ insmod() {
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopInstallModules(unittest.TestCase):
     def setUp(self):
-        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        scratch = temp.name
         self.work = work = Path(scratch)
         self.installed = work / "modules/test-kernel/updates/nvidia-rs"
         self.record = self.installed / RECORD

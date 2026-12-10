@@ -60,8 +60,9 @@ class TestDevLoopScripts(unittest.TestCase):
             (params / "uvm_sysfs_compat").write_text("Y\n")
             (root / "driver.ko").touch()
             retention_ko = root / "nvidia_rs_dma_retention.ko"
-            shutil.copyfile(shutil.which("true"), retention_ko)
-            if retention_build is not None:
+            if retention_build != "missing":
+                shutil.copyfile(shutil.which("true"), retention_ko)
+            if retention_build not in (None, "missing"):
                 loaded = root / "sys/module/nvidia_rs_dma_retention"
                 (loaded / "notes").mkdir(parents=True)
                 note = loaded / "notes/.note.gnu.build-id"
@@ -76,6 +77,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     source = source.replace(f"/{directory}/", f"{root}/{directory}/")
                 (tools / name).write_text(source)
             (root / "run").mkdir()
+            (root / "run/nvdriver-dma-retention.lock").touch()
             (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
@@ -89,8 +91,10 @@ class TestDevLoopScripts(unittest.TestCase):
                 'insmod|bash) printf "%s\\n" "$*" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
-                "insmod": 'printf "insmod %s\\n" "$*"\n',
-                "rmmod": 'printf "rmmod %s\\n" "$*"\n'
+                "insmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
+                          'printf "insmod %s\\n" "$*"\n',
+                "rmmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
+                         'printf "rmmod %s\\n" "$*"\n'
                          'module="$TEST_ROOT/sys/module/$1"\n'
                          'if [ -f "$module/refcnt" ]; then [ "$(cat "$module/refcnt")" = 0 ] || exit 1; fi\n'
                          'rm -r "$module"\n'
@@ -139,6 +143,13 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("rmmod nvidia_rs_dma_retention", proc.stdout)
         self.assertNotIn("insmod ./nvidia_rs_dma_retention.ko", proc.stdout)
         self.assertNotIn("insmod driver.ko", proc.stdout)
+
+    def test_dev_reload_refuses_a_missing_retention_file_before_unbind(self):
+        proc = self.exercise_reload(retention_build="missing")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("cannot read staged", proc.stderr)
+        self.assertNotIn("--unbind", proc.stdout)
+        self.assertNotIn("rmmod ", proc.stdout)
 
     def test_dev_reload_replaces_unpinned_retention_from_another_build(self):
         proc = self.exercise_reload(retention_build="unpinned")

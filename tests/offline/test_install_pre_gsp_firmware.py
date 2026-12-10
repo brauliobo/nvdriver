@@ -19,8 +19,22 @@ uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() { :; }
 mokutil() { return 1; }
 mountpoint() { return 1; }
-systemctl() { return 1; }
-modinfo() { if [ "$1" = -p ]; then command modinfo "$@"; else echo fixture; fi; }
+systemctl() {
+    case "$1" in
+        is-active) test -e /work/service-active ;;
+        stop|start)
+            printf '%s\n' "$1" >> /work/service-events
+            if [ "$1" = stop ]; then rm /work/service-active; else touch /work/service-active; fi ;;
+    esac
+}
+modprobe() {
+    case "$1" in
+        -c) if [ -f /work/saved-options ]; then cat /work/saved-options; fi ;;
+        hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
+        *) return 1 ;;
+    esac
+}
+modinfo() { if [ "$1" = -n ]; then echo fixture; else /work/host-tools/modinfo "$@"; fi; }
 insmod() {
     local filename=$1 module=${1##*/}
     module=${module%.ko}
@@ -46,6 +60,7 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
             cat >/dev/null ;;
+        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*) "$@" ;;
         install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
@@ -71,7 +86,8 @@ class InstallGuide(unittest.TestCase):
     def test_initramfs_documents_paired_loader_tools(self):
         guide = (ROOT / "docs/INSTALL.md").read_text()
         early_boot = guide.split("## Step 5", 1)[1].split("\n## ", 1)[0]
-        for tool in ("flock", "modinfo", "objcopy", "gzip", "xz", "zstd"):
+        for tool in ("flock", "find", "sha256sum", "mktemp", "cp", "readlink -f",
+                     "modinfo", "objcopy", "gzip", "xz", "zstd"):
             with self.subTest(tool=tool):
                 self.assertIn(f"`{tool}`", early_boot)
 
@@ -82,6 +98,9 @@ class InstallPreGspFirmware(unittest.TestCase):
         bwrap = shutil.which("bwrap")
         if not bwrap:
             raise unittest.SkipTest("requires bubblewrap")
+        cls.modinfo = shutil.which("modinfo")
+        if not cls.modinfo:
+            raise unittest.SkipTest("requires installed modinfo")
         cls.sandbox = [
             bwrap, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -92,7 +111,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
     @staticmethod
-    def module_with_build_id(work, name, uvm_sysfs_compat=False, depends=""):
+    def module_with_build_id(work, name, uvm_sysfs_compat=False, depends="", extra_assembly=""):
         module = name + ".ko"
         obj = name + ".o"
         assembly = f'.text\n.ascii "{name}"\n.section .modinfo,"a"\n.asciz "license=GPL"\n'
@@ -100,7 +119,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             assembly += f'.asciz "depends={depends}"\n'
         if uvm_sysfs_compat:
             assembly += '.asciz "parmtype=uvm_sysfs_compat:bool"\n'
-        subprocess.run(["as", "-o", obj], input=assembly, text=True, cwd=work, check=True)
+        subprocess.run(["as", "-o", obj], input=assembly + extra_assembly, text=True, cwd=work, check=True)
         subprocess.run(["ld", "-r", "--build-id", obj, "-o", module], cwd=work, check=True)
         note_file = work / f"{name}.build-id"
         subprocess.run(["objcopy", "-j", BUILD_ID, "-O", "binary", module, note_file], cwd=work, check=True)
@@ -109,7 +128,8 @@ class InstallPreGspFirmware(unittest.TestCase):
             raise ValueError(f"missing build ID in {module}")
         return work / module, note
 
-    def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True, **settings):
+    def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
+                 saved_options=None, missing_note=False, persistenced=False, retry=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             tmp = work / "tmp"
@@ -123,6 +143,15 @@ class InstallPreGspFirmware(unittest.TestCase):
             built, note = self.module_with_build_id(work, "built", uvm_sysfs_compat=supports_compat, depends=RETENTION)
             for module in ("nvidia_rs", RETENTION):
                 shutil.copyfile(built, work / f"kernel-open/{module}.ko")
+            if boot_case and boot_case.startswith("kmod "):
+                core, _ = self.module_with_build_id(
+                    work, "core", depends=f"{RETENTION},hwmon", extra_assembly=".text\n.quad retention_probe\n",
+                )
+                dependency, _ = self.module_with_build_id(
+                    work, "dependency", extra_assembly='.section __ksymtab_strings,"a"\n.asciz "retention_probe"\n',
+                )
+                shutil.copyfile(core, work / "kernel-open/nvidia_rs.ko")
+                shutil.copyfile(dependency, work / f"kernel-open/{RETENTION}.ko")
             previous_module, previous = self.module_with_build_id(work, "previous", uvm_sysfs_compat=True)
             self.assertNotEqual(previous, note)
             if boot_case == "legacy kernel":
@@ -139,8 +168,13 @@ class InstallPreGspFirmware(unittest.TestCase):
             retention = work / "sys/module" / RETENTION
             if retention_refs is not None:
                 (retention / "notes").mkdir(parents=True)
-                (retention / "notes" / BUILD_ID).write_bytes(previous)
+                if not missing_note:
+                    (retention / "notes" / BUILD_ID).write_bytes(previous)
                 (retention / "refcnt").write_text(f"{retention_refs}\n")
+            if saved_options is not None:
+                (work / "saved-options").write_text(saved_options)
+            if persistenced:
+                (work / "service-active").touch()
             (work / "firmware").mkdir()
             obj = work / "src" / RM_OBJECT
             obj.parent.mkdir(parents=True)
@@ -174,7 +208,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work / "run"), "/run",
-                "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
+                "--bind", str(work), "/work", "--ro-bind", self.modinfo, "/work/host-tools/modinfo",
+                "--chdir", "/work", "--clearenv",
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "TMPDIR", "/work/tmp",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
@@ -183,6 +218,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ]
             proc = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                   capture_output=True, text=True, timeout=15)
+            if missing_note or saved_options is not None:
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn("== unload ==", proc.stdout)
+                self.assertFalse((work / "module-commands").exists())
+                self.assertFalse((work / "service-events").exists())
+                return proc
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
             if retention_refs is not None:
@@ -204,7 +245,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     ])
                     self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note)
                     self.assertIn("installed and verified", proc.stdout)
-            if boot_case is not None:
+            if persistenced:
+                events = work / "service-events"
+                self.assertEqual(events.read_text().splitlines(), ["stop"] if retention_refs else ["stop", "start"])
+                self.assertEqual((work / "service-active").exists(), not retention_refs)
+                if retry:
+                    (retention / "refcnt").write_text("0\n")
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
+                    self.assertTrue((work / "service-active").exists())
+                    self.assertFalse((work / "run/nvdriver-persistenced.was-active").exists())
+            else:
+                self.assertFalse((work / "service-events").exists())
+            if boot_case and boot_case.startswith("kmod "):
+                self.assert_kmod_activation(work, sandbox, boot_case)
+            elif boot_case:
                 self.assert_boot_activation(work, sandbox, boot_case, retention_refs, previous_module, supports_compat)
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
@@ -274,11 +331,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             '#!/bin/sh\n'
             'if [ "$*" = "-F depends nvidia_rs" ]; then\n'
             '    for file in /lib/modules/"$TEST_KERNEL"/updates/*/nvidia_rs.ko; do\n'
-            '        if [ -f "$file" ]; then exec /usr/bin/modinfo -F depends "$file"; fi\n'
+            '        if [ -f "$file" ]; then exec /work/host-tools/modinfo -F depends "$file"; fi\n'
             '    done\n'
             '    exit 1\n'
             'fi\n'
-            'exec /usr/bin/modinfo "$@"\n'
+            'exec /work/host-tools/modinfo "$@"\n'
         )
         modinfo.chmod(0o755)
         kernel = {"legacy kernel": "legacy-kernel", "incomplete DKMS": "dkms-kernel"}.get(case, "test-kernel")
@@ -311,6 +368,74 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             self.assertEqual(lines, [
                 f"insmod {path}/{RETENTION}.ko", f"insmod {path}/nvidia_rs.ko {options}",
             ])
+
+    def assert_kmod_activation(self, work, sandbox, case):
+        modprobe = shutil.which("modprobe")
+        depmod = shutil.which("depmod")
+        if not modprobe or not depmod:
+            self.skipTest("requires installed modprobe and depmod")
+        kernel = "9.9.9"
+        tree = work / "modules" / kernel
+        (work / "modules/test-kernel").rename(tree)
+        for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+            (tree / name).touch()
+        (work / "lib").mkdir()
+        (work / "lib/modules").symlink_to(work / "modules", target_is_directory=True)
+        subprocess.run([depmod, "-b", str(work), kernel], check=True)
+        self.assertRegex((tree / "modules.dep").read_text(), rf"nvidia_rs\.ko: .*{RETENTION}\.ko")
+        shutil.rmtree(work / "sys/module")
+        (work / "sys/module").mkdir()
+        if case == "kmod corrupt":
+            (tree / f"updates/nvdriver/{RETENTION}.ko").write_text("replaced after depmod")
+        (work / "uname").write_text(f"#!/bin/sh\necho {kernel}\n")
+        (work / "insmod").write_text(
+            '#!/bin/sh\nset -e\n'
+            'filename=$1; module=${1##*/}; module=${module%.ko}; shift\n'
+            'if [ "$module" = nvidia_rs ]; then test -d /sys/module/nvidia_rs_dma_retention; fi\n'
+            'mkdir -p "/sys/module/$module/notes"\n'
+            'objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"\n'
+            'printf "%s\n" "$module" "$@" >> /work/boot-loads\n'
+        )
+        for name in ("uname", "insmod"):
+            (work / name).chmod(0o755)
+        with (work / "modprobe.conf").open("a") as config:
+            config.write('install hwmon echo hwmon >> /work/boot-loads\n')
+        boot = subprocess.run(
+            [*sandbox, "--ro-bind", modprobe, "/work/modprobe",
+             "--setenv", "PATH", "/work:/usr/bin:/bin:/usr/sbin",
+             "/work/modprobe", "-S", kernel, "-C", "/work/modprobe.conf", "nvidia_rs"],
+            capture_output=True, text=True, timeout=15,
+        )
+        loads = work / "boot-loads"
+        if case == "kmod corrupt":
+            self.assertNotEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+            self.assertIn("restage both modules", boot.stderr)
+            self.assertFalse(loads.exists())
+        else:
+            self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+            self.assertEqual(loads.read_text().splitlines(), [
+                RETENTION, "hwmon", "nvidia_rs", 'dyndbg="+p module fixture"', "runtime_engines=1",
+            ])
+
+    def test_kmod_dispatches_the_verified_retention_dependency(self):
+        for case in ("kmod complete", "kmod corrupt"):
+            with self.subTest(case=case):
+                _, _, args, _ = self.exercise(
+                    PACKS, boot_case=case, CONFIGURE_MODPROBE="1",
+                    MODPROBE_ARGS='dyndbg="+p module fixture" runtime_engines=1',
+                )
+                self.assertEqual(args, ['dyndbg="+p module fixture"', "runtime_engines=1"])
+
+    def test_missing_sysfs_build_note_refuses_before_stopping_service(self):
+        result = self.exercise(PACKS, retention_refs=0, missing_note=True, persistenced=True)
+        self.assertIn("does not expose the loaded", result.stderr)
+
+    def test_saved_target_requires_an_explicit_immediate_target(self):
+        result = self.exercise(PACKS, saved_options="options nvidia_rs runtime_engines=1 pci_target=0000:01:00.0\n")
+        self.assertIn("saved nvidia_rs pci_target", result.stderr)
+
+    def test_persistenced_restarts_after_a_deferred_activation_succeeds(self):
+        self.exercise(PACKS, retention_refs=1, persistenced=True, retry=True)
 
     def assert_extracts_missing_packs(self, staged, families):
         args, installed, _, _ = self.exercise(staged)

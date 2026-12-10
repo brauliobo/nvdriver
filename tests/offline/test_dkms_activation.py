@@ -29,12 +29,16 @@ class DkmsActivation(unittest.TestCase):
             insmod = bin_dir / "insmod"
             insmod.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\n')
             insmod.chmod(0o755)
+            modinfo = shutil.which("modinfo")
+            if modinfo is None:
+                self.skipTest("requires installed modinfo")
             sandbox_base = [
                 shutil.which("bwrap"), "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                 "--bind", tmp, "/work", "--ro-bind", str(fake_sys), "/sys", "--tmpfs", "/tmp", "--tmpfs", "/run",
-                "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin",
+                "--ro-bind", modinfo, "/work/bin/modinfo",
+                "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                 "--setenv", "TMPDIR", "/work/tmp",
             ]
 

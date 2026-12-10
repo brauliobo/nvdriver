@@ -78,6 +78,7 @@ export LC_ALL
 
 SELF=$(readlink -f "$0")
 REPO=$(cd "$(dirname "$SELF")/.." && pwd)
+. "$REPO/tools/dma_retention_module.sh"
 
 NV_VER=580.178.04
 RUN_NAME=NVIDIA-Linux-x86_64-$NV_VER.run
@@ -1008,6 +1009,8 @@ EOF
     command -v lspci > /dev/null && timeout -k 10 30 lspci -vv -s "$BDF" > "$RUN/lspci-before.txt" 2>&1
     dmesg > "$RUN/dmesg-before.txt" 2>&1
 
+    acquire_dma_retention_lock || die_disarmed "nvdriver activation is busy; not starting"
+
     # From here on the screen is dark, so any interrupt ends in the restart path.
     trap 'finish "interrupted"' INT TERM
     # The firmware console draws into BAR1 of this GPU; stop it before the driver owns BAR1.
@@ -1029,12 +1032,12 @@ EOF
 
     # shellcheck disable=SC2086
     step insmod "$B_INSMOD" bash -c '
-        . "$1"
+        retention=$1
         shift
-        insert_pair() { retention=$1; shift; insmod "$retention" && insmod "$@"; }
-        with_dma_retention_lock insert_pair "$@"
-    ' bash "$REPO/tools/dma_retention_module.sh" "$stage/nvidia_rs_dma_retention.ko" \
+        insmod "$retention" && insmod "$@"
+    ' bash "$stage/nvidia_rs_dma_retention.ko" \
         "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
+    exec 8<&-
     gate "insmod"
     [ "$STEP_RC" -eq 0 ] || finish "insmod failed (rc $STEP_RC)"
     for f in /sys/module/nvidia_rs/parameters/*; do echo "${f##*/}=$(cat "$f" 2>/dev/null)"; done > "$RUN/params.txt"

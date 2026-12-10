@@ -142,7 +142,7 @@ What `./install.sh` does automatically:
 |---|---|---|
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
-| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
+| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If a saved `pci_target` exists, supply `pci_target` explicitly for the immediate load. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
@@ -262,7 +262,8 @@ record, and both helper scripts (`load_nvdriver_module.sh` and
 DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
 `updates/nvdriver`. Check the rebuilt image's contents before rebooting, and run
 `sha256sum -c dma-retention-pair.sha256` in the extracted pair's directory. The
-image must provide `modinfo` and `objcopy`, plus the matching decompressor
+image must provide `find`, `sha256sum`, `mktemp`, `cp`, `modinfo`,
+`objcopy`, `modprobe`, and `insmod`, plus `readlink -f` for a split DKMS install and the matching decompressor
 for each compressed module (`gzip` for `.ko.gz`, `xz` for `.ko.xz`,
 and `zstd` for `.ko.zst`). The loader also needs a writable temporary directory
 and `flock`, with a writable `/run` carried over to the root filesystem for the

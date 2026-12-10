@@ -35,13 +35,37 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
   fi
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
-MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1"}
 # Only standalone installs reserve the stock UVM sysfs name. A supplied
 # uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
 fi
-read -r -a boot_args <<< "${MODPROBE_ARGS//$'\n'/ }"
+boot_args=()
+option_text=${MODPROBE_ARGS//$'\n'/ }
+option_pattern='^[[:space:]]*(([^[:space:]"]|"[^"]*")+)([[:space:]]|$)'
+explicit_target=0
+saved_target_pattern="(^|[[:space:]])[\"']?pci[-_]target="
+while [[ $option_text =~ $option_pattern ]]; do
+  option=${BASH_REMATCH[1]}
+  option_text=${option_text:${#BASH_REMATCH[0]}}
+  arg=${option//\"/}
+  boot_args+=("$arg")
+  [[ $arg != pci[_-]target=* ]] || explicit_target=1
+done
+if [[ $option_text =~ [^[:space:]] ]]; then
+  echo "ABORT: invalid quoting in MODPROBE_ARGS." >&2
+  exit 1
+fi
+if [ "$CONFIGURE_MODPROBE" = 0 ] && [ "$explicit_target" = 0 ]; then
+  saved_options=$(modprobe -c)
+  while read -r directive module options; do
+    if [[ $directive = options && $module = nvidia_rs && $options =~ $saved_target_pattern ]]; then
+      echo "ABORT: saved nvidia_rs pci_target requires an explicit pci_target in MODPROBE_ARGS." >&2
+      exit 1
+    fi
+  done <<< "$saved_options"
+fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -178,12 +202,15 @@ if sb_enabled; then
   done
 fi
 
+acquire_dma_retention_lock sudo
+require_loaded_module_build_id nvidia_rs
+require_loaded_module_build_id nvidia_rs_dma_retention
 echo "== unload =="
-PERSISTENCED_WAS_ACTIVE=0
+persistenced_pending=/run/nvdriver-persistenced.was-active
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
+  sudo touch "$persistenced_pending"
+  sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 fi
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
@@ -318,6 +345,7 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
+    printf '%s\n' 'install nvidia_rs_dma_retention dir=/lib/modules/$(uname -r)/updates/nvdriver; exec /bin/sh "$dir/load_nvdriver_module.sh" --retention'
     printf '%s' 'install nvidia_rs dir=/lib/modules/$(uname -r)/updates/nvdriver;'
     printf '%s' ' helper=$dir/load_nvdriver_module.sh; set --'
     if [ "${#compat_args[@]}" -gt 0 ]; then
@@ -330,7 +358,15 @@ EOF
     printf '%s' ' case ",$deps," in *,nvidia_rs_dma_retention,*) incomplete;; esac;'
     printf '%s\n' ' exec modprobe --ignore-install nvidia_rs "$@"'
     if [ "${#common_args[@]}" -gt 0 ]; then
-      printf 'options nvidia_rs %s\n' "${common_args[*]}"
+      printf 'options nvidia_rs'
+      for arg in "${common_args[@]}"; do
+        if [[ $arg =~ [[:space:]] ]]; then
+          printf ' %s="%s"' "${arg%%=*}" "${arg#*=}"
+        else
+          printf ' %s' "$arg"
+        fi
+      done
+      printf '\n'
     fi
     if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
       echo "options nvidia_rs_drm modeset=1"
@@ -414,9 +450,10 @@ EOF
 fi
 
 echo "== reload =="
-if sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --staged "${boot_args[@]}"; then
+if sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}"; then
   :
 elif [ "$?" = 2 ]; then
+  exec 8<&-
   echo "WARN: nvdriver files updated on disk." \
     "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
   install_volta_forever
@@ -455,8 +492,13 @@ if ! running_module_matches_build nvidia_rs "$INSTALL_DIR/nvidia_rs.ko"; then
   exit 1
 fi
 echo "nvdriver installed and verified."
-if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
-  sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+if [ -f "$persistenced_pending" ]; then
+  if sudo systemctl start nvidia-persistenced 2>/dev/null; then
+    sudo rm "$persistenced_pending"
+  else
+    echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+  fi
 fi
 
+exec 8<&-
 install_volta_forever

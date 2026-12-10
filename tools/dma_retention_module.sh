@@ -1,6 +1,15 @@
 #!/bin/sh
 
+require_loaded_module_build_id() {
+    [ -d "/sys/module/$1" ] || return 0
+    if [ ! -r "/sys/module/$1/notes/.note.gnu.build-id" ]; then
+        echo "ABORT: the kernel does not expose the loaded $1 build ID in sysfs." >&2
+        return 2
+    fi
+}
+
 running_module_matches_build() (
+    require_loaded_module_build_id "$1" || return 2
     work=$(mktemp -d) || return 2
     trap 'rm -rf "$work"' EXIT
     module=$2
@@ -42,20 +51,25 @@ record_dma_retention_install() (
     "$@" install -D -m 0644 /dev/null "$entry_dir/dma-retention-install.paired"
 )
 
-with_supported_nvdriver_args() (
+insmod_with_supported_nvdriver_args() (
     module=$1
     shift
-    parameters=$(modinfo -p "$module") || exit 1
-    if ! printf '%s\n' "$parameters" | grep -q '^uvm_sysfs_compat:'; then
-        for arg do
-            shift
-            case "$arg" in
-                uvm_sysfs_compat=*) ;;
-                *) set -- "$@" "$arg" ;;
-            esac
-        done
+    parameters=$(modinfo -p "$module") || return 1
+    compat=0
+    if printf '%s\n' "$parameters" | grep -q '^uvm_sysfs_compat:'; then
+        compat=1
     fi
-    "$@"
+    for arg do
+        shift
+        case "$arg" in
+            uvm_sysfs_compat=*) [ "$compat" = 1 ] || continue ;;
+        esac
+        case "$arg" in
+            *=*[[:space:]]*) arg="${arg%%=*}=\"${arg#*=}\"" ;;
+        esac
+        set -- "$@" "$arg"
+    done
+    insmod "$module" "$@"
 )
 
 stage_dma_retention_pair() (
@@ -90,6 +104,10 @@ copy_verified_dma_retention_pair() (
 
 prepare_dma_retention() (
     mode=$1 staged=$2
+    if [ ! -f "$staged" ] || [ ! -r "$staged" ]; then
+        echo "ABORT: cannot read staged nvidia_rs_dma_retention module $staged." >&2
+        return 1
+    fi
     sysfs=/sys/module/nvidia_rs_dma_retention
     if [ -d "$sysfs" ]; then
         if running_module_matches_build nvidia_rs_dma_retention "$staged"; then
@@ -116,10 +134,23 @@ prepare_dma_retention() (
     fi
 )
 
+acquire_dma_retention_lock() {
+    lock=/run/nvdriver-dma-retention.lock
+    if [ ! -r "$lock" ]; then
+        "$@" sh -c 'umask 022; : >> "$1"' sh "$lock" || return 1
+    fi
+    exec 8< "$lock"
+    if ! flock -x -w 10 8; then
+        echo "ABORT: could not acquire the nvdriver activation lock." >&2
+        exec 8<&-
+        return 1
+    fi
+}
+
 with_dma_retention_lock() (
-    flock -x 9 || return 1
+    acquire_dma_retention_lock || return 1
     "$@"
-) 9>>/run/nvdriver-dma-retention.lock
+)
 
 load_dma_retention_pair() {
     with_dma_retention_lock activate_dma_retention_pair "$@"
