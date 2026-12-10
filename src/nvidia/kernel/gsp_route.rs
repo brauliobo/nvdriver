@@ -10,7 +10,7 @@
 //! controls marked neither NON_PRIVILEGED nor PRIVILEGED kernel-only; the parameter size; the caller owns the
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
-use crate::ga10x::{self, Ga10xGpu};
+use crate::ga10x::{self, Ga10xGpu, is_ga10x_ambiguous_staged};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
@@ -468,13 +468,12 @@ fn scratch(len: usize) -> &'static mut [u8] {
     b
 }
 
-/// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
-/// error or `NV_ERR_TIMEOUT` `0x65`), distinguishing pre-publication errors (`Err((_, false))`,
-/// such as an already-stopped transport returning `ENODEV` before push) from post-publication
-/// failures (`Err((_, true))`, including `ENODEV` if `drop_message` stops the transport in `wait`).
-#[inline]
-fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
-    matches!(r, Ok(0x65) | Err((_, true)))
+fn direct_sched_status(reply: Result<u32, (i32, bool)>) -> Option<u32> {
+    match reply {
+        Ok(ST_NOT_SUPPORTED) | Err((_, false)) => None,
+        Err((_, true)) => Some(ST_INVALID_STATE),
+        Ok(status) => Some(status),
+    }
 }
 
 #[inline]
@@ -1893,34 +1892,17 @@ pub(crate) fn pre(
             let written_us = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
             let p = scratch(8);
             fw::copy(p, &params[..8]);
-            match g.rm_control_staged(client, object, cmd, p) {
-                Ok(ST_NOT_SUPPORTED) => return None,
-                r @ Err(_) => {
-                    if is_ga10x_ambiguous_staged(r) {
-                        node.gpu_nice.invalidate_tsg_timeslice_by_obj(
-                            client,
-                            object,
-                            Some(written_us),
-                        );
-                    }
-                    return None;
-                }
-                Ok(st) => {
-                    if st == 0 {
-                        node.gpu_nice
-                            .reconcile_direct_timeslice_write(client, object, written_us);
-                        crate::rmapi_node::drain_gpu_nice_sync_node(node);
-                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
-                        node.gpu_nice.invalidate_tsg_timeslice_by_obj(
-                            client,
-                            object,
-                            Some(written_us),
-                        );
-                    }
-                    wr(top, 28, st);
-                    return Some(0);
-                }
+            let reply = g.rm_control_staged(client, object, cmd, p);
+            if is_ga10x_ambiguous_staged(reply) {
+                node.gpu_nice.invalidate_tsg_timeslice_by_obj(client, object, Some(written_us));
             }
+            let st = direct_sched_status(reply)?;
+            if st == 0 {
+                node.gpu_nice.reconcile_direct_timeslice_write(client, object, written_us);
+                crate::rmapi_node::drain_gpu_nice_sync_node(node);
+            }
+            wr(top, 28, st);
+            return Some(0);
         }
         0xa06c_0107 | 0xa06f_0109 if params.len() >= 4 => {
             let req_level = rd(params, 0);
@@ -1944,28 +1926,19 @@ pub(crate) fn pre(
             let p = scratch(4);
             wr(p, 0, eff_level);
             let eff_lvl = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(eff_level);
-            match g.rm_control_staged(client, object, cmd, p) {
-                Ok(ST_NOT_SUPPORTED) => return None,
-                r @ Err(_) => {
-                    if is_ga10x_ambiguous_staged(r) {
-                        node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
-                    }
-                    return None;
-                }
-                Ok(st) => {
-                    if st == 0 {
-                        if let Some(lvl) = eff_lvl {
-                            node.gpu_nice
-                                .reconcile_direct_interleave_write(client, object, lvl);
-                        }
-                        crate::rmapi_node::drain_gpu_nice_sync_node(node);
-                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
-                        node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
-                    }
-                    wr(top, 28, st);
-                    return Some(0);
-                }
+            let reply = g.rm_control_staged(client, object, cmd, p);
+            if is_ga10x_ambiguous_staged(reply) {
+                node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
             }
+            let st = direct_sched_status(reply)?;
+            if st == 0 {
+                if let Some(lvl) = eff_lvl {
+                    node.gpu_nice.reconcile_direct_interleave_write(client, object, lvl);
+                }
+                crate::rmapi_node::drain_gpu_nice_sync_node(node);
+            }
+            wr(top, 28, st);
+            return Some(0);
         }
         0x2080_1210 if params.len() >= 32 => {
             let flags = rd(params, 0);
@@ -1974,53 +1947,22 @@ pub(crate) fn pre(
             let cilp_mode = rd(params, 12);
             let p = scratch(32);
             fw::copy(p, &params[..32]);
-            let r = g.rm_control_staged(client, object, cmd, p);
-            match r {
-                Ok(ST_NOT_SUPPORTED) => return None,
-                Err(_) => {
-                    if is_ga10x_ambiguous_staged(r) {
-                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
-                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        let compute_res =
-                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        node.gpu_nice.record_channel_preempt_result(
-                            client,
-                            h_channel,
-                            gfx_res,
-                            compute_res,
-                        );
-                    }
-                    return None;
-                }
-                Ok(st) => {
-                    if st == 0 {
-                        fw::copy(&mut params[..32], p);
-                        let (obs_gfx, obs_compute) =
-                            nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(
-                                flags, gfxp_mode, cilp_mode,
-                            );
-                        node.gpu_nice.observe_channel_preempt_ioctl(
-                            client,
-                            h_channel,
-                            obs_gfx,
-                            obs_compute,
-                        );
-                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
-                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
-                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        let compute_res =
-                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        node.gpu_nice.record_channel_preempt_result(
-                            client,
-                            h_channel,
-                            gfx_res,
-                            compute_res,
-                        );
-                    }
-                    wr(top, 28, st);
-                    return Some(0);
-                }
+            let reply = g.rm_control_staged(client, object, cmd, p);
+            if is_ga10x_ambiguous_staged(reply) {
+                use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+                let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
+                let compute_res = ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
+                node.gpu_nice.record_channel_preempt_result(client, h_channel, gfx_res, compute_res);
             }
+            let st = direct_sched_status(reply)?;
+            if st == 0 {
+                fw::copy(&mut params[..32], p);
+                let (obs_gfx, obs_compute) =
+                    nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(flags, gfxp_mode, cilp_mode);
+                node.gpu_nice.observe_channel_preempt_ioctl(client, h_channel, obs_gfx, obs_compute);
+            }
+            wr(top, 28, st);
+            return Some(0);
         }
         _ => {}
     }
@@ -8162,6 +8104,15 @@ mod tests {
             Ok(ST_NOT_SUPPORTED)
         );
         assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
+
+    #[test]
+    fn published_scheduling_errors_are_terminal() {
+        assert_eq!(direct_sched_status(Err((ENODEV, true))), Some(ST_INVALID_STATE));
+        assert_eq!(direct_sched_status(Err((ENODEV, false))), None);
+        assert_eq!(direct_sched_status(Ok(ST_NOT_SUPPORTED)), None);
+        assert_eq!(direct_sched_status(Ok(ST_TIMEOUT)), Some(ST_TIMEOUT));
+        assert_eq!(direct_sched_status(Ok(0)), Some(0));
     }
 
     #[test]

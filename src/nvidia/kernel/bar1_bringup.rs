@@ -650,7 +650,7 @@ pub(crate) fn run(
     match io.registers.read32(bar1_setup::BAR1_BLOCK) {
         Ok(block) => {
             note(NOTE_BLOCK_AFTER, block);
-            if block & 0x8000_0000 != 0 && result == RESULT_PASS {
+            if block & bar1_setup::BAR1_BLOCK_ENABLE != 0 && result == RESULT_PASS {
                 result = RESULT_TEARDOWN;
             }
         }
@@ -1097,6 +1097,9 @@ fn release_runtime_space(
     }
     if space.is_bound() {
         bar1_setup::unbind(io)?;
+        if io.read32(bar1_setup::BAR1_BLOCK)? & bar1_setup::BAR1_BLOCK_ENABLE != 0 {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
         space.unbound();
     }
     Ok(())
@@ -1447,6 +1450,7 @@ mod runtime_hold_tests {
             pages: &'a mut [u64; BAR2_SLOTS as usize],
             placed: u32,
             bound: bool,
+            unbind_stalled: bool,
             invalidate_stalled: bool,
         }
 
@@ -1460,8 +1464,10 @@ mod runtime_hold_tests {
                 }
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                if offset == bar1_setup::BAR1_BLOCK {
-                    self.bound = value & 0x8000_0000 != 0;
+                if offset == bar1_setup::BAR1_BLOCK
+                    && (value & bar1_setup::BAR1_BLOCK_ENABLE != 0 || !self.unbind_stalled)
+                {
+                    self.bound = value & bar1_setup::BAR1_BLOCK_ENABLE != 0;
                 }
                 Ok(())
             }
@@ -1517,12 +1523,24 @@ mod runtime_hold_tests {
             pages: &mut state.pages,
             placed: 0,
             bound: false,
+            unbind_stalled: true,
             invalidate_stalled: false,
         };
         state.space.instance_block_zero(&mut io, &plan).unwrap();
         assert_eq!(state.space.init_checked(&mut io, &plan), Ok(bar2_setup::TIMEOUT));
         assert!(state.space.root().is_some());
         assert!(state.space.is_bound());
+
+        assert_eq!(
+            state.space.map(&mut io, &plan, Mapping {
+                address: 0,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            }),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
 
         // With stalled invalidate queue, checked teardown fails and keeps root + binding.
         io.invalidate_stalled = true;
@@ -1533,8 +1551,16 @@ mod runtime_hold_tests {
         assert!(state.space.root().is_some());
         assert!(state.space.is_bound());
 
-        // Once invalidate clears, checked teardown releases the root and unbinds BAR1.
         io.invalidate_stalled = false;
+        let result = release_runtime_space(&mut state.space, &mut state.mapped_va, &plan, &mut io);
+        assert!(matches!(
+            compose_runtime_hold_result(Ok(()), result.map_err(|_| -5), Ok(()), |_| {}, |_| {}),
+            Err(RuntimeHoldError::Retirement { .. })
+        ));
+        assert!(state.space.root().is_none());
+        assert!(state.space.is_bound());
+
+        io.unbind_stalled = false;
         assert_eq!(
             release_runtime_space(&mut state.space, &mut state.mapped_va, &plan, &mut io),
             Ok(())

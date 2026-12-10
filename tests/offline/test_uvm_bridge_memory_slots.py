@@ -6,16 +6,19 @@ import tempfile
 import unittest
 
 
-BRIDGE = Path(__file__).resolve().parents[2] / "kernel-open/uvm_bridge/uvm_bridge.c"
+ROOT = Path(__file__).resolve().parents[2]
+BRIDGE = ROOT / "kernel-open/uvm_bridge/uvm_bridge.c"
 
 
 class BridgeMemorySlotsTest(unittest.TestCase):
     def run_bridge_fixture(self, items, fixture, main):
         source = BRIDGE.read_text()
         bridge = "\n".join(re.search(item, source, re.S).group() for item in items)
-        with tempfile.TemporaryDirectory() as tmp:
+        out = ROOT / "target/pci-bridge"
+        out.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out) as work:
             src = Path(tmp) / "bridge-slots.c"
-            binary = src.with_suffix("")
+            binary = Path(work) / "bridge-slots"
             src.write_text(fixture + bridge + main)
             subprocess.run(
                 [os.environ.get("CC", "cc"), "-Wall", "-Wextra", "-Werror", src, "-o", binary],

@@ -701,6 +701,18 @@ impl Ga10xGpu {
             .map(|(st, _)| st)
     }
 
+    #[inline(never)]
+    pub(crate) fn rm_page_directory_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::PageDirectory)
+            .map(|(status, _)| status)
+    }
+
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
     /// an error the caller keeps its own answer).
     #[inline(never)]
@@ -2580,6 +2592,17 @@ pub(crate) fn status_to_errno(st: u32) -> i32 {
 enum ControlHeader {
     Optional,
     Required,
+    PageDirectory,
+}
+
+/// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
+/// error or `NV_ERR_TIMEOUT` `0x65`), distinguishing pre-publication errors (`Err((_, false))`,
+/// such as an already-stopped transport returning `ENODEV` before push) from post-publication
+/// failures (`Err((_, true))`, including `ENODEV` if `drop_message` stops the transport in `wait`).
+#[inline]
+pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
+    const TIMEOUT: u32 = nv_rs_core::rmapi::status::TIMEOUT.0;
+    matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
 fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
@@ -2599,9 +2622,12 @@ fn rm_control_reply(
         Some(status) => status,
         None => return match header {
             ControlHeader::Optional => Ok((0x40, false)),
-            ControlHeader::Required => Err((EIO, true)),
+            ControlHeader::Required | ControlHeader::PageDirectory => Err((EIO, true)),
         },
     };
+    if matches!(header, ControlHeader::PageDirectory) && is_ga10x_ambiguous_staged(Ok(status)) {
+        return Err((ga10x_gsp::ETIMEDOUT, true));
+    }
     let len = params.len();
     let copied_back = status == 0 && len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
     if copied_back {
@@ -2652,7 +2678,7 @@ mod tests {
             fw::wr32(&mut reply, 16, len as u32).unwrap();
             let mut params = [0xa5; 0x20];
             let mut control = |status, bytes| {
-                rm_control_reply(status, &reply[..bytes], &mut params[..len], ControlHeader::Required)
+                rm_control_reply(status, &reply[..bytes], &mut params[..len], ControlHeader::PageDirectory)
                     .map(|(st, _)| st)
             };
             for bytes in 0..RM_CONTROL_HEADER_BYTES {
@@ -2663,6 +2689,25 @@ mod tests {
             assert_eq!(control(0, RM_CONTROL_HEADER_BYTES), Ok(0x40));
             assert_eq!(control(0x40, 0), Ok(0x40));
             assert_eq!(params, [0xa5; 0x20]);
+        }
+    }
+
+    #[test]
+    fn page_directory_timeout_is_unconfirmed_in_transport_or_rm_status() {
+        use crate::rmapi_node::PageDirectoryUpdate;
+
+        let mut reply = [0; RM_CONTROL_HEADER_BYTES];
+        let mut params = [];
+        let timeout = nv_rs_core::rmapi::status::TIMEOUT.0;
+        fw::wr32(&mut reply, 12, timeout).unwrap();
+        for (transport_status, reply) in [(timeout, &[][..]), (0, &reply[..])] {
+            let staged = rm_control_reply(transport_status, reply, &mut params, ControlHeader::PageDirectory)
+                .map(|(st, _)| st);
+            assert_eq!(PageDirectoryUpdate::from_gsp(staged), PageDirectoryUpdate::Unconfirmed);
+            assert_eq!(
+                rm_control_reply(transport_status, reply, &mut params, ControlHeader::Optional),
+                Ok((timeout, false))
+            );
         }
     }
 

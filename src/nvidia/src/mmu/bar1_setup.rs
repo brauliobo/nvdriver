@@ -91,6 +91,7 @@ const SLOT: u64 = 0x20_0000;
 const DIRECTORY: u64 = 1 << 29;
 /// NV_PBUS_BAR1_BLOCK and the bind status.
 pub const BAR1_BLOCK: u32 = 0x1704;
+pub const BAR1_BLOCK_ENABLE: u32 = 1 << 31;
 pub const BIND_STATUS: u32 = 0x1710;
 const FLUSH: u32 = 0x7_0000;
 /// Line the bind loop passes to its timeout check.
@@ -175,7 +176,7 @@ pub const fn mailbox_reserved(bif_331: bool, bif_332: bool, bif_350: u32) -> boo
 
 /// The value _nv039290rm writes for an instance block in the framebuffer.
 pub const fn bind_word(instance_block: u64) -> u32 {
-    ((instance_block >> 12) as u32 & 0x0fff_ffff) | 0x8000_0000
+    ((instance_block >> 12) as u32 & 0x0fff_ffff) | BAR1_BLOCK_ENABLE
 }
 
 /// What the bring-up takes from other objects.
@@ -362,20 +363,22 @@ const NO_RANGE: Range = Range {
 pub struct Space {
     inputs: Inputs,
     /// The instance block's BAR2 mapping.
-    block_mapped: bool,
+    block_placed: bool,
+    block_mapping: Confirmation,
+    block_zero: Confirmation,
     block: u32,
     /// Root and the two directories below it, as far as they exist.
     upper_count: u8,
     top_level_released: bool,
     upper: [Level; 3],
     failed_init_level: Level,
-    failed_init_level_pending: bool,
+    failed_init_level_state: FailedInitLevel,
     directories: [Directory; DIRECTORIES],
     tables: [Tables; TABLES],
     pieces: Pieces,
     ranges: [Range; MAPPINGS],
     created: bool,
-    init_confirmation: Option<Invalidate>,
+    init_confirmation: Confirmation,
     bound: bool,
     failed: bool,
     checked_teardown: bool,
@@ -388,7 +391,36 @@ enum Invalidate {
     Checked,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Confirmation {
+    Unconfirmed = 0,
+    Stock,
+    Checked,
+}
+
+impl Confirmation {
+    fn satisfies(self, policy: Invalidate) -> bool {
+        self == Self::Checked || (self == Self::Stock && policy == Invalidate::Stock)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum FailedInitLevel {
+    None = 0,
+    Placed,
+    Dropped,
+}
+
 impl Invalidate {
+    fn confirmation(self) -> Confirmation {
+        match self {
+            Self::Stock => Confirmation::Stock,
+            Self::Checked => Confirmation::Checked,
+        }
+    }
+
     /// The original ignores flush and invalidate wait failures on these paths [E].
     fn complete(self, outcome: Result<(), bar2_setup::Error>) -> Result<(), NvStatus> {
         match outcome {
@@ -531,13 +563,15 @@ impl Space {
     pub const fn new(inputs: Inputs) -> Self {
         Self {
             inputs,
-            block_mapped: false,
+            block_placed: false,
+            block_mapping: Confirmation::Unconfirmed,
+            block_zero: Confirmation::Unconfirmed,
             block: 0,
             upper_count: 0,
             top_level_released: false,
             upper: [NO_LEVEL; 3],
             failed_init_level: NO_LEVEL,
-            failed_init_level_pending: false,
+            failed_init_level_state: FailedInitLevel::None,
             directories: [NO_DIRECTORY; DIRECTORIES],
             tables: [NO_TABLES; TABLES],
             pieces: Pieces {
@@ -550,7 +584,7 @@ impl Space {
             },
             ranges: [NO_RANGE; MAPPINGS],
             created: false,
-            init_confirmation: None,
+            init_confirmation: Confirmation::Unconfirmed,
             bound: false,
             failed: false,
             checked_teardown: false,
@@ -562,10 +596,10 @@ impl Space {
     /// the inputs of the bring-up. Refused once anything exists.
     pub fn set_inputs(&mut self, inputs: Inputs) -> Result<(), NvStatus> {
         if self.created
-            || self.block_mapped
+            || self.block_placed
             || self.upper_count != 0
             || self.failed
-            || self.failed_init_level_pending
+            || self.failed_init_level_state != FailedInitLevel::None
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -631,14 +665,15 @@ impl Space {
         plan: &Plan,
         policy: Invalidate,
     ) -> Result<u32, NvStatus> {
-        if self.block_mapped {
-            return Ok(self.block);
+        if !self.block_placed {
+            self.block = io.bar2_place(self.inputs.instance_block, PAGE as u32)?;
+            self.block_placed = true;
         }
-        let offset = io.bar2_place(self.inputs.instance_block, PAGE as u32)?;
-        bar2_map(io, plan, offset, self.inputs.instance_block, policy)?;
-        self.block = offset;
-        self.block_mapped = true;
-        Ok(offset)
+        if !self.block_mapping.satisfies(policy) {
+            bar2_map(io, plan, self.block, self.inputs.instance_block, policy)?;
+            self.block_mapping = policy.confirmation();
+        }
+        Ok(self.block)
     }
 
     /// _nv044030rm at the end of KernelBus InitLocked: the zero fill of the
@@ -662,12 +697,13 @@ impl Space {
         policy: Invalidate,
     ) -> Result<(), NvStatus> {
         self.check_inputs()?;
-        if self.block_mapped || self.created {
+        if self.block_zero.satisfies(policy) || self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let offset = self.block_offset(io, plan, policy)?;
-        io.bar2_fill(offset, 0, PAGE as u32)?;
-        unmap_kept(io, plan)
+        Self::fill_run(io, plan, offset, PAGE as u32)?;
+        self.block_zero = policy.confirmation();
+        Ok(())
     }
 
     /// A zeroed page level, mapped and left mapped.
@@ -698,7 +734,7 @@ impl Space {
         if let Err(err) = outcome {
             if policy == Invalidate::Checked && publication_attempted {
                 self.failed_init_level = level;
-                self.failed_init_level_pending = true;
+                self.failed_init_level_state = FailedInitLevel::Placed;
             } else {
                 let _ = io.release_level(address);
                 let _ = io.bar2_drop(bar2, PAGE as u32);
@@ -712,11 +748,13 @@ impl Space {
         &mut self,
         io: &mut I,
     ) -> Result<(), NvStatus> {
-        if self.failed_init_level_pending {
-            let level = self.failed_init_level;
-            io.bar2_drop(level.bar2, PAGE as u32)?;
-            io.release_level(level.address)?;
-            self.failed_init_level_pending = false;
+        if self.failed_init_level_state == FailedInitLevel::Placed {
+            io.bar2_drop(self.failed_init_level.bar2, PAGE as u32)?;
+            self.failed_init_level_state = FailedInitLevel::Dropped;
+        }
+        if self.failed_init_level_state == FailedInitLevel::Dropped {
+            io.release_level(self.failed_init_level.address)?;
+            self.failed_init_level_state = FailedInitLevel::None;
         }
         Ok(())
     }
@@ -918,26 +956,27 @@ impl Space {
         if self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if self.bound
-            && !self.destroying
-            && self.init_confirmation.is_some_and(|confirmed| {
-                policy == Invalidate::Stock || confirmed == Invalidate::Checked
-            })
-        {
+        if self.bound && !self.destroying && self.init_confirmation.satisfies(policy) {
             return Ok(NvStatus::OK);
         }
         if self.created {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if self.failed_init_level_pending {
+        if self.failed_init_level_state != FailedInitLevel::None {
             if policy == Invalidate::Stock {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            let at = plan
-                .entry_offset(u64::from(self.failed_init_level.bar2))
-                .map_err(status)?;
-            publish_bar2_entry(io, plan, at, bar2_setup::SPARSE_PTE, policy)?;
+            if self.failed_init_level_state == FailedInitLevel::Placed {
+                let at = plan
+                    .entry_offset(u64::from(self.failed_init_level.bar2))
+                    .map_err(status)?;
+                publish_bar2_entry(io, plan, at, bar2_setup::SPARSE_PTE, policy)?;
+            }
             self.release_failed_init_level_after_bar2_retirement(io)?;
+        }
+        if policy == Invalidate::Checked && self.block_placed && !self.block_zero.satisfies(policy)
+        {
+            self.instance_block_zero_with(io, plan, policy)?;
         }
         let root = match self.init_levels(io, plan, policy) {
             Ok(Ok(root)) => root,
@@ -990,7 +1029,7 @@ impl Space {
             last = io.bind_timeout_check();
         }
         self.checked_teardown = false;
-        self.init_confirmation = Some(policy);
+        self.init_confirmation = policy.confirmation();
         Ok(NvStatus::OK)
     }
 
@@ -1199,6 +1238,15 @@ impl Space {
         if self.directories.iter().any(|d| d.present && !d.reusable) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        let first_slot = va / SLOT;
+        let last_slot = (va + bytes - 1) / SLOT;
+        if self.ranges.iter().any(|range| {
+            range.checked_unmap_pending
+                && range.va / SLOT <= last_slot
+                && (range.va + range.bytes - 1) / SLOT >= first_slot
+        }) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let mut new_directories = 0;
         let mut new_tables = 0;
         let mut new_pieces = 0;
@@ -1215,9 +1263,6 @@ impl Space {
                     Slot::Huge => return Err(NvStatus::INVALID_ARGUMENT),
                     Slot::Tables(number) => {
                         let tables = self.tables_at(number)?;
-                        if tables.small_detached_by.is_some() {
-                            return Err(NvStatus::INVALID_ARGUMENT);
-                        }
                         let (first, count) = span.groups(slot);
                         if (tables.big_mapped | tables.small_mapped) & groups(first, count) != 0 {
                             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1698,7 +1743,7 @@ impl Space {
         mapping: Mapping,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         self.usable()?;
-        if self.init_confirmation.is_none() || !self.bound || self.destroying {
+        if self.init_confirmation == Confirmation::Unconfirmed || !self.bound || self.destroying {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let page = mapping.page.bytes();
@@ -2122,7 +2167,7 @@ impl Space {
         }
         self.checked_teardown = false;
         self.destroying = false;
-        self.init_confirmation = None;
+        self.init_confirmation = Confirmation::Unconfirmed;
         self.created = false;
         Ok(())
     }

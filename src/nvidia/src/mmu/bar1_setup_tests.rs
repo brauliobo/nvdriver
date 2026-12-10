@@ -587,6 +587,7 @@ struct Recorder {
     bar2: Vec<String>,
     levels: Vec<u64>,
     released: Vec<u64>,
+    fail_release_level: bool,
     bar2_drops: Vec<(u32, u32)>,
     next_bar2: u32,
     mmu_control: u32,
@@ -598,6 +599,7 @@ struct Recorder {
     fail_bar2_drop: bool,
     bar2_copy_calls: usize,
     fail_bar2_copy_at: Option<usize>,
+    fail_flush_after_copy: Option<usize>,
     bar2_fill_calls: usize,
     fail_bar2_fill_at: Option<usize>,
     bar2_drop_calls: usize,
@@ -613,6 +615,7 @@ impl Recorder {
             bar2: Vec::new(),
             levels: Vec::new(),
             released: Vec::new(),
+            fail_release_level: false,
             bar2_drops: Vec::new(),
             next_bar2: 0,
             mmu_control: 0x20_8001,
@@ -624,6 +627,7 @@ impl Recorder {
             fail_bar2_drop: false,
             bar2_copy_calls: 0,
             fail_bar2_copy_at: None,
+            fail_flush_after_copy: None,
             bar2_fill_calls: 0,
             fail_bar2_fill_at: None,
             bar2_drop_calls: 0,
@@ -661,6 +665,9 @@ impl bar2_setup::Io for Recorder {
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.bar2.push(format!("R {offset:x}"));
+        if self.fail_flush_after_copy == Some(self.bar2_copy_calls) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(0)
     }
     fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -714,6 +721,9 @@ impl Io for Recorder {
         Ok(Ok(level.address))
     }
     fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+        if self.fail_release_level {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         self.released.push(address);
         self.heap
             .release(placement::Allocation {
@@ -1700,6 +1710,47 @@ fn small_map_rejects_pending_detached_table_across_slots_without_partial_ptes() 
 }
 
 #[test]
+fn small_map_rejects_pending_unmap_after_parent_posted_write_failure() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big = Mapping {
+        address: 0,
+        bytes: GROUP,
+        page: PageSize::Big,
+        downward: false,
+        read_only: false,
+    };
+    let small = Mapping {
+        page: PageSize::Small,
+        bytes: PAGE,
+        ..big
+    };
+    space.map(&mut io, &plan, big).unwrap().unwrap();
+    let va = space.map(&mut io, &plan, small).unwrap().unwrap();
+
+    io.fail_flush_after_copy = Some(io.bar2_copy_calls + 2);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space
+        .tables
+        .iter()
+        .all(|table| table.small_detached_by.is_none()));
+    io.fail_flush_after_copy = None;
+    let writes = io.bar2_copy_calls;
+    assert_eq!(
+        space.map(&mut io, &plan, small),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.bar2_copy_calls, writes);
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert_eq!(space.map(&mut io, &plan, small), Ok(Ok(va)));
+}
+
+#[test]
 fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() {
     let plan = v100_plan();
     let (_, heap) = heap_at_post_load();
@@ -2037,16 +2088,18 @@ fn checked_instance_block_zero_waits_for_bar2_translation() {
         let mut io = Recorder::new(heap);
         let mut space = Space::new(inputs);
         io.mmu_control = mmu_control;
+        let original_offset = io.next_bar2;
         assert_eq!(
             space.instance_block_zero_checked(&mut io, &plan),
             Err(bar2_setup::TIMEOUT)
         );
         assert_eq!(io.bar2_fill_calls, 0);
-        assert!(!space.block_mapped);
 
         io.mmu_control = 0x20_8001;
         space.instance_block_zero_checked(&mut io, &plan).unwrap();
         assert_eq!(io.bar2_fill_calls, 1);
+        assert_eq!(space.block, original_offset);
+        assert_eq!(io.next_bar2, original_offset + PAGE as u32);
 
         let mut stock_io = Recorder::new(heap);
         stock_io.mmu_control = mmu_control;
@@ -2055,6 +2108,26 @@ fn checked_instance_block_zero_waits_for_bar2_translation() {
             .instance_block_zero(&mut stock_io, &plan)
             .unwrap();
         assert_eq!(stock_io.bar2_fill_calls, 1);
+        let original_offset = stock_space.block;
+        stock_io.mmu_control = 0x20_8001;
+        let start = stock_io.bar2.len();
+        assert_eq!(
+            stock_space.init_checked(&mut stock_io, &plan),
+            Ok(NvStatus::OK)
+        );
+        let writes = &stock_io.bar2[start..];
+        let fill = writes
+            .iter()
+            .position(|write| *write == format!("Z {original_offset:x} {PAGE:x}"))
+            .unwrap();
+        let fields = writes
+            .iter()
+            .position(|write| {
+                write.starts_with(&format!("W {:x} ", original_offset + VA_LIMIT_WORD))
+            })
+            .unwrap();
+        assert!(fill < fields);
+        assert_eq!(stock_space.block, original_offset);
     }
 }
 
@@ -2102,6 +2175,21 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
         assert!(io.bar2_drops.is_empty());
 
         io.mmu_control = 0x20_8001;
+        io.fail_release_level = true;
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(io.bar2_drops, [(failed_slot, PAGE as u32)]);
+        let writes = io.bar2_copy_calls;
+        io.fail_bar2_drop_offset = Some(failed_slot);
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(io.bar2_copy_calls, writes);
+        assert_eq!(io.bar2_drops.len(), 1);
+        io.fail_release_level = false;
         assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
         assert_eq!(io.released, [io.levels[0]]);
         assert_eq!(io.bar2_drops, [(failed_slot, PAGE as u32)]);
@@ -2115,7 +2203,7 @@ fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
     assert!(space.init_checked(&mut io, &plan).is_err());
     assert_eq!(io.levels.len(), 1);
     assert_eq!(io.released, io.levels);
-    assert!(!space.failed_init_level_pending);
+    assert_eq!(space.failed_init_level_state, FailedInitLevel::None);
     assert_eq!(io.bar2_copy_calls, 0);
 
     let mut io = Recorder::new(heap);

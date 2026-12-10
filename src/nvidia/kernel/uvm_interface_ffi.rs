@@ -150,6 +150,8 @@ static HAS_PENDING_BACKINGS: AtomicBool = AtomicBool::new(false);
 #[cfg(not(nv_rs_edu_guest))]
 static mut ROOT_BACKINGS: KernelVec<PageDirectoryBacking> = KernelVec::new();
 #[cfg(not(nv_rs_edu_guest))]
+static mut GSP_ROOT_RECOVERY_CURSOR: u64 = 0;
+#[cfg(not(nv_rs_edu_guest))]
 struct PageDirectoryBacking {
     va_space: u64,
     rm_space_id: u64,
@@ -527,26 +529,46 @@ fn reclaim_backings(iface: &mut UvmInterfaceRegistry, worker: bool) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, retry_native: bool) {
-    if retry_native {
+fn retry_gsp_root_recovery_batch() {
+    const ATTEMPTS_PER_PASS: usize = 2;
+
+    let mut retry_needed = false;
+    {
+        let _node_guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
+        let cursor = unsafe { &mut *ptr::addr_of_mut!(GSP_ROOT_RECOVERY_CURSOR) };
+        let start = *cursor;
+        let order = |space_id| (space_id <= start, space_id);
+        let mut last = None;
+        for _ in 0..ATTEMPTS_PER_PASS {
+            let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
+            let next = backings.iter()
+                .filter(|backing| backing.gsp_recovery.is_some())
+                .map(|backing| backing.rm_space_id)
+                .filter(|&id| last.is_none_or(|previous| order(id) > order(previous)))
+                .min_by_key(|&id| order(id));
+            let Some(space_id) = next else { break };
+            *cursor = space_id;
+            last = Some(space_id);
+            retry_needed |= PageDirectoryBacking::try_gsp_recovery(space_id).is_err();
+        }
+        let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
+        retry_needed |= backings.iter().any(|backing| backing.gsp_recovery.is_some());
+    }
+    schedule_retirement_retry(retry_needed);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: bool) {
+    if worker {
         let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
             engines.retry_abandoned_uvm_page_directories()
         });
         schedule_retirement_retry(needs_retry);
     }
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
-        {
-            let _node_guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
-            let count = unsafe { (&*ptr::addr_of!(ROOT_BACKINGS)).len() };
-            for index in 0..count {
-                let space_id = unsafe {
-                    let backing = &(&*ptr::addr_of!(ROOT_BACKINGS)).as_slice()[index];
-                    backing.gsp_recovery.map(|_| backing.rm_space_id)
-                };
-                if let Some(space_id) = space_id {
-                    let _ = PageDirectoryBacking::retry_gsp_recovery(space_id);
-                }
-            }
+        if worker {
+            retry_gsp_root_recovery_batch();
         }
         crate::rmapi_node::with_uvm_backing(|engines, node| {
             let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
@@ -4298,6 +4320,37 @@ mod gsp_root_recovery_tests {
         }
         assert_eq!(retry_backing_recovery(|| recovery.retry(|_| Ok(()), || Ok(())), schedule), Ok(()));
         assert_eq!(retries.get(), 2);
+    }
+
+    #[test]
+    fn worker_gsp_root_recovery_resumes_and_wraps_after_two_attempts() {
+        let _guard = unsafe { LockGuard::acquire() };
+        let base = u64::MAX - 5;
+        let root = UvmPageDirectoryRoot { phys: 0x1000, vidmem: true };
+        let was_pending = HAS_PENDING_BACKINGS.load(Ordering::Relaxed);
+        for offset in [4, 1, 5, 2, 3] {
+            let id = base + offset;
+            PageDirectoryBacking::pin(id, id, u32::MAX, root).unwrap();
+            PageDirectoryBacking::defer_gsp_recovery(id, root, GspRootRecovery::Invalidate);
+        }
+        let previous = unsafe { ptr::replace(ptr::addr_of_mut!(GSP_ROOT_RECOVERY_CURSOR), base + 3) };
+        for (cursor, remaining) in [(5, &[1, 2, 3][..]), (2, &[3][..]), (3, &[][..])] {
+            retry_gsp_root_recovery_batch();
+            assert_eq!(unsafe { *ptr::addr_of!(GSP_ROOT_RECOVERY_CURSOR) }, base + cursor);
+            let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
+            for b in backings.iter().filter(|b| b.rm_space_id > base) {
+                assert_eq!(b.gsp_recovery.is_some(), remaining.contains(&(b.rm_space_id - base)));
+            }
+        }
+        unsafe {
+            *ptr::addr_of_mut!(GSP_ROOT_RECOVERY_CURSOR) = previous;
+            let backings = &mut *ptr::addr_of_mut!(ROOT_BACKINGS);
+            backings.retain_unordered(|b| b.rm_space_id <= base);
+            if backings.is_empty() {
+                backings.clear_and_free();
+            }
+        }
+        HAS_PENDING_BACKINGS.store(was_pending, Ordering::Relaxed);
     }
 
     #[test]

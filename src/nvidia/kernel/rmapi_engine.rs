@@ -1643,7 +1643,11 @@ impl LiveEngine {
         if self.arch_mode.is_maxwell() && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16) {
             return st;
         }
-        let prior_pte = |r: &FailedPteRestore| r.pdb == pde3 && (va_base..va_end).contains(&r.va);
+        let maxwell = self.arch_mode.is_maxwell();
+        let prior_pte = |r: &FailedPteRestore| {
+            let same_table = if maxwell { r.pdb == pde3 } else { r.pde0 == pde0 };
+            same_table && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
+        };
         let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
         let Some(capacity) = other_ptes.checked_add(pages as usize) else {
             return status::NO_MEMORY;
@@ -15692,6 +15696,49 @@ mod tests {
         );
         assert!(eng2.pt_quiescence_unconfirmed());
         eng2.clear_and_free();
+    }
+
+    #[test]
+    fn sysmem_unmap_retry_retires_failed_clear_after_root_change() {
+        use nv_rs_core::uvm::interface_dispatch::UvmSysmemBacking;
+
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let (old, pde0) = eng.uvm_create_vas().unwrap();
+        let new = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let va = 0x1_0000_0000;
+        let backing = UvmSysmemBacking { cpu_ptr: 0, gpu_id: 0, pde3: old, pde0, lifetime: 0 };
+        assert_eq!(eng.uvm_map_range(old, pde0, va, 0x20_0000, 0x2000, false), Some(Ok(())));
+
+        let table = eng.unmap_leaf_checked(old, pde0, va).unwrap().0;
+        mock.with(|m| m.fail_write_phys = Some(table));
+        assert!(!eng.uvm_unmap_sysmem(backing, va, 0x2000, old));
+        assert_eq!(eng.failed_pte_restores.len(), 2);
+        let unrelated = FailedPteRestore {
+            pdb: old,
+            pde0,
+            va: va + 0x2000,
+            pte_addr: table + 16,
+            state: PteRecoveryState::UnmapClear,
+        };
+        assert!(eng.failed_pte_restores.push(unrelated).is_some());
+
+        mock.with(|m| m.fail_write_phys = None);
+        assert_eq!(
+            eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[]),
+            status::OK
+        );
+        assert!(eng.failed_pte_restores.iter().all(|record| record.pdb == new));
+
+        assert!(eng.uvm_unmap_sysmem(backing, va, 0x2000, new));
+        assert_eq!(mock.with(|m| (m.read64(table), m.read64(table + 8))), (0, 0));
+        assert_eq!(eng.failed_pte_restores.as_slice(), &[FailedPteRestore { pdb: new, ..unrelated }]);
     }
 
     #[test]
