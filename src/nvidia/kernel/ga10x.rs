@@ -2420,6 +2420,7 @@ impl Ga10xGpu {
     fn teardown_with_events(&mut self, events_closed: Option<bool>, mut allow_dma: bool) -> (bool, u32) {
         allow_dma &= self.teardown_dma_live();
         let events_closed = events_closed.unwrap_or_else(|| crate::ga10x_events::stop(self, allow_dma));
+        allow_dma &= self.teardown_dma_live();
         if allow_dma {
             crate::ga10x_objects::release_all(self);
         }

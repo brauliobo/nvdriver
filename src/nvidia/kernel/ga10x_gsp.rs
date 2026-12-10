@@ -1026,14 +1026,15 @@ impl Ga10xGsp {
     }
 
     fn hs_poll_aborted(&self) -> bool {
-        if self.boot_generation != 0 && !self.tearing_down {
+        if !self.tearing_down {
             self.boot_cancelled.get()
                 || self.is_boot_cancelled()
                 || self.is_boot_teardown_skipped()
                 || (!self.pci.is_null() && pci_is_removed(self.pci))
         } else {
             (!self.pci.is_null() && pci_is_removed(self.pci))
-                || (self.tearing_down && (self.is_boot_teardown_skipped() || self.aer_recovering()))
+                || self.is_boot_teardown_skipped()
+                || self.aer_recovering()
                 || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
         }
     }
@@ -1340,15 +1341,21 @@ impl Ga10xGsp {
         self.wait_falcon_halt(b, which)
     }
 
+    fn falcon_halted(&self, base: u32) -> Result<bool, i32> {
+        let cpuctl = pci_read32(self.pci, base + 0x100)?;
+        if nv_rs_core::gpu::gr_golden::is_pri_error(cpuctl) {
+            return Err(EIO);
+        }
+        Ok(cpuctl & 0x10 != 0)
+    }
+
     fn poll_falcon_halt(&self, base: u32) -> Result<(), i32> {
         let mut halted = Ok(false);
         poll_sleep(2_000_000, || {
             halted = if self.hs_poll_aborted() {
                 Err(EIO)
             } else {
-                pci_read32(self.pci, base + 0x100).and_then(|v| {
-                    if v == u32::MAX { Err(EIO) } else { Ok(v & 0x10 != 0) }
-                })
+                self.falcon_halted(base)
             };
             !matches!(halted, Ok(false))
         });
@@ -5369,10 +5376,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         })
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
-        self.poll_hs(|g| match pci_read32(g.pci, GSP + 0x100) {
-            Ok(v) if v != u32::MAX => Some(v & 0x10 != 0),
-            _ => None,
-        })
+        self.poll_hs(|g| g.falcon_halted(GSP).ok())
     }
     fn core_resume(&mut self) -> Result<(), u32> {
         let was_cancelled = self.gsp.boot_cancelled.get();
@@ -5466,7 +5470,7 @@ impl Ga10xGsp {
         );
         regs.gmc_check_aer = matches!(submission, GmcSubmission::Suspend);
         regs.boot_aer_aborted = boot.map(|boot| boot.aer_aborted);
-        regs.gmc_tx_deadline = deadline;
+        regs.gmc_tx_deadline = Some(end);
         let r = msgq_gmc::stage_command(
             &mut self.mq,
             &mut regs,
@@ -7053,13 +7057,85 @@ mod tests {
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
         Ga10xGsp::new_into(gsp, pci, 0);
-        for (cpuctl, expected) in [(u32::MAX, Err(EIO)), (0x10, Ok((0, 0)))] {
+        for (cpuctl, expected) in [(u32::MAX, Err(EIO)), (0xbadf_5010, Err(EIO)), (0x10, Ok((0, 0)))] {
             let writes = test_with_pci_register_writes(
                 pci, [(SEC2 + 0x100, cpuctl), (SEC2 + 0x040, 0), (SEC2 + 0x044, 0)], None,
                 || assert_eq!(gsp.wait_falcon_halt(SEC2, 3), expected),
             );
             assert!(writes.is_empty());
         }
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn runtime_sequencer_halt_stops_reading_when_aer_starts() {
+        use crate::gsp_bringup::{
+            test_quarantine_lock, test_with_pci_read_observer, test_with_pci_register_writes,
+        };
+        use nv_rs_core::gpu::gsp_sequencer::opcode::CORE_WAIT_FOR_HALT;
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, 0);
+        gsp.complete_boot();
+        let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        let p = &mut elem[fw::RPC_HEADER_BYTES..];
+        p[4..8].copy_from_slice(&1u32.to_le_bytes());
+        p[0x28..0x2c].copy_from_slice(&CORE_WAIT_FOR_HALT.to_le_bytes());
+        gsp.elem = elem.as_mut_ptr();
+        let cpuctl = GSP + 0x100;
+        let writes = test_with_pci_register_writes(pci, [(cpuctl, 0)], None, || {
+            test_with_pci_read_observer(pci, cpuctl, move |reads| {
+                assert_eq!(reads, 1);
+                unsafe { fixture_pci_set_aer_recovering(pci, true) };
+            }, || assert_eq!(gsp.run_sequencer(0x2c), Err(EIO)));
+        });
+        assert!(writes.is_empty());
+        gsp.elem = ptr::null_mut();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn gmc_head_write_obeys_record_deadline_without_a_caller_deadline() {
+        use crate::gsp_bringup::{
+            test_quarantine_lock, test_with_pci_before_write_hook, test_with_pci_register_writes,
+        };
+        use nv_rs_core::gpu::gsp_rpc::{NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
+
+        unsafe extern "C" {
+            fn fixture_set_clock_offset_ns(offset: u64);
+        }
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, 0);
+        let head = msgq_gmc::gsp_msgq_head(1);
+        let tail = msgq_gmc::gsp_msgq_tail(1);
+        let (_, stat_offset) = Ga10xGsp::stat_queue_offset_gmc();
+        gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 40) }.unwrap();
+        gsp.shm.alloc_into(&mut gsp.dma, stat_offset + 0x4000).unwrap();
+        let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        gsp.elem = elem.as_mut_ptr();
+        test_with_pci_register_writes(pci, [], None, || {
+            let mut regs = RevocationCheckedPciRegIo::new(pci);
+            assert_eq!(gsp.mq.tx_create(&mut regs, 0x4000, 0x1000, 4, 12, head, tail, |_| true), 0);
+        });
+        let writes = test_with_pci_register_writes(pci, [(tail, 0)], None, || {
+            test_with_pci_before_write_hook(pci, head, 0, || unsafe { fixture_set_clock_offset_ns(2_000_000_000) }, || {
+                let result = gsp.send_gmc(NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES as u32, GmcSubmission::Rpc);
+                unsafe { fixture_set_clock_offset_ns(0) };
+                assert_eq!(result, Err(ETIMEDOUT));
+            });
+            assert_eq!(gsp.send_gmc(NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES as u32, GmcSubmission::Rpc), Ok(()));
+        });
+        assert_eq!(writes, [(head, 1)]);
+        gsp.elem = ptr::null_mut();
+        gsp.shm.free(&mut gsp.dma);
+        gsp.dma.close_in_place().unwrap();
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 

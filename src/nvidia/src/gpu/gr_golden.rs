@@ -147,7 +147,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
 
 /// Returns true for PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_xxxx`) readbacks.
 #[inline]
-pub(crate) const fn is_pri_error(v: u32) -> bool {
+pub const fn is_pri_error(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 

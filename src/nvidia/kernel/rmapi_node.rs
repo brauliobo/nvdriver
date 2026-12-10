@@ -277,8 +277,8 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
         fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
     }
 
-    let _engine_guard = lock_test_engine_pool();
     let _fixture_guard = crate::gsp_bringup::test_quarantine_lock();
+    let _engine_guard = lock_test_engine_pool();
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     let storage = test_rmapi_node();
     let node = storage.node;

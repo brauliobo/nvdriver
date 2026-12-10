@@ -6581,7 +6581,15 @@ fn poll_semsurf_waiters_and_queue(
             if min_free == 0 {
                 break;
             }
-            let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
+            use nv_rs_core::rmapi::gpu::FiredSemWaiter;
+            let mut batch = core::mem::MaybeUninit::<[FiredSemWaiter; 8]>::uninit();
+            let first = batch.as_mut_ptr().cast::<FiredSemWaiter>();
+            let batch = unsafe {
+                for i in 0..8 {
+                    first.add(i).write_volatile(FiredSemWaiter::default());
+                }
+                batch.assume_init_mut()
+            };
             let cap = min_free.min(batch.len());
             let n = node.classes.poll_semsurf_waiters(
                 gpu_filter,

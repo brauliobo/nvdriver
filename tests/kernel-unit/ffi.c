@@ -13,6 +13,7 @@ struct nv_rs_ga10x_pci_info;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local u64 clock_offset_ns;
 
 size_t nv_rs_gpu_registry_lock(void)
 {
@@ -32,8 +33,10 @@ u64 nv_rs_clock_monotonic_ns(void)
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
-    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec + clock_offset_ns;
 }
+
+void fixture_set_clock_offset_ns(u64 offset) { clock_offset_ns = offset; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
@@ -72,6 +75,8 @@ void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
+void nv_rs_gsp_radix3_abandon_pci(void *) {}
+void nv_rs_gsp_radix3_free(void *) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
