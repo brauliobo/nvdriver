@@ -153,9 +153,9 @@ struct nv_rs_pci {
     struct nv_rs_pci *next_retained;
     struct nv_rs_dma_context *abandoned_dma;
     bool retained_dma;
-    bool retained_dma_pinned;
     bool gsp_dma_retained;
     bool devinit_dma_retained;
+    bool devinit_dma_pinned;
     bool removed_dma_drained;
     unsigned int dma_bits;
     unsigned int dma_users;
@@ -187,7 +187,6 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
     if (p->retained_dma)
         return;
     p->retained_dma = true;
-    p->retained_dma_pinned = try_module_get(THIS_MODULE);
     mutex_lock(&retained_lock);
     p->next_retained = retained_pci;
     retained_pci = p;
@@ -197,10 +196,9 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    bool pinned = p->retained_dma_pinned;
-#ifndef NV_RS_PCI_HOST_FIXTURE
+    bool pinned = p->devinit_dma_pinned;
+
     nv_rs_dma_context_reap_abandoned(p->abandoned_dma);
-#endif
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
     if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
@@ -1101,8 +1099,7 @@ void nv_rs_pci_retire_gsp_dma(struct nv_rs_pci *p)
         nv_rs_pci_track_retained_dma_locked(p);
         kref_get(&p->refs);
         WRITE_ONCE(p->gsp_dma_retained, true);
-        dev_warn(&p->pdev->dev, "GSP DMA retained pending drain or disconnect%s\n",
-                 p->retained_dma_pinned ? "; module pinned" : "; module exit in progress");
+        dev_warn(&p->pdev->dev, "GSP DMA and BAR0 claim retained pending drain or disconnect\n");
     }
     mutex_unlock(&p->access);
     if (put)
@@ -1330,6 +1327,7 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     if (!p->devinit_dma_retained) {
         p->devinit_dma_retained = true;
+        p->devinit_dma_pinned = try_module_get(THIS_MODULE);
         nv_rs_pci_track_retained_dma_locked(p);
         dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
     }
