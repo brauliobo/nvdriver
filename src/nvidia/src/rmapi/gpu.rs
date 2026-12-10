@@ -12344,17 +12344,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            _ => ctrl_ext::dispatch(method.id, params)
-                .or_else(|| ctrl_ext2::dispatch(method.id, params))
-                .or_else(|| ctrl_ext3::dispatch(method.id, params))
-                .or_else(|| ctrl_ext4::dispatch(method.id, params))
-                .or_else(|| ctrl_ext5::dispatch(method.id, params))
-                .or_else(|| ctrl_ext6::dispatch(method.id, params))
-                .or_else(|| ctrl_ext7::dispatch(method.id, params))
-                .or_else(|| ctrl_ext8::dispatch(method.id, params))
-                .or_else(|| ctrl_ext9::dispatch(method.id, params))
-                .or_else(|| ctrl_ext10::dispatch(method.id, params))
-                .unwrap_or(status::NOT_SUPPORTED),
+            _ => super::dispatch_extended(method.id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
 }

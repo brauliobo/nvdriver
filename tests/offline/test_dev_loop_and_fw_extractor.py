@@ -45,7 +45,11 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def exercise_reload(self, settle_status=0, retention_build=None, previous_core=False, persistenced=False):
+    def exercise_reload(self, *, retention_build=None, previous_core=False, persistenced=False,
+                        persisted=False, bind_status=0, health_status=0, start_status=0,
+                        verify_status=0, insmod_status=0, fresh=False, display_status=None,
+                        restore_health_status=0, start_timeout=False, settle_status=0,
+                        restore_state="live", unbind_status=0, pci_unbind_status=0):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -53,14 +57,19 @@ class TestDevLoopScripts(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
             (root / "dev").mkdir()
+            (root / "sys/module").mkdir(parents=True)
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
             binding = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
-            if retention_build in ("pins on unbind", "pinned"):
+            if retention_build in ("pins on unbind", "pinned") or pci_unbind_status:
                 binding.mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
-            params.mkdir(parents=True)
-            (params / "uvm_sysfs_compat").write_text("Y\n")
+            if not fresh:
+                params.mkdir(parents=True)
+                (params / "uvm_sysfs_compat").write_text("Y\n")
+            if display_status is not None:
+                (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
+                (root / "nvidia_rs_modeset.ko").touch()
             (root / "driver.ko").touch()
             if previous_core or retention_build == "matching":
                 prior = root / "old/nvidia_rs.ko"
@@ -75,7 +84,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     parameter = params / name
                     parameter.write_text(value + "\n")
                     parameter.chmod(0o444)
-            if persistenced:
+            if persistenced or persisted:
                 (root / "service-active").touch()
             retention_ko = root / "nvidia_rs_dma_retention.ko"
             if retention_build != "missing":
@@ -99,7 +108,16 @@ class TestDevLoopScripts(unittest.TestCase):
                 (tools / name).write_text(source)
             (root / "run").mkdir()
             (root / "run/nvdriver-dma-retention.lock").touch()
-            (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
+            (tools / "dev_health.sh").write_text(
+                'printf "health:%s\\n" "$1"\n'
+                'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
+                'if [ "$1" = pre ] && [ -e "$TEST_ROOT/inserted" ]; then\n'
+                '  module="$TEST_ROOT/sys/module/nvidia_rs"\n'
+                '  if [ "$TEST_RESTORE_STATE" = missing ]; then rm -r "$module";\n'
+                '  else printf "%s\\n" "$TEST_RESTORE_STATE" > "$module/initstate"; fi\n'
+                '  exit "$TEST_RESTORE_HEALTH_STATUS"\n'
+                'fi\n'
+                '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -108,17 +126,23 @@ class TestDevLoopScripts(unittest.TestCase):
             commands = {
                 "sudo": 'case "$1" in\n'
                 '-n) shift; exec "$0" "$@" ;;\n'
-                'rmmod|tee|systemctl) exec "$@" ;;\n'
-                'sh) exec "$@" ;;\n'
-                'insmod|bash) printf "%s\\n" "$*" ;;\n'
-                'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
+                'rmmod|tee|systemctl|sh|insmod|timeout) exec "$@" ;;\n'
+                'bash) printf "%s\\n" "$*"; case "$3" in\n'
+                '  --bind) exit "$TEST_BIND_STATUS" ;; --unbind) exit "$TEST_UNBIND_STATUS" ;; esac ;;\n'
+                'udevadm) flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true ||\n'
+                '  touch "$TEST_ROOT/settle-held-lock"; exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "insmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
                           'printf "insmod %s\\n" "$*"\n'
-                          'case "$1" in */nvidia_rs.ko)\n'
+                          'case "$1" in\n'
+                          '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;;\n'
+                          'driver.ko)\n'
+                          '  [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
+                          '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
+                          '*/nvidia_rs.ko)\n'
                           '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
                           '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" "$retention/holders/nvidia_rs"\n'
-                          '  echo 2 > "$retention/refcnt";;\n'
+                          '  echo 2 > "$retention/refcnt" ;;\n'
                           'esac\n',
                 "rmmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
                          'printf "rmmod %s\\n" "$*"\n'
@@ -134,45 +158,72 @@ class TestDevLoopScripts(unittest.TestCase):
                          'fi\n',
                 "tee": 'read -r bdf\n'
                        'case "$1" in */unbind) '
+                       '[ "$TEST_PCI_UNBIND_STATUS" -eq 0 ] || exit "$TEST_PCI_UNBIND_STATUS"; '
                        'rmdir "${1%/*}/$bdf"; echo 2 > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt";; esac\n',
                 "modinfo": 'case "$1" in\n'
                            '-n) test -f "$TEST_ROOT/old/nvidia_rs.ko" && echo "$TEST_ROOT/old/nvidia_rs.ko";;\n'
                            '-p) printf "uvm_sysfs_compat:bool\n";;\n'
                            'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
-                "systemctl": 'case "$1" in\n'
-                             'is-active) test -e "$TEST_ROOT/service-active";;\n'
-                             'stop) printf "service:stop\n"; rm -f "$TEST_ROOT/service-active";;\n'
-                             'start) printf "service:start\n"; touch "$TEST_ROOT/service-active";;\n'
+                "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
+                             'case "$1" in\n'
+                             'is-active)\n'
+                             '  if [ -e "$TEST_ROOT/restarted" ]; then exit "$TEST_VERIFY_STATUS"; fi\n'
+                             '  test -e "$TEST_ROOT/service-active" ;;\n'
+                             'stop) printf "service:stop\\n"; rm -f "$TEST_ROOT/service-active" ;;\n'
+                             'start)\n'
+                             '  printf "service:start\\n"\n'
+                             '  [ "$TEST_START_STATUS" -eq 0 ] || exit "$TEST_START_STATUS"\n'
+                             '  touch "$TEST_ROOT/service-active" "$TEST_ROOT/restarted" ;;\n'
                              'esac\n',
+                "timeout": 'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
+                           '[ "$*" = "--kill-after=5s 30s systemctl start nvidia-persistenced" ] || exit 2\n'
+                           'shift 2\n'
+                           'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
+                           'exec "$@"\n',
                 "ls": "exit 0\n",
             }
             for name, body in commands.items():
                 command = bin_dir / name
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
-                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_SETTLE_STATUS=str(settle_status))
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td, TMPDIR=str(tmp_dir),
+                       NV_RS_DEV_RELOAD_BDF=bdf,
+                       TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
+                       TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_STATUS=str(pci_unbind_status),
+                       TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
+                       TEST_INSMOD_STATUS=str(insmod_status),
+                       TEST_DISPLAY_STATUS=str(display_status or 0),
+                       TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
+                       TEST_RESTORE_STATE=restore_state,
+                       TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
+            self.assertFalse(list(tmp_dir.iterdir()), "reload left behind temporary files")
+            self.assertFalse((root / "settle-held-lock").exists(), "udev settled with the retention lock held")
             if retention_build == "pins on unbind":
                 self.assertEqual((root / "sys/module/nvidia_rs_dma_retention/refcnt").read_text(),
                                  f"{1 + previous_core}\n")
                 self.assertTrue(params.parent.is_dir())
-                self.assertEqual((root / "service-active").exists(), persistenced)
+                self.assertEqual((root / "service-active").exists(), persistenced or persisted)
             elif retention_build == "pinned":
                 self.assertTrue(params.parent.is_dir())
                 self.assertTrue(binding.is_dir())
                 self.assertTrue((root / "service-active").exists())
-            return proc
+            return proc, (root / "services.log").read_text()
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         for retention_build in (None, "matching"):
             with self.subTest(retention_build=retention_build):
-                proc = self.exercise_reload(retention_build=retention_build)
+                proc, calls = self.exercise_reload(retention_build=retention_build)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("stop nvidia-persistenced", calls)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertIn("health:post", calls)
                 loads = [line for line in proc.stdout.splitlines() if line.startswith("insmod ")]
                 self.assertEqual(loads[:-1], [] if retention_build else ["insmod ./nvidia_rs_dma_retention.ko"])
                 self.assertEqual([arg for arg in loads[-1].split() if arg.startswith("uvm_sysfs_compat=")],
@@ -181,7 +232,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("health:post", proc.stdout)
 
     def test_dev_reload_refuses_pinned_retention_from_another_build(self):
-        proc = self.exercise_reload(retention_build="pinned", persistenced=True)
+        proc, _ = self.exercise_reload(retention_build="pinned", persistenced=True)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is deferred", proc.stderr)
         self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
@@ -192,14 +243,14 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("insmod driver.ko", proc.stdout)
 
     def test_dev_reload_refuses_a_missing_retention_file_before_unbind(self):
-        proc = self.exercise_reload(retention_build="missing")
+        proc, _ = self.exercise_reload(retention_build="missing")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("cannot read staged", proc.stderr)
         self.assertNotIn("--unbind", proc.stdout)
         self.assertNotIn("rmmod ", proc.stdout)
 
     def test_dev_reload_replaces_unpinned_retention_from_another_build(self):
-        proc = self.exercise_reload(retention_build="unpinned")
+        proc, _ = self.exercise_reload(retention_build="unpinned")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         commands = [line for line in proc.stdout.splitlines() if line.startswith(("rmmod ", "insmod "))]
         self.assertEqual(commands[:3], [
@@ -210,8 +261,10 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_dev_reload_unbind_pins_retention_after_preflight(self):
         for previous_core, persistenced in ((True, True), (True, False), (False, True)):
             with self.subTest(previous_core=previous_core, persistenced=persistenced):
-                proc = self.exercise_reload(retention_build="pins on unbind", previous_core=previous_core,
-                                            persistenced=persistenced)
+                proc, calls = self.exercise_reload(retention_build="pins on unbind", previous_core=previous_core,
+                                                   persistenced=persistenced)
+                self.assertEqual(calls.count("health:pre"), 1, calls)
+                self.assertNotIn("timeout:", calls)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual("rmmod nvidia_rs\n" in proc.stdout, previous_core)
                 self.assertNotIn("rmmod nvidia_rs_dma_retention", proc.stdout)
@@ -233,14 +286,94 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertIn("does not expose the loaded nvidia_rs build ID", proc.stderr)
                     self.assertNotIn("service:stop", proc.stdout)
 
+    def test_unbind_failure_restarts_original_persistence_before_core_replacement(self):
+        for options in ({"unbind_status": 1}, {"pci_unbind_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(retention_build="matching", persisted=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("failed", proc.stderr)
+                self.assertNotIn("rmmod nvidia_rs", proc.stdout)
+                self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
+                self.assertNotIn("timeout:", calls)
+
+    def test_restores_original_persistence_after_core_load(self):
+        for options, expected in (
+            ({}, 0), ({"bind_status": 1}, 1), ({"display_status": 1}, 1),
+            ({"health_status": 7}, 7),
+            ({"start_status": 1}, 1), ({"verify_status": 1}, 1),
+            ({"bind_status": 1, "start_status": 1}, 1),
+        ):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, **options)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
+                if not options.get("start_status"):
+                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 2)
+                if not any(options.get(key) for key in ("bind_status", "display_status", "start_status", "verify_status")):
+                    self.assertLess(calls.index("start nvidia-persistenced"), calls.index("health:post"))
+                else:
+                    self.assertNotIn("health:post", calls)
+                if options.get("start_status") or options.get("verify_status"):
+                    self.assertIn("failed to restore nvidia-persistenced", proc.stderr)
+
+    def test_unsafe_replacement_does_not_restart_persistence(self):
+        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, restore_health_status=1, **options)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(calls.count("health:pre"), 2, calls)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
+
+    def test_persistence_needs_live_core_after_passive_check(self):
+        for state, options in (("missing", {}), ("going", {"bind_status": 1}),
+                               ("missing", {"display_status": 1}), ("coming", {"settle_status": 1})):
+            with self.subTest(state=state, options=options):
+                proc, calls = self.exercise_reload(persisted=True, restore_state=state, **options)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nvidia_rs is not live", proc.stderr)
+
+    def test_persistence_start_timeout_stops_reload_without_gpu_probe(self):
+        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, start_timeout=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1, calls)
+                self.assertNotIn("health:post", calls)
+                self.assertIn("systemd job may still be running", proc.stderr)
+
+    def test_settle_failure_restores_persistence_before_reporting_exit_three(self):
+        for options, expected in (({}, 3), ({"start_status": 1}, 1),
+                                  ({"start_timeout": True}, 1), ({"bind_status": 1}, 1)):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, settle_status=1, **options)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                if not options.get("start_timeout"):
+                    self.assertIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
+
+    def test_fresh_load_does_not_restart_persistence(self):
+        proc, calls = self.exercise_reload(fresh=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
+
+    def test_does_not_start_persistence_when_new_core_insertion_fails(self):
+        proc, calls = self.exercise_reload(persisted=True, insmod_status=1)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("start nvidia-persistenced", calls)
+
     def test_dev_reload_reports_settle_failure_after_alias_restore(self):
         for status in (1, 124):
             with self.subTest(status=status):
-                proc = self.exercise_reload(settle_status=status)
+                proc, calls = self.exercise_reload(settle_status=status)
                 self.assertEqual(proc.returncode, 3)
                 self.assertIn("udev settle failed", proc.stderr)
                 self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
-                self.assertNotIn("health:post", proc.stdout)
+                self.assertNotIn("health:post", calls)
 
     def test_capture_run_library_path_survives_sudo(self):
         with tempfile.TemporaryDirectory() as td:

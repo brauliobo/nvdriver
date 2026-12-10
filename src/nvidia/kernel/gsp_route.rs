@@ -2139,9 +2139,19 @@ pub(crate) fn pre(
             if let Some(ch) = ht::parse_thermal_channel_info(params) {
                 g.record_hwmon_therm_ch(ch);
             }
+        } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
+            if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
+                g.record_hwmon_volt_rail(mask, idx);
+            }
         }
         let mut sample = ht::HwmonSample::default();
-        if ht::mirror_control_reply(cmd, params, g.primary_hwmon_therm_ch(), &mut sample) {
+        if ht::mirror_control_reply_with_volt(
+            cmd,
+            params,
+            g.primary_hwmon_therm_ch(),
+            g.primary_hwmon_volt_rail(),
+            &mut sample,
+        ) {
             #[cfg(not(test))]
             unsafe {
                 nv_rs_hwmon_update_sample(m.gpu, &sample);

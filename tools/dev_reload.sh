@@ -138,6 +138,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
     if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
@@ -175,6 +176,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         if ! wait "$UNBIND" || [ -e "$d" ]; then
             echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1
         fi
     done
@@ -202,6 +204,43 @@ case "$activation_status" in
         exit 1
         ;;
 esac
+
+restore_persistence() {
+    [ "$PERSISTED" -ne 0 ] || return 0
+    PERSISTED=0
+    # A daemon start can open GPU nodes, so recheck passive host safety first.
+    if ! sh tools/dev_health.sh pre; then
+        echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
+    # The pre-load check allows a missing core. Restoration requires a live one.
+    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
+       [ "$core_state" != live ]; then
+        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
+    # Bound the client wait. A timed-out systemd job may still be active;
+    # fail closed without probing GPU nodes or retrying the start.
+    sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
+    start_rc=$?
+    if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
+        echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
+        return 1
+    fi
+    if [ "$start_rc" -ne 0 ] ||
+       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        echo "failed to restore nvidia-persistenced after core reload" >&2
+        return 1
+    fi
+}
+restore_persistence_on_exit() {
+    reload_rc=$?
+    trap - 0
+    restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
+    rm -rf "$restore_dir"
+    exit "$reload_rc"
+}
+trap restore_persistence_on_exit EXIT
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
@@ -220,6 +259,7 @@ fi
 if [ "$REBIND" -ne 0 ]; then
     sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
+restore_persistence || exit 1
 [ "$UDEV_FAILED" -eq 0 ] || exit 3
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

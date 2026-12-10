@@ -4438,8 +4438,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         word(&top, 28)
     };
 
-    let setup = |boot0: u32| -> (Node, u32, u32, u32) {
-        let mut node = Node::new();
+    // Several architecture fixtures are alive together. Keep their large
+    // fixed-capacity Node tables off the default test-thread stack.
+    let setup = |boot0: u32| -> (Box<Node>, u32, u32, u32) {
+        let mut node = Box::new(Node::new());
         let mut g = v100(0);
         let mut facts = GpuFacts::new(boot0, 0x25a2_10de, 0x10de_25a2, 0xa1);
         facts.video = Some(memory::VideoRegion {
