@@ -127,6 +127,7 @@ struct RevocationCheckedPciRegIo<'a> {
     writes_succeeded: u32,
     write_failed: Option<&'a Cell<bool>>,
     boot_aer_aborted: Option<&'a Cell<bool>>,
+    gmc_unloading: bool,
 }
 
 impl<'a> RevocationCheckedPciRegIo<'a> {
@@ -141,6 +142,7 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
             writes_succeeded: 0,
             write_failed,
             boot_aer_aborted: None,
+            gmc_unloading: false,
         }
     }
 
@@ -616,6 +618,11 @@ impl msgq_gmc::Regs for RevocationCheckedPciRegIo<'_> {
     }
 
     fn write_checked(&mut self, reg: u32, value: u32, before_write: impl FnOnce()) -> Result<(), i32> {
+        let _aer_dma = if self.gmc_unloading {
+            Some(AerDmaGuard::acquire(self.pci).ok_or(EIO)?)
+        } else {
+            None
+        };
         let boot = self.boot_aer_aborted.is_some();
         crate::gsp_bringup::pci_write32_after_unless_revoked(self.pci, reg, value, before_write, boot)
             .inspect_err(|&rc| self.record_write_failure(rc))
@@ -4883,7 +4890,7 @@ impl GspHs<'_> {
                 }
             })
         };
-        if matched {
+        if matched && !self.gsp.hs_poll_aborted() {
             return Ok(());
         }
         if pci_failed {
@@ -4990,6 +4997,24 @@ impl Ga10xGsp {
         (pt, pt + gsp_gmc::queue::command_queue_bytes())
     }
 
+    fn commit_gmc_boot<T>(
+        pci: *mut c_void,
+        gpu_id: u32,
+        generation: u64,
+        suspend_gen: u64,
+        commit: impl FnOnce() -> Result<T, i32>,
+    ) -> Result<T, i32> {
+        if generation == 0 {
+            return commit();
+        }
+        crate::ga10x::launch_while_boot_live(gpu_id, generation, || {
+            if unsafe { nv_rs_pci_is_aer_recovering(pci) || boot_dma_invalidated_for(pci, suspend_gen) } {
+                return Err(EIO);
+            }
+            commit()
+        })
+    }
+
     /// `GspMsgQueueSendCommand`: the NVDM payload (`size` bytes) is at `ELEM_PAYLOAD` of the element scratch. The
     /// reference waits up to 1 s per element; here the whole record gets 1 s per element.
     #[inline(never)]
@@ -5025,6 +5050,7 @@ impl Ga10xGsp {
             self.pci,
             self.tearing_down.then_some(&self.teardown_write_failed),
         );
+        regs.gmc_unloading = matches!(submission, GmcSubmission::Suspend);
         if matches!(submission, GmcSubmission::BootInit) {
             regs.boot_aer_aborted = Some(&self.boot_aer_aborted);
         }
@@ -5048,20 +5074,12 @@ impl Ga10xGsp {
             },
         )
         .and_then(|elements| {
-            if matches!(submission, GmcSubmission::BootInit) && self.boot_generation != 0 {
-                crate::ga10x::launch_while_boot_live(self.gpu_id, self.boot_generation, || {
-                    if aborted() || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) } {
-                        return Err(EIO);
-                    }
+            if matches!(submission, GmcSubmission::BootInit) {
+                Self::commit_gmc_boot(pci, gpu_id, generation, self.suspend_gen, || {
                     Ok(self.mq.tx_submit(&mut regs, elements))
                 })
                 .map_err(msgq_gmc::QueueError::Register)?
             } else {
-                let _aer_dma = if matches!(submission, GmcSubmission::Suspend) {
-                    Some(AerDmaGuard::acquire(self.pci).ok_or(msgq_gmc::QueueError::Register(EIO))?)
-                } else {
-                    None
-                };
                 self.mq.tx_submit(&mut regs, elements)
             }
         });
@@ -5115,6 +5133,7 @@ impl Ga10xGsp {
             self.pci,
             self.tearing_down.then_some(&self.teardown_write_failed),
         );
+        regs.gmc_unloading = self.tearing_down;
         msgq_gmc::receive_status_whole(&mut self.mq, &mut regs, &mut mem, elem)
     }
 
@@ -5623,26 +5642,44 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
-    fn init_gmc_steps(&mut self, t0: u64, answered: &mut bool) -> Result<(), i32> {
+    fn link_gmc_status(&mut self) -> Result<(), i32> {
         let (_, stat) = Self::stat_queue_offset_gmc();
         let end = now_ns() + STATUS_LINK_TIMEOUT_US * 1000;
         let mut hdr = [0u8; msgq_gmc::TX_HEADER_BYTES];
         loop {
             self.check_gmc_link_or_send_abort()?;
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
+            #[cfg(test)]
+            tests::run_boot_checkpoint(self, tests::BootCheckpoint::StatusHeader);
             let their = msgq_gmc::TxHeader::from_bytes(&hdr).unwrap_or_default();
-            let mut regs = RevocationCheckedPciRegIo::new(self.pci);
-            let r = self.mq.rx_link(
-                &mut regs,
-                &their,
-                gsp_gmc::queue::status_queue_bytes() as u32,
-                gsp_gmc::queue::element_size_min(),
-                msgq_gmc::gsp_msgq_head(0),
-                msgq_gmc::gsp_msgq_tail(0),
+            let mut regs = RevocationCheckedPciRegIo {
+                boot_aer_aborted: Some(&self.boot_aer_aborted),
+                ..RevocationCheckedPciRegIo::new(self.pci)
+            };
+            let result = Self::commit_gmc_boot(
+                self.pci,
+                self.gpu_id,
+                self.boot_generation,
+                self.suspend_gen,
+                || {
+                    let status = self.mq.rx_link(
+                        &mut regs,
+                        &their,
+                        gsp_gmc::queue::status_queue_bytes() as u32,
+                        gsp_gmc::queue::element_size_min(),
+                        msgq_gmc::gsp_msgq_head(0),
+                        msgq_gmc::gsp_msgq_tail(0),
+                    );
+                    if regs.last_err != 0 { Err(regs.last_err) } else { Ok(status) }
+                },
             );
-            if regs.last_err != 0 {
-                return Err(regs.last_err);
-            }
+            let r = match result {
+                Ok(status) => status,
+                Err(err) => {
+                    self.check_gmc_link_or_send_abort()?;
+                    return Err(err);
+                }
+            };
             if r == 0 {
                 break;
             }
@@ -5662,6 +5699,12 @@ impl Ga10xGsp {
             }
             sleep_us(10);
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn init_gmc_steps(&mut self, t0: u64, answered: &mut bool) -> Result<(), i32> {
+        self.link_gmc_status()?;
         self.note(
             b"gmc: status queue linked (ms after booter-load, msgCount)\0",
             (now_ns() - t0) / 1_000_000,
@@ -5846,6 +5889,8 @@ impl Ga10xGsp {
                 Some(Self::hs_poll_aborted),
             ) {
                 Ok(true) => {
+                    #[cfg(test)]
+                    tests::run_boot_checkpoint(self, tests::BootCheckpoint::InitReply);
                     if let Some(err) = self.gmc_boot_abort_error() {
                         return Err(err);
                     }
@@ -6154,6 +6199,27 @@ pub(crate) fn boot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum BootCheckpoint {
+        StatusHeader,
+        InitReply,
+    }
+
+    type BootHook = (BootCheckpoint, fn(&Ga10xGsp));
+
+    std::thread_local! {
+        static BOOT_HOOK: Cell<Option<BootHook>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn run_boot_checkpoint(gsp: &Ga10xGsp, checkpoint: BootCheckpoint) {
+        if let Some((expected, hook)) = BOOT_HOOK.get()
+            && expected == checkpoint
+        {
+            BOOT_HOOK.set(None);
+            hook(gsp);
+        }
+    }
 
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
@@ -7321,8 +7387,8 @@ mod tests {
         };
         use crate::gsp_bringup::{
             reset_native_quarantine_for_test, test_clear_pci_suspend_revoked, test_quarantine_lock,
-            test_revoke_pci_for_suspend, test_with_pci_read_hook, test_with_pci_read_observer,
-            test_with_pci_register_writes,
+            test_revoke_pci_for_suspend, test_with_pci_after_write_hook, test_with_pci_read_hook,
+            test_with_pci_read_observer, test_with_pci_register_writes,
         };
         use nv_rs_core::gpu::gsp_gmc::HsFalconIo;
         use nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY;
@@ -7525,52 +7591,45 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
 
-        // Case A5: Orderly BOOTING_LOST cancellation between a matching `DMATRFCMD` `poll_hs` read
-        // and `GspHs::wr_dma_cmd()` must NOT write `DMATRFCMD`, must propagate `Err(EIO)` out of
-        // `gmc_event_gmc`, and must preserve `cancelled_cleanly`.
-        let pci = unsafe { fixture_pci_create() };
-        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
-        let mut state = new_gmc_state(pci, boot_gen, true);
-        let size = stage_exec_hs_binary(state.get());
-        let imem_off = ELEM_GMC_DATA + gsp_gmc::hs_params::ucode_imem_size();
-        let elem =
-            unsafe { core::slice::from_raw_parts_mut(state.get().elem, fw::MAX_ELEMENT_BYTES) };
-        elem[imem_off..imem_off + 4].copy_from_slice(&256u32.to_le_bytes());
-        let mut ev_res = Ok(());
-        let writes = test_with_pci_register_writes(pci, base_regs, None, || {
-            test_with_pci_read_hook(
-                pci,
-                GSP + 0x118,
-                1,
-                move || {
-                    assert_eq!(end(gpu_id, true), Err(EIO));
-                },
-                || {
-                    ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
-                },
-            );
-        });
-        assert!(writes.contains(&(GSP + 0x114, 0)));
-        assert!(writes.contains(&(GSP + 0x11c, 0)));
-        assert!(!writes.iter().any(|&(off, _)| off == GSP + 0x118));
-        assert!(!writes.contains(&(GSP + 0x100, 2)));
-        assert_eq!(ev_res, Err(EIO));
-        assert!(!state.get().running);
-        assert!(state.get().boot_cancelled.get());
+        for cancel_during_poll in [true, false] {
+            let pci = unsafe { fixture_pci_create() };
+            let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+            let mut state = new_gmc_state(pci, boot_gen, true);
+            let size = stage_exec_hs_binary(state.get());
+            let imem_off = ELEM_GMC_DATA + gsp_gmc::hs_params::ucode_imem_size();
+            let elem =
+                unsafe { core::slice::from_raw_parts_mut(state.get().elem, fw::MAX_ELEMENT_BYTES) };
+            elem[imem_off..imem_off + 4].copy_from_slice(&256u32.to_le_bytes());
+            let mut ev_res = Ok(());
+            let writes = test_with_pci_register_writes(pci, base_regs, None, || {
+                let cancel = move || assert_eq!(end(gpu_id, true), Err(EIO));
+                let run = || ev_res = state.get().gmc_event_gmc(EXEC_HS_BINARY, size);
+                if cancel_during_poll {
+                    test_with_pci_read_hook(pci, GSP + 0x118, 1, cancel, run);
+                } else {
+                    test_with_pci_after_write_hook(pci, GSP + 0x11c, 0, cancel, run);
+                }
+            });
+            assert_eq!(writes.contains(&(GSP + 0x114, 0)), !cancel_during_poll);
+            assert_eq!(writes.contains(&(GSP + 0x11c, 0)), !cancel_during_poll);
+            assert!(!writes.iter().any(|&(off, _)| off == GSP + 0x118));
+            assert!(!writes.contains(&(GSP + 0x100, 2)));
+            assert_eq!(ev_res, Err(EIO));
+            assert!(!state.get().running);
+            assert!(state.get().boot_cancelled.get());
 
-        let mut failed = None;
-        test_with_pci_register_writes(pci, base_regs, None, || {
-            failed = Some(finish_boot_failure(state, pci, 0, ev_res.unwrap_err()));
-        });
-        let failed = failed.unwrap();
-        assert_eq!(failed.error, EIO);
-        assert!(!failed.dma_leaked);
-        assert_eq!(failed.pending_hbm, 0);
-        assert!(failed.cancellation_requested);
-        assert!(failed.cancelled_cleanly);
-        assert!(failed.retained.is_none());
-        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
-        reset_slots_for_test();
+            test_with_pci_register_writes(pci, base_regs, None, || {
+                let failed = finish_boot_failure(state, pci, 0, ev_res.unwrap_err());
+                assert_eq!(failed.error, EIO);
+                assert!(!failed.dma_leaked);
+                assert_eq!(failed.pending_hbm, 0);
+                assert!(failed.cancellation_requested);
+                assert!(failed.cancelled_cleanly);
+                assert!(failed.retained.is_none());
+            });
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+        }
 
         // Case A4: Orderly cancellation while the SEC2 handoff poll (`core_resume`) is running:
         // start from a live `BOOTING` slot, transition to `BOOTING_LOST` on the handoff poll read,
@@ -8382,6 +8441,190 @@ mod tests {
     }
 
     #[test]
+    fn gmc_status_link_checks_boot_generation_and_aer_before_tail_reset() {
+        use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{NodeLockGuard, test_quarantine_lock, test_with_pci_register_writes};
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let gpu_id = 0x119;
+        let stat_head = msgq_gmc::gsp_msgq_head(0);
+        let stat_tail = msgq_gmc::gsp_msgq_tail(0);
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let size = gsp_gmc::queue::status_queue_bytes() as u32;
+        let msg_size = gsp_gmc::queue::element_size_min();
+
+        let cancel_slot = |gsp: &Ga10xGsp| {
+            assert!(NodeLockGuard::test_available());
+            assert_eq!(end(gsp.gpu_id, true), Err(EIO));
+        };
+        let start_aer = |gsp: &Ga10xGsp| {
+            assert!(NodeLockGuard::test_available());
+            unsafe { fixture_pci_set_aer_recovering(gsp.pci, true) };
+        };
+        let unload_regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (GSP + 0x3c0, 0),
+            (GSP + 0x10c, 0),
+            (SEC2 + 0x3c0, 0),
+            (SEC2 + 0x10c, 0),
+        ];
+        for (hook, expected) in [
+            (None, Ok(())),
+            (Some(cancel_slot as fn(&Ga10xGsp)), Err(EIO)),
+            (Some(start_aer as fn(&Ga10xGsp)), Err(ENODEV)),
+        ] {
+            let pci = unsafe { fixture_pci_create() };
+            let generation = test_reserve_boot_slot(pci, gpu_id);
+            let mut state = Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, true, 0, true);
+            let gsp = state.get();
+            let cmd_head = msgq_gmc::gsp_queue_head(0);
+            let cmd_tail = msgq_gmc::gsp_queue_tail(0);
+            gsp.shm.alloc_into(&mut gsp.dma, stat + u64::from(size)).unwrap();
+            test_with_pci_register_writes(pci, [], None, || {
+                let mut regs = RevocationCheckedPciRegIo::new(pci);
+                let mut peer = msgq_gmc::Msgq::new();
+                assert_eq!(gsp.mq.tx_create(&mut regs, size, msg_size, 4, 12, cmd_head, cmd_tail, |_| true), 0);
+                let status = peer.tx_create(&mut regs, size, msg_size, 4, 12, stat_head, stat_tail, |hdr| {
+                    gsp.shm.write(&mut gsp.dma, stat, hdr).is_ok()
+                });
+                assert_eq!(status, 0);
+            });
+
+            BOOT_HOOK.set(hook.map(|f| (BootCheckpoint::StatusHeader, f)));
+            let writes = test_with_pci_register_writes(pci, [], None, || {
+                let result = gsp.link_gmc_status();
+                assert!(BOOT_HOOK.get().is_none());
+                assert_eq!(result, expected);
+            });
+            assert_eq!(gsp.mq.rx_linked(), hook.is_none());
+            assert!(writes.into_iter().eq(hook.is_none().then_some((stat_tail, 0))));
+            unsafe { fixture_pci_set_aer_recovering(pci, false) };
+            test_with_pci_register_writes(pci, unload_regs, None, || assert!(gsp.fini().dma_closed));
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+        }
+    }
+
+    fn setup_gmc_init_reply(
+        pci: *mut c_void,
+        gpu_id: u32,
+        boot_gen: u64,
+    ) -> (Heap<Ga10xGsp>, Vec<u8>, Vec<u32>) {
+        use crate::gsp_bringup::test_with_pci_register_writes;
+        use nv_rs_core::gpu::gsp_rpc::{
+            gmcapi_cmd, mctp_create_nvdm_header, mctp_create_transport_header,
+            GMCAPI_HEADER_BYTES, MCTP_MAGIC, NVDM_TYPE_GMCAPI,
+        };
+
+        let stat_head = msgq_gmc::gsp_msgq_head(0);
+        let stat_tail = msgq_gmc::gsp_msgq_tail(0);
+        let cmd_head = msgq_gmc::gsp_queue_head(0);
+        let cmd_tail = msgq_gmc::gsp_queue_tail(0);
+        let mut state =
+            Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, true, 0, true);
+        let gsp = state.get();
+        gsp.running = true;
+        let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        gsp.elem = elem.as_mut_ptr();
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let size = 0x4000u32;
+        let mut shm = std::vec![0u32; (stat as usize + size as usize) / 4];
+        gsp.shm_cpu = shm.as_mut_ptr().cast();
+        gsp.shm_bytes = shm.len() * 4;
+        gsp.shm
+            .alloc_into(&mut gsp.dma, stat + u64::from(size))
+            .unwrap();
+        let mut regs = RevocationCheckedPciRegIo::new(pci);
+        let mut peer = msgq_gmc::Msgq::new();
+        test_with_pci_register_writes(pci, [], None, || {
+            assert_eq!(
+                gsp.mq
+                    .tx_create(&mut regs, size, 0x1000, 4, 12, cmd_head, cmd_tail, |_| true),
+                0
+            );
+            assert_eq!(
+                peer.tx_create(&mut regs, size, 0x1000, 4, 12, stat_head, stat_tail, |_| true),
+                0
+            );
+            assert_eq!(
+                gsp.mq
+                    .rx_link(&mut regs, &peer.tx, size, 0x1000, stat_head, stat_tail),
+                0
+            );
+        });
+        // Stage a valid matching GSP_INIT reply in status queue slot 0 (head = 1).
+        let entry_off = stat + u64::from(peer.tx.entry_off);
+        let mut reply = [0u8; 24 + GMCAPI_HEADER_BYTES];
+        let payload_len = GMCAPI_HEADER_BYTES as u32;
+        let total = 24 + payload_len;
+        reply[0..4].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
+        reply[4..8].copy_from_slice(&total.to_le_bytes());
+        reply[8..12]
+            .copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
+        reply[12..16].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_GMCAPI).to_le_bytes());
+        reply[16..20].copy_from_slice(&payload_len.to_le_bytes());
+        let _ = gsp_gmc::stage_gmc_request(&mut reply[24..], gmcapi_cmd::GSP_INIT, 1, 0, 0);
+        gsp.shm.write(&mut gsp.dma, entry_off, &reply).unwrap();
+        (state, elem, shm)
+    }
+
+    #[test]
+    fn unload_status_retirement_stops_when_aer_starts_during_the_head_read() {
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_read_hook, test_with_pci_register_writes};
+        use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MAGIC_SEEN};
+
+        let _guard = test_quarantine_lock();
+        let stat_head = msgq_gmc::gsp_msgq_head(0);
+        let stat_tail = msgq_gmc::gsp_msgq_tail(0);
+        let unload_regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (GSP + 0x3c0, 0),
+            (GSP + 0x10c, 0),
+            (SEC2 + 0x3c0, 0),
+            (SEC2 + 0x10c, 0),
+        ];
+        let pci = unsafe { fixture_pci_create() };
+        let (mut state, elem, _shm) = setup_gmc_init_reply(pci, 1, 0);
+        let gsp = state.get();
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let first = stat + u64::from(gsp.mq.rx.entry_off);
+        (gsp.shm_cpu, gsp.shm_bytes) =
+            unsafe { gsp.dma.shared_cpu_ptr(&gsp.shm.backing, &gsp.shm.mapping) }.unwrap();
+        gsp.tearing_down = true;
+        let drain = |gsp: &mut Ga10xGsp, out: &mut DrainOut| {
+            gsp.drain_gmc(u32::MAX, 0, u64::MAX, out, Some(Ga10xGsp::aer_recovering))
+        };
+        let writes = test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
+            test_with_pci_read_hook(
+                pci,
+                stat_head,
+                0,
+                move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                || assert_eq!(drain(gsp, &mut DrainOut::default()), Err(EIO)),
+            );
+        });
+        assert!(writes.is_empty());
+        assert_eq!(gsp.shm.rd32(&gsp.dma, first), MCTP_MAGIC);
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        let writes = test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
+            let mut out = DrainOut::default();
+            assert_eq!(drain(gsp, &mut out), Ok(false));
+            assert_eq!(out.records, 1);
+        });
+        assert_eq!(writes, [(stat_tail, 1)]);
+        assert_eq!(gsp.shm.rd32(&gsp.dma, first), MCTP_MAGIC_SEEN);
+        gsp.elem = ptr::null_mut();
+        gsp.running = false;
+        drop(elem);
+        test_with_pci_register_writes(pci, unload_regs, None, || assert!(gsp.fini().dma_closed));
+        drop(state);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
     fn gsp_init_reply_arm_checks_cancellation_before_drain_and_before_success() {
         use crate::ga10x::{end, reset_slots_for_test, test_reserve_boot_slot};
         use crate::gsp_bringup::{
@@ -8396,8 +8639,6 @@ mod tests {
         let gpu_id = 0x119;
         let stat_head = msgq_gmc::gsp_msgq_head(0);
         let stat_tail = msgq_gmc::gsp_msgq_tail(0);
-        let cmd_head = msgq_gmc::gsp_queue_head(0);
-        let cmd_tail = msgq_gmc::gsp_queue_tail(0);
         let unload_regs = [
             (0, 0x1700_00a1),
             (0x1f_a828, 0),
@@ -8407,68 +8648,10 @@ mod tests {
             (SEC2 + 0x10c, 0),
         ];
 
-        let setup_with_reply = |pci: *mut c_void, boot_gen: u64| -> (
-            Heap<Ga10xGsp>,
-            std::vec::Vec<u8>,
-            std::vec::Vec<u32>,
-        ) {
-            use nv_rs_core::gpu::gsp_rpc::{
-                gmcapi_cmd, mctp_create_nvdm_header, mctp_create_transport_header,
-                GMCAPI_HEADER_BYTES, MCTP_MAGIC, NVDM_TYPE_GMCAPI,
-            };
-
-            let mut state =
-                Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, boot_gen, true, 0, true);
-            let gsp = state.get();
-            gsp.running = true;
-            let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
-            gsp.elem = elem.as_mut_ptr();
-            let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
-            let size = 0x4000u32;
-            let mut shm = std::vec![0u32; (stat as usize + size as usize) / 4];
-            gsp.shm_cpu = shm.as_mut_ptr().cast();
-            gsp.shm_bytes = shm.len() * 4;
-            gsp.shm
-                .alloc_into(&mut gsp.dma, stat + u64::from(size))
-                .unwrap();
-            let mut regs = RevocationCheckedPciRegIo::new(pci);
-            let mut peer = msgq_gmc::Msgq::new();
-            test_with_pci_register_writes(pci, [], None, || {
-                assert_eq!(
-                    gsp.mq
-                        .tx_create(&mut regs, size, 0x1000, 4, 12, cmd_head, cmd_tail, |_| true),
-                    0
-                );
-                assert_eq!(
-                    peer.tx_create(&mut regs, size, 0x1000, 4, 12, stat_head, stat_tail, |_| true),
-                    0
-                );
-                assert_eq!(
-                    gsp.mq
-                        .rx_link(&mut regs, &peer.tx, size, 0x1000, stat_head, stat_tail),
-                    0
-                );
-            });
-            // Stage a valid matching GSP_INIT reply in status queue slot 0 (head = 1).
-            let entry_off = stat + u64::from(peer.tx.entry_off);
-            let mut reply = [0u8; 24 + GMCAPI_HEADER_BYTES];
-            let payload_len = GMCAPI_HEADER_BYTES as u32;
-            let total = 24 + payload_len;
-            reply[0..4].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-            reply[4..8].copy_from_slice(&total.to_le_bytes());
-            reply[8..12]
-                .copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-            reply[12..16].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_GMCAPI).to_le_bytes());
-            reply[16..20].copy_from_slice(&payload_len.to_le_bytes());
-            let _ = gsp_gmc::stage_gmc_request(&mut reply[24..], gmcapi_cmd::GSP_INIT, 1, 0, 0);
-            gsp.shm.write(&mut gsp.dma, entry_off, &reply).unwrap();
-            (state, elem, shm)
-        };
-
         // 1. Pre-cancelled slot returns Err(EIO) BEFORE draining the queued GSP_INIT reply.
         let pci = unsafe { fixture_pci_create() };
         let boot_gen = test_reserve_boot_slot(pci, gpu_id);
-        let (mut state, elem, _shm) = setup_with_reply(pci, boot_gen);
+        let (mut state, elem, _shm) = setup_gmc_init_reply(pci, gpu_id, boot_gen);
         assert_eq!(end(gpu_id, true), Err(EIO));
         let mut wait_res = Ok(());
         let writes = test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
@@ -8487,41 +8670,43 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
 
-        // 2. Cancellation racing during `drain_gmc` (on `stat_head` read when reply is queued)
-        // must be caught in the `Ok(true)` arm and return Err(EIO) (`boot_cancelled == true`).
-        let pci = unsafe { fixture_pci_create() };
-        let boot_gen = test_reserve_boot_slot(pci, gpu_id);
-        let (mut state, elem, _shm) = setup_with_reply(pci, boot_gen);
-        let mut wait_res = Ok(());
-        test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
-            test_with_pci_read_hook(
-                pci,
-                stat_head,
-                0,
-                move || {
-                    assert_eq!(end(gpu_id, true), Err(EIO));
-                },
-                || {
-                    wait_res = state.get().wait_gsp_init_gmc_with(1, 15_000);
-                },
-            );
-        });
-        assert_eq!(wait_res, Err(EIO));
-        assert!(state.get().boot_cancelled.get());
-        state.get().elem = ptr::null_mut();
-        drop(elem);
-        test_with_pci_register_writes(pci, unload_regs, None, || {
-            let failed = finish_boot_failure(state, pci, 0, wait_res.unwrap_err());
-            assert_eq!(failed.error, EIO);
-            assert!(failed.cancelled_cleanly);
-        });
-        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
-        reset_slots_for_test();
+        for cancel_after_match in [false, true] {
+            let pci = unsafe { fixture_pci_create() };
+            let boot_gen = test_reserve_boot_slot(pci, gpu_id);
+            let (mut state, elem, _shm) = setup_gmc_init_reply(pci, gpu_id, boot_gen);
+            let mut wait_res = Ok(());
+            let writes = test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
+                let mut run = || wait_res = state.get().wait_gsp_init_gmc_with(1, 15_000);
+                if cancel_after_match {
+                    BOOT_HOOK.set(Some((BootCheckpoint::InitReply, |gsp| {
+                        assert_eq!(end(gsp.gpu_id, true), Err(EIO));
+                    })));
+                    run();
+                    assert!(BOOT_HOOK.get().is_none());
+                } else {
+                    test_with_pci_read_hook(
+                        pci, stat_head, 0, move || assert_eq!(end(gpu_id, true), Err(EIO)), run,
+                    );
+                }
+            });
+            assert_eq!(wait_res, Err(EIO));
+            assert_eq!(writes, [(stat_tail, 1)]);
+            assert!(state.get().boot_cancelled.get());
+            state.get().elem = ptr::null_mut();
+            drop(elem);
+            test_with_pci_register_writes(pci, unload_regs, None, || {
+                let failed = finish_boot_failure(state, pci, 0, wait_res.unwrap_err());
+                assert_eq!(failed.error, EIO);
+                assert!(failed.cancelled_cleanly);
+            });
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            reset_slots_for_test();
+        }
 
         for stale in [false, true] {
             let pci = unsafe { fixture_pci_create() };
             let boot_gen = test_reserve_boot_slot(pci, gpu_id);
-            let (mut state, elem, _shm) = setup_with_reply(pci, boot_gen);
+            let (mut state, elem, _shm) = setup_gmc_init_reply(pci, gpu_id, boot_gen);
             let gsp = state.get();
             let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
             let first = stat + u64::from(gsp.mq.rx.entry_off);
@@ -8565,7 +8750,7 @@ mod tests {
         // Live boot control with a matching reply continues to return Ok(()).
         let pci = unsafe { fixture_pci_create() };
         let boot_gen = test_reserve_boot_slot(pci, gpu_id);
-        let (mut state, elem, _shm) = setup_with_reply(pci, boot_gen);
+        let (mut state, elem, _shm) = setup_gmc_init_reply(pci, gpu_id, boot_gen);
         let mut wait_res = Err(EIO);
         let writes = test_with_pci_register_writes(pci, [(stat_head, 1)], None, || {
             wait_res = state.get().wait_gsp_init_gmc_with(1, 15_000);

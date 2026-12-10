@@ -2938,7 +2938,11 @@ fn open_with(
     let published = publish_fn(pci, gpu_id, generation);
     sync_acpi_fn(pci);
     if level >= 9 && (self_booted || is_runtime_kthread()) {
-        let (park_err, dma_live) = park_fn();
+        let (park_err, dma_live) = if published.is_ok() {
+            park_fn()
+        } else {
+            (0, !unsafe { nv_rs_pci_is_aer_recovering(pci) })
+        };
         // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
         // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
         // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
@@ -2952,6 +2956,7 @@ fn open_with(
         } else {
             quiesce_without_dma_with(gpu_id, Some(generation), restore_fn, stop_events_for_aer, None)
         };
+        published?;
         if park_err < 0 {
             return Err(park_err);
         }
@@ -4909,6 +4914,72 @@ mod tests {
         );
         assert!(!revoked.get());
         assert_eq!(res, Err(EIO));
+    }
+
+    #[test]
+    fn level9_open_tears_down_when_facts_publication_fails() {
+        use crate::gsp_bringup::test_with_pci_register_writes;
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x114;
+        let slot = &SLOTS[0];
+        let regs = [
+            (0, 0x1700_00a1),
+            (0x1f_a828, 0),
+            (0x11_03c0, 0),
+            (0x11_010c, 0),
+            (0x84_03c0, 0),
+            (0x84_010c, 0),
+        ];
+
+        for worker in [false, true] {
+            let pci = unsafe { fixture_pci_create() };
+            let start = || {
+                let generation = slot.reserve(pci, gpu_id, 61, 1);
+                let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+                gpu.get().gpu_id = gpu_id;
+                gpu.get().pci = pci;
+                gpu.get().gsp =
+                    Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true)
+                        .into_raw();
+                assert!(slot.publish_booted(gpu.into_raw(), pci, gpu_id, 0));
+                generation
+            };
+            if worker {
+                start();
+            }
+            let mut parked = false;
+            let writes = test_with_pci_register_writes(pci, regs, None, || {
+                let result = open_with(
+                    pci,
+                    gpu_id,
+                    9,
+                    || {
+                        assert!(!worker);
+                        Ok(start())
+                    },
+                    |_, _, _| Err(EINVAL),
+                    |_| {},
+                    || worker,
+                    || {
+                        parked = true;
+                        (0, true)
+                    },
+                    || panic!("failed publication cannot report success"),
+                    |_, _| true,
+                );
+                assert_eq!(result, Err(EINVAL));
+            });
+            assert!(!parked);
+            assert!(writes.contains(&(0x11_03c0, 1)));
+            assert!(writes.contains(&(0x84_03c0, 1)));
+            assert!(writes.contains(&(0x10_0c10, 0)));
+            assert_slot_released(slot);
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+        reset_slots_for_test();
     }
 
     #[test]
