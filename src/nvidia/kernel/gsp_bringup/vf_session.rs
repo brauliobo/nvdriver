@@ -13,7 +13,7 @@ use nv_rs_core::{
         chip_arch::ArchFamily,
         gsp_rpc::func,
         registers::RegisterIo,
-        sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, VmmuTable, MAX_VF_VMMU_GFIDS},
+        sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, MAX_VF_VMMU_GFIDS},
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::status,
@@ -76,6 +76,7 @@ struct VfVmmuSlot {
     bytes: u64,
     heap: u64,
     scrub_id: u64,
+    vmmu_started: bool,
     ready: bool,
     pdb_flush_pending: bool,
 }
@@ -88,6 +89,7 @@ impl VfVmmuSlot {
             bytes: 0,
             heap: 0,
             scrub_id: 0,
+            vmmu_started: false,
             ready: false,
             pdb_flush_pending: false,
         }
@@ -196,7 +198,6 @@ impl VfRunlist {
 
 pub(crate) struct VfSession {
     slots: [VfVmmuSlot; MAX_VF_VMMU_GFIDS],
-    vmmu: VmmuTable,
     clients: [VfClient; 64],
     channels: [VfChannel; 64],
     va_spaces: [GspVaSpace; 32],
@@ -322,10 +323,6 @@ fn gfid_chid_start(gfid: u32) -> u32 {
     PF_CHIDS + (gfid - 1) * VF_CHIDS
 }
 
-fn vmmu_geometry(gpu: &Ga10xGpu) -> VmmuGeometry {
-    VmmuGeometry::read(&mut bar0(gpu.pci), ArchFamily::Ampere, 0)
-}
-
 fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     gpu.mem.client_last = last;
     let info = &gpu.mem.info;
@@ -364,7 +361,7 @@ fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, vram_bytes: u64) -> bool {
     {
         return false;
     }
-    let geometry = vmmu_geometry(gpu);
+    let Ok(geometry) = VmmuGeometry::read(&mut io, ArchFamily::Ampere) else { return false };
     let seg = geometry.segment_bytes();
     let Some(bytes) = vram_bytes.div_ceil(seg).checked_mul(seg) else {
         return false;
@@ -443,8 +440,11 @@ fn scrub_vf_framebuffer(gpu_id: u32, gfid: u32, scrub_id: u64, base: u64, bytes:
 fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
     let mut io = bar0(gpu.pci);
     let VfVmmuSlot { geometry, base, bytes, .. } = slot;
-    if gpu.mem.fb_flush().is_err()
-        || geometry.program(&mut io, &mut gpu.vf.vmmu, gfid, base, bytes).is_err()
+    if gpu.mem.fb_flush().is_err() {
+        return false;
+    }
+    gpu.vf.slots[gfid as usize].vmmu_started = true;
+    if geometry.program(&mut io, gfid, base, bytes).is_err()
         || invalidate_pf(gpu).is_err()
         || gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0)
             .any(|r| program_runlist_gfid(&mut io, r, gfid).is_err())
@@ -477,11 +477,9 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
         return false;
     }
     let mut io = bar0(gpu.pci);
-    if slot
-        .geometry
-        .clear(&mut io, &mut gpu.vf.vmmu, gfid, slot.base, slot.bytes)
-        .is_err()
-        || invalidate_pf(gpu).is_err()
+    if slot.vmmu_started
+        && (slot.geometry.clear(&mut io, gfid, slot.base, slot.bytes).is_err()
+            || invalidate_pf(gpu).is_err())
     {
         return false;
     }
@@ -800,11 +798,7 @@ fn forward_vf_control(
     cmd: u32,
     p: &mut [u8],
 ) -> NvStatus {
-    let VfClient {
-        handle: client,
-        gfid,
-        ..
-    } = gpu.vf.clients[i];
+    let client = gpu.vf.clients[i].handle;
     if cmd == CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES {
         return forward_vf_copy_server_reserved_pdes(gpu, i, slot, object, p);
     }
@@ -2265,12 +2259,19 @@ mod tests {
     use nv_rs_core::{profile::v615_71_09, rmapi::control_table};
 
     fn ready_slot() -> VfVmmuSlot {
-        let mut io = GspPciHost {
-            pci: core::ptr::null_mut(),
-            reg_save_area: [0; 8],
-            queue: None,
-        };
-        let geometry = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        struct GeometryRegisters;
+
+        impl RegisterIo for GeometryRegisters {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+                Ok((512 << 22) | 1)
+            }
+
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                unreachable!()
+            }
+        }
+
+        let geometry = VmmuGeometry::read(&mut GeometryRegisters, ArchFamily::Ampere).unwrap();
         VfVmmuSlot {
             base: 0x1000_0000,
             bytes: 0x2000,
