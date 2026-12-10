@@ -150,6 +150,9 @@ previous_dir=$(dirname "$previous_ko")
 if [ -d /sys/module/nvidia_rs ]; then
     sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$previous_dir" "$KO_DIR/nvidia_rs_dma_retention.ko" \
         "$previous_ko" "$KO" kernel-open/nvidia_rs.ko || exit 1
+elif [ -d /sys/module/nvidia_rs_dma_retention ]; then
+    sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$previous_dir" \
+        "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 fi
 [ "$RELOAD_MODESET" -eq 0 ] || save_companion nvidia_rs_modeset "$MODESET_KO" || exit 1
 [ "$RELOAD_DRM" -eq 0 ] || save_companion nvidia_rs_drm "$DRM_KO" || exit 1
@@ -305,12 +308,21 @@ sudo sh tools/load_nvdriver_module.sh --locked "$KO" "$@" || activation_status=$
 if [ "$activation_status" -ne 0 ]; then
     echo "insmod failed" >&2
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
-    if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
-        echo "ABORT: rollback incomplete; could not restore the saved core." >&2
+    if [ -f "$restore_dir/core-build-id" ]; then
+        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
+            echo "ABORT: rollback incomplete; could not restore the saved core." >&2
+            exit 1
+        fi
+        MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
+        DRM_KO="$restore_dir/nvidia_rs_drm.ko"
+    elif [ -f "$restore_dir/retention-build-id" ]; then
+        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir"; then
+            echo "ABORT: rollback incomplete; could not restore the saved DMA retention module." >&2
+        fi
+        exit 1
+    else
         exit 1
     fi
-    MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
-    DRM_KO="$restore_dir/nvidia_rs_drm.ko"
 fi
 
 restore_binding || PERSISTED=0

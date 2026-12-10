@@ -666,6 +666,13 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+def check_rust_guest_modules(root: Path) -> None:
+    loader = root / "tools/load_nvdriver_module.sh"
+    for script in (loader, root / "tools/dma_retention_module.sh"):
+        subprocess.run(["sh", "-n", str(script)], check=True)
+    subprocess.run(["sh", str(loader), "--check-pair", str(root / "kernel-open/nvidia_rs.ko")], check=True)
+
+
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
     fs = out_dir / "root"
     if fs.exists():
@@ -1228,7 +1235,21 @@ def run_self_check() -> int:
             except RuntimeError:
                 pass
 
-    print(json.dumps({"self_check": "PASS", "checks": 6}, indent=2))
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "tools").mkdir()
+        (root / "kernel-open").mkdir()
+        (root / "kernel-open/nvidia_rs.ko").touch()
+        for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
+            shutil.copyfile(ROOT / "tools" / name, root / "tools" / name)
+        try:
+            check_rust_guest_modules(root)
+        except subprocess.CalledProcessError as error:
+            _check(error.cmd[2] == "--check-pair", "pair rejected by the guest loader")
+        else:
+            raise AssertionError("guest loader accepted a core without a retention module")
+
+    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
     return 0
 
 
@@ -1269,6 +1290,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
+    if args.driver == "rust":
+        check_rust_guest_modules(ROOT)
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())

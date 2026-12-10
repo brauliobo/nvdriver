@@ -159,6 +159,9 @@ module_matches_mok() {
 }
 
 acquire_dma_retention_lock
+PUBLISH_DIR="${MOD_DIR%/*}/.nvidia-rs-stage1"
+# A completed exchange leaves the displaced directory here while MOD_DIR remains usable.
+rm -rf -- "${PUBLISH_DIR}"
 PAIR_SOURCE="${REPO_ROOT}/kernel-open"
 if [ ! -f "${PAIR_SOURCE}/nvidia_rs.ko" ] && [ ! -f "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" ]; then
     PAIR_SOURCE="${MOD_DIR}"
@@ -170,20 +173,14 @@ if [ ! -f "${BRIDGE_SOURCE}" ]; then BRIDGE_SOURCE="${MOD_DIR}/nvidia_rs_modeset
 prepare_dma_retention preflight "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko"
 ROLLBACK_DIR=$(mktemp -d)
 trap 'rm -rf "${ROLLBACK_DIR}"' EXIT
-mkdir -p "${MOD_DIR%/*}"
-PUBLISH_DIR=$(mktemp -d "${MOD_DIR%/*}/.nvidia-rs-stage1.XXXXXX")
+mkdir -p -m 0700 "${PUBLISH_DIR}"
 trap 'rm -rf "${ROLLBACK_DIR}" "${PUBLISH_DIR}"' EXIT
 RUNNING="${ROLLBACK_DIR}/running"
 if [ -d /sys/module/nvidia_rs ]; then
     save_dma_retention_core "${RUNNING}" "${MOD_DIR}" pair "" "${MOD_DIR}/nvidia_rs.ko"
 else
     mkdir "${RUNNING}"
-    if [ -d /sys/module/nvidia_rs_dma_retention ]; then
-        cp /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id "${RUNNING}/retention-build-id"
-        save_retention_image "${RUNNING}" "${MOD_DIR}" "${RUNNING}"
-    else
-        touch "${RUNNING}/no-retention"
-    fi
+    save_loaded_retention "${RUNNING}" "${MOD_DIR}" "${RUNNING}"
 fi
 MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 if [ -f "${MODPROBE_MASK}" ]; then cp -- "${MODPROBE_MASK}" "${ROLLBACK_DIR}/"; fi
@@ -206,10 +203,9 @@ for image in "${SIGNED}"/*.ko; do
     fi
 done
 REPLACEMENT="${PUBLISH_DIR}/replacement"
-PREVIOUS="${PUBLISH_DIR}/previous"
 mkdir -m 0755 "${REPLACEMENT}"
 if [ -d "${MOD_DIR}" ]; then
-    find "${MOD_DIR}" -mindepth 1 -maxdepth 1 \
+    find -H "${MOD_DIR}" -mindepth 1 -maxdepth 1 \
         ! -name nvidia_rs.ko ! -name nvidia_rs_dma_retention.ko ! -name nvidia_rs_modeset_bridge.ko \
         ! -name dma-retention-pair.sha256 ! -name dma-retention-install.paired \
         -exec cp -a -t "${REPLACEMENT}" -- {} +
@@ -218,6 +214,7 @@ stage_dma_retention_pair "${SIGNED}" "${REPLACEMENT}"
 verify_dma_retention_pair "${REPLACEMENT}"
 install -m 0644 "${SIGNED}/nvidia_rs_modeset_bridge.ko" "${REPLACEMENT}/"
 cmp "${SIGNED}/nvidia_rs_modeset_bridge.ko" "${REPLACEMENT}/nvidia_rs_modeset_bridge.ko"
+REPLACEMENT_ID=$(stat -c '%d:%i' -- "${REPLACEMENT}")
 
 GDM_WAS_ACTIVE=0
 if systemctl is-active --quiet gdm3; then
@@ -360,11 +357,8 @@ recover_stage1_activation() {
     fi
     if [ -d /sys/module/nvidia_rs ]; then rmmod nvidia_rs || return; fi
 
-    if [ ! -d "${REPLACEMENT}" ]; then
-        mv -T -- "${MOD_DIR}" "${REPLACEMENT}" || return
-    fi
-    if [ -e "${PREVIOUS}" ]; then
-        mv -T -- "${PREVIOUS}" "${MOD_DIR}" || return
+    if [[ $(stat -c '%d:%i' -- "${MOD_DIR}" 2>/dev/null) = "${REPLACEMENT_ID}" ]]; then
+        exchange_module_directories "${MOD_DIR}" "${REPLACEMENT}" || return
     fi
     if [ -f "${ROLLBACK_DIR}/nvidia-rs-mask.conf" ]; then
         cp -- "${ROLLBACK_DIR}/nvidia-rs-mask.conf" "${MODPROBE_MASK}" || return
@@ -387,10 +381,7 @@ recover_stage1_activation() {
 
 echo "=== 3. Loading Stage 1 modules ==="
 trap rollback_stage1_activation EXIT
-if [ -e "${MOD_DIR}" ]; then
-    mv -T -- "${MOD_DIR}" "${PREVIOUS}"
-fi
-mv -T -- "${REPLACEMENT}" "${MOD_DIR}"
+exchange_module_directories "${REPLACEMENT}" "${MOD_DIR}"
 mkdir -p /run/modprobe.d
 cat > "${MODPROBE_MASK}" <<'MASK'
 install nvidia /bin/true

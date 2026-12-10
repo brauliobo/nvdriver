@@ -57,7 +57,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--die-with-parent", "--cap-drop", "ALL",
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--bind", str(work / "modules"), "/usr/lib/modules",

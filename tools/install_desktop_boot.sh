@@ -36,6 +36,7 @@ for module in "${signed_modules[@]}"; do
 done
 
 echo "=== 1. MOK-signing nvidia_rs modules ==="
+acquire_dma_retention_lock
 bash "${REPO_ROOT}/tools/sign_modules.sh" "${signed_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock kernel/nvidia-580-open untouched) ==="
@@ -43,6 +44,7 @@ install -d -m 0755 "${DEST_DIR}"
 stage_dma_retention_pair "${KERNEL_OPEN}" "${DEST_DIR}"
 install -m 0644 "${desktop_modules[@]}" "${REPO_ROOT}/tools/dma_retention_module.sh" "${DEST_DIR}/"
 depmod -a "${KVER}"
+exec 8<&-
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
 cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'

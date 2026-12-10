@@ -143,6 +143,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     write_module_with_build_id(distinct_image)
                     shutil.copyfile(distinct_image, old_retention)
                 read_module_build_id(old_retention, note)
+                original_retention_id = note.read_bytes()
                 if retention_build == "unpinned":
                     (loaded / "refcnt").write_text("0\n")
                 else:
@@ -309,6 +310,13 @@ class TestDevLoopScripts(unittest.TestCase):
             if other_binding_during_unbind:
                 self.assertEqual(binding.is_dir(), pci_rebind_status == 0)
                 self.assertTrue((binding.parent / "0000:02:00.0").is_dir())
+            if retention_build == "unpinned" and insmod_status:
+                expected = original_retention_id
+                if replacement_claims:
+                    replacement_note = root / ".note.gnu.build-id"
+                    read_module_build_id(retention_ko, replacement_note)
+                    expected = replacement_note.read_bytes()
+                self.assertEqual((loaded / "notes/.note.gnu.build-id").read_bytes(), expected)
             services = root / "services.log"
             return proc, services.read_text() if services.exists() else ""
 
@@ -364,6 +372,15 @@ class TestDevLoopScripts(unittest.TestCase):
             "nvidia_rs_dma_retention", "nvidia_rs_dma_retention.ko", "nvidia_rs.ko",
         ])
         self.assertNotEqual(commands[2], commands[5])
+
+    def test_failed_first_core_insert_restores_standalone_retention_if_unpinned(self):
+        for claims in (0, 1):
+            with self.subTest(claims=claims):
+                proc, _ = self.exercise_reload(retention_build="unpinned", insmod_status=87, fresh=True,
+                                               replacement_claims=claims)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stdout.count("rmmod nvidia_rs_dma_retention"), 1 if claims else 2)
+                self.assertNotIn("previous nvidia_rs core restored", proc.stderr)
 
     def test_dev_reload_unbind_pins_retention_after_preflight(self):
         for previous_core, persistenced in ((True, True), (True, False), (False, True)):

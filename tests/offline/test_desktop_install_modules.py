@@ -24,7 +24,12 @@ install() {
     esac
 }
 uname() { echo test-kernel; }
-depmod() { return "${DEPMOD_STATUS:-0}"; }
+depmod() {
+    local status=0
+    flock -n -E 89 /run/nvdriver-dma-retention.lock true || status=$?
+    [ "$status" = 89 ] || return 90
+    return "${DEPMOD_STATUS:-0}"
+}
 mokutil() { :; }
 modinfo() { echo fixture; }
 modprobe() { :; }
