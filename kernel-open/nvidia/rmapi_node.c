@@ -139,6 +139,7 @@ extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
+extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
 extern const char *nv_rs_ga10x_gsp_rm(void);
@@ -7777,6 +7778,10 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (!nv_rs_rmapi_driver_version_supported())
+        return -EPROTO;
+#endif
     if (!compat_chardev_major && imajor(inode) == (unsigned int)NV_RS_NV_MAJOR &&
         !smp_load_acquire(&nv_rs_std_major_ready))
         return -ENODEV;
@@ -7831,6 +7836,10 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
     int result;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (!nv_rs_rmapi_driver_version_supported())
+        return -EPROTO;
+#endif
     if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
         return -ENODEV;
     node = &nv_rs_rmapi_gpu_nodes[gpu];
@@ -9767,6 +9776,11 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
         nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
                                        driver_version ? strlen(driver_version) : 0);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (!nv_rs_rmapi_driver_version_supported())
+            pr_err("nvidia_rs: driver_version=%s is not supported by this GSP ABI; device opens will fail with -EPROTO\n",
+                   driver_version ? driver_version : "auto");
+#endif
     }
     nv_rs_rmapi_pending_unmap_had_busy = false;
 #ifndef NV_RS_PCI_TEST_EDU
@@ -9862,12 +9876,15 @@ int nv_rs_rmapi_node_init(void)
                     unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                 }
             }
-            if (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered &&
-                THIS_MODULE->mkobj.kobj.parent) {
-                if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
-                                             &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
-                    nv_rs_sysfs_nvidia_linked = true;
-                }
+        }
+        /* Stock nvidia.ko is a module named "nvidia": nvidia-modprobe (as run by libnvidia-ml, and from
+         * 615 on before any open) is gated on access("/sys/module/nvidia/initstate"). Present that name
+         * whenever this module owns the major-195 nodes, through the standard or the compat
+         * (compat_chardev_major, Stage 1 desktop) registration. */
+        if (nv_rs_rmapi_owns_standard_nodes() && THIS_MODULE->mkobj.kobj.parent) {
+            if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
+                                         &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
+                nv_rs_sysfs_nvidia_linked = true;
             }
         }
         nv_rs_proc_init();
