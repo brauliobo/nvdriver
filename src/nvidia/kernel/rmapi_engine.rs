@@ -17622,8 +17622,6 @@ mod tests {
         );
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(unsafe { test_iface_registry() }.has_session(deferred));
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::BUSY_RETRY.0);
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
         assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
         assert_eq!(
@@ -17631,8 +17629,43 @@ mod tests {
             status::INVALID_OBJECT_HANDLE.0
         );
         let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
-        for handle in held[1..].iter().chain(&live).copied().chain([replacement]) {
+        for handle in held.iter().chain(&live).copied().chain([replacement]) {
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_session_destroy_retry_retires_channel_with_full_completion_table() {
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_session_destroy, test_iface_registry};
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::{
+            MAX_UVM_SESSION_COMPLETIONS, UvmChannelScope, UvmChannelState, UvmDestroyParent,
+        };
+
+        let fixture = UvmFfiFixture::new();
+        let (vas, _, session) = fixture.create_vas_with_parents(0, 0);
+        let iface = unsafe { test_iface_registry() };
+        let tsg = iface.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+        let channel = iface.channel_allocate(tsg, params).unwrap();
+        let held: [u64; MAX_UVM_SESSION_COMPLETIONS] = core::array::from_fn(|_| {
+            let (handle, _) = iface.session_create().unwrap();
+            iface.begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(handle))).unwrap();
+            assert_eq!(iface.complete_retiring_session(handle), status::OK);
+            handle
+        });
+        iface.begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(session))).unwrap();
+        assert!(iface.session_is_retiring(session));
+        assert!(matches!(iface.channel_state(channel), UvmChannelState::Retiring));
+
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session) }, status::OK.0);
+        let iface = unsafe { test_iface_registry() };
+        assert!(!iface.has_channel(channel));
+        assert!(!iface.has_session(session));
+        assert!(!iface.take_completed_retiring_session(session));
+        for handle in held {
+            assert!(iface.take_completed_retiring_session(handle));
         }
     }
 

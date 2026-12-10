@@ -827,7 +827,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
         let st = retire_channel_scope(iface, scope);
         if iface.parent_ready_to_destroy(parent) {
             let (finish_st, count) =
-                finish_retiring_parent(iface, parent, &mut ab_bufs, was_retiring || st != NvStatus::OK);
+                finish_retiring_parent(iface, parent, &mut ab_bufs, st != NvStatus::OK);
             if st == NvStatus::OK && finish_st == NvStatus::OK && was_retiring {
                 iface.take_completed_retiring_session(session);
             }
