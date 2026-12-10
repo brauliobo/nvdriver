@@ -45,7 +45,8 @@ typedef uint64_t resource_size_t;
 #endif
 static unsigned int fixture_pci_module_refs;
 #define THIS_MODULE NULL
-#define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+static bool fixture_pci_module_going;
+#define try_module_get(m) ((void)(m), !fixture_pci_module_going && ++fixture_pci_module_refs)
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {bool held;};
 #define DEFINE_MUTEX(name) struct mutex name = {false}
@@ -62,6 +63,9 @@ typedef struct { bool held; } raw_spinlock_t;
 } while (0)
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
+static void kref_get(struct kref*k){assert(k->count);k->count++;}
+struct nv_rs_pci;
+static inline bool nv_rs_gpu_pm_retry_dma_leases(struct nv_rs_pci *p) { (void)p; return true; }
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask,stream;bool locked;};

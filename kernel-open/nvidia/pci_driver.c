@@ -1216,31 +1216,32 @@ int nv_rs_pci_driver_register(void)
 #endif
         return error;
     }
+    error = nv_rs_pci_retained_dma_register();
+    if (error)
+        goto fail_owner_queue;
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
-    if (error) {
-        nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
-#endif
-        nv_rs_gpu_owner_queue_destroy();
-        return error;
-    }
+    if (error)
+        goto fail_retained_dma;
     error = nv_rs_platform_driver_register();
-    if (error) {
-        pci_unregister_driver(&nv_rs_driver);
-        nv_rs_acpi_power_exit();
+    if (!error)
+        return 0;
+    pci_unregister_driver(&nv_rs_driver);
+fail_retained_dma:
+    nv_rs_acpi_power_exit();
+    nv_rs_pci_retained_dma_unregister();
+fail_owner_queue:
 #ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
+    nv_rs_sriov_drain_and_destroy_wq();
 #endif
-        nv_rs_gpu_owner_queue_destroy();
-    }
+    nv_rs_gpu_owner_queue_destroy();
     return error;
 }
 void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_pci_retained_dma_unregister();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();

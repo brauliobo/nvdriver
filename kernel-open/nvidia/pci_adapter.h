@@ -40,7 +40,9 @@ int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 void nv_rs_pci_abandon_dma_context(struct nv_rs_pci *pci, struct nv_rs_dma_context *ctx,
                                    struct nv_rs_dma_context **next);
-bool nv_rs_pci_retired_dma_ready(struct nv_rs_pci *pci);
+void nv_rs_pci_retire_gsp_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_retained_dma_register(void);
+void nv_rs_pci_retained_dma_unregister(void);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci);

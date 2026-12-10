@@ -13,7 +13,8 @@ if [ -z "${RUSTC:-}" ]; then
         RUSTC="$HOME/.cargo/bin/rustc"
     fi
 fi
-cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
+sed -n '/^void nv_rs_gpu_owner_remove(/,/^}/p' kernel-open/nvidia/gpu_owner.c > "$TASK_OUT/owner_remove.inc"
+cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel -I "$TASK_OUT" src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
 sed -n '/^static pci_ers_result_t nv_rs_aer_error_detected(/,/^static void nv_rs_aer_resume(/{ /^static void nv_rs_aer_resume(/!p; }' \
     kernel-open/nvidia/pci_driver.c > "$TASK_OUT/aer_callbacks.inc"
