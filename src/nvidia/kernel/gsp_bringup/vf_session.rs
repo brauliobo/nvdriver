@@ -114,6 +114,23 @@ struct VfClient {
     root_free_unconfirmed: bool,
 }
 
+impl VfClient {
+    fn owns_channel(self, object: u32, ch: &VfChannel) -> bool {
+        ch.client == self.handle && (object == self.handle || object == self.device || ch.handle == object || ch.parent == object)
+    }
+
+    fn free_status(&mut self, object: u32, reply: Result<u32, (i32, bool)>) -> NvStatus {
+        let root = object == self.handle;
+        let retry = self.root_free_unconfirmed;
+        self.root_free_unconfirmed |= root && ga10x::is_ga10x_ambiguous_staged(reply);
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if root && retry && matches!(st, status::INVALID_OBJECT_HANDLE | status::INVALID_CLIENT) {
+            return NvStatus::OK;
+        }
+        st
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum VfChannelPhase {
@@ -226,6 +243,11 @@ impl VfSession {
         self.clients
             .iter()
             .position(|c| c.handle != 0 && c.handle == client && c.gfid == gfid)
+    }
+
+    fn runlists_for_free(&self, client: VfClient, object: u32) -> u32 {
+        self.channels.iter().filter(|ch| client.owns_channel(object, ch))
+            .fold(0, |mask, ch| mask | (1 << ch.runlist))
     }
 
     fn record_vas(spaces: &mut [GspVaSpace], client: u32, handle: u32, pde3: u64) {
@@ -562,30 +584,28 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: u32, client: u32) -> Result<usize,
 }
 
 fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvStatus {
-    let client = gpu.vf.clients[i].handle;
+    let owner = gpu.vf.clients[i];
+    let client = owner.handle;
     let root = client == object;
-    if let Err(err) = complete_pending_vf_runlists(gpu) {
-        return rm_status(Err(err));
+    let device = owner.device == object;
+    let runlists = gpu.vf.runlists_for_free(owner, object);
+    for runlist in 0..gpu.vf.runlists.len() as u32 {
+        if runlists & (1 << runlist) != 0
+            && let Err(err) = complete_pending_vf_runlist(gpu, runlist)
+        {
+            return rm_status(Err(err));
+        }
     }
     let reply = gpu.rm_free_confirmed(client, parent, object);
-    let retry = gpu.vf.clients[i].root_free_unconfirmed;
-    if root && matches!(reply, Err((_, true))) {
-        gpu.vf.clients[i].root_free_unconfirmed = true;
-    }
-    let st = rm_status(reply.map_err(|(err, _)| err));
-    if st != NvStatus::OK
-        && !(root && retry && matches!(st, status::INVALID_OBJECT_HANDLE | status::INVALID_CLIENT))
-    {
+    let st = gpu.vf.clients[i].free_status(object, reply);
+    if st != NvStatus::OK {
         return st;
     }
-    let device = gpu.vf.clients[i].device == object;
-    for ch in &mut gpu.vf.channels {
-        if ch.client == client && (root || device || ch.handle == object || ch.parent == object) {
-            if ch.owned_method != 0 {
-                gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
-            }
-            ch.client = 0;
+    for ch in gpu.vf.channels.iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
+        if ch.owned_method != 0 {
+            gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
         }
+        ch.client = 0;
     }
     for s in gpu
         .vf
@@ -1132,10 +1152,12 @@ fn alloc_vf_channel(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let slot = gpu.vf.slot(gfid).ok_or(status::INVALID_STATE)?;
-    recover_failed_vf_channels(gpu, gfid)?;
     let Some(client_index) = gpu.vf.client(gfid, client) else {
         return Err(status::INVALID_CLIENT);
     };
+    if gpu.vf.clients[client_index].root_free_unconfirmed {
+        return Err(status::INVALID_STATE);
+    }
     if let Some(ch) = gpu
         .vf
         .channels
@@ -1147,12 +1169,6 @@ fn alloc_vf_channel(
     {
         return Err(status::INVALID_STATE);
     }
-    let channel_slot = gpu
-        .vf
-        .channels
-        .iter()
-        .position(|ch| ch.client == 0)
-        .ok_or(status::NO_FREE_FIFOS)?;
     let group = rd32(guest, 0x98);
     let tsg = gpu
         .objs
@@ -1176,14 +1192,22 @@ fn alloc_vf_channel(
         return Err(status::INVALID_STATE);
     }
     let runlist = u32::from(gpu.runlist[engine_index]);
-    let r = gpu
+    let config = gpu
         .vf
         .runlists
         .get(runlist as usize)
         .filter(|r| r.pri != 0)
-        .ok_or(status::INVALID_STATE)?;
+        .ok_or(status::INVALID_STATE)?
+        .config;
+    recover_failed_vf_channels(gpu, gfid, runlist)?;
+    let channel_slot = gpu
+        .vf
+        .channels
+        .iter()
+        .position(|ch| ch.client == 0)
+        .ok_or(status::NO_FREE_FIFOS)?;
     let start = gfid_chid_start(gfid);
-    let end = (start + VF_CHIDS).min(runlist_capacity(r.config));
+    let end = (start + VF_CHIDS).min(runlist_capacity(config));
     let chid = (start..end)
         .find(|chid| {
             !gpu.vf.channels.iter().any(|ch| {
@@ -1435,21 +1459,19 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn complete_pending_vf_runlists(gpu: &mut Ga10xGpu) -> Result<(), i32> {
-    for index in 0..gpu.vf.runlists.len() {
-        if gpu.vf.runlists[index].pending {
-            patch_vf_runlist_gfids(gpu, index as u32)?;
-        }
+fn complete_pending_vf_runlist(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
+    if gpu.vf.runlists[runlist as usize].pending {
+        patch_vf_runlist_gfids(gpu, runlist)?;
     }
     Ok(())
 }
 
 #[inline(never)]
-fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), NvStatus> {
-    complete_pending_vf_runlists(gpu).map_err(|err| rm_status(Err(err)))?;
+fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: u32, runlist: u32) -> Result<(), NvStatus> {
+    complete_pending_vf_runlist(gpu, runlist).map_err(|err| rm_status(Err(err)))?;
     for index in 0..gpu.vf.channels.len() {
         let ch = gpu.vf.channels[index];
-        if ch.client != 0 && ch.gfid == gfid && ch.phase == VfChannelPhase::Retiring {
+        if ch.client != 0 && ch.gfid == gfid && ch.runlist == runlist && ch.phase == VfChannelPhase::Retiring {
             let client_index = gpu.vf.client(gfid, ch.client).ok_or(status::INVALID_CLIENT)?;
             let status = free_vf_object(gpu, client_index, ch.parent, ch.handle);
             if status != NvStatus::OK {
@@ -1490,8 +1512,8 @@ fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
 pub(crate) fn prepare_vf_doorbell(gpu_id: u32, gfid: u32, guest_token: u32) -> Option<u32> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id)?;
-    recover_failed_vf_channels(gpu, gfid).ok()?;
     let ch = gpu.vf.channel_for_token(gfid, guest_token)?;
+    recover_failed_vf_channels(gpu, gfid, ch.runlist).ok()?;
     patch_vf_channel_hw_gfid(gpu, ch)
         .then(|| (ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))
 }
@@ -2334,6 +2356,29 @@ mod tests {
             runlist.complete_patch(|| panic!("completed runlist resubmitted")),
             Ok(())
         );
+    }
+
+    #[test]
+    fn vf_free_only_recovers_runlists_referencing_the_object() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        let client = VfClient { gfid: 1, handle: 1, device: 2, root_free_unconfirmed: false };
+        vf.channels[0] = VfChannel { client: 1, handle: 3, runlist: 1, ..vf.channels[0] };
+        vf.channels[1] = VfChannel { client: 1, handle: 4, runlist: 2, ..vf.channels[1] };
+        vf.channels[2] = VfChannel { client: 5, handle: 3, runlist: 3, ..vf.channels[2] };
+        assert_eq!(vf.runlists_for_free(client, 3), 1 << 1);
+        assert_eq!(vf.runlists_for_free(client, 1), (1 << 1) | (1 << 2));
+        assert_eq!(vf.runlists_for_free(client, 8), 0);
+    }
+
+    #[test]
+    fn root_free_timeout_requires_confirmation() {
+        let mut client = VfClient { gfid: 1, handle: 1, device: 2, root_free_unconfirmed: false };
+        assert_eq!(client.free_status(1, Err((ETIMEDOUT, false))), status::TIMEOUT);
+        assert!(!client.root_free_unconfirmed);
+        assert_eq!(client.free_status(1, Ok(status::INVALID_CLIENT.0)), status::INVALID_CLIENT);
+        assert_eq!(client.free_status(1, Ok(status::TIMEOUT.0)), status::TIMEOUT);
+        assert!(client.root_free_unconfirmed);
+        assert_eq!(client.free_status(1, Ok(status::INVALID_CLIENT.0)), NvStatus::OK);
     }
 
     #[test]
