@@ -189,6 +189,25 @@ impl VfSession {
         }
     }
 
+    fn record_channel_alloc(
+        &mut self,
+        slot: usize,
+        mut ch: VfChannel,
+        reply: Result<u32, (i32, bool)>,
+        sys: &mut ga10x_objects::SysPool,
+    ) -> Result<(), NvStatus> {
+        let st     = rm_status(reply.map_err(|(e, _)| e));
+        ch.pending = ga10x::is_ga10x_ambiguous_staged(reply);
+        if st != NvStatus::OK && !ch.pending {
+            if ch.owned_method != 0 {
+                sys.free(ch.owned_method, ch.owned_method_bytes);
+            }
+            return Err(st);
+        }
+        self.channels[slot] = ch;
+        if ch.pending { Err(st) } else { Ok(()) }
+    }
+
     fn channel_for_token(&self, gfid: u32, token: u32) -> Option<VfChannel> {
         self.slot(gfid)?;
         let chid = token & 0xfff;
@@ -1192,20 +1211,9 @@ fn alloc_vf_channel(
     );
     wr32(p, layout.process_id, unsafe { nv_rs_os_tgid() }.max(1));
     let reply = gpu.rm_alloc_staged(client, parent, channel, class, p);
-    let st = rm_status(reply.map_err(|(e, _)| e));
-    if matches!(reply, Err((_, false))) {
-        if ch.owned_method != 0 {
-            gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
-        }
-        return Err(st);
-    }
-    ch.pending = st != NvStatus::OK;
-    gpu.vf.channels[channel_slot] = ch;
-    if ch.pending {
-        return Err(st);
-    }
+    gpu.vf.record_channel_alloc(channel_slot, ch, reply, &mut gpu.sys)?;
     patch_vf_channel_hw_gfid(gpu, ch);
-    trace(gpu, 87, st.0, chid);
+    trace(gpu, 87, NvStatus::OK.0, chid);
     Ok(guest_chid)
 }
 
@@ -1913,6 +1921,54 @@ mod tests {
         assert!(vf.slot(1).is_none());
         assert!(vf.channel_for_token(1, 0).is_none());
         assert_eq!(vf.channels[0].owned_method, 0x1000);
+    }
+
+    #[test]
+    fn channel_alloc_retains_backing_only_while_firmware_may_own_it() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+
+        let pci = unsafe { fixture_pci_create() };
+        let mut sys: ga10x_objects::SysPool = unsafe { core::mem::zeroed() };
+        sys.open(pci).unwrap();
+        for (reply, status, retained) in [
+            (Ok(NvStatus::OK.0), Ok(()), true),
+            (Ok(status::NO_MEMORY.0), Err(status::NO_MEMORY), false),
+            (Err((ETIMEDOUT, false)), Err(status::TIMEOUT), false),
+            (Ok(status::TIMEOUT.0), Err(status::TIMEOUT), true),
+            (Err((EIO, true)), Err(status::INVALID_STATE), true),
+            (Err((ENOMEM, true)), Err(status::NO_MEMORY), true),
+        ] {
+            let mut vf: VfSession = unsafe { core::mem::zeroed() };
+            vf.slots[1] = ready_slot();
+            let method  = sys.alloc(0x1000).unwrap();
+            let ch      = VfChannel {
+                client: 1,
+                handle: 2,
+                gfid: 1,
+                chid: PF_CHIDS,
+                owned_method: method,
+                owned_method_bytes: 0x1000,
+                ..vf.channels[0]
+            };
+            assert_eq!(vf.record_channel_alloc(0, ch, reply, &mut sys), status);
+            assert_eq!(vf.channels[0].client != 0, retained, "{reply:?}");
+            assert_eq!(vf.channels[0].pending, retained && status.is_err(), "{reply:?}");
+            assert_eq!(vf.channel_for_token(1, 0).is_some(), status.is_ok(), "{reply:?}");
+
+            let next = sys.alloc(0x1000).unwrap();
+            assert_eq!(next != method, retained, "{reply:?}");
+            sys.free(next, 0x1000);
+            if retained {
+                assert_eq!(vf.channels[0].chid, ch.chid);
+                assert_eq!(vf.channels[0].owned_method, method);
+                sys.free(method, 0x1000);
+            }
+        }
+        assert!(sys.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
