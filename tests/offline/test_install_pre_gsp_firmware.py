@@ -14,7 +14,11 @@ RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 RETENTION = "nvidia_rs_dma_retention"
 BUILD_ID = ".note.gnu.build-id"
 HOOKS = r"""
-make() { :; }
+make() {
+    if [ -f /work/policy-during-build ]; then
+        flock /run/nvdriver-dma-retention.lock cp /work/policy-during-build /work/modprobe.d/10-site.conf
+    fi
+}
 uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() {
     for module in nvidia nvidia_rs; do
@@ -33,7 +37,15 @@ systemctl() {
 }
 modprobe() {
     case "$1" in
-        -c) /work/host-tools/modprobe -C /etc/modprobe.d -c ;;
+        -c)
+            if [ -f /work/policy-during-build ]; then
+                if flock -n /run/nvdriver-dma-retention.lock true; then
+                    echo unlocked
+                else
+                    echo locked
+                fi >> /work/policy-reads
+            fi
+            /work/host-tools/modprobe -C /etc/modprobe.d -c ;;
         hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
         *) return 1 ;;
     esac
@@ -164,7 +176,8 @@ class InstallPreGspFirmware(unittest.TestCase):
         return work / module, note
 
     def exercise(self, staged, extract="1", retention_refs=None, boot_case=None, supports_compat=True,
-                 saved_options=None, refuse_options=False, missing_note=None, persistenced=False, retry=False,
+                 saved_options=None, saved_during_build=None, refuse_policy=False, missing_note=None,
+                 persistenced=False, retry=False,
                  working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -236,6 +249,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (params / "pci_target").write_text("0000:01:00.0\n")
             if saved_options is not None:
                 (modprobe_config / "10-site.conf").write_text(saved_options)
+            if saved_during_build is not None:
+                (work / "policy-during-build").write_text(saved_during_build)
             if persistenced:
                 (work / "service-active").touch()
             (work / "firmware").mkdir()
@@ -289,11 +304,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("== verify ==", proc.stdout)
                 return proc
-            if missing_note or refuse_options:
+            if missing_note or refuse_policy:
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertNotIn("== unload ==", proc.stdout)
+                self.assertFalse((work / "unbind-events").exists())
                 self.assertFalse((work / "module-commands").exists())
                 self.assertFalse((work / "service-events").exists())
+                if saved_during_build is not None:
+                    self.assertEqual((work / "policy-reads").read_text().splitlines(), ["unlocked", "locked"])
                 return proc
             if pin_on_unbind:
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -547,17 +565,50 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         for configure in ("0", "1"):
             with self.subTest(configure=configure):
                 result = self.exercise(PACKS, saved_options="options nvidia-rs pci_target=0000:01:00.0\n",
-                                       refuse_options=True, CONFIGURE_MODPROBE=configure,
+                                       refuse_policy=True, CONFIGURE_MODPROBE=configure,
                                        MODPROBE_ARGS="runtime_engines=1 unpriv_profiling=0")
                 self.assertIn("saved nvidia_rs pci_target", result.stderr)
 
     def test_saved_profiling_requires_an_explicit_immediate_value(self):
         for configure in ("0", "1"):
             with self.subTest(configure=configure):
-                result = self.exercise(PACKS, saved_options="options nvidia-rs unpriv-profiling=0\n",
-                                       refuse_options=True, CONFIGURE_MODPROBE=configure,
-                                       MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0")
+                result = self.exercise(
+                    PACKS, saved_options="install nvidia-rs /bin/false\noptions nvidia-rs unpriv-profiling=0\n",
+                    refuse_policy=True, CONFIGURE_MODPROBE=configure, ALLOW_MODPROBE_INSTALL_BYPASS="1",
+                    MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0",
+                )
                 self.assertIn("saved nvidia_rs unpriv_profiling", result.stderr)
+
+    def test_site_install_rule_requires_explicit_bypass(self):
+        for module in ("nvidia-rs", "nvidia-r*"):
+            with self.subTest(module=module):
+                result = self.exercise(
+                    PACKS, saved_options=f"install {module} /bin/false\n", refuse_policy=True,
+                    working_core=True, retention_refs=1, persistenced=True,
+                    MODPROBE_ARGS="runtime_engines=1 pci_target=0000:01:00.0 unpriv_profiling=0",
+                )
+                self.assertIn("ALLOW_MODPROBE_INSTALL_BYPASS=1", result.stderr)
+
+    def test_explicit_site_install_rule_bypass_leaves_configuration_untouched(self):
+        _, _, args, config = self.exercise(
+            PACKS, saved_options="install nvidia_rs /bin/false\n", ALLOW_MODPROBE_INSTALL_BYPASS="1",
+        )
+        self.assertEqual(args, ["runtime_engines=1"])
+        self.assertIsNone(config)
+
+    def test_rechecks_policy_saved_during_build_under_activation_lock(self):
+        cases = (
+            ("0", "install nvidia-rs /bin/false", "ALLOW_MODPROBE_INSTALL_BYPASS=1"),
+            ("0", "options nvidia_rs unpriv_profiling=0", "saved nvidia_rs unpriv_profiling"),
+            ("1", "options nvidia_rs pci_target=0000:01:00.0", "saved nvidia_rs pci_target"),
+        )
+        for configure, policy, message in cases:
+            with self.subTest(configure=configure, policy=policy):
+                result = self.exercise(
+                    PACKS, saved_during_build=policy + "\n", refuse_policy=True,
+                    working_core=True, retention_refs=1, persistenced=True, CONFIGURE_MODPROBE=configure,
+                )
+                self.assertIn(message, result.stderr)
 
     def test_explicit_immediate_target_is_passed_to_insmod(self):
         _, _, args, _ = self.exercise(PACKS, saved_options="options nvidia_rs pci_target=0000:01:00.0\n",

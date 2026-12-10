@@ -65,9 +65,19 @@ required_options=()
 for name in pci_target unpriv_profiling; do
   [[ ${explicit_options[$name]:-0} = 1 ]] || required_options+=("$name")
 done
-if [ "${#required_options[@]}" -gt 0 ]; then
-  saved_options=$(sudo modprobe -c)
+check_saved_module_policy() {
+  local saved_policy directive module options name saved_option_pattern
+  if [[ $CONFIGURE_MODPROBE = 1 && ${#required_options[@]} = 0 ]]; then
+    return 0
+  fi
+  saved_policy=$(sudo modprobe -c)
   while read -r directive module options; do
+    if [[ $directive = install && nvidia_rs = $module && $CONFIGURE_MODPROBE != 1 &&
+          ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
+      echo "ABORT: a saved nvidia_rs modprobe install rule applies." >&2
+      echo "       Set ALLOW_MODPROBE_INSTALL_BYPASS=1 only if you intend to bypass it for the immediate load." >&2
+      exit 1
+    fi
     [[ $directive = options && $module = nvidia[_-]rs ]] || continue
     for name in "${required_options[@]}"; do
       saved_option_pattern="(^|[[:space:]])[\"']?${name/_/[-_]}="
@@ -76,8 +86,9 @@ if [ "${#required_options[@]}" -gt 0 ]; then
         exit 1
       fi
     done
-  done <<< "$saved_options"
-fi
+  done <<< "$saved_policy"
+}
+check_saved_module_policy
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -274,6 +285,7 @@ unload_driver() {
 }
 
 acquire_sudo_dma_retention_lock
+check_saved_module_policy
 require_kernel_module_build_ids
 if [ -d /sys/module/nvidia_rs ]; then
   require_loaded_module_build_id nvidia_rs
