@@ -68,7 +68,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 subprocess.run(["objcopy", "-j", note.name, "-O", "binary", retention_ko, note], check=True)
                 if retention_build != "matching":
                     note.write_bytes(b"previous build ID")
-                (loaded / "refcnt").write_text("1\n" if retention_build == "pinned" else "0\n")
+                (loaded / "holders/nvidia_rs").mkdir(parents=True)
+                (loaded / "refcnt").write_text("2\n" if retention_build == "pinned" else "1\n")
             for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
                 source = (REPO / "tools" / name).read_text()
                 (tools / name).write_text(source.replace("/sys/", f"{root}/sys/"))
@@ -89,7 +90,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 "rmmod": 'printf "rmmod %s\\n" "$*"\n'
                          'module="$TEST_ROOT/sys/module/$1"\n'
                          'if [ -f "$module/refcnt" ]; then [ "$(cat "$module/refcnt")" = 0 ] || exit 1; fi\n'
-                         'rm -r "$module"\n',
+                         'rm -r "$module"\n'
+                         'if [ "$1" = nvidia_rs ]; then\n'
+                         '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
+                         '  if [ -d "$retention/holders/nvidia_rs" ]; then\n'
+                         '    rmdir "$retention/holders/nvidia_rs"\n'
+                         '    echo "$(($(cat "$retention/refcnt") - 1))" > "$retention/refcnt"\n'
+                         '  fi\n'
+                         'fi\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
                 "systemctl": "exit 1\n",
                 "ls": "exit 0\n",
@@ -121,7 +129,10 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_dev_reload_refuses_pinned_retention_from_another_build(self):
         proc = self.exercise_reload(retention_build="pinned")
         self.assertEqual(proc.returncode, 1)
+        self.assertIn("is deferred", proc.stderr)
         self.assertIn("nvidia_rs_dma_retention is pinned", proc.stderr)
+        self.assertNotIn("bash tools/bind_dev_nodes.sh --unbind", proc.stdout)
+        self.assertNotIn("rmmod nvidia_rs\n", proc.stdout)
         self.assertNotIn("rmmod nvidia_rs_dma_retention", proc.stdout)
         self.assertNotIn("insmod ./nvidia_rs_dma_retention.ko", proc.stdout)
         self.assertNotIn("insmod driver.ko", proc.stdout)

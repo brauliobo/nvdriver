@@ -17,6 +17,7 @@
 # Exit 3 specifically reports failed udev settling after replacement and alias restoration.
 set -u
 cd "$(dirname "$0")/.." || exit 2
+. tools/dma_retention_module.sh
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
 # On a multi-GPU or data-center host this script never runs unless that is set deliberately.
 NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-}
@@ -106,6 +107,8 @@ rmmod_wait() {
     [ -e "/sys/module/$mod" ] && { echo "$mod is still loaded"; return 1; }
     return 0
 }
+
+prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
 REBIND=0
 if [ -e /sys/module/nvidia_rs ]; then
