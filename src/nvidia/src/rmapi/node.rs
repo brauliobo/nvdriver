@@ -5349,10 +5349,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
+                    event_reservation: 0,
                     atomic_pinned,
                     order: 0,
                 };
-                let waiter_idx = match self.classes.add_semsurf_waiter(waiter) {
+                let waiter_idx = match self.classes.add_semsurf_waiter(waiter, os) {
                     Ok(idx) => idx,
                     Err(st) => {
                         if atomic_pinned {

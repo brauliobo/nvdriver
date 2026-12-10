@@ -577,6 +577,19 @@ extern bool nv_rs_gpu_slot_validate_bar1(u32 minor, u32 generation, u64 aligned_
                                          u64 aligned_len, u64 raw_off, u64 *out_io_phys,
                                          u64 *out_user_addr);
 
+struct nv_rs_unix_event {
+    u32 handle;
+    u32 notify_index;
+    u32 info32;
+    u16 info16;
+    u16 reserved;
+};
+
+struct nv_rs_semsurf_event {
+    struct nv_rs_unix_event data;
+    struct list_head link;
+};
+
 /* The opened file is the owner of the clients allocated through it. `gpu` is the device
  * node's minor number in the Rust GPU table, or -1 for the control node. `control` is the
  * control file NV_ESC_REGISTER_FD associated with this file; the reference is held until
@@ -601,6 +614,7 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
+    struct list_head semsurf_events;
 };
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -676,6 +690,7 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
     context->gpu = gpu;
     context->file = file;
     INIT_LIST_HEAD(&context->userd_link);
+    INIT_LIST_HEAD(&context->semsurf_events);
     init_waitqueue_head(&context->wait);
     return context;
 }
@@ -7881,6 +7896,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
+    struct nv_rs_semsurf_event *event, *next;
     bool had_map;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
@@ -7909,6 +7925,10 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         fput(context->control);
     if (context->userd_control)
         fput(context->userd_control);
+    list_for_each_entry_safe(event, next, &context->semsurf_events, link) {
+        list_del(&event->link);
+        kfree(event);
+    }
     kfree(context);
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
@@ -8411,6 +8431,39 @@ reply:
     return 0;
 }
 
+static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top, u32 size)
+{
+    struct nv_rs_semsurf_event *event;
+    u32 more = 0, status;
+
+    if (size != 16)
+        return -EINVAL;
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+        return -ERESTARTSYS;
+    event = list_first_entry_or_null(&context->semsurf_events, struct nv_rs_semsurf_event, link);
+    if (event) {
+        list_del(&event->link);
+        more = !list_empty(&context->semsurf_events);
+        status = 0;
+    } else {
+        status = test_and_clear_bit(0, &context->events) ? 0 : NV_RS_STATUS_OBJECT_NOT_FOUND;
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (event) {
+        u64 address;
+        bool fault;
+
+        memcpy(&address, top, sizeof(address));
+        fault = copy_to_user(u64_to_user_ptr(address), &event->data, sizeof(event->data));
+        kfree(event);
+        if (fault)
+            return -EFAULT;
+    }
+    memcpy(top + 8, &more, sizeof(more));
+    memcpy(top + 12, &status, sizeof(status));
+    return 0;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -8471,16 +8524,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         goto copy_top;
     }
     if (request.command == NV_RS_ESC_RM_GET_EVENT_DATA) {
-        u32 more = 0;
-        u32 st;
-        if (request.size != 16) {
-            result = -EINVAL;
+        result = nv_rs_rmapi_get_event_data(context, top, request.size);
+        if (result)
             goto out;
-        }
-        st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
-        memcpy(top + 8, &more, sizeof(more));
-        memcpy(top + 12, &st, sizeof(st));
-        result = 0;
         goto copy_top;
     }
     /* Only NV_ESC_RM_ALLOC (0x2b) for class 0x80 (NV01_DEVICE_0) consults gpu_access
@@ -8964,6 +9010,26 @@ void nv_rs_rmapi_file_post(u64 owner)
     wake_up_interruptible(&context->wait);
 }
 
+u64 nv_rs_rmapi_semsurf_event_reserve(void)
+{
+    return (u64)(unsigned long)kmalloc(sizeof(struct nv_rs_semsurf_event), GFP_KERNEL);
+}
+
+void nv_rs_rmapi_semsurf_event_release(u64 reservation)
+{
+    kfree((void *)(unsigned long)reservation);
+}
+
+void nv_rs_rmapi_semsurf_event_post(u64 reservation, u64 owner, u32 handle, u32 status)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    struct nv_rs_semsurf_event *event = (struct nv_rs_semsurf_event *)(unsigned long)reservation;
+
+    event->data = (struct nv_rs_unix_event){ .handle = handle, .info32 = status };
+    list_add_tail(&event->link, &context->semsurf_events);
+    wake_up_interruptible(&context->wait);
+}
+
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
  * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
  * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
@@ -9034,7 +9100,7 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
     if (!(file->f_flags & O_NONBLOCK))
         poll_wait(file, &context->wait, wait);
     /* Report a posted dataless event once, matching stock `nvidia_poll`. */
-    if (test_and_clear_bit(0, &context->events))
+    if (test_and_clear_bit(0, &context->events) || !list_empty(&context->semsurf_events))
         return EPOLLPRI | EPOLLIN;
     return 0;
 }

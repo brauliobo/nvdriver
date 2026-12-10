@@ -6520,15 +6520,13 @@ fn poll_semsurf_waiters_and_queue(
                         class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
                         h_event: f.handle,
                         data: 0,
-                        status: 0,
+                        status: f.status.0,
                         callback_fn: f.callback_fn,
                         callback_arg: f.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
                     });
                     queued_remote_callback |= gpu_filter.is_some_and(|gpu| gpu != f.gpu);
-                } else if f.os_file != 0 {
-                    unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
             if n < batch.len() {

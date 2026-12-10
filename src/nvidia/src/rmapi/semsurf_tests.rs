@@ -3078,8 +3078,9 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     let mut fired = [FiredSemWaiter::default(); 4];
     assert_eq!(
         node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
-        0
+        1
     );
+    assert_eq!(fired[0].status, status::NOT_SUPPORTED);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
@@ -5045,20 +5046,22 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         1
     );
     assert_eq!(fired[0].os_file, who.owner);
+    assert_eq!(fired[0].status, status::OK);
+    assert_eq!(os.signaled_events, [event_fd]);
+    assert_eq!(os.posted_event_files, [who.owner]);
+    assert!(os.posted_semsurf_errors.is_empty());
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
     assert!(!node.classes.has_semsurf_waiters());
 
-    // 2) Permanent `INVALID_STATE` (poisoned slot on read) retires waiters in BOTH
-    //    `poll_semsurf_waiters` and `service_user_semsurf_waiters` without emitting an event
-    //    so `has_semsurf_waiters()` becomes false.
+    // 2) A poisoned slot reports INVALID_STATE through either waiter service path.
     for idx in 0..9u64 {
         let off = idx * SEMSURF_STRIDE;
         os.write_u64(tok_sem, off, 10);
         os.write_u64(tok_max, off + SEMSURF_MAX_SUBMITTED_OFF, 10);
         os.write_u64(tok_sem, off + SEMSURF_MONITORED_FENCE_OFF, u64::MAX);
     }
-    // Register two waiters on slot 0 (one to retire via poll, one after re-registering via service).
+    // Register a waiter on slot 0 for the poll path.
     let mut reg_s0 = [0u8; 32];
     reg_s0[8..16].copy_from_slice(&50u64.to_le_bytes());
     reg_s0[16..24].copy_from_slice(&60u64.to_le_bytes());
@@ -5123,6 +5126,36 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         0
     );
 
+    let callback_handle = 0xdaa1;
+    let callback_fn     = 1;
+    let callback_arg    = 42;
+    for (index, wait_val, new_val) in [(0, 50, 60), (8, 20, 0x1_0000_0050)] {
+        node.classes
+            .pin_semsurf_atomic_backing(&rec_split, index, &mut os)
+            .unwrap();
+        node.classes
+            .add_semsurf_waiter(
+                SemSurfWaiter {
+                    semsurf_id:        rec_split.id,
+                    gpu:               node.classes.find(cl, callback_handle).unwrap().gpu_id,
+                    client:            cl,
+                    handle:            callback_handle,
+                    index,
+                    wait_val,
+                    new_val,
+                    notify_handle:     0,
+                    callback_fn,
+                    callback_arg,
+                    os_record:         0,
+                    event_reservation: 0,
+                    atomic_pinned:     true,
+                    order:             0,
+                },
+                &mut os,
+            )
+            .unwrap();
+    }
+
     // Poison all 8 slots (0..8) on `tok_max`.
     for idx in 0..8u64 {
         let mut pf = SplitCasFault::new(&mut os);
@@ -5133,6 +5166,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         );
     }
 
+    let event_handle = event_fd as u32;
     // First retire slot 1's poisoned waiter via `service_user_semsurf_waiters(index=1)`.
     os.atomic_unpins.clear();
     os.signaled_events.clear();
@@ -5141,6 +5175,10 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         .service_user_semsurf_waiters(Some(rec_split.id), Some(1), None, &mut os);
     assert!(os.signaled_events.is_empty());
     assert!(os.posted_event_files.is_empty());
+    assert_eq!(
+        os.posted_semsurf_errors,
+        [(who.owner, event_handle, status::INVALID_STATE)]
+    );
     assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
     assert_eq!(
         os.read_u64(tok_sem, SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
@@ -5153,14 +5191,47 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     os.write_u64(tok_sem, slot8_off, 20);
     os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 20);
     os.atomic_unpins.clear();
+    os.posted_semsurf_errors.clear();
+    let mut reservations = 0;
     assert_eq!(
-        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
-        0
+        node.classes.poll_ready_semsurf_waiters_with_callback_reservations(
+            None,
+            &mut os,
+            fired.len(),
+            |_| {
+                reservations += 1;
+                Some(reservations)
+            },
+            |i, completion, reservation| {
+                assert_eq!(reservation.is_some(), completion.callback_fn != 0);
+                fired[i] = completion;
+            },
+        ),
+        4
     );
-    // BOTH slot 0 (poisoned read -> INVALID_STATE) and slot 8 (raise -> INSUFFICIENT_RESOURCES)
-    // must be retired without emitting events so `has_semsurf_waiters()` becomes false!
+    assert_eq!(reservations, 2);
+    assert_eq!(fired[0].status, status::INVALID_STATE);
+    assert_eq!(fired[1].status, status::INSUFFICIENT_RESOURCES);
+    for (completion, expected) in fired[2..]
+        .iter()
+        .zip([status::INVALID_STATE, status::INSUFFICIENT_RESOURCES])
+    {
+        assert_eq!(completion.status, expected);
+        assert_eq!(completion.handle, callback_handle);
+        assert_eq!(completion.callback_fn, callback_fn);
+        assert_eq!(completion.callback_arg, callback_arg);
+    }
+    assert_eq!(
+        os.posted_semsurf_errors,
+        [
+            (who.owner, event_handle, status::INVALID_STATE),
+            (who.owner, event_handle, status::INSUFFICIENT_RESOURCES),
+        ]
+    );
+    assert!(os.signaled_events.is_empty());
+    assert!(os.posted_event_files.is_empty());
     assert!(!node.classes.has_semsurf_waiters());
-    assert_eq!(os.atomic_unpins.len(), 4);
+    assert_eq!(os.atomic_unpins.len(), 8);
     assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     assert_eq!(
         os.read_u64(tok_sem, slot8_off + SEMSURF_MONITORED_FENCE_OFF),
@@ -5173,8 +5244,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     );
     assert_eq!(os.read_u64(tok_sem, slot8_off) & 0xffff_ffff, 20);
 
-    // Also confirm `service_user_semsurf_waiters` retires a slot-8 `INSUFFICIENT_RESOURCES`
-    // auto-update waiter without posting any event.
+    // Servicing slot 8 directly reports the same failure.
     os.write_u64(tok_sem, slot8_off, 10);
     os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
     assert_eq!(
@@ -5195,6 +5265,7 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     os.write_u64(tok_sem, slot8_off, 20);
     os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 20);
     os.atomic_unpins.clear();
+    os.posted_semsurf_errors.clear();
     os.signaled_events.clear();
     os.posted_event_files.clear();
     node.classes
@@ -5202,6 +5273,15 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     assert!(!node.classes.has_semsurf_waiters());
     assert!(os.signaled_events.is_empty());
     assert!(os.posted_event_files.is_empty());
+    assert_eq!(
+        os.posted_semsurf_errors,
+        [(who.owner, event_handle, status::INSUFFICIENT_RESOURCES)]
+    );
+    assert_eq!(
+        os.read_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF),
+        20
+    );
+    assert_eq!(os.read_u64(tok_sem, slot8_off) & 0xffff_ffff, 20);
     assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
 }
 
@@ -10058,21 +10138,25 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations()
             .unwrap();
         assert!(node
             .classes
-            .add_semsurf_waiter(SemSurfWaiter {
-                semsurf_id,
-                gpu: alias_gpu,
-                client,
-                handle: alias,
-                index: 0,
-                wait_val,
-                new_val: wait_val + 1,
-                notify_handle: 1,
-                callback_fn: 1,
-                callback_arg: wait_val,
-                os_record: 0,
-                atomic_pinned: true,
-                order: 0,
-            })
+            .add_semsurf_waiter(
+                SemSurfWaiter {
+                    semsurf_id,
+                    gpu: alias_gpu,
+                    client,
+                    handle: alias,
+                    index: 0,
+                    wait_val,
+                    new_val: wait_val + 1,
+                    notify_handle: 1,
+                    callback_fn: 1,
+                    callback_arg: wait_val,
+                    os_record: 0,
+                    event_reservation: 0,
+                    atomic_pinned: true,
+                    order: 0,
+                },
+                &mut os,
+            )
             .is_ok());
     }
     node.classes
@@ -10587,11 +10671,12 @@ fn sparse_recorded_semsurf_threshold_retries_on_the_next_flush() {
         callback_fn: 0,
         callback_arg: 0,
         os_record: 0,
+        event_reservation: 0,
         atomic_pinned: false,
         order: 0,
     };
     for _ in 0..super::gpu::SEMSURF_WAITERS_PER_CLIENT {
-        assert!(node.classes.add_semsurf_waiter(waiter).is_ok());
+        assert!(node.classes.add_semsurf_waiter(waiter, &mut os).is_ok());
     }
     let offset = SEMSURF_MONITORED_FENCE_OFF;
     os.write_u64(pages, offset, 17);

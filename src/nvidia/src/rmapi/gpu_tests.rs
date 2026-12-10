@@ -11886,6 +11886,7 @@ pub(in crate::rmapi) mod pr10_tests {
         user_unmaps: Vec<(OsToken, u64)>,
         pub(in crate::rmapi) signaled_events: Vec<u64>,
         pub(in crate::rmapi) posted_event_files: Vec<u64>,
+        pub(in crate::rmapi) posted_semsurf_errors: Vec<(u64, u32, nv_rs_abi::NvStatus)>,
         pub(in crate::rmapi) fail_retain_shared: bool,
         fail_user_map: bool,
         fail_match_offset: bool,
@@ -12283,6 +12284,9 @@ pub(in crate::rmapi) mod pr10_tests {
         }
         fn post_os_event_file(&mut self, file: u64) {
             self.posted_event_files.push(file);
+        }
+        fn post_semsurf_error(&mut self, _: u64, file: u64, handle: u32, error: nv_rs_abi::NvStatus) {
+            self.posted_semsurf_errors.push((file, handle, error));
         }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
             self.ctl_fds
