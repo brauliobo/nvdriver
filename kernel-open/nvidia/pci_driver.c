@@ -2,6 +2,7 @@
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/completion.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/pm.h>
@@ -330,6 +331,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
+    nv_rs_gpu_owner_aer_teardown_join(owner);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
@@ -1041,7 +1043,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
             if (worker_stopped && !nv_rs_gpu_owner_runtime_active(owner)) {
                 u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
-                quiesce_error = nv_rs_gpu_pm_aer_quiesce(gpu_id, deadline, state != pci_channel_io_normal);
+                if (state == pci_channel_io_normal)
+                    quiesce_error = nv_rs_gpu_owner_aer_teardown(owner, gpu_id, deadline);
+                else
+                    quiesce_error = nv_rs_gpu_pm_aer_quiesce(gpu_id, deadline, true);
             }
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
         }

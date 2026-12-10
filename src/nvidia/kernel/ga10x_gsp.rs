@@ -126,7 +126,7 @@ struct RevocationCheckedPciRegIo<'a> {
     last_err: i32,
     writes_succeeded: u32,
     write_failed: Option<&'a Cell<bool>>,
-    boot: bool,
+    boot_aer_aborted: Option<&'a Cell<bool>>,
 }
 
 impl<'a> RevocationCheckedPciRegIo<'a> {
@@ -140,7 +140,7 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
             last_err: 0,
             writes_succeeded: 0,
             write_failed,
-            boot: false,
+            boot_aer_aborted: None,
         }
     }
 
@@ -150,6 +150,9 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
 
     fn record_write_failure(&mut self, rc: i32) {
         self.last_err = rc;
+        if rc == EIO && let Some(aborted) = self.boot_aer_aborted {
+            record_boot_aer_abort(self.pci, aborted);
+        }
         if let Some(failed) = self.write_failed {
             failed.set(true);
         }
@@ -194,7 +197,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedPciRegIo<'_> {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        let result = if self.boot {
+        let result = if self.boot_aer_aborted.is_some() {
             crate::gsp_bringup::pci_write32_boot(self.pci, offset, value)
         } else {
             Regs(self.pci).wr_unless_revoked(offset, value)
@@ -613,7 +616,8 @@ impl msgq_gmc::Regs for RevocationCheckedPciRegIo<'_> {
     }
 
     fn write_checked(&mut self, reg: u32, value: u32, before_write: impl FnOnce()) -> Result<(), i32> {
-        crate::gsp_bringup::pci_write32_after_unless_revoked(self.pci, reg, value, before_write, self.boot)
+        let boot = self.boot_aer_aborted.is_some();
+        crate::gsp_bringup::pci_write32_after_unless_revoked(self.pci, reg, value, before_write, boot)
             .inspect_err(|&rc| self.record_write_failure(rc))
     }
 }
@@ -768,6 +772,7 @@ pub(crate) struct Ga10xGsp {
     /// Set only when the boot path itself aborted because the boot slot was cancelled
     /// (never by teardown checks or post-failure cancellation races).
     boot_cancelled: Cell<bool>,
+    boot_aer_aborted: Cell<bool>,
     /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
     /// preparation has succeeded: the FSP COT send, the FMC BootROM reset, the AD10x scrubber run, the FWSEC-FRTS
     /// run, or the GSP reset into RISC-V before booter-load. A failure before it (a firmware file missing or refused,
@@ -849,6 +854,14 @@ pub(crate) struct Ga10xGsp {
     pub static_gmc: fw::StaticInfo,
 }
 
+fn record_boot_aer_abort(pci: *mut c_void, aborted: &Cell<bool>) -> bool {
+    let recovering = unsafe { nv_rs_pci_is_aer_recovering(pci) };
+    if recovering {
+        aborted.set(true);
+    }
+    recovering
+}
+
 impl Ga10xGsp {
     fn new_into(g: &mut Self, pci: *mut c_void, gpu_id: u32) {
         g.pci = pci;
@@ -864,6 +877,14 @@ impl Ga10xGsp {
         unsafe { nv_rs_pci_is_aer_recovering(self.pci) }
     }
 
+    fn boot_aer_cancelled(&self) -> bool {
+        if self.tearing_down {
+            self.aer_recovering()
+        } else {
+            record_boot_aer_abort(self.pci, &self.boot_aer_aborted)
+        }
+    }
+
     fn is_boot_teardown_skipped(&self) -> bool {
         self.boot_generation != 0
             && crate::ga10x::is_boot_teardown_skipped(self.gpu_id, self.boot_generation)
@@ -876,7 +897,8 @@ impl Ga10xGsp {
         if slot_cancelled && !self.tearing_down && self.is_clean_boot_cancellation() {
             self.boot_cancelled.set(true);
         }
-        slot_cancelled || dma_invalidated || self.aer_recovering()
+        let aer_cancelled = self.boot_aer_cancelled();
+        slot_cancelled || dma_invalidated || aer_cancelled
     }
 
     fn is_clean_boot_cancellation(&self) -> bool {
@@ -909,7 +931,7 @@ impl Ga10xGsp {
             }
             return launch();
         }
-        if self.aer_recovering() {
+        if self.boot_aer_cancelled() {
             return Err(EIO);
         }
         if self.boot_generation == 0 {
@@ -917,7 +939,7 @@ impl Ga10xGsp {
         }
         let launch_ran = Cell::new(false);
         let r = crate::ga10x::launch_while_boot_live(self.gpu_id, self.boot_generation, || {
-            if self.aer_recovering() || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) } {
+            if self.boot_aer_cancelled() || unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) } {
                 return Err(EIO);
             }
             launch_ran.set(true);
@@ -925,7 +947,7 @@ impl Ga10xGsp {
         });
         if r.is_err()
             && !launch_ran.get()
-            && !self.aer_recovering()
+            && !self.boot_aer_cancelled()
             && !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) }
         {
             self.boot_cancelled.set(true);
@@ -934,7 +956,13 @@ impl Ga10xGsp {
     }
 
     fn launch_write(&self, addr: u32, value: u32) -> Result<(), i32> {
-        self.with_live_boot(|| crate::gsp_bringup::pci_write32_boot(self.pci, addr, value))
+        self.with_live_boot(|| {
+            crate::gsp_bringup::pci_write32_boot(self.pci, addr, value).inspect_err(|&err| {
+                if err == EIO {
+                    self.boot_aer_cancelled();
+                }
+            })
+        })
     }
 
     fn start_falcon_cpu(&self, base: u32, alias: bool) -> Result<(), i32> {
@@ -963,8 +991,8 @@ impl Ga10xGsp {
             || unsafe { self.bus_master.enable(pci) }.inspect_err(|_| enable_failed = true),
         );
         if r.is_err()
+            && !self.boot_aer_cancelled()
             && !enable_failed
-            && !self.aer_recovering()
             && !unsafe { boot_dma_invalidated_for(pci, suspend_gen) }
         {
             self.boot_cancelled.set(true);
@@ -3628,6 +3656,13 @@ impl Ga10xGsp {
         Err(EIO)
     }
 
+    fn complete_fmc_boot(&self) -> Result<(), i32> {
+        let libos = self.libos.addr();
+        self.launch_write(GSP + 0x040, libos as u32)?;
+        self.launch_write(GSP + 0x044, (libos >> 32) as u32)?;
+        self.launch_write(GSP + 0x080, 0)
+    }
+
     #[inline]
     fn is_fmc_boot(&self) -> bool {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
@@ -3754,7 +3789,10 @@ impl Ga10xGsp {
         io.poll(1_000_000, || self.is_boot_cancelled(), |io| fsp::can_send(io).map(|ready| ready.then_some(())))
             .inspect_err(|&rc| self.error(b"FSP: message queue unavailable (errno)\0", rc as u64, 0, 0, 0))?;
         self.with_live_boot(|| {
-            let mut launch_io = RevocationCheckedPciRegIo { boot: true, ..RevocationCheckedPciRegIo::new(self.pci) };
+            let mut launch_io = RevocationCheckedPciRegIo {
+                boot_aer_aborted: Some(&self.boot_aer_aborted),
+                ..RevocationCheckedPciRegIo::new(self.pci)
+            };
             fsp::send(&mut launch_io, packet.get()).map_err(|_| launch_io.errno(EINVAL))
         })?;
         self.launch_reached = true;
@@ -4028,14 +4066,15 @@ impl Ga10xGsp {
                 cc_scratch_val: 0,
             };
             self.with_live_boot(|| {
-                let mut launch_io = RevocationCheckedPciRegIo { boot: true, ..RevocationCheckedPciRegIo::new(self.pci) };
+                let mut launch_io = RevocationCheckedPciRegIo {
+                    boot_aer_aborted: Some(&self.boot_aer_aborted),
+                    ..RevocationCheckedPciRegIo::new(self.pci)
+                };
                 nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut launch_io, &args)
                     .map_err(|_| launch_io.errno(EIO))
             })?;
             self.wait_fmc_boot(&mut io, meta_dma, 5_000_000_000)?;
-            self.fwr(GSP, 0x040, self.libos.addr() as u32);
-            self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            self.fwr_unless_revoked(GSP, 0x080, 0)?;
+            self.complete_fmc_boot()?;
         } else {
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
@@ -4986,8 +5025,10 @@ impl Ga10xGsp {
             self.pci,
             self.tearing_down.then_some(&self.teardown_write_failed),
         );
-        regs.boot = matches!(submission, GmcSubmission::BootInit);
-        if regs.boot && aborted() {
+        if matches!(submission, GmcSubmission::BootInit) {
+            regs.boot_aer_aborted = Some(&self.boot_aer_aborted);
+        }
+        if regs.boot_aer_aborted.is_some() && aborted() {
             return Err(EIO);
         }
         let r = msgq_gmc::stage_command(
@@ -5964,7 +6005,9 @@ pub(crate) fn finish_boot_failure(
     let boot_cancelled = g.boot_cancelled.get();
     #[cfg(not(test))]
     let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
-    let fini = if unsafe { nv_rs_pci_is_aer_recovering(pci) } {
+    let aer_recovering = g.aer_recovering();
+    let aer_aborted = g.boot_aer_aborted.get() && aer_recovering;
+    let fini = if aer_recovering {
         g.fini_without_dma()
     } else {
         g.fini()
@@ -5973,7 +6016,7 @@ pub(crate) fn finish_boot_failure(
     let cancellation_requested = boot_cancelled && err == EIO;
     let pci_invalidated = (!pci.is_null() && pci_is_removed(pci))
         || unsafe { boot_dma_invalidated_for(pci, suspend_gen) };
-    let cancelled_cleanly = cancellation_requested
+    let cancelled_cleanly = (cancellation_requested || aer_aborted)
         && fini.dma_closed
         && fini.pending_hbm_baseline == 0
         && !g.is_boot_teardown_skipped()
@@ -6607,6 +6650,47 @@ mod tests {
         );
         assert!(gsp.boot_cancelled.get());
         assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn fmc_completion_preserves_live_writes_and_refuses_each_write_during_aer() {
+        use crate::ga10x::{reset_slots_for_test, test_reserve_boot_slot};
+        use crate::gsp_bringup::{
+            test_quarantine_lock, test_with_pci_before_write_hook, test_with_pci_register_writes,
+        };
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let gpu_id = 0x3a07;
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, gpu_id);
+        gsp.boot_generation = test_reserve_boot_slot(pci, gpu_id);
+        gsp.libos.mapping.address = 0x1234_5678_9abc_def0;
+        let completion = [(GSP + 0x040, 0x9abc_def0), (GSP + 0x044, 0x1234_5678), (GSP + 0x080, 0)];
+        let regs = [(GSP + 0x040, 0), (GSP + 0x0f4, 0)];
+        let mut io = RevocationCheckedPciRegIo::new(pci);
+        let writes = test_with_pci_register_writes(pci, regs, None, || {
+            assert_eq!(gsp.wait_fmc_boot(&mut io, 0x1234, 0), Ok(()));
+            assert_eq!(gsp.complete_fmc_boot(), Ok(()));
+        });
+        assert_eq!(writes, completion);
+
+        for (i, &(offset, _)) in completion.iter().enumerate() {
+            unsafe { fixture_pci_set_aer_recovering(pci, false) };
+            let writes = test_with_pci_register_writes(pci, regs, None, || {
+                assert_eq!(gsp.wait_fmc_boot(&mut io, 0x1234, 0), Ok(()));
+                test_with_pci_before_write_hook(
+                    pci, offset, 0,
+                    move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                    || assert_eq!(gsp.complete_fmc_boot(), Err(EIO)),
+                );
+            });
+            assert_eq!(writes, completion[..i]);
+        }
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
     }
 

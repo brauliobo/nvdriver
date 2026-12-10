@@ -7,6 +7,14 @@
 #define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
 #define NV_RS_PM_QUARANTINE_UNCONFIRMED      4u
 
+static inline bool nv_rs_aer_wait_teardown(struct completion *done, unsigned long deadline)
+{
+    long remaining = deadline - jiffies;
+
+    return remaining > 0 && wait_for_completion_timeout(done, remaining) &&
+           time_before(jiffies, deadline);
+}
+
 struct nv_rs_pci;
 extern u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease, bool nonblocking);
 

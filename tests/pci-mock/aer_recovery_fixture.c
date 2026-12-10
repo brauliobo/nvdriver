@@ -31,6 +31,22 @@ static void advance_to_wakeup(wait_queue_head_t queue, unsigned long expires)
 #define wait_event_timeout(queue, ready, remaining) \
     ((ready) || (advance_to_wakeup(queue, jiffies + (remaining)), (ready)))
 
+struct completion {
+    unsigned long complete_at;
+    bool done;
+};
+
+static unsigned long wait_for_completion_timeout(struct completion *completion, unsigned long remaining)
+{
+    if (!completion->done) {
+        unsigned long expires = jiffies + remaining;
+
+        completion->done = completion->complete_at <= expires;
+        jiffies = completion->done ? completion->complete_at : expires;
+    }
+    return completion->done;
+}
+
 #include "pci_aer.h"
 
 struct nv_rs_pci { u32 gpu_id; };
@@ -73,4 +89,22 @@ int main(void)
            NV_RS_PM_QUARANTINE_PERMANENT);
     assert(jiffies == release.tick && waits == 5);
     puts("PCI AER quarantine: 5 cases passed");
+
+    struct completion stalled = { .complete_at = 30 };
+    jiffies = 10;
+    assert(!nv_rs_aer_wait_teardown(&stalled, 20));
+    assert(jiffies == 20 && !stalled.done);
+    assert(!nv_rs_aer_wait_teardown(&stalled, 20));
+    assert(jiffies == 20 && !stalled.done);
+
+    struct completion at_deadline = { .complete_at = 20 };
+    jiffies = 10;
+    assert(!nv_rs_aer_wait_teardown(&at_deadline, 20));
+    assert(jiffies == 20 && at_deadline.done);
+
+    struct completion joined = { .complete_at = 14 };
+    jiffies = 10;
+    assert(nv_rs_aer_wait_teardown(&joined, 20));
+    assert(jiffies == 14 && joined.done);
+    puts("PCI AER teardown deadline: 4 cases passed");
 }

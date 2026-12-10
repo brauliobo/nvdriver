@@ -15,6 +15,36 @@ unsafe extern "C" {
     fn fixture_volta_video_pte(address: u64) -> u64;
 }
 #[test]
+fn boot_write_checks_removal_and_alignment_before_aer() {
+    unsafe extern "C" {
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        fn nv_rs_pci_write32_boot(
+            pci: *mut c_void,
+            offset: u64,
+            value: u32,
+            before_write: Option<extern "C" fn(*mut c_void)>,
+            ctx: *mut c_void,
+        ) -> i32;
+    }
+
+    let _guard = OS_MOCK_LOCK.lock().unwrap();
+    let pci = unsafe { fixture_pci_create() };
+    let write = |pci, offset| unsafe {
+        nv_rs_pci_write32_boot(pci, offset, 1, None, core::ptr::null_mut())
+    };
+    assert_eq!(write(core::ptr::null_mut(), 0x50), -22);
+    assert_eq!(write(pci, 0x50), 0);
+    unsafe { fixture_pci_set_aer_recovering(pci, true) };
+    assert_eq!(write(pci, 0x50), -5);
+    assert_eq!(write(pci, 0x51), -22);
+    unsafe { fixture_pci_remove(pci) };
+    assert_eq!(write(pci, 0x50), -19);
+    assert_eq!(write(pci, 0x51), -22);
+    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+}
+
+#[test]
 fn actual_rust_backend_links_actual_c_adapter() {
     let _guard = OS_MOCK_LOCK.lock().unwrap();
     let pci = unsafe { fixture_pci_create() };

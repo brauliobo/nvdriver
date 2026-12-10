@@ -171,24 +171,27 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
  if(offset!=0x50)return -EINVAL;
  fixture_register_value=value;return 0;
 }
-int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
-                                                  void (*before_write)(void *), void *ctx)
+static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
+                                     void (*before_write)(void *), void *ctx, bool boot)
 {
  if(!p || (offset & 3))return -EINVAL;
  if(p->removed)return -ENODEV;
- if(nv_rs_pci_is_suspend_dma_revoked(p))return -EIO;
+ if(nv_rs_pci_is_suspend_dma_revoked(p) || (boot && nv_rs_pci_is_aer_recovering(p)))return -EIO;
  if (before_write) {
   if (offset != 0x50) return -EINVAL;
   before_write(ctx);
  }
  return nv_rs_pci_write32(p,offset,value);
 }
+int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
+                                                  void (*before_write)(void *), void *ctx)
+{
+ return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, false);
+}
 int nv_rs_pci_write32_boot(struct nv_rs_pci *p, u64 offset, u32 value,
                          void (*before_write)(void *), void *ctx)
 {
-    if (nv_rs_pci_is_aer_recovering(p))
-        return -EIO;
-    return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, before_write, ctx);
+ return nv_rs_pci_write32_checked(p, offset, value, before_write, ctx, true);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
 {

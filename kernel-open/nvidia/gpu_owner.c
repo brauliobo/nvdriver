@@ -23,6 +23,9 @@
 #include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#ifndef NV_RS_PCI_TEST_EDU
+#include "pci_aer.h"
+#endif
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
@@ -34,6 +37,13 @@ struct nv_rs_gpu_owner {
     struct mutex operation;
     struct mutex diagnostic_open;
     wait_queue_head_t diagnostic_wait;
+#ifndef NV_RS_PCI_TEST_EDU
+    struct work_struct aer_teardown;
+    struct completion aer_teardown_done;
+    unsigned long aer_teardown_deadline;
+    u32 aer_teardown_gpu_id;
+    int aer_teardown_error;
+#endif
     bool retiring_dma;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
@@ -1152,6 +1162,34 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_gpu_pm_aer_quiesce(u32 gpu_id, unsigned long deadline, bool skip_teardown);
+
+static void nv_rs_gpu_owner_aer_teardown_work(struct work_struct *work)
+{
+    struct nv_rs_gpu_owner *owner = container_of(work, struct nv_rs_gpu_owner, aer_teardown);
+
+    owner->aer_teardown_error = nv_rs_gpu_pm_aer_quiesce(owner->aer_teardown_gpu_id,
+                                                        owner->aer_teardown_deadline, false);
+    complete_all(&owner->aer_teardown_done);
+}
+
+int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id, unsigned long deadline)
+{
+    lockdep_assert_held(&owner->diagnostic_open);
+    if (!time_before(jiffies, deadline) || !completion_done(&owner->aer_teardown_done))
+        return -ETIMEDOUT;
+
+    owner->aer_teardown_deadline = deadline;
+    owner->aer_teardown_gpu_id = gpu_id;
+    reinit_completion(&owner->aer_teardown_done);
+    queue_work(system_unbound_wq, &owner->aer_teardown);
+    if (!nv_rs_aer_wait_teardown(&owner->aer_teardown_done, deadline))
+        return -ETIMEDOUT;
+    return owner->aer_teardown_error;
+}
+#endif
+
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
 {
     if (!owner)
@@ -1332,6 +1370,11 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
+#ifndef NV_RS_PCI_TEST_EDU
+    INIT_WORK(&owner->aer_teardown, nv_rs_gpu_owner_aer_teardown_work);
+    init_completion(&owner->aer_teardown_done);
+    complete_all(&owner->aer_teardown_done);
+#endif
     mutex_init(&owner->runtime_lifecycle_lock);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
@@ -1488,6 +1531,13 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
         owner->open_registered = false;
     }
 }
+
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_gpu_owner_aer_teardown_join(struct nv_rs_gpu_owner *owner)
+{
+    flush_work(&owner->aer_teardown);
+}
+#endif
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {

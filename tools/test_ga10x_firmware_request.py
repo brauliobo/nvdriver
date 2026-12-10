@@ -667,6 +667,7 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, boot_cancelled: core::cell::Cell<bool>,
+        boot_aer_aborted: core::cell::Cell<bool>,
         gpu_id: u32, boot_generation: u64, suspend_gen: u64,
     }
     impl Ga10xGsp {
@@ -676,6 +677,7 @@ mod attach {
         fn is_boot_cancelled(&self) -> bool {
             unsafe { (*self.pci.cast::<Device>()).boot_invalidated(self.suspend_gen) }
         }
+        fn aer_recovering(&self) -> bool { false }
         fn is_boot_teardown_skipped(&self) -> bool { false }
         fn enable_boot_bus_master(&mut self) -> Result<(), i32> {
             let pci = self.pci;
@@ -705,8 +707,6 @@ mod attach {
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn nv_rs_pci_is_aer_recovering(_: *mut c_void) -> bool { false }
     @ALLOC_STATE@
     @BOOT_FAILURE@
     @FINISH_BOOT_FAILURE@

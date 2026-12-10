@@ -2348,20 +2348,22 @@ impl NativeDeviceIdentity {
     }
 }
 
-const QUARANTINE_PUBLISHING: u64 = 1 << 63;
-const QUARANTINE_ADDRESS_WIDE: u64 = 1 << 62;
-const QUARANTINE_FLAGS: u64 = QUARANTINE_PUBLISHING | QUARANTINE_ADDRESS_WIDE;
+const QUARANTINE_ADDRESS_WIDE: u64 = 1 << 63;
+const QUARANTINE_EMPTY: u32 = 0;
+const QUARANTINE_PUBLISHING: u32 = 1;
+const QUARANTINE_PUBLISHED: u32 = 2;
+const MAX_QUARANTINED_IDENTITIES_PER_ADDRESS: usize = 16;
 
-struct DmaQuarantineEntry {
-    key: AtomicU64,
+struct DmaQuarantineIdentity {
+    state: AtomicU32,
     dsn: AtomicU64,
     config: AtomicU64,
 }
 
-impl DmaQuarantineEntry {
+impl DmaQuarantineIdentity {
     const fn new() -> Self {
         Self {
-            key: AtomicU64::new(0),
+            state: AtomicU32::new(QUARANTINE_EMPTY),
             dsn: AtomicU64::new(0),
             config: AtomicU64::new(0),
         }
@@ -2375,15 +2377,71 @@ impl DmaQuarantineEntry {
     }
 }
 
+struct DmaQuarantineAddress {
+    key: AtomicU64,
+    identities: [DmaQuarantineIdentity; MAX_QUARANTINED_IDENTITIES_PER_ADDRESS],
+}
+
+impl DmaQuarantineAddress {
+    const fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            identities: [const { DmaQuarantineIdentity::new() }; MAX_QUARANTINED_IDENTITIES_PER_ADDRESS],
+        }
+    }
+
+    fn record(&self, device: NativeDeviceIdentity) {
+        for entry in &self.identities {
+            match entry.state.compare_exchange(
+                QUARANTINE_EMPTY,
+                QUARANTINE_PUBLISHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    entry.dsn.store(device.dsn, Ordering::Relaxed);
+                    entry.config.store(device.config, Ordering::Relaxed);
+                    entry.state.store(QUARANTINE_PUBLISHED, Ordering::Release);
+                    return;
+                }
+                Err(QUARANTINE_PUBLISHED) => {
+                    let previous = entry.identity();
+                    if previous.matches(device) {
+                        if previous != device && (previous.dsn == 0 || previous.dsn != device.dsn) {
+                            self.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
+                        }
+                        return;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        self.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
+    }
+
+    fn blocks_identity(&self, device: NativeDeviceIdentity) -> bool {
+        let mut published = false;
+        for entry in &self.identities {
+            match entry.state.load(Ordering::Acquire) {
+                QUARANTINE_PUBLISHING => return true,
+                QUARANTINE_PUBLISHED if entry.identity().matches(device) => return true,
+                QUARANTINE_PUBLISHED => published = true,
+                _ => {}
+            }
+        }
+        !published
+    }
+}
+
 struct DmaQuarantineSet {
-    entries: [DmaQuarantineEntry; MAX_QUARANTINED_GPUS],
+    addresses: [DmaQuarantineAddress; MAX_QUARANTINED_GPUS],
     overflow: AtomicBool,
 }
 
 impl DmaQuarantineSet {
     const fn new() -> Self {
         Self {
-            entries: [const { DmaQuarantineEntry::new() }; MAX_QUARANTINED_GPUS],
+            addresses: [const { DmaQuarantineAddress::new() }; MAX_QUARANTINED_GPUS],
             overflow: AtomicBool::new(false),
         }
     }
@@ -2391,44 +2449,18 @@ impl DmaQuarantineSet {
     #[inline(never)]
     fn record(&self, gpu_id: u32, device: NativeDeviceIdentity) {
         let key = u64::from(gpu_id) + 1;
-        let mut same_address = None;
-        for entry in &self.entries {
-            let state = match entry.key.compare_exchange(
-                0,
-                key | QUARANTINE_PUBLISHING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    entry.dsn.store(device.dsn, Ordering::Relaxed);
-                    entry.config.store(device.config, Ordering::Relaxed);
-                    entry.key.fetch_and(!QUARANTINE_PUBLISHING, Ordering::Release);
-                    return;
-                }
-                Err(state) => state,
-            };
-            if state & !QUARANTINE_FLAGS != key {
-                continue;
-            }
-            same_address = Some(entry);
-            if state & QUARANTINE_ADDRESS_WIDE != 0 {
+        for address in &self.addresses {
+            let state = address.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .unwrap_or_else(|state| state);
+            if state == 0 || state == key {
+                address.record(device);
                 return;
             }
-            if state == key {
-                let previous = entry.identity();
-                if previous.matches(device) {
-                    if previous != device && (previous.dsn == 0 || previous.dsn != device.dsn) {
-                        entry.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
-                    }
-                    return;
-                }
+            if state & !QUARANTINE_ADDRESS_WIDE == key {
+                return;
             }
         }
-        if let Some(entry) = same_address {
-            entry.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
-        } else {
-            self.overflow.store(true, Ordering::Release);
-        }
+        self.overflow.store(true, Ordering::Release);
     }
 
     #[inline(never)]
@@ -2437,18 +2469,21 @@ impl DmaQuarantineSet {
             return true;
         }
         let key = u64::from(gpu_id) + 1;
-        self.entries.iter().any(|entry| {
-            let state = entry.key.load(Ordering::Acquire);
-            state & !QUARANTINE_FLAGS == key
-                && (state != key || device.is_none_or(|device| entry.identity().matches(device)))
+        self.addresses.iter().any(|address| {
+            let state = address.key.load(Ordering::Acquire);
+            state & !QUARANTINE_ADDRESS_WIDE == key
+                && (state != key || device.is_none_or(|device| address.blocks_identity(device)))
         })
     }
 
     #[cfg(test)]
     fn reset_for_test(&self) {
         self.overflow.store(false, Ordering::Release);
-        for entry in &self.entries {
-            entry.key.store(0, Ordering::Release);
+        for address in &self.addresses {
+            address.key.store(0, Ordering::Release);
+            for entry in &address.identities {
+                entry.state.store(QUARANTINE_EMPTY, Ordering::Release);
+            }
         }
     }
 }
@@ -6403,7 +6438,7 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn native_dma_quarantine_preserves_distinct_serials_until_capacity_is_exhausted() {
+    fn native_dma_quarantine_preserves_distinct_serials_and_bounds_each_address() {
         let set = DmaQuarantineSet::new();
         let address = 0x100;
         let device = |dsn| NativeDeviceIdentity { dsn, config: 0 };
@@ -6415,16 +6450,25 @@ mod tests {
         assert!(set.is_quarantined(address, Some(device(2))));
         assert!(!set.is_quarantined(address, Some(device(3))));
 
-        for dsn in 3..=MAX_QUARANTINED_GPUS as u64 {
+        let capacity = MAX_QUARANTINED_IDENTITIES_PER_ADDRESS as u64;
+        for dsn in 3..=capacity {
             assert!(!set.is_quarantined(address, Some(device(dsn))));
             set.record(address, device(dsn));
             assert!(set.is_quarantined(address, Some(device(dsn))));
         }
-        let healthy = device(MAX_QUARANTINED_GPUS as u64 + 2);
-        assert!(!set.is_quarantined(address, Some(healthy)));
-        set.record(address, device(MAX_QUARANTINED_GPUS as u64 + 1));
-        assert!(set.is_quarantined(address, Some(healthy)));
-        assert!(!set.is_quarantined(address + 1, None));
+        let replacement = device(capacity + 2);
+        assert!(!set.is_quarantined(address, Some(replacement)));
+        set.record(address, device(capacity + 1));
+        assert!(set.is_quarantined(address, Some(replacement)));
+        for dsn in capacity + 2..=capacity * 2 {
+            set.record(address, device(dsn));
+        }
+        for offset in 1..MAX_QUARANTINED_GPUS as u32 {
+            set.record(address + offset, device(1));
+            assert!(set.is_quarantined(address + offset, Some(device(1))));
+            assert!(!set.is_quarantined(address + offset, Some(device(2))));
+        }
+        assert!(!set.is_quarantined(address + MAX_QUARANTINED_GPUS as u32, None));
     }
 
     #[test]
