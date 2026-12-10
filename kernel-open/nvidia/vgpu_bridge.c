@@ -13,7 +13,9 @@
 #include <linux/printk.h>
 #include "vgpu_bridge.h"
 
-extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
+extern int nv_rs_vgpu_ffi_provision_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes);
+extern void nv_rs_vgpu_ffi_unprovision_vf(u32 pf_gpu_id, u32 gfid);
+extern int nv_rs_vgpu_ffi_attach_vf(int vf_handle, u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 				    u64 bar1_size_bytes, u32 boot42_override,
 				    void *cb_ctx);
 extern int nv_rs_vgpu_ffi_detach_vf(int vf_handle);
@@ -40,6 +42,8 @@ void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c);
 struct nv_rs_vgpu_cb_ctx {
 	struct nv_rs_vgpu_host_callbacks ops;
 	void *opaque;
+	u32 pf_gpu_id;
+	u32 gfid;
 };
 
 #define NV_RS_VGPU_MAX_SLOTS 16
@@ -131,7 +135,7 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 			 void *opaque)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
-	int handle;
+	int handle, rc;
 
 	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma)
 		return -EINVAL;
@@ -142,21 +146,40 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 
 	ctx->ops = *cbs;
 	ctx->opaque = opaque;
+	ctx->pf_gpu_id = pf_gpu_id;
+	ctx->gfid = gfid;
 
 	mutex_lock(&nv_rs_vgpu_lock);
-	handle = nv_rs_vgpu_ffi_attach_vf(pf_gpu_id, gfid, vram_bytes,
-					  bar1_size_bytes, boot42_override, ctx);
-	if (handle >= 0 && handle < NV_RS_VGPU_MAX_SLOTS) {
-		nv_rs_vgpu_ctxs[handle] = ctx;
-	} else {
-		if (handle >= 0) {
-			nv_rs_vgpu_ffi_detach_vf(handle);
-			handle = -ENOSPC;
+	for (handle = 0; handle < NV_RS_VGPU_MAX_SLOTS; handle++) {
+		if (!nv_rs_vgpu_ctxs[handle]) {
+			nv_rs_vgpu_ctxs[handle] = ctx;
+			break;
 		}
-		kfree(ctx);
 	}
 	mutex_unlock(&nv_rs_vgpu_lock);
-	return handle;
+	if (handle == NV_RS_VGPU_MAX_SLOTS) {
+		kfree(ctx);
+		return -EBUSY;
+	}
+
+	rc = nv_rs_vgpu_ffi_provision_vf(pf_gpu_id, gfid, vram_bytes);
+	if (rc)
+		goto release_slot;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_attach_vf(handle, pf_gpu_id, gfid, vram_bytes,
+				      bar1_size_bytes, boot42_override, ctx);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	if (!rc)
+		return handle;
+
+	nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id, gfid);
+release_slot:
+	mutex_lock(&nv_rs_vgpu_lock);
+	nv_rs_vgpu_ctxs[handle] = NULL;
+	mutex_unlock(&nv_rs_vgpu_lock);
+	kfree(ctx);
+	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
@@ -167,14 +190,19 @@ int nv_rs_vgpu_detach_vf(int vf_handle)
 
 	mutex_lock(&nv_rs_vgpu_lock);
 	rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
-	if (rc == 0 && vf_handle >= 0 && vf_handle < NV_RS_VGPU_MAX_SLOTS) {
+	if (!rc)
 		ctx = nv_rs_vgpu_ctxs[vf_handle];
-		nv_rs_vgpu_ctxs[vf_handle] = NULL;
-	}
 	mutex_unlock(&nv_rs_vgpu_lock);
 
+	if (rc)
+		return rc;
+
+	nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid);
+	mutex_lock(&nv_rs_vgpu_lock);
+	nv_rs_vgpu_ctxs[vf_handle] = NULL;
+	mutex_unlock(&nv_rs_vgpu_lock);
 	kfree(ctx);
-	return rc;
+	return 0;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
 

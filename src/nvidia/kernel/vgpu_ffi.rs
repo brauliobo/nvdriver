@@ -473,12 +473,24 @@ unsafe fn slot_mut(vf_handle: i32) -> Option<&'static mut VgpuSlot> {
     }
 }
 
-/// Allocates and attaches a VF mediator session. Returns `vf_handle >= 0` or `-errno`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_vgpu_ffi_provision_vf(pf_gpu_id: u32, gfid: u32, vram_bytes: u64) -> i32 {
+    let bytes = VgpuStaticProfile::ga106_vgpu(vram_bytes, None).vram_bytes;
+    if crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, bytes) { 0 } else { ENODEV }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id: u32, gfid: u32) {
+    let _ = crate::gsp_bringup::unprovision_vf_vmmu(pf_gpu_id, gfid);
+}
+
+/// Allocates and attaches the mediator for a provisioned VF. Returns zero or `-errno`.
 ///
 /// # Safety
 /// Caller serializes access via `vgpu_bridge.c` mutex and keeps `cb_ctx` valid until detach.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
+    vf_handle: i32,
     pf_gpu_id: u32,
     gfid: u32,
     vram_bytes: u64,
@@ -490,7 +502,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         return EINVAL;
     }
     let slots = unsafe { &mut *ptr::addr_of_mut!(VGPU_SLOTS) };
-    let Some(idx) = slots.iter().position(|s| !s.in_use) else {
+    let Some(slot) = slots.get_mut(vf_handle as usize).filter(|slot| !slot.in_use) else {
         return EBUSY;
     };
     let raw = unsafe { nv_rs_vgpu_kvzalloc(mem::size_of::<VgpuSession>()) };
@@ -522,17 +534,9 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         },
     )
     .with_bar1_size(bar1_size_bytes);
-    if !crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, profile.vram_bytes) {
-        unsafe {
-            nv_rs_vgpu_kvfree(sd_ptr.cast());
-            nv_rs_vgpu_kvfree(gr_ptr.cast());
-            nv_rs_vgpu_kvfree(raw);
-        }
-        return ENODEV;
-    }
     unsafe { (&mut *session_ptr).init_in_place(gfid, profile) };
 
-    slots[idx] = VgpuSlot {
+    *slot = VgpuSlot {
         in_use: true,
         blobs_ready: false,
         pf_gpu_id,
@@ -542,10 +546,10 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         static_data: sd_ptr,
         gr_static: gr_ptr,
     };
-    idx as i32
+    0
 }
 
-/// Detaches and frees a VF mediator session, unprovisioning its VMMU mapping.
+/// Detaches and frees a VF mediator session.
 ///
 /// # Safety
 /// Caller holds the vGPU bridge lock and passes a valid `vf_handle`.
@@ -554,10 +558,6 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(vf_handle: i32) -> i32 {
     let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
         return ENODEV;
     };
-    #[cfg(not(nv_rs_edu_guest))]
-    {
-        let _ = crate::gsp_bringup::unprovision_vf_vmmu(slot.pf_gpu_id, slot.gfid);
-    }
     let ptr = slot.session.cast::<c_void>();
     let sd_ptr = slot.static_data.cast::<c_void>();
     let gr_ptr = slot.gr_static.cast::<c_void>();
