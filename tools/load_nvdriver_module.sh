@@ -47,6 +47,9 @@ case "$mode" in
             exit 1
         fi
         ;;
+    --check-saved-retention)
+        restore_saved_retention "$1" 0
+        ;;
     --restore-desktop)
         restore_saved_desktop_modules "$1"
         ;;

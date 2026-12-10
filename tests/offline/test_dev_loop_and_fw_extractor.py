@@ -100,7 +100,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 (root / "sys/module/nvidia_rs_drm").mkdir(parents=True)
                 (root / "nvidia_rs_drm.ko").touch()
             (root / "driver.ko").touch()
-            if previous_core or retention_build == "matching":
+            if not fresh and (previous_core or retention_build != "pins on unbind"):
                 prior = root / ("saved/nvidia_rs.ko" if previous_explicit else "old/nvidia_rs.ko")
                 prior.parent.mkdir()
                 write_module_with_build_id(prior)
@@ -170,6 +170,9 @@ class TestDevLoopScripts(unittest.TestCase):
                     'SAVED_ALIASES=\n', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
+            flock = shutil.which("flock")
+            if flock is None:
+                self.skipTest("util-linux flock is required")
             commands = {
                 "sudo": 'case "$1" in\n'
                 '-n) shift; exec "$0" "$@" ;;\n'
@@ -184,15 +187,19 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  touch "$TEST_ROOT/settle-held-lock"; exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "flock": 'if [ "$1" = -x ] && [ "$TEST_LOSE_BINDING" = 1 ]; then\n'
-                         '  /usr/bin/flock "$@" || exit 1\n'
+                         '  "$TEST_FLOCK" "$@" || exit 1\n'
                          '  rmdir "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF" || exit 1\n'
                          '  echo "lock:removed selected binding" >> "$TEST_ROOT/services.log"\n'
-                         'else exec /usr/bin/flock "$@"; fi\n',
+                         'else exec "$TEST_FLOCK" "$@"; fi\n',
                 "insmod": 'if flock -n "$TEST_ROOT/run/nvdriver-dma-retention.lock" true; then exit 93; fi\n'
                           'printf "insmod %s\\n" "$*"\n'
                           'case "$1" in\n'
                           '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;;\n'
                           '*nvidia_rs_drm.ko) exit "$TEST_DRM_STATUS" ;;\n'
+                          '*/nvidia_rs_dma_retention.ko)\n'
+                          '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
+                          '  mkdir -p "$retention/notes" "$retention/holders"\n'
+                          '  objcopy -j .note.gnu.build-id -O binary "$1" "$retention/notes/.note.gnu.build-id";;\n'
                           'driver.ko)\n'
                           '  [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
                           '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
@@ -256,7 +263,7 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir = root / "tmp"
             tmp_dir.mkdir()
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td, TMPDIR=str(tmp_dir),
-                       NV_RS_DEV_RELOAD_BDF=bdf,
+                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_FLOCK=flock,
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_STATUS=str(pci_unbind_status),
                        TEST_PCI_REBIND_STATUS=str(pci_rebind_status),
@@ -453,18 +460,18 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, **options)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
-                self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
-                if not options.get("start_status"):
+                self.assertEqual(calls.count("start nvidia-persistenced"), int(not options.get("bind_status")), calls)
+                if not options.get("start_status") and not options.get("bind_status"):
                     self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 2)
                 if not any(options.get(key) for key in ("bind_status", "display_status", "start_status", "verify_status")):
                     self.assertLess(calls.index("start nvidia-persistenced"), calls.index("health:post"))
                 else:
                     self.assertNotIn("health:post", calls)
-                if options.get("start_status") or options.get("verify_status"):
+                if (options.get("start_status") or options.get("verify_status")) and not options.get("bind_status"):
                     self.assertIn("failed to restore nvidia-persistenced", proc.stderr)
 
     def test_unsafe_replacement_does_not_restart_persistence(self):
-        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+        for options in ({}, {"display_status": 1}):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, restore_health_status=1, **options)
                 self.assertNotEqual(proc.returncode, 0)
@@ -473,7 +480,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertNotIn("health:post", calls)
 
     def test_persistence_needs_live_core_after_passive_check(self):
-        for state, options in (("missing", {}), ("going", {"bind_status": 1}),
+        for state, options in (("missing", {}), ("going", {}),
                                ("missing", {"display_status": 1}), ("coming", {"settle_status": 1})):
             with self.subTest(state=state, options=options):
                 proc, calls = self.exercise_reload(persisted=True, restore_state=state, **options)
@@ -483,7 +490,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("nvidia_rs is not live", proc.stderr)
 
     def test_persistence_start_timeout_stops_reload_without_gpu_probe(self):
-        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+        for options in ({}, {"display_status": 1}):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, start_timeout=True, **options)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
@@ -498,8 +505,8 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(persisted=True, settle_status=1, **options)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
-                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
-                if not options.get("start_timeout"):
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), int(not options.get("bind_status")), calls)
+                if not options.get("start_timeout") and not options.get("bind_status"):
                     self.assertIn("start nvidia-persistenced", calls)
                 self.assertNotIn("health:post", calls)
 
@@ -511,6 +518,24 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_does_not_start_persistence_when_new_core_insertion_fails(self):
         proc, calls = self.exercise_reload(persisted=True, insmod_status=1)
         self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("start nvidia-persistenced", calls)
+
+    def test_failed_new_core_keeps_failure_after_restoring_matching_snapshot(self):
+        proc, calls = self.exercise_reload("nvidia12", retention_build="matching", persisted=True,
+                                           display_status=0, drm_status=0, insmod_status=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("previous nvidia_rs core restored", proc.stderr)
+        self.assertIn("--bind --only nvidia12", proc.stdout)
+        self.assertIn("nvidia_rs_modeset.ko", proc.stdout)
+        self.assertIn("nvidia_rs_drm.ko", proc.stdout)
+        self.assertIn("pci:bind ", calls)
+        self.assertIn("start nvidia-persistenced", calls)
+        self.assertNotIn("health:post", calls)
+
+    def test_reload_with_missing_selected_binding_does_not_restart_persistence(self):
+        proc, calls = self.exercise_reload(retention_build="matching", persisted=True, pci_rebind_status=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("failed to restore the binding", proc.stderr)
         self.assertNotIn("start nvidia-persistenced", calls)
 
     def test_dev_reload_reports_settle_failure_after_alias_restore(self):

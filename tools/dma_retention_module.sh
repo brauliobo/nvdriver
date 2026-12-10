@@ -82,6 +82,10 @@ insmod_with_supported_nvdriver_args() (
     insmod "$module" "$@"
 )
 
+nvdriver_companion_modules() {
+    printf '%s\n' nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge nvidia_rs_peermem nvidia_rs_modeset nvidia_rs_drm
+}
+
 save_dma_retention_core() (
     dir=$1 pair_dir=$2
     shift 2
@@ -97,7 +101,7 @@ save_dma_retention_core() (
     save_matching_module_image nvidia_rs "$work/core-build-id" "$work/nvidia_rs.ko" \
         "$dir/nvidia_rs.ko" "$@" || return 1
     save_module_parameters nvidia_rs "$work" || return 1
-    if [ -e "$retention/holders/nvidia_rs" ] || { [ -n "$pair_dir" ] && [ -d "$retention" ]; }; then
+    if [ -d "$retention" ]; then
         cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
         if [ -n "$pair_dir" ]; then
             save_retention_image "$dir" "$pair_dir" "$work" || return 1
@@ -106,7 +110,7 @@ save_dma_retention_core() (
         touch "$work/no-retention" || return 1
     fi
     if [ -n "$pair_dir" ]; then
-        for name in nvidia_rs_modeset nvidia_rs_drm; do
+        for name in $(nvdriver_companion_modules); do
             [ -d "/sys/module/$name" ] || continue
             mkdir "$work/$name" || return 1
             require_loaded_module_build_id "$name" || return 1
@@ -117,7 +121,10 @@ save_dma_retention_core() (
         done
     fi
     rm -rf -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" \
-        "$dir/no-retention" "$dir/nvidia_rs_modeset" "$dir/nvidia_rs_drm" || return 1
+        "$dir/no-retention" || return 1
+    for name in $(nvdriver_companion_modules); do
+        rm -rf -- "$dir/$name" || return 1
+    done
     mv -- "$work"/* "$dir/"
 )
 
@@ -151,22 +158,30 @@ save_matching_module_image() (
     return 1
 )
 
+restore_saved_retention() (
+    dir=$1 replace=$2
+    sysfs=/sys/module/nvidia_rs_dma_retention
+    if [ -f "$dir/no-retention" ]; then
+        [ -d "$sysfs" ] || return 0
+        [ "$replace" = 1 ] && rmmod nvidia_rs_dma_retention
+    elif ! cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
+        [ "$replace" = 1 ] || return 1
+        retention=$dir/nvidia_rs_dma_retention.ko
+        [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
+        prepare_dma_retention load "$retention"
+    fi
+)
+
 restore_dma_retention_core() (
     dir=$1 target=${2:-} restore_pair=${3:-0}
     module=$dir/nvidia_rs.ko
     [ -f "$module" ] && module_matches_build_id "$module" "$dir/core-build-id" || return 1
-    if [ ! -f "$dir/no-retention" ] &&
-       ! cmp -s "$dir/retention-build-id" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id; then
-        [ "$restore_pair" = 1 ] || return 1
-        retention=$dir/nvidia_rs_dma_retention.ko
-        [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
-        prepare_dma_retention load "$retention" || return 1
-    fi
+    restore_saved_retention "$dir" "$restore_pair" || return 1
     restore_saved_module "$dir" nvidia_rs "$target"
 )
 
 restore_saved_desktop_modules() (
-    for name in nvidia_rs_modeset nvidia_rs_drm; do
+    for name in $(nvdriver_companion_modules); do
         [ -d "$1/$name" ] && [ ! -d "/sys/module/$name" ] || continue
         if ! restore_saved_module "$1/$name" "$name" ""; then
             echo "ABORT: rollback incomplete; could not restore $name." >&2
@@ -263,11 +278,16 @@ acquire_dma_retention_lock() {
     lock=/run/nvdriver-dma-retention.lock
     (umask 077; : >> "$lock") && chmod 0600 "$lock" || return 1
     exec 8< "$lock"
-    if ! flock -x -w 10 8; then
-        echo "ABORT: could not acquire the nvdriver activation lock." >&2
-        exec 8<&-
-        return 1
-    fi
+    attempts=10
+    until flock -x -n 8; do
+        if [ "$attempts" -eq 0 ]; then
+            echo "ABORT: could not acquire the nvdriver activation lock." >&2
+            exec 8<&-
+            return 1
+        fi
+        attempts=$((attempts - 1))
+        sleep 1
+    done
 }
 
 acquire_sudo_dma_retention_lock() {

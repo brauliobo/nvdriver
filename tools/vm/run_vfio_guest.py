@@ -676,6 +676,10 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         (fs / link_name).symlink_to(target)
 
     stage_busybox(fs)
+    if driver == "rust":
+        applets = subprocess.check_output([str(fs / "bin/busybox"), "--list"], text=True, timeout=10)
+        if "flock" not in applets.splitlines():
+            raise RuntimeError("Guest BusyBox must provide flock for nvdriver activation")
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release

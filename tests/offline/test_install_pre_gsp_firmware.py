@@ -21,17 +21,11 @@ make() {
 }
 uname() { echo "${TEST_KERNEL:-test-kernel}"; }
 lsmod() {
-    for module in nvidia nvidia_rs nvidia_rs_modeset nvidia_rs_drm; do
+    for module in nvidia nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
         if [ -d "/sys/module/$module" ]; then printf '%s 0 0\n' "$module"; fi
     done
 }
 mokutil() { return 1; }
-mountpoint() { [ "$2" = /dev/nvidiactl ] && [ -f /work/nvidiactl-mounted ]; }
-umount() {
-    [ "$1" = /dev/nvidiactl ] && [ -f /run/nvdriver-devnodes.was-bound ] || return 1
-    rm /work/nvidiactl-mounted
-    echo unmount >> /work/alias-events
-}
 cp() {
     if [ "${ACTIVATION_COPY_FAILURE:-}" ] && [[ ${!#} = /work/tmp/nvdriver-pair.*/* || ${!#} = /work/tmp/nvdriver-pair.* ]]; then
         if [ "$ACTIVATION_COPY_FAILURE" = mismatched ]; then
@@ -102,7 +96,7 @@ insmod() {
         fi
     fi
     case "$module" in
-        nvidia_rs_modeset|nvidia_rs_drm)
+        nvidia_rs_modeset|nvidia_rs_drm|nvidia_rs_uvm_bridge|nvidia_rs_modeset_bridge|nvidia_rs_peermem)
             [ "${FAIL_RESTORE_DESKTOP:-}" != "$module" ] || return 1
             shift
             printf '%s\n' "$@" > "/work/$module-args" ;;
@@ -136,6 +130,10 @@ sudo() {
             "$@" ;;
         modprobe:-c|rmmod:*) "$@" ;;
         tee:/sys/bus/pci/drivers/nvidia_rs/unbind) unbind ;;
+        tee:/sys/bus/pci/drivers/nvidia_rs/bind)
+            read -r bdf
+            [ "${FAIL_REBIND:-0}" = 0 ] || return 1
+            mkdir -p "/sys/bus/pci/drivers/nvidia_rs/$bdf" ;;
         install:/lib/modules/.nvdriver.*/|install:/lib/firmware/*|install:/lib/modules/*)
             if [[ ${FAIL_PAIR_STAGE:-0} = 1 && $4 = kernel-open/nvidia_rs.ko ]]; then
                 command install -m 0644 "$4" "${!#}"
@@ -152,10 +150,24 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
             cat >/dev/null ;;
-        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cmp:*|umount:*) "$@" ;;
-        bash:--bind)
-            touch /work/nvidiactl-mounted
-            echo bind >> /work/alias-events ;;
+        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cat:/run/*|tee:/run/*|cmp:*) "$@" ;;
+        bash:*)
+            case "$3" in
+                --list-bound)
+                    if [ -f /work/nvidiactl-mounted ]; then printf 'nvidiactl\n'; fi ;;
+                --bind)
+                    if [ "$#" -eq 3 ]; then return 0; fi
+                    [ "$4:$5:$#" = --only:nvidiactl:5 ] || return 99
+                    [ "${FAIL_RESTORE_ALIAS:-0}" = 0 ] || return 1
+                    touch /work/nvidiactl-mounted
+                    echo bind >> /work/alias-events ;;
+                --unbind)
+                    [ "$4:$5:$#" = --only:nvidiactl:5 ] || return 99
+                    [ "$(cat /run/nvdriver-devnodes.was-bound)" = nvidiactl ] || return 99
+                    rm -f /work/nvidiactl-mounted
+                    echo unmount >> /work/alias-events ;;
+                *) return 98 ;;
+            esac ;;
         depmod:*)
             sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko >> /work/depmod-events ;;
         install:*|systemctl:*) return 0 ;;
@@ -387,7 +399,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
                                         capture_output=True, text=True, timeout=15)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("interrupted activation still needs recovery", result.stderr)
+                self.assertIn("Previous driver activation restored", result.stderr)
+                self.assertTrue(binding.exists())
+                self.assertTrue((work / "service-active").exists())
+                self.assertTrue((work / "nvidiactl-mounted").exists())
                 self.assertNotIn("files updated on disk", result.stderr)
                 self.assertEqual((installed / "dma-retention-pair.sha256").read_bytes(), prior)
                 return result
@@ -423,7 +438,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                         param = "virtual_display" if name == "nvidia_rs_modeset" else "modeset"
                         self.assertEqual((work / f"{name}-args").read_text(), f"{param}=Y\n")
                     restored = set(desktop[:desktop.index(failure)]) if failure else set(desktop)
-                    for name in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+                    for name in ("nvidia_rs_modeset", "nvidia_rs_drm", "nvidia_rs_uvm_bridge",
+                                 "nvidia_rs_modeset_bridge", "nvidia_rs_peermem"):
                         self.assertEqual((work / "sys/module" / name).exists(), name in restored)
                 self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
                 self.assertEqual(core_note.exists(), not pinned)
@@ -469,6 +485,20 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                         self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
                         self.assertEqual((retention / "refcnt").read_text(), "2\n")
                         self.assertEqual((work / "sys/module/nvidia_rs_drm").is_dir(), not still_failing)
+                if settings.get("FAIL_RESTORE_ALIAS"):
+                    pending = work / "run/nvdriver-activation.pending"
+                    aliases = work / "run/nvdriver-devnodes.was-bound"
+                    self.assertTrue(pending.is_file())
+                    self.assertEqual(aliases.read_text(), "nvidiactl\n")
+                    self.assertFalse((work / "service-active").exists())
+                    result = subprocess.run(
+                        [*sandbox, "--unsetenv", "FAIL_RESTORE_ALIAS", "/bin/bash", "/work/install.sh"],
+                        capture_output=True, text=True, timeout=15)
+                    self.assertIn("Previous driver activation restored", result.stderr)
+                    self.assertFalse(pending.exists())
+                    self.assertFalse(aliases.exists())
+                    self.assertTrue((work / "nvidiactl-mounted").exists())
+                    self.assertTrue((work / "service-active").exists())
                 return proc
             if interrupted:
                 self.assertEqual(proc.returncode, 87, proc.stdout + proc.stderr)
@@ -477,6 +507,15 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertFalse(core_note.exists())
                 self.assertFalse((work / "nvidiactl-mounted").exists())
                 self.assertEqual((work / "run/nvdriver-devnodes.was-bound").exists(), mounted_alias)
+                if interrupted == "zero refs":
+                    self.assertEqual((retention / "refcnt").read_text(), "0\n")
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("previous nvidia_rs core restored", result.stderr)
+                    self.assertEqual(core_note.read_bytes(), previous)
+                    self.assertTrue(binding.is_dir())
+                    self.assertFalse((work / "run/nvdriver-activation.pending").exists())
+                    return result
                 if interrupted == "mismatched":
                     (rollback / "retention-build-id").write_bytes(note)
                 elif interrupted == "missing":
@@ -927,6 +966,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_failed_install_restores_only_loaded_desktop_modules_in_dependency_order(self):
         for loaded, failure in (
             ("nvidia_rs_modeset", ""),
+            ("nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge nvidia_rs_peermem nvidia_rs_modeset nvidia_rs_drm", ""),
+            ("nvidia_rs_uvm_bridge nvidia_rs_peermem", "nvidia_rs_peermem"),
             ("nvidia_rs_modeset nvidia_rs_drm", ""),
             ("nvidia_rs_modeset nvidia_rs_drm", "nvidia_rs_modeset"),
             ("nvidia_rs_modeset nvidia_rs_drm", "nvidia_rs_drm"),
@@ -934,6 +975,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             with self.subTest(loaded=loaded, failure=failure):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               FAIL_NEW_CORE="1", LOADED_DESKTOP=loaded, FAIL_RESTORE_DESKTOP=failure)
+
+    def test_pending_alias_recovery_is_retried_before_restarting_persistence(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      persistenced=True, mounted_alias=True, FAIL_NEW_CORE="1", FAIL_RESTORE_ALIAS="1")
 
     def test_pinned_retention_does_not_skip_retrying_missing_desktop_modules(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
@@ -954,6 +999,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.exercise(PACKS, retention_refs=1, working_core=True, pin_on_unbind=True,
                               previous_core="matching", persistenced=persistenced, interrupted="matching",
                               mounted_alias=persistenced)
+
+    def test_interrupted_teardown_restores_saved_pair_with_zero_retention_refs(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      interrupted="zero refs")
 
     def test_interrupted_teardown_fails_without_a_matching_saved_core(self):
         for interrupted in ("missing", "mismatched"):

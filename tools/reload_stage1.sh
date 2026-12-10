@@ -10,6 +10,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "${REPO_ROOT}/tools/dma_retention_module.sh"
 KVER="$(uname -r)"
 MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 STOCK_DIR="/lib/modules/${KVER}/kernel/nvidia-580-open"
@@ -157,47 +158,53 @@ module_matches_mok() {
     return "${rc}"
 }
 
-# Install freshly built & signed modules from repo if present, and ensure
-# required Stage 1 modules verify against the selected MOK before teardown.
-SIGN_TARGETS=()
-for pair in \
-    "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko:${MOD_DIR}/nvidia_rs_dma_retention.ko" \
-    "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
-    "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko:${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
-    repo_ko="${pair%%:*}"
-    inst_ko="${pair#*:}"
-    if [ -f "${repo_ko}" ]; then
-        if ! module_matches_mok "${repo_ko}"; then
-            SIGN_TARGETS+=("${repo_ko}")
-        fi
-    elif [ -f "${inst_ko}" ]; then
-        if ! module_matches_mok "${inst_ko}"; then
-            SIGN_TARGETS+=("${inst_ko}")
-        fi
+acquire_dma_retention_lock
+PAIR_SOURCE="${REPO_ROOT}/kernel-open"
+if [ ! -f "${PAIR_SOURCE}/nvidia_rs.ko" ] && [ ! -f "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" ]; then
+    PAIR_SOURCE="${MOD_DIR}"
+fi
+BRIDGE_SOURCE="${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
+if [ ! -f "${BRIDGE_SOURCE}" ]; then BRIDGE_SOURCE="${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; fi
+
+prepare_dma_retention preflight "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko"
+ROLLBACK_DIR=$(mktemp -d)
+trap 'rm -rf "${ROLLBACK_DIR}"' EXIT
+RUNNING="${ROLLBACK_DIR}/running"
+if [ -d /sys/module/nvidia_rs ]; then
+    save_dma_retention_core "${RUNNING}" "${MOD_DIR}" "${MOD_DIR}/nvidia_rs.ko"
+else
+    mkdir "${RUNNING}"
+    if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+        cp /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id "${RUNNING}/retention-build-id"
+        save_retention_image "${RUNNING}" "${MOD_DIR}" "${RUNNING}"
     else
-        echo "error: required module not found in repo or ${MOD_DIR}: $(basename "${inst_ko}")" >&2
-        exit 1
+        touch "${RUNNING}/no-retention"
     fi
+fi
+if [ -f "${MOD_DIR}/nvidia_rs.ko" ] || [ -f "${MOD_DIR}/nvidia_rs_dma_retention.ko" ]; then
+    stage_dma_retention_pair "${MOD_DIR}" "${ROLLBACK_DIR}/installed"
+fi
+if [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
+    cp -- "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${ROLLBACK_DIR}/"
+fi
+
+MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
+if [ -f "${MODPROBE_MASK}" ]; then cp -- "${MODPROBE_MASK}" "${ROLLBACK_DIR}/"; fi
+
+REPLACEMENT="${ROLLBACK_DIR}/replacement"
+mkdir "${REPLACEMENT}"
+cp -- "${PAIR_SOURCE}/nvidia_rs.ko" "${PAIR_SOURCE}/nvidia_rs_dma_retention.ko" "${BRIDGE_SOURCE}" "${REPLACEMENT}/"
+SIGN_TARGETS=()
+for image in "${REPLACEMENT}"/*.ko; do
+    if ! module_matches_mok "${image}"; then SIGN_TARGETS+=("${image}"); fi
 done
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     bash "${REPO_ROOT}/tools/sign_modules.sh" "${SIGN_TARGETS[@]}"
 fi
-for module in nvidia_rs nvidia_rs_dma_retention; do
-    if [ -f "${REPO_ROOT}/kernel-open/${module}.ko" ]; then
-        install -d -m 0755 "${MOD_DIR}"
-        install -m 0644 "${REPO_ROOT}/kernel-open/${module}.ko" "${MOD_DIR}/${module}.ko"
-    fi
-done
-if [ -f "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" ]; then
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
-        "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-fi
-for module in nvidia_rs_dma_retention nvidia_rs nvidia_rs_modeset_bridge; do
-    inst_ko="${MOD_DIR}/${module}.ko"
-    if ! module_matches_mok "${inst_ko}"; then
-        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${inst_ko}" >&2
+for image in "${REPLACEMENT}"/*.ko; do
+    if ! module_matches_mok "${image}"; then
+        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${image}" >&2
         exit 1
     fi
 done
@@ -211,10 +218,10 @@ restore_module() {
     local mod="$1"
     case "${mod}" in
         nvidia_rs_modeset_bridge)
-            insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" || true
+            insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" || return
             ;;
         nvidia_modeset)
-            insmod "${STOCK_DIR}/nvidia-modeset.ko" || true
+            insmod "${STOCK_DIR}/nvidia-modeset.ko" || return
             if [ ! -e /dev/nvidia-modeset ]; then
                 mknod -m 0666 /dev/nvidia-modeset c 195 254 || true
             else
@@ -222,16 +229,16 @@ restore_module() {
             fi
             ;;
         nvidia_drm)
-            insmod "${STOCK_DIR}/nvidia-drm.ko" modeset=1 || true
+            insmod "${STOCK_DIR}/nvidia-drm.ko" modeset=1 || return
             ;;
         nvidia_rs_modeset)
-            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" || true
+            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" || return
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
             fi
             ;;
         nvidia_rs_drm)
-            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || true
+            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || return
             ;;
     esac
 }
@@ -321,9 +328,63 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
+rollback_stage1_activation() {
+    local rc=$?
+    trap - EXIT
+    if [ "${rc}" -ne 0 ] && ! recover_stage1_activation; then
+        echo "ABORT: rollback incomplete. Saved images are in ${ROLLBACK_DIR}." >&2
+        exit "${rc}"
+    fi
+    rm -rf "${ROLLBACK_DIR}"
+    exit "${rc}"
+}
+
+recover_stage1_activation() {
+    local i mod
+    for mod in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
+        if [ -d "/sys/module/${mod}" ]; then rmmod "${mod}" || return; fi
+    done
+    if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
+        printf '%s\n' "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind || return
+        wait_nvidia_rs_unloadable || return
+    fi
+    if [ -d /sys/module/nvidia_rs ]; then rmmod nvidia_rs || return; fi
+
+    if [ -f "${ROLLBACK_DIR}/installed/nvidia_rs.ko" ]; then
+        stage_dma_retention_pair "${ROLLBACK_DIR}/installed" "${MOD_DIR}" || return
+    else
+        rm -f "${MOD_DIR}/"{nvidia_rs.ko,nvidia_rs_dma_retention.ko,dma-retention-pair.sha256,dma-retention-install.paired} || return
+    fi
+    if [ -f "${ROLLBACK_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
+        install -m 0644 "${ROLLBACK_DIR}/nvidia_rs_modeset_bridge.ko" "${MOD_DIR}/" || return
+    else
+        rm -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" || return
+    fi
+    if [ -f "${ROLLBACK_DIR}/nvidia-rs-mask.conf" ]; then
+        cp -- "${ROLLBACK_DIR}/nvidia-rs-mask.conf" "${MODPROBE_MASK}" || return
+    else
+        rm -f "${MODPROBE_MASK}" || return
+    fi
+    if [ -f "${RUNNING}/core-build-id" ]; then
+        restore_dma_retention_core "${RUNNING}" "" 1 || return
+        if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then bind_nvidia_rs || return; fi
+        restore_saved_desktop_modules "${RUNNING}" || return
+    else
+        restore_saved_retention "${RUNNING}" 1 || return
+    fi
+    for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
+        mod=${REMOVED_MODS[$i]}
+        if [ ! -d "/sys/module/${mod}" ]; then restore_module "${mod}" || return; fi
+    done
+    if [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then systemctl start gdm3 || return; fi
+}
+
 echo "=== 3. Loading Stage 1 modules ==="
+trap rollback_stage1_activation EXIT
+stage_dma_retention_pair "${REPLACEMENT}" "${MOD_DIR}"
+install -m 0644 "${REPLACEMENT}/nvidia_rs_modeset_bridge.ko" "${MOD_DIR}/"
 mkdir -p /run/modprobe.d
-cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+cat > "${MODPROBE_MASK}" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
@@ -331,7 +392,7 @@ MASK
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-sh "${REPO_ROOT}/tools/load_nvdriver_module.sh" "${MOD_DIR}/nvidia_rs.ko" \
+sh "${REPO_ROOT}/tools/load_nvdriver_module.sh" --locked "${MOD_DIR}/nvidia_rs.ko" \
     compat_chardev_major=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
@@ -360,6 +421,7 @@ udevadm settle --timeout=10 || true
 
 echo "=== 4. Starting gdm3 ==="
 systemctl start gdm3
+trap 'rm -rf "${ROLLBACK_DIR}"' EXIT
 
 echo "=== Loaded modules ==="
 lsmod | grep -iE 'nvidia|drm'

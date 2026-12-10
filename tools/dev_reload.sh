@@ -147,7 +147,7 @@ save_companion() {
 
 previous_ko=${NV_RS_DEV_RELOAD_PREVIOUS_KO:-$KO}
 previous_dir=$(dirname "$previous_ko")
-if [ -e /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs ]; then
+if [ -d /sys/module/nvidia_rs ]; then
     sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" \
         "$previous_ko" "$KO" kernel-open/nvidia_rs.ko || exit 1
 fi
@@ -165,9 +165,30 @@ restore_companions() {
     fi
 }
 
+restore_binding() {
+    if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
+        if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
+           [ ! -e "$binding" ]; then
+            echo "failed to restore the binding for $NV_RS_DEV_RELOAD_BDF" >&2
+            return 1
+        fi
+    fi
+}
+
+restore_aliases() {
+    [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind || {
+        echo "failed to rebind /dev/nvidia* node aliases" >&2
+        return 1
+    }
+}
+
 restore_persistence() {
     [ "$PERSISTED" -ne 0 ] || return 0
     PERSISTED=0
+    if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
+        echo "selected PCI binding is missing; could not restore nvidia-persistenced" >&2
+        return 1
+    fi
     # A daemon start can open GPU nodes, so recheck passive host safety first.
     if ! sh tools/dev_health.sh pre; then
         echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
@@ -200,15 +221,9 @@ abort_reload() {
 }
 
 recover_loaded_core() {
-    if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
-        if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
-           [ ! -e "$binding" ]; then
-            echo "failed to restore the binding for $NV_RS_DEV_RELOAD_BDF" >&2
-            PERSISTED=0
-        fi
-    fi
+    restore_binding || PERSISTED=0
     restore_companions "$restore_dir/nvidia_rs_modeset.ko" "$restore_dir/nvidia_rs_drm.ko"
-    [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+    restore_aliases || PERSISTED=0
     abort_reload
 }
 
@@ -233,9 +248,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
-        if [ -n "$SAVED_ALIASES" ]; then
-            apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
-        fi
+        restore_aliases || PERSISTED=0
         abort_reload
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
@@ -244,7 +257,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
             [ "$rmmod_rc" -ne 124 ] || exit 1
-            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+            restore_aliases || PERSISTED=0
             abort_reload
         fi
     fi
@@ -257,7 +270,7 @@ if [ -e /sys/module/nvidia_rs ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$restore_dir/nvidia_rs_drm.ko" $DRM_ARGS || echo "failed to restore nvidia_rs_drm after nvidia_rs_modeset rmmod failure" >&2
             fi
-            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+            restore_aliases || PERSISTED=0
             abort_reload
         fi
     fi
@@ -289,19 +302,19 @@ fi
 
 activation_status=0
 sudo sh tools/load_nvdriver_module.sh --locked "$KO" "$@" || activation_status=$?
-case "$activation_status" in
-    0) ;;
-    2)
-        sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" "$NV_RS_DEV_RELOAD_BDF" || exit 1
-        MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
-        DRM_KO="$restore_dir/nvidia_rs_drm.ko"
-        ;;
-    *)
-        echo "insmod failed"
-        sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+if [ "$activation_status" -ne 0 ]; then
+    echo "insmod failed" >&2
+    sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+    if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-core "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
+        echo "ABORT: rollback incomplete; could not restore the saved core." >&2
         exit 1
-        ;;
-esac
+    fi
+    MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
+    DRM_KO="$restore_dir/nvidia_rs_drm.ko"
+fi
+
+restore_binding || PERSISTED=0
+if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then activation_status=1; fi
 
 restore_persistence_on_exit() {
     reload_rc=$?
@@ -319,8 +332,9 @@ if ! sudo udevadm settle; then
     UDEV_FAILED=1
 fi
 # Restore requested aliases before reporting a settle failure.
-if [ -n "$SAVED_ALIASES" ]; then
-    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+if ! restore_aliases; then
+    PERSISTED=0
+    exit 1
 fi
 restore_persistence || exit 1
 [ "$activation_status" -eq 0 ] || exit 1
