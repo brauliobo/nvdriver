@@ -15,7 +15,6 @@ DESKTOP_MODULES = (
 )
 
 HOOKS = r'''
-install() { :; }
 depmod() { :; }
 udevadm() { :; }
 systemctl() { :; }
@@ -39,15 +38,15 @@ class DesktopBootGrubTests(unittest.TestCase):
             work = Path(tmp)
             for directory in (
                 "tools", "etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
-                "etc/systemd/system", "sbin", "boot/grub",
+                "etc/systemd/system", "sbin", "boot/grub", "modules",
             ):
                 (work / directory).mkdir(parents=True)
             for relative in DESKTOP_MODULES:
                 module = work / "kernel-open" / relative
                 module.parent.mkdir(parents=True, exist_ok=True)
                 module.touch()
-            shutil.copyfile(ROOT / "tools/install_desktop_boot.sh",
-                            work / "tools/install_desktop_boot.sh")
+            for script in ("install_desktop_boot.sh", "dma_retention_module.sh"):
+                shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/default/grub").write_text(defaults)
             (work / "etc/default/grub.d/60-local.cfg").write_text(dropin)
@@ -61,6 +60,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "boot"), "/boot",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",

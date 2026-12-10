@@ -14,17 +14,21 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KVER="$(uname -r)"
 DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
+. "${REPO_ROOT}/tools/dma_retention_module.sh"
 
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 desktop_modules=(
-    "${KERNEL_OPEN}/nvidia_rs_dma_retention.ko"
-    "${KERNEL_OPEN}/nvidia_rs.ko"
     "${KERNEL_OPEN}/nvidia_rs_modeset.ko"
     "${KERNEL_OPEN}/nvidia_rs_drm.ko"
     "${KERNEL_OPEN}/nvidia_rs_peermem.ko"
     "${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
 )
-for module in "${desktop_modules[@]}"; do
+signed_modules=(
+    "${KERNEL_OPEN}/nvidia_rs.ko"
+    "${KERNEL_OPEN}/nvidia_rs_dma_retention.ko"
+    "${desktop_modules[@]}"
+)
+for module in "${signed_modules[@]}"; do
     if [[ ! -f "$module" || ! -r "$module" ]]; then
         echo "error: missing or unreadable desktop module: $module (run 'make modeset-bridge' first)" >&2
         exit 1
@@ -32,11 +36,12 @@ for module in "${desktop_modules[@]}"; do
 done
 
 echo "=== 1. MOK-signing nvidia_rs modules ==="
-bash "${REPO_ROOT}/tools/sign_modules.sh" "${desktop_modules[@]}"
+bash "${REPO_ROOT}/tools/sign_modules.sh" "${signed_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock kernel/nvidia-580-open untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
-install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
+stage_dma_retention_pair "${KERNEL_OPEN}" "${DEST_DIR}"
+install -m 0644 "${desktop_modules[@]}" "${REPO_ROOT}/tools/dma_retention_module.sh" "${DEST_DIR}/"
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
@@ -80,6 +85,11 @@ esac
 
 KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"
+. "\${MOD_DIR}/dma_retention_module.sh"
+pair_dir="\$(mktemp -d /run/nvidia-rs-pair.XXXXXX)"
+trap 'rm -rf "\$pair_dir"' EXIT
+copy_verified_dma_retention_pair "\$MOD_DIR" "\$pair_dir"
+
 STOCK_DIR="/lib/modules/\${KVER}/kernel/nvidia-580-open"
 PCI_BDF="${PCI_BDF}"
 stock_module() {
@@ -115,11 +125,9 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
+prepare_dma_retention load "\${pair_dir}/nvidia_rs_dma_retention.ko"
 if [ ! -d /sys/module/nvidia_rs ]; then
-    if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
-        insmod "\${MOD_DIR}/nvidia_rs_dma_retention.ko"
-    fi
-    insmod "\${MOD_DIR}/nvidia_rs.ko" \\
+    insmod "\${pair_dir}/nvidia_rs.ko" \\
         compat_chardev_major=1 \\
         pci_target="\${PCI_BDF}" \\
         runtime_engines=1 \\

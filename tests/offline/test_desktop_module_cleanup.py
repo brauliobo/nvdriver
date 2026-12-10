@@ -20,8 +20,11 @@ class DesktopUninstallTests(unittest.TestCase):
                 modules.mkdir(parents=True)
                 owned = [modules / (name + ".ko") for name in (
                     "nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm", "nvidia_rs_peermem",
-                    "nvidia_rs_modeset_bridge",
+                    "nvidia_rs_modeset_bridge", "nvidia_rs_dma_retention",
                 )]
+                owned.extend(modules / name for name in (
+                    "dma-retention-pair.sha256", "dma-retention-install.paired", "dma_retention_module.sh",
+                ))
                 for module in owned:
                     module.touch()
                 other = modules / "nvidia_rs_uvm_bridge.ko"

@@ -64,6 +64,11 @@ stage_dma_retention_pair() (
     hashes=$(dma_retention_pair_hashes "$source") || return 1
     record_dma_retention_install "$dest" "$@" || return 1
     "$@" install -m 0644 "$source/nvidia_rs.ko" "$source/nvidia_rs_dma_retention.ko" "$dest/" || return 1
+    installed_hashes=$(dma_retention_pair_hashes "$dest") || return 1
+    if [ "$hashes" != "$installed_hashes" ]; then
+        echo "ABORT: installed modules in $dest differ from the source pair in $source." >&2
+        return 1
+    fi
     printf '%s\n' "$hashes" | "$@" tee "$dest/dma-retention-pair.sha256" >/dev/null
 )
 
@@ -76,27 +81,38 @@ verify_dma_retention_pair() (
     return 1
 )
 
+copy_verified_dma_retention_pair() (
+    source=$1 dest=$2
+    module=${3:-nvidia_rs.ko} retention=${4:-nvidia_rs_dma_retention.ko}
+    cp -- "$source/$module" "$source/$retention" "$source/dma-retention-pair.sha256" "$dest/" || return 1
+    verify_dma_retention_pair "$dest" "$module" "$retention"
+)
+
 prepare_dma_retention() (
     mode=$1 staged=$2
     shift 2
     sysfs=/sys/module/nvidia_rs_dma_retention
-    [ -d "$sysfs" ] || return 0
-    if running_module_matches_build nvidia_rs_dma_retention "$staged"; then
-        return 0
-    elif [ "$?" -ne 1 ]; then
-        echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2
-        return 1
+    if [ -d "$sysfs" ]; then
+        if running_module_matches_build nvidia_rs_dma_retention "$staged"; then
+            return 0
+        elif [ "$?" -ne 1 ]; then
+            echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2
+            return 1
+        fi
+        read -r refs < "$sysfs/refcnt" || return 1
+        replaceable_refs=0
+        if [ "$mode" = preflight ] && [ -e "$sysfs/holders/nvidia_rs" ]; then
+            replaceable_refs=1
+        fi
+        if [ "$refs" != "$replaceable_refs" ]; then
+            echo "Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred." \
+                "nvidia_rs_dma_retention is pinned." >&2
+            return 2
+        fi
+        [ "$mode" = preflight ] && return 0
+        "$@" rmmod nvidia_rs_dma_retention || return 1
     fi
-    read -r refs < "$sysfs/refcnt" || return 1
-    replaceable_refs=0
-    if [ "$mode" = preflight ] && [ -e "$sysfs/holders/nvidia_rs" ]; then
-        replaceable_refs=1
+    if [ "$mode" = load ]; then
+        "$@" insmod "$staged"
     fi
-    if [ "$refs" != "$replaceable_refs" ]; then
-        echo "Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred." \
-            "nvidia_rs_dma_retention is pinned." >&2
-        return 2
-    fi
-    [ "$mode" = preflight ] && return 0
-    "$@" rmmod nvidia_rs_dma_retention || return 1
 )

@@ -14,19 +14,15 @@ if [ "$mode" = --staged ]; then
     retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)
     pair_dir=$(mktemp -d "${TMPDIR:-/tmp}/nvdriver-pair.XXXXXX")
     trap 'rm -rf "$pair_dir"' EXIT
-    cp -- "$module" "$retention_ko" "$tool_dir/dma-retention-pair.sha256" "$pair_dir/"
+    copy_verified_dma_retention_pair "$tool_dir" "$pair_dir" "${module##*/}" "${retention_ko##*/}"
     module=$pair_dir/${module##*/}
     retention_ko=$pair_dir/${retention_ko##*/}
-    verify_dma_retention_pair "$pair_dir" "${module##*/}" "${retention_ko##*/}"
 else
     module=$1
     retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
     shift
 fi
-prepare_dma_retention replace "$retention_ko"
-if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
-    insmod "$retention_ko"
-fi
+prepare_dma_retention load "$retention_ko"
 if [ "$mode" = --staged ]; then
     with_supported_nvdriver_args "$module" insmod "$module" "$@"
 else
