@@ -257,6 +257,7 @@ impl OsMemory for ThresholdWriteFault<'_> {
     }
 
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+        self.inner.threshold_write_attempts.insert((pages, offset));
         if self.fails_at(pages, offset) {
             return self.fail_status;
         }
@@ -299,6 +300,7 @@ impl OsMemory for ThresholdWriteFault<'_> {
 struct SplitCasFault<'a> {
     inner: &'a mut TestOs,
     u64_cas_calls: u32,
+    fail_payload_cas: bool,
     concurrent_raise_before_rollback: Option<(OsToken, u64, u64)>,
 }
 impl<'a> SplitCasFault<'a> {
@@ -306,6 +308,7 @@ impl<'a> SplitCasFault<'a> {
         Self {
             inner,
             u64_cas_calls: 0,
+            fail_payload_cas: true,
             concurrent_raise_before_rollback: None,
         }
     }
@@ -341,13 +344,16 @@ impl OsMemory for SplitCasFault<'_> {
     }
     fn kernel_cmpxchg_u32(
         &mut self,
-        _: u32,
-        _: OsToken,
-        _: u64,
-        _: u32,
-        _: u32,
+        gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        expected: u32,
+        desired: u32,
     ) -> Result<u32, NvStatus> {
-        Err(status::INVALID_STATE)
+        if self.fail_payload_cas {
+            return Err(status::INVALID_STATE);
+        }
+        self.inner.kernel_cmpxchg_u32(gpu, pages, offset, expected, desired)
     }
 }
 
@@ -360,7 +366,7 @@ fn sysmem_params(size: u64) -> [u8; memory::PARAMS] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ctrl_with_flags(
+pub(super) fn ctrl_with_flags(
     node: &mut Node,
     os: &mut dyn OsMemory,
     eng: &mut TestEngine,
@@ -383,7 +389,7 @@ fn ctrl_with_flags(
     run_escape(node, os, eng, who, escape::RM_CONTROL, &mut top, params)
 }
 
-fn alloc_os_event_for(
+pub(super) fn alloc_os_event_for(
     node: &mut Node,
     os: &mut TestOs,
     eng: &mut TestEngine,
@@ -2916,14 +2922,14 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     fault_os.cmpxchg_u32_status = Some(status::NOT_SUPPORTED);
     assert_eq!(set_split(&mut node, &mut fault_os), status::BUSY_RETRY.0);
     assert_eq!(
-        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
-        Ok(10)
-    );
-    assert_eq!(
         fault_os.inner.read_u64(tok_m1, SEMSURF_MAX_SUBMITTED_OFF),
         10
     );
     assert_eq!(fault_os.inner.cas_attempts, cas_before + 3);
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut fault_os),
+        Ok(10)
+    );
 
     // Equal SET_VALUE writes once per payload on supported coherent backing: one native 8-byte
     // payload CAS and one split 4-byte low-word CAS (without touching `maxSubmitted`).
@@ -3592,6 +3598,19 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         node.classes.read_semsurf_value(&rec_raise, 1, &mut os),
         Ok(7)
     );
+
+    let slot_off = 2 * SEMSURF_STRIDE;
+    os.write_u64(tok_raise_sem, slot_off, 10);
+    os.write_u64(tok_raise_max, slot_off + SEMSURF_MAX_SUBMITTED_OFF, 10);
+    os.race_before_cmpxchg_u32 = Some((tok_raise_sem, slot_off, 30));
+    let mut fault = SplitCasFault::new(&mut os);
+    fault.fail_payload_cas = false;
+    assert_eq!(
+        node.classes.raise_semsurf_value(&rec_raise, 2, 10, 20, &mut fault),
+        Err(status::INVALID_STATE)
+    );
+    assert_eq!(fault.u64_cas_calls, 2);
+    assert_eq!(node.classes.peek_semsurf_value(&rec_raise, 2, &fault), Err(status::INVALID_STATE));
 
     // 1b) `atomic_set_split_32`: if a concurrent writer already raised
     // maxSubmitted past desired (`prev > desired`), rollback sees `Ok(prev > desired)`
@@ -9510,7 +9529,7 @@ fn subdevice_on(node: &mut Node, who: &Caller, client: u32, minor: u32) -> (u32,
     (device, subdevice)
 }
 
-fn surface_params(backing: u32) -> [u8; 16] {
+pub(super) fn surface_params(backing: u32) -> [u8; 16] {
     let mut params = [0; 16];
     params[..4].copy_from_slice(&backing.to_le_bytes());
     params
@@ -10119,6 +10138,7 @@ fn imported_semsurf_waiter_uses_destination_callback_queue() {
         ),
         (destination_gpu, client, imported, 2, 3)
     );
+    assert_eq!(fired[0].status, status::OK);
     assert!(!node.classes.has_semsurf_waiters());
 }
 
@@ -10668,7 +10688,7 @@ fn unbuffered_threshold_rescan_repairs_slots_after_a_blocked_slot() {
         node.classes.fail_semsurf_rescan_backings = true;
 
         for _ in 0..3 {
-            let start = os.write_log.len();
+            os.threshold_write_attempts.clear();
             node.classes
                 .flush_pending_semsurf_thresholds(&mut ThresholdWriteFault {
                     inner: &mut os,
@@ -10677,7 +10697,7 @@ fn unbuffered_threshold_rescan_repairs_slots_after_a_blocked_slot() {
                     fail_status,
                     cmpxchg_u32_status: None,
                 });
-            assert!(os.write_log.len() - start <= MAX_UNBUFFERED_RESCAN_SLOTS);
+            assert!(os.threshold_write_attempts.len() <= MAX_UNBUFFERED_RESCAN_SLOTS);
         }
         assert_eq!(os.read_u64(pages, first), 17);
         assert_eq!(os.read_u64(pages, later), u64::MAX);
@@ -10873,6 +10893,48 @@ fn recorded_semsurf_thresholds_share_the_rescan_budget() {
     assert!(node.classes.pending_semsurf_threshold_rescan_armed());
 }
 
+pub(super) fn assert_semsurf_notify_allocation_gate(
+    node: &mut Node,
+    who: Caller,
+    client: u32,
+    device: u32,
+    subdevice: u32,
+) {
+    use super::channel::NoEngine;
+
+    let mut os = TestOs::default();
+    let (backing, surface) = (0x3f01, 0x4f01);
+    assert_eq!(
+        alloc_with(
+            node,
+            &mut os,
+            &mut NoEngine,
+            who,
+            client,
+            device,
+            backing,
+            memory::CLASS_SYSTEM,
+            &mut sysmem_params(0x1000),
+        ),
+        status::OK.0
+    );
+    let mut allocate = |engine: &mut dyn super::channel::Engine| {
+        alloc_with(
+            node,
+            &mut os,
+            engine,
+            who,
+            client,
+            subdevice,
+            surface,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut surface_params(backing),
+        )
+    };
+    assert_eq!(allocate(&mut NoEngine), status::NOT_SUPPORTED.0);
+    assert_eq!(allocate(&mut TestEngine::active()), status::OK.0);
+}
+
 #[test]
 fn gv100_without_semsurf_notifications_rejects_allocation() {
     let mut node = Box::new(Node::new());
@@ -10880,18 +10942,8 @@ fn gv100_without_semsurf_notifications_rejects_allocation() {
     node.gpu_open(0).unwrap();
     let who = caller(332, false, 1);
     let client = root(&mut node, &who);
-    let (_, subdevice) = subdevice_on(&mut node, &who, client, 0);
-    assert_eq!(
-        alloc(
-            &mut node,
-            &who,
-            subdevice,
-            CLASS_SEMAPHORE_SURFACE,
-            &[0; 16]
-        )
-        .0,
-        status::NOT_SUPPORTED.0
-    );
+    let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
+    assert_semsurf_notify_allocation_gate(&mut node, who, client, device, subdevice);
 }
 
 #[test]

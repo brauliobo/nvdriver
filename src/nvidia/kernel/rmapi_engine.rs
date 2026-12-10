@@ -9574,11 +9574,6 @@ impl LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
-    #[cfg(not(nv_rs_edu_guest))]
-    fn supports_semsurf_notify(&self, gpu: u32) -> bool {
-        crate::ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu)
-    }
-
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }

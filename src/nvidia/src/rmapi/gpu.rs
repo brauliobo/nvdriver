@@ -5953,10 +5953,12 @@ fn atomic_raise_split_32<A: RmAlloc>(
                         reconstruct_split_64(orig_max, observed)
                     };
                     if observed_live >= desired {
-                        if observed_live > desired {
-                            let _ = rollback_split_max(
+                        if observed_live > desired
+                            && rollback_split_max(
                                 os, &mut guard, max_gpu, max_pages, slot_off, rollback,
-                            );
+                            ) == Err(status::INVALID_STATE)
+                        {
+                            return Err(status::INVALID_STATE);
                         }
                         return Ok(false);
                     }

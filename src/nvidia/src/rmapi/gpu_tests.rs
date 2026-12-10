@@ -6750,6 +6750,7 @@ fn gsp_rm_uses_gsp_rm_arch_detection() {
 #[test]
 fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::Backing;
+    use super::semsurf_tests::assert_semsurf_notify_allocation_gate;
 
     // 1. Ampere GA102 (boot0 = 0x1720_00a1): 3D (0xc797), 2D (0x902d), I2M (0xa140),
     //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
@@ -6801,17 +6802,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
 
         // SemaphoreSurface (0x00da) under subdevice and MemoryExport (0x00e0) under client.
-        assert_eq!(
-            alloc(
-                &mut node,
-                &who,
-                subdevice,
-                CLASS_SEMAPHORE_SURFACE,
-                &[0; 16]
-            )
-            .0,
-            status::NOT_SUPPORTED.0
-        );
+        assert_semsurf_notify_allocation_gate(&mut node, who, client, device, subdevice);
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
 
         // Hopper usermode (0xc661) maps BAR0 0xbb0000 (64 KiB, write_only) on GSP-RM.
@@ -6959,17 +6950,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
             }
         );
 
-        assert_eq!(
-            alloc(
-                &mut node,
-                &who,
-                subdevice,
-                CLASS_SEMAPHORE_SURFACE,
-                &[0; 16]
-            )
-            .0,
-            status::NOT_SUPPORTED.0
-        );
+        assert_semsurf_notify_allocation_gate(&mut node, who, client, device, subdevice);
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
     }
 }
@@ -11917,7 +11898,7 @@ pub(in crate::rmapi) mod pr10_tests {
         self, Backing, MappingContext, NoOs, OsMemory, OsToken, VideoRegion,
     };
     use alloc::vec;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     mod mem_mapper_tests {
         include!("mem_mapper_tests.rs");
@@ -11958,6 +11939,7 @@ pub(in crate::rmapi) mod pr10_tests {
         pub(in crate::rmapi) atomic_unpins: Vec<OsToken>,
         pub(in crate::rmapi) write_calls: usize,
         pub(in crate::rmapi) write_log: Vec<(OsToken, u64)>,
+        pub(in crate::rmapi) threshold_write_attempts: BTreeSet<(OsToken, u64)>,
         pub(in crate::rmapi) cas_attempts: usize,
         pub(in crate::rmapi) cmpxchg_log: Vec<(OsToken, u64, u8, u64, u64, bool)>,
         pub(in crate::rmapi) semsurf_work_wakes: usize,
@@ -13717,6 +13699,8 @@ pub(in crate::rmapi) mod pr10_tests {
 
     #[test]
     fn mirror_gsp_placeholder_retained_client_owner_and_legacy_escapes() {
+        use crate::rmapi::semsurf_tests::{alloc_os_event_for, ctrl_with_flags, surface_params};
+
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1063u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
@@ -13823,8 +13807,35 @@ pub(in crate::rmapi) mod pr10_tests {
             ),
             0
         );
+        let (st, subdevice) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, status::OK.0);
+        let surface = 0x4f01;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                subdevice,
+                surface,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut surface_params(0x3e01),
+            ),
+            status::OK.0
+        );
+        let notification = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 21);
+        let mut waiter = [0; 32];
+        waiter[8..16].copy_from_slice(&10u64.to_le_bytes());
+        waiter[24..32].copy_from_slice(&notification.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(&mut node, &mut os, &mut eng, who, cl, surface, 0x00da_0003, 0, &mut waiter),
+            status::OK.0
+        );
+        assert_eq!(os.semsurf_event_reservations, [(1, who.owner)].into());
         let retained_owner = 0xfeed_face_0001u64;
         assert!(node.retain_client_owner(&mut os, cl, retained_owner));
+        assert!(os.semsurf_event_reservations.is_empty());
         assert!(node.client_owned_by(cl, retained_owner));
         let mut owners_buf = [0u32; 4];
         assert_eq!(node.clients_of_owner(retained_owner, &mut owners_buf), 1);
