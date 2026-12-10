@@ -57,10 +57,10 @@ use nv_rs_core::{
 };
 use nv_rs_core::le::idx;
 
-#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
 mod vf_session;
-#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[cfg(not(nv_rs_edu_guest))]
 #[allow(unused_imports)]
 pub(crate) use vf_session::*;
 
@@ -2239,10 +2239,8 @@ impl GspSessionPool {
     }
 }
 
-#[cfg(not(test))]
 pub(crate) struct NodeLockGuard;
 
-#[cfg(not(test))]
 impl NodeLockGuard {
     #[inline]
     pub(crate) fn acquire() -> Self {
@@ -2254,7 +2252,6 @@ impl NodeLockGuard {
     }
 }
 
-#[cfg(not(test))]
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
