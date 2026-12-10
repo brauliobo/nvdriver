@@ -1817,7 +1817,7 @@ impl VgpuSession {
             {
                 return false;
             }
-            if chunk[..n] != self.frame_buf[off..off + n] {
+            if !crate::le::idx::eq(&chunk[..n], &self.frame_buf[off..off + n]) {
                 return false;
             }
             off += n;

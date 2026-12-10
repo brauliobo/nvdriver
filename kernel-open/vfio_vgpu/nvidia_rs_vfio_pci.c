@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * VFIO-PCI Variant Mediator for NVIDIA SR-IOV Virtual Functions.
+ *
+ * Binds to hardware SR-IOV VFs (via driver_override, pdev->is_virtfn == true)
+ * using vfio_pci_core with .driver_managed_dma = true so IOMMU/DMA GPA
+ * mappings are managed by VFIO/IOMMUFD while VF BAR0 is trapped and routed
+ * through nvidia_rs.ko's VgpuMediator (VGPU_GSP_CTRL_BUF_V1 v2 + raw "VRPC").
+ * BAR1 and BAR3 remain directly mappable via vfio_pci_core.
+ */
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/eventfd.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+#include <linux/vfio.h>
+#include <linux/vfio_pci_core.h>
+
+#include "nv_rs_vgpu_bridge.h"
+
+#define NV_RS_VFIO_DEFAULT_BOOT42 0x196000a1U /* AD106 A1 */
+#define NV_RS_VFIO_MAX_IRQ_VECTORS 16U
+#define NV_RS_VFIO_USERMODE_OFF 0x30000ULL
+#define NV_RS_VFIO_USERMODE_SIZE 0x10000ULL
+
+static unsigned int vgpu_boot42 = NV_RS_VFIO_DEFAULT_BOOT42;
+module_param(vgpu_boot42, uint, 0644);
+MODULE_PARM_DESC(vgpu_boot42,
+		 "Emulated NV_PMC_BOOT_42 exposed on VF BAR0 (default 0x196000a1 AD106)");
+
+static unsigned int vgpu_vram_mb;
+module_param(vgpu_vram_mb, uint, 0644);
+MODULE_PARM_DESC(vgpu_vram_mb, "Guest VRAM size in MiB (0 = auto from VF BAR1)");
+
+struct nv_rs_vfio_vdev {
+	struct vfio_pci_core_device core_vdev;
+	struct mutex lock;
+	spinlock_t irq_lock;
+	struct eventfd_ctx *irq_triggers[NV_RS_VFIO_MAX_IRQ_VECTORS];
+	void __iomem *bar0_io;
+	resource_size_t bar0_len;
+	void __iomem *bar3_io;
+	resource_size_t bar3_len;
+	int vf_handle;
+	bool attached;
+};
+
+static int nv_rs_vfio_dma_read(void *opaque, u64 gpa, void *dst, size_t len)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !dst)
+		return -EINVAL;
+	return vfio_dma_rw(&nv_vdev->core_vdev.vdev, (dma_addr_t)gpa, dst, len,
+			   false);
+}
+
+static int nv_rs_vfio_dma_write(void *opaque, u64 gpa, const void *src,
+				size_t len)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !src)
+		return -EINVAL;
+	return vfio_dma_rw(&nv_vdev->core_vdev.vdev, (dma_addr_t)gpa,
+			   (void *)src, len, true);
+}
+
+static int nv_rs_vfio_fbmem_read(void *opaque, u64 bar2_off, void *dst,
+				 size_t len)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !dst)
+		return -EINVAL;
+	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off ||
+	    bar2_off + len > (u64)nv_vdev->bar3_len)
+		return -EFAULT;
+	memcpy_fromio(dst, nv_vdev->bar3_io + bar2_off, len);
+	return 0;
+}
+
+static int nv_rs_vfio_fbmem_write(void *opaque, u64 bar2_off, const void *src,
+				  size_t len)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !src)
+		return -EINVAL;
+	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off ||
+	    bar2_off + len > (u64)nv_vdev->bar3_len)
+		return -EFAULT;
+	memcpy_toio(nv_vdev->bar3_io + bar2_off, src, len);
+	return 0;
+}
+
+static int nv_rs_vfio_hw_bar0_read32(void *opaque, u64 offset, u32 *val_out)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev || !val_out)
+		return -EINVAL;
+	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
+		return -ENODEV;
+	*val_out = ioread32(nv_vdev->bar0_io + offset);
+	return 0;
+}
+
+static int nv_rs_vfio_hw_bar0_write32(void *opaque, u64 offset, u32 val)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+
+	if (!nv_vdev)
+		return -EINVAL;
+	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
+		return -ENODEV;
+	iowrite32(val, nv_vdev->bar0_io + offset);
+	return 0;
+}
+
+static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = opaque;
+	struct eventfd_ctx *ctx = NULL;
+	unsigned long flags;
+
+	if (!nv_vdev)
+		return;
+	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+	if (vector < NV_RS_VFIO_MAX_IRQ_VECTORS)
+		ctx = nv_vdev->irq_triggers[vector];
+	if (!ctx)
+		ctx = nv_vdev->irq_triggers[0];
+	if (ctx)
+		eventfd_signal(ctx);
+	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+}
+
+static const struct nv_rs_vgpu_host_callbacks nv_rs_vfio_host_cbs = {
+	.read_guest_dma = nv_rs_vfio_dma_read,
+	.write_guest_dma = nv_rs_vfio_dma_write,
+	.read_guest_fbmem = nv_rs_vfio_fbmem_read,
+	.write_guest_fbmem = nv_rs_vfio_fbmem_write,
+	.hw_bar0_read32 = nv_rs_vfio_hw_bar0_read32,
+	.hw_bar0_write32 = nv_rs_vfio_hw_bar0_write32,
+	.inject_irq = nv_rs_vfio_inject_irq,
+};
+
+static void nv_rs_vfio_clear_irq_triggers(struct nv_rs_vfio_vdev *nv_vdev)
+{
+	struct eventfd_ctx *old[NV_RS_VFIO_MAX_IRQ_VECTORS];
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+		old[i] = nv_vdev->irq_triggers[i];
+		nv_vdev->irq_triggers[i] = NULL;
+	}
+	spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+		if (old[i])
+			eventfd_ctx_put(old[i]);
+	}
+}
+
+static int nv_rs_vfio_init_dev(struct vfio_device *core_vdev)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+	u32 i;
+
+	mutex_init(&nv_vdev->lock);
+	spin_lock_init(&nv_vdev->irq_lock);
+	nv_vdev->vf_handle = -1;
+	nv_vdev->attached = false;
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++)
+		nv_vdev->irq_triggers[i] = NULL;
+
+	return vfio_pci_core_init_dev(core_vdev);
+}
+
+static void nv_rs_vfio_release_dev(struct vfio_device *core_vdev)
+{
+	vfio_pci_core_release_dev(core_vdev);
+}
+
+static void nv_rs_vfio_disable_hw_reset(struct pci_dev *pdev)
+{
+	/*
+	 * Never issue hardware PCIe FLR/PM/bus reset to an NVIDIA GA10x SR-IOV VF:
+	 * hardware FLR on GA106 VFs hangs the VF ("not ready 65535ms after FLR"),
+	 * stalls MMCFG reads in pci_restore_state(), and disrupts PF GSP-RM DMA.
+	 * VF resets are handled purely in software by VgpuMediator.
+	 */
+	memset(pdev->reset_methods, 0, sizeof(pdev->reset_methods));
+	pdev->dev_flags |= PCI_DEV_FLAGS_NO_FLR_RESET;
+}
+
+static int nv_rs_vfio_reattach_mediator(struct nv_rs_vfio_vdev *nv_vdev)
+{
+	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
+	struct pci_dev *pf = pci_physfn(pdev);
+	u64 bar1_size_bytes;
+	u64 vram_bytes;
+	u32 pf_gpu_id;
+	u32 gfid;
+	int vf_id;
+	int ret;
+
+	bar1_size_bytes = (u64)pci_resource_len(pdev, 1);
+	if (!bar1_size_bytes)
+		bar1_size_bytes = 256ULL << 20;
+	vram_bytes = vgpu_vram_mb ? ((u64)vgpu_vram_mb << 20) : bar1_size_bytes;
+
+	vf_id = pci_iov_vf_id(pdev);
+	if (vf_id < 0)
+		return vf_id;
+	gfid = (u32)vf_id + 1;
+	pf_gpu_id = (((u32)pci_domain_nr(pf->bus) & 0xffffU) << 16) |
+		    ((u32)pf->bus->number << 8) | (u32)PCI_SLOT(pf->devfn);
+
+	mutex_lock(&nv_vdev->lock);
+	if (nv_vdev->attached && nv_vdev->vf_handle >= 0) {
+		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+		nv_vdev->vf_handle = -1;
+		nv_vdev->attached = false;
+	}
+	ret = nv_rs_vgpu_attach_vf(pf_gpu_id, gfid, vram_bytes,
+				   bar1_size_bytes, vgpu_boot42,
+				   &nv_rs_vfio_host_cbs, nv_vdev);
+	if (ret >= 0) {
+		nv_vdev->vf_handle = ret;
+		nv_vdev->attached = true;
+		ret = 0;
+	}
+	mutex_unlock(&nv_vdev->lock);
+	return ret;
+}
+
+static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
+	int ret;
+
+	nv_rs_vfio_disable_hw_reset(pdev);
+
+	ret = vfio_pci_core_enable(&nv_vdev->core_vdev);
+	if (ret)
+		return ret;
+	nv_vdev->core_vdev.reset_works = false;
+
+	if (pci_resource_len(pdev, 0) > 0) {
+		nv_vdev->bar0_len = pci_resource_len(pdev, 0);
+		nv_vdev->bar0_io = ioremap(pci_resource_start(pdev, 0),
+					   nv_vdev->bar0_len);
+		if (!nv_vdev->bar0_io)
+			nv_vdev->bar0_len = 0;
+	}
+
+	if (pci_resource_len(pdev, 3) > 0) {
+		nv_vdev->bar3_len = pci_resource_len(pdev, 3);
+		nv_vdev->bar3_io = ioremap(pci_resource_start(pdev, 3),
+					   nv_vdev->bar3_len);
+		if (!nv_vdev->bar3_io)
+			nv_vdev->bar3_len = 0;
+	}
+
+	{
+		u16 cmd = 0;
+		u32 b1 = 0xdeadbeefU, b3 = 0xdeadbeefU, b0_0 = 0xdeadbeefU;
+		void __iomem *b1_io = NULL;
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (nv_vdev->bar0_io)
+			b0_0 = ioread32(nv_vdev->bar0_io + 0);
+		if (nv_vdev->bar3_io)
+			b3 = ioread32(nv_vdev->bar3_io + 0);
+		if (pci_resource_len(pdev, 1) >= 4096) {
+			b1_io = ioremap(pci_resource_start(pdev, 1), 4096);
+			if (b1_io) {
+				b1 = ioread32(b1_io);
+				iounmap(b1_io);
+			}
+		}
+		dev_info(&pdev->dev,
+			 "open_probe cmd=0x%04x boot0=0x%08x bar1[0]=0x%08x bar3[0]=0x%08x\n",
+			 cmd, b0_0, b1, b3);
+	}
+
+	ret = nv_rs_vfio_reattach_mediator(nv_vdev);
+	if (ret < 0) {
+		if (nv_vdev->bar3_io) {
+			iounmap(nv_vdev->bar3_io);
+			nv_vdev->bar3_io = NULL;
+			nv_vdev->bar3_len = 0;
+		}
+		if (nv_vdev->bar0_io) {
+			iounmap(nv_vdev->bar0_io);
+			nv_vdev->bar0_io = NULL;
+			nv_vdev->bar0_len = 0;
+		}
+		vfio_pci_core_disable(&nv_vdev->core_vdev);
+		return ret;
+	}
+
+	if (pci_resource_len(pdev, 1) >= 4096) {
+		void __iomem *b1_io = ioremap(pci_resource_start(pdev, 1), 4096);
+		if (b1_io) {
+			u32 orig = ioread32(b1_io);
+			u32 rb = orig;
+			if (orig != 0xffffffffU && (orig & 0xfff00000U) != 0xbad00000U) {
+				iowrite32(0xa55a4321U, b1_io);
+				rb = ioread32(b1_io);
+				iowrite32(orig, b1_io);
+			}
+			dev_info(&pdev->dev,
+				 "post_vmmu_bar1 orig=0x%08x rb=0x%08x\n",
+				 orig, rb);
+			iounmap(b1_io);
+		}
+	}
+
+	vfio_pci_core_finish_enable(&nv_vdev->core_vdev);
+	return 0;
+}
+
+static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+
+	mutex_lock(&nv_vdev->lock);
+	if (nv_vdev->attached && nv_vdev->vf_handle >= 0) {
+		nv_rs_vgpu_detach_vf(nv_vdev->vf_handle);
+		nv_vdev->vf_handle = -1;
+		nv_vdev->attached = false;
+	}
+	mutex_unlock(&nv_vdev->lock);
+
+	if (nv_vdev->bar3_io) {
+		iounmap(nv_vdev->bar3_io);
+		nv_vdev->bar3_io = NULL;
+		nv_vdev->bar3_len = 0;
+	}
+	if (nv_vdev->bar0_io) {
+		iounmap(nv_vdev->bar0_io);
+		nv_vdev->bar0_io = NULL;
+		nv_vdev->bar0_len = 0;
+	}
+
+	nv_rs_vfio_clear_irq_triggers(nv_vdev);
+	vfio_pci_core_close_device(core_vdev);
+}
+
+static int nv_rs_vfio_get_region_info_caps(struct vfio_device *core_vdev,
+					   struct vfio_region_info *info,
+					   struct vfio_info_cap *caps)
+{
+	int ret;
+
+	ret = vfio_pci_ioctl_get_region_info(core_vdev, info, caps);
+	if (ret)
+		return ret;
+
+	if (info->index == VFIO_PCI_BAR0_REGION_INDEX) {
+		/*
+		 * Trap all VFIO BAR0 accesses (including 0x30000..0x40000 NV_USERMODE)
+		 * through VgpuMediator so VF work-submit doorbell writes can be
+		 * translated from guest ChID/runlist to PF hardware ChID/runlist.
+		 */
+		kfree(caps->buf);
+		caps->buf = NULL;
+		caps->size = 0;
+		info->flags &= ~(VFIO_REGION_INFO_FLAG_MMAP |
+				 VFIO_REGION_INFO_FLAG_CAPS);
+		info->flags |=
+			VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+		info->cap_offset = 0;
+	}
+	return 0;
+}
+
+static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
+				      unsigned long arg)
+{
+	struct vfio_irq_set hdr;
+	unsigned long minsz;
+	size_t data_size = 0;
+	struct eventfd_ctx *new_ctxs[NV_RS_VFIO_MAX_IRQ_VECTORS] = { NULL };
+	struct eventfd_ctx *old_ctxs[NV_RS_VFIO_MAX_IRQ_VECTORS] = { NULL };
+	unsigned long flags;
+	bool clear_all = false;
+	bool update_range = false;
+	u32 i;
+	int ret;
+
+	u32 max_vecs = 1;
+
+	minsz = offsetofend(struct vfio_irq_set, count);
+	if (copy_from_user(&hdr, (void __user *)arg, minsz))
+		return -EFAULT;
+
+	if (hdr.index == VFIO_PCI_MSIX_IRQ_INDEX) {
+		int cnt = pci_msix_vec_count(nv_vdev->core_vdev.pdev);
+		if (cnt > 1)
+			max_vecs = (u32)cnt;
+	}
+
+	ret = vfio_set_irqs_validate_and_prepare(&hdr, max_vecs,
+						 VFIO_PCI_NUM_IRQS,
+						 &data_size);
+	if (ret)
+		return ret;
+
+	if ((hdr.index == VFIO_PCI_MSIX_IRQ_INDEX ||
+	     hdr.index == VFIO_PCI_MSI_IRQ_INDEX ||
+	     hdr.index == VFIO_PCI_INTX_IRQ_INDEX) &&
+	    (hdr.flags & VFIO_IRQ_SET_ACTION_TRIGGER)) {
+		if ((hdr.flags & VFIO_IRQ_SET_DATA_NONE) && hdr.count == 0) {
+			clear_all = true;
+		} else if ((hdr.flags & VFIO_IRQ_SET_DATA_EVENTFD) &&
+			   hdr.count >= 1) {
+			if (hdr.start >= NV_RS_VFIO_MAX_IRQ_VECTORS ||
+			    hdr.count > NV_RS_VFIO_MAX_IRQ_VECTORS - hdr.start)
+				return -EINVAL;
+			for (i = 0; i < hdr.count; i++) {
+				s32 fd = -1;
+
+				if (copy_from_user(&fd,
+						   (s32 __user *)(arg + minsz) + i,
+						   sizeof(fd))) {
+					ret = -EFAULT;
+					goto err_put_new;
+				}
+				if (fd >= 0) {
+					new_ctxs[i] = eventfd_ctx_fdget(fd);
+					if (IS_ERR(new_ctxs[i])) {
+						ret = PTR_ERR(new_ctxs[i]);
+						new_ctxs[i] = NULL;
+						goto err_put_new;
+					}
+				}
+			}
+			update_range = true;
+		}
+	}
+
+	ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev,
+				  VFIO_DEVICE_SET_IRQS, arg);
+
+	if (clear_all) {
+		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+			old_ctxs[i] = nv_vdev->irq_triggers[i];
+			nv_vdev->irq_triggers[i] = NULL;
+		}
+		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+			if (old_ctxs[i])
+				eventfd_ctx_put(old_ctxs[i]);
+		}
+		if (ret == -EINVAL || ret == -ENOTTY)
+			ret = 0;
+	} else if (update_range) {
+		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < hdr.count; i++) {
+			old_ctxs[i] = nv_vdev->irq_triggers[hdr.start + i];
+			nv_vdev->irq_triggers[hdr.start + i] = new_ctxs[i];
+		}
+		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < hdr.count; i++) {
+			if (old_ctxs[i])
+				eventfd_ctx_put(old_ctxs[i]);
+		}
+		/* Allow virtual MSI/MSI-X eventfd injection even when VF msix_cap is hidden. */
+		if (ret == -EINVAL || ret == -ENOTTY)
+			ret = 0;
+	}
+
+	return ret;
+
+err_put_new:
+	for (i = 0; i < NV_RS_VFIO_MAX_IRQ_VECTORS; i++) {
+		if (new_ctxs[i])
+			eventfd_ctx_put(new_ctxs[i]);
+	}
+	return ret;
+}
+
+static long nv_rs_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
+			     unsigned long arg)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+
+	if (cmd == VFIO_DEVICE_RESET)
+		return nv_rs_vfio_reattach_mediator(nv_vdev);
+
+	if (cmd == VFIO_DEVICE_SET_IRQS)
+		return nv_rs_vfio_handle_set_irqs(nv_vdev, arg);
+
+	if (cmd == VFIO_DEVICE_GET_IRQ_INFO) {
+		struct vfio_irq_info info;
+		unsigned long minsz = offsetofend(struct vfio_irq_info, count);
+		long ret = vfio_pci_core_ioctl(core_vdev, cmd, arg);
+
+		if (ret == 0 && copy_from_user(&info, (void __user *)arg, minsz) == 0) {
+			if (info.index == VFIO_PCI_MSI_IRQ_INDEX && info.count == 0) {
+				info.count = 1;
+				info.flags = VFIO_IRQ_INFO_EVENTFD |
+					     VFIO_IRQ_INFO_NORESIZE;
+				if (copy_to_user((void __user *)arg, &info, minsz))
+					return -EFAULT;
+			}
+		}
+		return ret;
+	}
+
+	return vfio_pci_core_ioctl(core_vdev, cmd, arg);
+}
+
+static ssize_t nv_rs_vfio_bar0_read(struct nv_rs_vfio_vdev *nv_vdev,
+				    char __user *buf, size_t count,
+				    loff_t *ppos)
+{
+	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
+	resource_size_t bar_len = pci_resource_len(pdev, 0);
+	loff_t off = *ppos & VFIO_PCI_OFFSET_MASK;
+	size_t done = 0;
+
+	if (!nv_vdev->attached || nv_vdev->vf_handle < 0)
+		return -ENODEV;
+	if (off < 0 || (u64)off >= (u64)bar_len)
+		return -EINVAL;
+
+	while (done < count && (u64)off < (u64)bar_len) {
+		size_t rem = count - done;
+		u32 width;
+		u64 val = 0;
+		int rc;
+
+		if (rem >= 8 && (off & 7) == 0)
+			width = 8;
+		else if (rem >= 4 && (off & 3) == 0)
+			width = 4;
+		else if (rem >= 2 && (off & 1) == 0)
+			width = 2;
+		else
+			width = 1;
+
+		rc = nv_rs_vgpu_bar0_read(nv_vdev->vf_handle, (u64)off, width,
+					  &val);
+		if (rc < 0)
+			return done ? (ssize_t)done : rc;
+
+		if (width == 8) {
+			u64 v64 = val;
+			if (copy_to_user(buf + done, &v64, 8))
+				return -EFAULT;
+		} else if (width == 4) {
+			u32 v32 = (u32)val;
+			if (copy_to_user(buf + done, &v32, 4))
+				return -EFAULT;
+		} else if (width == 2) {
+			u16 v16 = (u16)val;
+			if (copy_to_user(buf + done, &v16, 2))
+				return -EFAULT;
+		} else {
+			u8 v8 = (u8)val;
+			if (copy_to_user(buf + done, &v8, 1))
+				return -EFAULT;
+		}
+
+		done += width;
+		off += width;
+		*ppos += width;
+	}
+	return (ssize_t)done;
+}
+
+static ssize_t nv_rs_vfio_bar0_write(struct nv_rs_vfio_vdev *nv_vdev,
+				     const char __user *buf, size_t count,
+				     loff_t *ppos)
+{
+	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
+	resource_size_t bar_len = pci_resource_len(pdev, 0);
+	loff_t off = *ppos & VFIO_PCI_OFFSET_MASK;
+	size_t done = 0;
+
+	if (!nv_vdev->attached || nv_vdev->vf_handle < 0)
+		return -ENODEV;
+	if (off < 0 || (u64)off >= (u64)bar_len)
+		return -EINVAL;
+
+	while (done < count && (u64)off < (u64)bar_len) {
+		size_t rem = count - done;
+		u32 width;
+		u64 val = 0;
+		int rc;
+
+		if (rem >= 8 && (off & 7) == 0) {
+			u64 v64;
+			width = 8;
+			if (copy_from_user(&v64, buf + done, 8))
+				return -EFAULT;
+			val = v64;
+		} else if (rem >= 4 && (off & 3) == 0) {
+			u32 v32;
+			width = 4;
+			if (copy_from_user(&v32, buf + done, 4))
+				return -EFAULT;
+			val = v32;
+		} else if (rem >= 2 && (off & 1) == 0) {
+			u16 v16;
+			width = 2;
+			if (copy_from_user(&v16, buf + done, 2))
+				return -EFAULT;
+			val = v16;
+		} else {
+			u8 v8;
+			width = 1;
+			if (copy_from_user(&v8, buf + done, 1))
+				return -EFAULT;
+			val = v8;
+		}
+
+		rc = nv_rs_vgpu_bar0_write(nv_vdev->vf_handle, (u64)off, width,
+					   val);
+		if (rc < 0)
+			return done ? (ssize_t)done : rc;
+
+		done += width;
+		off += width;
+		*ppos += width;
+	}
+	return (ssize_t)done;
+}
+
+static ssize_t nv_rs_vfio_read(struct vfio_device *core_vdev, char __user *buf,
+			       size_t count, loff_t *ppos)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+
+	if (VFIO_PCI_OFFSET_TO_INDEX(*ppos) == VFIO_PCI_BAR0_REGION_INDEX)
+		return nv_rs_vfio_bar0_read(nv_vdev, buf, count, ppos);
+
+	return vfio_pci_core_read(core_vdev, buf, count, ppos);
+}
+
+static ssize_t nv_rs_vfio_write(struct vfio_device *core_vdev,
+				const char __user *buf, size_t count,
+				loff_t *ppos)
+{
+	struct nv_rs_vfio_vdev *nv_vdev =
+		container_of(core_vdev, struct nv_rs_vfio_vdev, core_vdev.vdev);
+
+	if (VFIO_PCI_OFFSET_TO_INDEX(*ppos) == VFIO_PCI_BAR0_REGION_INDEX)
+		return nv_rs_vfio_bar0_write(nv_vdev, buf, count, ppos);
+
+	return vfio_pci_core_write(core_vdev, buf, count, ppos);
+}
+
+static int nv_rs_vfio_mmap(struct vfio_device *core_vdev,
+			   struct vm_area_struct *vma)
+{
+	u64 pgoff_bytes = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	u64 index = VFIO_PCI_OFFSET_TO_INDEX(pgoff_bytes);
+
+	if (index == VFIO_PCI_BAR0_REGION_INDEX) {
+		u64 off = pgoff_bytes & VFIO_PCI_OFFSET_MASK;
+		u64 len = (u64)(vma->vm_end - vma->vm_start);
+
+		if (len == 0 || off < NV_RS_VFIO_USERMODE_OFF ||
+		    off + len < off ||
+		    off + len > NV_RS_VFIO_USERMODE_OFF + NV_RS_VFIO_USERMODE_SIZE)
+			return -EINVAL;
+	}
+
+	return vfio_pci_core_mmap(core_vdev, vma);
+}
+
+static const struct vfio_device_ops nv_rs_vfio_ops = {
+	.name = "nvidia-rs-vfio-pci",
+	.init = nv_rs_vfio_init_dev,
+	.release = nv_rs_vfio_release_dev,
+	.open_device = nv_rs_vfio_open_device,
+	.close_device = nv_rs_vfio_close_device,
+	.read = nv_rs_vfio_read,
+	.write = nv_rs_vfio_write,
+	.ioctl = nv_rs_vfio_ioctl,
+	.get_region_info_caps = nv_rs_vfio_get_region_info_caps,
+	.mmap = nv_rs_vfio_mmap,
+	.request = vfio_pci_core_request,
+	.match = vfio_pci_core_match,
+	.match_token_uuid = vfio_pci_core_match_token_uuid,
+	.bind_iommufd = vfio_iommufd_physical_bind,
+	.unbind_iommufd = vfio_iommufd_physical_unbind,
+	.attach_ioas = vfio_iommufd_physical_attach_ioas,
+	.detach_ioas = vfio_iommufd_physical_detach_ioas,
+};
+
+static int nv_rs_vfio_pci_probe(struct pci_dev *pdev,
+				const struct pci_device_id *id)
+{
+	struct nv_rs_vfio_vdev *nv_vdev;
+	int ret;
+
+	(void)id;
+	/* Never bind a Physical Function; SR-IOV Virtual Functions only. */
+	if (!pdev->is_virtfn)
+		return -ENODEV;
+
+	nv_rs_vfio_disable_hw_reset(pdev);
+
+	nv_vdev = vfio_alloc_device(nv_rs_vfio_vdev, core_vdev.vdev, &pdev->dev,
+				    &nv_rs_vfio_ops);
+	if (IS_ERR(nv_vdev))
+		return PTR_ERR(nv_vdev);
+
+	pci_set_drvdata(pdev, nv_vdev);
+
+	ret = vfio_pci_core_register_device(&nv_vdev->core_vdev);
+	if (ret) {
+		vfio_put_device(&nv_vdev->core_vdev.vdev);
+		return ret;
+	}
+
+	dev_info(&pdev->dev,
+		 "nvidia_rs_vfio_pci: bound SR-IOV VF (boot42=0x%08x)\n",
+		 vgpu_boot42);
+	return 0;
+}
+
+static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
+{
+	struct nv_rs_vfio_vdev *nv_vdev = pci_get_drvdata(pdev);
+
+	if (!nv_vdev)
+		return;
+	vfio_pci_core_unregister_device(&nv_vdev->core_vdev);
+	vfio_put_device(&nv_vdev->core_vdev.vdev);
+}
+
+VFIO_PCI_CORE_DEFINE_CALLBACKS(nv_rs_vfio, struct nv_rs_vfio_vdev, core_vdev)
+
+static const struct pci_error_handlers nv_rs_vfio_err_handlers = {
+	.error_detected = nv_rs_vfio_aer_err_detected,
+};
+
+static const struct pci_device_id nv_rs_vfio_pci_table[] = {
+	{ PCI_DRIVER_OVERRIDE_DEVICE_VFIO(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID) },
+	{ 0 }
+};
+MODULE_DEVICE_TABLE(pci, nv_rs_vfio_pci_table);
+
+static struct pci_driver nv_rs_vfio_pci_driver = {
+	.name = "nvidia_rs_vfio_pci",
+	.id_table = nv_rs_vfio_pci_table,
+	.probe = nv_rs_vfio_pci_probe,
+	.remove = nv_rs_vfio_pci_remove,
+	.driver_managed_dma = true,
+	.err_handler = &nv_rs_vfio_err_handlers,
+	.driver = {
+		.pm = &nv_rs_vfio_pm_ops,
+	},
+};
+
+module_pci_driver(nv_rs_vfio_pci_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
+MODULE_DESCRIPTION("VFIO-PCI vGPU-GSP variant mediator for NVIDIA SR-IOV VFs");

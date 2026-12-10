@@ -140,6 +140,8 @@ mod timer_event;
 #[allow(dead_code)]
 mod uvm_interface_ffi;
 mod uvm_node;
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+mod vgpu_ffi;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]

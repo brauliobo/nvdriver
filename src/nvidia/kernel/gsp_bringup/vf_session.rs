@@ -713,20 +713,23 @@ fn forward_vf_copy_server_reserved_pdes(
     }
     let client = gpu.vf.clients[i].handle;
     let device = gpu.vf.clients[i].device;
-    let mut block = [0u8; COPY_PDES_BYTES];
-    copy(&mut block, &params[..COPY_PDES_BYTES]);
-    for i in 0..(rd32(&block, 0x20) as usize).min(6) {
+    let Ok(mut backing) = ga10x_mem::params(COPY_PDES_BYTES) else {
+        return status::NO_MEMORY;
+    };
+    let block = backing.get();
+    copy(block, &params[..COPY_PDES_BYTES]);
+    for i in 0..(rd32(block, 0x20) as usize).min(6) {
         let off = 0x28 + i * 24;
-        let size = rd64(&block, off + 8);
-        if size != 0 && rd32(&block, off + 16) == 1 {
-            let Some(spa) = slot.spa(rd64(&block, off), size) else {
+        let size = rd64(block, off + 8);
+        if size != 0 && rd32(block, off + 16) == 1 {
+            let Some(spa) = slot.spa(rd64(block, off), size) else {
                 return status::INVALID_ADDRESS;
             };
-            wr64(&mut block, off, spa);
+            wr64(block, off, spa);
         }
     }
-    let pde3 = if rd32(&block, 0x20) != 0 && rd32(&block, 0x38) == 1 {
-        rd64(&block, 0x28)
+    let pde3 = if rd32(block, 0x20) != 0 && rd32(block, 0x38) == 1 {
+        rd64(block, 0x28)
     } else {
         0
     };
@@ -753,7 +756,7 @@ fn forward_vf_copy_server_reserved_pdes(
         client,
         target,
         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
-        &mut block,
+        block,
     ));
     let free = if object == 0 {
         rm_status(gpu.rm_free(client, device, target))
@@ -1583,8 +1586,11 @@ pub(crate) fn populate_vgpu_static_blobs(
     // CE_GET_ALL_CAPS (0x20802a0a): SDK has present(4B) + capsTbl[32][4](128B);
     // wire v2E_0A has ceCaps[32](128B) at +0x00, present(4B) at +0x80.
     {
-        let mut p = [0u8; 136];
-        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, &mut p) == NvStatus::OK {
+        let Ok(mut p) = ga10x_mem::params(136) else {
+            return false;
+        };
+        let p = p.get();
+        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_2a0a, p) == NvStatus::OK {
             copy(&mut sd[0xbf10..0xbf10 + 128], &p[4..132]);
             copy(&mut sd[0xbf90..0xbf94], &p[..4]);
         }
