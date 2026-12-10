@@ -6,16 +6,19 @@ use crate::{
     ga10x_objects, rmapi_node,
 };
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
         chip_arch::ArchFamily,
         gsp_rpc::func,
-        sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, MAX_VF_VMMU_GFIDS},
+        registers::RegisterIo,
+        sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, VmmuTable, MAX_VF_VMMU_GFIDS},
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::status,
     vgpu_mediator::{
+        CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB,
         CTRL_CMD_GPU_INITIALIZE_CTX, CTRL_CMD_GPU_PROMOTE_CTX,
         CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
     },
@@ -39,6 +42,7 @@ const SM_ORDER_GUEST_STRIDE: usize = 512 * SM_ORDER_GUEST_ENTRY_BYTES + 4;
 const SM_ORDER_GUEST_ENTRY_BYTES: usize = 20;
 const SM_ORDER_GUEST_BYTES: usize = GR_ENGINES * SM_ORDER_GUEST_STRIDE;
 const GET_GLOBAL_SM_ORDER: u32 = 0x2080_0a22;
+static NEXT_VF_SCRUB: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
     fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
@@ -58,11 +62,9 @@ struct VfVmmuSlot {
     base: u64,
     bytes: u64,
     heap: u64,
+    scrub_id: u64,
     ready: bool,
-    runlists_programmed: bool,
     pdb_flush_pending: bool,
-    zombie_subctx_pdb: u64,
-    zombie_subctx_size: u64,
 }
 
 impl VfVmmuSlot {
@@ -72,11 +74,9 @@ impl VfVmmuSlot {
             base: 0,
             bytes: 0,
             heap: 0,
+            scrub_id: 0,
             ready: false,
-            runlists_programmed: false,
             pdb_flush_pending: false,
-            zombie_subctx_pdb: 0,
-            zombie_subctx_size: 0,
         }
     }
 
@@ -92,7 +92,7 @@ impl VfVmmuSlot {
     }
 
     fn retirement_pending(self) -> bool {
-        self.bytes != 0 && !self.ready
+        self.bytes != 0 && self.scrub_id == 0 && !self.ready
     }
 
     fn complete_pdb_flush(&mut self, publish: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
@@ -109,6 +109,7 @@ struct VfClient {
     handle: u32,
     device: u32,
     gfid: u32,
+    root_free_unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,10 +144,28 @@ struct VfRunlist {
     chram: u32,
     config: u32,
     config_reg: u32,
+    configured_gfids: u32,
     pending: bool,
 }
 
 impl VfRunlist {
+    fn restore_gfid(
+        &mut self,
+        io: &mut impl RegisterIo,
+        gfid: u32,
+        restore_pf: bool,
+    ) -> Result<(), NvStatus> {
+        if self.configured_gfids & (1 << gfid) != 0 {
+            io.write32(self.config_reg + gfid * 4, 0)?;
+            self.configured_gfids &= !(1 << gfid);
+        }
+        if restore_pf && self.config_reg != 0 {
+            io.write32(self.config_reg, self.config)?;
+            self.config_reg = 0;
+        }
+        Ok(())
+    }
+
     fn complete_patch(&mut self, submit: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
         if self.pending {
             submit()?;
@@ -158,6 +177,7 @@ impl VfRunlist {
 
 pub(crate) struct VfSession {
     slots: [VfVmmuSlot; MAX_VF_VMMU_GFIDS],
+    vmmu: VmmuTable,
     clients: [VfClient; 64],
     channels: [VfChannel; 64],
     va_spaces: [GspVaSpace; 32],
@@ -196,7 +216,7 @@ impl VfSession {
         let slot = self
             .slots
             .get_mut(gfid as usize)
-            .filter(|slot| slot.bytes != 0)?;
+            .filter(|slot| slot.bytes != 0 && slot.scrub_id == 0)?;
         slot.ready = false;
         Some(*slot)
     }
@@ -246,15 +266,9 @@ impl VfSession {
         self.slot(gfid)?;
         let chid = token & 0xfff;
         let runlist = (token >> 16) & 0x7f;
-        let same_vf_chid =
-            |ch: &&VfChannel| ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid;
-        let mut matching = self.channels.iter().filter(same_vf_chid);
-        let first = matching.next()?;
-        let ch = if first.runlist == runlist {
-            first
-        } else {
-            matching.find(|ch| ch.runlist == runlist).unwrap_or(first)
-        };
+        let ch = self.channels.iter().find(|ch| {
+            ch.client != 0 && ch.gfid == gfid && ch.guest_chid == chid && ch.runlist == runlist
+        })?;
         (ch.phase == VfChannelPhase::Allocated).then_some(*ch)
     }
 }
@@ -268,9 +282,9 @@ pub(crate) fn has_vf_session_for(gpu_id: u32) -> bool {
     pf(gpu_id).is_some()
 }
 
-fn bar0(gpu: &Ga10xGpu) -> GspPciHost<'_> {
+fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
     GspPciHost {
-        pci: gpu.pci,
+        pci,
         reg_save_area: [0; 8],
         queue: None,
     }
@@ -281,7 +295,7 @@ fn gfid_chid_start(gfid: u32) -> u32 {
 }
 
 fn vmmu_geometry(gpu: &Ga10xGpu) -> VmmuGeometry {
-    VmmuGeometry::read(&mut bar0(gpu), ArchFamily::Ampere, 0)
+    VmmuGeometry::read(&mut bar0(gpu.pci), ArchFamily::Ampere, 0)
 }
 
 fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
@@ -304,9 +318,7 @@ fn vf_framebuffer_namespaces_disjoint(base: u64, bytes: u64) -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
-    let _lock = NodeLockGuard::acquire();
-    let Some(gpu) = pf(gpu_id) else { return false };
+fn reserve_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, vram_bytes: u64) -> bool {
     if gfid == 0 || gfid as usize >= gpu.vf.slots.len() || vram_bytes == 0 {
         return false;
     }
@@ -314,17 +326,12 @@ pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool
     if slot.bytes != 0 && (!slot.retirement_pending() || !retire_vf_vmmu(gpu, gfid)) {
         return false;
     }
-    let regs = gpu.mem.regs;
+    let mut io = bar0(gpu.pci);
     let start = gfid_chid_start(gfid);
     if !gpu.objs.vf_can_partition_chids(PF_CHIDS as usize)
         || !gpu.vf.runlists.iter().any(|r| r.pri != 0)
         || gpu.vf.runlists.iter().filter(|r| r.pri != 0).any(|r| {
-            let cfg = if r.config_reg == 0 {
-                regs.rd(runlist_config_reg(regs, r.pri))
-            } else {
-                r.config
-            };
-            start >= runlist_capacity(cfg)
+            !runlist_config(&mut io, r).is_ok_and(|(_, cfg)| start < runlist_capacity(cfg))
         })
     {
         return false;
@@ -347,13 +354,7 @@ pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool
         || heap < 0x1000_0000
         || heap <= gpu.mem.info.heap_base + 0x20_0000
         || geometry.validate_span(gfid, base, bytes).is_err()
-        || !unsafe { rmapi_node::vf_video_region_free(gpu_id, heap, gpu.mem.client_last) }
-    {
-        return false;
-    }
-    if gpu.mem.fill(base, 0, bytes).is_err()
-        || gpu.mem.fill(heap, 0, 0x2_0000).is_err()
-        || gpu.mem.fb_flush().is_err()
+        || !unsafe { rmapi_node::vf_video_region_free(gpu.gpu_id, heap, gpu.mem.client_last) }
     {
         return false;
     }
@@ -365,18 +366,64 @@ pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool
         base,
         bytes,
         heap,
+        scrub_id: NEXT_VF_SCRUB.fetch_add(1, Ordering::Relaxed),
         ..VfVmmuSlot::empty(geometry)
     };
-    if geometry.program(&mut bar0(gpu), gfid, base, bytes).is_err() || invalidate_pf(gpu).is_err() {
+    true
+}
+
+#[inline(never)]
+pub(crate) fn provision_vf_vmmu(gpu_id: u32, gfid: u32, vram_bytes: u64) -> bool {
+    let slot = {
+        let _lock = NodeLockGuard::acquire();
+        let Some(gpu) = pf(gpu_id) else { return false };
+        if !reserve_vf_vmmu(gpu, gfid, vram_bytes) {
+            return false;
+        }
+        gpu.vf.slots[gfid as usize]
+    };
+    let scrubbed = scrub_vf_framebuffer(gpu_id, gfid, slot.scrub_id, slot.base, slot.bytes)
+        && scrub_vf_framebuffer(gpu_id, gfid, slot.scrub_id, slot.heap, 0x2_0000);
+    let _lock = NodeLockGuard::acquire();
+    let Some(gpu) = scrubbing_pf(gpu_id, gfid, slot.scrub_id) else { return false };
+    gpu.vf.slots[gfid as usize].scrub_id = 0;
+    if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) {
         retire_vf_vmmu(gpu, gfid);
         return false;
     }
-    for runlist in gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0) {
-        program_runlist_gfid(regs, runlist, gfid);
+    true
+}
+
+fn scrubbing_pf(gpu_id: u32, gfid: u32, scrub_id: u64) -> Option<&'static mut Ga10xGpu> {
+    pf(gpu_id).filter(|gpu| gpu.vf.slots[gfid as usize].scrub_id == scrub_id)
+}
+
+#[inline(never)]
+fn scrub_vf_framebuffer(gpu_id: u32, gfid: u32, scrub_id: u64, base: u64, bytes: u64) -> bool {
+    const WINDOW_BYTES: u64 = 0x1_0000;
+    for offset in (0..bytes).step_by(WINDOW_BYTES as usize) {
+        let _lock = NodeLockGuard::acquire();
+        let Some(gpu) = scrubbing_pf(gpu_id, gfid, scrub_id) else { return false };
+        if gpu.mem.fill(base + offset, 0, WINDOW_BYTES).is_err() {
+            return false;
+        }
     }
-    let slot = &mut gpu.vf.slots[gfid as usize];
-    slot.runlists_programmed = true;
-    slot.ready = true;
+    true
+}
+
+#[inline(never)]
+fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
+    let mut io = bar0(gpu.pci);
+    let VfVmmuSlot { geometry, base, bytes, .. } = slot;
+    if gpu.mem.fb_flush().is_err()
+        || geometry.program(&mut io, &mut gpu.vf.vmmu, gfid, base, bytes).is_err()
+        || invalidate_pf(gpu).is_err()
+        || gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0)
+            .any(|r| program_runlist_gfid(&mut io, r, gfid).is_err())
+    {
+        return false;
+    }
+    gpu.vf.slots[gfid as usize].ready = true;
     let (client, subdevice) = (gpu.mem.info.client, gpu.mem.info.subdevice);
     let _ = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
         wr32(p, 0, gfid);
@@ -401,33 +448,27 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
     if !free_vf_clients(gpu, gfid) {
         return false;
     }
+    let mut io = bar0(gpu.pci);
     if slot
         .geometry
-        .clear(&mut bar0(gpu), gfid, slot.base, slot.bytes)
+        .clear(&mut io, &mut gpu.vf.vmmu, gfid, slot.base, slot.bytes)
         .is_err()
         || invalidate_pf(gpu).is_err()
     {
         return false;
     }
-    gpu.vf.slots[gfid as usize] = VfVmmuSlot::empty(slot.geometry);
     let vf_limit = gpu
         .vf
         .slots
         .iter()
-        .filter(|s| s.bytes != 0)
+        .enumerate()
+        .filter_map(|(i, s)| (i != gfid as usize && s.bytes != 0).then_some(s))
         .map(|s| s.heap - 1)
         .min();
-    let regs = gpu.mem.regs;
-    for r in gpu.vf.runlists.iter_mut().filter(|r| r.config_reg != 0) {
-        if slot.runlists_programmed {
-            regs.wr(r.config_reg + gfid * 4, 0);
-        }
-        if vf_limit.is_none() {
-            regs.wr(r.config_reg, r.config);
-            r.config = 0;
-            r.config_reg = 0;
-        }
+    if gpu.vf.runlists.iter_mut().any(|r| r.restore_gfid(&mut io, gfid, vf_limit.is_none()).is_err()) {
+        return false;
     }
+    gpu.vf.slots[gfid as usize] = VfVmmuSlot::empty(slot.geometry);
     let last = vf_limit.unwrap_or(gpu.vf.pf_video_last);
     if vf_limit.is_none() {
         gpu.vf.pf_video_last = 0;
@@ -444,26 +485,33 @@ fn runlist_capacity(cfg: u32) -> u32 {
     }
 }
 
-fn runlist_config_reg(regs: Regs, pri: u32) -> u32 {
-    let ga100 = pri + GA100_RUNLIST_CFG;
-    let ga10x = pri + GA10X_RUNLIST_CFG;
-    if regs.rd(ga100) & (1 << 31) != 0 && regs.rd(ga10x) & (1 << 31) == 0 {
-        ga100
+fn runlist_config(io: &mut impl RegisterIo, runlist: &VfRunlist) -> Result<(u32, u32), NvStatus> {
+    if runlist.config_reg != 0 {
+        return Ok((runlist.config_reg, runlist.config));
+    }
+    let ga100 = runlist.pri + GA100_RUNLIST_CFG;
+    let ga10x = runlist.pri + GA10X_RUNLIST_CFG;
+    let cfg100 = io.read32(ga100)?;
+    let cfg10x = io.read32(ga10x)?;
+    if cfg100 & (1 << 31) != 0 && cfg10x & (1 << 31) == 0 {
+        Ok((ga100, cfg100))
     } else {
-        ga10x
+        Ok((ga10x, cfg10x))
     }
 }
 
-fn program_runlist_gfid(regs: Regs, runlist: &mut VfRunlist, gfid: u32) {
+fn program_runlist_gfid(io: &mut impl RegisterIo, runlist: &mut VfRunlist, gfid: u32) -> Result<(), NvStatus> {
+    let (reg, cfg) = runlist_config(io, runlist)?;
     if runlist.config_reg == 0 {
-        runlist.config_reg = runlist_config_reg(regs, runlist.pri);
-        runlist.config = regs.rd(runlist.config_reg);
-        regs.wr(runlist.config_reg, 0x8000_0000 | (PF_CHIDS - 1));
+        io.write32(reg, 0x8000_0000 | (PF_CHIDS - 1))?;
+        runlist.config_reg = reg;
+        runlist.config = cfg;
     }
-    let reg = runlist.config_reg;
     let start = gfid_chid_start(gfid);
-    let count = VF_CHIDS.min(runlist_capacity(runlist.config) - start);
-    regs.wr(reg + gfid * 4, 0x8000_0000 | (start << 16) | (count - 1));
+    let count = VF_CHIDS.min(runlist_capacity(cfg) - start);
+    io.write32(reg + gfid * 4, 0x8000_0000 | (start << 16) | (count - 1))?;
+    runlist.configured_gfids |= 1 << gfid;
+    Ok(())
 }
 
 fn rm_status(rc: Result<u32, i32>) -> NvStatus {
@@ -510,17 +558,28 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: u32, client: u32) -> Result<usize,
         handle: client,
         device: 0,
         gfid,
+        root_free_unconfirmed: false,
     };
     Ok(i)
 }
 
 fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvStatus {
     let client = gpu.vf.clients[i].handle;
-    let st = rm_status(gpu.rm_free(client, parent, object));
-    if st != NvStatus::OK {
+    let root = client == object;
+    if let Err(err) = complete_pending_vf_runlists(gpu) {
+        return rm_status(Err(err));
+    }
+    let reply = gpu.rm_free_confirmed(client, parent, object);
+    let retry = gpu.vf.clients[i].root_free_unconfirmed;
+    if root && matches!(reply, Err((_, true))) {
+        gpu.vf.clients[i].root_free_unconfirmed = true;
+    }
+    let st = rm_status(reply.map_err(|(err, _)| err));
+    if st != NvStatus::OK
+        && !(root && retry && matches!(st, status::INVALID_OBJECT_HANDLE | status::INVALID_CLIENT))
+    {
         return st;
     }
-    let root = client == object;
     let device = gpu.vf.clients[i].device == object;
     for ch in &mut gpu.vf.channels {
         if ch.client == client && (root || device || ch.handle == object || ch.parent == object) {
@@ -549,7 +608,7 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
         }
         ga10x_objects::obj_free(gpu, client, object);
     }
-    st
+    NvStatus::OK
 }
 
 fn free_vf_clients(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
@@ -603,10 +662,12 @@ pub(crate) fn forward_escape_gfid(
     let client = rd32(top, 0);
     let st = match escape {
         0x2b => match ensure_vf_client(gpu, gfid, client) {
+            Ok(i) if gpu.vf.clients[i].root_free_unconfirmed => status::INVALID_STATE,
             Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
             Err(st) => st,
         },
         _ => match gpu.vf.client(gfid, client) {
+            Some(i) if gpu.vf.clients[i].root_free_unconfirmed && escape != 0x29 => status::INVALID_STATE,
             Some(i) => forward_vf_client_escape(gpu, i, slot, escape, top, params),
             None => status::INVALID_CLIENT,
         },
@@ -726,24 +787,8 @@ fn forward_vf_control(
     if cmd == CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES {
         return forward_vf_copy_server_reserved_pdes(gpu, i, slot, object, p);
     }
-    if cmd == 0x2080_1118 {
-        if p.len() < 24 {
-            return status::INVALID_PARAM_STRUCT;
-        }
-        let (mut pdb, bytes) = (rd64(p, 0), rd64(p, 8));
-        if bytes == 0 {
-            return NvStatus::INVALID_ARGUMENT;
-        }
-        if rd32(p, 0x10) == 2 {
-            let Some(spa) = slot.spa(pdb, bytes) else {
-                return status::INVALID_ADDRESS;
-            };
-            pdb = spa;
-        }
-        let slot = &mut gpu.vf.slots[gfid as usize];
-        slot.zombie_subctx_pdb = pdb;
-        slot.zombie_subctx_size = bytes;
-        return NvStatus::OK;
+    if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
+        return NvStatus::NOT_SUPPORTED;
     }
     let abi = if gpu.gmc() {
         super::GspAbiVersion::R620
@@ -1093,6 +1138,7 @@ fn alloc_vf_channel(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let slot = gpu.vf.slot(gfid).ok_or(status::INVALID_STATE)?;
+    recover_failed_vf_channels(gpu, gfid)?;
     let Some(client_index) = gpu.vf.client(gfid, client) else {
         return Err(status::INVALID_CLIENT);
     };
@@ -1333,7 +1379,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
             .channels
             .iter()
             .find(|ch| {
-                ch.client != 0 && ch.phase == VfChannelPhase::Allocated && ch.chid == chid && ch.runlist == runlist
+                ch.client != 0 && ch.phase != VfChannelPhase::Ambiguous && ch.chid == chid && ch.runlist == runlist
             })
     };
     let mut changed = false;
@@ -1379,26 +1425,56 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         }
     }
     state.complete_patch(|| {
+        if !crate::ga10x_gsp::poll_busy(5_000, || regs.rd(r + 0x98) & (1 << 21) == 0) {
+            return Err(ETIMEDOUT);
+        }
         gpu.mem.fb_flush()?;
         invalidate_tlb(&gpu.mem, 0)?;
-        regs.wr(r + 0x80, lo);
-        regs.wr(r + 0x84, hi);
-        regs.wr(r + 0x88, submit);
+        let mut io = bar0(gpu.pci);
+        io.write32(r + 0x80, lo).map_err(|_| EIO)?;
+        io.write32(r + 0x84, hi).map_err(|_| EIO)?;
+        io.write32(r + 0x88, submit).map_err(|_| EIO)?;
         crate::ga10x_gsp::poll_busy(2_000, || regs.rd(r + 0x8c) & 0x100_0000 == 0)
             .then_some(())
             .ok_or(ETIMEDOUT)
     })
 }
 
+#[inline(never)]
+fn complete_pending_vf_runlists(gpu: &mut Ga10xGpu) -> Result<(), i32> {
+    for index in 0..gpu.vf.runlists.len() {
+        if gpu.vf.runlists[index].pending {
+            patch_vf_runlist_gfids(gpu, index as u32)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), NvStatus> {
+    complete_pending_vf_runlists(gpu).map_err(|err| rm_status(Err(err)))?;
+    for index in 0..gpu.vf.channels.len() {
+        let ch = gpu.vf.channels[index];
+        if ch.client != 0 && ch.gfid == gfid && ch.phase == VfChannelPhase::Retiring {
+            let client_index = gpu.vf.client(gfid, ch.client).ok_or(status::INVALID_CLIENT)?;
+            let status = free_vf_object(gpu, client_index, ch.parent, ch.handle);
+            if status != NvStatus::OK {
+                return Err(status);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn preempt_vf_runlist(regs: Regs, runlist: &mut VfRunlist, changed: &mut bool) -> Result<(), i32> {
     if !*changed {
         let reg = runlist.pri + 0x98;
-        regs.wr(reg, 0);
+        bar0(regs.0).write32(reg, 0).map_err(|_| EIO)?;
+        runlist.pending = true;
         if !crate::ga10x_gsp::poll_busy(5_000, || regs.rd(reg) & (1 << 21) == 0) {
             return Err(ETIMEDOUT);
         }
         *changed = true;
-        runlist.pending = true;
     }
     Ok(())
 }
@@ -1420,6 +1496,7 @@ fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
 pub(crate) fn prepare_vf_doorbell(gpu_id: u32, gfid: u32, guest_token: u32) -> Option<u32> {
     let _lock = NodeLockGuard::acquire();
     let gpu = pf(gpu_id)?;
+    recover_failed_vf_channels(gpu, gfid).ok()?;
     let ch = gpu.vf.channel_for_token(gfid, guest_token)?;
     patch_vf_channel_hw_gfid(gpu, ch)
         .then(|| (ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))
@@ -2123,6 +2200,49 @@ mod tests {
     }
 
     #[test]
+    fn scrubbing_reservation_is_invisible_and_cannot_be_retired() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        vf.slots[1] = VfVmmuSlot { ready: false, scrub_id: 1, ..ready_slot() };
+        assert!(vf.slot(1).is_none());
+        assert!(vf.start_retiring(1).is_none());
+        assert!(!vf.slots[1].retirement_pending());
+        assert_eq!(vf.pf_chid_limit(), PF_CHIDS as usize);
+    }
+
+    #[test]
+    fn failed_vf_runlist_configuration_preserves_the_pf_restore() {
+        struct RunlistRegisters {
+            rejected: u32,
+        }
+
+        impl RegisterIo for RunlistRegisters {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+                Ok(0)
+            }
+
+            fn write32(&mut self, offset: u32, _: u32) -> Result<(), NvStatus> {
+                if offset == self.rejected { Err(status::INVALID_STATE) } else { Ok(()) }
+            }
+        }
+
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        let runlist = &mut vf.runlists[0];
+        runlist.pri = 0x1000;
+        let pf_register = runlist.pri + GA10X_RUNLIST_CFG;
+        let mut io = RunlistRegisters { rejected: pf_register + 4 };
+        assert_eq!(program_runlist_gfid(&mut io, runlist, 1), Err(status::INVALID_STATE));
+        assert_eq!(runlist.config_reg, pf_register);
+        assert_eq!(runlist.configured_gfids, 0);
+
+        io.rejected = pf_register;
+        assert_eq!(runlist.restore_gfid(&mut io, 1, true), Err(status::INVALID_STATE));
+        assert_eq!(runlist.config_reg, pf_register);
+        io.rejected = 0;
+        assert_eq!(runlist.restore_gfid(&mut io, 1, true), Ok(()));
+        assert_eq!(runlist.config_reg, 0);
+    }
+
+    #[test]
     fn channel_alloc_retains_backing_only_while_firmware_may_own_it() {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
@@ -2193,6 +2313,7 @@ mod tests {
             chram: 0,
             config: 0,
             config_reg: 0,
+            configured_gfids: 0,
             pending: true,
         };
         assert_eq!(runlist.complete_patch(|| Err(EIO)), Err(EIO));

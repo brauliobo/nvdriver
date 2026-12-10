@@ -809,17 +809,25 @@ impl Ga10xGpu {
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
-        let b = self.scratch(FREE_PAYLOAD_BYTES)?;
+        self.rm_free_staged(client, parent, object, false).map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn rm_free_confirmed(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, (i32, bool)> {
+        self.rm_free_staged(client, parent, object, true)
+    }
+
+    #[inline(never)]
+    fn rm_free_staged(&mut self, client: u32, parent: u32, object: u32, confirm: bool) -> Result<u32, (i32, bool)> {
+        let b = self.scratch(FREE_PAYLOAD_BYTES).map_err(|err| (err, false))?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, _) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        })
+        let (res, len) = self.rpc_scratch_staged(function::FREE, FREE_PAYLOAD_BYTES)?;
+        let reply = self.rpc_reply(if confirm { len } else { FREE_PAYLOAD_BYTES });
+        if res != 0 {
+            return Ok(res);
+        }
+        fw::rd32(reply, 12).map_err(|_| (EIO, true))
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
