@@ -90,7 +90,6 @@ copy_verified_dma_retention_pair() (
 
 prepare_dma_retention() (
     mode=$1 staged=$2
-    shift 2
     sysfs=/sys/module/nvidia_rs_dma_retention
     if [ -d "$sysfs" ]; then
         if running_module_matches_build nvidia_rs_dma_retention "$staged"; then
@@ -110,9 +109,25 @@ prepare_dma_retention() (
             return 2
         fi
         [ "$mode" = preflight ] && return 0
-        "$@" rmmod nvidia_rs_dma_retention || return 1
+        rmmod nvidia_rs_dma_retention || return 1
     fi
     if [ "$mode" = load ]; then
-        "$@" insmod "$staged"
+        insmod "$staged"
     fi
+)
+
+with_dma_retention_lock() (
+    flock -x 9 || return 1
+    "$@"
+) 9>>/run/nvdriver-dma-retention.lock
+
+load_dma_retention_pair() {
+    with_dma_retention_lock activate_dma_retention_pair "$@"
+}
+
+activate_dma_retention_pair() (
+    retention=$1
+    shift
+    prepare_dma_retention load "$retention" || return "$?"
+    "$@"
 )

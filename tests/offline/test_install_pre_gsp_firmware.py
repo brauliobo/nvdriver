@@ -21,26 +21,27 @@ mokutil() { return 1; }
 mountpoint() { return 1; }
 systemctl() { return 1; }
 modinfo() { if [ "$1" = -p ]; then command modinfo "$@"; else echo fixture; fi; }
+insmod() {
+    local filename=$1 module=${1##*/}
+    module=${module%.ko}
+    printf 'insmod %s\n' "$module" >> /work/module-commands
+    if [ "$module" = nvidia_rs ]; then
+        [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
+        shift
+        printf '%s\n' "$@" > /work/modprobe-args
+    fi
+    mkdir -p "/sys/module/$module/notes"
+    objcopy -j .note.gnu.build-id -O binary "$filename" "/sys/module/$module/notes/.note.gnu.build-id"
+}
+rmmod() {
+    printf 'rmmod %s\n' "$1" >> /work/module-commands
+    [ "$(cat "/sys/module/$1/refcnt")" = 0 ] || return 1
+    rm -r "/sys/module/$1"
+}
 sudo() {
     case "$1:${!#}" in
         install:/lib/firmware/*|install:/lib/modules/*) "$@" ;;
-        rmmod:nvidia_rs_dma_retention)
-            printf '%s\n' "$*" >> /work/module-commands
-            [ "$(cat /sys/module/nvidia_rs_dma_retention/refcnt)" = 0 ] || return 1
-            rm -r /sys/module/nvidia_rs_dma_retention ;;
-        modprobe:*)
-            module=$2
-            printf 'modprobe %s\n' "$module" >> /work/module-commands
-            if [ "$module" = nvidia_rs ]; then
-                [ -d /sys/module/nvidia_rs_dma_retention ] || return 1
-                shift 2
-                printf '%s\n' "$@" > /work/modprobe-args
-            fi
-            if [ ! -d "/sys/module/$module" ]; then
-                mkdir -p "/sys/module/$module/notes"
-                objcopy -j .note.gnu.build-id -O binary "/lib/modules/test-kernel/updates/nvdriver/$module.ko" \
-                    "/sys/module/$module/notes/.note.gnu.build-id"
-            fi ;;
+        sh:*) shift; bash "$@" ;;
         tee:/lib/modules/*) "$@" ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
@@ -64,6 +65,15 @@ def run_dkms_hook(module_tree, kernel, destination, hook):
              "destination": destination, "hook": hook},
         capture_output=True, text=True, timeout=15,
     )
+
+
+class InstallGuide(unittest.TestCase):
+    def test_initramfs_documents_paired_loader_tools(self):
+        guide = (ROOT / "docs/INSTALL.md").read_text()
+        early_boot = guide.split("## Step 5", 1)[1].split("\n## ", 1)[0]
+        for tool in ("flock", "modinfo", "objcopy", "gzip", "xz", "zstd"):
+            with self.subTest(tool=tool):
+                self.assertIn(f"`{tool}`", early_boot)
 
 
 class InstallPreGspFirmware(unittest.TestCase):
@@ -104,6 +114,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             work = Path(td)
             tmp = work / "tmp"
             tmp.mkdir()
+            (work / "run").mkdir()
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module").mkdir(parents=True)
@@ -162,6 +173,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--bind", str(work / "modules"), "/usr/lib/modules",
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
+                "--bind", str(work / "run"), "/run",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "TMPDIR", "/work/tmp",
@@ -188,7 +200,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
                 else:
                     self.assertEqual(commands.read_text().splitlines(), [
-                        f"rmmod {RETENTION}", f"modprobe {RETENTION}", "modprobe nvidia_rs",
+                        f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs",
                     ])
                     self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note)
                     self.assertIn("installed and verified", proc.stdout)
@@ -235,6 +247,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             (work / "insmod").write_text(
                 '#!/bin/sh\n'
                 'set -e\n'
+                'status=0\n'
+                'flock -n -E 89 /run/nvdriver-dma-retention.lock true || status=$?\n'
+                'test "$status" = 89\n'
                 'dir=/lib/modules/$TEST_KERNEL/updates/nvdriver\n'
                 f'if [ "${{1##*/}}" = "{RETENTION}.ko" ]; then\n'
                 f'    for module in nvidia_rs {RETENTION}; do cp /work/previous.ko "$dir/$module.ko"; done\n'

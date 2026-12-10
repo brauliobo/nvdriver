@@ -39,7 +39,13 @@ rmmod() {
 insmod() {
     printf 'insmod %s\n' "$1" >> /work/loads
     case "${1##*/}" in
-        nvidia_rs_dma_retention.ko|nvidia_rs.ko) cmp "$1" "/work/kernel-open/${1##*/}" || return ;;
+        nvidia_rs_dma_retention.ko|nvidia_rs.ko)
+            cmp "$1" "/work/kernel-open/${1##*/}" || return
+            if [ "${CHECK_PAIR_LOCK:-}" = 1 ]; then
+                local status=0
+                flock -n -E 89 /run/nvdriver-dma-retention.lock true || status=$?
+                [ "$status" = 89 ] || return 90
+            fi ;;
     esac
     if [ "${1##*/}" = nvidia_rs_dma_retention.ko ] && [ -d /sys/module/nvidia_rs_dma_retention ]; then
         return 88
@@ -214,6 +220,11 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertEqual([path.name for path in paths[:2]], [RETENTION, CORE])
         self.assertEqual(paths[0].parent, paths[1].parent)
         self.assertEqual(paths[0].parent.parent, Path("/run"))
+
+    def test_boot_holds_the_activation_lock_through_both_insertions(self):
+        self.install()
+        self.boot(CHECK_PAIR_LOCK="1")
+        self.assertEqual([Path(load).name for load in self.loads()[:2]], [RETENTION, CORE])
 
     def test_boot_stops_on_insertion_failure(self):
         self.install()

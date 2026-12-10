@@ -414,9 +414,8 @@ EOF
 fi
 
 echo "== reload =="
-retention_ko=$INSTALL_DIR/nvidia_rs_dma_retention.ko
-if prepare_dma_retention replace "$retention_ko" sudo; then
-  sudo modprobe nvidia_rs_dma_retention
+if sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --staged "${boot_args[@]}"; then
+  :
 elif [ "$?" = 2 ]; then
   echo "WARN: nvdriver files updated on disk." \
     "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
@@ -425,11 +424,6 @@ elif [ "$?" = 2 ]; then
 else
   exit 1
 fi
-if ! running_module_matches_build nvidia_rs_dma_retention "$retention_ko"; then
-  echo "ABORT: loaded nvidia_rs_dma_retention build ID differs from staged module" >&2
-  exit 1
-fi
-with_supported_nvdriver_args "$INSTALL_DIR/nvidia_rs.ko" sudo modprobe nvidia_rs "${boot_args[@]}"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset

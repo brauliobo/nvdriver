@@ -132,39 +132,42 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-prepare_dma_retention load "\${pair_dir}/nvidia_rs_dma_retention.ko"
-if [ ! -d /sys/module/nvidia_rs ]; then
-    insmod "\${pair_dir}/nvidia_rs.ko" \\
-        compat_chardev_major=1 \\
-        pci_target="\${PCI_BDF}" \\
-        runtime_engines=1 \\
-        gsp_abi=580 \\
-        driver_version="\${DRIVER_VER}"
-else
-    check_nvidia_rs_param() {
-        local param="\$1" expected="\$2" pfile="/sys/module/nvidia_rs/parameters/\$1" actual
-        if [ ! -r "\${pfile}" ]; then
-            echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '\${param}' (\${pfile})" >&2
-            exit 1
-        fi
-        actual="\$(cat "\${pfile}")"
-        if [ "\${expected}" = "__BOOL_TRUE__" ]; then
-            case "\${actual}" in
-                Y|1) return 0 ;;
-            esac
-            echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected enabled (Y/1)" >&2
-            exit 1
-        elif [ "\${actual}" != "\${expected}" ]; then
-            echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected '\${expected}'" >&2
-            exit 1
-        fi
-    }
+check_nvidia_rs_param() {
+    local param="\$1" expected="\$2" pfile="/sys/module/nvidia_rs/parameters/\$1" actual
+    if [ ! -r "\${pfile}" ]; then
+        echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '\${param}' (\${pfile})" >&2
+        exit 1
+    fi
+    actual="\$(cat "\${pfile}")"
+    if [ "\${expected}" = "__BOOL_TRUE__" ]; then
+        case "\${actual}" in
+            Y|1) return 0 ;;
+        esac
+        echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected enabled (Y/1)" >&2
+        exit 1
+    elif [ "\${actual}" != "\${expected}" ]; then
+        echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected '\${expected}'" >&2
+        exit 1
+    fi
+}
+
+load_desktop_core() {
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        insmod "\${pair_dir}/nvidia_rs.ko" \\
+            compat_chardev_major=1 \\
+            pci_target="\${PCI_BDF}" \\
+            runtime_engines=1 \\
+            gsp_abi=580 \\
+            driver_version="\${DRIVER_VER}"
+        return
+    fi
     check_nvidia_rs_param compat_chardev_major __BOOL_TRUE__
     check_nvidia_rs_param pci_target "\${PCI_BDF}"
     check_nvidia_rs_param runtime_engines __BOOL_TRUE__
     check_nvidia_rs_param gsp_abi 580
     check_nvidia_rs_param driver_version "\${DRIVER_VER}"
-fi
+}
+load_dma_retention_pair "\${pair_dir}/nvidia_rs_dma_retention.ko" load_desktop_core
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]; then
     echo "\${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true

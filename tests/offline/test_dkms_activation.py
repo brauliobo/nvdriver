@@ -33,7 +33,7 @@ class DkmsActivation(unittest.TestCase):
                 shutil.which("bwrap"), "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                "--bind", tmp, "/work", "--ro-bind", str(fake_sys), "/sys", "--tmpfs", "/tmp",
+                "--bind", tmp, "/work", "--ro-bind", str(fake_sys), "/sys", "--tmpfs", "/tmp", "--tmpfs", "/run",
                 "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin",
                 "--setenv", "TMPDIR", "/work/tmp",
             ]

@@ -72,7 +72,10 @@ class TestDevLoopScripts(unittest.TestCase):
                 (loaded / "refcnt").write_text("2\n" if retention_build == "pinned" else "1\n")
             for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
                 source = (REPO / "tools" / name).read_text()
-                (tools / name).write_text(source.replace("/sys/", f"{root}/sys/"))
+                for directory in ("sys", "run"):
+                    source = source.replace(f"/{directory}/", f"{root}/{directory}/")
+                (tools / name).write_text(source)
+            (root / "run").mkdir()
             (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):

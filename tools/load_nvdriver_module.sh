@@ -22,9 +22,8 @@ else
     retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
     shift
 fi
-prepare_dma_retention load "$retention_ko"
 if [ "$mode" = --staged ]; then
-    with_supported_nvdriver_args "$module" insmod "$module" "$@"
+    load_dma_retention_pair "$retention_ko" with_supported_nvdriver_args "$module" insmod "$module" "$@"
 else
-    exec insmod "$module" "$@"
+    load_dma_retention_pair "$retention_ko" insmod "$module" "$@"
 fi

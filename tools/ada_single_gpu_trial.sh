@@ -1028,8 +1028,13 @@ EOF
     sync
 
     # shellcheck disable=SC2086
-    step insmod "$B_INSMOD" bash -c 'retention=$1; shift; insmod "$retention" && exec insmod "$@"' \
-        bash "$stage/nvidia_rs_dma_retention.ko" "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
+    step insmod "$B_INSMOD" bash -c '
+        . "$1"
+        shift
+        insert_pair() { retention=$1; shift; insmod "$retention" && insmod "$@"; }
+        with_dma_retention_lock insert_pair "$@"
+    ' bash "$REPO/tools/dma_retention_module.sh" "$stage/nvidia_rs_dma_retention.ko" \
+        "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
     gate "insmod"
     [ "$STEP_RC" -eq 0 ] || finish "insmod failed (rc $STEP_RC)"
     for f in /sys/module/nvidia_rs/parameters/*; do echo "${f##*/}=$(cat "$f" 2>/dev/null)"; done > "$RUN/params.txt"
