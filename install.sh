@@ -72,25 +72,23 @@ explicit_policy_marker='# Explicit installer options'
 check_saved_module_policy() {
   local saved_policy directive module options name arg header managed_install= managed_options=
   local saved_mode=default saved_compat=none effective_compat=none
-  local -a saved_args=()
+  local -a saved_args=() explicit_args=()
   local -A explicit_options=()
   boot_args=()
   if [[ -r $modprobe_conf ]]; then
     {
       if IFS= read -r header && [[ $header = "$managed_modprobe_header" ]]; then
-        local explicit_policy=0
         while read -r directive module options; do
-          if [[ "$directive $module $options" = "$explicit_policy_marker" ]]; then
-            explicit_policy=1
-          elif [[ $directive = install && $module = nvidia_rs && $options = "$managed_install_start "* ]]; then
+          if [[ $directive = install && $module = nvidia_rs && $options = "$managed_install_start "* ]]; then
             managed_install=$options
             read -r saved_mode saved_compat _ <<< "${options#"$managed_install_start "}"
           elif [[ $directive = options && $module = nvidia_rs ]]; then
             managed_options=$options
-            if [[ $explicit_policy = 1 ]]; then
-              parse_module_options "$options" || return 1
-              saved_args=("${parsed_options[@]}")
+            if ! parse_module_options "$options"; then
+              echo "ABORT: cannot reproduce saved nvidia_rs options in $modprobe_conf." >&2
+              return 1
             fi
+            saved_args=("${parsed_options[@]}")
           fi
         done
       fi
@@ -105,12 +103,12 @@ check_saved_module_policy() {
   for arg in "${requested_args[@]}"; do
     explicit_options[$(module_option_name "$arg")]=1
   done
-  common_args=()
   for arg in "${saved_args[@]}"; do
     name=$(module_option_name "$arg")
-    [[ ${explicit_options[$name]:-0} = 1 ]] || common_args+=("$arg")
+    [[ ${explicit_options[$name]:-0} = 1 ]] || explicit_args+=("$arg")
   done
-  for arg in "${requested_args[@]}"; do
+  common_args=()
+  for arg in "${explicit_args[@]}" "${requested_args[@]}"; do
     if [[ $(module_option_name "$arg") = uvm_sysfs_compat ]]; then
       compat_mode=force
       compat_arg="uvm_sysfs_compat${arg#"${arg%%=*}"}"
@@ -384,10 +382,14 @@ bind_dev_nodes() {
   fi
 }
 
+restore_previous_desktop() {
+  sudo sh tools/load_nvdriver_module.sh --locked --restore-desktop "$restore_dir"
+}
+
 restore_previous_core() {
   local desktop_status=0
   sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" || return
-  sudo sh tools/load_nvdriver_module.sh --locked --restore-desktop "$restore_dir" || desktop_status=$?
+  restore_previous_desktop || desktop_status=$?
   if [ -f "$dev_nodes_pending" ]; then
     bind_dev_nodes || echo "WARN: failed to restore /dev/nvidia* node aliases." >&2
   fi
@@ -458,6 +460,14 @@ persistenced_pending=/run/nvdriver-persistenced.was-active
 dev_nodes_pending=/run/nvdriver-devnodes.was-bound
 restore_dir=/run/nvdriver-core-rollback
 activation_pending=/run/nvdriver-activation.pending
+if [ -d /sys/module/nvidia_rs ] && [ -e "$activation_pending" ] &&
+   sudo cmp -s "$restore_dir/core-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id &&
+   { sudo test -d "$restore_dir/nvidia_rs_modeset" || sudo test -d "$restore_dir/nvidia_rs_drm"; }; then
+  restore_previous_desktop
+  sudo rm -f "$activation_pending"
+  echo "Previous desktop modules restored. Rerun the installer to attempt the upgrade." >&2
+  exit 1
+fi
 if [ -d /sys/module/nvidia_rs_dma_retention ]; then
   read -r retention_refs < /sys/module/nvidia_rs_dma_retention/refcnt
   if [ ! -d /sys/module/nvidia_rs ] && [ "$retention_refs" != 0 ] && sudo test -f "$restore_dir/core-build-id"; then

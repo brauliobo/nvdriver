@@ -230,7 +230,8 @@ class InstallPreGspFirmware(unittest.TestCase):
                  saved_options=None, managed_config=None, saved_during_build=None, refuse_policy=False,
                  missing_note=None, persistenced=False, retry=False, interrupted=None,
                  working_core=False, lock_mode=None, pin_on_unbind=False, previous_core=None,
-                 mounted_alias=False, matching_retention=False, activation_copy_failure=None, **settings):
+                 mounted_alias=False, matching_retention=False, activation_copy_failure=None,
+                 retry_desktop=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             tmp = work / "tmp"
@@ -442,6 +443,32 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
                     self.assertEqual(len(depmod), 2)
                     self.assertNotEqual(depmod[0], depmod[1])
+                if retry_desktop:
+                    activation_pending = work / "run/nvdriver-activation.pending"
+                    self.assertTrue(activation_pending.is_file())
+                    (retention / "refcnt").write_text("2\n")
+                    commands = work / "module-commands"
+                    commands.unlink()
+                    core_note.write_bytes(note)
+                    result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("interrupted activation still needs recovery", result.stderr)
+                    self.assertFalse(commands.exists())
+                    self.assertTrue(activation_pending.is_file())
+                    core_note.write_bytes(previous)
+                    for still_failing in (True, False):
+                        retry_env = [] if still_failing else ["--unsetenv", "FAIL_RESTORE_DESKTOP"]
+                        result = subprocess.run([*sandbox, *retry_env, "/bin/bash", "/work/install.sh"],
+                                                capture_output=True, text=True, timeout=15)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertTrue(commands.exists(), result.stdout + result.stderr)
+                        self.assertEqual(commands.read_text().splitlines(), ["insmod nvidia_rs_drm"])
+                        commands.unlink()
+                        self.assertEqual(activation_pending.is_file(), still_failing)
+                        self.assertEqual(core_note.read_bytes(), previous)
+                        self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous)
+                        self.assertEqual((retention / "refcnt").read_text(), "2\n")
+                        self.assertEqual((work / "sys/module/nvidia_rs_drm").is_dir(), not still_failing)
                 return proc
             if interrupted:
                 self.assertEqual(proc.returncode, 87, proc.stdout + proc.stderr)
@@ -908,6 +935,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               FAIL_NEW_CORE="1", LOADED_DESKTOP=loaded, FAIL_RESTORE_DESKTOP=failure)
 
+    def test_pinned_retention_does_not_skip_retrying_missing_desktop_modules(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      FAIL_NEW_CORE="1", LOADED_DESKTOP="nvidia_rs_modeset nvidia_rs_drm",
+                      FAIL_RESTORE_DESKTOP="nvidia_rs_drm", retry_desktop=True)
+
     def test_failed_directory_restore_keeps_the_displaced_installation(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                       FAIL_NEW_CORE="1", FAIL_PAIR_RECOVERY="1")
@@ -1034,6 +1066,24 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     command, = (line for line in config.splitlines() if line.startswith("install nvidia_rs "))
                     self.assertEqual([arg for arg in shlex.split(command) if arg.startswith("uvm_sysfs_compat=")],
                                      expected)
+
+    def test_rerun_imports_unmarked_managed_options_and_honors_new_overrides(self):
+        managed = (
+            "# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)\n"
+            "options nvidia_rs pci_target=0000:01:00.0\n"
+        )
+        site = "options nvidia_rs unpriv_profiling=0\n"
+        for new_options, target in (("", "0000:01:00.0"), ("pci-target=0000:02:00.0", "0000:02:00.0")):
+            with self.subTest(new_options=new_options):
+                _, _, args, config = self.exercise(
+                    PACKS, CONFIGURE_MODPROBE="1", managed_config=managed,
+                    saved_options=site, MODPROBE_ARGS=new_options,
+                )
+                targets = [arg for arg in args if arg.startswith(("pci_target=", "pci-target="))]
+                self.assertEqual([arg.split("=")[1] for arg in targets], [target])
+                self.assertIn("unpriv_profiling=0", args)
+                self.assertIn("# Explicit installer options\noptions nvidia_rs " + targets[0], config)
+                self.assertNotIn("unpriv_profiling", config)
 
     def test_rerun_preserves_forced_compat_and_keeps_site_options_out_of_generated_config(self):
         site = "options nvidia_rs uvm_sysfs_compat=1 unpriv_profiling=1\n"

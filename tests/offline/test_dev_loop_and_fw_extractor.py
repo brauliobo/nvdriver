@@ -65,7 +65,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         restore_state="live", unbind_status=0, pci_unbind_status=0,
                         drm_status=None, selected_bound=True, previous_explicit=False,
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
-                        corrupt_installed_companion=False):
+                        corrupt_installed_companion=False, pci_rebind_status=0):
         if display_failure:
             module, _ = display_failure
             if module == "nvidia_rs_modeset":
@@ -91,7 +91,10 @@ class TestDevLoopScripts(unittest.TestCase):
                 (params / "uvm_sysfs_compat").write_text("Y\n")
                 (params.parent / "initstate").write_text("live\n")
             if display_status is not None:
-                (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
+                modeset_params = root / "sys/module/nvidia_rs_modeset/parameters"
+                modeset_params.mkdir(parents=True)
+                for name, value in (("virtual_display", "Y"), ("virtual_heads", "2"), ("max_alloc_mb", "128")):
+                    (modeset_params / name).write_text(value + "\n")
                 (root / "nvidia_rs_modeset.ko").touch()
             if drm_status is not None:
                 (root / "sys/module/nvidia_rs_drm").mkdir(parents=True)
@@ -220,7 +223,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        'if [ "$TEST_OTHER_BINDING" = 1 ]; then mkdir "${1%/*}/0000:02:00.0"; fi; '
                        'if [ "$TEST_PIN_ON_UNBIND" = 1 ]; then '
                        'echo 2 > "$TEST_ROOT/sys/module/nvidia_rs_dma_retention/refcnt"; fi;; '
-                       '*/bind) mkdir "${1%/*}/$bdf";; esac\n',
+                       '*/bind) [ "$TEST_PCI_REBIND_STATUS" -eq 0 ] || exit "$TEST_PCI_REBIND_STATUS"; '
+                       'mkdir "${1%/*}/$bdf";; esac\n',
                 "modinfo": 'case "$1" in\n'
                            '-n) for image in "$TEST_ROOT/old/$2.ko.xz" "$TEST_ROOT/old/$2.ko"; do '
                            'if [ -f "$image" ]; then echo "$image"; exit 0; fi; done; exit 1;;\n'
@@ -255,6 +259,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        NV_RS_DEV_RELOAD_BDF=bdf,
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_STATUS=str(pci_unbind_status),
+                       TEST_PCI_REBIND_STATUS=str(pci_rebind_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status),
                        TEST_DISPLAY_STATUS=str(display_status or 0), TEST_DRM_STATUS=str(drm_status or 0),
@@ -284,7 +289,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertTrue(binding.is_dir())
                 self.assertTrue((root / "service-active").exists())
             if other_binding_during_unbind:
-                self.assertTrue(binding.is_dir())
+                self.assertEqual(binding.is_dir(), pci_rebind_status == 0)
                 self.assertTrue((binding.parent / "0000:02:00.0").is_dir())
             services = root / "services.log"
             return proc, services.read_text() if services.exists() else ""
@@ -380,10 +385,22 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual([line for line in calls.splitlines() if line.startswith("pci:")],
                          ["pci:unbind 0000:01:00.0", "pci:bind 0000:01:00.0"])
-        self.assertIn("nvidia_rs_modeset.ko", proc.stdout)
+        modeset_args, = (line.split()[2:] for line in proc.stdout.splitlines()
+                         if line.startswith("insmod ") and "nvidia_rs_modeset.ko" in line)
+        self.assertCountEqual(modeset_args, ["virtual_display=1", "virtual_heads=2", "max_alloc_mb=128"])
         self.assertIn("nvidia_rs_drm.ko", proc.stdout)
         self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidia12\n", proc.stdout)
+        self.assertEqual(calls.count("health:pre"), 2, calls)
         self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+
+    def test_refused_core_removal_skips_persistence_when_pci_rebind_fails(self):
+        proc, calls = self.exercise_reload(retention_build="matching", persisted=True,
+                                           other_binding_during_unbind=True, pci_rebind_status=1)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("failed to restore the binding", proc.stderr)
+        self.assertIn("pci:bind 0000:01:00.0", calls)
+        self.assertNotIn("timeout:", calls)
+        self.assertNotIn("start nvidia-persistenced", calls)
 
     def test_failed_companion_restore_keeps_aliases_and_skips_drm_without_modeset(self):
         for modeset, drm in ((1, 0), (0, 1)):

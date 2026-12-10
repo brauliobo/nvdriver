@@ -78,10 +78,12 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
     RELOAD_MODESET=1
     v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
     [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS virtual_display=$v"
-    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
-        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
-        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
-    fi
+    for p in virtual_heads max_alloc_mb; do
+        parameter="/sys/module/nvidia_rs_modeset/parameters/$p"
+        [ -r "$parameter" ] || continue
+        v=$(cat "$parameter")
+        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS $p=$v" ;; esac
+    done
 fi
 
 if [ -e /sys/module/nvidia_rs_drm ]; then
@@ -199,8 +201,11 @@ abort_reload() {
 
 recover_loaded_core() {
     if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
-        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
+        if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
+           [ ! -e "$binding" ]; then
             echo "failed to restore the binding for $NV_RS_DEV_RELOAD_BDF" >&2
+            PERSISTED=0
+        fi
     fi
     restore_companions "$restore_dir/nvidia_rs_modeset.ko" "$restore_dir/nvidia_rs_drm.ko"
     [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
