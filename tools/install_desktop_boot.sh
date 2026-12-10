@@ -40,10 +40,31 @@ acquire_dma_retention_lock
 bash "${REPO_ROOT}/tools/sign_modules.sh" "${signed_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock kernel/nvidia-580-open untouched) ==="
-install -d -m 0755 "${DEST_DIR}"
-stage_dma_retention_pair "${KERNEL_OPEN}" "${DEST_DIR}"
-install -m 0644 "${desktop_modules[@]}" "${REPO_ROOT}/tools/dma_retention_module.sh" "${DEST_DIR}/"
-depmod -a "${KVER}"
+install -d -m 0755 "${DEST_DIR%/*}"
+stage_dir=$(mktemp -d "${DEST_DIR%/*}/.nvidia-rs-boot.XXXXXX")
+staged_identity=$(stat -c '%d:%i' -- "$stage_dir")
+trap '[ "$(stat -c "%d:%i" -- "$stage_dir" 2>/dev/null)" != "$staged_identity" ] || rm -rf -- "$stage_dir"' EXIT
+chmod 0755 "$stage_dir"
+stage_dma_retention_pair "${KERNEL_OPEN}" "$stage_dir"
+stage_nvdriver_companions "$stage_dir" "${desktop_modules[@]}" "${REPO_ROOT}/tools/dma_retention_module.sh"
+verify_dma_retention_pair "$stage_dir"
+
+exchange_module_directories "$stage_dir" "$DEST_DIR"
+trap - EXIT
+depmod_status=0
+depmod -a "$KVER" || depmod_status=$?
+if [ "$depmod_status" -ne 0 ]; then
+    if ! exchange_module_directories "$DEST_DIR" "$stage_dir"; then
+        echo "ABORT: could not restore the previous desktop installation at $stage_dir." >&2
+        exit "$depmod_status"
+    fi
+    if ! depmod -a "$KVER"; then
+        echo "ABORT: could not refresh module dependencies after restoring $DEST_DIR." >&2
+    fi
+    rm -rf -- "$stage_dir"
+    exit "$depmod_status"
+fi
+rm -rf -- "$stage_dir"
 exec 8<&-
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
@@ -88,6 +109,7 @@ esac
 KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"
 . "\${MOD_DIR}/dma_retention_module.sh"
+acquire_dma_retention_lock
 stock_mask="/run/modprobe.d/nvidia-rs-mask.conf"
 pair_dir="\$(mktemp -d /run/nvidia-rs-pair.XXXXXX)"
 cleanup() {
@@ -169,7 +191,7 @@ load_desktop_core() {
     check_nvidia_rs_param gsp_abi 580
     check_nvidia_rs_param driver_version "\${DRIVER_VER}"
 }
-load_dma_retention_pair "\${pair_dir}/nvidia_rs_dma_retention.ko" load_desktop_core
+activate_dma_retention_pair "\${pair_dir}/nvidia_rs_dma_retention.ko" load_desktop_core
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]; then
     echo "\${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
@@ -205,6 +227,7 @@ else
     exit 1
 fi
 
+exec 8<&-
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true

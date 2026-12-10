@@ -295,7 +295,18 @@ class TestDevLoopScripts(unittest.TestCase):
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            self.assertFalse(list(tmp_dir.iterdir()), "reload left behind temporary files")
+            if insmod_status and replacement_claims:
+                snapshot, = tmp_dir.iterdir()
+                self.assertIn(f"Snapshot kept at {snapshot}", proc.stderr)
+                if retention_build == "unpinned":
+                    self.assertEqual((snapshot / "nvidia_rs_dma_retention.ko").read_bytes(), old_retention.read_bytes())
+                    self.assertEqual((snapshot / "retention-build-id").read_bytes(), original_retention_id)
+                else:
+                    self.assertTrue((snapshot / "no-retention").is_file())
+            else:
+                self.assertFalse(list(tmp_dir.iterdir()), "reload left behind temporary files")
+            if fresh and not retention_build and insmod_status:
+                self.assertEqual((root / "sys/module/nvidia_rs_dma_retention").exists(), bool(replacement_claims))
             self.assertFalse((root / "settle-held-lock").exists(), "udev settled with the retention lock held")
             if retention_build == "pins on unbind" and selected_bound:
                 self.assertEqual((root / "sys/module/nvidia_rs_dma_retention/refcnt").read_text(),
@@ -381,6 +392,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual(proc.stdout.count("rmmod nvidia_rs_dma_retention"), 1 if claims else 2)
                 self.assertNotIn("previous nvidia_rs core restored", proc.stderr)
+
+    def test_failed_first_core_insert_removes_only_unpinned_new_retention(self):
+        for claims in (0, 1):
+            with self.subTest(claims=claims):
+                proc, _ = self.exercise_reload(insmod_status=87, fresh=True, replacement_claims=claims)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual("rmmod nvidia_rs_dma_retention" in proc.stdout, not claims)
+                self.assertEqual("zero reference count" in proc.stderr, bool(claims))
 
     def test_dev_reload_unbind_pins_retention_after_preflight(self):
         for previous_core, persistenced in ((True, True), (True, False), (False, True)):

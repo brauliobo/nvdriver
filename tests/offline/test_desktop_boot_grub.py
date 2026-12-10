@@ -31,6 +31,10 @@ findmnt() {
 '''
 
 
+def desktop_fixture_script(script):
+    return script.replace("/lib/modules/", "/work/modules/").replace("/usr/local/sbin/", "/work/sbin/")
+
+
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopBootGrubTests(unittest.TestCase):
     def install(self, defaults, dropin=""):
@@ -45,8 +49,9 @@ class DesktopBootGrubTests(unittest.TestCase):
                 module = work / "kernel-open" / relative
                 module.parent.mkdir(parents=True, exist_ok=True)
                 module.touch()
-            for script in ("install_desktop_boot.sh", "dma_retention_module.sh"):
-                shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
+            script = "install_desktop_boot.sh"
+            (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
+            shutil.copyfile(ROOT / "tools/dma_retention_module.sh", work / "tools/dma_retention_module.sh")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/default/grub").write_text(defaults)
             (work / "etc/default/grub.d/60-local.cfg").write_text(dropin)
@@ -59,8 +64,6 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
-                 "--bind", str(work / "sbin"), "/usr/local/sbin",
-                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "boot"), "/boot",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",

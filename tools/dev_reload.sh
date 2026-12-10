@@ -137,7 +137,15 @@ apply_saved_aliases() (
 prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
 restore_dir=$(mktemp -d) || exit 1
-trap 'rm -rf "$restore_dir"' EXIT
+keep_snapshot=0
+clean_reload_snapshot() {
+    [ "$keep_snapshot" -ne 0 ] || rm -rf "$restore_dir"
+}
+trap clean_reload_snapshot EXIT
+preserve_reload_snapshot() {
+    keep_snapshot=1
+    echo "ABORT: rollback incomplete; $1. Snapshot kept at $restore_dir." >&2
+}
 save_companion() {
     name=$1
     require_loaded_module_build_id "$name" || return 1
@@ -150,7 +158,7 @@ previous_dir=$(dirname "$previous_ko")
 if [ -d /sys/module/nvidia_rs ]; then
     sudo sh tools/load_nvdriver_module.sh --locked --save-core "$restore_dir" "$previous_dir" "$KO_DIR/nvidia_rs_dma_retention.ko" \
         "$previous_ko" "$KO" kernel-open/nvidia_rs.ko || exit 1
-elif [ -d /sys/module/nvidia_rs_dma_retention ]; then
+else
     sudo sh tools/load_nvdriver_module.sh --locked --save-retention "$restore_dir" "$previous_dir" \
         "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 fi
@@ -310,17 +318,16 @@ if [ "$activation_status" -ne 0 ]; then
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
     if [ -f "$restore_dir/core-build-id" ]; then
         if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
-            echo "ABORT: rollback incomplete; could not restore the saved core." >&2
+            preserve_reload_snapshot "could not restore the saved core"
             exit 1
         fi
         MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
         DRM_KO="$restore_dir/nvidia_rs_drm.ko"
-    elif [ -f "$restore_dir/retention-build-id" ]; then
-        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir"; then
-            echo "ABORT: rollback incomplete; could not restore the saved DMA retention module." >&2
-        fi
-        exit 1
     else
+        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-retention "$restore_dir" \
+                "$KO_DIR/nvidia_rs_dma_retention.ko"; then
+            preserve_reload_snapshot "could not restore the previous DMA retention state"
+        fi
         exit 1
     fi
 fi
@@ -332,7 +339,7 @@ restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
     restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
-    rm -rf "$restore_dir"
+    clean_reload_snapshot
     exit "$reload_rc"
 }
 trap restore_persistence_on_exit EXIT

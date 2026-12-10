@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import test_install_pre_gsp_firmware as installer
-from test_desktop_boot_grub import DESKTOP_MODULES, HOOKS
+from test_desktop_boot_grub import DESKTOP_MODULES, HOOKS, desktop_fixture_script
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,8 +19,9 @@ HOOKS = HOOKS + r'''
 install() {
     command install "$@" || return
     case "${CORRUPT_INSTALL:-}:$*" in
-        1:*nvidia_rs_dma_retention.ko*)
-            printf 'changed during copy' > /lib/modules/test-kernel/updates/nvidia-rs/nvidia_rs_dma_retention.ko ;;
+        pair:*nvidia_rs_dma_retention.ko*)
+            printf 'changed during copy' > "${!#}/nvidia_rs_dma_retention.ko" ;;
+        companions:*nvidia_rs_drm.ko*) return 84 ;;
     esac
 }
 uname() { echo test-kernel; }
@@ -31,6 +32,7 @@ depmod() {
     return "${DEPMOD_STATUS:-0}"
 }
 mokutil() { :; }
+mknod() { :; }
 modinfo() { echo fixture; }
 modprobe() { :; }
 rmmod() {
@@ -44,9 +46,13 @@ rmmod() {
 insmod() {
     printf 'insmod %s\n' "$1" >> /work/loads
     case "${1##*/}" in
-        nvidia_rs_dma_retention.ko|nvidia_rs.ko)
-            cmp "$1" "/work/kernel-open/${1##*/}" || return
-            if [ "${CHECK_PAIR_LOCK:-}" = 1 ]; then
+        nvidia_rs_*.ko|nvidia_rs.ko)
+            local image=/work/kernel-open/${1##*/}
+            if [ "${1##*/}" = nvidia_rs_modeset_bridge.ko ]; then
+                image=/work/kernel-open/modeset_bridge/${1##*/}
+            fi
+            cmp "$1" "$image" || return
+            if [ "${CHECK_PUBLICATION_LOCK:-}" = 1 ]; then
                 local status=0
                 flock -n -E 89 /run/nvdriver-dma-retention.lock true || status=$?
                 [ "$status" = 89 ] || return 90
@@ -59,7 +65,7 @@ insmod() {
         return 87
     fi
     if [ "${1##*/}" = nvidia_rs_dma_retention.ko ] && [ "${REPLACE_DURING_LOAD:-}" = 1 ]; then
-        printf 'new driver' > /lib/modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko
+        printf 'new driver' > /work/modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko
     fi
     if [ "${1##*/}" = nvidia_rs.ko ]; then
         mkdir -p /sys/module/nvidia_rs
@@ -84,7 +90,9 @@ class DesktopInstallModules(unittest.TestCase):
             work / "etc/systemd/system", work / "sbin", work / "boot/grub", work / "run",
         ):
             directory.mkdir(parents=True)
-        for script in ("install_desktop_boot.sh", "sign_modules.sh", "dma_retention_module.sh"):
+        script = "install_desktop_boot.sh"
+        (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
+        for script in ("sign_modules.sh", "dma_retention_module.sh"):
             shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
         sign_file = work / "sign-file"
         sign_file.write_text('#!/bin/sh\nprintf "%s\\n" "$4" >> /work/signed\nprintf signed >> "$4"\n')
@@ -104,8 +112,7 @@ class DesktopInstallModules(unittest.TestCase):
             "--die-with-parent", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--bind", scratch, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
-            "--bind", str(work / "etc"), "/etc", "--bind", str(work / "sbin"), "/usr/local/sbin",
+            "--bind", scratch, "/work", "--bind", str(work / "etc"), "/etc",
             "--bind", str(work / "sys"), "/sys", "--bind", str(work / "run"), "/run",
             "--ro-bind", str(work / "boot"), "/boot", "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
             "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "TMPDIR", "/run",
@@ -125,7 +132,7 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
     def boot(self, status=0, **env):
-        result = self.run_script("/usr/local/sbin/nvidia-rs-boot.sh", **env)
+        result = self.run_script("/work/sbin/nvidia-rs-boot.sh", **env)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         self.assertFalse(list((self.work / "run").glob("nvidia-rs-pair.*")))
         return result
@@ -155,7 +162,7 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertFalse(self.record.exists())
 
     def test_complete_build_signs_and_records_the_installed_pair_before_depmod(self):
-        self.install(status=85)
+        self.install()
         for relative in DESKTOP_MODULES:
             self.assertEqual((self.installed / Path(relative).name).read_text(), "updated " + relative + "signed")
         self.assertCountEqual((self.work / "signed").read_text().splitlines(),
@@ -164,11 +171,17 @@ class DesktopInstallModules(unittest.TestCase):
             f"{hashlib.sha256((self.installed / name).read_bytes()).hexdigest()}  {name}" for name in PAIR
         ])
 
-    def test_install_does_not_publish_a_record_for_changed_bytes(self):
-        result = self.run_script("/work/tools/install_desktop_boot.sh", CORRUPT_INSTALL="1")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("differ from the source pair", result.stderr)
-        self.assertFalse(self.record.exists())
+    def test_failed_staging_or_depmod_preserves_the_previous_publication(self):
+        for env, status in (({"CORRUPT_INSTALL": "pair"}, 1), ({"CORRUPT_INSTALL": "companions"}, 84),
+                            ({"DEPMOD_STATUS": "85"}, 85)):
+            with self.subTest(env=env):
+                self.record.write_text("previous manifest")
+                result = self.run_script("/work/tools/install_desktop_boot.sh", **env)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(self.record.read_text(), "previous manifest")
+                for relative in DESKTOP_MODULES:
+                    self.assertEqual((self.installed / Path(relative).name).read_text(), "previous " + relative)
+                self.assertFalse(list(self.installed.parent.glob(".nvidia-rs-boot.*")))
 
     def test_boot_rejects_a_replaced_retention_file(self):
         self.install()
@@ -228,10 +241,16 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertEqual(paths[0].parent, paths[1].parent)
         self.assertEqual(paths[0].parent.parent, Path("/run"))
 
-    def test_boot_holds_the_activation_lock_through_both_insertions(self):
-        self.install()
-        self.boot(CHECK_PAIR_LOCK="1")
-        self.assertEqual([Path(load).name for load in self.loads()[:2]], [RETENTION, CORE])
+    def test_boot_holds_the_publication_lock_through_companion_insertion(self):
+        for stage, companions in (("stage1", ["nvidia_rs_modeset_bridge.ko", "nvidia-modeset.ko", "nvidia-drm.ko"]),
+                                  ("stage2", ["nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"])):
+            with self.subTest(stage=stage):
+                (self.work / "cmdline").write_text(f"nv_rs_desktop={stage}\n")
+                self.install()
+                self.boot(CHECK_PUBLICATION_LOCK="1")
+                self.assertEqual([Path(load).name for load in self.loads()], [RETENTION, CORE, *companions])
+                (self.work / "loads").unlink()
+                (self.work / "sys/module/nvidia_rs").rmdir()
 
     def test_boot_stops_on_insertion_failure(self):
         self.install()
