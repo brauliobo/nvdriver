@@ -4295,6 +4295,49 @@ fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
 }
 
 #[test]
+fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1171_10a2, 0x1391_10de, 0x178d_1043, 0xa2);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &channel)
+            .0,
+        0
+    );
+    world.engine.take();
+    let handle = 0x5c00_0050;
+    for (class, instance, expected) in [
+        (channel::CLASS_NVDEC_GM107, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GM107, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GM107, 1, status::INVALID_CLASS),
+        (channel::CLASS_NVDEC, 0, status::INVALID_CLASS),
+        (channel::CLASS_NVENC, 0, status::INVALID_CLASS),
+    ] {
+        let mut params = [0u8; 12];
+        put(&mut params, 8, instance);
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, handle).is_none());
+        assert!(world.engine.take().is_empty());
+    }
+}
+
+#[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);

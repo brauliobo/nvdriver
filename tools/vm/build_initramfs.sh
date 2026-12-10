@@ -160,12 +160,24 @@ cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
 
+stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
+trap 'rm -f "$stage/vmlinuz" "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
+
 # Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
 # world-readable), else /boot/vmlinuz-<release> directly if readable, else via sudo.
-if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
-elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
-elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
-else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
+if [ -n "${NV_RS_VMLINUZ:-}" ]; then
+    cat "$NV_RS_VMLINUZ"
+elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then
+    cat "/usr/lib/modules/$(uname -r)/vmlinuz"
+elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then
+    cat "/boot/vmlinuz-$(uname -r)"
+else
+    sudo -n cat "/boot/vmlinuz-$(uname -r)"
+fi > "$stage/vmlinuz"
+if [ ! -s "$stage/vmlinuz" ]; then
+    echo "error: empty kernel image" >&2
+    exit 1
+fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -204,14 +216,13 @@ else
 fi
 INIT
 chmod +x "$FS/init"
-# Check each writer before publishing the archive. A POSIX pipeline only
+# Check each writer before publishing either boot file. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.
-stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
-trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
 (
     cd "$FS"
     find . -print0 > "$stage/files"
     cpio --null -o -H newc < "$stage/files" > "$stage/archive"
 )
 gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
+mv "$stage/vmlinuz" "$OUT/vmlinuz"
 mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"

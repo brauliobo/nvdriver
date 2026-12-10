@@ -1095,18 +1095,32 @@ impl DmaMapLedger {
         Self::pop_for_dev_record(slots, dev_ptr).map_or(0, |r| r.dm_ptr)
     }
 
+    #[inline]
     pub fn for_each_for_alloc(
         slots: &[Option<DmaMapRecord>],
         alloc_ptr: usize,
         mut cb: impl FnMut(usize),
     ) {
-        if alloc_ptr == 0 {
+        if alloc_ptr == 0 || slots.is_empty() {
             return;
         }
-        for rec in slots.iter().flatten() {
-            if rec.alloc_ptr == alloc_ptr && rec.dm_ptr != 0 {
-                cb(rec.dm_ptr);
+        // Every matching record is in the occupied probe run beginning at
+        // its home. Preserve physical slot order even when that run wraps.
+        let (low, high) = slots.split_at(Self::home(slots.len(), alloc_ptr));
+        let end = high.iter().position(Option::is_none);
+        let mut visit = |run: &[Option<DmaMapRecord>]| {
+            for rec in run.iter().flatten() {
+                if rec.alloc_ptr == alloc_ptr && rec.dm_ptr != 0 {
+                    cb(rec.dm_ptr);
+                }
             }
+        };
+        if let Some(end) = end {
+            visit(&high[..end]);
+        } else {
+            let end = low.iter().position(Option::is_none).unwrap_or(low.len());
+            visit(&low[..end]);
+            visit(high);
         }
     }
 }
@@ -2511,6 +2525,58 @@ mod tests {
         assert_eq!(popped, [0xa1, 0xa3, 0xa4]);
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0);
         assert_eq!(DmaMapLedger::find(&slots, 0x2000, 1, 0xd1), 0xb1);
+    }
+
+    #[test]
+    fn dma_map_visit_matches_physical_slot_order_after_collisions_and_removal() {
+        extern crate std;
+        use std::vec::Vec;
+        fn compare(slots: &[Option<DmaMapRecord>], ptr: usize) {
+            let expected: Vec<_> = slots
+                .iter()
+                .flatten()
+                .filter(|r| r.alloc_ptr == ptr && r.dm_ptr != 0)
+                .map(|r| r.dm_ptr)
+                .collect();
+            let mut actual = Vec::new();
+            DmaMapLedger::for_each_for_alloc(slots, ptr, |dm| actual.push(dm));
+            assert_eq!(actual, expected);
+        }
+        compare(&[], 0x1000);
+        for len in [1, 2, 3, 7, 16, 31] {
+            let mut slots = std::vec![None; len];
+            let ptr = (1..10000)
+                .map(|i| i * 4096)
+                .find(|&p| DmaMapLedger::home(len, p) == len - 1)
+                .unwrap();
+            for i in 0..len {
+                let a = if i % 2 == 0 {
+                    ptr
+                } else {
+                    (i + 1) * 8192 + ptr
+                };
+                assert!(DmaMapLedger::insert(
+                    &mut slots,
+                    a,
+                    i as u32,
+                    i + 1,
+                    100 + i
+                ));
+                compare(&slots, ptr);
+                compare(&slots, a);
+                compare(&slots, usize::MAX);
+            }
+            let mut grown = std::vec![None; len*2+1];
+            assert!(DmaMapLedger::rehash(&slots, &mut grown));
+            compare(&grown, ptr);
+            while DmaMapLedger::pop_for_alloc(&mut slots, ptr) != 0 {
+                compare(&slots, ptr);
+                for r in slots.iter().flatten() {
+                    compare(&slots, r.alloc_ptr);
+                }
+            }
+            compare(&slots, ptr);
+        }
     }
 
     #[test]

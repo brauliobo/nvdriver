@@ -40,6 +40,10 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
  * physical memory (e.g., after an unconfirmed falcon stop on GSP boot failure),
  * while releasing the PCI lease reference so unbind/rmmod can release BAR0 (#739). */
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *);
+/* False once every quarantine token is held by a PCI context whose Falcon stop
+ * was not confirmed; creating another PCI context then fails with -EBUSY. */
+bool nv_rs_dma_retention_available(void);
+unsigned int nv_rs_dma_retained_count(void);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

@@ -119,7 +119,8 @@ pub trait Objects {
     ) -> NvStatus;
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
-    /// live dependants in `(internal_class, handle)` order.
+    /// live dependants in `(internal_class, handle)` order. This is a read-only
+    /// predicate; callers may skip candidates that cannot be selected.
     fn depends_on(&self, _candidate: &ObjectRef, _object: &ObjectRef) -> bool {
         false
     }
@@ -277,23 +278,42 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// The 620.73.04 extra size of `cmd`, accepted next to the 580.178.04 table size. The 615.71.09
-/// interface has its own exact table, so nothing extra is accepted there.
-pub fn extra_control_size(cmd: u32) -> Option<u32> {
-    match abi::current() {
-        abi::Abi::R580 => r620_resized_control(cmd),
-        abi::Abi::Gmc => None,
+/// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
+/// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
+/// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
+pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_012f => Some(1_664),
+        0x2080_019f => Some(400),
+        0x2080_3002 => Some(13_864),
+        _ => None,
     }
 }
 
-/// Returns `true` when `size` matches either the active table's size, the 620.73.04
-/// resized control size (580 interface only), or the deprecated `0x101` (40-byte)
+/// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
+pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
+    matches!(r620_resized_control(cmd), Some(s) if s == size)
+        || matches!(r595_resized_control(cmd), Some(s) if s == size)
+}
+
+/// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
+/// 580.178.04 table size. The 615.71.09 interface has its own exact table, so nothing extra is
+/// accepted there.
+pub fn extra_control_size_matches(cmd: u32, size: u32) -> bool {
+    match abi::current() {
+        abi::Abi::R580 => resized_control_matches(cmd, size),
+        abi::Abi::Gmc => false,
+    }
+}
+
+/// Returns `true` when `size` matches either the active table's size, the 620.73.04 or
+/// 595.112.07 resized control size (580 interface only), or the deprecated `0x101` (40-byte)
 /// build-version converter.
 pub fn control_size_matches(cmd: u32, size: u32) -> bool {
     if cmd == client::CMD_BUILD_VERSION {
         return size == 40;
     }
-    control_info(cmd).is_some_and(|m| m.param_size == size || extra_control_size(cmd) == Some(size))
+    control_info(cmd).is_some_and(|m| m.param_size == size || extra_control_size_matches(cmd, size))
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
@@ -1515,24 +1535,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         after: Option<(u32, u32)>,
         objects: &O,
     ) -> Option<usize> {
-        let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
+        let mut entries = self.resources.iter().enumerate();
+        // Avoid ordering work until the first matching dependant is found.
+        let (first_slot, first) = if let Some(after) = after {
+            entries.find_map(|(slot, entry)| {
+                let resource = entry.as_ref()?;
+                (resource.client == object.client
+                    && !resource.invalidated
+                    && (resource.internal_class, resource.handle) > after
+                    && objects.depends_on(&resource.object(), object))
+                .then_some((slot, resource))
+            })?
+        } else {
+            entries.find_map(|(slot, entry)| {
+                let resource = entry.as_ref()?;
+                (resource.client == object.client
+                    && !resource.invalidated
+                    && objects.depends_on(&resource.object(), object))
+                .then_some((slot, resource))
+            })?
+        };
+        let mut best = (first_slot, (first.internal_class, first.handle));
+        for (slot, entry) in entries {
             let Some(resource) = entry else { continue };
             if resource.client != object.client || resource.invalidated {
                 continue;
             }
-            if !objects.depends_on(&resource.object(), object) {
-                continue;
-            }
             let key = (resource.internal_class, resource.handle);
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            if best.is_none_or(|(_, best_key)| key < best_key) {
-                best = Some((slot, key));
+            if key < best.1
+                && after.is_none_or(|after| key > after)
+                && objects.depends_on(&resource.object(), object)
+            {
+                best = (slot, key);
             }
         }
-        best.map(|(slot, _)| slot)
+        Some(best.0)
     }
     /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
     /// front when `move_to_front`), then recurses on its children in `(internal_class,
@@ -1822,7 +1859,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if (table_sized
             && control_info(request.cmd).is_some_and(|method| {
                 method.param_size != request.params_size
-                    && extra_control_size(request.cmd) != Some(request.params_size)
+                    && !extra_control_size_matches(request.cmd, request.params_size)
             }))
             || (request.params_size != 0) != request.pointer_nonnull
         {
@@ -2020,5 +2057,101 @@ impl Resource {
             class: self.class,
             internal_class: self.internal_class,
         }
+    }
+}
+
+#[cfg(test)]
+mod dependant_order_tests {
+    extern crate std;
+    use super::*;
+    use core::cell::Cell;
+    use std::vec::Vec;
+
+    struct Probe<'a> {
+        handles: &'a [u32],
+        calls: Cell<usize>,
+    }
+    impl Objects for Probe<'_> {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn depends_on(&self, candidate: &ObjectRef, _: &ObjectRef) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            self.handles.contains(&candidate.handle)
+        }
+    }
+
+    #[test]
+    fn dependant_selection_preserves_order_and_skips_ineligible_queries() {
+        let mut server = Server::<4, 0>::new();
+        let mut expected = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..128u32 {
+            let slot = server.resources.alloc_slot().unwrap();
+            let resource = Resource {
+                instance_id: u64::from(i),
+                client: if i % 11 == 0 { 2 } else { 1 },
+                handle: i + 1,
+                parent: 1,
+                class: 0x80,
+                internal_class: i % 7,
+                high_priority: false,
+                invalidated: i % 13 == 0,
+                shared_all: false,
+                shared_pid: 0,
+                child_count: 0,
+            };
+            if i % 17 == 0 {
+                continue;
+            }
+            server.resources[slot] = Some(resource);
+            if i % 3 == 0 {
+                handles.push(resource.handle);
+                if resource.client == 1 && !resource.invalidated {
+                    expected.push(((resource.internal_class, resource.handle), slot));
+                }
+            }
+        }
+        expected.sort_unstable_by_key(|e| e.0);
+        let object = ObjectRef {
+            client: 1,
+            handle: 999,
+            parent: 1,
+            class: 0x80,
+            internal_class: 0,
+        };
+        let probe = Probe {
+            handles: &handles,
+            calls: Cell::new(0),
+        };
+        let live = server
+            .resources
+            .iter()
+            .flatten()
+            .filter(|r| r.client == 1 && !r.invalidated)
+            .count();
+        let mut after = None;
+        for &(key, slot) in &expected {
+            assert_eq!(server.next_dependant(&object, after, &probe), Some(slot));
+            after = Some(key);
+        }
+        assert_eq!(server.next_dependant(&object, after, &probe), None);
+        assert!(probe.calls.get() < live * (expected.len() + 1));
+        probe.calls.set(0);
+        assert_eq!(
+            server.next_dependant(&object, Some((u32::MAX, u32::MAX)), &probe),
+            None
+        );
+        assert_eq!(probe.calls.get(), 0);
     }
 }

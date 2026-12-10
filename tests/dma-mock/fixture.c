@@ -119,4 +119,40 @@ static void abandon_pci_on_quarantine(void)
  }
  CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before+1);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==1);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+static void init_pci(struct nv_rs_pci *p){memset(p,0,sizeof *p);p->refs=1;p->mask=DMA_BIT_MASK(32);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;}
+static void retention_limit(void)
+{
+ int i;
+ /* capacity_and_generation() exhausts the slot-token generator; restore it. */
+ atomic_store(&nv_rs_dma_next_token.value,1);
+ /* Replacement cards: each cycle is a fresh nv_rs_pci, so the retained set
+  * outlives the device that produced it exactly as after a failed stop and a
+  * physical replacement. */
+ struct nv_rs_pci ring[4];
+ for (i=1;i<=159;++i) {
+  struct nv_rs_dma_context *c=NULL;struct nv_rs_dma_backing b;
+  struct nv_rs_pci *p=&ring[i&3];
+  init_pci(p);
+  CHECK(nv_rs_dma_context_create(p,32,&c)==0);
+  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
+  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
+  /* The released lease puts its ref and DMA user back; the retained set keeps the token and the memory. */
+  CHECK(c->pci==NULL&&c->pci_abandoned&&!c->retention_slot&&p->refs==1&&p->dma_users==0);
+ }
+ /* One earlier release plus these 159 exhausted the 160 tokens. */
+ CHECK(!nv_rs_dma_retention_available());
+ {
+  struct nv_rs_dma_context *c=NULL;
+  /* A logical replug onto a new card still respects the budget: while absent
+   * it is -ENODEV (no token), once present -EBUSY because every token is held. */
+  struct nv_rs_pci fresh;
+  init_pci(&fresh);
+  fresh.removed=true;
+  CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-ENODEV);
+  CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
+  fresh.removed=false;
+  CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-EBUSY);
+  CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
+ }
+}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* 159 retention sets plus the earlier abandoned one stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==160);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

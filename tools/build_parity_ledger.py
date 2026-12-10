@@ -960,15 +960,20 @@ def audit_rm_classes() -> list[dict]:
             }
         )
     # Enumerate every additional per-architecture mapped class ID emitted by records_for_arch
-    # (from chip_arch::arch_classes + class_db.rs direct mappings such as 0xb069 / 0xc0b5).
+    # (from chip_arch::primary_classes + class_db.rs direct mappings such as 0xb069 / 0xc0b5).
     chip_arch_rs = (ROOT / "src" / "nvidia" / "src" / "gpu" / "chip_arch.rs").read_text()
-    m_ac = re.search(r"pub const fn arch_classes\b[^{]*\{", chip_arch_rs)
-    ac_body = _extract_balanced_brace_body(chip_arch_rs, m_ac.end() - 1) if m_ac else ""
+    m_ac = re.search(r"pub const fn primary_classes\b[^{]*\{", chip_arch_rs)
+    ac_body = _extract_balanced_brace_body(chip_arch_rs, m_ac.end() - 1) if m_ac else None
+    if not ac_body or "ArchFamily::" not in ac_body:
+        raise RuntimeError(
+            "chip_arch.rs::primary_classes not found; the rm_classes audit cannot enumerate "
+            "per-architecture classes"
+        )
     clean_cdb = strip_rust_comments(cdb_rs)
     test_pos = clean_cdb.find("#[cfg(test)]")
     impl_cdb = clean_cdb[:test_pos] if test_pos != -1 else clean_cdb
     for src_label, src_text in [
-        ("src/nvidia/src/gpu/chip_arch.rs::arch_classes", ac_body or ""),
+        ("src/nvidia/src/gpu/chip_arch.rs::primary_classes", ac_body),
         ("src/nvidia/src/rmapi/providers/class_db.rs", impl_cdb),
     ]:
         for m in re.finditer(r"\b0x([0-9a-fA-F]{4})\b", src_text):
@@ -999,7 +1004,7 @@ def audit_rm_classes() -> list[dict]:
         ("arch:blackwell_gb10x_gb20x", "ArchFamily::Blackwell2", "Blackwell GB10x/GB20x class translation"),
     ]
     for arch_id, needle, desc in arch_checks:
-        present = needle in (ac_body or "")
+        present = needle in ac_body
         entries.append(
             {
                 "id": arch_id,

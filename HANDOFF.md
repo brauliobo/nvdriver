@@ -4,6 +4,21 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-W. RUSD for 620 userspace on GSP-RM 580: power.draw, power.draw.instant, temperature.gpu (2026-12-08 UTC)
+
+- **Symptom `[O]`** (2x RTX 5080 GB203, 580 mode, 620.73.04 nvidia-smi, master `793ed464`): power.draw missing on
+  one card, power.draw.instant on both, temperature.gpu `Invalid Argument` in `--query-gpu`. Stock 620.73.04 NVML
+  reads these from the RM User Shared Data object (`0xde`, masks 0x10/0x12/0x1a via `0x00de0001`); in 580 mode it
+  got a zeroed page and fell back to 620-only controls (`0x2080a647/a648`) that GSP-RM 580 refuses.
+- **Change:** in 580 mode each GA10x GPU gets a two-page RUSD buffer. GSP-RM 580 is linked to page 1
+  (`INIT_USER_SHARED_DATA`, then `SET_DATA_POLL` with the 500/100 ms interval once and mask-only requests after, as
+  580.178.04's `gpu_user_shared_data.c` does), and `0xde` objects of R620 userspace map page 0, a 620.73.04-layout
+  shadow that `rusd::refresh_shadow` fills from page 1 (after each poll request, and from a delayed work at the poll
+  interval while a shadow is mapped). Offsets are `offsetof` of `cl00de.h` at 580.178.04 (2608 bytes, identical at
+  580.196.07) and 620.73.04 (3184) `[A]`; `clkPublicDomainInfos` (620 adds `actualClkKHz`), `memBankRemap` and
+  `procUtil` keep timestamp 0. 580 userspace keeps the earlier zeroed page.
+- Hardware result: in the PR for branch `fix/r620-rusd-on-580`.
+
 ## 0-V. Hosts 10.1.1.200 and 10.1.1.122 run nvidia_rs; cuInit fix (PR #967) verified on both V100 boards; master build breakage fixed by #976 (2026-12-08 UTC)
 
 - **Installed and verified on `10.1.1.200`** (`msi-MS-7A20`, 1x Tesla V100-PCIE-32GB, Ubuntu 24.04,

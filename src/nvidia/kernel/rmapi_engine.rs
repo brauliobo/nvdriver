@@ -448,6 +448,8 @@ pub struct LiveEngine {
     pub gpu_id: u32,
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
+    /// PTOP copy-engine runlists, cached after the first fully readable table.
+    ptop_copy: Option<[Option<u8>; 9]>,
     pub bar1_identity_base: u64,
     pub bar1_identity_bytes: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
@@ -539,6 +541,7 @@ impl LiveEngine {
             gpu_id: 0,
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
+            ptop_copy: None,
             bar1_identity_base: 0,
             bar1_identity_bytes: 0,
             pascal_userd_bar1: None,
@@ -625,6 +628,41 @@ impl LiveEngine {
             .iter()
             .find(|t| t.tsg_id == tsg_id)
             .map(|t| t.runlist)
+    }
+
+    /// Copy-engine runlists decoded from the PTOP device-info table. BAR0 read failures are kept
+    /// as all-ones so a bad read is never taken for an empty PTOP slot. The table is static, so
+    /// the first valid decode is cached: routing and preempt always see the same answer.
+    fn ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        if self.ptop_copy.is_none() {
+            self.ptop_copy = self.read_ptop_copy_runlists();
+        }
+        self.ptop_copy
+    }
+
+    fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        let words = (0..64).map(|index| {
+            let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+            let mut word = 0;
+            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
+                word
+            } else {
+                u32::MAX
+            }
+        });
+        legacy_fifo::pascal_copy_runlists(words)
+    }
+
+    fn maxwell_copy_runlist_mask(&mut self) -> u32 {
+        let EngineArchMode::Maxwell(chip) = self.arch_mode else {
+            return 0;
+        };
+        if !legacy_fifo::copy_runlists_from_ptop(chip) {
+            return 0;
+        }
+        self.ptop_copy_runlists()
+            .map(legacy_fifo::copy_runlist_mask)
+            .unwrap_or(0)
     }
 
     pub fn clear_and_free(&mut self) {
@@ -1394,61 +1432,20 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
-        self.last_map_unconfirmed = false;
-        self.last_map_touched_ptes = false;
-        let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        if page_count == 0 {
-            return Ok(());
-        }
-        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
-        // address space before any PTE is written, instead of an overflow trap.
-        let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
-        va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        let mut idx = 0u64;
-        let mut written = 0u64;
-        while idx < page_count {
-            let va = va_base + idx * 0x1000;
-            let pte4k = match self.walk_or_alloc_v2_pte4k_checked(pde3, va) {
-                Ok(p) => p,
-                Err(st) => {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(st);
-                }
-            };
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            for i in 0..chunk {
+        let gpu_id = self.gpu_id;
+        self.map_rm_default_ptes(
+            va_base,
+            page_count,
+            restore_sparse,
+            |_| true,
+            |page| {
                 let mut phys = 0u64;
-                if unsafe {
-                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + idx + i, &mut phys)
-                } != 0
-                {
-                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
-                    return Err(status::NO_MEMORY);
+                if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + page, &mut phys) } != 0 {
+                    return None;
                 }
-                let pte = default_space_sysmem_pte(phys, read_only, volatile);
-                if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
-                {
-                    // Only include the current page in rollback if either 32-bit half may have
-                    // been stored; a failure before any store preserves an existing exact remap.
-                    let rollback_pages = written + u64::from(may_have_stored);
-                    self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
-                    return Err(st);
-                }
-                written += 1;
-            }
-            idx += chunk;
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
-            self.rollback_default_map_prefix(va_base, written, restore_sparse);
-            return Err(st);
-        }
-        Ok(())
+                Some(default_space_sysmem_pte(phys, read_only, volatile))
+            },
+        )
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
@@ -1591,10 +1588,30 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
+        self.map_rm_default_ptes(
+            va_base,
+            size.div_ceil(0x1000),
+            restore_sparse,
+            |span| vram_phys.checked_add(span - 1).is_some(),
+            |page| Some(default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)),
+        )
+    }
+
+    /// The PTE loop of [`Self::map_rm_default_sysmem_with_flags`] and [`Self::map_rm_default_vram_with_flags`]:
+    /// after the range checks (`va_base` and `phys_span_ok(span)`, both `NV_ERR_NO_MEMORY`), writes `pte(page)` for
+    /// each of the `page_count` pages (`None`: `NV_ERR_NO_MEMORY`), then flushes the bus and invalidates the TLB.
+    /// Any failure rolls back the PTEs written so far (restoring `SPARSE_PTE` when `restore_sparse`).
+    fn map_rm_default_ptes(
+        &mut self,
+        va_base: u64,
+        page_count: u64,
+        restore_sparse: bool,
+        phys_span_ok: impl FnOnce(u64) -> bool,
+        mut pte: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         let pde3 = self.ensure_rm_default_pdb().ok_or(status::NO_MEMORY)?;
-        let page_count = size.div_ceil(0x1000);
         if page_count == 0 {
             return Ok(());
         }
@@ -1602,7 +1619,9 @@ impl LiveEngine {
         // address space before any PTE is written, instead of an overflow trap.
         let span = page_count.checked_mul(0x1000).ok_or(status::NO_MEMORY)?;
         va_base.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
-        vram_phys.checked_add(span - 1).ok_or(status::NO_MEMORY)?;
+        if !phys_span_ok(span) {
+            return Err(status::NO_MEMORY);
+        }
         let mut idx = 0u64;
         let mut written = 0u64;
         while idx < page_count {
@@ -1617,11 +1636,15 @@ impl LiveEngine {
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
-                let phys = vram_phys + (idx + i) * 0x1000;
-                let pte = default_space_vram_pte(phys, pte_kind, read_only, volatile);
+                let Some(value) = pte(idx + i) else {
+                    self.rollback_default_map_prefix(va_base, written, restore_sparse);
+                    return Err(status::NO_MEMORY);
+                };
                 if let Err((st, may_have_stored)) =
-                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, pte)
+                    self.pramin_write64_checked(pte4k + (pte_start + i) * 8, value)
                 {
+                    // Only include the current page in rollback if either 32-bit half may have
+                    // been stored; a failure before any store preserves an existing exact remap.
                     let rollback_pages = written + u64::from(may_have_stored);
                     self.rollback_default_map_prefix(va_base, rollback_pages, restore_sparse);
                     return Err(st);
@@ -2108,6 +2131,7 @@ impl LiveEngine {
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.ptop_copy = None;
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -2721,45 +2745,15 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
-        if self.scrub_ce.retire_pending {
-            return if self.stop_scrub_ce(runlists) {
-                ScrubCeOutcome::Unavailable
-            } else {
-                ScrubCeOutcome::RetirePending
-            };
-        }
-        if !self.scrub_ce.active || bytes == 0 {
-            return ScrubCeOutcome::Unavailable;
-        }
-        let mut cur = dst_phys;
-        let mut rem = bytes;
-        while rem > 0 {
-            let seq = self.scrub_ce.seq.wrapping_add(1).max(1);
-            let encoded = unsafe {
-                let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
-                nv_rs_core::gpu::gv100_ce_scrub::encode_memset_zero_push(
-                    cur,
-                    rem,
-                    SCRUB_SEM_VA,
-                    seq,
-                    scratch,
-                )
-            };
-            let Some((dwords, covered)) = encoded else {
-                return ScrubCeOutcome::Unavailable;
-            };
-            if dwords == 0 || covered == 0 {
-                break;
-            }
-            match self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
-                ScrubCeOutcome::Done => {}
-                other => return other,
-            }
-            self.scrub_ce.seq = seq;
-            cur = cur.wrapping_add(covered);
-            rem -= covered;
-        }
-        ScrubCeOutcome::Done
+        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
+            nv_rs_core::gpu::gv100_ce_scrub::encode_memset_zero_push(
+                dst_phys.wrapping_add(done),
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                scratch,
+            )
+        })
     }
 
     /// Hardware-copies `bytes` between physical VRAM addresses using GV100 CE `0xC3B5`.
@@ -2771,6 +2765,27 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
+        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
+            nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
+                dst_phys.wrapping_add(done),
+                src_phys.wrapping_add(done),
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                scratch,
+            )
+        })
+    }
+
+    /// The scrub CE's chunk loop for [`Self::scrub_ce_memset_zero`] and [`Self::scrub_ce_copy`]: `encode(done, rem,
+    /// seq, scratch)` builds the push for the bytes from offset `done` on (`rem` left) and returns its dword count and
+    /// the bytes it covers; each push is submitted and waited for before the next.
+    fn scrub_ce_chunks(
+        &mut self,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+        encode: impl Fn(u64, u64, u32, &mut [u32]) -> Option<(usize, u64)>,
+    ) -> ScrubCeOutcome {
         if self.scrub_ce.retire_pending {
             return if self.stop_scrub_ce(runlists) {
                 ScrubCeOutcome::Unavailable
@@ -2781,21 +2796,12 @@ impl LiveEngine {
         if !self.scrub_ce.active || bytes == 0 {
             return ScrubCeOutcome::Unavailable;
         }
-        let mut cur_dst = dst_phys;
-        let mut cur_src = src_phys;
         let mut rem = bytes;
         while rem > 0 {
             let seq = self.scrub_ce.seq.wrapping_add(1).max(1);
             let encoded = unsafe {
                 let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
-                nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
-                    cur_dst,
-                    cur_src,
-                    rem,
-                    SCRUB_SEM_VA,
-                    seq,
-                    scratch,
-                )
+                encode(bytes - rem, rem, seq, scratch)
             };
             let Some((dwords, covered)) = encoded else {
                 return ScrubCeOutcome::Unavailable;
@@ -2808,8 +2814,6 @@ impl LiveEngine {
                 other => return other,
             }
             self.scrub_ce.seq = seq;
-            cur_dst = cur_dst.wrapping_add(covered);
-            cur_src = cur_src.wrapping_add(covered);
             rem -= covered;
         }
         ScrubCeOutcome::Done
@@ -3135,6 +3139,9 @@ impl LiveEngine {
                     sys_membar: true,
                     ack_type: 1,
                 });
+                // Stock order: `_nv040639rm` (PRI FIFO space), then the writes and the
+                // `PRI_FIFO_EMPTY` wait of `_nv040663rm`.
+                self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space)?;
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;
                 }
@@ -3722,6 +3729,7 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.ptop_copy = None;
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -3839,16 +3847,14 @@ impl LiveEngine {
     }
 
     /// Dynamic PMU thermal/fan/power/P-state control loop tick:
-    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`), evaluates `ThermalPolicyState`,
+    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`, else `0x20400`),
+    /// evaluates `ThermalPolicyState`,
     /// updates `FanPolicyState` PWM curve, and steps `ClockPerfTable` P-state when throttling.
     #[inline(never)]
     pub fn pmu_control_tick(&mut self) -> (NvTemp, ThermalThrottleLevel, u8) {
         let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
-        let temp = if (raw & 0x6000_0000) != 0 {
-            NvTemp::from_tsense_raw(raw)
-        } else {
-            NvTemp::from_celsius(45)
-        };
+        let temp = NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))
+            .unwrap_or(NvTemp::from_celsius(45));
         let level = self.thermal_policy.evaluate(temp);
         self.last_throttle = level;
         let pct = self.fan_policy.curve_pct(
@@ -4298,20 +4304,11 @@ impl Engine for LiveEngine {
             9..=17
                 if matches!(
                     self.arch_mode,
-                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104)
+                    EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip)
+                        if legacy_fifo::copy_runlists_from_ptop(chip)
                 ) =>
             {
-                let words = (0..64).map(|index| {
-                    let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-                    let mut word = 0;
-                    // Preserve BAR0 read failures instead of treating them as empty PTOP slots.
-                    if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                        word
-                    } else {
-                        u32::MAX
-                    }
-                });
-                legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from)
+                self.ptop_copy_runlists()?[(engine - 9) as usize].map(u32::from)
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
@@ -4940,16 +4937,26 @@ impl Engine for LiveEngine {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus {
-        // Video-engine runlists (NVDEC/NVENC/SEC2, runlists 1..=5) do not support hardware
-        // TSG_PREEMPT (0x2634) without running decode/encode falcon firmware; writing
-        // 0x2634 would leave bit 20 PENDING stuck and stall host PFIFO. Caller's empty
-        // runlist submit and CCSR unbind cleanly retire the channel.
+        // Maxwell video-engine runlists (NVDEC/NVENC/SEC2, runlists 1..=5) do not support
+        // hardware TSG_PREEMPT (0x2634) without running decode/encode falcon firmware.
+        // PTOP-confirmed copy-engine runlists are the exception; malformed/unreadable PTOP
+        // leaves the video guard in place.
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            // Pascal routes CE by PTOP. A numeric runlist in 1..=5 can
-            // belong to a copy engine and must use the hardware preempt.
-            if !self.arch_mode.is_pascal() && matches!(rl_u8, 1..=5) {
+            let copy_runlist_mask = if matches!(rl_u8, 1..=5)
+                && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+            {
+                self.maxwell_copy_runlist_mask()
+            } else {
+                0
+            };
+            if legacy_fifo::skips_tsg_preempt(
+                self.arch_mode.is_legacy_8b_runlist(),
+                self.arch_mode.is_maxwell(),
+                rl_u8,
+                copy_runlist_mask,
+            ) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);

@@ -487,7 +487,7 @@ impl Plan {
         Some(self.page_tables() + self.table_index(slot)? * self.table_bytes)
     }
     fn entry(&self, va: u64) -> Result<u64, Error> {
-        Ok(self.table(va >> 21).ok_or(Error::Layout)? + ((va >> 12) & 0x1ff) * 8)
+        Ok(self.table(va >> 21).ok_or(Error::Layout)? + super::leaf_entry_offset(va))
     }
     /// BAR2 offset of a page-level word once the levels are mapped.
     fn level_offset(&self, address: u64) -> u32 {

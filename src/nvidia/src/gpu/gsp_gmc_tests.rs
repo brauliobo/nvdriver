@@ -597,12 +597,20 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert_ne!(want.pma_total, 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
+    // the 580 layout: bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)
+    assert!(!want.is_mobile);
+    wr8(&mut b, IS_MOBILE, 1).unwrap();
+    assert!(parse_static_info(&b).unwrap().is_mobile);
     // the Tesla branding (BRANDING bit 4) sets the RUSD default poll interval
     s.branding[4] = true;
     assert!(static_info_for_ga10x(&s).unwrap().is_tesla);
     s.branding = [true; 9];
     s.branding[4] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_tesla);
+    // BRANDING bit 6 (`bIsMobile`) is the MOBILE bit of the GPU id info; all-true but bit 6 clear is not mobile
+    assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
+    s.branding[6] = false;
+    assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
     // all-zero GID: no UUID; no usable region: refused, as the 580 parser does
     s.gid.fill(0);
     assert_eq!(static_info_for_ga10x(&s).unwrap().uuid, None);
@@ -637,9 +645,12 @@ fn channel_alloc_layouts() {
     }
     // NVA06F_DMA_SUBDEVICE_MASK 15:4, one-hot
     assert!(sub_device_id_valid(0));
+    assert!(sub_device_id_valid(0x1));
     assert!(sub_device_id_valid(0x10));
-    assert!(sub_device_id_valid(0x8000));
-    assert!(!sub_device_id_valid(0x1));
+    assert!(sub_device_id_valid(0x800));
+    assert!(!sub_device_id_valid(0x1000));
+    assert!(!sub_device_id_valid(0x8000));
+    assert!(!sub_device_id_valid(0x3));
     assert!(!sub_device_id_valid(0x30));
     assert!(!sub_device_id_valid(0x1_0000));
 }

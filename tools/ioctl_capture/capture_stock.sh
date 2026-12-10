@@ -5,6 +5,8 @@
 #   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
 #
+# NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
+# Use only trusted library directories, especially for privileged captures.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
@@ -85,6 +87,12 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
+    # Apply the explicit library path to the workload, not the timeout supervisor.
+    if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
+        # Pass the path as data and exec the exact argv; env would parse a
+        # workload executable containing "=" as another assignment.
+        set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
+    fi
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
     rc=$?
@@ -124,13 +132,29 @@ restore)
         [ -e "$n" ] || [ -L "$n" ] || continue
         sudo rm -f "$n"
     done
+    reload_rc=0
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then
-        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || exit 1
+        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || reload_rc=$?
+        # Only exit 3 confirms that this invocation reached replacement.
+        if [ "$reload_rc" -ne 0 ] &&
+           { [ "$reload_rc" -ne 3 ] ||
+             [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" != live ]; }; then
+            exit "$reload_rc"
+        fi
     else
         echo "stock modules unloaded; load nvidia_rs yourself (tools/dev_reload.sh is not in this tree)"
     fi
-    sudo udevadm trigger --action=add --subsystem-match=misc
+    # The failed-settle path skipped the post probe. Recheck passive safety
+    # before replaying events, without opening a GPU node before device readiness.
+    if [ "$reload_rc" -eq 3 ]; then
+        sh tools/dev_health.sh pre || exit "$reload_rc"
+    fi
+    # A live replacement may still need these events after a failed settle.
+    trigger_rc=0
+    sudo udevadm trigger --action=add --subsystem-match=misc || trigger_rc=$?
+    [ "$reload_rc" -eq 0 ] || exit "$reload_rc"
+    exit "$trigger_rc"
     ;;
 *)
     echo "usage: $0 swap | run NAME -- CMD... | restore"; exit 2 ;;

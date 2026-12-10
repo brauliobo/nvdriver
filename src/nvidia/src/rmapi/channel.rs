@@ -54,6 +54,8 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
+pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
@@ -1855,6 +1857,8 @@ impl<A: RmAlloc> Table<A> {
 
     /// 0xc36f `NV_CHANNEL_ALLOC_PARAMS` (368 bytes). `owner_of` gives the isolation id of
     /// a client (the file it was allocated through).
+    // Out of line, like `object_alloc`: inlined into `construct` it breaks the 1024-byte stack bound.
+    #[inline(never)]
     pub fn channel_alloc(
         &mut self,
         engine: &mut dyn Engine,
@@ -2566,7 +2570,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2577,7 +2581,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2593,8 +2597,11 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GP104 advertises these classes, but has no supported video constructor.
-        if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+        // GM107 and GP104 advertise these classes, but have no supported video constructor.
+        if matches!(
+            request.class,
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+        ) {
             return status::NOT_SUPPORTED;
         }
         // kfifoRunlistSetIdByEngine.
@@ -4690,6 +4697,23 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// `nvGpuOpsStopChannel` on a channel the engine has just disabled and preempted: clears
+    /// `bIsContextBound`, and the enable that a sibling's teardown restores
+    /// (`channel_free_internal`), so the stopped channel stays off. `enable_staged` is left as it
+    /// was: a retry of a group schedule whose submit timed out enables only the members whose
+    /// enable is not yet staged, so clearing it would let that retry enable the stopped channel.
+    /// Returns false when the client has no such channel.
+    pub fn mark_stopped(&mut self, client: u32, channel: u32) -> bool {
+        match self.channel_mut(client, channel) {
+            Some(channel) => {
+                channel.context_bound = false;
+                channel.enabled = false;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// What `nvGpuOpsRetainChannel` reads of a user channel.
     pub fn channel_info(&self, client: u32, channel: u32) -> Option<ChannelInfo> {
         let channel = self.channel(client, channel)?;
@@ -6463,5 +6487,130 @@ mod unit_tests {
                 scatter_id: 0,
             }
         ));
+    }
+
+    #[test]
+    fn uvm_stop_keeps_a_sibling_teardown_from_re_enabling_the_channel() {
+        // A client killed mid-work: UVM stops its channels (`stop_channel_context`: disable,
+        // preempt, `mark_stopped`) before RM frees them. Freeing one member of a group
+        // re-enables the members still marked enabled, so a stopped one must not be.
+        fn group_of_two() -> (Table, u32, u32, u32) {
+            let mut table = Table::new();
+            let client = 0xc1d0_0001u32;
+            let group = 0xa06c_0001u32;
+            let g_slot = table.groups.alloc_slot().unwrap();
+            table.groups[g_slot] = Some(Group {
+                client,
+                handle: group,
+                gpu: 0,
+                space: None,
+                error_notifier: 0,
+                engine_param: 0,
+                id: 1,
+                unique_id: 1,
+                runlist: 0,
+                runlist_assigned: true,
+                timeslice_us: DEFAULT_TIMESLICE_US,
+                interleave_level: 1,
+                legacy: false,
+                subcontexts: 0,
+                method_buffers: [0x2000, 0x3000],
+                context: 0,
+                graphics_context: 0,
+                legacy_shares: [0; 2],
+                in_use: true,
+                schedule_pending: false,
+            });
+            for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
+                let slot = table.channels.alloc_slot().unwrap();
+                table.channels[slot] = Some(Channel {
+                    client,
+                    handle,
+                    physical: 0xc572_0000 | id,
+                    gpu: 0,
+                    group,
+                    share: 0,
+                    space: 0,
+                    veid: 0,
+                    id,
+                    cid: id,
+                    runlist: 0,
+                    runlist_set: true,
+                    runqueue: 0,
+                    flag_3b0: false,
+                    instance: Instance {
+                        address: 0x1000 * u64::from(id),
+                        aperture: Aperture::Video,
+                    },
+                    userd_memory: 0,
+                    internal_userd: false,
+                    pascal_bar1_userd: false,
+                    userd_base: 0,
+                    userd: 0,
+                    userd_aperture: Aperture::Video,
+                    userd_pages: 0,
+                    gpfifo: 0,
+                    entries: 16,
+                    notifier: None,
+                    pending_xid: None,
+                    token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+                    disables: 0,
+                    bound: true,
+                    enabled: true,
+                    on_runlist: true,
+                    enable_staged: true,
+                    context_bound: true,
+                    rm_group: 0,
+                    retire_pending: false,
+                });
+            }
+            (table, client, 0xc56f_0001, 0xc56f_0002)
+        }
+
+        // Without a stop, freeing one member re-enables the other.
+        let (mut table, client, first, second) = group_of_two();
+        let mut eng = ScheduleRetryEngine::new(None);
+        table.channel_free(&mut eng, client, second);
+        assert_eq!(eng.enables, 1);
+        assert!(table.channel(client, first).is_some_and(|c| c.enabled));
+
+        // A stopped member stays off, and its context is no longer bound.
+        let (mut table, client, first, second) = group_of_two();
+        assert!(table.mark_stopped(client, first));
+        let stopped = table.channel(client, first).unwrap();
+        assert!(!stopped.enabled && !stopped.context_bound);
+        let mut eng = ScheduleRetryEngine::new(None);
+        table.channel_free(&mut eng, client, second);
+        assert_eq!(eng.enables, 0);
+        assert!(table.channel(client, first).is_some_and(|c| !c.enabled));
+        assert!(!table.mark_stopped(client, second));
+    }
+
+    #[test]
+    fn uvm_stop_keeps_a_pending_schedule_retry_from_re_enabling_the_channel() {
+        // A schedule whose runlist submit timed out leaves the group `schedule_pending`; its
+        // retry enables only the members whose enable is not yet staged. A member UVM stops in
+        // between must stay off through that retry.
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let resolver = DummyResolver;
+        let enable_params = [1u8, 0, 0];
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut eng = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            NvStatus(0x65)
+        );
+        assert!(table.group(client, group).unwrap().schedule_pending);
+        assert_eq!(eng.enables, 1);
+
+        assert!(table.mark_stopped(client, channel));
+        eng.fail_submit = None;
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            status::OK
+        );
+        assert_eq!(eng.enables, 1);
+        assert!(!table.channel(client, channel).unwrap().enabled);
     }
 }

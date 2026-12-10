@@ -148,7 +148,11 @@ static void test_platform_io_vma_revocation(void)
     struct vm_area_struct vma1 = { .vm_start = 0x10000, .vm_end = 0x12000 };
     struct vm_area_struct vma2 = { .vm_start = 0x20000, .vm_end = 0x21000 };
     struct vm_area_struct vma1_copy;
+    struct vm_area_struct vma_bad = { .vm_start = 0x30000, .vm_end = 0x31000 };
+    struct file f_orphan = { .f_mapping = &mapping, .refs = 1 };
+    struct vm_area_struct vma_orphan = { .vm_start = 0x40000, .vm_end = 0x41000 };
     struct vm_fault vmf;
+    int zaps_before;
 
     nv_rs_mock_plat_node_is_live = true;
     nv_rs_mock_plat_node_gen = 7;
@@ -194,7 +198,6 @@ static void test_platform_io_vma_revocation(void)
     assert(nv_rs_mock_pfn_inserts == 2);
 
     /* New mmap fails after removal or with stale generation without leaking tracking state. */
-    struct vm_area_struct vma_bad = { .vm_start = 0x30000, .vm_end = 0x31000 };
     assert(nv_rs_rmapi_plat_io_mmap_setup(&f, &vma_bad, 0, 7, 0x17000000ULL, 0x1000) == -ENODEV);
     nv_rs_mock_plat_node_is_live = true;
     nv_rs_mock_plat_node_gen = 8;
@@ -208,12 +211,10 @@ static void test_platform_io_vma_revocation(void)
 
     /* Simulate a pre-rework mmap failure freeing the VMA without vm_ops->close:
      * revoke skips the dying file (refs == 0) safely, and ->release cleans up. */
-    struct file f_orphan = { .f_mapping = &mapping, .refs = 1 };
-    struct vm_area_struct vma_orphan = { .vm_start = 0x40000, .vm_end = 0x41000 };
     assert(nv_rs_rmapi_plat_io_mmap_setup(&f_orphan, &vma_orphan, 0, 8, 0x17008000ULL, 0x1000) == 0);
     assert(nv_rs_mock_vma_allocs == 1);
     f_orphan.refs = 0;
-    int zaps_before = nv_rs_mock_zap_count;
+    zaps_before = nv_rs_mock_zap_count;
     nv_rs_rmapi_revoke_gpu_plat_io(0, 8);
     assert(f_orphan.refs == 0);
     assert(nv_rs_mock_zap_count == zaps_before);
@@ -240,6 +241,124 @@ static void put32(u8 *b, size_t off, u32 v) {
     b[off + 1] = (u8)((v >> 8) & 0xffU);
     b[off + 2] = (u8)((v >> 16) & 0xffU);
     b[off + 3] = (u8)((v >> 24) & 0xffU);
+}
+
+static struct nv_rs_platform_gpu *nv_rs_mock_hwmon_drain_gpu;
+static struct clk *nv_rs_mock_hwmon_drain_clk;
+static int nv_rs_mock_hwmon_unreg_calls;
+static void nv_rs_mock_verify_hwmon_drain_before_quiesce(void)
+{
+    nv_rs_mock_hwmon_unreg_calls++;
+    assert(nv_rs_mock_gpu_in_use);
+    assert(nv_rs_mock_hwmon_drain_gpu != NULL);
+    assert(nv_rs_mock_hwmon_drain_gpu->clk_gpu_on);
+    assert(nv_rs_mock_hwmon_drain_clk != NULL && nv_rs_mock_hwmon_drain_clk->enabled == 1);
+}
+
+static void test_platform_hwmon_live_poll(void)
+{
+    static u32 bar0[0x2000 / 4];
+    struct platform_device pdev;
+    struct clk c_gpu = { .rate_hz = 675000000UL };
+    struct clk c_pwr = { 0 };
+    struct clk c_fuse = { 0 };
+    struct reset_control rst = { 0 };
+    struct nv_rs_platform_gpu *g;
+    struct nv_rs_hwmon_sample sample;
+
+    memset(&pdev, 0, sizeof(pdev));
+    pdev.name = "17000000.gpu";
+    pdev.res[0].start = 0x17000000ULL;
+    pdev.res[0].end = 0x17001fffULL;
+    pdev.res[0].flags = IORESOURCE_MEM;
+    pdev.num_resources = 1;
+    pdev.irqs[0] = 70;
+    pdev.irqs[1] = 71;
+    pdev.num_irqs = 2;
+    pdev.clk_gpu = &c_gpu;
+    pdev.clk_pwr = &c_pwr;
+    pdev.clk_fuse = &c_fuse;
+    pdev.rst_gpu = &rst;
+    pdev.mmio_bar0 = bar0;
+    bar0[0] = 0x15b000a2U;
+    bar0[0xa00 / 4] = 0x15b000a2U;
+
+    tegra_gv11b = true;
+    tegra_gv11b_bringup = 0U;
+    assert(nv_rs_platform_driver_register() == 0);
+    assert(nv_rs_platform_probe(&pdev) == 0);
+    g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+    assert(g != NULL && g->hwmon_registered);
+    assert(nv_rs_mock_hwmon_registered == 1);
+    assert(nv_rs_mock_hwmon_poll_fn == nv_rs_platform_hwmon_poll);
+    assert(nv_rs_mock_hwmon_poll_cookie == g);
+
+    /* Live poll returns scaled MHz and static thermal/power limits. */
+    memset(&sample, 0, sizeof(sample));
+    assert(nv_rs_mock_hwmon_poll_fn(nv_rs_mock_hwmon_poll_cookie, &sample) == 0);
+    assert(sample.gpc_mhz == 675U);
+    assert(sample.power_cap_uw == 15000000ULL);
+    assert(sample.temp_max_mc == 95000);
+    assert(sample.temp_crit_mc == 105000);
+    assert(sample.valid_mask == (NV_RS_HWMON_VALID_TEMP_MAX |
+                                 NV_RS_HWMON_VALID_TEMP_CRIT |
+                                 NV_RS_HWMON_VALID_POWER_CAP |
+                                 NV_RS_HWMON_VALID_GPC_CLK));
+
+    /* Subsequent polls reflect updated clock rate dynamically. */
+    c_gpu.rate_hz = 1377000000UL;
+    memset(&sample, 0, sizeof(sample));
+    assert(nv_rs_mock_hwmon_poll_fn(nv_rs_mock_hwmon_poll_cookie, &sample) == 0);
+    assert(sample.gpc_mhz == 1377U);
+
+    /* Zero or sub-MHz clock rate returns -ENODATA without publishing 0 MHz. */
+    c_gpu.rate_hz = 0UL;
+    memset(&sample, 0xaa, sizeof(sample));
+    assert(nv_rs_mock_hwmon_poll_fn(nv_rs_mock_hwmon_poll_cookie, &sample) == -ENODATA);
+    c_gpu.rate_hz = 500000UL;
+    assert(nv_rs_mock_hwmon_poll_fn(nv_rs_mock_hwmon_poll_cookie, &sample) == -ENODATA);
+    c_gpu.rate_hz = 675000000UL;
+
+    /* Missing/disabled clock, NULL args, or removed device return -ENODEV. */
+    assert(nv_rs_platform_hwmon_poll(NULL, &sample) == -ENODEV);
+    assert(nv_rs_platform_hwmon_poll(g, NULL) == -ENODEV);
+    g->clk_gpu_on = false;
+    assert(nv_rs_platform_hwmon_poll(g, &sample) == -ENODEV);
+    g->clk_gpu_on = true;
+    g->clk_gpu = NULL;
+    assert(nv_rs_platform_hwmon_poll(g, &sample) == -ENODEV);
+    g->clk_gpu = &c_gpu;
+    g->removed = true;
+    assert(nv_rs_platform_hwmon_poll(g, &sample) == -ENODEV);
+    g->removed = false;
+
+    /* Unregister drains/clears callback before quiesce disables clocks and frees g. */
+    nv_rs_mock_hwmon_drain_gpu = g;
+    nv_rs_mock_hwmon_drain_clk = &c_gpu;
+    nv_rs_mock_hwmon_unreg_calls = 0;
+    nv_rs_mock_hwmon_on_unregister = nv_rs_mock_verify_hwmon_drain_before_quiesce;
+    nv_rs_platform_remove(&pdev);
+    nv_rs_mock_hwmon_on_unregister = NULL;
+    nv_rs_mock_hwmon_drain_gpu = NULL;
+    nv_rs_mock_hwmon_drain_clk = NULL;
+    assert(nv_rs_mock_hwmon_unreg_calls == 1);
+    assert(nv_rs_mock_hwmon_registered == 0);
+    assert(nv_rs_mock_hwmon_poll_fn == NULL);
+    assert(nv_rs_mock_hwmon_poll_cookie == NULL);
+    assert(!nv_rs_mock_gpu_in_use);
+    assert(c_gpu.enabled == 0);
+
+    /* Non-fatal hwmon registration failure leaves hwmon_registered=false cleanly. */
+    nv_rs_mock_hwmon_fail = -ENOMEM;
+    assert(nv_rs_platform_probe(&pdev) == 0);
+    g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
+    assert(g != NULL && !g->hwmon_registered);
+    assert(nv_rs_mock_hwmon_registered == 0);
+    nv_rs_mock_hwmon_fail = 0;
+    nv_rs_platform_remove(&pdev);
+    assert(!nv_rs_mock_gpu_in_use);
+    nv_rs_platform_driver_unregister();
+    assert(nv_rs_mock_plat_registered == 0);
 }
 
 int main(void) {
@@ -767,6 +886,7 @@ int main(void) {
 
     nv_rs_platform_driver_unregister();
     assert(nv_rs_mock_plat_registered == 0);
+    test_platform_hwmon_live_poll();
     test_platform_io_vma_revocation();
     printf("platform_driver.c host fixture: PASS\n");
     return 0;

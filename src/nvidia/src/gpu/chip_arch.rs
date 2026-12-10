@@ -190,33 +190,63 @@ pub const fn is_copy_engine_class(class_id: u16) -> bool {
     )
 }
 
-/// Canonical `(compute_class, three_d_class, channel_class, copy_engine_class)` tuple
-/// for any discrete `(ArchFamily, boot42_impl)` pair. Shared by `profile_for()` and
-/// `rmapi::providers::class_db::map_class_for_arch()` so architecture class tables stay in sync.
-pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u16, u16) {
-    match (family, boot42_impl) {
-        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
-        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
-        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
-        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
-        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
-        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
-        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
-        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
-        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
-        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
-        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
-        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
-        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+/// Named primary class metadata, shared by HAL profiles and RM class translation.
+/// These class IDs describe interfaces, not proof of engine presence or compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrimaryClasses {
+    pub compute: u16,
+    pub graphics: u16,
+    pub channel: u16,
+    pub copy: u16,
+}
+
+impl PrimaryClasses {
+    const fn new(compute: u16, graphics: u16, channel: u16, copy: u16) -> Self {
+        Self {
+            compute,
+            graphics,
+            channel,
+            copy,
+        }
     }
+}
+
+/// Select only the existing primary class metadata. The chip-admission,
+/// firmware and physical qualification policies remain unchanged.
+pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
+    match (family, boot42_impl) {
+        (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),
+        (ArchFamily::Pascal, 0) => PrimaryClasses::new(0xc0c0, 0xc097, 0xc06f, 0xc0b5),
+        (ArchFamily::Pascal, _) => PrimaryClasses::new(0xc1c0, 0xc197, 0xc06f, 0xc1b5),
+        (ArchFamily::Volta, _) => PrimaryClasses::new(0xc3c0, 0xc397, 0xc36f, 0xc3b5),
+        (ArchFamily::Turing, _) => PrimaryClasses::new(0xc5c0, 0xc597, 0xc46f, 0xc5b5),
+        (ArchFamily::Ampere, 0) => PrimaryClasses::new(0xc6c0, 0xc697, 0xc56f, 0xc6b5),
+        (ArchFamily::Ampere, _) => PrimaryClasses::new(0xc7c0, 0xc797, 0xc56f, 0xc7b5),
+        (ArchFamily::Ada, _) => PrimaryClasses::new(0xc9c0, 0xc997, 0xc56f, 0xc7b5),
+        (ArchFamily::Hopper, _) => PrimaryClasses::new(0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
+        (ArchFamily::Blackwell1, _) => PrimaryClasses::new(0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
+        (ArchFamily::Blackwell2, _) => PrimaryClasses::new(0xcec0, 0xce97, 0xca6f, 0xcab5),
+        (ArchFamily::Rubin, _) => PrimaryClasses::new(0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+    }
+}
+
+/// Legacy tuple interface; retained for existing callers.
+pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u16, u16) {
+    let classes = primary_classes(family, boot42_impl);
+    (
+        classes.compute,
+        classes.graphics,
+        classes.channel,
+        classes.copy,
+    )
 }
 
 /// Resolves the static HAL profile for any discrete `(boot42_arch, boot42_impl)` pair
 /// supported by NVIDIA 580.178.04.
 pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
-    let (compute_class, three_d_class, channel_class, copy_engine_class) =
-        arch_classes(family, boot42_impl);
+    let classes = primary_classes(family, boot42_impl);
     let usermode_class = match family {
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
         ArchFamily::Volta => Some(0xc361),
@@ -238,10 +268,10 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
         boot42_arch: boot42_arch as u8,
         boot42_impl: boot42_impl as u8,
         mmu_format: family.mmu_format(),
-        compute_class,
-        three_d_class,
-        channel_class,
-        copy_engine_class,
+        compute_class: classes.compute,
+        three_d_class: classes.graphics,
+        channel_class: classes.channel,
+        copy_engine_class: classes.copy,
         usermode_class,
         gsp_firmware,
         gsp_supported: cap.supported,

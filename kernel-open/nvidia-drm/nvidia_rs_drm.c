@@ -47,6 +47,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -407,6 +408,7 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool removing;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -2897,6 +2899,10 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			goto err_cleanup;
 		drm_plane_helper_add(&nv_dev->primary_planes[i],
 				     &nv_rs_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
+						     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
 
 		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
 					       crtc_mask, &nv_rs_plane_funcs,
@@ -2907,6 +2913,10 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			goto err_cleanup;
 		drm_plane_helper_add(&nv_dev->cursor_planes[i],
 				     &nv_rs_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+						     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
 
 		nv_dev->crtcs[i].head = i;
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
@@ -3129,6 +3139,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		mutex_unlock(&nv_rs_drm_reg_lock);
 		return -ENOMEM;
 	}
+	INIT_LIST_HEAD(&nv_dev->link);
 
 	nv_dev->gpu_id = gpu_id;
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
@@ -3177,15 +3188,28 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	if (ret)
 		goto err_drm_put;
 
-	nv_rs_drm_setup_fbdev(nv_dev->dev);
+	/* Publish nv_dev before fbdev setup so nv_rs_drm_cb_vblank() can deliver
+	 * vblank events to CRTCs brought up by drm_client_setup(). Hold
+	 * nv_rs_drm_reg_lock across fbdev setup so nv_rs_drm_cb_gpu_remove() cannot
+	 * finish drm_dev_unplug() before fbdev registers its DRM client, and hold a
+	 * temporary DRM device reference across setup and logging. */
+	{
+		struct drm_device *drm_dev = nv_dev->dev;
+		u32 num_heads = nv_dev->num_heads;
+		u32 num_conns = nv_dev->num_connectors;
 
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_add_tail(&nv_dev->link, &nv_rs_drm_devices);
-	mutex_unlock(&nv_rs_drm_list_lock);
+		drm_dev_get(drm_dev);
+		mutex_lock(&nv_rs_drm_list_lock);
+		list_add_tail(&nv_dev->link, &nv_rs_drm_devices);
+		mutex_unlock(&nv_rs_drm_list_lock);
 
-	pr_info("nvidia_rs_drm: registered DRM device (name=%s gpu_id=0x%x heads=%u conns=%u modeset=%u fbdev=%u)\n",
-		nv_rs_drm_driver.name, nv_dev->gpu_id, nv_dev->num_heads,
-		nv_dev->num_connectors, modeset ? 1u : 0u, fbdev ? 1u : 0u);
+		nv_rs_drm_setup_fbdev(drm_dev);
+
+		pr_info("nvidia_rs_drm: registered DRM device (name=%s gpu_id=0x%x heads=%u conns=%u modeset=%u fbdev=%u)\n",
+			nv_rs_drm_driver.name, gpu_id, num_heads,
+			num_conns, modeset ? 1u : 0u, fbdev ? 1u : 0u);
+		drm_dev_put(drm_dev);
+	}
 	mutex_unlock(&nv_rs_drm_reg_lock);
 	return 0;
 
@@ -3241,18 +3265,49 @@ static void nv_rs_drm_cb_gpu_probe(u32 gpu_id)
 static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev, *found = NULL;
+	struct drm_device *dev = NULL;
 
+	/* Serialize with nv_rs_drm_register_gpu() so drm_dev_unplug() never races
+	 * ahead of nv_rs_drm_setup_fbdev(). Do not hold nv_rs_drm_list_lock across
+	 * unplug/shutdown because nv_rs_drm_cb_vblank() needs it for teardown flips. */
+	mutex_lock(&nv_rs_drm_reg_lock);
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id) {
-			list_del(&nv_dev->link);
+		if (nv_dev->gpu_id == gpu_id && !nv_dev->removing) {
+			nv_dev->removing = true;
 			found = nv_dev;
+			if (nv_dev->dev) {
+				drm_dev_get(nv_dev->dev);
+				dev = nv_dev->dev;
+			}
 			break;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
-	if (found)
-		nv_rs_drm_destroy_device(found);
+	if (!found) {
+		mutex_unlock(&nv_rs_drm_reg_lock);
+		return;
+	}
+
+	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
+	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
+	if (dev) {
+		drm_dev_unplug(dev);
+		if (modeset)
+			drm_atomic_helper_shutdown(dev);
+	}
+
+	mutex_lock(&nv_rs_drm_list_lock);
+	list_del_init(&found->link);
+	mutex_unlock(&nv_rs_drm_list_lock);
+	mutex_unlock(&nv_rs_drm_reg_lock);
+
+	if (dev) {
+		drm_dev_put(dev); /* temporary ref */
+		drm_dev_put(dev); /* list ownership ref -> nv_rs_drm_release() */
+		return;
+	}
+	nv_rs_drm_destroy_device(found);
 }
 
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)

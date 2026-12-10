@@ -18,9 +18,11 @@
 //! timestamp 0 (`RUSD_TIMESTAMP_INVALID`), so readers fall back to the controls for them.
 //!
 //! 580.178.04 has the same object with a different `NV00DE_SHARED_DATA` layout (2608 bytes) and a simpler poll
-//! protocol (mask only; `pollFrequencyMs` left 0 after init). nvdriver's 580 mode also serves 620 userspace through
-//! `r620_translate`, whose NVML reads yet another layout, so RUSD is only offered where GSP-RM and the RM API are
-//! both 615.71.09.
+//! protocol (mask only; `pollFrequencyMs` left 0 after init, `gpu_user_shared_data.c` of 580.178.04). nvdriver's 580
+//! mode serves 620 userspace through `r620_translate`, whose NVML reads the 3184-byte 620.73.04 layout. There a GPU's
+//! buffer is a [`Buffer::shadow`] one, two pages: GSP-RM 580 writes its layout at byte [`SHADOW_GSP_OFFSET`], and
+//! the `0xde` objects of R620 userspace map offset 0, which [`refresh_shadow`] fills from it in the 620 layout. 580
+//! userspace keeps nvdriver's earlier path (no RUSD data).
 
 use crate::rmapi::memory::OsToken;
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
@@ -60,6 +62,124 @@ pub fn shared_data_bytes() -> u64 {
 /// The pages behind it.
 pub fn shared_data_pages() -> u64 {
     shared_data_bytes().div_ceil(0x1000)
+}
+
+/// `sizeof(NV00DE_SHARED_DATA)` in 580.178.04 (and 580.196.07) and in 620.73.04 (`cl00de.h`, `[A]`).
+pub const SHARED_DATA_BYTES_580: usize = 2608;
+pub const SHARED_DATA_BYTES_620: usize = 3184;
+/// A shadow buffer: offset 0 is the 620-layout copy the `0xde` objects map, offset 0x1000 the 580 buffer GSP-RM
+/// writes. The offset is in bytes, not native pages: on a 64 KiB-page kernel both sit in the first page.
+pub const SHADOW_PAGES: u64 = 2;
+pub const SHADOW_GSP_OFFSET: usize = 0x1000;
+
+/// The DMA address GSP-RM 580 is given for a shadow buffer whose first byte is at DMA address `base` (the buffer is
+/// one DMA-contiguous range): the byte [`refresh_shadow`] reads from, whatever the kernel's page size.
+pub fn shadow_gsp_dma(base: u64) -> u64 {
+    base + SHADOW_GSP_OFFSET as u64
+}
+
+/// The pages and the `0xde` object length of a buffer.
+pub fn buffer_pages(shadow: bool) -> u64 {
+    if shadow {
+        SHADOW_PAGES
+    } else {
+        shared_data_pages()
+    }
+}
+pub fn object_bytes(shadow: bool) -> u64 {
+    if shadow {
+        SHARED_DATA_BYTES_620 as u64
+    } else {
+        shared_data_bytes()
+    }
+}
+
+/// `RUSD_TIMESTAMP_INVALID`, `RUSD_TIMESTAMP_WRITE_IN_PROGRESS` and `RUSD_SEQ_START` (`cl00de.h`, both releases).
+pub const TIMESTAMP_INVALID: u64 = 0;
+pub const TIMESTAMP_WRITE_IN_PROGRESS: u64 = u64::MAX;
+pub const SEQ_START: u64 = 0xff00_0000_0000_0000;
+
+/// `RUSD_SEQ_DATA_VALID` (580.178.04) / `RusdIsSeqValid` (620.73.04): a timestamp below `RUSD_SEQ_START` other than
+/// 0, or an even sequence number at or above it (odd: a write is in progress).
+pub fn seq_valid(seq: u64) -> bool {
+    if seq >= SEQ_START {
+        seq & 1 == 0
+    } else {
+        seq != TIMESTAMP_INVALID
+    }
+}
+
+/// The blocks of `NV00DE_SHARED_DATA` whose type is the same in 580.178.04 and 620.73.04: `(580 offset, 620 offset,
+/// bytes)`, each starting with its `lastModifiedTimestamp`. Offsets and sizes are `offsetof`/`sizeof` of the two
+/// releases' `cl00de.h` (`[A]`; `RUSD_ECC_INFO`'s `ctrl2080ecc.h` structures are unchanged between them). Not here,
+/// so they keep timestamp 0 and readers use the controls: `clkPublicDomainInfos` (620 adds `actualClkKHz`, which 580
+/// does not provide), and the 620-only `memBankRemap` and `procUtil`.
+pub const SHADOW_BLOCKS: [(usize, usize, usize); 20] = [
+    (0, 0, 16),        // bar1MemoryInfo
+    (16, 16, 24),      // pmaMemoryInfo
+    (40, 40, 16),      // shadowErrCont
+    (56, 56, 16),      // grInfo
+    (96, 112, 1880),   // clkThrottleInfo (620 adds reason bits 9 and 10 only)
+    (1976, 1992, 48),  // perfDevUtil
+    (2024, 2040, 240), // memEcc
+    (2264, 2280, 16),  // perfCurrentPstate
+    (2280, 2296, 16),  // powerLimitGpu
+    (2296, 2312, 16),  // temperatures[GPU]
+    (2312, 2328, 16),  // temperatures[MEMORY]
+    (2328, 2344, 16),  // temperatures[BOARD]
+    (2344, 2360, 16),  // temperatures[POWER_SUPPLY]
+    (2360, 2376, 16),  // temperatures[HBM]
+    (2376, 2392, 48),  // memRowRemap
+    (2424, 2472, 24),  // avgPowerUsage
+    (2448, 2496, 24),  // instPowerUsage
+    (2472, 2520, 16),  // powerPolicyStatus
+    (2488, 2536, 48),  // pciBusData
+    (2536, 2584, 72),  // fanCoolerStatus
+];
+
+/// 8-byte loads and stores into a shadow buffer (`SHADOW_PAGES` pages, the GSP-RM page included). The kernel's
+/// implementation uses volatile accesses: GSP-RM writes the source and userspace reads the shadow concurrently.
+pub trait ShadowIo {
+    fn load(&self, offset: usize) -> u64;
+    fn store(&mut self, offset: usize, value: u64);
+}
+
+/// How often a block is copied again when GSP-RM rewrote it during the copy.
+const SHADOW_COPY_ATTEMPTS: u32 = 3;
+
+/// Copies every block GSP-RM 580 has published since the last call from the GSP page into the 620-layout shadow,
+/// keeping RUSD's seqlock rules for the shadow's readers (`RusdReadData`): a block's timestamp reads
+/// `RUSD_TIMESTAMP_WRITE_IN_PROGRESS` while it is rewritten and its source's timestamp once the copy is known
+/// consistent (the source's timestamp did not change across the copy). A source that is unwritten, being written,
+/// or unchanged since its last copy is left alone; a block whose source kept changing stays marked in progress for
+/// the next call. Returns how many blocks were published.
+pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
+    use core::sync::atomic::{fence, Ordering};
+    let mut published = 0;
+    for &(src, dst, bytes) in SHADOW_BLOCKS.iter() {
+        let src = SHADOW_GSP_OFFSET + src;
+        for _ in 0..SHADOW_COPY_ATTEMPTS {
+            let seq = io.load(src);
+            fence(Ordering::Acquire);
+            if !seq_valid(seq) || seq == io.load(dst) {
+                break;
+            }
+            io.store(dst, TIMESTAMP_WRITE_IN_PROGRESS);
+            fence(Ordering::Release);
+            for i in (8..bytes).step_by(8) {
+                let v = io.load(src + i);
+                io.store(dst + i, v);
+            }
+            fence(Ordering::Acquire);
+            if io.load(src) == seq {
+                fence(Ordering::Release);
+                io.store(dst, seq);
+                published += 1;
+                break;
+            }
+        }
+    }
+    published
 }
 
 /// `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (Linux), `_TESLA` and `_MIN` (`nvrm_registry.h`; 500, 100, 100 in
@@ -106,6 +226,8 @@ pub struct PollRequest {
 pub struct Buffer {
     pub gpu: u32,
     pub pages: OsToken,
+    /// A GSP-RM 580 buffer behind a 620-layout shadow ([`SHADOW_PAGES`], [`refresh_shadow`]).
+    pub shadow: bool,
     /// `defaultPollingIntervalMs`.
     pub default_interval_ms: u32,
     /// `lastPolledDataMask` and `pollingIntervalMs`: what GSP-RM last accepted.
@@ -151,6 +273,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     aliases: Slab<(u32, u32, u32, u32), 0, A>,
     /// The last key [`Self::add_export_ref`] handed out (client 0, which no RM client handle is).
     export_key: u32,
+    /// The `0xde` allocation being constructed comes from R620 or later userspace, the only callers a shadow
+    /// buffer's 620 layout is offered to (set by the RM API node around the allocation).
+    pub r620_caller: bool,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -167,6 +292,7 @@ impl<A: RmAlloc> Table<A> {
             retired: Slab::new(),
             aliases: Slab::new(),
             export_key: 0,
+            r620_caller: false,
         }
     }
 
@@ -212,8 +338,15 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The buffer `gpuCreateRusdMemory_IMPL` made for `gpu`; `tesla` is the GPU's `bIsTesla` branding
-    /// (`_gpushareddataInitPollingFrequency`: 100 ms for Tesla boards, otherwise the 500 ms default).
-    pub fn add_buffer(&mut self, gpu: u32, pages: OsToken, tesla: bool) -> Result<(), NvStatus> {
+    /// (`_gpushareddataInitPollingFrequency`: 100 ms for Tesla boards, otherwise the 500 ms default); `shadow` for a
+    /// GSP-RM 580 buffer behind a 620-layout shadow.
+    pub fn add_buffer(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        tesla: bool,
+        shadow: bool,
+    ) -> Result<(), NvStatus> {
         if self.buffer(gpu).is_some() {
             return Err(status::INVALID_STATE);
         }
@@ -226,6 +359,7 @@ impl<A: RmAlloc> Table<A> {
             .insert(Buffer {
                 gpu,
                 pages,
+                shadow,
                 default_interval_ms: interval,
                 last_mask: 0,
                 interval_ms: interval,
@@ -550,6 +684,15 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+    }
+
+    /// The shadow buffers some `0xde` object maps, which [`refresh_shadow`] keeps current.
+    pub fn mapped_shadows(&self) -> impl Iterator<Item = Buffer> + '_ {
+        self.buffers
+            .iter()
+            .flatten()
+            .filter(|b| b.shadow && self.objects.iter().flatten().any(|o| o.gpu == b.gpu))
+            .copied()
     }
 
     /// Whether [`Self::reconcile`] has work.

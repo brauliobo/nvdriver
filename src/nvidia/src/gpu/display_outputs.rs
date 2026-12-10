@@ -373,4 +373,47 @@ mod tests {
         assert_eq!(board.output_count(), 1);
         assert_eq!(board.get(0).unwrap().connector, None);
     }
+
+    /// Real VBIOS from a TU106 AORUS RTX 2060 SUPER 8G (VBIOS 90.06.44.40.9F).
+    /// The DCB advertises eight device entries over five physical connectors:
+    /// DP, HDMI-A, DP, USB-C and DP. This pins the parser to an image produced
+    /// by real hardware rather than a synthetic DCB.
+    #[test]
+    fn enumerates_real_tu106_aorus_2060s_vbios() {
+        const ROM: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
+        const DCB_OFFSET: u32 = 0x52f6;
+
+        let board = BoardOutputs::enumerate(ROM, DCB_OFFSET).expect("valid TU106 DCB");
+        assert!(!board.is_headless());
+        assert_eq!(board.output_count(), 8);
+        assert_eq!(board.connector_count(), 5);
+
+        // (is_dp, connector_index, connector_type, location, hotplug_mask)
+        let expected: [(bool, u8, u8, u8, u8); 8] = [
+            (true, 0, 0x46, 0, 0x08),
+            (false, 0, 0x46, 0, 0x08),
+            (false, 1, 0x61, 1, 0x04),
+            (true, 2, 0x46, 2, 0x10),
+            (false, 2, 0x46, 2, 0x10),
+            (true, 3, 0x71, 3, 0x20),
+            (true, 4, 0x46, 4, 0x01),
+            (false, 4, 0x46, 4, 0x01),
+        ];
+        for (i, &(dp, conn_idx, conn_type, loc, hp)) in expected.iter().enumerate() {
+            let out = board.get(i).unwrap_or_else(|| panic!("missing output {i}"));
+            assert_eq!(out.is_dp(), dp, "output {i} DP flag");
+            assert_eq!(out.entry.connector_index, conn_idx, "output {i} connector");
+            let conn = out
+                .connector
+                .unwrap_or_else(|| panic!("output {i} has no connector"));
+            assert_eq!(conn.connector_type, conn_type, "output {i} connector type");
+            assert_eq!(conn.location, loc, "output {i} location");
+            assert_eq!(conn.hotplug_mask, hp, "output {i} hotplug");
+        }
+
+        assert_eq!(
+            board.validate_heads(&DisplayProfile::for_family(ArchFamily::Turing)),
+            Ok(())
+        );
+    }
 }

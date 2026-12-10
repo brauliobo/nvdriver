@@ -136,6 +136,70 @@ pub fn releases_for_abi_with_hint(
     }
 }
 
+/// Loader outcomes shared by both kernel firmware loading paths.
+/// NoData is distinct from a loader returning -EIO: it is never retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRequestError {
+    Loader(i32),
+    NoData,
+}
+
+impl FirmwareRequestError {
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::Loader(error) => error,
+            Self::NoData => -5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareProbeError {
+    NoImage,
+    Request(FirmwareRequestError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRetryPolicy {
+    /// Diagnostic loader: preserve last errno, retry any loader error.
+    AnyLoaderError,
+    /// Runtime split RM: only a missing file permits the caller's fallback.
+    MissingOnly,
+}
+
+/// Execute a caller-reviewed release sequence through the existing filename
+/// authority. No allocation, cross-ABI inference, or additional fallback.
+/// Return the actual release with the successful ownership token. A loader
+/// callback owns failure cleanup; the caller owns a successful token.
+pub fn probe_firmware<T>(
+    family: GspFirmwareChipFamily,
+    releases: impl IntoIterator<Item = GspFwRelease>,
+    policy: FirmwareRetryPolicy,
+    mut request: impl FnMut(&'static [u8]) -> Result<T, FirmwareRequestError>,
+) -> Result<(GspFwRelease, T), FirmwareProbeError> {
+    let mut last = FirmwareProbeError::NoImage;
+    for release in releases {
+        let Some(name) = firmware_filename_cstr_for_release(family, release) else {
+            if policy == FirmwareRetryPolicy::MissingOnly {
+                return Err(FirmwareProbeError::NoImage);
+            }
+            continue;
+        };
+        match request(name) {
+            Ok(value) => return Ok((release, value)),
+            Err(error) => {
+                last = FirmwareProbeError::Request(error);
+                match error {
+                    FirmwareRequestError::Loader(errno)
+                        if policy == FirmwareRetryPolicy::AnyLoaderError || errno == -2 => {}
+                    _ => return Err(last),
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 /// The `.fwversion` strings a container of `abi` may carry.
 pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
     match abi {
@@ -593,14 +657,26 @@ impl<'a> GspFirmware<'a> {
         self.shnum
     }
 
-    fn section_name(&self, sh_name: u32) -> Option<&'a [u8]> {
+    fn section_name_matches(&self, sh_name: u32, target: &[u8]) -> bool {
         let start = sh_name as usize;
         if start >= self.shstr_size {
-            return None;
+            return false;
         }
         let tail = &self.bytes[self.shstr_off + start..self.shstr_off + self.shstr_size];
-        let len = tail.iter().position(|&b| b == 0)?;
-        Some(&tail[..len])
+        // An exact name must have a NUL immediately after the target, with no
+        // earlier NUL. Never scan an arbitrarily long unrelated name.
+        if tail.get(target.len()) != Some(&0) {
+            return false;
+        }
+        let mut i = 0;
+        while i < target.len() {
+            let byte = core::hint::black_box(tail[i]);
+            if byte == 0 || byte != target[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Looks up a section by exact ASCII name (e.g. `".fwimage"`, `".fwsignature_tu10x"`).
@@ -613,12 +689,10 @@ impl<'a> GspFirmware<'a> {
                 continue;
             }
             let sh_name = idx::u32(self.bytes, hdr);
-            if let Some(sec_name) = self.section_name(sh_name) {
-                if bytes_eq(sec_name, target) {
-                    let off = idx::u64(self.bytes, hdr + 24) as usize;
-                    let sz = idx::u64(self.bytes, hdr + 32) as usize;
-                    return Some(&self.bytes[off..off + sz]);
-                }
+            if self.section_name_matches(sh_name, target) {
+                let off = idx::u64(self.bytes, hdr + 24) as usize;
+                let sz = idx::u64(self.bytes, hdr + 32) as usize;
+                return Some(&self.bytes[off..off + sz]);
             }
         }
         None
@@ -735,6 +809,38 @@ mod tests {
         push_shdr(&mut buf, 21, 1, off_sig, sig.len());
         push_shdr(&mut buf, 40, 3, off_str, shstrtab.len());
         buf
+    }
+
+    #[test]
+    fn section_names_match_only_exact_terminated_bytes() {
+        let raw = build_fake_gsp_elf();
+        let fw = GspFirmware::parse(&raw).unwrap();
+        assert_eq!(fw.section(".fwimage"), Some(&b"GSP_IMAGE_PAYLOAD"[..]));
+        for name in [
+            ".fw",
+            ".fwimage\0",
+            ".fwimage\0.fwversion",
+            ".fwimagex",
+            "\0",
+        ] {
+            assert_eq!(fw.section(name), None);
+        }
+        assert!(fw.section_name_matches(0, b""));
+        assert!(!fw.section_name_matches(u32::MAX, b""));
+        assert!(!fw.section_name_matches(fw.shstr_size as u32, b""));
+        // The last name cannot match if the terminating byte lies beyond the
+        // string table, even when the ELF contains a zero just after it.
+        let mut bad = raw.clone();
+        bad[fw.shstr_off + fw.shstr_size - 1] = b'x';
+        let bad = GspFirmware::parse(&bad).unwrap();
+        assert_eq!(bad.section(".shstrtab"), None);
+        assert_eq!(bad.fwimage(), fw.fwimage());
+        let mut names = raw.clone();
+        let off = fw.shstr_off;
+        names[off + 2] = 0;
+        let names = GspFirmware::parse(&names).unwrap();
+        assert!(!names.section_name_matches(1, b".\0wimage"));
+        assert!(names.section_name_matches(1, b"."));
     }
 
     #[test]
@@ -930,5 +1036,133 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn shared_firmware_probe_matches_existing_retry_policies() {
+        use FirmwareProbeError as P;
+        use FirmwareRequestError as E;
+        use FirmwareRetryPolicy as R;
+        use GspFirmwareChipFamily as F;
+        use GspFwRelease as V;
+        let outcomes = [
+            Ok(7u32),
+            Err(E::Loader(-2)),
+            Err(E::Loader(-5)),
+            Err(E::Loader(-12)),
+            Err(E::NoData),
+        ];
+        let releases = [V::V620_70_06, V::V620_73_04, V::V620_85_02];
+        // Independent former-loop reference for each policy, recording exact
+        // path order and final result including errno distinctions.
+        fn reference(
+            family: F,
+            releases: &[V],
+            mode: R,
+            outcomes: &[Result<u32, E>],
+        ) -> (Result<(V, u32), P>, Vec<&'static [u8]>) {
+            let mut names = Vec::new();
+            let mut last = P::NoImage;
+            for &release in releases {
+                let Some(name) = firmware_filename_cstr_for_release(family, release) else {
+                    if mode == R::MissingOnly {
+                        return (Err(P::NoImage), names);
+                    }
+                    continue;
+                };
+                let outcome = outcomes[names.len()];
+                names.push(name);
+                match outcome {
+                    Ok(v) => return (Ok((release, v)), names),
+                    Err(E::NoData) => return (Err(P::Request(E::NoData)), names),
+                    Err(E::Loader(errno)) => {
+                        last = P::Request(E::Loader(errno));
+                        if mode == R::MissingOnly && errno != -2 {
+                            return (Err(last), names);
+                        }
+                    }
+                }
+            }
+            (Err(last), names)
+        }
+        let mut cases = 0;
+        for family in [
+            F::Null,
+            F::Tu10x,
+            F::Tu11x,
+            F::Ga100,
+            F::Ga10x,
+            F::Ad10x,
+            F::Gh100,
+            F::Gb10x,
+            F::Gb20x,
+            F::Gb10y,
+            F::Gb20y,
+        ] {
+            for policy in [R::MissingOnly, R::AnyLoaderError] {
+                for order in [
+                    &releases[..0],
+                    &releases[..1],
+                    &releases[..2],
+                    &releases[..],
+                    &[V::V580_196_07, V::V580_178_04][..],
+                ] {
+                    for a in outcomes {
+                        for b in outcomes {
+                            for c in outcomes {
+                                let sequence = [a, b, c];
+                                let expected = reference(family, order, policy, &sequence);
+                                let mut names = Vec::new();
+                                let actual =
+                                    probe_firmware(family, order.iter().copied(), policy, |name| {
+                                        let answer = sequence[names.len()];
+                                        names.push(name);
+                                        answer
+                                    });
+                                assert_eq!((actual, names), expected);
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 13750);
+    }
+
+    /// Every chip marked GSP-capable in the chip table resolves to a firmware
+    /// family with a boot mode and a base-release path; this ties the generated
+    /// chip list to the path matrix when a new chip is added.
+    #[test]
+    fn every_gsp_capable_chip_has_a_firmware_family_and_path() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        let mut gsp_chips = 0usize;
+        for chip in &hardware::CHIPS {
+            if chip.architecture == 0 || chip.soc != 0 {
+                continue;
+            }
+            let Some(profile) = profile_for(chip.architecture, chip.implementation) else {
+                continue;
+            };
+            if !profile.gsp_supported {
+                continue;
+            }
+            gsp_chips += 1;
+            let boot = BootId::decode(0, ((chip.architecture << 4) | chip.implementation) << 20);
+            let family = GspFirmwareChipFamily::from_boot_id(&boot);
+            assert!(
+                !matches!(family, GspFirmwareChipFamily::Null),
+                "arch {:#x} impl {:#x}",
+                chip.architecture,
+                chip.implementation
+            );
+            assert!(family.boot_mode().is_some(), "{family:?}");
+            assert!(
+                firmware_filename_for_release(family, GspFwRelease::V580_178_04).is_some(),
+                "{family:?}"
+            );
+        }
+        assert!(gsp_chips > 0, "the chip table must contain GSP chips");
     }
 }

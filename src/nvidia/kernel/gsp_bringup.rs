@@ -72,8 +72,11 @@ const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
 /// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
 /// single contiguous allocation while staying far below the per-context DMA slot count.
 const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
-/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
-const GSP_RADIX3_MAX_CHUNKS: usize = 32;
+/// Runs needed to cover 128 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
+/// The GB20x bundle is ~72 MiB (`0x478d7f0` observed on GB203), so 32 runs capped
+/// the allocation at 64 MiB and `boot_gsp_rm` returned `-ENOMEM` before the
+/// bootloader was even requested.
+const GSP_RADIX3_MAX_CHUNKS: usize = 64;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
@@ -138,22 +141,19 @@ struct LoadedGspFirmware {
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
         unsafe {
-            // One candidate per release the session's ABI is defined for: R580 has one,
-            // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
-            // first path that loads wins; -ENOENT on a missing one is expected.
-            let mut last = -95;
-            for release in gsp_image::releases_for_abi(gsp_abi()) {
-                let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
-                else {
-                    continue;
-                };
-                match firmware_pack::request_cstr(pci, name.as_ptr()) {
-                    Ok(Requested { handle, data, size }) => return Ok(Self { handle, data, size }),
-                    Err(RequestError::NoData) => return Err(RequestError::NoData.errno()),
-                    Err(RequestError::Loader(err)) => last = err,
-                }
-            }
-            Err(last)
+            // Preserve the diagnostic loader's retry policy. NoData stops,
+            // while loader errors advance only within the selected ABI.
+            let (_, Requested { handle, data, size }) = gsp_image::probe_firmware(
+                family,
+                gsp_image::releases_for_abi(gsp_abi()).iter().copied(),
+                gsp_image::FirmwareRetryPolicy::AnyLoaderError,
+                |name| firmware_pack::request_cstr(pci, name.as_ptr()),
+            )
+            .map_err(|err| match err {
+                gsp_image::FirmwareProbeError::NoImage => -95,
+                gsp_image::FirmwareProbeError::Request(error) => error.errno(),
+            })?;
+            Ok(Self { handle, data, size })
         }
     }
 
@@ -982,6 +982,93 @@ pub struct GspRpcEngine {
     evicted_cont_seq: Option<u32>,
 }
 
+/// Writes a `GSP_RM_CONTROL` request (`rpcRmApiControl`: RM control header with status 0, then `params`) into
+/// `tx_buf` and returns its length; the reply must fit `rx_len` bytes too.
+fn put_rm_control(
+    tx_buf: &mut [u8],
+    rx_len: usize,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+) -> Result<usize, NvStatus> {
+    let total = RM_CONTROL_HEADER_BYTES
+        .checked_add(params.len())
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if total > rx_len {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    RmControlHeader {
+        client,
+        object,
+        cmd,
+        status: 0,
+        params_size: params.len() as u32,
+    }
+    .encode(params, tx_buf)
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+/// Writes a `GSP_RM_ALLOC` request (`rpcRmApiAlloc`: RM alloc header with status 0, then `params`) into `tx_buf` and
+/// returns its length; the reply must fit `rx_len` bytes too.
+fn put_rm_alloc(
+    tx_buf: &mut [u8],
+    rx_len: usize,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    params: &[u8],
+) -> Result<usize, NvStatus> {
+    let total = RM_ALLOC_HEADER_BYTES
+        .checked_add(params.len())
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if total > rx_len {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    RmAllocHeader {
+        client,
+        parent,
+        object,
+        class,
+        status: 0,
+        params_size: params.len() as u32,
+    }
+    .encode(params, tx_buf)
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+/// Copies the parameters of a `GSP_RM_CONTROL` reply (`rx_buf[..rx_len]`) back into `params`, as far as both reach;
+/// returns how many bytes (0 for a reply too short or not decodable).
+fn copy_back_rm_control(rx_buf: &[u8], rx_len: usize, params: &mut [u8]) -> usize {
+    if rx_len < RM_CONTROL_HEADER_BYTES {
+        return 0;
+    }
+    match RmControlHeader::decode(&rx_buf[..rx_len]) {
+        Ok((_out_hdr, out_params)) => {
+            let n = out_params.len().min(params.len());
+            idx::copy(&mut params[..n], &out_params[..n]);
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
+/// [`copy_back_rm_control`] for a `GSP_RM_ALLOC` reply.
+fn copy_back_rm_alloc(rx_buf: &[u8], rx_len: usize, params: &mut [u8]) -> usize {
+    if rx_len < RM_ALLOC_HEADER_BYTES {
+        return 0;
+    }
+    match RmAllocHeader::decode(&rx_buf[..rx_len]) {
+        Ok((_out_hdr, out_params)) => {
+            let n = out_params.len().min(params.len());
+            idx::copy(&mut params[..n], &out_params[..n]);
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
 impl GspRpcEngine {
     pub const fn new(indices: RingIndices, max_poll_iters: u32) -> Self {
         Self {
@@ -1336,19 +1423,7 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, (NvStatus, bool)> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or((NvStatus::INVALID_ARGUMENT, false))?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err((NvStatus::INVALID_ARGUMENT, false));
-        }
-        idx::zero(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
-        idx::put_u32(tx_buf, 0x00, client);
-        idx::put_u32(tx_buf, 0x04, object);
-        idx::put_u32(tx_buf, 0x08, cmd);
-        idx::put_u32(tx_buf, 0x0c, 0);
-        idx::put_u32(tx_buf, 0x10, params.len() as u32);
-        idx::copy(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
+        let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params).map_err(|st| (st, false))?;
         let (st, rx_len) = self.rpc_call_with_abi_staged(
             host,
             cmdq,
@@ -1360,12 +1435,7 @@ impl GspRpcEngine {
             total,
             gsp_abi(),
         )?;
-        if rx_len >= RM_CONTROL_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                let n = out_params.len().min(params.len());
-                idx::copy(&mut params[..n], &out_params[..n]);
-            }
-        }
+        copy_back_rm_control(rx_buf, rx_len, params);
         Ok(st)
     }
 
@@ -1386,19 +1456,7 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<(NvStatus, usize), NvStatus> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        idx::zero(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
-        idx::put_u32(tx_buf, 0x00, client);
-        idx::put_u32(tx_buf, 0x04, object);
-        idx::put_u32(tx_buf, 0x08, cmd);
-        idx::put_u32(tx_buf, 0x0c, 0);
-        idx::put_u32(tx_buf, 0x10, params.len() as u32);
-        idx::copy(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
+        let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params)?;
         let (st, rx_len) = self
             .rpc_call_with_abi_staged(
                 host,
@@ -1412,13 +1470,11 @@ impl GspRpcEngine {
                 gsp_abi(),
             )
             .map_err(|(s, _)| s)?;
-        let mut copied_back = 0usize;
-        if st == NvStatus::OK && rx_len >= RM_CONTROL_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                copied_back = out_params.len().min(params.len());
-                idx::copy(&mut params[..copied_back], &out_params[..copied_back]);
-            }
-        }
+        let copied_back = if st == NvStatus::OK {
+            copy_back_rm_control(rx_buf, rx_len, params)
+        } else {
+            0
+        };
         Ok((st, copied_back))
     }
 
@@ -1462,20 +1518,7 @@ impl GspRpcEngine {
         class: u32,
         params: &mut [u8],
     ) -> Result<(NvStatus, usize), NvStatus> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        idx::zero(&mut tx_buf[..RM_ALLOC_HEADER_BYTES]);
-        idx::put_u32(tx_buf, 0x00, client);
-        idx::put_u32(tx_buf, 0x04, parent);
-        idx::put_u32(tx_buf, 0x08, object);
-        idx::put_u32(tx_buf, 0x0c, class);
-        idx::put_u32(tx_buf, 0x10, 0);
-        idx::put_u32(tx_buf, 0x14, params.len() as u32);
-        idx::copy(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
+        let total = put_rm_alloc(tx_buf, rx_buf.len(), client, parent, object, class, params)?;
         let (st, rx_len) = self.rpc_call(
             host,
             cmdq,
@@ -1486,13 +1529,11 @@ impl GspRpcEngine {
             rx_buf,
             total,
         )?;
-        let mut copied_back = 0usize;
-        if st == NvStatus::OK && rx_len >= RM_ALLOC_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&rx_buf[..rx_len]) {
-                copied_back = out_params.len().min(params.len());
-                idx::copy(&mut params[..copied_back], &out_params[..copied_back]);
-            }
-        }
+        let copied_back = if st == NvStatus::OK {
+            copy_back_rm_alloc(rx_buf, rx_len, params)
+        } else {
+            0
+        };
         Ok((st, copied_back))
     }
 
@@ -1513,20 +1554,7 @@ impl GspRpcEngine {
         class: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        idx::zero(&mut tx_buf[..RM_ALLOC_HEADER_BYTES]);
-        idx::put_u32(tx_buf, 0x00, client);
-        idx::put_u32(tx_buf, 0x04, parent);
-        idx::put_u32(tx_buf, 0x08, object);
-        idx::put_u32(tx_buf, 0x0c, class);
-        idx::put_u32(tx_buf, 0x10, 0);
-        idx::put_u32(tx_buf, 0x14, params.len() as u32);
-        idx::copy(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
+        let total = put_rm_alloc(tx_buf, rx_buf.len(), client, parent, object, class, params)?;
         let (st, rx_len) = self.rpc_call(
             host,
             cmdq,
@@ -1537,11 +1565,7 @@ impl GspRpcEngine {
             rx_buf,
             total,
         )?;
-        if rx_len >= RM_ALLOC_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&rx_buf[..rx_len]) {
-                idx::copy(params, out_params);
-            }
-        }
+        copy_back_rm_alloc(rx_buf, rx_len, params);
         Ok(st)
     }
 
@@ -2807,6 +2831,7 @@ fn is_legacy_gsp_gr_class(class: u32) -> bool {
         class,
         0x902d
             | 0xa140
+            | 0xcd40
             | 0xc3c0
             | 0xc4c0
             | 0xc5c0
@@ -3620,10 +3645,12 @@ pub fn forward_escape(
             let client = idx::u32(top, 0);
             let object = idx::u32(top, 4);
             let cmd = idx::u32(top, 8);
+            // SET_INTERLEAVE_LEVEL: stock CPU-RM as a GSP client answers NOT_SUPPORTED for any failure of the RPC to
+            // GSP-RM, the level check included (it runs in GSP-RM after the RPC); see `gsp_route::pre`.
             let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
                 let req_level = idx::u32(params, 0);
                 if req_level > 2 {
-                    NvStatus::INVALID_ARGUMENT
+                    NvStatus::NOT_SUPPORTED
                 } else {
                     #[cfg(not(nv_rs_edu_guest))]
                     let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
@@ -3671,7 +3698,10 @@ pub fn forward_escape(
                                 },
                                 _ => {}
                             }
-                            rpc_res.unwrap_or_else(|(e, _)| e)
+                            match rpc_res {
+                                Ok(NvStatus::OK) => NvStatus::OK,
+                                _ => NvStatus::NOT_SUPPORTED,
+                            }
                         };
                         #[cfg(nv_rs_edu_guest)]
                         let st = session

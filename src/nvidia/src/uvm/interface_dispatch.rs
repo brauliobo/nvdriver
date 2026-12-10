@@ -1019,13 +1019,9 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceP2pObjectDestroy` (`nv_uvm_interface.c:1312-1321`).
     pub fn p2p_object_destroy(&mut self, session: u64, p2p_handle: u32) -> NvStatus {
-        for slot in self.p2p_objects.iter_mut() {
-            if slot.is_some_and(|p| p.session_handle == session && p.handle == p2p_handle) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.p2p_objects, |p| {
+            p.session_handle == session && p.handle == p2p_handle
+        })
     }
 
     /// `nvUvmInterfaceTsgAllocate` (`nv_uvm_interface.c:554-575`).
@@ -1059,16 +1055,9 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceTsgDestroy` (`nv_uvm_interface.c:577-583`).
     pub fn tsg_destroy(&mut self, tsg: u64) -> NvStatus {
-        let mut found = false;
-        for slot in self.tsgs.iter_mut() {
-            if slot.is_some_and(|t| t.handle == tsg) {
-                *slot = None;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return NV_ERR_INVALID_OBJECT_HANDLE;
+        let st = free_first(&mut self.tsgs, |t| t.handle == tsg);
+        if st != NvStatus::OK {
+            return st;
         }
         for ch in self.channels.iter_mut() {
             if ch.is_some_and(|c| c.tsg_handle == tsg && c.hw_inst_phys == 0) {
@@ -1112,13 +1101,7 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceChannelDestroy` (`nv_uvm_interface.c:611-617`).
     pub fn channel_destroy(&mut self, channel: u64) -> NvStatus {
-        for slot in self.channels.iter_mut() {
-            if slot.is_some_and(|c| c.handle == channel) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.channels, |c| c.handle == channel)
     }
 
     /// `nvUvmInterfacePagingChannelAllocate` (`nv_uvm_interface.c:1480-1513`).
@@ -1144,13 +1127,7 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfacePagingChannelDestroy` (`nv_uvm_interface.c:1515-1527`).
     pub fn paging_channel_destroy(&mut self, channel: u64) -> NvStatus {
-        for slot in self.paging_channels.iter_mut() {
-            if slot.is_some_and(|c| c.handle == channel) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.paging_channels, |c| c.handle == channel)
     }
 
     /// `nvUvmInterfaceTogglePrefetchFaults` (`nv_uvm_interface.c:1005-1018`).
@@ -1333,13 +1310,9 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceMemoryFree` (`nv_uvm_interface.c:497-506`).
     pub fn memory_free(&mut self, va_space: u64, gpu_va: u64) -> NvStatus {
-        for slot in self.allocs.iter_mut() {
-            if slot.is_some_and(|a| a.va_space_handle == va_space && a.gpu_va == gpu_va) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.allocs, |a| {
+            a.va_space_handle == va_space && a.gpu_va == gpu_va
+        })
     }
 
     /// `nvUvmInterfaceInitAccessCntrInfo` (`nv_uvm_interface.c:912-932`).
@@ -1379,13 +1352,9 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceDestroyAccessCntrInfo` (`nv_uvm_interface.c:1020-1033`).
     pub fn destroy_access_cntr_info(&mut self, device: u64, handle: u32) -> NvStatus {
-        for slot in self.access_cntrs.iter_mut() {
-            if slot.is_some_and(|c| c.device_handle == device && c.handle == handle) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.access_cntrs, |c| {
+            c.device_handle == device && c.handle == handle
+        })
     }
 
     /// `nvUvmInterfaceEnableAccessCntr` (`nv_uvm_interface.c:934-954`).
@@ -1588,13 +1557,9 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceFreeDupedHandle` (`nv_uvm_interface.c:779-792`).
     pub fn free_duped_handle(&mut self, device: u64, duped_handle: u32) -> NvStatus {
-        for slot in self.duped_handles.iter_mut() {
-            if slot.is_some_and(|h| h.device_handle == device && h.handle == duped_handle) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.duped_handles, |h| {
+            h.device_handle == device && h.handle == duped_handle
+        })
     }
 
     /// `nvUvmInterfaceMemoryCpuMap` (`nv_uvm_interface.c:524-543`).
@@ -1687,13 +1652,9 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceReleaseChannel` (`nv_uvm_interface.c:1421-1429`).
     pub fn release_channel(&mut self, retained_channel: u64) -> NvStatus {
-        for slot in self.retained_channels.iter_mut() {
-            if slot.is_some_and(|c| c.handle == retained_channel) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.retained_channels, |c| {
+            c.handle == retained_channel
+        })
     }
 
     /// `nvUvmInterfacePagingChannelsMap` (`nv_uvm_interface.c:1529-1550`).
@@ -2043,13 +2004,7 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceDestroyFaultInfo` (`nv_uvm_interface.c:956-968`).
     pub fn destroy_fault_info(&mut self, device: u64) -> NvStatus {
-        for slot in self.fault_infos.iter_mut() {
-            if slot.is_some_and(|f| f.device_handle == device) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.fault_infos, |f| f.device_handle == device)
     }
 
     /// `nvUvmInterfaceGetExternalAllocPtes` (`nv_uvm_interface.c:1323-1347`).
@@ -2207,13 +2162,7 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceDeinitCslContext` (`nv_uvm_interface.c:1614-1620`).
     pub fn deinit_csl_context(&mut self, csl_ctx: u64) -> NvStatus {
-        for slot in self.csl_contexts.iter_mut() {
-            if slot.is_some_and(|c| c.handle == csl_ctx) {
-                *slot = None;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        free_first(&mut self.csl_contexts, |c| c.handle == csl_ctx)
     }
 
     /// `nvUvmInterfaceCslRotateKey` (`nv_uvm_interface.c:1622-1638`).
@@ -2626,6 +2575,18 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
         | ArchFamily::Blackwell2
         | ArchFamily::Rubin => (0x00bb_0080, 0x00bb_0084),
     }
+}
+
+/// Clears the first slot of `slots` whose object `matches`: `OK`, or `NV_ERR_INVALID_OBJECT_HANDLE` when none does.
+/// The shared body of the interface's destroy and free calls, which drop one tracked object by its handle.
+fn free_first<T: Copy>(slots: &mut [Option<T>], matches: impl Fn(T) -> bool) -> NvStatus {
+    for slot in slots.iter_mut() {
+        if slot.is_some_and(&matches) {
+            *slot = None;
+            return NvStatus::OK;
+        }
+    }
+    NV_ERR_INVALID_OBJECT_HANDLE
 }
 
 #[cfg(test)]

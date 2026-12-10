@@ -88,7 +88,7 @@ impl Stage {
 
 /// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
 /// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
-/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::arch_classes`
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`
 /// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
 /// Volta doorbell / `0xc369` fault buffer on Maxwell).
 ///
@@ -97,19 +97,19 @@ impl Stage {
 /// `ENGINE_KERNEL_DISPLAY`, so headless and mining cards (`display_present == false`) continue to
 /// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
-    use crate::gpu::chip_arch::{arch_classes, ArchFamily};
+    use crate::gpu::chip_arch::{primary_classes, ArchFamily};
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
     let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
         return Some(class);
     };
-    let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
+    let classes = primary_classes(family, arch[1]);
     match class {
-        0xc36f => Some(gpfifo as u32),
-        0xc3c0 => Some(compute as u32),
-        0xc397 => Some(three_d as u32),
-        0xc3b5 => Some(copy as u32),
+        0xc36f => Some(classes.channel as u32),
+        0xc3c0 => Some(classes.compute as u32),
+        0xc397 => Some(classes.graphics as u32),
+        0xc3b5 => Some(classes.copy as u32),
         0xc361 => match family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
             _ => Some(class),
@@ -122,6 +122,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
         // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
         0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
+        // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
+        0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
+        0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
         other => Some(other),
     }
 }
@@ -133,8 +136,13 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     } else {
         &DESCRIPTORS
     };
+    // GM107 has a single NVENC; the GV100 list has three.
+    let gm107 = matches!(arch, [0x110, 7, _]);
     descriptors.iter().copied().filter(move |(class, engine)| {
-        *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
+        *class != u32::MAX
+            && *engine != ENGINE_INVALID
+            && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !stage.removed(*engine)
     })
 }
 
@@ -414,6 +422,21 @@ mod tests {
             .collect();
         assert!(gv100_classes.contains(&0xc3b0));
         assert!(gv100_classes.contains(&0xc3b7));
+    }
+
+    #[test]
+    fn gm107_media_classes_match_stock_gtx_850m() {
+        let records: Vec<_> = records_for_arch([0x110, 7, 0xa2], Stage::Swept(ABSENT)).collect();
+        let engines = |class| {
+            records
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(engines(0xa0b0), [0x8f99_e100]);
+        assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
+        assert!(engines(0xc3b0).is_empty());
+        assert!(engines(0xc3b7).is_empty());
     }
 
     #[test]

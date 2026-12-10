@@ -4,6 +4,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -18,13 +19,6 @@ fn get(buf: &[u8], offset: usize) -> u32 {
 }
 
 use crate::le::idx::put_u32 as put;
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
 
 #[inline(never)]
 fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
@@ -110,9 +104,13 @@ fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
 
-/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
-/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable.
-fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+/// Scans the first 4 KiB of the PROM for a usable BIT header
+/// (`ff b8 "BIT" 00`) and returns `(bit_offset, header_bytes, token_bytes, token_count)`.
+///
+/// `verify` selects the callers' contract: the unchecked path stops at the first
+/// signature whose sizes are unusable, while the checksummed path skips it and keeps
+/// scanning until it finds a header whose `hdr_sz` bytes sum to zero.
+fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
     let mut off = 0u32;
     while off + 12 <= 0x1000 {
         if prom_u8(rd32, off) == 0xff
@@ -126,13 +124,31 @@ fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, 
             let tok_sz = u32::from(prom_u8(rd32, off + 9));
             let tok_cnt = u32::from(prom_u8(rd32, off + 10));
             if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
-                return None;
+                if !verify {
+                    return None;
+                }
+            } else if !verify {
+                return Some((off, hdr_sz, tok_sz, tok_cnt));
+            } else if off.saturating_add(hdr_sz) <= PROM_BYTES {
+                let mut sum = 0u8;
+                let mut k = 0u32;
+                while k < hdr_sz {
+                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
+                    k += 1;
+                }
+                if sum == 0 {
+                    return Some((off, hdr_sz, tok_sz, tok_cnt));
+                }
             }
-            return Some((off, hdr_sz, tok_sz, tok_cnt));
         }
         off += 1;
     }
     None
+}
+
+/// Finds the BIT header when its sizes are usable; the first signature is authoritative.
+fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+    prom_bit_scan(rd32, false)
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
@@ -292,42 +308,10 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     None
 }
 
-/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
-/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable and its
-/// 8-bit checksum (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes.
+/// Finds the BIT header when its 8-bit checksum
+/// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
 fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    let mut off = 0u32;
-    while off + 12 <= 0x1000 {
-        if prom_u8(rd32, off) == 0xff
-            && prom_u8(rd32, off + 1) == 0xb8
-            && prom_u8(rd32, off + 2) == b'B'
-            && prom_u8(rd32, off + 3) == b'I'
-            && prom_u8(rd32, off + 4) == b'T'
-            && prom_u8(rd32, off + 5) == 0x00
-        {
-            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
-            let tok_sz = u32::from(prom_u8(rd32, off + 9));
-            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
-            if hdr_sz >= 12
-                && tok_sz >= 6
-                && tok_cnt > 0
-                && tok_cnt <= 64
-                && off.saturating_add(hdr_sz) <= PROM_BYTES
-            {
-                let mut sum = 0u8;
-                let mut k = 0u32;
-                while k < hdr_sz {
-                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
-                    k += 1;
-                }
-                if sum == 0 {
-                    return Some((off, hdr_sz, tok_sz, tok_cnt));
-                }
-            }
-        }
-        off += 1;
-    }
-    None
+    prom_bit_scan(rd32, true)
 }
 
 /// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
@@ -479,6 +463,8 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         3..=9 => (0u32, false, 2u32), // GV100+: clk[0]=GPCCLK, clk[2]=MCLK
         _ => return None,
     };
+    let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
+    let gpc_khz_range = 100_000..=3_500_000;
 
     // 2. Parse P-state Table 5.0 (`0x50`) for P0 (`level == 0x0f`).
     let mut p0_gpc_nom = 0u32;
@@ -562,25 +548,33 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                 } else {
                     0xff
                 };
+                let pascal_vpstate = vver == 0x20 && gpc_div2;
                 let mut read_vp_clk = |idx: u8, clk_idx: u32| -> u32 {
                     let idx_u32 = u32::from(idx);
                     if idx_u32 >= vbcnt || clk_idx >= vccnt {
                         return 0;
                     }
-                    let co = vptr
+                    let entry = vptr
                         .saturating_add(vhsz)
-                        .saturating_add(idx_u32.saturating_mul(vstride))
+                        .saturating_add(idx_u32.saturating_mul(vstride));
+                    let co = entry
                         .saturating_add(vbsz)
                         .saturating_add(clk_idx.saturating_mul(vcsz));
-                    if co.saturating_add(4) > PROM_BYTES {
+                    // The Pascal 2.0 decoder accepts P-state bytes 1 through 15.
+                    if co.saturating_add(4) > PROM_BYTES
+                        || (pascal_vpstate && !(1..=0x0f).contains(&prom_u8(&mut rd32, entry)))
+                    {
                         return 0;
                     }
                     prom_u32(&mut rd32, co) & 0x3fff
                 };
                 let raw_rated = read_vp_clk(rated_idx, gpc_idx);
-                let raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
+                let mut raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
                 let raw_boost = read_vp_clk(boost_idx, gpc_idx);
                 let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
+                if pascal_vpstate && !gpc_khz_range.contains(&raw_turbo.saturating_mul(gpc_scale)) {
+                    raw_turbo = 0;
+                }
 
                 vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
                 vp_boost_gpc = if raw_turbo != 0 {
@@ -631,15 +625,14 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         vp_mclk_mhz
     };
 
-    let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
     let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
     let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
     let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
     let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
 
-    if !(100_000..=3_500_000).contains(&base_gpc_khz)
-        || !(100_000..=3_500_000).contains(&boost_gpc_khz)
-        || !(100_000..=3_500_000).contains(&cuda_max_gpc_khz)
+    if !gpc_khz_range.contains(&base_gpc_khz)
+        || !gpc_khz_range.contains(&boost_gpc_khz)
+        || !gpc_khz_range.contains(&cuda_max_gpc_khz)
         || !(100_000..=10_000_000).contains(&p0_mclk_khz)
     {
         return None;
@@ -815,6 +808,82 @@ pub fn gpu_inforom_object_version(params: &mut [u8]) -> NvStatus {
     params[3] = major;
     params[4] = minor;
     status::OK
+}
+
+/// 0x2080013f `NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO` on a Tesla P100 PCIe 16 GB, from the
+/// InfoROM OBD object of its flash file system (`gpu::gp100_inforom`). The fields of
+/// `NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS` (`ctrl2080gpu.h`) up to `board699PartNumber`
+/// are, in order and size, the fields of `INFOROM_OBD_OBJECT_V1_XX` after its 8-byte header
+/// (`ifrstruct.h`), so they are copied as they are: buildDate 0x00, marketingName 0x04,
+/// serialNumber 0x1c, memory fields 0x2c..0x47, productPartNumber 0x47 ("Board Part
+/// Number"), boardRevision 0x5b, boardType 0x5e, board699PartNumber 0x5f.
+/// board965PartNumber (0x73) is not in a v1 OBD and stays 0. `NOT_SUPPORTED` without an
+/// intact OBD.
+#[inline(never)]
+pub fn gp100_oem_board_info(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let Some(obd) = inforom.and_then(|ir| ir.obd()) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut i = 0usize;
+    while i < 0x73 {
+        params[i] = core::hint::black_box(obd[8 + i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x20800156 `NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION` on a Tesla P100 PCIe 16 GB: the
+/// IMG version string of the flash file system; `NOT_SUPPORTED` without an intact IMG.
+#[inline(never)]
+pub fn gp100_inforom_image_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let mut version = [0u8; 16];
+    if !inforom.is_some_and(|ir| ir.image_version_into(&mut version)) {
+        return status::NOT_SUPPORTED;
+    }
+    let mut i = 0usize;
+    while i < 16 {
+        params[i] = core::hint::black_box(version[i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB: the
+/// version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
+/// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
+/// nvidia-smi shows as N/A.
+#[inline(never)]
+pub fn gp100_inforom_object_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 5 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let tag = [params[0], params[1], params[2]];
+    match inforom.and_then(|ir| ir.object_version(&tag)) {
+        Some((version, subversion)) => {
+            params[3] = version;
+            params[4] = subversion;
+            status::OK
+        }
+        None => status::OBJECT_NOT_FOUND,
+    }
 }
 
 /// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes).
@@ -1504,6 +1573,27 @@ pub struct PwrLimits {
     pub min_mw: u32,
     pub default_mw: u32,
     pub max_mw: u32,
+}
+
+impl PwrLimits {
+    /// A usable envelope: a nonzero minimum and `min <= default <= max`.
+    pub const fn is_ordered(&self) -> bool {
+        self.min_mw != 0 && self.min_mw <= self.default_mw && self.default_mw <= self.max_mw
+    }
+
+    /// The limit that follows `current` into this envelope: the envelope's default when `keep_default` (no
+    /// operator override was set), otherwise `current` clamped to `[min, max]`.
+    pub const fn retarget(&self, current: u32, keep_default: bool) -> u32 {
+        if keep_default {
+            self.default_mw
+        } else if current < self.min_mw {
+            self.min_mw
+        } else if current > self.max_mw {
+            self.max_mw
+        } else {
+            current
+        }
+    }
 }
 
 pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
@@ -2478,6 +2568,83 @@ mod tests {
         }
     }
 
+    /// Writes a BIT header at `off`. With `fix_checksum`, the last byte of `hdr_sz`
+    /// makes the header sum to zero modulo 256.
+    fn bit_header_at(
+        prom: &mut [u8],
+        off: usize,
+        hdr_sz: u8,
+        tok_sz: u8,
+        tok_cnt: u8,
+        fix_checksum: bool,
+    ) {
+        prom[off..off + 12].fill(0);
+        prom[off..off + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[off + 8] = hdr_sz;
+        prom[off + 9] = tok_sz;
+        prom[off + 10] = tok_cnt;
+        if fix_checksum && hdr_sz >= 12 {
+            let mut sum = 0u8;
+            let mut k = 0usize;
+            while k < usize::from(hdr_sz) {
+                sum = sum.wrapping_add(prom[off + k]);
+                k += 1;
+            }
+            let last = off + usize::from(hdr_sz) - 1;
+            prom[last] = prom[last].wrapping_sub(sum);
+        }
+    }
+
+    /// The unchecked scanner treats the first signature as authoritative and stops on
+    /// unusable sizes; the checked scanner skips it and finds the next usable header.
+    #[test]
+    fn prom_bit_header_stops_where_the_checked_scan_continues() {
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 0, 6, 1, false);
+        bit_header_at(&mut prom, 0x200, 12, 6, 1, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), None);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x200, 12, 6, 1)));
+
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 5, 1, false);
+        bit_header_at(&mut prom, 0x300, 12, 8, 2, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), None);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x300, 12, 8, 2)));
+    }
+
+    /// A sizes-valid header with a bad checksum is returned by the unchecked scanner
+    /// but skipped by the checked one.
+    #[test]
+    fn prom_bit_header_checked_skips_a_bad_checksum_only() {
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, false);
+        bit_header_at(&mut prom, 0x240, 12, 6, 2, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), Some((0x100, 12, 6, 1)));
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x240, 12, 6, 2)));
+
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, false);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), None);
+    }
+
+    /// Both scanners accept a checksummed header at a live-VBIOS-like offset.
+    #[test]
+    fn prom_bit_header_accepts_a_checksummed_header() {
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x1b0, 16, 8, 64, true);
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header(&mut rd), Some((0x1b0, 16, 8, 64)));
+        let mut rd = prom_reader(&prom);
+        assert_eq!(prom_bit_header_checked(&mut rd), Some((0x1b0, 16, 8, 64)));
+    }
+
     /// `_nv037435rm`: `'i'` v2 with more than 0x43 data bytes sets the gate from byte 0x43;
     /// anything else leaves it unset.
     #[test]
@@ -2975,6 +3142,27 @@ mod tests {
                 p0_mclk_khz: 3_615_000,
             })
         );
+
+        // A disabled or invalid row can still contain a plausible TURBO_BOOST clock.
+        let vp = 0x1c00;
+        let stride = 41;
+        let entries = vp + usize::from(p40v[vp + 1]);
+        let invalid_row = entries + 4 * stride;
+        p40v[invalid_row + 1..invalid_row + 5].copy_from_slice(&3200u32.to_le_bytes());
+        p40v[vp + 7] = 4;
+        for invalid_pstate in [0x00, 0x10, 0xff] {
+            p40v[invalid_row] = invalid_pstate;
+            assert_eq!(read_rom(&p40v).unwrap().boost_gpc_khz, 1_303_500);
+        }
+
+        // When CUDA_MAX is missing, neither graphics rating should use a malformed turbo clock.
+        let turbo_gpc = entries + 3 * stride + 1;
+        p40v[turbo_gpc..turbo_gpc + 4].copy_from_slice(&9000u32.to_le_bytes());
+        p40v[vp + 7] = 3;
+        p40v[vp + 11] = 0xff;
+        let clocks = read_rom(&p40v).unwrap();
+        assert_eq!(clocks.boost_gpc_khz, 1_303_500);
+        assert_eq!(clocks.cuda_max_gpc_khz, 1_303_500);
 
         // 8. GTX 1080 Ti, using HAL 1 for this fixture. Stock reports 1_607_000 kHz.
         // The source of the extra 50 MHz in the GPC2 domain is unknown.

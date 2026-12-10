@@ -189,6 +189,27 @@ pub mod idx {
         }
     }
 
+    /// Copy `len` bytes from `buf[src..src + len]` to `buf[dst..dst + len]`, handling overlap
+    /// byte-by-byte through `black_box` so the kernel object never calls `memmove`/`memcpy`.
+    #[inline]
+    pub fn copy_within(buf: &mut [u8], src: usize, len: usize, dst: usize) {
+        assert!(src.checked_add(len).is_some_and(|end| end <= buf.len()));
+        assert!(dst.checked_add(len).is_some_and(|end| end <= buf.len()));
+        if dst > src {
+            let mut i = len;
+            while i > 0 {
+                i -= 1;
+                buf[dst + i] = core::hint::black_box(buf[src + i]);
+            }
+        } else if dst < src {
+            let mut i = 0usize;
+            while i < len {
+                buf[dst + i] = core::hint::black_box(buf[src + i]);
+                i += 1;
+            }
+        }
+    }
+
     /// Zero every byte of `dst`.
     #[inline]
     pub fn zero(dst: &mut [u8]) {
@@ -197,5 +218,26 @@ pub mod idx {
             dst[i] = core::hint::black_box(0);
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::idx;
+
+    #[test]
+    fn copy_within_handles_overlap_forward_backward_and_noop() {
+        let mut buf = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        idx::copy_within(&mut buf, 1, 4, 3);
+        assert_eq!(buf, [0, 1, 2, 1, 2, 3, 4, 7]);
+
+        idx::copy_within(&mut buf, 3, 4, 1);
+        assert_eq!(buf, [0, 1, 2, 3, 4, 3, 4, 7]);
+
+        idx::copy_within(&mut buf, 2, 3, 2);
+        assert_eq!(buf, [0, 1, 2, 3, 4, 3, 4, 7]);
+
+        idx::copy_within(&mut buf, 8, 0, 8);
+        assert_eq!(buf, [0, 1, 2, 3, 4, 3, 4, 7]);
     }
 }

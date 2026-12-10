@@ -20,6 +20,15 @@ pub const LEN_THERMAL_EVENT_TEMP: usize = 24;
 pub const THERMAL_EVENT_SLOWDOWN: u8 = 0x0d;
 pub const THERMAL_EVENT_SHUTDOWN: u8 = 0x16;
 
+/// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO` (1784 B). Ada GSP-RM answers `0x2080_8546`
+/// with `NV_ERR_NOT_SUPPORTED`; libnvidia-ml then derives the limits from this policy pair.
+pub const CMD_THERMAL_POLICY_GET_INFO: u32 = 0x2080_852a;
+pub const LEN_THERMAL_POLICY_GET_INFO: usize = 1784;
+
+/// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_CONTROL` (1440 B).
+pub const CMD_THERMAL_POLICY_GET_CONTROL: u32 = 0x2080_852c;
+pub const LEN_THERMAL_POLICY_GET_CONTROL: usize = 1440;
+
 /// `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO` (11680 B).
 pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const LEN_PMGR_PWR_MONITOR_GET_INFO: usize = 11680;
@@ -232,6 +241,43 @@ pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
     }
 }
 
+/// Extracts `(objMask, gpuMaxIdx)` from a `0x2080_852a` reply (libnvidia-ml `0xb6240`):
+/// `objMask` at `+0x08`, `policyIdxs[3]` (GPU max operating temp policy) at `+0x13`.
+pub fn parse_thermal_policy_info(buf: &[u8]) -> Option<(u32, u8)> {
+    let mask = rd32(buf, 0x08)?;
+    let idx = *buf.get(0x13)?;
+    (mask != 0 && idx < 16 && mask & (1 << idx) != 0).then_some((mask, idx))
+}
+
+/// Encodes a `0x2080_852c` request: `objMask` at `+0x08` (libnvidia-ml `0xb70a4`).
+pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
+    if buf.len() < LEN_THERMAL_POLICY_GET_CONTROL || mask == 0 {
+        return false;
+    }
+    wr32(buf, 0x08, mask);
+    true
+}
+
+/// Decodes `(slowdown_mc, shutdown_mc)` from a `0x2080_852c` reply (`0x2080_852a` supplied
+/// `gpu_max_idx`). The GPU max operating temp is the S24.8 value at `0x24 + 88 * idx`; the
+/// header holds two T.Limit offsets (`+0x18`, `+0x1c`, S24.8 C, `0xff00` = unset) relative to
+/// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
+/// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
+pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
+    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32);
+    if !(30_000..=150_000).contains(&max_mc) {
+        return None;
+    }
+    let abs = |off: usize| -> Option<i64> {
+        let raw = rd32(buf, off)? as i32;
+        (raw != 0xff00).then_some(max_mc - fxp24_8_to_millic_i64(raw))
+    };
+    let (a, b) = (abs(0x18)?, abs(0x1c)?);
+    let (lo, hi) = (a.min(b), a.max(b));
+    ((30_000..=150_000).contains(&lo) && hi <= 150_000 && lo != hi)
+        .then_some((lo as i32, hi as i32))
+}
+
 /// Extracts the power monitor channel mask from a `0x2080_a612` reply.
 /// `NV2080_CTRL_PMGR_PWR_MONITOR_GET_INFO_PARAMS`: `channelMask` is at `+0x08`
 /// (`super.objMask` after the 8-byte header).
@@ -264,24 +310,18 @@ pub fn decode_pwr_monitor_status(buf: &[u8]) -> Option<u64> {
     }
 }
 
-/// Extracts the primary TGP/RTP power policy index from a `0x2080_a618` reply.
-/// `policyIdxs[]` begins at `+0x28` (byte `0x28` = `IDX_TGP`, `0x29` = `IDX_RTP`, ...);
-/// falls back to the lowest set bit of `policyMask` (`+0x04`).
+/// Selects the `0x2080_a61f` request index the way libnvidia-ml 580.178.04 does
+/// (`nvmlDeviceGetPowerManagementLimit`, `0xfee25`): `1` when `policyIdxs[0]` (`+0x28`) is
+/// present, else `8` when `policyIdxs[2]` (`+0x2a`) is present (`0xff` = absent). Both are the
+/// literal request bytes the stock library sends, not table indices.
 pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
     if buf.len() < 0x30 {
         return None;
     }
-    // Check semantic policy indices in policyIdxs[]: IDX_RTP (1), IDX_TGP (0), IDX_MXP (2).
-    // Each entry holds the policy table index (0..31, or 0xff if absent) passed to 0x2080_a61f.
-    for &slot in &[1usize, 0, 2] {
-        let idx = buf[0x28 + slot];
-        if idx < 32 {
-            return Some(idx);
-        }
-    }
-    let mask = rd32(buf, 0x04)?;
-    if mask != 0 {
-        Some(mask.trailing_zeros() as u8)
+    if buf[0x28] != 0xff {
+        Some(0x01)
+    } else if buf[0x2a] != 0xff {
+        Some(0x08)
     } else {
         None
     }
@@ -505,6 +545,8 @@ pub struct HwmonDiscovery {
     pub therm_ch_state: u8,
     pub temp_max_state: u8,
     pub temp_crit_state: u8,
+    /// `0x2080_852a`/`0x2080_852c` fallback for chips whose `0x2080_8546` is unsupported.
+    pub therm_pol_state: u8,
     pub pwr_mon_state: u8,
     pub pwr_pol_info_state: u8,
     pub pwr_pol_limit_state: u8,
@@ -517,6 +559,7 @@ impl HwmonDiscovery {
         self.therm_ch_state == PROBE_PENDING
             || self.temp_max_state == PROBE_PENDING
             || self.temp_crit_state == PROBE_PENDING
+            || self.therm_pol_state == PROBE_PENDING
             || self.pwr_mon_state == PROBE_PENDING
             || self.pwr_pol_info_state == PROBE_PENDING
             || self.pwr_pol_limit_state == PROBE_PENDING
@@ -591,17 +634,64 @@ mod tests {
     }
 
     #[test]
+    fn thermal_policy_limits_ad106m() {
+        let mut info = vec![0u8; LEN_THERMAL_POLICY_GET_INFO];
+        wr32(&mut info, 0x08, 0x3);
+        info[0x13] = 1;
+        assert_eq!(parse_thermal_policy_info(&info), Some((3, 1)));
+        info[0x13] = 5; // not in objMask
+        assert_eq!(parse_thermal_policy_info(&info), None);
+
+        let mut req = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];
+        assert!(encode_thermal_policy_control_req(&mut req, 3));
+        assert_eq!(rd32(&req, 8), Some(3));
+
+        // AD106M: max op 87 C, T.Limit offsets -2 (slowdown) and -12 (shutdown).
+        let mut rsp = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];
+        wr32(&mut rsp, 0x24 + 88, 87 << 8);
+        wr32(&mut rsp, 0x18, (-12i32 * 256) as u32);
+        wr32(&mut rsp, 0x1c, (-2i32 * 256) as u32);
+        assert_eq!(
+            decode_thermal_policy_limits(&rsp, 1),
+            Some((89_000, 99_000))
+        );
+        wr32(&mut rsp, 0x1c, 0xff00); // unset offset
+        assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
+        assert_eq!(decode_thermal_policy_limits(&rsp, 0), None); // max op 0
+    }
+
+    /// `power1_cap` stays read-only: hwmon only sees the a61f arbitrated output,
+    /// so the decoder's plausibility window is the whole contract for the value.
+    #[test]
+    fn pwr_policy_limit_decode_bounds() {
+        let mut cap = [0u8; LEN_PMGR_PWR_POLICY_LIMIT_GET];
+        assert!(!encode_pwr_policy_limit_req(&mut cap, 32));
+        assert!(!encode_pwr_policy_limit_req(&mut cap[..7], 1));
+        for (mw, uw) in [
+            (999, None),
+            (1_000, Some(1_000_000)),
+            (60_000, Some(60_000_000)),
+            (2_000_000, Some(2_000_000_000)),
+            (2_000_001, None),
+        ] {
+            wr32(&mut cap, 0x04, mw);
+            assert_eq!(decode_pwr_policy_limit(&cap), uw, "{mw} mW");
+        }
+        assert_eq!(decode_pwr_policy_limit(&cap[..7]), None);
+    }
+
+    #[test]
     fn power_clocks_util_pstate_and_mirror_reply() {
         let mut mon_info = vec![0u8; 0x20];
         wr32(&mut mon_info, 0x08, 0x83);
         assert_eq!(parse_pwr_monitor_info(&mon_info), Some(0x83));
 
         let mut pol_info = vec![0xffu8; 0x40];
-        pol_info[0x28] = 4; // IDX_TGP -> table index 4
-        pol_info[0x29] = 0xff; // IDX_RTP absent
-        assert_eq!(parse_pwr_policy_info(&pol_info), Some(4));
-        pol_info[0x29] = 7; // IDX_RTP -> table index 7 preferred over TGP
-        assert_eq!(parse_pwr_policy_info(&pol_info), Some(7));
+        assert_eq!(parse_pwr_policy_info(&pol_info), None);
+        pol_info[0x2a] = 4; // policyIdxs[2] present -> stock sends literal 8
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(8));
+        pol_info[0x28] = 7; // policyIdxs[0] present -> stock sends literal 1
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(1));
 
         let mut pwr = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS];
         assert!(encode_pwr_monitor_status_req(&mut pwr, 0x83));
@@ -781,6 +871,7 @@ mod tests {
         d.therm_ch_state = PROBE_READY;
         d.temp_max_state = PROBE_UNSUPPORTED;
         d.temp_crit_state = PROBE_UNSUPPORTED;
+        d.therm_pol_state = PROBE_UNSUPPORTED;
         d.finish_probe(true);
         assert_eq!((d.backoff, d.skip_remaining), (1, 0));
         assert!(d.has_pending());

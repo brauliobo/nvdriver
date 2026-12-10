@@ -1221,6 +1221,18 @@ pub struct Queues {
     pub count: u32,
 }
 
+/// Distance between already normalized producer and consumer cursors.
+/// Queue capacity is nonzero and both cursors are in 0..count.
+#[inline]
+pub fn queue_used_normalized(write: u32, read: u32, count: u32) -> u32 {
+    debug_assert!(write < count && read < count);
+    if write >= read {
+        write - read
+    } else {
+        count - (read - write)
+    }
+}
+
 pub const MSGQ_TX_HEADER_BYTES: u64 = 0x20;
 
 impl Queues {
@@ -1588,6 +1600,105 @@ pub fn rpc_large<T: LargeRpcIo>(
         }
     }
     Ok((result, got))
+}
+
+/// `NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2` (ctrl2080ce.h): pceLceMap[32], grceConfig[4] at 0x80,
+/// exposeCeMask 0x90, bUpdateNvlinkPceLce 0x94, shimInstance 0x98.
+pub const CE_UPDATE_PCE_LCE_V2: u32 = 0x2080_2a0d;
+pub const CE_PCE_LCE_V2_BYTES: usize = 0x9c;
+/// `NV2080_CTRL_CMD_CE_GET_HUB_PCE_MASK_V2` (ctrl2080ce.h): connectingHubPceMasks[32], fbhubPceMask 0x80,
+/// shimInstance 0x84.
+pub const CE_GET_HUB_PCE_MASK_V2: u32 = 0x2080_2a0e;
+pub const CE_HUB_PCE_V2_BYTES: usize = 0x88;
+/// `NV2080_CTRL_CMD_INTERNAL_HSHUB_GET_NUM_UNITS` (ctrl2080internal.h): numHshubs.
+pub const HSHUB_GET_NUM_UNITS: u32 = 0x2080_0a8b;
+
+/// The PCE-LCE map NVIDIA's kernel side sends a single PCIe GA100 with no NVLink peer at load (OGKM 580.178.04
+/// `kceTopLevelPceLceMappingsUpdate_IMPL`, kernel_ce.c:708; `kceGetMappings_GA100` and the functions it calls,
+/// kernel_ce_ga100.c): FBHUB PCEs to the sysmem LCEs 2 and 3 in turn; the default async LCE 4 on the two lowest
+/// hub-0 PCEs; each GRCE shares the LCE of the next FBHUB PCE if that LCE is exposed, else gets that PCE as LCE 0/1;
+/// at PCIe Gen4 a shared LCE 3 moves to the lowest free HSHUB PCE. `hub` is the GET_HUB_PCE_MASK_V2 reply, `out` the
+/// UPDATE_PCE_LCE_MAPPINGS_V2 params. Returns exposeCeMask. Hub masks hold disjoint PCEs, so one taken mask serves
+/// all hubs.
+pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]) -> Result<u32> {
+    const NONE: u32 = 0xf;
+    const PCES: usize = 18; // NV_CE_PCE2LCE_CONFIG__SIZE_1 (ga100 dev_ce.h)
+    const PCE_MASK: u32 = (1 << PCES) - 1; // a reply bit at or above PCES names no PCE
+    if hub.len() < CE_HUB_PCE_V2_BYTES || out.len() < CE_PCE_LCE_V2_BYTES {
+        return Err(Error::Truncated);
+    }
+    // CE_GET_LOWEST_AVAILABLE_IDX: no bit -> 0xffffffff; a bit of an index >= 32 wraps as on x86
+    let low = |x: u32| {
+        if x == 0 || x == u32::MAX {
+            u32::MAX
+        } else {
+            x.trailing_zeros()
+        }
+    };
+    let bit = |i: u32| 1u32.wrapping_shl(i);
+    let fb = rd32(hub, 0x80)? & PCE_MASK;
+    let mut map = [NONE; 32];
+    let mut taken = 0u32;
+    // A. sysmem over PCIe: the FBHUB PCEs to LCE 2, 3 (NV_CE_SYS_ALLOWED_LCE_MASK)
+    let mut expose = 0x0cu32;
+    let (mut lces, mut f) = (0x0cu32, fb);
+    // When no LCE remains, the remaining PCEs keep NONE in the 4-bit PCE2LCE field.
+    while f != 0 && lces != 0 {
+        map[low(f) as usize] = low(lces);
+        f &= f - 1;
+        lces &= lces.wrapping_sub(1);
+    }
+    // B. no peer: the first even async LCE (4) on NV_CE_NUM_DEFAULT_PCES = 2 PCEs of hub 0
+    let h0 = rd32(hub, 0)? & PCE_MASK;
+    for _ in 0..2 {
+        let p = low(h0 & !taken);
+        taken |= bit(p);
+        map[(p & 31) as usize] = 4;
+    }
+    expose |= 1 << 4;
+    // C. the GRCEs (NV_CE_GRCE_ALLOWED_LCE_MASK) on the FBHUB PCEs again
+    let mut lces = 0x3u32;
+    expose |= lces;
+    let mut f = fb;
+    let mut grce = [0u32; 2];
+    for g in grce.iter_mut() {
+        if f == 0 {
+            break;
+        }
+        let p = low(f) as usize;
+        f &= !bit(p as u32);
+        let l = map[p];
+        if bit(l) & expose != 0 {
+            *g = 1 << 30 | (l & 0xf);
+            if gen4 && bit(l) & 0x8 != 0 {
+                for h in 0..num_hshubs.min(32) as usize {
+                    let free = rd32(hub, 4 * h)? & PCE_MASK & !taken;
+                    if free != 0 {
+                        let q = low(free);
+                        taken |= bit(q);
+                        map[q as usize] = l;
+                        map[p] = NONE;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let l = low(lces);
+            map[p] = l;
+            lces &= !bit(l);
+        }
+    }
+    for (i, &m) in map.iter().enumerate() {
+        wr32(out, 4 * i, if i < PCES { m } else { NONE })?;
+    }
+    wr32(out, 0x80, grce[0])?;
+    wr32(out, 0x84, grce[1])?;
+    wr32(out, 0x88, NONE)?;
+    wr32(out, 0x8c, NONE)?;
+    wr32(out, 0x90, expose)?;
+    wr32(out, 0x94, 1)?;
+    wr32(out, 0x98, 0)?;
+    Ok(expose)
 }
 
 /// Builds one command-queue element for `abi`, zeroing the bytes it uses.
@@ -2172,6 +2283,10 @@ pub mod static_info {
     pub const FB_LENGTH: usize = 0x548;
     pub const BAR1_PDE: usize = 0x680;
     pub const BAR2_PDE: usize = 0x688;
+    /// `bIsMobile` of `GspStaticConfigInfo` (gsp_static_config.h order after `gpuNameString_Unicode`: `bGpuInternalSku`
+    /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
+    /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
+    pub const IS_MOBILE: usize = 0x674;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -2199,6 +2314,8 @@ pub struct StaticInfo {
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
     pub is_tesla: bool,
+    /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
+    pub is_mobile: bool,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -2262,6 +2379,7 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar1_pde: rd64(b, BAR1_PDE)?,
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
+        is_mobile: rd8(b, IS_MOBILE)? != 0,
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -2367,6 +2485,38 @@ pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ga10x_events_take_msix_then_msi_then_intx() {
+        // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
+        // non-stall events never arm. Stock takes every MSI-X line up to NV_RM_MAX_MSIX_LINES (8), then MSI,
+        // then INTx (OGKM nv.c nv_start_device, nv-msi.c nv_init_msix [A]).
+        let glue = include_str!("../../kernel/ga10x_events.rs");
+        for pci in ["g.pci", "pci"] {
+            assert!(glue.contains(&std::format!(
+                "nv_rs_irq_prepare({pci}, MSIX | MSI | INTX, 8, &GA10X_OPS"
+            )));
+        }
+        let (_, top) = glue
+            .split_once("unsafe extern \"C\" fn ga10x_top(")
+            .unwrap();
+        let (top, _) = top.split_once("\n}").unwrap();
+        for spin in ["AtomicBool", "compare_exchange", "spin_loop"] {
+            assert!(!top.contains(spin));
+        }
+
+        // Serialize vectors in the IRQ adapter so forced IRQ threads get priority inheritance on RT.
+        let adapter = include_str!("../../../../kernel-open/nvidia/irq_adapter.c");
+        let (_, top) = adapter
+            .split_once("static irqreturn_t nv_rs_irq_top(")
+            .unwrap();
+        let (top, _) = top.split_once("\n}").unwrap();
+        let (before, after) = top
+            .split_once("owner->ops.top(owner->context, v->index)")
+            .unwrap();
+        assert!(before.contains("spin_lock_irqsave(&owner->top_lock, flags);"));
+        assert!(after.contains("spin_unlock_irqrestore(&owner->top_lock, flags);"));
+    }
+
     extern crate std;
     use super::*;
     use std::vec;
@@ -2864,6 +3014,26 @@ mod tests {
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+    }
+
+    #[test]
+    fn normalized_queue_distance_matches_modulo_across_wrap() {
+        for count in 1..=128u32 {
+            for write in 0..count {
+                for read in 0..count {
+                    assert_eq!(
+                        queue_used_normalized(write, read, count),
+                        (write + count - read) % count
+                    );
+                }
+            }
+        }
+        // Also exercise arithmetic at the u32 boundary without overflow.
+        assert_eq!(queue_used_normalized(0, u32::MAX - 1, u32::MAX), 1);
+        assert_eq!(
+            queue_used_normalized(u32::MAX - 1, 0, u32::MAX),
+            u32::MAX - 1
+        );
     }
 
     #[test]
@@ -4319,5 +4489,160 @@ mod tests {
         assert!(jt_sbios_caps_enabled((0x200 << 20) | 1));
         assert!(!jt_sbios_caps_enabled(0x103 << 20));
         assert!(!jt_sbios_caps_enabled((0x100 << 20) | 1));
+    }
+
+    #[test]
+    fn ga100_copy_engines_get_the_stock_pce_lce_map() {
+        // GET_HUB_PCE_MASK_V2 reply: connectingHubPceMasks[32], fbhubPceMask at 0x80
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0xff00).unwrap();
+        wr32(&mut hub, 0x80, 0x3_0000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+        let r32 = |o: &[u8], off: usize| rd32(o, off).unwrap();
+        // PCIe link at Gen4: sysmem LCE 2 and 3 on the FBHUB PCEs, the default async LCE 4 on two hub-0 PCEs, both
+        // GRCEs share (LCE 2, LCE 3), and LCE 3 moves to the lowest free HSHUB PCE (kernel_ce_ga100.c)
+        assert_eq!(ga100_pce_lce_map(&hub, 2, true, &mut out), Ok(0x1f));
+        let map: [u32; 18] = core::array::from_fn(|i| r32(&out, 4 * i));
+        assert_eq!(
+            map,
+            [4, 4, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 15]
+        );
+        for i in 18..32 {
+            assert_eq!(r32(&out, 4 * i), 0xf);
+        }
+        assert_eq!(r32(&out, 0x80), 0x4000_0002);
+        assert_eq!(r32(&out, 0x84), 0x4000_0003);
+        assert_eq!(r32(&out, 0x88), 0xf);
+        assert_eq!(r32(&out, 0x8c), 0xf);
+        assert_eq!(r32(&out, 0x90), 0x1f); // exposeCeMask
+        assert_eq!(r32(&out, 0x94), 1); // bUpdateNvlinkPceLce
+        assert_eq!(r32(&out, 0x98), 0); // shimInstance
+
+        // below Gen4 LCE 3 keeps its FBHUB PCE
+        assert_eq!(ga100_pce_lce_map(&hub, 2, false, &mut out), Ok(0x1f));
+        assert_eq!((r32(&out, 4 * 2), r32(&out, 4 * 17)), (0xf, 3));
+        // no HSHUB PCE free for the move: LCE 3 stays on its FBHUB PCE
+        let mut tight = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut tight, 0, 0x3).unwrap();
+        wr32(&mut tight, 0x80, 0x3_0000).unwrap();
+        assert_eq!(ga100_pce_lce_map(&tight, 1, true, &mut out), Ok(0x1f));
+        assert_eq!((r32(&out, 0), r32(&out, 4), r32(&out, 4 * 17)), (4, 4, 3));
+        // one FBHUB PCE: GRCE0 shares LCE 2, GRCE1 has no PCE left and is not shared
+        let mut one = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut one, 0, 0xf).unwrap();
+        wr32(&mut one, 0x80, 0x1_0000).unwrap();
+        assert_eq!(ga100_pce_lce_map(&one, 1, true, &mut out), Ok(0x1f));
+        assert_eq!((r32(&out, 0x80), r32(&out, 0x84)), (0x4000_0002, 0));
+        assert_eq!(r32(&out, 4 * 16), 2);
+        assert!(ga100_pce_lce_map(&hub[..0x80], 2, true, &mut out).is_err());
+        assert!(ga100_pce_lce_map(&hub, 2, true, &mut out[..0x98]).is_err());
+        assert_eq!(
+            (
+                CE_UPDATE_PCE_LCE_V2,
+                CE_GET_HUB_PCE_MASK_V2,
+                HSHUB_GET_NUM_UNITS
+            ),
+            (0x2080_2a0d, 0x2080_2a0e, 0x2080_0a8b)
+        );
+        // the kernel sends it at boot on GA100 before the class DB sync, which then decides the exposed engines
+        let glue = include_str!("../../kernel/ga10x.rs");
+        assert!(glue.contains("self.ce_pce_lce_update();"));
+        assert!(glue.contains("self.mem.ce_class_db = ga100"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_update_requires_topology_copyback() {
+        let glue = include_str!("../../kernel/ga10x.rs");
+        let (_, body) = glue
+            .split_once("fn ce_pce_lce_update(&mut self) {")
+            .unwrap();
+        let (body, _) = body.split_once("\n    }").unwrap();
+        assert!(body.contains(
+            r#"let hubs = match self.rm_control_with_copyback(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
+            Ok((0, true)) => u32::from_le_bytes(n),
+            _ => 0,
+        };"#
+        ));
+        assert!(body.contains(
+            r#"let r = match self.rm_control_with_copyback(c, s, fw::CE_GET_HUB_PCE_MASK_V2, hub) {
+            Ok((0, true)) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {
+                Ok(_) => self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd),
+                Err(_) => Err(EINVAL),
+            },
+            Ok((0, false)) => Err(EINVAL),"#
+        ));
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_takes_all_ones_reply_masks() {
+        let check = |hub: &[u8], num_hshubs, gen4| {
+            let mut out = [0xff; CE_PCE_LCE_V2_BYTES];
+            if ga100_pce_lce_map(hub, num_hshubs, gen4, &mut out).is_ok() {
+                for i in 0..32 {
+                    let lce = rd32(&out, 4 * i).unwrap();
+                    assert!(lce <= 0xf);
+                    if i >= 18 {
+                        assert_eq!(lce, 0xf);
+                    }
+                }
+            }
+        };
+
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0x80, u32::MAX).unwrap();
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0xff00).unwrap();
+        check(&hub, 2, true);
+
+        for i in 0..32 {
+            wr32(&mut hub, 4 * i, u32::MAX).unwrap();
+        }
+        check(&hub, 32, true);
+        check(&hub, 32, false);
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_gives_none_to_fbhub_pces_with_no_lce() {
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0x7f00).unwrap();
+        wr32(&mut hub, 0x80, 0x3_8000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+        assert_eq!(ga100_pce_lce_map(&hub, 2, false, &mut out), Ok(0x1f));
+        assert_eq!(rd32(&out, 4 * 15).unwrap(), 2);
+        assert_eq!(rd32(&out, 4 * 16).unwrap(), 3);
+        assert_eq!(rd32(&out, 4 * 17).unwrap(), 0xf);
+        assert_eq!(rd32(&out, 0).unwrap(), 4);
+        assert_eq!(rd32(&out, 4).unwrap(), 4);
+        assert_eq!(rd32(&out, 0x80).unwrap(), 0x4000_0002);
+        assert_eq!(rd32(&out, 0x84).unwrap(), 0x4000_0003);
+    }
+
+    #[test]
+    fn ga100_ce_map_doc_has_no_unsourced_channel_count() {
+        // The boot map's effect on CUDA channels has no source, so the doc states only what the map changes.
+        let glue = include_str!("../../kernel/ga10x.rs");
+        assert!(!glue.contains("more channels per process"));
+        assert!(!glue.contains("16 more channels"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_moves_lce3_only_to_a_real_hshub_pce() {
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x3).unwrap();
+        wr32(&mut hub, 4, 0xfffc_0000).unwrap();
+        wr32(&mut hub, 0x80, 0x3_0000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+
+        // LCE 4 uses both hub 0 PCEs. Hub 1 has no physical PCE, so LCE 3 stays on FBHUB.
+        assert_eq!(ga100_pce_lce_map(&hub, 2, true, &mut out), Ok(0x1f));
+        assert_eq!(rd32(&out, 4 * 16).unwrap(), 2);
+        assert_eq!(rd32(&out, 4 * 17).unwrap(), 3);
+        assert_eq!(rd32(&out, 0).unwrap(), 4);
+        assert_eq!(rd32(&out, 4).unwrap(), 4);
+        for i in 18..32 {
+            assert_eq!(rd32(&out, 4 * i).unwrap(), 0xf);
+        }
     }
 }

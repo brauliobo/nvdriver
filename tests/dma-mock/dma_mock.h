@@ -14,6 +14,11 @@
 #define U64_MAX UINT64_MAX
 #define S64_MAX INT64_MAX
 typedef struct { atomic_llong value; } atomic64_t;
+typedef struct { atomic_int value; } atomic_t;
+#define ATOMIC_INIT(i) { (i) }
+static inline int atomic_read(const atomic_t *a){return atomic_load(&((atomic_t *)a)->value);}
+static inline int atomic_inc_return(atomic_t *a){return atomic_fetch_add(&a->value,1)+1;}
+static inline void atomic_dec(atomic_t *a){(void)atomic_fetch_sub(&a->value,1);}
 #define ATOMIC64_INIT(v) {ATOMIC_VAR_INIT(v)}
 static inline s64 atomic64_read(atomic64_t *a){return atomic_load(&a->value);}
 static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long long expected=old;atomic_compare_exchange_strong(&a->value,&expected,new_value);return (s64)expected;}

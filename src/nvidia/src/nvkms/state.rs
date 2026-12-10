@@ -1603,23 +1603,14 @@ struct DispAttrOverride {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct VblankSyncEntry {
+struct VblankEntry {
     in_use: bool,
     file_id: u64,
     device_handle: u32,
     rm_device_id: u32,
     head: u32,
     handle: u32,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct VblankSemEntry {
-    in_use: bool,
-    file_id: u64,
-    device_handle: u32,
-    rm_device_id: u32,
-    head: u32,
-    handle: u32,
+    /// Set only for semaphore controls (`accel_vblank_sems`); always false for sync objects.
     accelerated: bool,
 }
 
@@ -1711,9 +1702,9 @@ pub struct DisplayControlState {
     dpy_attrs: [DpyAttrOverride; 64],
     disp_attrs: [DispAttrOverride; 32],
     next_vblank_sync_handle: u32,
-    vblank_syncs: [VblankSyncEntry; MAX_VBLANK_SYNC_OBJS],
+    vblank_syncs: [VblankEntry; MAX_VBLANK_SYNC_OBJS],
     next_vblank_sem_handle: u32,
-    vblank_sems: [VblankSemEntry; MAX_VBLANK_SEM_CTRLS],
+    vblank_sems: [VblankEntry; MAX_VBLANK_SEM_CTRLS],
     fliplock_group: [[u32; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
     mux_state: [u32; MAX_RM_DEVICES as usize],
     cmd64_marks: [[u8; 32]; MAX_RM_DEVICES as usize], // 256-bit bitmap per device
@@ -1743,16 +1734,17 @@ impl DisplayControlState {
                 value: 0,
             }; 32],
             next_vblank_sync_handle: 1,
-            vblank_syncs: [VblankSyncEntry {
+            vblank_syncs: [VblankEntry {
                 in_use: false,
                 file_id: 0,
                 device_handle: 0,
                 rm_device_id: 0,
                 head: 0,
                 handle: 0,
+                accelerated: false,
             }; MAX_VBLANK_SYNC_OBJS],
             next_vblank_sem_handle: 1,
-            vblank_sems: [VblankSemEntry {
+            vblank_sems: [VblankEntry {
                 in_use: false,
                 file_id: 0,
                 device_handle: 0,
@@ -1873,12 +1865,15 @@ impl DisplayControlState {
         Ok(default_val)
     }
 
-    pub fn enable_vblank_sync(
-        &mut self,
+    /// Takes a free vblank-control slot and a nonzero wrapping handle.
+    fn enable_vblank_entry(
+        entries: &mut [VblankEntry],
+        next: &mut u32,
         file_id: u64,
         device_handle: u32,
         rm_device_id: u32,
         head: u32,
+        accelerated: bool,
     ) -> Result<u32, i32> {
         if file_id == 0
             || device_handle == 0
@@ -1887,27 +1882,64 @@ impl DisplayControlState {
         {
             return Err(EINVAL);
         }
-        let mut free_idx = None;
-        for (idx, e) in self.vblank_syncs.iter().enumerate() {
-            if !e.in_use && free_idx.is_none() {
-                free_idx = Some(idx);
-            }
+        let idx = entries.iter().position(|e| !e.in_use).ok_or(ENOSPC)?;
+        let handle = *next;
+        *next = next.wrapping_add(1);
+        if *next == 0 {
+            *next = 1;
         }
-        let idx = free_idx.ok_or(ENOSPC)?;
-        let h = self.next_vblank_sync_handle;
-        self.next_vblank_sync_handle = self.next_vblank_sync_handle.wrapping_add(1);
-        if self.next_vblank_sync_handle == 0 {
-            self.next_vblank_sync_handle = 1;
-        }
-        self.vblank_syncs[idx] = VblankSyncEntry {
+        entries[idx] = VblankEntry {
             in_use: true,
             file_id,
             device_handle,
             rm_device_id,
             head,
-            handle: h,
+            handle,
+            accelerated,
         };
-        Ok(h)
+        Ok(handle)
+    }
+
+    /// Ends the vblank control entry matching all four fields.
+    fn disable_vblank_entry(
+        entries: &mut [VblankEntry],
+        file_id: u64,
+        device_handle: u32,
+        head: u32,
+        handle: u32,
+    ) -> Result<(), i32> {
+        if file_id == 0 || device_handle == 0 || head >= MAX_HEADS_PER_DISP || handle == 0 {
+            return Err(EINVAL);
+        }
+        let Some(entry) = entries.iter_mut().find(|e| {
+            e.in_use
+                && e.file_id == file_id
+                && e.device_handle == device_handle
+                && e.head == head
+                && e.handle == handle
+        }) else {
+            return Err(EINVAL);
+        };
+        entry.in_use = false;
+        Ok(())
+    }
+
+    pub fn enable_vblank_sync(
+        &mut self,
+        file_id: u64,
+        device_handle: u32,
+        rm_device_id: u32,
+        head: u32,
+    ) -> Result<u32, i32> {
+        Self::enable_vblank_entry(
+            &mut self.vblank_syncs,
+            &mut self.next_vblank_sync_handle,
+            file_id,
+            device_handle,
+            rm_device_id,
+            head,
+            false,
+        )
     }
 
     pub fn disable_vblank_sync(
@@ -1917,21 +1949,7 @@ impl DisplayControlState {
         head: u32,
         handle: u32,
     ) -> Result<(), i32> {
-        if file_id == 0 || device_handle == 0 || head >= MAX_HEADS_PER_DISP || handle == 0 {
-            return Err(EINVAL);
-        }
-        for e in &mut self.vblank_syncs {
-            if e.in_use
-                && e.file_id == file_id
-                && e.device_handle == device_handle
-                && e.head == head
-                && e.handle == handle
-            {
-                e.in_use = false;
-                return Ok(());
-            }
-        }
-        Err(EINVAL)
+        Self::disable_vblank_entry(&mut self.vblank_syncs, file_id, device_handle, head, handle)
     }
 
     pub fn active_vblank_syncs_for_head(&self, rm_device_id: u32, head: u32) -> u32 {
@@ -1951,35 +1969,15 @@ impl DisplayControlState {
         rm_device_id: u32,
         head: u32,
     ) -> Result<u32, i32> {
-        if file_id == 0
-            || device_handle == 0
-            || rm_device_id >= MAX_RM_DEVICES
-            || head >= MAX_HEADS_PER_DISP
-        {
-            return Err(EINVAL);
-        }
-        let mut free_idx = None;
-        for (idx, e) in self.vblank_sems.iter().enumerate() {
-            if !e.in_use && free_idx.is_none() {
-                free_idx = Some(idx);
-            }
-        }
-        let idx = free_idx.ok_or(ENOSPC)?;
-        let h = self.next_vblank_sem_handle;
-        self.next_vblank_sem_handle = self.next_vblank_sem_handle.wrapping_add(1);
-        if self.next_vblank_sem_handle == 0 {
-            self.next_vblank_sem_handle = 1;
-        }
-        self.vblank_sems[idx] = VblankSemEntry {
-            in_use: true,
+        Self::enable_vblank_entry(
+            &mut self.vblank_sems,
+            &mut self.next_vblank_sem_handle,
             file_id,
             device_handle,
             rm_device_id,
             head,
-            handle: h,
-            accelerated: false,
-        };
-        Ok(h)
+            false,
+        )
     }
 
     pub fn disable_vblank_sem(
@@ -1989,21 +1987,7 @@ impl DisplayControlState {
         head: u32,
         handle: u32,
     ) -> Result<(), i32> {
-        if file_id == 0 || device_handle == 0 || head >= MAX_HEADS_PER_DISP || handle == 0 {
-            return Err(EINVAL);
-        }
-        for e in &mut self.vblank_sems {
-            if e.in_use
-                && e.file_id == file_id
-                && e.device_handle == device_handle
-                && e.head == head
-                && e.handle == handle
-            {
-                e.in_use = false;
-                return Ok(());
-            }
-        }
-        Err(EINVAL)
+        Self::disable_vblank_entry(&mut self.vblank_sems, file_id, device_handle, head, handle)
     }
 
     pub fn accel_vblank_sems(&mut self, rm_device_id: u32, head_mask: u32) -> Result<u32, i32> {
@@ -2432,5 +2416,44 @@ mod tests {
             ),
             Ok((0, None))
         );
+    }
+    #[test]
+    fn vblank_sync_and_sem_share_the_slot_and_handle_rules() {
+        let mut state = DisplayControlState::new();
+        // Sync: first handle is 1, a second is 2.
+        assert_eq!(state.enable_vblank_sync(1, 2, 0, 3), Ok(1));
+        assert_eq!(state.active_vblank_syncs_for_head(0, 3), 1);
+        assert_eq!(state.enable_vblank_sync(1, 2, 0, 3), Ok(2));
+        assert_eq!(state.active_vblank_syncs_for_head(0, 3), 2);
+        // Wrong file/head/handle is EINVAL and does not free the slot.
+        assert_eq!(state.disable_vblank_sync(9, 2, 3, 1), Err(EINVAL));
+        assert_eq!(state.disable_vblank_sync(1, 2, 4, 1), Err(EINVAL));
+        assert_eq!(state.disable_vblank_sync(1, 2, 3, 99), Err(EINVAL));
+        assert_eq!(state.active_vblank_syncs_for_head(0, 3), 2);
+        assert_eq!(state.disable_vblank_sync(1, 2, 3, 1), Ok(()));
+        assert_eq!(state.active_vblank_syncs_for_head(0, 3), 1);
+
+        // Sem: same rules; a disabled handle is not accepted twice.
+        assert_eq!(state.enable_vblank_sem(4, 5, 1, 6), Ok(1));
+        assert_eq!(state.enable_vblank_sem(4, 5, 1, 6), Ok(2));
+        assert_eq!(state.disable_vblank_sem(4, 5, 6, 2), Ok(()));
+        assert_eq!(state.disable_vblank_sem(4, 5, 6, 2), Err(EINVAL));
+    }
+
+    #[test]
+    fn vblank_handles_wrap_without_zero_and_tables_exhaust() {
+        let mut state = DisplayControlState::new();
+        state.next_vblank_sync_handle = u32::MAX;
+        assert_eq!(state.enable_vblank_sync(1, 2, 0, 0), Ok(u32::MAX));
+        assert_eq!(state.enable_vblank_sync(1, 2, 0, 0), Ok(1));
+        for _ in 2..MAX_VBLANK_SYNC_OBJS {
+            assert!(state.enable_vblank_sync(1, 2, 0, 0).is_ok());
+        }
+        assert_eq!(state.enable_vblank_sync(1, 2, 0, 0), Err(ENOSPC));
+
+        let mut state = DisplayControlState::new();
+        state.next_vblank_sem_handle = u32::MAX;
+        assert_eq!(state.enable_vblank_sem(1, 2, 0, 0), Ok(u32::MAX));
+        assert_eq!(state.enable_vblank_sem(1, 2, 0, 0), Ok(1));
     }
 }

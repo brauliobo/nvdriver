@@ -2139,10 +2139,12 @@ pub mod rm_layout {
         }
     }
 
-    /// `kchannelConstruct_IMPL` of 615 (new there): a nonzero `subDeviceId` must be one-hot within
-    /// `NVA06F_DMA_SUBDEVICE_MASK` (15:4), else INVALID_ARGUMENT.
+    /// `kchannelConstruct_IMPL` of 615 (new there, `kernel_channel.c:180`): a nonzero `subDeviceId` must be
+    /// one-hot and clear outside `DRF_MASK(NVA06F_DMA_SUBDEVICE_MASK)`, else INVALID_ARGUMENT. `DRF_MASK` of
+    /// the 15:4 field is its width unshifted (`nvmisc.h:223`: 0xfff), not `DRF_SHIFTMASK` (0xfff0), so
+    /// stock accepts 0x1..=0x800 (the X driver sends 1).
     pub const fn sub_device_id_valid(id: u32) -> bool {
-        id == 0 || (id & !0xfff0 == 0 && id.count_ones() == 1)
+        id == 0 || (id & !0xfff == 0 && id.count_ones() == 1)
     }
 }
 
@@ -2161,6 +2163,7 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         subdevice: s.internal_subdevice,
         engine_caps: s.engine_caps,
         is_tesla: s.branding[4],
+        is_mobile: s.branding[6],
         ..crate::gpu::ga10x_gsp::StaticInfo::default()
     };
     let gid = &s.gid[..16];

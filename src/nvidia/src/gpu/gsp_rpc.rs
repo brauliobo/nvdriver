@@ -711,15 +711,14 @@ impl RmControlHeader {
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_CONTROL_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.object.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.cmd.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+        // byte loops (`le::idx`): the kernel builds its requests with this, and a run-time length copy would be `memcpy`
+        idx::zero(&mut out[..RM_CONTROL_HEADER_BYTES]);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.object);
+        idx::put_u32(out, 0x08, self.cmd);
+        idx::put_u32(out, 0x0c, self.status);
+        idx::put_u32(out, 0x10, self.params_size);
+        idx::copy(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -765,16 +764,15 @@ impl RmAllocHeader {
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_ALLOC_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_ALLOC_HEADER_BYTES..total].copy_from_slice(params);
+        // byte loops (`le::idx`), as in `RmControlHeader::encode`
+        idx::zero(&mut out[..RM_ALLOC_HEADER_BYTES]);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.class);
+        idx::put_u32(out, 0x10, self.status);
+        idx::put_u32(out, 0x14, self.params_size);
+        idx::copy(&mut out[RM_ALLOC_HEADER_BYTES..total], params);
         Ok(total)
     }
 

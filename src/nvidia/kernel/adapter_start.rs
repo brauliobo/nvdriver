@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
     fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
@@ -2319,7 +2320,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     level: u32,
     runtime: bool,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
     unsafe {
@@ -2342,8 +2343,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, count) };
         }
-        Err(_) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0) };
+        Err(error) => {
+            // The pack is the ACR/HS image. RM queries still run without it, so
+            // the open continues; GSP firmware aborts because that image is the RM.
+            let errno = match error {
+                firmware_pack::Error::Request(code) => *code,
+                firmware_pack::Error::Format(_) => -22,
+            };
+            let what = profile.id.missing_firmware_log();
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0);
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
+            }
         }
     }
 
@@ -2487,6 +2498,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+        // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
+        // K1200 and the Tesla M10.
+        if runtime
+            && profile.id == ChipId::Gm107
+            && matches!(pci_device, 0x1380 | 0x13bc | 0x13bd)
+        {
+            mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
+                .map_err(status_errno)?;
+        }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.

@@ -6,6 +6,8 @@
 //! - Exact `_nv058425rm` (`0x20802069` utilization query) domain mapping and
 //!   `0..=100%` clamping.
 
+use crate::gpu::gr_golden::is_pri_error;
+
 /// Base BAR0 register for `NV_THERM_TEMP1_SENSOR_TSENSE(i)` (`0x20460 + i * 4`,
 /// verified in `_nv059300rm`, `_nv059302rm`, `_nv059303rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_BASE: u32 = 0x0002_0460;
@@ -66,6 +68,25 @@ impl NvTemp {
             return Err(0x40);
         }
         Ok(Self::from_tsense_raw(raw))
+    }
+
+    /// Temperature for the thermal control tick from the live `0x20460` and `0x20400` words.
+    ///
+    /// A PRI error or bus-loss word is not a reading. GM107 has no `0x20460` and returns
+    /// `0xbadf5040`, which has bit 29 set and would decode to -175.75 °C. Falls back to the
+    /// integer `0x20400` sensor; `None` when neither word is usable.
+    pub const fn from_control_sensors(tsense: u32, i2cs: u32) -> Option<Self> {
+        if !is_pri_error(tsense) {
+            if let Some(temp) = Self::decode_tsense_ada(tsense) {
+                return Some(temp);
+            }
+        }
+        let celsius = i2cs & 0x1ff;
+        if is_pri_error(i2cs) || celsius == 0 || celsius > 125 {
+            None
+        } else {
+            Some(Self::from_celsius(celsius as i32))
+        }
     }
 }
 
@@ -640,6 +661,37 @@ mod tests {
         assert_eq!(NvTemp::decode_tsense_0x200f8(0, raw_neg), Ok(NvTemp(-2624)));
         assert_eq!(NvTemp::decode_tsense_0x200f8(0, 0x0000_2380), Err(0x40));
         assert_eq!(NvTemp::decode_tsense_0x200f8(1, raw_35_5), Err(0x56));
+    }
+
+    #[test]
+    fn control_temperature_ignores_pri_errors_gtx_850m() {
+        // [O] GTX 850M (GM107, 10de:1391), stock 580.178.04, read-only, three samples:
+        // (0x200f8, 0x20400, nvidia-smi degrees C). 0x20460 read 0xbadf5040 throughout.
+        assert_eq!(
+            NvTemp::decode_tsense_ada(0xbadf_5040),
+            Some(NvTemp(-44_992))
+        );
+        for (tsense_0, i2cs, smi) in [
+            (0x2000_3498, 0x34, 52),
+            (0x2000_3a48, 0x3a, 58),
+            (0x2000_38c0, 0x38, 56),
+        ] {
+            let single = NvTemp::decode_tsense_0x200f8(0, tsense_0).unwrap();
+            assert_eq!(single.whole_celsius(), smi);
+            assert_eq!(
+                NvTemp::from_control_sensors(0xbadf_5040, i2cs),
+                Some(NvTemp::from_celsius(smi))
+            );
+        }
+        // A valid TSENSE word wins over the integer sensor.
+        let raw_35 = 0x4000_0000 | ((35u32 << 5) << 3);
+        assert_eq!(
+            NvTemp::from_control_sensors(raw_35, 52),
+            Some(NvTemp::from_celsius(35))
+        );
+        assert_eq!(NvTemp::from_control_sensors(u32::MAX, u32::MAX), None);
+        assert_eq!(NvTemp::from_control_sensors(0, 0), None);
+        assert_eq!(NvTemp::from_control_sensors(0xbadf_5040, 0xbadf_5040), None);
     }
 
     #[test]
