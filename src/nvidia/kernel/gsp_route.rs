@@ -1904,10 +1904,16 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
+        // SET_INTERLEAVE_LEVEL of a group or channel. As a GSP client, stock CPU-RM sends the control to GSP-RM first
+        // and answers NOT_SUPPORTED for any failure of that RPC (`NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK,
+        // NV_ERR_NOT_SUPPORTED)` in `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL` / `kchannelCtrlCmdSetInterleaveLevel_IMPL`,
+        // the same in the 580.178.04, 615.71.09 and 620.85.02 OGKM source); the level is checked only after it, by
+        // GSP-RM's own `kchangrpSetInterleaveLevel`, whose INVALID_ARGUMENT therefore also reaches the caller as
+        // NOT_SUPPORTED.
         0xa06c_0107 | 0xa06f_0109 if params.len() >= 4 => {
             let req_level = rd(params, 0);
             if req_level > 2 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
+                wr(top, 28, ST_NOT_SUPPORTED);
                 return Some(0);
             }
             let can_unpriv_high = crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice);
@@ -1926,18 +1932,20 @@ pub(crate) fn pre(
             let p = scratch(4);
             wr(p, 0, eff_level);
             let eff_lvl = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(eff_level);
-            let reply = g.rm_control_staged(client, object, cmd, p);
-            if is_ga10x_ambiguous_staged(reply) {
-                node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
-            }
-            let st = direct_sched_status(reply)?;
-            if st == 0 {
+            let r = g.rm_control_staged(client, object, cmd, p);
+            if r == Ok(0) {
                 if let Some(lvl) = eff_lvl {
-                    node.gpu_nice.reconcile_direct_interleave_write(client, object, lvl);
+                    node.gpu_nice
+                        .reconcile_direct_interleave_write(client, object, lvl);
                 }
                 crate::rmapi_node::drain_gpu_nice_sync_node(node);
+                wr(top, 28, 0);
+            } else {
+                if is_ga10x_ambiguous_staged(r) {
+                    node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
+                }
+                wr(top, 28, ST_NOT_SUPPORTED);
             }
-            wr(top, 28, st);
             return Some(0);
         }
         0x2080_1210 if params.len() >= 32 => {

@@ -433,6 +433,14 @@ impl Ga10xGpu {
             _ => None,
         };
         if let Some(domains) = domains {
+            for (tag, d) in [
+                (&b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..], domains.gpc),
+                (&b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..], domains.mclk),
+            ] {
+                if let Some(d) = d {
+                    ga10x_gsp::note(self.pci, tag, d.min_khz as u32 as u64, d.max_khz as u32 as u64, u64::from(d.index), 0);
+                }
+            }
             co::prepare_get_control(&domains, buf);
             if matches!(
                 self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),

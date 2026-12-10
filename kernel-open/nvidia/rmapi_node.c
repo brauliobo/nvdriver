@@ -9947,12 +9947,15 @@ int nv_rs_rmapi_node_init(void)
                     unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                 }
             }
-            if (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered &&
-                THIS_MODULE->mkobj.kobj.parent) {
-                if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
-                                             &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
-                    nv_rs_sysfs_nvidia_linked = true;
-                }
+        }
+        /* Stock nvidia.ko is a module named "nvidia": nvidia-modprobe (as run by libnvidia-ml, and from
+         * 615 on before any open) is gated on access("/sys/module/nvidia/initstate"). Present that name
+         * whenever this module owns the major-195 nodes, through the standard or the compat
+         * (compat_chardev_major, Stage 1 desktop) registration. */
+        if (nv_rs_rmapi_owns_standard_nodes() && THIS_MODULE->mkobj.kobj.parent) {
+            if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
+                                         &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
+                nv_rs_sysfs_nvidia_linked = true;
             }
         }
         nv_rs_proc_init();

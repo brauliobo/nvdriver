@@ -645,9 +645,12 @@ fn channel_alloc_layouts() {
     }
     // NVA06F_DMA_SUBDEVICE_MASK 15:4, one-hot
     assert!(sub_device_id_valid(0));
+    assert!(sub_device_id_valid(0x1));
     assert!(sub_device_id_valid(0x10));
-    assert!(sub_device_id_valid(0x8000));
-    assert!(!sub_device_id_valid(0x1));
+    assert!(sub_device_id_valid(0x800));
+    assert!(!sub_device_id_valid(0x1000));
+    assert!(!sub_device_id_valid(0x8000));
+    assert!(!sub_device_id_valid(0x3));
     assert!(!sub_device_id_valid(0x30));
     assert!(!sub_device_id_valid(0x1_0000));
 }
