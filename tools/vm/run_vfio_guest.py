@@ -779,6 +779,24 @@ DEFAULT_PHYS_BITS_LIMIT = 39
 DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
 
 
+def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> int:
+    """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
+    sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
+    natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB."""
+    floor = max(64, 64 * len(bdfs))
+    total = 0
+    for bdf in bdfs:
+        try:
+            for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
+                start, end = (int(v, 16) for v in line.split()[:2])
+                if end > start:
+                    total += end - start + 1
+        except (OSError, ValueError):
+            continue
+    need = 1 << max(0, (2 * total - 1).bit_length() - 30) if total else 0
+    return max(floor, need)
+
+
 def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
     """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
 
@@ -1159,7 +1177,7 @@ def main() -> int:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
-    hole64_gb = max(64, 64 * len(bdfs))
+    hole64_gb = hole64_gb_for(bdfs)
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = build_qemu_cmd(
         bdfs,

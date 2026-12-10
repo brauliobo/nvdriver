@@ -210,6 +210,7 @@ int main(void)
     words[2] = 8;
     CHECK(control(fd, client, client, 0xd04, words, 12, &status) == 0 && status == 0x1f);
     words[0] = 0xa5a5a5a5;
+    /* GET_FEATURES: bit 0, plus bit 3 for the default 2048 IMEX channels (#1135); stock 580.196.07 replies 9. */
     CHECK(control(fd, client, client, 0x1f0, words, 4, &status) == 0 && status == 0 && words[0] == 9);
     memset(words, 0xa5, sizeof words);
     CHECK(control(fd, client, client, 0x214, words, 384, &status) == 0 && status == 0);

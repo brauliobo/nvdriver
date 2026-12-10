@@ -311,6 +311,7 @@ impl LinuxDma {
     /// physical memory under the PCI lease until removal and drain.
     /// Returns `Err` and retains the handle if the drain fails on a live lease.
     /// A removed lease takes ownership even when the drain fails.
+    /// The quarantine budget is reserved at creation and held until the context is reclaimed.
     pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
         status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;

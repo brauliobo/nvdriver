@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#ifndef NV_RS_PCI_HOST_FIXTURE
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_DMA_HOST_FIXTURE)
 #include <linux/device/bus.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
@@ -9,7 +9,45 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #endif
+#include "dma_adapter.h"
 #include "dma_context_storage.h"
+
+/* #1038: 32 runtime owners with four contexts each, plus 32 transient contexts.
+ * The claim retention module owns the budget so it survives driver reloads. */
+#define NV_RS_DMA_MAX_ABANDONED 160
+static DEFINE_MUTEX(dma_budget_lock);
+static unsigned int dma_slots;
+
+bool nvdriver_pci_dma_reserve_slot(void)
+{
+    bool reserved;
+
+    mutex_lock(&dma_budget_lock);
+    reserved = dma_slots < NV_RS_DMA_MAX_ABANDONED;
+    if (reserved)
+        ++dma_slots;
+    mutex_unlock(&dma_budget_lock);
+    return reserved;
+}
+
+void nvdriver_pci_dma_return_slot(void)
+{
+    mutex_lock(&dma_budget_lock);
+    --dma_slots;
+    mutex_unlock(&dma_budget_lock);
+}
+
+unsigned int nvdriver_pci_dma_reserved_count(void)
+{
+    unsigned int count;
+
+    mutex_lock(&dma_budget_lock);
+    count = dma_slots;
+    mutex_unlock(&dma_budget_lock);
+    return count;
+}
+
+#ifndef NV_RS_DMA_HOST_FIXTURE
 #include "pci_dma_retention.h"
 
 static DEFINE_MUTEX(claim_lock);
@@ -124,6 +162,9 @@ static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+EXPORT_SYMBOL_GPL(nvdriver_pci_dma_reserve_slot);
+EXPORT_SYMBOL_GPL(nvdriver_pci_dma_return_slot);
+EXPORT_SYMBOL_GPL(nvdriver_pci_dma_reserved_count);
 EXPORT_SYMBOL_GPL(nvdriver_pci_drain_dma);
 EXPORT_SYMBOL_GPL(nvdriver_pci_reap_claim_dma);
 EXPORT_SYMBOL_GPL(nvdriver_pci_release_claim);
@@ -153,4 +194,5 @@ module_init(nv_rs_pci_claim_init);
 module_exit(nv_rs_pci_claim_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("PCI GSP DMA claim retention across nvidia_rs unload");
+#endif
 #endif

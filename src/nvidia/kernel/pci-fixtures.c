@@ -46,7 +46,8 @@ static void abandon_gsp_dma(struct pci_dev *p, struct nv_rs_pci *lease)
 {
     struct nv_rs_dma_context *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 
-    CHECK(ctx);
+    CHECK(ctx && nvdriver_pci_dma_reserve_slot());
+    ctx->retention_slot = true;
     ctx->device = &p->dev;
     ctx->pci_abandoned = true;
     ctx->slots[0].cpu = kzalloc(32, GFP_KERNEL);
@@ -81,6 +82,7 @@ static void reclaim_iommu_dma_during_unbind(void)
     nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
     nv_rs_pci_put(owner.pci);
     CHECK(!retained_pci && !retained_claims && !fixture_pci_claim_refs);
+    CHECK(!nvdriver_pci_dma_reserved_count());
     clean(&p);
 }
 
@@ -113,6 +115,7 @@ static void quarantine_iommu_dma_after_failed_unbind_drain(void)
     p.disconnected = true;
     p.dev.dma_pending = false;
     nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+    CHECK(nvdriver_pci_dma_reserved_count() == 1);
     CHECK(p.master_clears == master_clears + 2 && retained_claims && retained_claims->dma);
     CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
 }
@@ -168,6 +171,7 @@ static void retain_gsp_dma_through_failed_removal(bool disconnect, bool exiting)
         nv_rs_pci_mark_removed(replacement);
         nv_rs_pci_put(replacement);
     }
+    CHECK(!nvdriver_pci_dma_reserved_count());
     clean(&p);
     fixture_pci_module_going = false;
     CHECK(!p.master && !fixture_pci_module_refs && !fixture_pci_claim_refs);

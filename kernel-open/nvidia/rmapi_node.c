@@ -7254,8 +7254,8 @@ u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *add
     pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
+    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
@@ -7282,8 +7282,8 @@ u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *ph
     pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
+    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
@@ -8159,8 +8159,8 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
     st = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
     if (*pdev && *pdev != gpu_pdev)
         goto unpin;
-    bar1_start = pci_resource_start(gpu_pdev, 1);
-    bar1_len = pci_resource_len(gpu_pdev, 1);
+    bar1_start = pci_resource_start(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1));
+    bar1_len = pci_resource_len(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1));
     st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: outside the BAR1 aperture */
     if (!bar1_start || res->num_ranges == 0 || res->num_ranges > e->scratch_cap)
         goto unpin;
@@ -9084,8 +9084,8 @@ static struct miscdevice nv_rs_rmapi_device = {
 /* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
 static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
 {
-    return (pci_resource_len(pdev, 1) != 0 && addr == pci_resource_start(pdev, 1)) ||
-           (pci_resource_len(pdev, 3) != 0 && addr == pci_resource_start(pdev, 3) + 0x1000000);
+    return (pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1)) != 0 && addr == pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1))) ||
+           (pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)) != 0 && addr == pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2)) + 0x1000000);
 }
 
 /* Bit 0 of nv_rs_rmapi_gpu.reserved: the GPU is the primary device (PDB_PROP_GPU_PRIMARY_DEVICE, the BOOT_MASTER
@@ -9100,7 +9100,7 @@ static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
  * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
 static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
 {
-    static const int bars[2] = { 1, 3 };
+    const int bars[2] = { nv_rs_pci_bar_index(pdev, 1), nv_rs_pci_bar_index(pdev, 2) };
     int i;
     if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
         return 1;
@@ -9120,7 +9120,7 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
 #endif
     for (i = 0; i < 2; i++) {
         struct resource *res;
-        resource_size_t want = pci_resource_start(pdev, bars[i]) + (bars[i] == 3 ? 0x1000000 : 0);
+        resource_size_t want = pci_resource_start(pdev, bars[i]) + (i == 1 ? 0x1000000 : 0);
         if (pci_resource_len(pdev, bars[i]) == 0)
             continue;
         for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {
@@ -9340,10 +9340,10 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .irq = pdev->irq,
         .bar0 = pci_resource_start(pdev, 0),
         .bar0_size = pci_resource_len(pdev, 0),
-        .bar1 = pci_resource_start(pdev, 1),
-        .bar1_size = pci_resource_len(pdev, 1),
-        .bar2 = pci_resource_start(pdev, 3),
-        .bar2_size = pci_resource_len(pdev, 3),
+        .bar1 = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1)),
+        .bar1_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1)),
+        .bar2 = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2)),
+        .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
     };

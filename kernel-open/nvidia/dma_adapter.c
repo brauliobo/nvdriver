@@ -15,6 +15,9 @@
 #endif
 #include "dma_adapter.h"
 #include "dma_context_storage.h"
+#ifdef NV_RS_DMA_HOST_FIXTURE
+#include "pci_dma_retention.c"
+#endif
 #define NV_RS_DMA_MAX_MASK_BITS 64
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
@@ -81,6 +84,12 @@ static int context_init(struct device *dev, struct nv_rs_pci *pci, unsigned int 
         error = -ENOMEM;
         goto fail;
     }
+    if (pci && !nvdriver_pci_dma_reserve_slot()) {
+        kfree(ctx);
+        error = -EBUSY;
+        goto fail;
+    }
+    ctx->retention_slot = pci != NULL;
     ctx->device = dev;
     ctx->pci = pci;
     mutex_init(&ctx->lock);
@@ -93,12 +102,8 @@ fail:
 }
 static void context_destroy(struct nv_rs_dma_context *ctx)
 {
-#ifndef NV_RS_DMA_HOST_FIXTURE
-    mutex_destroy(&ctx->lock);
-#endif
-    if (!ctx->pci_abandoned)
-        context_release_owner(ctx->device, ctx->pci);
-    kfree(ctx);
+    context_release_owner(ctx->device, ctx->pci);
+    nv_rs_dma_free_context(ctx);
 }
 int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
                             struct nv_rs_dma_context **result)
@@ -126,6 +131,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     unsigned int i;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) { mutex_unlock(&ctx->lock); return -EBUSY; }
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) { mutex_unlock(&ctx->lock); return -EBUSY; }
     mutex_unlock(&ctx->lock);

@@ -128,4 +128,68 @@ static void abandon_pci_on_quarantine(void)
  device.abandoned_dma=NULL;
  CHECK(mock_live_allocations==before);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+static void init_pci(struct nv_rs_pci *p)
+{
+ memset(p,0,sizeof *p);
+ p->refs=1;
+ p->mask=DMA_BIT_MASK(32);
+ p->dev.dma_mask=&p->mask;
+ p->dev.coherent_dma_mask=p->mask;
+}
+static void retention_limit(void)
+{
+ struct nv_rs_pci devices[NV_RS_DMA_MAX_ABANDONED], fresh;
+ struct nv_rs_dma_context *c=NULL;
+ unsigned int i;
+
+ for (i=0;i<NV_RS_DMA_MAX_ABANDONED;++i) {
+  struct nv_rs_dma_backing b;
+  struct nv_rs_pci *p=&devices[i];
+
+  init_pci(p);
+  CHECK(nv_rs_dma_context_create(p,32,&c)==0);
+  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
+  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
+  CHECK(c->pci==NULL&&c->pci_abandoned&&p->refs==1&&p->dma_users==0);
+ }
+ CHECK(mock_live_allocations==NV_RS_DMA_MAX_ABANDONED);
+ CHECK(nvdriver_pci_dma_reserved_count()==NV_RS_DMA_MAX_ABANDONED);
+ init_pci(&fresh);
+ fresh.removed=true;
+ CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-ENODEV);
+ CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
+ fresh.removed=false;
+ CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-EBUSY);
+ CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
+
+ CHECK(nv_rs_dma_context_reap_abandoned(devices[0].abandoned_dma)==1);
+ CHECK(nv_rs_dma_context_create(&fresh,32,&c)==0);
+ CHECK(nv_rs_dma_context_abandon_pci(c)==0);
+ CHECK(nv_rs_dma_context_close(c)==-EBUSY);
+ CHECK(nvdriver_pci_dma_reserved_count()==NV_RS_DMA_MAX_ABANDONED);
+ CHECK(nv_rs_dma_context_reap_abandoned(fresh.abandoned_dma)==0);
+ for (i=1;i<NV_RS_DMA_MAX_ABANDONED;++i)
+  CHECK(nv_rs_dma_context_reap_abandoned(devices[i].abandoned_dma)==1);
+ CHECK(!nvdriver_pci_dma_reserved_count()&&!mock_live_allocations);
+}
+int main(void)
+{
+ atomic_compare_exchange_contract();
+ init();
+ lifecycle();
+ failures();
+ cross_context();
+ cpu_copy();
+ shared_words();
+ forced_close();
+ platform_device();
+ CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);
+ abandon_pci_on_quarantine();
+ CHECK(!nvdriver_pci_dma_reserved_count());
+ retention_limit();
+ capacity_and_generation();
+ CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);
+ CHECK(!nvdriver_pci_dma_reserved_count());
+ printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);
+ return 0;
+}

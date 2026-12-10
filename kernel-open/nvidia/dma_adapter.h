@@ -42,6 +42,8 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
  * A live lease must drain before accepting the context. A removed lease accepts
  * it even if the drain failed, so the retained claim can outlive the driver. */
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *);
+/* Reservations held by live and quarantined PCI contexts. */
+unsigned int nvdriver_pci_dma_reserved_count(void);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

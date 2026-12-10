@@ -7,6 +7,8 @@
       Compare a candidate capture (nvidia_rs) with the golden transcript (or raw stock JSONL
       via --gold-raw), per workload step, with optional masked pout byte-level diffing and
       quantitative status/payload/latency parity metrics.
+  replay_diff.py controls GOLDEN.json
+      Print a deterministic control/size/status/count table.
   replay_diff.py score GOLDEN.json WORKLOAD:CANDIDATE.jsonl ... [--json-report OUT.json]
       Compute quantitative parity metrics across one or more captured workloads.
 
@@ -16,6 +18,7 @@ Opaque handles, addresses and pids are never compared unless explicitly inspecte
 """
 import argparse
 import difflib
+from collections import Counter
 import json
 import os
 import re
@@ -135,6 +138,35 @@ def cmd_golden(a):
     with open(a.output, "w") as fh:
         json.dump({"driver": a.driver, "workloads": workloads}, fh, indent=0)
     print(a.output, {k: len(v) for k, v in workloads.items()})
+
+
+def control_table(golden):
+    counts = Counter()
+    for workload, steps in golden["workloads"].items():
+        for step in steps:
+            if step["kind"] != "control":
+                continue
+            fields = (step.get("cmd"), step.get("size"), step.get("status"))
+            if any(type(field) is not int or field < 0 for field in fields):
+                raise ValueError(f"{workload}: incomplete RM control record")
+            counts[fields] += 1
+    rows = ["# cmd\tparams_size\tstatus\tcount"]
+    rows.extend(
+        f"{cmd:#x}\t{size}\t{status:#x}\t{count}"
+        for (cmd, size, status), count in sorted(counts.items())
+    )
+    return "\n".join(rows) + "\n"
+
+
+def cmd_controls(a):
+    try:
+        with open(a.golden) as fh:
+            table = control_table(json.load(fh))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"error: {a.golden}: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.write(table)
+    return 0
 
 
 def sig(step, use_inforom_object=False):
@@ -417,6 +449,9 @@ def main(argv=None):
     g.add_argument("--driver", default="stock 620.73.04 (open modules, kernel 7.3.6, RTX 4060 Laptop)")
     g.add_argument("--keep-payload", action="store_true", help="Include pout hex payloads on control/alloc steps")
     g.set_defaults(fn=cmd_golden)
+    c = sub.add_parser("controls", help="Summarize RM control counts as TSV")
+    c.add_argument("golden")
+    c.set_defaults(fn=cmd_controls)
     d = sub.add_parser("diff")
     d.add_argument("golden")
     d.add_argument("workload")

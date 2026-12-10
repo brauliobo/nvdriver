@@ -4,6 +4,9 @@
 
 #define NV_RS_DMA_SLOTS 64
 
+bool nvdriver_pci_dma_reserve_slot(void);
+void nvdriver_pci_dma_return_slot(void);
+
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
     size_t allocated;
@@ -16,6 +19,7 @@ struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
     bool pci_abandoned;
+    bool retention_slot;
     struct nv_rs_dma_context *next_abandoned;
     struct mutex lock;
     u64 mask;
@@ -36,6 +40,18 @@ static inline unsigned int nv_rs_dma_release_context_allocations(struct nv_rs_dm
     return count;
 }
 
+static inline void nv_rs_dma_free_context(struct nv_rs_dma_context *ctx)
+{
+    bool retention_slot = ctx->retention_slot;
+
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    mutex_destroy(&ctx->lock);
+#endif
+    kfree(ctx);
+    if (retention_slot)
+        nvdriver_pci_dma_return_slot();
+}
+
 static inline unsigned int nv_rs_dma_context_reap_abandoned(struct nv_rs_dma_context *ctx)
 {
     unsigned int freed = 0;
@@ -44,10 +60,7 @@ static inline unsigned int nv_rs_dma_context_reap_abandoned(struct nv_rs_dma_con
         struct nv_rs_dma_context *next = ctx->next_abandoned;
 
         freed += nv_rs_dma_release_context_allocations(ctx);
-#ifndef NV_RS_DMA_HOST_FIXTURE
-        mutex_destroy(&ctx->lock);
-#endif
-        kfree(ctx);
+        nv_rs_dma_free_context(ctx);
         ctx = next;
     }
     return freed;

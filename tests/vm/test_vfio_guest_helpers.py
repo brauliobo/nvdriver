@@ -433,6 +433,45 @@ class GuestCpuTests(unittest.TestCase):
             )
 
 
+class Hole64Tests(unittest.TestCase):
+    """The 64-bit PCI hole must hold every BAR of the passed-through GPUs, naturally aligned."""
+
+    @staticmethod
+    def _sysfs(td: str, bars: dict[str, list[int]]) -> str:
+        for bdf, sizes in bars.items():
+            d = Path(td) / bdf
+            d.mkdir()
+            lines, base = [], 0x2000000000
+            for size in sizes:
+                lines.append("0x0000000000000000 0x0000000000000000 0x0000000000000000" if size == 0 else
+                             f"0x{base:016x} 0x{base + size - 1:016x} 0x000000000014220c")
+                base += size
+            (d / "resource").write_text("\n".join(lines + ["0x0 0x0 0x0"] * (13 - len(lines))) + "\n")
+        return td
+
+    def test_small_bars_keep_64g_per_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": [16 << 20, 256 << 20, 0, 32 << 20]})
+            self.assertEqual(vfio.hole64_gb_for(["0000:01:00.0"], sysfs=root), 64)
+            self.assertEqual(vfio.hole64_gb_for([], sysfs=root), 64)
+
+    def test_gb202_server_edition_128g_bar1(self) -> None:
+        # RTX PRO 6000 Blackwell Server Edition: 64-bit BAR0 64 MiB, BAR1 128 GiB, BAR3 32 MiB.
+        bars = [64 << 20, 0, 128 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:b8:00.0": bars, "0000:15:00.0": bars})
+            self.assertEqual(vfio.hole64_gb_for(["0000:b8:00.0"], sysfs=root), 512)
+            self.assertEqual(vfio.hole64_gb_for(["0000:b8:00.0", "0000:15:00.0"], sysfs=root), 1024)
+
+    def test_unreadable_resource_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 128)
+            bad = Path(td) / "0000:04:00.0"
+            bad.mkdir()
+            (bad / "resource").write_text("0x2000000000\nnot-hex 0x0 0x0\n")
+            self.assertEqual(vfio.hole64_gb_for(["0000:04:00.0"], sysfs=td), 64)
+
+
 class BuildQemuCmdTests(unittest.TestCase):
     """QEMU argument assembly is pure, so its shape can be asserted without a GPU."""
 

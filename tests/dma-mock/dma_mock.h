@@ -23,6 +23,7 @@ static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long lon
 #define is_power_of_2(n) ((n)!=0 && (((n)&((n)-1))==0))
 typedef u64 dma_addr_t;
 struct mutex {pthread_mutex_t value;};
+#define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
 static inline void mutex_init(struct mutex *m){assert(!pthread_mutex_init(&m->value,0));}
 static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->value));}
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}

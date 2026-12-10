@@ -287,6 +287,35 @@ int main(void) {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
 
+    def test_controls_cli_reproduces_stock_table(self) -> None:
+        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
+        expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
+             "controls", str(capture)], capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], "# cmd\tparams_size\tstatus\tcount")
+        self.assertEqual(
+            result.stdout.splitlines()[1:],
+            [line for line in expected.splitlines() if line and not line.startswith("#")],
+        )
+
+    def test_controls_cli_rejects_malformed_input_without_partial_output(self) -> None:
+        good = {"kind": "control", "cmd": 1, "size": 4, "status": 0}
+        for bad in [dict(good, size=None), dict(good, cmd=True), dict(good, status=-1),
+                    {"kind": "control", "cmd": 1, "size": 4}]:
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "golden.json"
+                path.write_text(json.dumps({"workloads": {"sample": [good, bad]}}))
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
+                     "controls", str(path)], capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("sample: incomplete RM control record", result.stderr)
+
     def test_golden_controls_tsv_matches_stock_capture(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         tsv = ROOT / "captures" / "golden" / "controls.tsv"
