@@ -30,6 +30,8 @@ const VF_INVALIDATE_GFID: u32 = 0x0010_0e68;
 const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
 const COPY_PDES_BYTES: usize = 184;
 const GR_ENGINES: usize = 8;
+const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+const GR_INFO_GUEST_BYTES: usize = 0xfc0;
 const SM_ORDER_580_ENTRIES: usize = 240;
 const SM_ORDER_580_ENTRY_BYTES: usize = 18;
 const SM_ORDER_580_STRIDE: usize = SM_ORDER_580_ENTRIES * SM_ORDER_580_ENTRY_BYTES + 4;
@@ -1660,9 +1662,20 @@ fn encode_vf_ce_caps(reply: &[u8], sd: &mut [u8]) {
     copy(&mut sd[0xbf10..0xbf94], &reply[..0x84]);
 }
 
-fn populate_vf_direct_gr_static(gr: &mut [u8], mut query: impl FnMut(u32, &mut [u8]) -> NvStatus) -> bool {
-    if query(0x2080_0a2a, &mut gr[..0xfc0]) != NvStatus::OK {
+fn populate_vf_direct_gr_static(
+    gr: &mut [u8],
+    gr_info: &mut [u8],
+    mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
+) -> bool {
+    if query(STATIC_KGR_GET_INFO, gr_info) != NvStatus::OK {
         return false;
+    }
+    for (src, dst) in gr_info
+        .chunks_exact(gr_info.len() / GR_ENGINES)
+        .zip(gr[..GR_INFO_GUEST_BYTES].chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES))
+    {
+        copy(&mut dst[..src.len()], src);
+        zero(&mut dst[src.len()..]);
     }
     let direct = [
         (0x14fe0, 0x00060, 0x2080_0a2e),
@@ -1747,7 +1760,14 @@ pub(crate) fn populate_vgpu_static_blobs(
     };
     encode_vf_sm_order(reply, &mut gr[0x00fc0..0x00fc0 + SM_ORDER_GUEST_BYTES]);
 
-    if !populate_vf_direct_gr_static(gr, |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out)) {
+    let abi = if gpu.gmc() { nv_rs_core::rmapi::abi::Abi::Gmc } else { nv_rs_core::rmapi::abi::Abi::R580 };
+    let Some(info) = nv_rs_core::rmapi::server::control_info_in(abi, STATIC_KGR_GET_INFO) else {
+        return false;
+    };
+    let Ok(mut gr_info) = ga10x_mem::params(info.param_size as usize) else {
+        return false;
+    };
+    if !populate_vf_direct_gr_static(gr, gr_info.get(), |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out)) {
         return false;
     }
     // STATIC_KGR_GET_FLOORSWEEPING_MASKS: SDK stride 1424 -> wire v30_00 stride 1416 (8 engines)
@@ -2069,13 +2089,29 @@ mod tests {
     #[test]
     fn gr_static_info_must_succeed_before_the_blob_is_ready() {
         let mut gr = [0; 0x20d70];
-        assert!(!populate_vf_direct_gr_static(&mut gr, |cmd, _| {
+        let mut info = [0; 0xe80];
+        assert!(!populate_vf_direct_gr_static(&mut gr, &mut info, |cmd, _| {
             assert_eq!(cmd, 0x2080_0a2a);
             NvStatus::NOT_SUPPORTED
         }));
-        assert!(populate_vf_direct_gr_static(&mut gr, |cmd, _| {
+        assert!(populate_vf_direct_gr_static(&mut gr, &mut info, |cmd, _| {
             if cmd == 0x2080_0a2a { NvStatus::OK } else { NvStatus::NOT_SUPPORTED }
         }));
+    }
+
+    #[test]
+    fn gr_static_info_uses_the_active_firmware_stride() {
+        let mut gr = [0x55; 0x20d70];
+        let mut reply = [0; 0xe80];
+        assert!(populate_vf_direct_gr_static(&mut gr, &mut reply, |cmd, out| {
+            if cmd == STATIC_KGR_GET_INFO {
+                assert_eq!(out.len(), 0xe80);
+                out[464..928].fill(0x42);
+            }
+            NvStatus::OK
+        }));
+        assert_eq!(&gr[504..968], &[0x42; 464]);
+        assert_eq!(&gr[968..1008], &[0; 40]);
     }
 
     #[test]
