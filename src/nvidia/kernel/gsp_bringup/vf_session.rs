@@ -61,6 +61,14 @@ struct GspVaSpace {
     reserved_levels: ReservedPdeLevels,
 }
 
+impl GspVaSpace {
+    fn record_levels(&mut self, levels: &ReservedPdeLevels) {
+        for (dst, &(addr, bytes, shift)) in self.reserved_levels.iter_mut().zip(levels) {
+            *dst = (core::hint::black_box(addr), bytes, shift);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VfVmmuSlot {
     geometry: VmmuGeometry,
@@ -245,17 +253,20 @@ impl VfSession {
             .or_else(|| spaces.iter().position(|s| s.client == 0))
     }
 
-    fn record_va_space_reserved(&mut self, space: GspVaSpace) {
-        if let Some(i) = Self::tracking_index(&self.va_spaces, space.client, space.handle) {
-            self.va_spaces[i] = space;
+    fn duplicate_tracked_space(&mut self, client: u32, handle: u32, src_client: u32, src: u32) {
+        let Some(source) = self.va_spaces.iter().position(|s| s.client == src_client && s.handle == src) else {
+            return;
+        };
+        let Some(dest) = Self::tracking_index(&self.va_spaces, client, handle) else { return };
+        self.va_spaces[dest].client = client;
+        self.va_spaces[dest].handle = handle;
+        self.va_spaces[dest].pde3 = self.va_spaces[source].pde3;
+        self.va_spaces[dest].gfid = self.va_spaces[source].gfid;
+        self.va_spaces[dest].reserved_va_lo = self.va_spaces[source].reserved_va_lo;
+        for i in 0..COPY_PDE_LEVELS {
+            let (addr, bytes, shift) = self.va_spaces[source].reserved_levels[i];
+            self.va_spaces[dest].reserved_levels[i] = (core::hint::black_box(addr), bytes, shift);
         }
-    }
-
-    fn find_vf_vas_by_pde3(&self, gfid: u32, pde3: u64) -> Option<&GspVaSpace> {
-        self.va_spaces
-            .iter()
-            .chain(&self.device_default_vas)
-            .find(|s| s.client != 0 && s.gfid == gfid && s.pde3 == pde3)
     }
 
     fn record_channel_alloc(
@@ -744,18 +755,8 @@ fn forward_vf_client_escape(
                 src,
                 rd32(top, 20),
             ));
-            if st == NvStatus::OK
-                && let Some(space) = gpu
-                    .vf
-                    .va_spaces
-                    .iter()
-                    .find(|s| s.client == src_client && s.handle == src)
-            {
-                gpu.vf.record_va_space_reserved(GspVaSpace {
-                    client,
-                    handle: object,
-                    ..*space
-                });
+            if st == NvStatus::OK {
+                gpu.vf.duplicate_tracked_space(client, object, src_client, src);
             }
             st
         }
@@ -979,14 +980,16 @@ fn forward_vf_copy_server_reserved_pdes(
         block,
     ));
     let rewrite = if st == NvStatus::OK {
-        convert_vf_reserved_pdes_to_gpa(
-            gpu,
-            gfid,
+        if convert_vf_reserved_pdes_to_gpa(
+            &gpu.mem,
+            &mut gpu.vf.slots[gfid as usize].pdb_flush_pending,
             slot,
             virt_lo,
             &levels,
             Some(pre_entries),
-        );
+        ) {
+            trace(gpu, 119, gfid, (virt_lo >> 20) as u32);
+        }
         complete_vf_pdb_flush(gpu, gfid)
     } else {
         Ok(())
@@ -996,20 +999,18 @@ fn forward_vf_copy_server_reserved_pdes(
     } else {
         NvStatus::OK
     };
-    if st == NvStatus::OK && let Some(i) = index {
-        let space = GspVaSpace {
-            client,
-            handle,
-            pde3,
-            gfid,
-            reserved_va_lo: virt_lo,
-            reserved_levels: levels,
-        };
-        if object == 0 {
-            gpu.vf.device_default_vas[i] = space;
+    if st == NvStatus::OK && let Some(index) = index {
+        let space = if object == 0 {
+            &mut gpu.vf.device_default_vas[index]
         } else {
-            gpu.vf.va_spaces[i] = space;
-        }
+            &mut gpu.vf.va_spaces[index]
+        };
+        space.client = client;
+        space.handle = handle;
+        space.pde3 = pde3;
+        space.gfid = gfid;
+        space.reserved_va_lo = virt_lo;
+        space.record_levels(&levels);
     }
     if st == NvStatus::OK {
         copy(&mut params[..0x28], &block[..0x28]);
@@ -1438,18 +1439,22 @@ fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) {
         }
     }
     let root = gpu.mem.rd64(ch.inst_spa + 0x200);
+    let vf = &mut gpu.vf;
     if root & 3 == 0
         && let Some(pde3) = slot.spa(root & 0xff_ffff_f000, 1)
-        && let Some(space) = gpu.vf.find_vf_vas_by_pde3(ch.gfid, pde3).copied()
-    {
-        convert_vf_reserved_pdes_to_gpa(
-            gpu,
-            ch.gfid,
+        && let Some(space) = vf.va_spaces.iter().chain(&vf.device_default_vas)
+            .find(|s| s.client != 0 && s.gfid == ch.gfid && s.pde3 == pde3)
+        && convert_vf_reserved_pdes_to_gpa(
+            &gpu.mem,
+            &mut vf.slots[ch.gfid as usize].pdb_flush_pending,
             slot,
             space.reserved_va_lo,
             &space.reserved_levels,
             None,
-        );
+        )
+    {
+        let virt_tag = (space.reserved_va_lo >> 20) as u32;
+        trace(gpu, 119, ch.gfid, virt_tag);
     }
 }
 
@@ -2188,16 +2193,14 @@ const APERTURE: u64 = 0x6;
 
 #[inline(never)]
 fn convert_vf_reserved_pdes_to_gpa(
-    gpu: &mut Ga10xGpu,
-    gfid: u32,
+    mem: &Ga10xMem,
+    pending: &mut bool,
     slot: VfVmmuSlot,
     virt_lo: u64,
     levels: &ReservedPdeLevels,
     pre_entries: Option<[u64; 3]>,
-) {
+) -> bool {
     let mut changed = false;
-    let mem = &gpu.mem;
-    let pending = &mut gpu.vf.slots[gfid as usize].pdb_flush_pending;
     for &(spa, bytes, shift) in levels {
         if spa == 0 || !matches!(shift, 47 | 38 | 29 | 21) {
             continue;
@@ -2235,9 +2238,7 @@ fn convert_vf_reserved_pdes_to_gpa(
             }
         }
     }
-    if changed {
-        trace(gpu, 119, gfid, (virt_lo >> 20) as u32);
-    }
+    changed
 }
 
 fn rewrite_vf_pde_address(
