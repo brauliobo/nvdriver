@@ -8155,7 +8155,80 @@ mod tests {
     }
 
     #[test]
-    fn published_scheduling_errors_are_terminal() {
+    fn dispatch_scheduling_enodev_respects_publication() {
+        use nv_rs_core::rmapi::channel::{CMD_SET_TIMESLICE, ENGINE_GR0, NoEngine};
+        use nv_rs_core::rmapi::gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+
+        let gpu       = 1;
+        let client    = 2;
+        let tsg       = 3;
+        let subdevice = 4;
+        let channel   = 5;
+        let owner     = 1;
+
+        let mut preempt_params = [0; 32];
+        wr(&mut preempt_params, 0, 3);
+        wr(&mut preempt_params, 4, channel);
+        for (cmd, object, class, params) in [
+            (CMD_SET_TIMESLICE, tsg, 0xa06c, &8000u64.to_le_bytes()[..]),
+            (CMD_GR_SET_CTXSW_PREEMPTION_MODE, subdevice, 0x2080, &preempt_params[..]),
+        ] {
+            for published in [false, true] {
+                let mut node = Node::new();
+                let policy   = node.gpu_nice
+                    .register_tsg(6, 7, 1000, b"worker", false, 0, gpu, client, tsg, subdevice, ENGINE_GR0)
+                    .unwrap();
+                node.gpu_nice.attach_gr_object(client, tsg, channel, false).unwrap();
+                node.gpu_nice.mark_tsg_channels_preempt_synced(
+                    client, tsg, policy.gfx_preempt_mode, policy.compute_preempt_mode,
+                );
+                node.gpu_nice.confirm_tsg_applied(client, tsg, policy);
+                assert!(node.gpu_nice.pop_next_sync().is_none());
+
+                let mut top = [0; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, object);
+                wr(&mut top, 8, cmd);
+                wr(&mut top, 24, params.len() as u32);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                let mut params = params.to_vec();
+                let result     = crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                        assert!(add(Mirror { gpu, owner, client, parent: client, object, class, ..EMPTY }));
+                        let result = pre(&mut node, &mut NoEngine, owner, 0x2a, &mut top, &mut params, &mut []);
+                        drop_client(gpu, client);
+                        result
+                    })
+                });
+
+                let state = node.gpu_nice.channel_preempt_state(client, channel).unwrap();
+                let sync  = node.gpu_nice.pop_next_sync();
+                if !published {
+                    assert_eq!(result, None, "{cmd:#x}");
+                    assert_eq!(rd(&top, 28), ST_BUSY_RETRY, "{cmd:#x}");
+                    assert!(sync.is_none());
+                    assert!(!state.gfx_unknown && !state.compute_unknown && !state.preempt_needs_sync);
+                    continue;
+                }
+
+                assert_eq!(result, Some(0), "{cmd:#x}");
+                assert_eq!(rd(&top, 28), ST_INVALID_STATE, "{cmd:#x}");
+                let sync = sync.unwrap();
+                assert_eq!((sync.client, sync.handle), (client, tsg));
+                if cmd == CMD_SET_TIMESLICE {
+                    assert!(sync.sched_now);
+                    assert_eq!(sync.prev_applied_policy, None);
+                } else {
+                    assert!(state.gfx_unknown && state.compute_unknown && state.preempt_needs_sync);
+                    assert!(sync.channel_preempt_now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_scheduling_status_maps_staged_replies() {
         assert_eq!(direct_sched_status(Err((ENODEV, true))), Some(ST_INVALID_STATE));
         assert_eq!(direct_sched_status(Err((ENODEV, false))), None);
         assert_eq!(direct_sched_status(Ok(ST_NOT_SUPPORTED)), None);

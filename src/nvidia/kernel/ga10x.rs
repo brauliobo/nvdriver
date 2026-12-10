@@ -2705,6 +2705,32 @@ fn rm_control_reply(
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
+    let _guard       = crate::gsp_bringup::test_quarantine_lock();
+    let mut device   = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let mut scratch  = std::vec![0; SCRATCH_BYTES];
+    let gpu          = device.get();
+    gpu.gpu_id  = gpu_id;
+    gpu.gsp     = gsp;
+    gpu.scratch = scratch.as_mut_ptr();
+
+    struct ActiveSlot(&'static Slot);
+    impl Drop for ActiveSlot {
+        fn drop(&mut self) {
+            self.0.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+            self.0.state.store(FREE, Ordering::Release);
+        }
+    }
+    let slot = &SLOTS[0];
+    assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+    let _active = ActiveSlot(slot);
+    slot.gpu.store(gpu, Ordering::Relaxed);
+    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    slot.state.store(ACTIVE, Ordering::Release);
+    run()
+}
+
+#[cfg(test)]
 pub(crate) fn reset_slots_for_test() {
     for s in SLOTS.iter() {
         s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
