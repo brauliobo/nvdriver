@@ -8,12 +8,6 @@ fi
 tool_dir=$(dirname "$tool_path")
 . "$tool_dir/dma_retention_module.sh"
 
-if [ "$1" = --locked ]; then
-    shift
-else
-    acquire_dma_retention_lock
-fi
-
 load_core_dependencies() (
     dependencies=$(modinfo -F depends "$1") || return 1
     IFS=,
@@ -26,9 +20,29 @@ load_core_dependencies() (
     done
 )
 
+case "$1" in
+    --check-pair)
+        retention="$(dirname "$2")/nvidia_rs_dma_retention.ko"
+        for image in "$2" "$retention"; do
+            if [ ! -f "$image" ] || [ ! -r "$image" ]; then
+                echo "ABORT: cannot read module image $image." >&2
+                exit 1
+            fi
+        done
+        modinfo "$2" >/dev/null
+        modinfo "$retention" >/dev/null
+        exit 0 ;;
+    --locked) shift ;;
+    *) [ "${NVDRIVER_MODPROBE_LOCKED:-0}" = 1 ] || acquire_dma_retention_lock ;;
+esac
+
 mode=$1
 shift
 case "$mode" in
+    --modprobe)
+        export NVDRIVER_MODPROBE_LOCKED=1
+        modprobe nvidia_rs "$@"
+        ;;
     --save-core)
         dir=$1 pair_dir=$2 retention_candidate=$3
         shift 3
@@ -38,6 +52,12 @@ case "$mode" in
         dir=$1 pair_dir=$2
         shift 2
         save_dma_retention_core "$dir" "$pair_dir" pair "" "$@"
+        ;;
+    --save-retention)
+        save_loaded_retention "$1" "$2" "$1" "$3"
+        ;;
+    --restore-retention)
+        restore_saved_retention "$1" 1
         ;;
     --restore-core|--restore-pair)
         restore_pair=0

@@ -127,9 +127,11 @@ check_saved_module_policy() {
   [[ -n ${MODPROBE_ARGS:-} || ${explicit_options[runtime_engines]:-0} = 1 ]] || runtime_default=1
   boot_runtime_default=$runtime_default
   effective_compat=$compat_arg
+  saved_install_rule=0
   while read -r directive module options; do
     if [[ $directive = install && nvidia_rs = $module ]]; then
       if [[ $options = "$managed_install" ]]; then
+        saved_install_rule=1
         managed_install=
       elif [[ ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
         echo "ABORT: a saved nvidia_rs modprobe install rule applies." >&2
@@ -157,12 +159,15 @@ check_saved_module_policy() {
       [[ $name = uvm_sysfs_compat || ${explicit_options[$name]:-0} = 1 ]] || boot_args+=("$arg")
     done
   done <<< "$saved_policy"
+  modprobe_args=("${requested_args[@]}")
+  if [[ $saved_install_rule = 0 && $runtime_default = 1 ]]; then
+    modprobe_args+=(runtime_engines=1)
+  fi
   [[ $runtime_default = 0 ]] || boot_args+=(runtime_engines=1)
   boot_args+=("${common_args[@]}")
   [[ $effective_compat = none ]] || boot_args+=("$effective_compat")
 }
 
-check_saved_module_policy
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -259,45 +264,47 @@ install_volta_forever() {
   rm -f "$vf_script"
 }
 
-echo "== build =="
-make modules
-KO_FILES=(kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko)
-HAS_MODESET_KO=0
-HAS_DRM_KO=0
-for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
-  if [ -f "$opt_ko" ]; then
-    KO_FILES+=("$opt_ko")
-  fi
-done
-if [ -f kernel-open/nvidia_rs_modeset.ko ]; then HAS_MODESET_KO=1; fi
-if [ -f kernel-open/nvidia_rs_drm.ko ]; then HAS_DRM_KO=1; fi
-if [ "$BUILD_BRIDGES" = "1" ]; then
-  make uvm-bridge
-  make modeset-bridge
-  KO_FILES+=(
-    kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko
-    kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
-  )
-fi
-
-if sb_enabled; then
-  echo "== Secure Boot is enabled: signing =="
-  if [ ! -r "$MOK_PRIV" ] && ! sudo test -r "$MOK_PRIV"; then
-    echo "ABORT: Secure Boot is on and no MOK private key at $MOK_PRIV." >&2
-    echo "       Unsigned modules will not load; the box would come up GPU-less." >&2
-    echo "       Create one (e.g. 'sudo update-secureboot-policy --new-key') or set MOK_PRIV/MOK_DER." >&2
-    exit 1
-  fi
-  if ! mok_enrolled; then
-    echo "ABORT: $MOK_DER is not enrolled in the firmware; signed modules would still be rejected." >&2
-    echo "       Run: sudo mokutil --import $MOK_DER ; reboot ; 'Enroll MOK' in MokManager. Then rerun." >&2
-    exit 1
-  fi
-  for ko in "${KO_FILES[@]}"; do
-    sudo "$SIGN_FILE" sha256 "$MOK_PRIV" "$MOK_DER" "$ko"
-    modinfo -F signer "$ko" | grep -q . || { echo "ABORT: signing $ko failed" >&2; exit 1; }
+build_modules() {
+  echo "== build =="
+  make modules
+  KO_FILES=(kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko)
+  HAS_MODESET_KO=0
+  HAS_DRM_KO=0
+  for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
+    if [ -f "$opt_ko" ]; then
+      KO_FILES+=("$opt_ko")
+    fi
   done
-fi
+  if [ -f kernel-open/nvidia_rs_modeset.ko ]; then HAS_MODESET_KO=1; fi
+  if [ -f kernel-open/nvidia_rs_drm.ko ]; then HAS_DRM_KO=1; fi
+  if [ "$BUILD_BRIDGES" = "1" ]; then
+    make uvm-bridge
+    make modeset-bridge
+    KO_FILES+=(
+      kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko
+      kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
+    )
+  fi
+
+  if sb_enabled; then
+    echo "== Secure Boot is enabled: signing =="
+    if [ ! -r "$MOK_PRIV" ] && ! sudo test -r "$MOK_PRIV"; then
+      echo "ABORT: Secure Boot is on and no MOK private key at $MOK_PRIV." >&2
+      echo "       Unsigned modules will not load; the box would come up GPU-less." >&2
+      echo "       Create one (e.g. 'sudo update-secureboot-policy --new-key') or set MOK_PRIV/MOK_DER." >&2
+      exit 1
+    fi
+    if ! mok_enrolled; then
+      echo "ABORT: $MOK_DER is not enrolled in the firmware; signed modules would still be rejected." >&2
+      echo "       Run: sudo mokutil --import $MOK_DER ; reboot ; 'Enroll MOK' in MokManager. Then rerun." >&2
+      exit 1
+    fi
+    for ko in "${KO_FILES[@]}"; do
+      sudo "$SIGN_FILE" sha256 "$MOK_PRIV" "$MOK_DER" "$ko"
+      modinfo -F signer "$ko" | grep -q . || { echo "ABORT: signing $ko failed" >&2; exit 1; }
+    done
+  fi
+}
 
 require_kernel_module_build_ids() {
   local note
@@ -316,9 +323,7 @@ unload_driver() {
     sudo touch "$persistenced_pending"
     sudo systemctl stop nvidia-persistenced 2>/dev/null || true
   fi
-  if [ -f "$dev_nodes_pending" ]; then
-    apply_saved_aliases --unbind || return
-  fi
+  apply_aliases --unbind "${saved_aliases[@]}" || return
   unbind_nvdriver
   if [ "$UNLOAD_STOCK" = "1" ]; then
     for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
@@ -388,19 +393,77 @@ apply_aliases() {
   sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 }
 
-apply_saved_aliases() {
-  local -a aliases
-  mapfile -t aliases < "$dev_nodes_pending" || return
-  apply_aliases "$1" "${aliases[@]}"
+gpu_minor() {
+  local info=/proc/driver/nvidia/gpus/$1/information
+  [ -r "$info" ] || return 1
+  awk '/^Device Minor:[[:space:]]*[0-9]+$/ { print $NF; found=1 } END { exit !found }' "$info"
+}
+
+snapshot_aliases() {
+  local mounted alias bdf minor
+  local -A gpu_by_alias=()
+  mounted=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || return
+  if [[ $mounted =~ (^|$'\n')nvidia[0-9] ]]; then
+    for bdf in "${saved_bindings[@]}"; do
+      if minor=$(gpu_minor "$bdf"); then
+        gpu_by_alias[nvidia$minor]=$bdf
+      fi
+    done
+  fi
+  while IFS= read -r alias; do
+    case "$alias" in
+      '') ;;
+      nvidia[0-9]*)
+        bdf=${gpu_by_alias[$alias]:-}
+        if [ -z "$bdf" ]; then
+          echo "ABORT: could not identify the PCI device for $alias." >&2
+          return 1
+        fi
+        printf '%s %s\n' "$alias" "$bdf" ;;
+      *) printf '%s\n' "$alias" ;;
+    esac
+  done <<< "$mounted"
+}
+
+read_saved_aliases() {
+  local records alias bdf
+  records=$(sudo cat "$alias_snapshot") || return
+  saved_aliases=()
+  alias_devices=()
+  while read -r alias bdf; do
+    [ -n "$alias" ] || continue
+    saved_aliases+=("$alias")
+    alias_devices[$alias]=$bdf
+  done <<< "$records"
+}
+
+bind_saved_aliases() {
+  local phase=$1 alias bdf minor
+  local -a aliases=()
+  for alias in "${saved_aliases[@]}"; do
+    bdf=${alias_devices[$alias]}
+    if [[ $phase = activation ]]; then
+      if [[ $alias = nvidia-modeset && ( $LOAD_DESKTOP_KMS != 1 || $HAS_MODESET_KO != 1 ) ]]; then
+        continue
+      fi
+      if [[ -n $bdf && $activation_target != '*' && ,$activation_target, != *",$bdf,"* ]]; then
+        continue
+      fi
+    fi
+    if [ -n "$bdf" ]; then
+      if ! minor=$(gpu_minor "$bdf"); then
+        echo "ABORT: could not resolve the current GPU minor for $bdf." >&2
+        return 1
+      fi
+      alias=nvidia$minor
+    fi
+    aliases+=("$alias")
+  done
+  apply_aliases --bind "${aliases[@]}"
 }
 
 activate_device_aliases() {
   [ "$BIND_DEV_NODES" = 1 ] || return 0
-  local -a saved_aliases=() aliases=()
-  local alias
-  if [ -f "$dev_nodes_pending" ]; then
-    mapfile -t saved_aliases < "$dev_nodes_pending" || return
-  fi
   if [ "${#saved_aliases[@]}" -eq 0 ]; then
     if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
       echo "WARN: stock nvidia is still loaded; /dev/nvidia* aliases will bind after reboot." >&2
@@ -409,26 +472,14 @@ activate_device_aliases() {
     sudo bash tools/bind_dev_nodes.sh --bind
     return
   fi
-  for alias in "${saved_aliases[@]}"; do
-    if [[ $alias = nvidia-modeset && ( $LOAD_DESKTOP_KMS != 1 || $HAS_MODESET_KO != 1 ) ]]; then
-      continue
-    fi
-    if [[ $alias = nvidia[0-9]* && ${#activation_bindings[@]} -lt ${#saved_bindings[@]} &&
-          ! -e /sys/class/misc/nvidia-rs-rmapi-gpu${alias#nvidia} ]]; then
-      continue
-    fi
-    aliases+=("$alias")
-  done
-  apply_aliases --bind "${aliases[@]}"
+  bind_saved_aliases activation
 }
 
 restore_saved_aliases() {
-  [ -f "$dev_nodes_pending" ] || return 0
-  if ! apply_saved_aliases --bind; then
+  if ! bind_saved_aliases rollback; then
     echo "ABORT: recovery incomplete; could not restore the saved device aliases." >&2
     return 1
   fi
-  sudo rm "$dev_nodes_pending"
 }
 
 require_bindings() {
@@ -443,72 +494,86 @@ require_bindings() {
 }
 
 select_activation_bindings() {
-  local target='*' arg bdf
-  for arg in "${boot_args[@]}"; do
-    if [[ $(module_option_name "$arg") = pci_target && $arg = *=* ]]; then
-      target=${arg#*=}
-    fi
-  done
+  local bdf
   activation_bindings=()
+  [ "${#saved_bindings[@]}" -ne 0 ] || return 0
+  activation_target=$(sudo cat /sys/module/nvidia_rs/parameters/pci_target) || return
   for bdf in "${saved_bindings[@]}"; do
-    if [[ $target = '*' || ,$target, = *",$bdf,"* ]]; then
+    if [[ $activation_target = '*' || ,$activation_target, = *",$bdf,"* ]]; then
       activation_bindings+=("$bdf")
     fi
   done
 }
 
 restore_previous_core() {
+  sudo rm -f "$replacement_build_id" || return
   if [ ! -d /sys/module/nvidia_rs ]; then
     sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" || return
   elif ! sudo sh tools/load_nvdriver_module.sh --locked --check-saved-retention "$restore_dir"; then
     echo "ABORT: recovery incomplete; the loaded DMA retention module differs from the snapshot." >&2
     return 1
   fi
-  sudo rm -f "$replacement_build_id" || return
   require_bindings "${saved_bindings[@]}" || return
   sudo sh tools/load_nvdriver_module.sh --locked --restore-desktop "$restore_dir" || return
   restore_saved_aliases || return
   restart_persistenced "${saved_bindings[@]}" || return
-  sudo rm -f "$activation_pending"
 }
 
-exchange_installation() {
-  sudo python3 - "$1" "$2" <<'PYTHON'
-import ctypes
-import os
-import sys
+installation_identity() {
+  if [[ -e $1 || -L $1 ]]; then
+    stat -c '%d:%i' -- "$1"
+  else
+    printf '%s\n' -
+  fi
+}
 
-source, destination = map(os.fsencode, sys.argv[1:])
-if os.path.lexists(destination):
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(-100, source, -100, destination, 2) != 0:
-        raise OSError(ctypes.get_errno(), "could not exchange installed module directories")
-else:
-    os.rename(source, destination)
-PYTHON
+restore_installation() {
+  local live_identity displaced_identity
+  live_identity=$(installation_identity "$INSTALL_DIR") || return
+  displaced_identity=$(installation_identity "$stage_dir") || return
+  if [[ $live_identity = "$staged_identity" && $displaced_identity = "$previous_identity" ]]; then
+    if [ -e "$activation_pending" ]; then
+      sudo touch "$dependency_restore_pending" || return
+    fi
+    exchange_module_directories "$INSTALL_DIR" "$stage_dir" sudo || {
+      echo "ABORT: could not restore the previous installation at $stage_dir." >&2
+      return 1
+    }
+  elif [[ $live_identity != "$previous_identity" || $displaced_identity != "$staged_identity" ]]; then
+    echo "ABORT: cannot identify the previous and staged installations at $INSTALL_DIR and $stage_dir." >&2
+    return 1
+  elif ! sudo test -e "$dependency_restore_pending"; then
+    return 0
+  fi
+  if ! sudo depmod -a "$KREL"; then
+    echo "ABORT: could not refresh module dependencies after rollback. Preserving $stage_dir." >&2
+    return 1
+  fi
 }
 
 clean_install_stage() {
   local status=$?
-  if [[ $install_switched = 1 && $install_committed = 0 ]]; then
-    if [[ $had_installation = 1 ]]; then
-      exchange_installation "$stage_dir" "$INSTALL_DIR" || {
-        echo "ABORT: could not restore the previous installation at $stage_dir." >&2
-        return
-      }
-    else
-      exchange_installation "$INSTALL_DIR" "$stage_dir" || {
-        echo "ABORT: could not withdraw the failed installation at $INSTALL_DIR." >&2
-        return
-      }
-    fi
-    if ! sudo depmod -a "$KREL"; then
-      echo "ABORT: could not refresh module dependencies after rollback. Preserving $stage_dir." >&2
-      return
-    fi
+  [ ! -e "$activation_pending" ] || return "$status"
+  if [[ $install_committed = 0 && -n $staged_identity ]]; then
+    restore_installation || return
   fi
   sudo rm -rf -- "$stage_dir"
   return "$status"
+}
+
+read_installation_snapshot() {
+  local journal
+  journal=$(sudo cat "$installation_snapshot") || return
+  read -r stage_dir staged_identity previous_identity <<< "$journal"
+}
+
+finish_rollback() {
+  restore_installation || return
+  restore_previous_core || return
+  install_committed=1
+  sudo rm -f "$activation_pending" || return
+  sudo rm -rf -- "$stage_dir" || return
+  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot"
 }
 
 remove_replacement() {
@@ -529,26 +594,34 @@ remove_replacement() {
 
 rollback_activation() {
   local status=$1
-  if [[ $replacement_running = 1 ]] && ! remove_replacement; then
+  if [[ $activation_attempted = 1 && -d /sys/module/nvidia_rs ]] && ! remove_replacement; then
     echo "ABORT: rollback incomplete; could not remove the replacement activation." >&2
     exit "$status"
   fi
-  if [[ $had_running_core = 1 && ! -d /sys/module/nvidia_rs ]]; then
-    restore_previous_core || exit "$status"
+  if [ -e "$activation_pending" ]; then
+    finish_rollback || exit "$status"
   fi
   exit "$status"
 }
 
-acquire_sudo_dma_retention_lock
-check_saved_module_policy
 persistenced_pending=/run/nvdriver-persistenced.was-active
-dev_nodes_pending=/run/nvdriver-devnodes.was-bound
 restore_dir=/run/nvdriver-core-rollback
 activation_pending=/run/nvdriver-activation.pending
 binding_snapshot=$restore_dir/pci-bindings
+alias_snapshot=$restore_dir/device-aliases
+installation_snapshot=$restore_dir/module-installation
+dependency_restore_pending=$restore_dir/depmod-pending
 replacement_build_id=$restore_dir/replacement-build-id
 saved_bindings=()
-if [ -e "$activation_pending" ] && sudo test -f "$restore_dir/core-build-id"; then
+saved_aliases=()
+declare -A alias_devices=()
+recover_pending_activation() {
+  [ -e "$activation_pending" ] || return 0
+  sudo test -f "$restore_dir/core-build-id"
+  read_installation_snapshot
+  read_saved_aliases
+  bindings=$(sudo cat "$binding_snapshot")
+  if [ -n "$bindings" ]; then mapfile -t saved_bindings <<< "$bindings"; fi
   if [ -d /sys/module/nvidia_rs ]; then
     loaded_build_id=/sys/module/nvidia_rs/notes/.note.gnu.build-id
     if sudo cmp -s "$replacement_build_id" "$loaded_build_id"; then
@@ -560,14 +633,21 @@ if [ -e "$activation_pending" ] && sudo test -f "$restore_dir/core-build-id"; th
       remove_replacement
     fi
   fi
-  if sudo test -f "$binding_snapshot"; then
-    bindings=$(sudo cat "$binding_snapshot")
-    if [ -n "$bindings" ]; then mapfile -t saved_bindings <<< "$bindings"; fi
-  fi
-  restore_previous_core
+  finish_rollback
   echo "Previous driver activation restored. Rerun the installer to attempt the upgrade." >&2
   exit 1
+}
+
+if [ -e "$activation_pending" ]; then
+  acquire_sudo_dma_retention_lock
+  recover_pending_activation
+  release_sudo_dma_retention_lock
 fi
+check_saved_module_policy
+build_modules
+acquire_sudo_dma_retention_lock
+recover_pending_activation
+check_saved_module_policy
 require_kernel_module_build_ids
 preflight_status=0
 prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || preflight_status=$?
@@ -575,7 +655,7 @@ case "$preflight_status" in
   0) ;;
   2)
     bound_gpus=(/sys/bus/pci/drivers/nvidia_rs/????:*:*.*)
-    if [ -e "$activation_pending" ] || [ -e "$persistenced_pending" ] || [ -e "$dev_nodes_pending" ] ||
+    if [ -e "$persistenced_pending" ] ||
       { [ -d /sys/module/nvidia_rs ] && [ ! -e "${bound_gpus[0]}" ]; }; then
       echo "ABORT: an interrupted activation still needs recovery and DMA claims prevent replacement." >&2
       exit 1
@@ -591,11 +671,9 @@ fi
 
 sudo install -d -m 0755 "$(dirname "$INSTALL_DIR")"
 stage_dir=$(sudo mktemp -d /lib/modules/.nvdriver.XXXXXX)
-install_switched=0
 install_committed=0
-had_installation=0
-replacement_running=0
-[[ ! -e $INSTALL_DIR ]] || had_installation=1
+activation_attempted=0
+staged_identity=
 trap clean_install_stage EXIT
 sudo chmod 0755 "$stage_dir"
 stage_dma_retention_pair kernel-open "$stage_dir" sudo
@@ -670,23 +748,24 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
+previous_identity=$(installation_identity "$INSTALL_DIR")
+staged_identity=$(installation_identity "$stage_dir")
 if [ "$preflight_status" = 0 ]; then
   if [ "$had_running_core" = 1 ]; then
     for dev in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
       if [ -e "$dev" ]; then saved_bindings+=("${dev##*/}"); fi
     done
     printf '%s\n' "${saved_bindings[@]}" | sudo tee "$binding_snapshot" >/dev/null
-    aliases=$(sudo bash tools/bind_dev_nodes.sh --list-bound)
-    if [ -n "$aliases" ]; then
-      printf '%s\n' "$aliases" | sudo tee "$dev_nodes_pending" >/dev/null
-    fi
-    sudo rm -f "$replacement_build_id"
+    snapshot_aliases | sudo tee "$alias_snapshot" >/dev/null
+    read_saved_aliases
+    sudo rm -f "$replacement_build_id" "$dependency_restore_pending"
+    printf '%s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" |
+      sudo tee "$installation_snapshot" >/dev/null
     sudo touch "$activation_pending"
   fi
   unload_driver
 fi
-exchange_installation "$stage_dir" "$INSTALL_DIR" || rollback_activation "$?"
-install_switched=1
+exchange_module_directories "$stage_dir" "$INSTALL_DIR" sudo || rollback_activation "$?"
 sudo depmod -a "$KREL" || rollback_activation "$?"
 
 activate_staged_install() {
@@ -696,8 +775,15 @@ activate_staged_install() {
       rollback_activation "$?"
     sudo test -s "$replacement_build_id" || rollback_activation "$?"
   fi
-  sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || rollback_activation "$?"
-  replacement_running=1
+  activation_attempted=1
+  if [[ $CONFIGURE_MODPROBE = 0 && ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
+    if [ "$saved_install_rule" = 0 ]; then
+      sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention || rollback_activation "$?"
+    fi
+    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${modprobe_args[@]}" || rollback_activation "$?"
+  else
+    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || rollback_activation "$?"
+  fi
   echo "== verify =="
   loaded=$(modinfo -n nvidia_rs) || rollback_activation "$?"
   echo "module file: $loaded"
@@ -714,7 +800,7 @@ activate_staged_install() {
       rollback_activation "$verify_status"
       ;;
   esac
-  select_activation_bindings
+  select_activation_bindings || rollback_activation "$?"
   require_bindings "${activation_bindings[@]}" || rollback_activation "$?"
   if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
     if [ "$HAS_MODESET_KO" = "1" ]; then
@@ -734,8 +820,8 @@ if [ "$preflight_status" = 0 ]; then
   activate_staged_install
   activate_device_aliases || rollback_activation "$?"
   restart_persistenced "${activation_bindings[@]}" || rollback_activation "$?"
-  sudo rm -f "$dev_nodes_pending" "$activation_pending"
   install_committed=1
+  sudo rm -f "$activation_pending"
 fi
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then

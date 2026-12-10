@@ -1,5 +1,23 @@
 #!/bin/sh
 
+exchange_module_directories() (
+    source=$1 destination=$2
+    shift 2
+    "$@" python3 - "$source" "$destination" <<'PYTHON'
+import ctypes
+import os
+import sys
+
+source, destination = map(os.fsencode, sys.argv[1:])
+if os.path.lexists(destination):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, source, -100, destination, 2) != 0:
+        raise OSError(ctypes.get_errno(), "could not exchange installed module directories")
+else:
+    os.rename(source, destination)
+PYTHON
+)
+
 require_loaded_module_build_id() {
     if [ ! -r "/sys/module/$1/notes/.note.gnu.build-id" ]; then
         echo "ABORT: the kernel does not expose the loaded $1 build ID in sysfs." >&2
@@ -90,7 +108,6 @@ save_dma_retention_core() (
     dir=$1 pair_dir=$2 scope=$3 retention_candidate=$4
     shift 4
     core=/sys/module/nvidia_rs
-    retention=/sys/module/nvidia_rs_dma_retention
     [ -d "$core" ] || return 0
 
     require_loaded_module_build_id nvidia_rs || return 1
@@ -101,12 +118,7 @@ save_dma_retention_core() (
     save_matching_module_image nvidia_rs "$work/core-build-id" "$work/nvidia_rs.ko" \
         "$dir/nvidia_rs.ko" "$@" || return 1
     save_module_parameters nvidia_rs "$work" || return 1
-    if [ -d "$retention" ]; then
-        cp -- "$retention/notes/.note.gnu.build-id" "$work/retention-build-id" || return 1
-        save_retention_image "$dir" "$pair_dir" "$work" "$retention_candidate" || return 1
-    else
-        touch "$work/no-retention" || return 1
-    fi
+    save_loaded_retention "$dir" "$pair_dir" "$work" "$retention_candidate" || return 1
     if [ "$scope" = pair ]; then
         for name in $(nvdriver_companion_modules); do
             [ -d "/sys/module/$name" ] || continue
@@ -139,6 +151,17 @@ save_retention_image() (
     save_matching_module_image "$name" "$work/retention-build-id" "$work/$name.ko" \
         "$dir/$name.ko" "$pair_dir/$name.ko" "$pair_dir/$name.ko.gz" \
         "$pair_dir/$name.ko.xz" "$pair_dir/$name.ko.zst" "kernel-open/$name.ko" "${4:-}"
+)
+
+save_loaded_retention() (
+    retention=/sys/module/nvidia_rs_dma_retention
+    if [ -d "$retention" ]; then
+        require_loaded_module_build_id nvidia_rs_dma_retention || return 1
+        cp -- "$retention/notes/.note.gnu.build-id" "$3/retention-build-id" || return 1
+        save_retention_image "$@"
+    else
+        touch "$3/no-retention"
+    fi
 )
 
 save_matching_module_image() (

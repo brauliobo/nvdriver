@@ -15,6 +15,7 @@ RETENTION = "nvidia_rs_dma_retention"
 BUILD_ID = ".note.gnu.build-id"
 HOOKS = r"""
 make() {
+    [ "${FAIL_BUILD:-0}" = 0 ] || return 96
     if [ -f /work/policy-during-build ]; then
         flock /run/nvdriver-dma-retention.lock cp /work/policy-during-build /work/modprobe.d/10-site.conf
     fi
@@ -55,6 +56,39 @@ modprobe() {
             fi
             /work/host-tools/modprobe -C /etc/modprobe.d -c ;;
         hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
+        nvidia_rs)
+            shift
+            printf '%s\n' "$*" >> /work/modprobe-events
+            local directive module arguments cmdline arg name
+            local -a options=() explicit=("$@")
+            local -A overridden=()
+            for arg; do
+                name=${arg%%=*}
+                overridden[${name//-/_}]=1
+            done
+            local rule=
+            while read -r directive module arguments; do
+                [ "$module" = nvidia_rs ] || continue
+                if [ "$directive" = options ]; then
+                    eval "set -- $arguments"
+                    for arg; do
+                        name=${arg%%=*}
+                        [ "${overridden[${name//-/_}]:-0}" = 1 ] || options+=("$arg")
+                    done
+                elif [ "$directive" = install ]; then
+                    rule=$arguments
+                fi
+            done < <(/work/host-tools/modprobe -C /etc/modprobe.d -c)
+            if [ -n "$rule" ]; then
+                printf -v cmdline '%q ' "${options[@]}" "${explicit[@]}"
+                [ "${#options[@]}" -gt 0 ] || [ "${#explicit[@]}" -gt 0 ] || cmdline=
+                rule=${rule//\$CMDLINE_OPTS/$cmdline}
+                bash -c "${rule//\/bin\/sh/\/bin\/bash}"
+            else
+                . /work/tools/dma_retention_module.sh
+                insmod_with_supported_nvdriver_args /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko \
+                    "${options[@]}" "${explicit[@]}"
+            fi ;;
         *) return 1 ;;
     esac
 }
@@ -91,10 +125,15 @@ insmod() {
         shift
         printf '%s\n' "$@" > /work/modprobe-args
         mkdir -p /sys/module/nvidia_rs/parameters
+        printf '*\n' > /sys/module/nvidia_rs/parameters/pci_target
         for option in "$@"; do
             local name=${option%%=*}
             printf '%s\n' "${option#*=}" > "/sys/module/nvidia_rs/parameters/${name//-/_}"
         done
+        if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then
+            local gpu_b=/proc/driver/nvidia/gpus/0000:02:00.0
+            printf 'Device Minor: \t 0\n' > "$gpu_b/information"
+        fi
         if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
             mkdir /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs
             printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
@@ -158,13 +197,18 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
             cat >/dev/null ;;
-        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cat:/run/*|tee:/run/*|objcopy:/run/*|cmp:*) "$@" ;;
+        systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*) "$@" ;;
         bash:*)
             case "$3" in
                 --list-bound)
                     if [ -f /work/nvidiactl-mounted ]; then printf 'nvidiactl\n'; fi
+                    if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then printf 'nvidia1\n'; fi
                     if [ -f /work/nvidia-modeset-mounted ]; then printf 'nvidia-modeset\n'; fi ;;
                 --bind)
+                    if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then
+                        printf '%s\n' "$*" >> /work/gpu-alias-events
+                        return
+                    fi
                     if [ "$#" -eq 3 ]; then
                         if [ "${CHECK_ALIAS_POLICY:-0}" = 1 ]; then
                             touch /work/nvidiactl-mounted
@@ -177,13 +221,23 @@ sudo() {
                     touch /work/nvidiactl-mounted
                     echo bind >> /work/alias-events ;;
                 --unbind)
+                    if [ "${CHECK_GPU_ALIAS:-0}" = 1 ]; then
+                        printf '%s\n' "$*" >> /work/gpu-alias-events
+                        return
+                    fi
                     [ "$4:$5:$#" = --only:nvidiactl:5 ] || [ "$4:$5:${6:-}:$#" = --only:nvidiactl:nvidia-modeset:6 ] || return 99
                     rm -f /work/nvidiactl-mounted /work/nvidia-modeset-mounted
                     echo unmount >> /work/alias-events ;;
                 *) return 98 ;;
             esac ;;
         depmod:*)
-            sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko >> /work/depmod-events ;;
+            if [ "${FAIL_RESTORE_DEPMOD:-0}" = 1 ] &&
+               [ -e /lib/modules/test-kernel/updates/nvdriver/previous-install ]; then
+                return 92
+            fi
+            if [ -e /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko ]; then
+                sha256sum /lib/modules/test-kernel/updates/nvdriver/nvidia_rs.ko >> /work/depmod-events
+            fi ;;
         install:*|systemctl:*) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
@@ -320,9 +374,17 @@ class InstallPreGspFirmware(unittest.TestCase):
                 binding.mkdir(parents=True)
                 if not settings.get("LEGACY_RUNNING_CORE"):
                     (retention / "holders/nvidia_rs").mkdir(parents=True)
+            (work / "proc-driver").mkdir()
+            if settings.get("CHECK_GPU_ALIAS") == "1":
+                for minor, bdf in enumerate(("0000:01:00.0", "0000:02:00.0")):
+                    (binding.parent / bdf).mkdir(exist_ok=True)
+                    gpu = work / "proc-driver/nvidia/gpus" / bdf
+                    gpu.mkdir(parents=True)
+                    (gpu / "information").write_text(f"Device Minor: \t {minor}\n")
             if previous_core is not None:
                 installed = work / "modules/test-kernel/updates/nvdriver"
                 installed.mkdir(parents=True)
+                (installed / "previous-install").touch()
                 disk_core = previous_module
                 if previous_core == "different":
                     disk_core, _ = self.module_with_build_id(work, "unrelated")
@@ -396,6 +458,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     options.extend(["--setenv", name, value])
             sandbox = [
                 *self.sandbox, "--dev", "/dev", "--proc", "/proc", "--bind", str(work / "sys"), "/sys",
+                "--bind", str(work / "proc-driver"), "/proc/driver",
                 "--bind", str(work / "modules"), "/usr/lib/modules",
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
@@ -415,18 +478,47 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 pending = work / "run/nvdriver-activation.pending"
                 self.assertTrue(pending.exists())
+                self.assertFalse((installed / "previous-install").exists())
                 self.assertEqual(core_note.read_bytes(), note)
                 self.assertIn("runtime_engines=1", (work / "modprobe-args").read_text())
                 if settings["INTERRUPT_AFTER_ACTIVATION"] == "legacy marker":
                     (work / "run/nvdriver-core-rollback/replacement-build-id").unlink()
+                recovery = [*sandbox, "--unsetenv", "INTERRUPT_AFTER_ACTIVATION", "--setenv", "FAIL_BUILD", "1"]
+                if settings.get("FAIL_RESTORE_DEPMOD"):
+                    result = subprocess.run([*recovery, "/bin/bash", "/work/install.sh"],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertIn("could not refresh module dependencies after rollback", result.stderr)
+                    self.assertNotIn("Previous driver activation restored", result.stderr)
+                    self.assertTrue(pending.exists())
+                    self.assertTrue(list((work / "modules").glob(".nvdriver.*")))
+                    recovery += ["--unsetenv", "FAIL_RESTORE_DEPMOD"]
                 result = subprocess.run(
-                    [*sandbox, "--unsetenv", "INTERRUPT_AFTER_ACTIVATION", "/bin/bash", "/work/install.sh"],
+                    [*recovery, "/bin/bash", "/work/install.sh"],
                     capture_output=True, text=True, timeout=15)
                 self.assertIn("Previous driver activation restored", result.stderr)
                 self.assertEqual(core_note.read_bytes(), note)
                 self.assertIn("runtime_engines=N", (work / "modprobe-args").read_text())
                 self.assertFalse(pending.exists())
+                self.assertTrue((installed / "previous-install").exists())
+                self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
+                self.assertEqual(len((work / "depmod-events").read_text().splitlines()), 2)
+                self.assertEqual((work / "nvidiactl-mounted").exists(), mounted_alias)
+                self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
                 return result
+            if settings.get("CHECK_GPU_ALIAS") == "1":
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual((work / "gpu-alias-events").read_text().splitlines(), [
+                    "bash tools/bind_dev_nodes.sh --unbind --only nvidia1",
+                    "bash tools/bind_dev_nodes.sh --bind --only nvidia0",
+                ])
+                return proc
+            if settings.get("CHECK_MANAGED_RULE") == "1":
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual((work / "modprobe-events").read_text().strip(), "pci_target=0000:02:00.0")
+                self.assertIn("uvm_sysfs_compat=1", (work / "modprobe-args").read_text())
+                self.assertEqual((modprobe_config / "nvdriver.conf").read_text(), managed_config)
+                self.assertFalse((work / "modprobe.conf").exists())
+                return proc
             if settings.get("CHECK_PCI_TARGET") == "1":
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertFalse(binding.exists())
@@ -467,16 +559,20 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 if settings.get("FAIL_PAIR_STAGE"):
                     self.assertFalse((work / "module-commands").exists())
                     self.assertTrue(binding.exists())
+                if settings.get("CHECK_DEFERRED_SWITCH"):
+                    self.assertFalse((work / "module-commands").exists())
+                    self.assertTrue(binding.exists())
                 if settings.get("LEGACY_RUNNING_CORE"):
                     self.assertTrue((work / "run/nvdriver-core-rollback/no-retention").is_file())
                 return proc
             if settings.get("FAIL_NEW_CORE"):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                pinned = settings.get("REPLACEMENT_CLAIMS") == "1"
+                disk_restore_failed = settings.get("FAIL_PAIR_RECOVERY") == "1"
+                pair_restored = settings.get("REPLACEMENT_CLAIMS") != "1" and not disk_restore_failed
                 desktop = settings.get("LOADED_DESKTOP", "").split()
                 expected = [f"rmmod {name}" for name in reversed(desktop)]
                 expected += ["rmmod nvidia_rs", f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"]
-                if not pinned:
+                if pair_restored:
                     expected.extend([f"rmmod {RETENTION}", f"insmod {RETENTION}", "insmod nvidia_rs"])
                     failure = settings.get("FAIL_RESTORE_DESKTOP")
                     for name in desktop:
@@ -491,19 +587,21 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                                  "nvidia_rs_modeset_bridge", "nvidia_rs_peermem"):
                         self.assertEqual((work / "sys/module" / name).exists(), name in restored)
                 self.assertEqual((work / "module-commands").read_text().splitlines(), expected)
-                self.assertEqual(core_note.exists(), not pinned)
-                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), note if pinned else previous)
-                if not pinned:
+                self.assertEqual(core_note.exists(), pair_restored)
+                self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous if pair_restored else note)
+                if pair_restored:
                     self.assertEqual(core_note.read_bytes(), previous)
                 displaced = list((work / "modules").glob(".nvdriver.*"))
                 depmod = (work / "depmod-events").read_text().splitlines()
-                if settings.get("FAIL_PAIR_RECOVERY"):
+                if disk_restore_failed:
                     self.assertEqual(len(displaced), 1)
                     self.assertEqual((displaced[0] / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
                     self.assertIn("could not restore the previous installation", proc.stderr)
+                    self.assertNotIn("previous nvidia_rs core restored", proc.stderr)
                     self.assertEqual(len(depmod), 1)
                 else:
-                    self.assertEqual(displaced, [])
+                    pending = not pair_restored or settings.get("FAIL_RESTORE_ALIAS") or settings.get("FAIL_RESTORE_DESKTOP")
+                    self.assertEqual(len(displaced), int(bool(pending)))
                     self.assertEqual((installed / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
                     self.assertEqual((installed / f"{RETENTION}.ko").read_bytes(), previous_module.read_bytes())
                     self.assertEqual(len(depmod), 2)
@@ -536,7 +634,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                         self.assertEqual((work / "sys/module/nvidia_rs_drm").is_dir(), not still_failing)
                 if settings.get("FAIL_RESTORE_ALIAS"):
                     pending = work / "run/nvdriver-activation.pending"
-                    aliases = work / "run/nvdriver-devnodes.was-bound"
+                    aliases = work / "run/nvdriver-core-rollback/device-aliases"
                     self.assertTrue(pending.is_file())
                     self.assertEqual(aliases.read_text(), "nvidiactl\n")
                     self.assertFalse((work / "service-active").exists())
@@ -555,7 +653,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual((rollback / "nvidia_rs.ko").read_bytes(), previous_module.read_bytes())
                 self.assertFalse(core_note.exists())
                 self.assertFalse((work / "nvidiactl-mounted").exists())
-                self.assertEqual((work / "run/nvdriver-devnodes.was-bound").exists(), mounted_alias)
+                self.assertTrue((work / "run/nvdriver-core-rollback/device-aliases").exists())
                 if interrupted == "zero refs":
                     self.assertEqual((retention / "refcnt").read_text(), "0\n")
                     result = subprocess.run([*sandbox, "/bin/bash", "/work/install.sh"],
@@ -706,7 +804,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(events.read_text().splitlines() if events.exists() else [],
                          (["stop", "start"] if restored else ["stop"]) if persistenced else [])
         self.assertEqual((work / "nvidiactl-mounted").exists(), mounted_alias and restored)
-        self.assertEqual((work / "run/nvdriver-devnodes.was-bound").exists(), mounted_alias and not restored)
+        self.assertEqual((work / "run/nvdriver-core-rollback/device-aliases").exists(), not restored)
         aliases = work / "alias-events"
         self.assertEqual(aliases.read_text().splitlines() if aliases.exists() else [],
                          (["unmount", "bind"] if restored else ["unmount"]) if mounted_alias else [])
@@ -947,6 +1045,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         )
         self.assertEqual(args, ["runtime_engines=1"])
         self.assertIsNone(config)
+
+    def test_opt_out_activates_through_the_saved_managed_rule(self):
+        _, _, _, config = self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        self.exercise(PACKS, CONFIGURE_MODPROBE="0", managed_config=config, CHECK_MANAGED_RULE="1",
+                      MODPROBE_ARGS="pci_target=0000:02:00.0")
+
+    def test_activation_binds_the_retained_gpu_at_its_new_minor(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                      CHECK_GPU_ALIAS="1", BIND_DEV_NODES="1", MODPROBE_ARGS="pci_target=0000:02:00.0")
+
+    def test_interrupted_activation_retries_depmod_and_restores_aliases(self):
+        self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="same as replacement",
+                      mounted_alias=True, BIND_DEV_NODES="1", INTERRUPT_AFTER_ACTIVATION="1", FAIL_RESTORE_DEPMOD="1")
+
+    def test_failed_deferred_publication_keeps_running_modules(self):
+        self.exercise(PACKS, retention_refs=2, working_core=True, previous_core="matching",
+                      FAIL_PAIR_SWITCH="1", CHECK_DEFERRED_SWITCH="1")
 
     def test_rechecks_policy_saved_during_build_under_activation_lock(self):
         cases = (
