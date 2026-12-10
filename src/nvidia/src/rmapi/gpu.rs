@@ -5114,6 +5114,7 @@ pub struct UserSharedDataPoll {
 
 pub(super) const SEMSURF_WAITERS_PER_CLIENT: usize = 128;
 const MAX_SEMSURF_WAITERS: usize = 512;
+const SEMSURF_KERNEL_WAITER_RESERVE: usize = 128;
 
 /// Shared backing state of an `NV_SEMAPHORE_SURFACE` (`0x00da`) across `DUP_OBJ` aliases.
 /// Backing `memory::Object` descriptors live in `GpuClasses::memory` under `(0, sem_pin)`
@@ -6626,21 +6627,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Result<usize, NvStatus> {
-        if self
-            .semsurf_waiters
-            .iter()
-            .flatten()
-            .filter(|w| w.client == waiter.client)
-            .count()
-            >= SEMSURF_WAITERS_PER_CLIENT
-        {
+        let mut live = 0;
+        let mut client_waiters = 0;
+        for current in self.semsurf_waiters.iter().flatten() {
+            live += 1;
+            client_waiters += usize::from(current.client == waiter.client);
+        }
+        if client_waiters >= SEMSURF_WAITERS_PER_CLIENT {
             return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if waiter.callback_fn == 0 && live >= MAX_SEMSURF_WAITERS - SEMSURF_KERNEL_WAITER_RESERVE {
+            return Err(status::NO_MEMORY);
         }
         let has_threshold = self.find_semsurf(waiter.semsurf_id).is_some_and(|surface| {
             Self::monitored_threshold_surface(&self.memory, &self.semsurfs, &surface).is_some()
         });
         if has_threshold {
-            let live = self.semsurf_waiters.iter().flatten().count();
             if !self
                 .pending_semsurf_thresholds
                 .reserve_extra(live.saturating_add(1))
@@ -15466,5 +15468,49 @@ mod waiter_tests {
             .map(|w| w.new_val)
             .collect();
         assert_eq!(left, [12, 21]);
+    }
+
+    #[test]
+    fn semsurf_waiter_admission_reserves_slots_for_kernel_callbacks() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let mut waiter = SemSurfWaiter {
+            semsurf_id:    1,
+            gpu:           5,
+            client:        1,
+            handle:        3,
+            index:         0,
+            wait_val:      1,
+            new_val:       0,
+            notify_handle: 0,
+            callback_fn:   0,
+            callback_arg:  0,
+            os_record:     0,
+            atomic_pinned: false,
+            order:         0,
+        };
+        for client in 1..=3 {
+            waiter.client = client;
+            for _ in 0..128 {
+                assert!(classes.add_semsurf_waiter(waiter).is_ok());
+            }
+        }
+        assert_eq!(classes.add_semsurf_waiter(waiter), Err(status::INSUFFICIENT_RESOURCES));
+
+        waiter.client = 4;
+        assert_eq!(classes.add_semsurf_waiter(waiter), Err(status::NO_MEMORY));
+        assert_eq!(classes.semsurf_waiters.count(), 384);
+        assert!(classes.semsurf_waiters.iter().flatten().all(|w| w.client != waiter.client));
+
+        waiter.callback_fn = 1;
+        for _ in 0..128 {
+            assert!(classes.add_semsurf_waiter(waiter).is_ok());
+        }
+        assert_eq!(classes.semsurf_waiters.count(), 512);
+        waiter.client = 5;
+        assert_eq!(classes.add_semsurf_waiter(waiter), Err(status::NO_MEMORY));
+
+        classes.semsurf_waiters.clear_slot(0).unwrap();
+        waiter.callback_fn = 0;
+        assert_eq!(classes.add_semsurf_waiter(waiter), Err(status::NO_MEMORY));
     }
 }
