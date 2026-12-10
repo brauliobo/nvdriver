@@ -277,37 +277,41 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 	nv_vdev->bar0_len = pci_resource_len(pdev, 0);
 	nv_vdev->bar0_io = pci_iomap(pdev, 0, 0);
 	if (!nv_vdev->bar0_io) {
-		vfio_pci_core_disable(&nv_vdev->core_vdev);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto disable;
 	}
 
 	if (pci_resource_len(pdev, 3) > 0) {
 		nv_vdev->bar3_len = pci_resource_len(pdev, 3);
 		nv_vdev->bar3_io = ioremap(pci_resource_start(pdev, 3),
 					   nv_vdev->bar3_len);
-		if (!nv_vdev->bar3_io)
-			nv_vdev->bar3_len = 0;
+		if (!nv_vdev->bar3_io) {
+			ret = -ENOMEM;
+			goto unmap_bar0;
+		}
 	}
 
 	ret = nv_rs_vfio_reattach_mediator(nv_vdev);
-	if (ret < 0) {
-		if (nv_vdev->bar3_io) {
-			iounmap(nv_vdev->bar3_io);
-			nv_vdev->bar3_io = NULL;
-			nv_vdev->bar3_len = 0;
-		}
-		if (nv_vdev->bar0_io) {
-			pci_iounmap(pdev, nv_vdev->bar0_io);
-			nv_vdev->bar0_io = NULL;
-			nv_vdev->bar0_len = 0;
-		}
-		vfio_pci_core_disable(&nv_vdev->core_vdev);
-		return ret;
-	}
+	if (ret < 0)
+		goto unmap_bar3;
 
 	vfio_pci_core_finish_enable(&nv_vdev->core_vdev);
 	nv_vdev->core_vdev.bar_mmap_supported[VFIO_PCI_BAR0_REGION_INDEX] = false;
 	return 0;
+
+unmap_bar3:
+	if (nv_vdev->bar3_io) {
+		iounmap(nv_vdev->bar3_io);
+		nv_vdev->bar3_io = NULL;
+	}
+unmap_bar0:
+	nv_vdev->bar3_len = 0;
+	pci_iounmap(pdev, nv_vdev->bar0_io);
+	nv_vdev->bar0_io = NULL;
+disable:
+	nv_vdev->bar0_len = 0;
+	vfio_pci_core_disable(&nv_vdev->core_vdev);
+	return ret;
 }
 
 static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
@@ -424,6 +428,7 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 
 	u32 max_vecs = 1;
 
+	lockdep_assert_held(&nv_vdev->lock);
 	minsz = offsetofend(struct vfio_irq_set, count);
 	if (copy_from_user(&hdr, (void __user *)arg, minsz))
 		return -EFAULT;
@@ -527,6 +532,18 @@ static long nv_rs_vfio_ioctl(struct vfio_device *core_vdev, unsigned int cmd,
 
 	if (cmd == VFIO_DEVICE_RESET)
 		return nv_rs_vfio_reattach_mediator(nv_vdev);
+
+	if (cmd == VFIO_DEVICE_GET_INFO) {
+		struct vfio_device_info __user *info = (void __user *)arg;
+		u32 flags;
+
+		ret = vfio_pci_core_ioctl(core_vdev, cmd, arg);
+		if (ret)
+			return ret;
+		if (get_user(flags, &info->flags))
+			return -EFAULT;
+		return put_user(flags | VFIO_DEVICE_FLAGS_RESET, &info->flags);
+	}
 
 	if (cmd == VFIO_DEVICE_SET_IRQS) {
 		mutex_lock(&nv_vdev->lock);
