@@ -576,6 +576,50 @@ fn rx_link_refuses_entries_inside_the_peer_header() {
 }
 
 #[test]
+fn tx_create_can_retry_after_head_reset_is_refused() {
+    let (head, tail) = (gsp_queue_head(0), gsp_queue_tail(0));
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: Some(head),
+    };
+    let mut q = Msgq::new();
+    let mut header = [0; TX_HEADER_BYTES];
+    let mut write_header = |bytes: &[u8; TX_HEADER_BYTES]| {
+        header = *bytes;
+        true
+    };
+    regs.values[LogRegs::idx(head)] = 3;
+
+    assert_eq!(
+        q.tx_create(&mut regs, 112, 16, 4, 3, head, tail, &mut write_header),
+        -5
+    );
+    assert!(!q.tx_linked());
+    assert_eq!(q.tx_write_buffer(&mut regs, 0), None);
+    assert_eq!(regs.values[LogRegs::idx(head)], 3);
+
+    regs.refuse = None;
+    assert_eq!(
+        q.tx_create(&mut regs, 112, 16, 4, 3, head, tail, &mut write_header),
+        0
+    );
+    assert!(q.tx_linked());
+    assert_eq!(q.tx_write_buffer(&mut regs, 0), Some(q.tx.entry_off));
+    assert_eq!(regs.values[LogRegs::idx(head)], 0);
+    assert_eq!(TxHeader::from_bytes(&header), Some(q.tx));
+
+    let mut q = Msgq::new();
+    regs.log.clear();
+    assert_eq!(
+        q.tx_create(&mut regs, 112, 16, 4, 3, head, tail, |_| false),
+        -1
+    );
+    assert!(q.tx_linked());
+    assert!(regs.log.is_empty());
+}
+
+#[test]
 fn rx_link_can_retry_after_tail_reset_is_refused() {
     let mut regs = LogRegs {
         values: [0; 0x100],

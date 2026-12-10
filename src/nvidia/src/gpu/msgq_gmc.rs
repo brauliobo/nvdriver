@@ -191,16 +191,21 @@ impl Msgq {
             msg_count: (size - entry_off) / msg_size,
             entry_off,
         };
+        let status = if write_header(&self.tx.to_bytes()) {
+            if let Err(err) = regs.write_checked(reg_head, 0, || {}) {
+                return err;
+            }
+            0
+        } else {
+            -1
+        };
         self.tx_linked = true;
         self.tx_write_ptr = 0;
         self.rx_avail = 0;
         self.tx_free = self.tx.msg_count;
         self.reg_tx_head = reg_head;
         self.reg_tx_tail = reg_tail;
-        if !write_header(&self.tx.to_bytes()) {
-            return -1;
-        }
-        regs.write_checked(reg_head, 0, || {}).err().unwrap_or(0)
+        status
     }
 
     /// `msgqRxLink` with the peer's header already read from its backing store (`their`); 0 or the reference's

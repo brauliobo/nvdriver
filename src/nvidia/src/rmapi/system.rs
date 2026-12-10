@@ -300,11 +300,23 @@ impl GpuTable {
             .and_then(|gpu| gpu.facts.as_ref())
     }
     pub fn facts_mut(&mut self, gpu_id: u32) -> Option<&mut GpuFacts> {
-        self.gpus
+        self.facts_and_attached_mobile_mut(gpu_id)
+            .map(|(facts, _)| facts)
+    }
+
+    pub fn facts_and_attached_mobile_mut(
+        &mut self,
+        gpu_id: u32,
+    ) -> Option<(&mut GpuFacts, Option<&mut bool>)> {
+        let gpu = self
+            .gpus
             .iter_mut()
             .flatten()
-            .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .and_then(|gpu| gpu.facts.as_mut())
+            .find(|gpu| gpu.card.gpu_id == gpu_id)?;
+        Some((
+            gpu.facts.as_mut()?,
+            gpu.attached.as_mut().map(|gpu| &mut gpu.flags.mobile),
+        ))
     }
     pub fn set_facts(&mut self, gpu_id: u32, facts: GpuFacts) -> Result<(), i32> {
         let gpu = self

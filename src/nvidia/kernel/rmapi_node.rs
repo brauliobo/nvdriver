@@ -179,9 +179,12 @@ pub(crate) unsafe fn ga10x_facts(
     uuid: Option<[u8; 16]>,
     mobile: bool,
 ) -> Result<bool, i32> {
-    ga10x_facts_with(pci, gpu_id, base, last, uuid, mobile, |pci, callback, context| unsafe {
-        nv_rs_pci_call_while_operational(pci, Some(callback), context)
-    })
+    ga10x_facts_with(
+        pci, gpu_id, base, last, uuid, mobile,
+        #[cfg(test)]
+        |_| {},
+        |pci, callback, context| unsafe { nv_rs_pci_call_while_operational(pci, Some(callback), context) },
+    )
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -192,6 +195,7 @@ fn ga10x_facts_with(
     last: u64,
     uuid: Option<[u8; 16]>,
     mobile: bool,
+    #[cfg(test)] before_commit: fn(*mut c_void),
     guard: impl FnOnce(*mut c_void, unsafe extern "C" fn(*mut c_void), *mut c_void) -> i32,
 ) -> Result<bool, i32> {
     struct Facts {
@@ -202,13 +206,17 @@ fn ga10x_facts_with(
         uuid: Option<[u8; 16]>,
         mobile: bool,
         result: Result<bool, i32>,
+        #[cfg(test)]
+        before_commit: fn(*mut c_void),
     }
 
     unsafe extern "C" fn publish(context: *mut c_void) {
         unsafe {
             let input = &mut *context.cast::<Facts>();
             let Some(node) = RMAPI_NODE_PTR.as_mut() else { return };
-            let Some(facts) = node.gpus.facts_mut(input.gpu_id) else { return };
+            let Some((facts, attached_mobile)) = node.gpus.facts_and_attached_mobile_mut(input.gpu_id) else {
+                return;
+            };
             let previous = (facts.video, facts.mobile, facts.uuid);
             if nv_rs_pci_is_aer_recovering(input.pci) {
                 input.result = Err(EIO);
@@ -219,17 +227,29 @@ fn ga10x_facts_with(
             if let Some(uuid) = input.uuid {
                 facts.uuid = uuid;
             }
+            let previous_mobile = attached_mobile.map(|mobile| {
+                let previous = mem::replace(mobile, input.mobile);
+                (mobile, previous)
+            });
+            #[cfg(test)]
+            (input.before_commit)(input.pci);
             if nv_rs_pci_is_aer_recovering(input.pci) {
                 (facts.video, facts.mobile, facts.uuid) = previous;
+                if let Some((mobile, previous)) = previous_mobile {
+                    *mobile = previous;
+                }
                 input.result = Err(EIO);
                 return;
             }
-            node.gpus.set_mobile(input.gpu_id, input.mobile);
             input.result = Ok(true);
         }
     }
 
-    let mut facts = Facts { pci, gpu_id, base, last, uuid, mobile, result: Ok(false) };
+    let mut facts = Facts {
+        pci, gpu_id, base, last, uuid, mobile, result: Ok(false),
+        #[cfg(test)]
+        before_commit,
+    };
     match guard(pci, publish, ptr::from_mut(&mut facts).cast()) {
         0 => facts.result,
         rc => Err(rc),
@@ -239,6 +259,8 @@ fn ga10x_facts_with(
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 #[test]
 fn ga10x_facts_are_published_inside_the_pci_guard() {
+    use nv_rs_core::rmapi::client::SystemView;
+
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -256,12 +278,15 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
     let mut gpu: RmapiGpu = unsafe { mem::zeroed() };
     gpu.slot = gpu_id as u8;
     let read_facts = || unsafe {
-        let facts = (*node).gpus.facts_mut(gpu_id).unwrap();
-        (facts.video.map(|range| (range.base, range.last)), facts.uuid, facts.mobile)
+        let gpus = &(*node).gpus;
+        let facts = gpus.facts(gpu_id).unwrap();
+        let attached_mobile = gpus.attached(0).unwrap().flags.mobile;
+        (facts.video.map(|range| (range.base, range.last)), facts.uuid, facts.mobile, attached_mobile)
     };
     unsafe {
         assert_eq!(nv_rs_rmapi_init(node), 0);
         assert_eq!(nv_rs_rmapi_gpu_add(node, &gpu), 0);
+        assert_eq!((*node).gpus.open(0), Ok(()));
     }
     let initial = read_facts();
     let pci = unsafe { fixture_pci_create() };
@@ -272,7 +297,7 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
 
     unsafe { fixture_pci_set_aer_recovering(pci, false) };
     assert_eq!(
-        ga10x_facts_with(pci, gpu_id, base, last, Some(uuid), true, |pci, callback, ctx| unsafe {
+        ga10x_facts_with(pci, gpu_id, base, last, Some(uuid), true, |_| {}, |pci, callback, ctx| unsafe {
             assert!(!nv_rs_pci_is_aer_recovering(pci));
             fixture_pci_set_aer_recovering(pci, true);
             callback(ctx);
@@ -281,31 +306,44 @@ fn ga10x_facts_are_published_inside_the_pci_guard() {
         Err(-5)
     );
     assert_eq!(read_facts(), initial);
+    unsafe { fixture_pci_set_aer_recovering(pci, false) };
+    assert_eq!(
+        ga10x_facts_with(
+            pci, gpu_id, base, last, Some(uuid), true,
+            |pci| unsafe {
+                assert!(!nv_rs_pci_is_aer_recovering(pci));
+                fixture_pci_set_aer_recovering(pci, true);
+            },
+            |pci, callback, ctx| unsafe { nv_rs_pci_call_while_operational(pci, Some(callback), ctx) },
+        ),
+        Err(EIO)
+    );
+    assert_eq!(read_facts(), initial);
     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 
     assert_eq!(
-        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_, _, _| -5),
+        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_| {}, |_, _, _| -5),
         Err(-5)
     );
     assert_eq!(read_facts(), initial);
 
     assert_eq!(
-        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_, callback, ctx| {
+        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_| {}, |_, callback, ctx| {
             assert_eq!(read_facts(), initial);
             unsafe { callback(ctx) };
-            assert_eq!(read_facts(), (Some((base, last)), uuid, true));
+            assert_eq!(read_facts(), (Some((base, last)), uuid, true, true));
             0
         }),
         Ok(true)
     );
     assert_eq!(
-        ga10x_facts_with(ptr::null_mut(), gpu_id + 1, base, last, Some(uuid), true, |_, callback, ctx| {
+        ga10x_facts_with(ptr::null_mut(), gpu_id + 1, base, last, Some(uuid), true, |_| {}, |_, callback, ctx| {
             unsafe { callback(ctx) };
             0
         }),
         Ok(false)
     );
-    assert_eq!(read_facts(), (Some((base, last)), uuid, true));
+    assert_eq!(read_facts(), (Some((base, last)), uuid, true, true));
     unsafe { RMAPI_NODE_PTR = ptr::null_mut() };
 }
 
