@@ -17243,7 +17243,7 @@ mod tests {
             test_iface_registry,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
-        use nv_rs_core::uvm::interface_dispatch::{MAX_UVM_SESSIONS, UvmChannelState};
+        use nv_rs_core::uvm::interface_dispatch::{MAX_UVM_SESSIONS, MAX_UVM_SESSION_COMPLETIONS, UvmChannelState};
 
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
@@ -17364,7 +17364,8 @@ mod tests {
             status::INVALID_OBJECT_HANDLE.0
         );
 
-        let held: [u64; 64] = core::array::from_fn(|i| complete(0x100_0000 + i as u64 * 0x10000));
+        let held: [u64; MAX_UVM_SESSION_COMPLETIONS * 2] =
+            core::array::from_fn(|i| complete(0x100_0000 + i as u64 * 0x10000));
         let live: [u64; MAX_UVM_SESSIONS - 1] =
             core::array::from_fn(|_| unsafe { test_iface_registry() }.session_create().unwrap().0);
         let deferred = defer(0x200_0000);
@@ -17376,13 +17377,15 @@ mod tests {
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
         let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(held[0]) }, status::OK.0);
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(held[0]) },
-            status::INVALID_OBJECT_HANDLE.0
-        );
-        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
-        for handle in held[1..].iter().copied().chain(live).chain([replacement]) {
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(live[0]) }, status::OK.0);
+        let (dropped, retained) = held.split_at(held.len() + 1 - MAX_UVM_SESSION_COMPLETIONS);
+        for &session in dropped {
+            assert_eq!(
+                unsafe { nv_rs_uvm_iface_session_destroy(session) },
+                status::INVALID_OBJECT_HANDLE.0
+            );
+        }
+        for handle in retained.iter().chain(&live[1..]).copied().chain([deferred, replacement]) {
             assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
         }
     }

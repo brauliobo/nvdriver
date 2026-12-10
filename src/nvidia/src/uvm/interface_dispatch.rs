@@ -30,6 +30,7 @@ pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub const MAX_UVM_GPUS: usize = 16;
 pub const MAX_UVM_SESSIONS: usize = 32;
+pub const MAX_UVM_SESSION_COMPLETIONS: usize = 32;
 pub const MAX_UVM_DEVICES: usize = 64;
 pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
@@ -537,11 +538,48 @@ enum SessionState {
     Retiring { acknowledge: bool },
 }
 
-pub trait SessionCompletionStorage {
-    fn reserve(&mut self, additional: usize) -> bool;
-    fn push_reserved(&mut self, session: u64);
-    fn take(&mut self, session: u64) -> bool;
-    fn clear(&mut self, keep_capacity: bool);
+struct SessionCompletions {
+    handles: [u64; MAX_UVM_SESSION_COMPLETIONS],
+    len: usize,
+}
+
+impl SessionCompletions {
+    const fn new() -> Self {
+        Self {
+            handles: [0; MAX_UVM_SESSION_COMPLETIONS],
+            len: 0,
+        }
+    }
+
+    fn record(&mut self, session: u64) {
+        if self.len == MAX_UVM_SESSION_COMPLETIONS {
+            self.remove_at(0);
+        }
+        self.handles[self.len] = session;
+        self.len += 1;
+    }
+
+    fn take(&mut self, session: u64) -> bool {
+        let Some(index) = self.handles[..self.len]
+            .iter()
+            .position(|&handle| handle == session)
+        else {
+            return false;
+        };
+        self.remove_at(index);
+        true
+    }
+
+    fn remove_at(&mut self, index: usize) {
+        self.len -= 1;
+        for i in index..self.len {
+            self.handles[i] = self.handles[i + 1];
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -834,10 +872,10 @@ struct CslContextSlot {
 }
 
 /// RM-side state backing all `nvUvmInterface*` exports.
-pub struct UvmInterfaceRegistry<S: PmaStorage, C: SessionCompletionStorage> {
+pub struct UvmInterfaceRegistry<S: PmaStorage> {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
     sessions: [Option<SessionSlot>; MAX_UVM_SESSIONS],
-    session_completions: C,
+    session_completions: SessionCompletions,
     devices: [Option<DeviceSlot>; MAX_UVM_DEVICES],
     address_spaces: [Option<AddressSpaceSlot>; MAX_UVM_ADDRESS_SPACES],
     p2p_objects: [Option<P2pObjectSlot>; MAX_UVM_P2P_OBJECTS],
@@ -865,17 +903,12 @@ pub struct UvmInterfaceRegistry<S: PmaStorage, C: SessionCompletionStorage> {
     next_gpu_va: u64,
 }
 
-impl<S: PmaStorage, C: SessionCompletionStorage> UvmInterfaceRegistry<S, C> {
-    pub const fn with_storage(
-        ats_supported: bool,
-        conf_computing_enabled: bool,
-        pma: S,
-        session_completions: C,
-    ) -> Self {
+impl<S: PmaStorage> UvmInterfaceRegistry<S> {
+    pub const fn with_storage(ats_supported: bool, conf_computing_enabled: bool, pma: S) -> Self {
         Self {
             gpus: [None; MAX_UVM_GPUS],
             sessions: [None; MAX_UVM_SESSIONS],
-            session_completions,
+            session_completions: SessionCompletions::new(),
             devices: [None; MAX_UVM_DEVICES],
             address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
             p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
@@ -998,9 +1031,6 @@ impl<S: PmaStorage, C: SessionCompletionStorage> UvmInterfaceRegistry<S, C> {
             .iter()
             .position(Option::is_none)
             .ok_or(NV_ERR_INSUFFICIENT_RESOURCES)?;
-        if !self.session_completions.reserve(MAX_UVM_SESSIONS) {
-            return Err(status::NO_MEMORY);
-        }
         let handle = self.alloc_handle();
         self.sessions[index] = Some(SessionSlot {
             handle,
@@ -1026,16 +1056,13 @@ impl<S: PmaStorage, C: SessionCompletionStorage> UvmInterfaceRegistry<S, C> {
         self.session_completions.take(session)
     }
 
-    pub fn release_session_completions(&mut self, keep_active_capacity: bool) {
-        let mut has_active = false;
+    pub fn release_session_completions(&mut self) {
         for slot in self.sessions.iter_mut().flatten() {
-            match &mut slot.state {
-                SessionState::Active => has_active = true,
-                SessionState::Retiring { acknowledge } => *acknowledge = false,
+            if let SessionState::Retiring { acknowledge } = &mut slot.state {
+                *acknowledge = false;
             }
         }
-        self.session_completions
-            .clear(keep_active_capacity && has_active);
+        self.session_completions.clear();
     }
 
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
@@ -1067,7 +1094,7 @@ impl<S: PmaStorage, C: SessionCompletionStorage> UvmInterfaceRegistry<S, C> {
         if await_acknowledgment
             && matches!(retired.state, SessionState::Retiring { acknowledge: true })
         {
-            self.session_completions.push_reserved(session);
+            self.session_completions.record(session);
         }
         NvStatus::OK
     }
@@ -3344,7 +3371,7 @@ impl<S: PmaStorage, C: SessionCompletionStorage> UvmInterfaceRegistry<S, C> {
     }
 
     pub fn clear_storage(&mut self) {
-        self.release_session_completions(false);
+        self.release_session_completions();
         self.pma.clear();
     }
 
@@ -3832,42 +3859,11 @@ fn find_first_slot<T: Copy>(
 
 #[cfg(test)]
 mod tests {
-    type UvmInterfaceRegistry = super::UvmInterfaceRegistry<TestPmaStorage, std::vec::Vec<u64>>;
-
-    impl SessionCompletionStorage for std::vec::Vec<u64> {
-        fn reserve(&mut self, additional: usize) -> bool {
-            self.try_reserve(additional).is_ok()
-        }
-
-        fn push_reserved(&mut self, session: u64) {
-            self.push(session);
-        }
-
-        fn take(&mut self, session: u64) -> bool {
-            let Some(index) = self.iter().rposition(|&completed| completed == session) else {
-                return false;
-            };
-            self.swap_remove(index);
-            true
-        }
-
-        fn clear(&mut self, keep_capacity: bool) {
-            if keep_capacity {
-                self.clear();
-            } else {
-                *self = Self::new();
-            }
-        }
-    }
+    type UvmInterfaceRegistry = super::UvmInterfaceRegistry<TestPmaStorage>;
 
     impl UvmInterfaceRegistry {
         fn new(ats: bool, confidential: bool) -> Self {
-            Self::with_storage(
-                ats,
-                confidential,
-                TestPmaStorage::default(),
-                std::vec::Vec::new(),
-            )
+            Self::with_storage(ats, confidential, TestPmaStorage::default())
         }
     }
 
@@ -3875,9 +3871,9 @@ mod tests {
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
-    fn unacknowledged_completions_leave_room_for_all_live_sessions() {
+    fn unread_session_completions_are_bounded_and_leave_room_for_all_live_sessions() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
-        let completed: [u64; 96] = core::array::from_fn(|_| {
+        let completed: [u64; MAX_UVM_SESSION_COMPLETIONS * 3] = core::array::from_fn(|_| {
             let (session, _) = reg.session_create().unwrap();
             let scope = UvmChannelScope::Parent(UvmDestroyParent::Session(session));
             reg.begin_channel_scope_destroy(scope).unwrap();
@@ -3892,8 +3888,13 @@ mod tests {
             reg.session_create().err(),
             Some(NV_ERR_INSUFFICIENT_RESOURCES)
         );
-        for session in completed {
+        let (dropped, retained) = completed.split_at(completed.len() - MAX_UVM_SESSION_COMPLETIONS);
+        for &session in dropped {
+            assert!(!reg.take_completed_retiring_session(session));
+        }
+        for &session in retained {
             assert!(reg.take_completed_retiring_session(session));
+            assert!(!reg.take_completed_retiring_session(session));
         }
     }
 
