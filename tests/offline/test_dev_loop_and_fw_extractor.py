@@ -86,6 +86,7 @@ class TestDevLoopScripts(unittest.TestCase):
             script.write_text(source)
             commands = {
                 "sudo": 'case "$1" in\n'
+                '-n) shift; exec "$0" "$@" ;;\n'
                 'rmmod) exec "$@" ;;\n'
                 'sh) exec "$@" ;;\n'
                 'insmod|bash) printf "%s\\n" "$*" ;;\n'

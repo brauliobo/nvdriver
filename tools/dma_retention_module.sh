@@ -136,15 +136,46 @@ prepare_dma_retention() (
 
 acquire_dma_retention_lock() {
     lock=/run/nvdriver-dma-retention.lock
-    if [ ! -r "$lock" ]; then
-        "$@" sh -c 'umask 022; : >> "$1"' sh "$lock" || return 1
-    fi
+    (umask 077; : >> "$lock") && chmod 0600 "$lock" || return 1
     exec 8< "$lock"
     if ! flock -x -w 10 8; then
         echo "ABORT: could not acquire the nvdriver activation lock." >&2
         exec 8<&-
         return 1
     fi
+}
+
+acquire_sudo_dma_retention_lock() {
+    sudo sh -c ':' || return 1
+    lock_channels=$(mktemp -d) || return 1
+    if ! mkfifo "$lock_channels/hold" "$lock_channels/ready"; then
+        rm -rf "$lock_channels"
+        return 1
+    fi
+    exec 8<> "$lock_channels/hold"
+    (
+        sudo -n sh -c '
+            . "$1"
+            acquire_dma_retention_lock || exit 1
+            printf "locked\n"
+            cat >/dev/null
+        ' sh "$PWD/tools/dma_retention_module.sh"
+    ) < "$lock_channels/hold" > "$lock_channels/ready" 8>&- &
+    lock_holder_pid=$!
+    exec 9< "$lock_channels/ready"
+    rm -rf "$lock_channels"
+    if IFS= read -r lock_ready <&9 && [ "$lock_ready" = locked ]; then
+        exec 9<&-
+        return 0
+    fi
+    exec 9<&-
+    release_sudo_dma_retention_lock
+    return 1
+}
+
+release_sudo_dma_retention_lock() {
+    exec 8>&-
+    wait "$lock_holder_pid"
 }
 
 with_dma_retention_lock() (

@@ -57,10 +57,10 @@ if [[ $option_text =~ [^[:space:]] ]]; then
   echo "ABORT: invalid quoting in MODPROBE_ARGS." >&2
   exit 1
 fi
-if [ "$CONFIGURE_MODPROBE" = 0 ] && [ "$explicit_target" = 0 ]; then
-  saved_options=$(modprobe -c)
+if [ "$explicit_target" = 0 ]; then
+  saved_options=$(sudo modprobe -c)
   while read -r directive module options; do
-    if [[ $directive = options && $module = nvidia_rs && $options =~ $saved_target_pattern ]]; then
+    if [[ $directive = options && $module = nvidia[_-]rs && $options =~ $saved_target_pattern ]]; then
       echo "ABORT: saved nvidia_rs pci_target requires an explicit pci_target in MODPROBE_ARGS." >&2
       exit 1
     fi
@@ -202,51 +202,60 @@ if sb_enabled; then
   done
 fi
 
-acquire_dma_retention_lock sudo
-require_loaded_module_build_id nvidia_rs
-require_loaded_module_build_id nvidia_rs_dma_retention
-echo "== unload =="
-persistenced_pending=/run/nvdriver-persistenced.was-active
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  sudo touch "$persistenced_pending"
-  sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-fi
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
-    [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+unload_driver() {
+  echo "== unload =="
+  if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+    sudo touch "$persistenced_pending"
+    sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+  fi
+  for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
+    if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
   done
-fi
-if [ "$UNLOAD_STOCK" = "1" ]; then
-  for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-    # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-    # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
-    module_list=$(lsmod)
-    if grep -q "^$m " <<<"$module_list"; then
-      if [ "$CONFIGURE_MODPROBE" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
-      else
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+  if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+    for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+      [ -e "$dev" ] || continue
+      echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    done
+  fi
+  if [ "$UNLOAD_STOCK" = "1" ]; then
+    for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
+      # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
+      # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
+      module_list=$(lsmod)
+      if grep -q "^$m " <<<"$module_list"; then
+        if [ "$CONFIGURE_MODPROBE" = "1" ]; then
+          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+        else
+          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+        fi
       fi
-    fi
+    done
+  else
+    echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
+  fi
+  for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+    # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
+    module_list=$(lsmod)
+    if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
   done
-else
-  echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
-fi
-for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
-  # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
-  if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
-done
-module_list=$(lsmod)
-if grep -q '^nvidia_rs ' <<<"$module_list"; then
-  echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
-  echo "       sudo fuser -v /dev/nvidia*" >&2
-  exit 1
-fi
+  if grep -q '^nvidia_rs ' <<<"$module_list"; then
+    echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
+    echo "       sudo fuser -v /dev/nvidia*" >&2
+    exit 1
+  fi
+}
+
+acquire_sudo_dma_retention_lock
+require_loaded_module_build_id nvidia_rs
+activation_status=0
+prepare_dma_retention preflight kernel-open/nvidia_rs_dma_retention.ko || activation_status=$?
+persistenced_pending=/run/nvdriver-persistenced.was-active
+case "$activation_status" in
+  0) unload_driver ;;
+  2) ;;
+  *) exit "$activation_status" ;;
+esac
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
@@ -449,18 +458,21 @@ EOF
   fi
 fi
 
-echo "== reload =="
-if sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}"; then
-  :
-elif [ "$?" = 2 ]; then
-  exec 8<&-
-  echo "WARN: nvdriver files updated on disk." \
-    "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
-  install_volta_forever
-  exit 0
-else
-  exit 1
+if [ "$activation_status" = 0 ]; then
+  echo "== reload =="
+  sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || activation_status=$?
 fi
+case "$activation_status" in
+  0) ;;
+  2)
+    release_sudo_dma_retention_lock
+    echo "WARN: nvdriver files updated on disk." \
+      "Rerun the installer after outstanding DMA claims drain, or restart the host." >&2
+    install_volta_forever
+    exit 0
+    ;;
+  *) exit "$activation_status" ;;
+esac
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -500,5 +512,5 @@ if [ -f "$persistenced_pending" ]; then
   fi
 fi
 
-exec 8<&-
+release_sudo_dma_retention_lock
 install_volta_forever

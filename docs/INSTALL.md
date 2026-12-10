@@ -265,9 +265,9 @@ DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
 image must provide `find`, `sha256sum`, `mktemp`, `cp`, `modinfo`,
 `objcopy`, `modprobe`, and `insmod`, plus `readlink -f` for a split DKMS install and the matching decompressor
 for each compressed module (`gzip` for `.ko.gz`, `xz` for `.ko.xz`,
-and `zstd` for `.ko.zst`). The loader also needs a writable temporary directory
-and `flock`, with a writable `/run` carried over to the root filesystem for the
-shared activation lock.
+and `zstd` for `.ko.zst`). The loader also needs `flock`, `chmod`, a writable
+temporary directory, and a writable `/run` carried over to the root filesystem
+for the shared activation lock.
 If the image cannot include this complete set, leave both modules out of it and
 let the root filesystem activate the driver after it is mounted. The managed
 rule refuses to load a paired driver without its helper.

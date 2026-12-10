@@ -108,7 +108,7 @@ rmmod_wait() {
     return 0
 }
 
-acquire_dma_retention_lock sudo || exit 1
+acquire_sudo_dma_retention_lock || exit 1
 prepare_dma_retention preflight "$KO_DIR/nvidia_rs_dma_retention.ko" || exit 1
 
 REBIND=0
@@ -182,7 +182,7 @@ if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
-exec 8<&-
+release_sudo_dma_retention_lock || exit 1
 UDEV_FAILED=0
 if ! sudo udevadm settle; then
     echo "udev settle failed" >&2
