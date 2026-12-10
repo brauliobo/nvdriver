@@ -2425,6 +2425,52 @@ fn mailbox_invalidate_timeout_requires_checked_destroy() {
 }
 
 #[test]
+fn checked_destroy_validates_bar1_block_before_disabling() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    let root = space.root().unwrap();
+
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        io.bar0.clear();
+        io.bar1_block_read = Some(Ok(invalid));
+        assert_eq!(space.destroy_checked(&mut io, &plan), Err(INVALID_STATE));
+        assert!(!io.bar0.iter().any(|event| event.starts_with("W 1704 ")));
+        assert!(space.is_bound());
+        assert!(!io.released.contains(&root));
+    }
+
+    io.bar0.clear();
+    io.bar1_block_read = Some(Ok(0xf123_4567));
+    assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+    assert!(io.bar0.iter().any(|event| event == "W 1704 41234567"));
+    assert!(io.released.contains(&root));
+}
+
+#[test]
+fn stock_init_uses_bind_busy_bits_for_pri_status() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    io.bind_status = 0xbad0_0000;
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert!(space.is_bound());
+    space.destroy(&mut io, &plan).unwrap();
+    unbind(&mut io).unwrap();
+}
+
+#[test]
 fn checked_bind_and_destroy_reject_pri_status_and_keep_the_root() {
     use crate::rmapi::status::INVALID_STATE;
 

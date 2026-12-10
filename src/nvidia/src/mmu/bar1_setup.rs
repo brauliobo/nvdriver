@@ -1069,15 +1069,15 @@ impl Space {
         io.write32(BAR1_BLOCK, bind)?;
         io.write_combine_flush();
         self.bound = true;
-        if !wait_for_bind(io)? {
+        if !wait_for_bind(io, policy)? {
             if policy == Invalidate::Stock {
                 self.destroy(io, plan)?;
             }
             return Ok(bar2_setup::TIMEOUT);
         }
         if policy == Invalidate::Checked {
-            let block = io.read32(BAR1_BLOCK)?;
-            if is_pri_error(block) || block & (BAR1_BLOCK_ENABLE | BAR1_BLOCK_INSTANCE) != bind {
+            let block = read_bind_register(io, BAR1_BLOCK, policy)?;
+            if block & (BAR1_BLOCK_ENABLE | BAR1_BLOCK_INSTANCE) != bind {
                 return Err(INVALID_STATE);
             }
         }
@@ -2194,11 +2194,12 @@ impl Space {
             self.upper_count = index as u8 + 1;
         }
         if policy == Invalidate::Checked && self.bound {
-            unbind(io)?;
-            if io.read32(BAR1_BLOCK)? & BAR1_BLOCK_ENABLE != 0 {
-                return Err(crate::rmapi::status::INVALID_STATE);
+            let value = read_bind_register(io, BAR1_BLOCK, policy)?;
+            io.write32(BAR1_BLOCK, value & 0x4fff_ffff)?;
+            if read_bind_register(io, BAR1_BLOCK, policy)? & BAR1_BLOCK_ENABLE != 0 {
+                return Err(INVALID_STATE);
             }
-            if !wait_for_bind(io)? {
+            if !wait_for_bind(io, policy)? {
                 return Err(bar2_setup::TIMEOUT);
             }
             self.unbound();
@@ -2242,14 +2243,23 @@ impl Space {
     }
 }
 
-fn wait_for_bind<I: Io>(io: &mut I) -> Result<bool, NvStatus> {
+fn read_bind_register<I: Io>(
+    io: &mut I,
+    register: u32,
+    policy: Invalidate,
+) -> Result<u32, NvStatus> {
+    let word = io.read32(register)?;
+    if policy == Invalidate::Checked && is_pri_error(word) {
+        return Err(INVALID_STATE);
+    }
+    Ok(word)
+}
+
+fn wait_for_bind<I: Io>(io: &mut I, policy: Invalidate) -> Result<bool, NvStatus> {
     io.bind_timeout_start();
     let mut last = NvStatus::OK;
     loop {
-        let word = io.read32(BIND_STATUS)?;
-        if is_pri_error(word) {
-            return Err(INVALID_STATE);
-        }
+        let word = read_bind_register(io, BIND_STATUS, policy)?;
         if word & BAR1_BIND_BUSY == 0 {
             return Ok(true);
         }
