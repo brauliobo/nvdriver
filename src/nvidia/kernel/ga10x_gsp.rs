@@ -1974,7 +1974,14 @@ impl Ga10xGsp {
         let q = self.queues;
         let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
         let r = self.shm_rd32(q.msgq_read_ptr()) % q.count;
-        (w + q.count - r) % q.count
+        fw::queue_used_normalized(w, r, q.count)
+    }
+
+    #[inline]
+    fn msgq_used_from(&self, rptr: u32) -> u32 {
+        let q = self.queues;
+        let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
+        fw::queue_used_normalized(w, rptr, q.count)
     }
 
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
@@ -1982,17 +1989,19 @@ impl Ga10xGsp {
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
+        // The serialized host consumer owns the read cursor. Sample it
+        // once per receive; continue to acquire-read producer availability.
+        let q = self.queues;
+        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
         if timeout_us == 0 {
-            if self.msgq_used() < 1 {
+            if self.msgq_used_from(rptr) < 1 {
                 return Ok(None);
             }
-        } else if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
+        } else if !poll_sleep(timeout_us, || self.msgq_used_from(rptr) >= 1) {
             return Ok(None);
         }
         let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);
-        let q = self.queues;
-        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm_read(q.msgq_entry(rptr), &mut head)?;
         let rpc = match fw::parse_reply_abi(&head, abi) {
@@ -2006,13 +2015,13 @@ impl Ga10xGsp {
         };
         if timeout_us == 0 {
             let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
-            if self.msgq_used() < pages {
+            if self.msgq_used_from(rptr) < pages {
                 if pages == 0 || pages > max_pages || pages >= q.count {
                     return self.drop_message(rptr, &head);
                 }
                 return Ok(None);
             }
-        } else if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
+        } else if !poll_sleep(1_000_000, || self.msgq_used_from(rptr) >= pages) {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;

@@ -742,6 +742,7 @@ mod tests {
     fn satisfies_page_table_contract() {
         let (mut table, _) = new::<8>();
         crate::mmu::page_table::exercise(&mut table, 0x1000, pte()).unwrap();
+        crate::mmu::page_table::exercise_transitions(&mut table, 0x2000, pte());
     }
     #[test]
     fn bottom_up_published_tree_and_adjacent_mapping() {

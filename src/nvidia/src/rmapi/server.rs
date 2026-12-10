@@ -119,7 +119,8 @@ pub trait Objects {
     ) -> NvStatus;
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
-    /// live dependants in `(internal_class, handle)` order.
+    /// live dependants in `(internal_class, handle)` order. This is a read-only
+    /// predicate; callers may skip candidates that cannot be selected.
     fn depends_on(&self, _candidate: &ObjectRef, _object: &ObjectRef) -> bool {
         false
     }
@@ -1534,24 +1535,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         after: Option<(u32, u32)>,
         objects: &O,
     ) -> Option<usize> {
-        let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
+        let mut entries = self.resources.iter().enumerate();
+        // Avoid ordering work until the first matching dependant is found.
+        let (first_slot, first) = if let Some(after) = after {
+            entries.find_map(|(slot, entry)| {
+                let resource = entry.as_ref()?;
+                (resource.client == object.client
+                    && !resource.invalidated
+                    && (resource.internal_class, resource.handle) > after
+                    && objects.depends_on(&resource.object(), object))
+                .then_some((slot, resource))
+            })?
+        } else {
+            entries.find_map(|(slot, entry)| {
+                let resource = entry.as_ref()?;
+                (resource.client == object.client
+                    && !resource.invalidated
+                    && objects.depends_on(&resource.object(), object))
+                .then_some((slot, resource))
+            })?
+        };
+        let mut best = (first_slot, (first.internal_class, first.handle));
+        for (slot, entry) in entries {
             let Some(resource) = entry else { continue };
             if resource.client != object.client || resource.invalidated {
                 continue;
             }
-            if !objects.depends_on(&resource.object(), object) {
-                continue;
-            }
             let key = (resource.internal_class, resource.handle);
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            if best.is_none_or(|(_, best_key)| key < best_key) {
-                best = Some((slot, key));
+            if key < best.1
+                && after.is_none_or(|after| key > after)
+                && objects.depends_on(&resource.object(), object)
+            {
+                best = (slot, key);
             }
         }
-        best.map(|(slot, _)| slot)
+        Some(best.0)
     }
     /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
     /// front when `move_to_front`), then recurses on its children in `(internal_class,
@@ -2039,5 +2057,101 @@ impl Resource {
             class: self.class,
             internal_class: self.internal_class,
         }
+    }
+}
+
+#[cfg(test)]
+mod dependant_order_tests {
+    extern crate std;
+    use super::*;
+    use core::cell::Cell;
+    use std::vec::Vec;
+
+    struct Probe<'a> {
+        handles: &'a [u32],
+        calls: Cell<usize>,
+    }
+    impl Objects for Probe<'_> {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn depends_on(&self, candidate: &ObjectRef, _: &ObjectRef) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            self.handles.contains(&candidate.handle)
+        }
+    }
+
+    #[test]
+    fn dependant_selection_preserves_order_and_skips_ineligible_queries() {
+        let mut server = Server::<4, 0>::new();
+        let mut expected = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..128u32 {
+            let slot = server.resources.alloc_slot().unwrap();
+            let resource = Resource {
+                instance_id: u64::from(i),
+                client: if i % 11 == 0 { 2 } else { 1 },
+                handle: i + 1,
+                parent: 1,
+                class: 0x80,
+                internal_class: i % 7,
+                high_priority: false,
+                invalidated: i % 13 == 0,
+                shared_all: false,
+                shared_pid: 0,
+                child_count: 0,
+            };
+            if i % 17 == 0 {
+                continue;
+            }
+            server.resources[slot] = Some(resource);
+            if i % 3 == 0 {
+                handles.push(resource.handle);
+                if resource.client == 1 && !resource.invalidated {
+                    expected.push(((resource.internal_class, resource.handle), slot));
+                }
+            }
+        }
+        expected.sort_unstable_by_key(|e| e.0);
+        let object = ObjectRef {
+            client: 1,
+            handle: 999,
+            parent: 1,
+            class: 0x80,
+            internal_class: 0,
+        };
+        let probe = Probe {
+            handles: &handles,
+            calls: Cell::new(0),
+        };
+        let live = server
+            .resources
+            .iter()
+            .flatten()
+            .filter(|r| r.client == 1 && !r.invalidated)
+            .count();
+        let mut after = None;
+        for &(key, slot) in &expected {
+            assert_eq!(server.next_dependant(&object, after, &probe), Some(slot));
+            after = Some(key);
+        }
+        assert_eq!(server.next_dependant(&object, after, &probe), None);
+        assert!(probe.calls.get() < live * (expected.len() + 1));
+        probe.calls.set(0);
+        assert_eq!(
+            server.next_dependant(&object, Some((u32::MAX, u32::MAX)), &probe),
+            None
+        );
+        assert_eq!(probe.calls.get(), 0);
     }
 }

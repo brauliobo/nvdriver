@@ -1129,4 +1129,40 @@ mod tests {
         }
         assert_eq!(cases, 13750);
     }
+
+    /// Every chip marked GSP-capable in the chip table resolves to a firmware
+    /// family with a boot mode and a base-release path; this ties the generated
+    /// chip list to the path matrix when a new chip is added.
+    #[test]
+    fn every_gsp_capable_chip_has_a_firmware_family_and_path() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        let mut gsp_chips = 0usize;
+        for chip in &hardware::CHIPS {
+            if chip.architecture == 0 || chip.soc != 0 {
+                continue;
+            }
+            let Some(profile) = profile_for(chip.architecture, chip.implementation) else {
+                continue;
+            };
+            if !profile.gsp_supported {
+                continue;
+            }
+            gsp_chips += 1;
+            let boot = BootId::decode(0, ((chip.architecture << 4) | chip.implementation) << 20);
+            let family = GspFirmwareChipFamily::from_boot_id(&boot);
+            assert!(
+                !matches!(family, GspFirmwareChipFamily::Null),
+                "arch {:#x} impl {:#x}",
+                chip.architecture,
+                chip.implementation
+            );
+            assert!(family.boot_mode().is_some(), "{family:?}");
+            assert!(
+                firmware_filename_for_release(family, GspFwRelease::V580_178_04).is_some(),
+                "{family:?}"
+            );
+        }
+        assert!(gsp_chips > 0, "the chip table must contain GSP chips");
+    }
 }

@@ -105,6 +105,75 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
                 self.assertNotIn("health:post", proc.stdout)
 
+    def test_capture_run_library_path_survives_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
+            fake_sudo = root / "fake-sudo"
+            # Model sudo's environment filtering without gaining privileges.
+            fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
+            fake_sudo.chmod(0o755)
+            env = dict(os.environ, CAPTURE_SUDO=str(fake_sudo),
+                       CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
+            env.pop("LD_PRELOAD", None)
+            env.pop("NV_CAPTURE_ALLOW_WORKLOAD_FAIL", None)
+            explicit = str(root / "versioned libs") + ":/another"
+            for value, sudo, expected, status in (
+                (None, True, "", 0),
+                ("", True, "", 0),
+                (explicit, True, explicit, 0),
+                (explicit, False, explicit, 0),
+                (explicit, True, explicit, 7),
+                (None, False, "/inherited", 0),
+            ):
+                with self.subTest(value=value, sudo=sudo, status=status):
+                    run_env = env.copy()
+                    run_env.pop("NV_CAPTURE_LIBRARY_PATH", None)
+                    if value is not None:
+                        run_env["NV_CAPTURE_LIBRARY_PATH"] = value
+                    if not sudo:
+                        run_env.pop("CAPTURE_SUDO")
+                    proc = subprocess.run(
+                        ["sh", str(tools / "capture_stock.sh"), "run", "library-path", "--",
+                         "sh", "-c", 'printf "%s\\n%s\\n" "${LD_LIBRARY_PATH:-}" "$1"; exit "$2"',
+                         "_", "argument with spaces", str(status)],
+                        env=run_env, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+                    self.assertEqual((root / "captures/library-path.stdout").read_text(),
+                                     expected + "\nargument with spaces\n")
+
+    def test_capture_run_library_path_preserves_equals_in_executable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
+            fake_sudo = root / "fake-sudo"
+            fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
+            fake_sudo.chmod(0o755)
+            workload = root / "work=load"
+            workload.write_text('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\nprintf "<%s>\\n" "$@"\n')
+            workload.chmod(0o755)
+            explicit = str(root / "versioned libs")
+            env = {"PATH": os.environ["PATH"], "LC_ALL": "C",
+                   "CAPTURE_SUDO": str(fake_sudo), "CAPTURE_TIMEOUT": "10",
+                   "NV_CAPTURE_LIBRARY_PATH": explicit}
+            for args in ([], ["key=value", "argument with spaces"]):
+                with self.subTest(args=args):
+                    proc = subprocess.run(
+                        ["sh", str(tools / "capture_stock.sh"), "run", "equals", "--",
+                         str(workload), *args], env=env, capture_output=True, text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    expected = explicit + "\n" + ("".join(f"<{arg}>\n" for arg in args) or "<>\n")
+                    self.assertEqual((root / "captures/equals.stdout").read_text(), expected)
+
     def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
         for reload_rc, state, trigger_rc, health_rc in (
             (0, "live", 0, 0), (3, "live", 0, 0), (3, "live", 9, 0),

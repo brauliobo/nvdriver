@@ -4,6 +4,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -18,13 +19,6 @@ fn get(buf: &[u8], offset: usize) -> u32 {
 }
 
 use crate::le::idx::put_u32 as put;
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
 
 #[inline(never)]
 fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {

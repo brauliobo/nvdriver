@@ -1742,6 +1742,35 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    /// Chips whose copy-engine runlists are read from the PTOP device-info table.
+    pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
+        matches!(
+            chip,
+            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+        )
+    }
+
+    /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
+    pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
+        copy.into_iter().flatten().fold(0, |mask, runlist| {
+            mask | (1u32 << (u32::from(runlist) & 31))
+        })
+    }
+
+    /// Runlists 1..=5 are video runlists. 16-byte runlist chips always skip the hardware TSG
+    /// preempt there. Maxwell keeps that guard unless PTOP confirms a copy engine on the runlist.
+    /// Pascal puts copy engines there, so it preempts in hardware.
+    pub const fn skips_tsg_preempt(
+        legacy_8b_runlist: bool,
+        is_maxwell: bool,
+        runlist: u8,
+        copy_runlist_mask: u32,
+    ) -> bool {
+        matches!(runlist, 1..=5)
+            && (!legacy_8b_runlist
+                || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
+    }
+
     /// Decode the copy-engine records in the Pascal PTOP device-info table.
     pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
         let mut copy = [None; 9];
@@ -1984,6 +2013,52 @@ mod tests {
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn gtx_850m_copy_runlists_come_from_ptop_and_preempt_in_hardware() {
+        // Nonzero words of BAR0 0x22700, read on a GTX 850M (10de:1391) under the stock 580.178.04.
+        let gm107 = [
+            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e,
+            0x8000000f, 0x1060dd, 0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd,
+        ];
+        let copy = fifo::pascal_copy_runlists(gm107).unwrap();
+        assert_eq!(copy[..3], [Some(4), None, Some(0)]);
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        let mask = fifo::copy_runlist_mask(copy);
+        assert_ne!(mask & (1 << 4), 0);
+        assert_ne!(mask & (1 << 0), 0);
+        for video_runlist in [1, 2, 3, 5] {
+            assert_eq!(mask & (1 << video_runlist), 0);
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, 0));
+            // 16-byte runlist chips keep the video guard whatever PTOP says.
+            assert!(fifo::skips_tsg_preempt(false, false, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(
+                false,
+                false,
+                video_runlist,
+                u32::MAX
+            ));
+            // Pascal puts copy engines on these runlists and preempts in hardware.
+            assert!(!fifo::skips_tsg_preempt(true, false, video_runlist, 0));
+        }
+        assert!(!fifo::skips_tsg_preempt(true, true, 4, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, mask));
+        assert!(!fifo::skips_tsg_preempt(false, false, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(false, false, 6, 0));
+        let malformed_mask = fifo::pascal_copy_runlists([u32::MAX])
+            .map(fifo::copy_runlist_mask)
+            .unwrap_or(0);
+        assert_eq!(malformed_mask, 0);
+        assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
+        assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
+        assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
+        assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
     }
 
     #[test]

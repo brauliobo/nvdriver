@@ -30,11 +30,14 @@ unsafe extern "C" {
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
-const MAX_TSG: usize = 128;
-const MAX_CHAN: usize = 512;
-const MAX_SHARE: usize = 256;
-const MAX_VAS: usize = 256;
 const CHIDS: usize = 2048;
+const MAX_CHAN: usize = CHIDS;
+// gpu_nice can track every channel and channel group of one GPU, so none of them is left without a policy.
+// A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
+const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
+const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
+const MAX_SHARE: usize = 1024;
+const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
@@ -1815,6 +1818,9 @@ pub(crate) fn gr_object_alloc(
             // the attribute CB of a GB205 is 50 MiB, and must be aligned to its size
             const GLOBAL_STRIDE: u64 = 0x1000_0000;
             const TSG_STRIDE: u64 = 0x0600_0000;
+            // every channel group's buffers stay below the Falcon context VAs
+            const _: () =
+                assert!(KERNEL_CTX_TSG_VA_BASE + MAX_TSG as u64 * TSG_STRIDE <= FLCN_CTX_VA_BASE);
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
             for (slot_idx, &id) in IDS.iter().enumerate() {

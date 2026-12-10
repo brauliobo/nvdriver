@@ -1221,6 +1221,18 @@ pub struct Queues {
     pub count: u32,
 }
 
+/// Distance between already normalized producer and consumer cursors.
+/// Queue capacity is nonzero and both cursors are in 0..count.
+#[inline]
+pub fn queue_used_normalized(write: u32, read: u32, count: u32) -> u32 {
+    debug_assert!(write < count && read < count);
+    if write >= read {
+        write - read
+    } else {
+        count - (read - write)
+    }
+}
+
 pub const MSGQ_TX_HEADER_BYTES: u64 = 0x20;
 
 impl Queues {
@@ -3002,6 +3014,26 @@ mod tests {
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+    }
+
+    #[test]
+    fn normalized_queue_distance_matches_modulo_across_wrap() {
+        for count in 1..=128u32 {
+            for write in 0..count {
+                for read in 0..count {
+                    assert_eq!(
+                        queue_used_normalized(write, read, count),
+                        (write + count - read) % count
+                    );
+                }
+            }
+        }
+        // Also exercise arithmetic at the u32 boundary without overflow.
+        assert_eq!(queue_used_normalized(0, u32::MAX - 1, u32::MAX), 1);
+        assert_eq!(
+            queue_used_normalized(u32::MAX - 1, 0, u32::MAX),
+            u32::MAX - 1
+        );
     }
 
     #[test]
