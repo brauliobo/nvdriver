@@ -19,6 +19,7 @@ extern int nv_rs_vgpu_ffi_attach_vf(int vf_handle, u32 pf_gpu_id, u32 gfid, u64 
 				    u64 bar1_size_bytes, u32 boot42_override,
 				    void *cb_ctx);
 extern int nv_rs_vgpu_ffi_detach_vf(int vf_handle);
+extern int nv_rs_vgpu_ffi_check_ioas_replacement(int vf_handle);
 extern int nv_rs_vgpu_ffi_bar0_read(int vf_handle, u64 offset, u32 size,
 				    u64 *val_out);
 extern int nv_rs_vgpu_ffi_bar0_write(int vf_handle, u64 offset, u32 size,
@@ -265,6 +266,17 @@ unlock:
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
+
+int nv_rs_vgpu_check_ioas_replacement(int vf_handle)
+{
+	int rc;
+
+	mutex_lock(&nv_rs_vgpu_lock);
+	rc = nv_rs_vgpu_ffi_check_ioas_replacement(vf_handle);
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return rc;
+}
+EXPORT_SYMBOL(nv_rs_vgpu_check_ioas_replacement);
 
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out)
 {

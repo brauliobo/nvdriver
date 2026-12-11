@@ -630,6 +630,14 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(vf_handle: i32) -> i32 {
     0
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_check_ioas_replacement(vf_handle: i32) -> i32 {
+    let Some(slot) = (unsafe { slot_mut(vf_handle) }) else {
+        return ENODEV;
+    };
+    unsafe { &*slot.session }.check_ioas_replacement().err().unwrap_or(0)
+}
+
 /// Traps a VF BAR0 read of `size` bytes (`1`, `2`, `4`, or `8`) at `offset`.
 ///
 /// # Safety

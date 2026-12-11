@@ -1563,6 +1563,19 @@ impl VgpuSession {
         Ok(base_a < end_b && base_b < end_a)
     }
 
+    pub fn check_ioas_replacement(&self) -> Result<(), i32> {
+        if self.ctrl_scratch_raw() != 0
+            || self.ctrl_buf_gpa.is_some()
+            || self.pending_setup.is_some()
+            || self.teardown_pending
+            || self.retirement_pending.is_some()
+        {
+            Err(-16)
+        } else {
+            Ok(())
+        }
+    }
+
     fn retire_session<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
         let had_unpublished = self.pending_rpc_reply.is_some() || self.had_abandoned_rpc_reply;
         if self.setup_complete || had_unpublished {
@@ -4650,6 +4663,36 @@ mod tests {
     }
 
     #[test]
+    fn ioas_replacement_requires_guest_addresses_to_be_retired() {
+        let mut session =
+            VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        assert_eq!(session.check_ioas_replacement(), Ok(()));
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, 8, &mut backend)
+            .unwrap();
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
+
+        setup_test_session(&mut session, &mut backend);
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
+        for register in [
+            bar0_reg::VF_SCRATCH_GUEST_RPC_HI,
+            bar0_reg::VF_SCRATCH_GUEST_RPC_LO,
+        ] {
+            session.bar0_write32(register, 0, &mut backend).unwrap();
+        }
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
+        session
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(session.check_ioas_replacement(), Ok(()));
+    }
+
+    #[test]
     fn setup_replaces_pending_ack_for_a_different_request() {
         let mut session =
             VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
@@ -4843,6 +4886,7 @@ mod tests {
         assert_eq!(session.response_buf_gpa, Some(resp_b_gpa));
         assert!(session.teardown_pending);
         assert!(!session.setup_complete);
+        assert_eq!(session.check_ioas_replacement(), Err(-16));
         // While teardown is pending, neither RPC dispatch, event injection, direct shared/event
         // buffer accessors, nor a replacement setup may touch retiring buffers or overwrite
         // pending teardown handshake addresses.
