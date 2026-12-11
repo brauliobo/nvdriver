@@ -431,55 +431,18 @@ restart_persistenced() {
   fi
 }
 
-read_legacy_gpu_minors() {
-  local path bdf slot minor inventory
-  local -A unique_bdf_by_slot=()
-  for path in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
-    [ -e "$path" ] || continue
-    bdf=${path##*/}
-    slot=${bdf%.*}
-    if [[ ${unique_bdf_by_slot[$slot]+present} ]]; then
-      unique_bdf_by_slot[$slot]=
-    else
-      unique_bdf_by_slot[$slot]=$bdf
-    fi
-  done
-  inventory=$(sudo timeout 5 python3 tools/read_nvdriver_gpu_minors.py) || return
-  while read -r slot minor; do
-    [ -n "$slot" ] || continue
-    bdf=${unique_bdf_by_slot[$slot]:-}
-    [[ -n $bdf && ! ${gpu_minors[$bdf]+present} ]] || continue
-    gpu_minors[$bdf]=$minor
-  done <<< "$inventory"
-}
-
-read_gpu_minors() {
-  local driver=/sys/bus/pci/drivers/nvidia_rs node device bdf legacy=0
-  gpu_minors=()
-  for node in /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]*; do
-    [ -e "$node" ] || continue
-    if [ ! -e "$node/device" ]; then
-      legacy=1
-      continue
-    fi
-    device=$(readlink -f "$node/device") || return
-    bdf=${device##*/}
-    [ "$device" -ef "$driver/$bdf" ] || continue
-    gpu_minors[$bdf]=${node##*gpu}
-  done
-  [ "$legacy" = 0 ] || read_legacy_gpu_minors
-}
-
 snapshot_aliases() {
-  local mounted alias bdf minor
+  local mounted alias bdf identity minor node_id origin records
   local -A gpu_by_alias=()
   mounted=$(activation_snapshot_aliases) || return
   if [[ $mounted =~ (^|$'\n')nvidia[0-9] ]]; then
-    read_gpu_minors || return
-    for bdf in "${saved_bindings[@]}"; do
-      minor=${gpu_minors[$bdf]:-}
-      [[ -z $minor ]] || gpu_by_alias[nvidia$minor]=$bdf
-    done
+    records=$(activation_resolve_gpu_bindings) || return
+    while read -r bdf identity minor node_id origin; do
+      [ -n "$bdf" ] || continue
+      if [[ ${binding_devices[$bdf]:-} = "$identity" ]]; then
+        gpu_by_alias[nvidia$minor]=$bdf
+      fi
+    done <<< "$records"
   fi
   while IFS= read -r alias; do
     case "$alias" in
@@ -509,24 +472,31 @@ read_saved_aliases() {
 }
 
 bind_saved_aliases() {
-  local alias bdf minor mapped=0
+  local alias bdf resolved_bdf identity minor node_id origin records resolved=0
   local -a aliases=()
+  local -A gpu_by_bdf=()
   for alias in "${saved_aliases[@]}"; do
     bdf=${alias_devices[$alias]}
-    if [ -n "$bdf" ]; then
-      verify_saved_bindings "$bdf" || return
-      if [ "$mapped" = 0 ]; then
-        read_gpu_minors || return
-        mapped=1
-      fi
-      minor=${gpu_minors[$bdf]:-}
-      if [ -z "$minor" ]; then
-        echo "ABORT: could not resolve the current GPU minor for $bdf." >&2
-        return 1
-      fi
-      alias=nvidia$minor
+    if [ -z "$bdf" ]; then
+      aliases+=("$alias")
+      continue
     fi
-    aliases+=("$alias")
+    if [ "$resolved" = 0 ]; then
+      records=$(activation_resolve_gpu_bindings) || return
+      while read -r resolved_bdf identity minor node_id origin; do
+        [ -n "$resolved_bdf" ] || continue
+        if [[ ${binding_devices[$resolved_bdf]-missing} = "$identity" ||
+              ${binding_devices[$resolved_bdf]-missing} = "" ]]; then
+          gpu_by_bdf[$resolved_bdf]="$resolved_bdf $identity $minor $node_id $origin"
+        fi
+      done <<< "$records"
+      resolved=1
+    fi
+    if [[ -z ${gpu_by_bdf[$bdf]:-} ]]; then
+      echo "ABORT: could not resolve a GPU node for the saved PCI function $bdf." >&2
+      return 1
+    fi
+    aliases+=(--gpu-binding "${gpu_by_bdf[$bdf]}")
   done
   activation_bind_aliases --bind "${aliases[@]}"
 }
@@ -666,7 +636,6 @@ saved_bindings=()
 saved_aliases=()
 declare -A binding_devices=()
 declare -A alias_devices=()
-declare -A gpu_minors=()
 recover_pending_activation() {
   [ -e "$activation_pending" ] || return 0
   activation_pending_workspace install >/dev/null

@@ -1518,6 +1518,71 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertIn(f"mountpoint exit {status}", proc.stderr)
                 self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
+    def test_verified_gpu_alias_mounts_the_pinned_node_and_rejects_a_replacement(self):
+        for race in ("none", "before bind", "during mount"):
+            with self.subTest(race=race), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bdf = "0000:01:00.0"
+                device = root / "sys/bus/pci/devices" / bdf
+                device.mkdir(parents=True)
+                binding = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
+                binding.parent.mkdir(parents=True)
+                binding.symlink_to(device)
+                node = root / "sys/class/misc/nvidia-rs-rmapi-gpu12"
+                node.mkdir(parents=True)
+                (node / "device").symlink_to(device)
+                (node / "dev").write_text("0:0\n")
+                source = root / "dev/nvidia-rs-rmapi-gpu12"
+                source.parent.mkdir()
+                source.write_text("original")
+                alias = root / "dev/nvidia12"
+                (root / "proc").mkdir()
+                (root / "proc/devices").touch()
+                pci, misc = device.stat(), node.stat()
+                record = f"{bdf} {pci.st_dev}:{pci.st_ino} 12 {misc.st_dev}:{misc.st_ino} pci"
+                if race == "before bind":
+                    device.rename(device.with_name("original"))
+                    device.mkdir()
+
+                script = root / "bind.sh"
+                code = (REPO / "tools/bind_dev_nodes.sh").read_text()
+                for name in ("dev", "sys", "proc"):
+                    code = code.replace(f"/{name}/", f"{root}/{name}/")
+                code = code.replace(f"{root}/proc/self/fd/", "/proc/self/fd/")
+                script.write_text(code.replace(" -c ", " -f ").replace("stat.S_ISCHR", "stat.S_ISREG"))
+                tools = root / "bin"
+                tools.mkdir()
+                wrappers = {
+                    "mount": r'''
+[ "$1 $2" = "--no-canonicalize --bind" ] || exit 2
+ln -Lf -- "$3" "$4" || exit
+if [ "$TEST_RACE" = "during mount" ]; then
+    mv "$TEST_DEVICE" "$TEST_DEVICE.old"
+    mkdir "$TEST_DEVICE"
+    mv "$TEST_SOURCE" "$TEST_SOURCE.old"
+    printf replacement > "$TEST_SOURCE"
+fi
+''',
+                    "umount": 'printf "%s\\n" "$1" > "$TEST_LOG"; rm -f "$1"; touch "$1"\n',
+                }
+                for name, body in wrappers.items():
+                    wrapper = tools / name
+                    wrapper.write_text("#!/bin/sh\n" + body)
+                    wrapper.chmod(0o755)
+                log = root / "unmounted"
+                env = dict(os.environ, PATH=f"{tools}:{os.defpath}", TEST_RACE=race,
+                           TEST_DEVICE=str(device), TEST_SOURCE=str(source), TEST_LOG=str(log))
+                proc = subprocess.run(["bash", str(script), "--bind", "--only", "--gpu-binding", record],
+                                      env=env, capture_output=True, text=True, timeout=10)
+                if race == "none":
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertTrue(alias.samefile(source))
+                else:
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn("verified GPU binding", proc.stderr)
+                    self.assertFalse(alias.exists())
+                    self.assertEqual(log.exists(), race == "during mount")
+
     def test_selection_limits_bind_and_unbind(self):
         for mode in ("--bind", "--unbind"):
             with self.subTest(mode=mode):

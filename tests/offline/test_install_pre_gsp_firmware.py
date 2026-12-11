@@ -268,6 +268,12 @@ sudo() {
             "$@" ;;
         mktemp:/lib/modules/*|chmod:/lib/modules/*|rm:/lib/modules/*) "$@" ;;
         timeout:tools/read_nvdriver_gpu_minors.py)
+            if [ -e /work/replace-before-resolving ]; then
+                local device=/sys/bus/pci/devices/0000:01:00.0
+                mv "$device" "$device.old"
+                mkdir "$device"
+                rm /work/replace-before-resolving
+            fi
             PYTHONPATH=/work/fake-ioctl "$@" ;;
         python3:/lib/modules/*)
             [ "${FAIL_PAIR_SWITCH:-0}" = 0 ] || return 90
@@ -302,7 +308,8 @@ sudo() {
         tee:/etc/udev/rules.d/*) "$@" ;;
         udevadm:*)
             printf '%s\n' "$*" >> /work/udev-events
-            [ -z "${CHECK_STOCK_ROLLBACK:-}" ] || return 89 ;;
+            if [ "${FAIL_GPU_ALIAS_CONFIG:-}" = replace ]; then touch /work/replace-before-resolving; fi
+            [ -z "${CHECK_STOCK_ROLLBACK:-}${FAIL_GPU_ALIAS_CONFIG:-}" ] || return 89 ;;
         readlink:/etc/*|cp:/run/*|cp:/etc/*) "$@" ;;
         test:/usr/local/sbin/*|rm:/usr/local/sbin/*|systemctl:nvidia-persistenced|touch:/run/*|rm:/run/*|test:/run/*|test:/etc/*|rm:/etc/*|cat:/run/*|cat:/sys/*|tee:/run/*|objcopy:/run/*|cmp:*|grep:/run/*) "$@" ;;
         bash:*)
@@ -650,9 +657,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
                 *options,
             ]
-            if alias_mapping and alias_mapping != "sysfs":
-                sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-ctl"]
+            if alias_mapping:
                 shutil.copyfile(ROOT / "tools/read_nvdriver_gpu_minors.py", work / "tools/read_nvdriver_gpu_minors.py")
+                if alias_mapping != "sysfs":
+                    sandbox += ["--dev-bind", "/dev/null", "/dev/nvidia-rs-rmapi-ctl"]
             if settings.get("QUICK_LOADER"):
                 proc = subprocess.run(
                     [*sandbox, "/bin/bash", "/work/tools/load_nvdriver_module.sh", "/work/kernel-open/nvidia_rs.ko"],
@@ -687,7 +695,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                                  ["stop"] if failed else ["stop", "start"])
                 self.assertEqual((work / "run/nvdriver-activation.pending").exists(), bool(failed))
                 return proc
-            if settings.get("CONFIGURE_UDEV") == "1":
+            if settings.get("CONFIGURE_UDEV") == "1" and not settings.get("FAIL_GPU_ALIAS_CONFIG"):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertTrue((udev_rules / "70-nvdriver.rules").is_file())
                 events = [
@@ -879,6 +887,24 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual((work / "nvidiactl-mounted").exists(), mounted_alias)
                 self.assertFalse(list((work / "modules").glob(".nvdriver.*")))
                 return result
+            if settings.get("FAIL_GPU_ALIAS_CONFIG"):
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                events = (work / "gpu-alias-events").read_text().splitlines()
+                restored = [line for line in events if "--bind --only --gpu-binding" in line]
+                pending = work / "run/nvdriver-activation.pending"
+                if settings["FAIL_GPU_ALIAS_CONFIG"] == "replace":
+                    self.assertEqual(restored, [], events)
+                    self.assertIn("could not resolve a GPU node for the saved PCI function", proc.stderr)
+                    self.assertTrue(pending.exists())
+                else:
+                    pci = (pci_devices / "0000:01:00.0").stat()
+                    node = (work / "sys/class/misc/nvidia-rs-rmapi-gpu0").stat()
+                    self.assertEqual(restored, [
+                        f"bash tools/bind_dev_nodes.sh --bind --only --gpu-binding "
+                        f"0000:01:00.0 {pci.st_dev}:{pci.st_ino} 0 {node.st_dev}:{node.st_ino} pci"
+                    ])
+                    self.assertFalse(pending.exists())
+                return proc
             if alias_mapping:
                 if settings.get("AMBIGUOUS_PCI_SLOT"):
                     self.assertNotEqual(proc.returncode, 0)
@@ -1567,6 +1593,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             with self.subTest(mapping=mapping, target=target):
                 self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
                               CHECK_GPU_ALIAS=mapping, BIND_DEV_NODES="1", MODPROBE_ARGS=f"pci_target={target}")
+
+    def test_rollback_passes_the_verified_gpu_record_and_refuses_a_replacement(self):
+        for case in ("restore", "replace"):
+            with self.subTest(case=case):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              BIND_DEV_NODES="1", CHECK_GPU_ALIAS="sysfs", CONFIGURE_UDEV="1",
+                              MODPROBE_ARGS="pci_target=0000:01:00.0", FAIL_GPU_ALIAS_CONFIG=case)
 
     def test_legacy_ioctl_shim_rejects_an_unexpected_request_with_optimization(self):
         result = subprocess.run(

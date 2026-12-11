@@ -624,6 +624,10 @@ activation_snapshot_bindings() (
     done
 )
 
+activation_resolve_gpu_bindings() {
+    activation_root timeout 5 python3 "${activation_tools_dir:-tools}/read_nvdriver_gpu_minors.py"
+}
+
 activation_authorized_bindings() (
     local allowed=$1 target=$2 records bdf identity
     records=$(activation_snapshot_bindings) || return
