@@ -1120,8 +1120,15 @@ pub(crate) fn tsg_alloc(
             Ok(0)
         }
         other => {
-            if let Err(error) = retire_tsg_slot(g, slot) {
-                crate::gsp_route::trace(b"tsg: rollback free pending (object, errno)\0", object, error as u32, 0, 0);
+            let rollback = retire_tsg_slot(g, slot);
+            if rollback != Ok(0) {
+                crate::gsp_route::trace(
+                    b"tsg: rollback free pending (object, status, errno)\0",
+                    object,
+                    rollback.unwrap_or(0),
+                    rollback.err().unwrap_or(0) as u32,
+                    0,
+                );
             }
             other
         }
@@ -2696,17 +2703,19 @@ mod tests {
         let mut size_reply = [0; RM_CONTROL_HEADER_BYTES + 4];
         size_reply[RM_CONTROL_HEADER_BYTES + 1] = 0x10;
         let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 16];
-        let replies = [
-            (func::GSP_RM_CONTROL, 0, &size_reply[..]),
-            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
-            (func::FREE, 0, &[][..]),
-        ];
-        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
-            crate::ga10x::with_test_control_gpu(7, gsp, || {
-                let g = crate::ga10x::get(7).unwrap();
-                assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(status::NO_MEMORY.0));
-                assert!(g.objs.vf_tsg_free_pending(1, 3));
+        for rollback in [(0, &[][..]), (status::TIMEOUT.0, &[][..])] {
+            let replies = [
+                (func::GSP_RM_CONTROL, 0, &size_reply[..]),
+                (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+                (func::FREE, rollback.0, rollback.1),
+            ];
+            crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+                crate::ga10x::with_test_control_gpu(7, gsp, || {
+                    let g = crate::ga10x::get(7).unwrap();
+                    assert_eq!(tsg_alloc(g, 1, 2, 3, &mut [0; 16]), Ok(status::NO_MEMORY.0));
+                    assert!(g.objs.vf_tsg_free_pending(1, 3));
+                });
             });
-        });
+        }
     }
 }
