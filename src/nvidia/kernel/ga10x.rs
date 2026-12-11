@@ -2795,8 +2795,9 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
                 }
             }
             s.retire_gpu(ptr);
-            drained &= s.gpu.load(Ordering::Relaxed).is_null();
-            s.end_after_reset(gpu_id, pf_dma_quiesced);
+            let pf_reset = s.reset.load(Ordering::Relaxed) == RESET_PF;
+            let ended = s.end_after_reset(gpu_id, pf_dma_quiesced);
+            drained &= s.gpu.load(Ordering::Relaxed).is_null() && (ended || !pf_reset);
         }
     }
     drained
@@ -2834,7 +2835,26 @@ enum PfResetFailure {
     Unclean(PfFault),
 }
 
+/// The PF recovery step that refused a probe, as the probe reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum PfRecoveryRefusal {
+    /// The FLR was refused or failed.
+    Reset = 1,
+    /// The FLR ran but the PF did not verify clean.
+    Verification = 2,
+    /// The reset verified; releasing the retained GSP-RM DMA or the removed engine is still pending.
+    Cleanup = 3,
+}
+
 impl PfResetFailure {
+    fn refusal(self) -> PfRecoveryRefusal {
+        match self {
+            Self::Flr(_) => PfRecoveryRefusal::Reset,
+            Self::Unclean(_) => PfRecoveryRefusal::Verification,
+        }
+    }
+
     fn log(self, pci: *mut c_void) {
         let (what, a, b): (&'static [u8], u64, u64) = match self {
             Self::Flr(e) => (b"PF reset on re-probe: FLR refused or failed; VF reservation kept (errno)\0", e as u64, 0),
@@ -2918,11 +2938,11 @@ fn pf_dma_quiesced(gpu_id: u32) -> bool {
 /// fails after a verified reset keeps the slot quarantined and refuses the probe; the next probe resumes it without
 /// another reset.
 /// Caller holds the RM API node lock.
-pub(crate) fn recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+pub(crate) fn recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> Result<(), PfRecoveryRefusal> {
     recover_pf_with(pdev, gpu_id, &mut LinuxPf)
 }
 
-fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), i32> {
+fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     for s in &SLOTS {
         if s.state.load(Ordering::Acquire) != QUARANTINED
             || s.gpu_id.load(Ordering::Relaxed) != gpu_id
@@ -2938,7 +2958,12 @@ fn recover_pf_with(pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> 
     Ok(())
 }
 
-fn reset_reserved_pf(s: &Slot, pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<bool, i32> {
+fn reset_reserved_pf(
+    s: &Slot,
+    pdev: *mut c_void,
+    gpu_id: u32,
+    pf: &mut impl PfRecovery,
+) -> Result<bool, PfRecoveryRefusal> {
     let Some(gpu) = (unsafe { s.gpu.load(Ordering::Relaxed).as_mut() }) else {
         return Ok(false);
     };
@@ -2947,7 +2972,7 @@ fn reset_reserved_pf(s: &Slot, pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfR
     }
     if let Err(failure) = pf.reset(gpu.pci) {
         failure.log(gpu.pci);
-        return Err(EBUSY);
+        return Err(failure.refusal());
     }
     s.reset.store(RESET_PF, Ordering::Relaxed);
     if gpu.gmc() {
@@ -2956,12 +2981,17 @@ fn reset_reserved_pf(s: &Slot, pdev: *mut c_void, gpu_id: u32, pf: &mut impl PfR
     Ok(true)
 }
 
-fn release_after_pf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), i32> {
+fn release_after_pf_reset(s: &Slot, gpu_id: u32, pf: &mut impl PfRecovery) -> Result<(), PfRecoveryRefusal> {
     let gpu = s.gpu.load(Ordering::Relaxed);
     if !gpu.is_null() {
         pf.release(s, gpu);
     }
-    if s.end_after_reset(gpu_id, |id| pf.quiesced(id)) { Ok(()) } else { Err(EBUSY) }
+    if s.end_after_reset(gpu_id, |id| pf.quiesced(id)) {
+        return Ok(());
+    }
+    let what = b"PF reset on re-probe: verified; the retained GSP-RM DMA is not released yet, slot stays quarantined (gpu)\0";
+    ga10x_gsp::error(ptr::null_mut(), what, u64::from(gpu_id), 0, 0, 0);
+    Err(PfRecoveryRefusal::Cleanup)
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
@@ -3375,7 +3405,10 @@ mod tests {
         device
     }
 
-    fn recover_reserved_pf(pdev: usize, reset: Result<(), PfResetFailure>) -> (Result<(), i32>, u32, bool, u32) {
+    fn recover_reserved_pf(
+        pdev: usize,
+        reset: Result<(), PfResetFailure>,
+    ) -> (Result<(), PfRecoveryRefusal>, u32, bool, u32) {
         let _guard = test_quarantine_lock();
         let _device = quarantine_reserved_pf();
         let mut pf = TestPf::new(reset);
@@ -3391,7 +3424,7 @@ mod tests {
         let _device = quarantine_reserved_pf();
         let mut pf = TestPf::new(Ok(()));
         fail(&mut pf);
-        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Err(EBUSY));
+        assert_eq!(recover_pf_with(0x1000 as *mut c_void, RESERVED_GPU_ID, &mut pf), Err(PfRecoveryRefusal::Cleanup));
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
         assert_eq!(quarantine_state(RESERVED_GPU_ID), crate::gsp_bringup::PM_QUARANTINE_PERMANENT);
 
@@ -3459,7 +3492,7 @@ mod tests {
             PfResetFailure::Unclean(PfFault::Wpr2Up(0x0ff0)),
             PfResetFailure::Unclean(PfFault::GfwBoot(0x55)),
         ] {
-            assert_eq!(recover_reserved_pf(0x1000, Err(failure)), (Err(EBUSY), 1, false, QUARANTINED));
+            assert_eq!(recover_reserved_pf(0x1000, Err(failure)), (Err(failure.refusal()), 1, false, QUARANTINED));
         }
     }
 
