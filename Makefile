@@ -66,6 +66,7 @@ check:
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py

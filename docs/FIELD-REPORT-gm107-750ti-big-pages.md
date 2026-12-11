@@ -11,6 +11,13 @@ A separate stock run at stock's own clocks is added below as a reference; the cl
   Limitations). The greedy output text is identical in both arms.
 - **Safety:** no Xid, DMAR fault or oops in either arm. Both unloaded cleanly.
 
+> **Correction, 2026-12-12.** The statement below that big pages gain "about 1.6×" at 128 KiB stride over 64 MiB
+> is not established. That measurement did 512 reads per launch and was dominated by the fixed cost of a launch.
+> A later sweep that amortises that cost reads the same pair at about 403.7 million reads/s in **both** builds.
+> The original numbers are kept unchanged in this report; see
+> [the stride-sweep report](FIELD-REPORT-gm107-750ti-stride-sweep.md#legacy-points-and-a-correction-to-the-big-page-report).
+> The same later sweep finds the other sparse-read ratios here to be understated, not overstated.
+
 Tags: `[O]` observed on the card. Host identifiers are reduced to what identifies the setup.
 
 ## Who did what
@@ -95,7 +102,7 @@ All five-sample series had a spread (max − min) under 1% of the median.
 | Contiguous read, 64 MiB, GB/s | 9.20 | 9.19 | 1.00 |
 | Contiguous read, 1 GiB, GB/s | 9.22 | 9.20 | 1.00 |
 | Sparse read, 64 MiB at 4 KiB stride, million reads/s | 3.18 | 305.1 | ≈ 96 |
-| Sparse read, 64 MiB at 128 KiB stride, million reads/s | 24.52 | 39.85 | ≈ 1.6 |
+| Sparse read, 64 MiB at 128 KiB stride, million reads/s (launch overhead, see the correction above) | 24.52 | 39.85 | ≈ 1.6 |
 | Sparse read, 1 GiB at 4 KiB stride, million reads/s | 1.772 | 273.6 | ≈ 154 |
 | Sparse read, 1 GiB at 128 KiB stride, million reads/s | 1.753 | 259.3 | ≈ 148 |
 

@@ -11,7 +11,7 @@ use core::ffi::c_void;
 
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
-use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
+use crate::ga10x_gsp::{self, DmaBuf, EBUSY, EINVAL, ENOMEM, ENOSPC};
 use crate::kernel_vec::KernelVec;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
@@ -39,6 +39,7 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
+const TSG_IDS: usize = 512;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
 /// Ampere/Ada default `[0x19_6000, 0x1_1b00, 0x5000]`; scaled cleanly for Hopper/Blackwell.
@@ -84,7 +85,7 @@ const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
-const ST_OBJECT_NOT_FOUND: u32 = 0x57;
+pub(crate) const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 const ST_OUT_OF_RANGE: u32 = 0x5b;
 
 /// Reserved high-VA region inside the 40-bit GR VA range (`960 GiB .. 1020 GiB`) for
@@ -178,15 +179,34 @@ struct Share {
 #[derive(Clone, Copy)]
 struct Vas {
     client: u32,
+    /// Parent handle used when GSP-RM allocated `gsp_handle` (e.g. `Device` handle), so
+    /// [`reconcile_retained_vas`] can target the exact `(client, parent, gsp_handle)` key.
+    parent: u32,
     handle: u32,
     /// GSP-RM `FERMI_VASPACE_A` handle (equals `handle` for explicit VA spaces, or an internal
     /// `0x5b00_0000 | slot` handle when backing a `Device`'s implicit default VA space).
     gsp_handle: u32,
+    /// Set when `COPY_SERVER_RESERVED_PDES` was published to GSP-RM and its reply failed or timed
+    /// out: the PD root must stay allocated until confirmed object/client free (or GPU stop) plus
+    /// FB flush + TLB invalidate, and is excluded from all live handle lookups and `vas_dup`.
+    retained: bool,
     root: u64,
     /// Monotonic RM VA-space identity (`SpaceEntry::space_id` or `Entry::default_space_id`,
     /// `0` for internal golden/untracked spaces), preventing stale pending cleanups from acting
     /// on a recycled root page owned by another client.
     space_id: u64,
+}
+
+impl Vas {
+    #[inline]
+    fn is_live(&self) -> bool {
+        self.handle != 0 && self.root != 0 && !self.retained
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.handle == 0 && self.root == 0 && !self.retained
+    }
 }
 
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
@@ -205,6 +225,7 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     chids: [u64; CHIDS / 64],
+    tsg_ids: [u64; TSG_IDS / 64],
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
     flcn_loaded: bool,
     flcn_count: usize,
@@ -213,6 +234,18 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
+    /// Returns `true` if any live or retained `Vas` entry for `client` occupies `handle` either
+    /// as its logical tracking handle or as its underlying GSP-RM firmware handle (`gsp_handle`).
+    fn has_vas_entry(&self, client: u32, handle: u32) -> bool {
+        self.vas.iter().any(|v| {
+            !v.is_empty() && v.client == client && (v.handle == handle || v.gsp_handle == handle)
+        })
+    }
+
+    fn free_vas_slot(&self) -> Option<usize> {
+        self.vas.iter().position(Vas::is_empty)
+    }
+
     fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
         self.tsg
             .iter()
@@ -248,11 +281,14 @@ impl Objects {
             .map(|c| c.tsg)
     }
 
-    fn chid_used(&self, i: usize) -> bool {
-        self.chids[i / 64] >> (i % 64) & 1 != 0
+    pub(crate) fn chid_used(&self, i: usize) -> bool {
+        i < CHIDS && self.chids[i / 64] >> (i % 64) & 1 != 0
     }
 
-    fn chid_set(&mut self, i: usize, on: bool) {
+    pub(crate) fn chid_set(&mut self, i: usize, on: bool) {
+        if i >= CHIDS {
+            return;
+        }
         if on {
             self.chids[i / 64] |= 1 << (i % 64);
         } else {
@@ -260,8 +296,57 @@ impl Objects {
         }
     }
 
+    fn tsg_id_used(&self, i: u32) -> bool {
+        let i = i as usize;
+        i < TSG_IDS && self.tsg_ids[i / 64] >> (i % 64) & 1 != 0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn tsg_id_set(&mut self, i: u32, on: bool) {
+        let i = i as usize;
+        if i == 0 || i >= TSG_IDS {
+            return;
+        }
+        if on {
+            self.tsg_ids[i / 64] |= 1 << (i % 64);
+        } else {
+            self.tsg_ids[i / 64] &= !(1 << (i % 64));
+        }
+    }
+
+    /// Lowest free TSG id from `GSP_RESERVED_TSGS` (TSG 0 is GSP-RM's).
+    #[allow(dead_code)]
+    pub(crate) fn free_tsg_id(&self) -> Option<u32> {
+        (nv_rs_core::gpu::kchan::GSP_RESERVED_TSGS..TSG_IDS as u32)
+            .find(|&id| !self.tsg_id_used(id))
+    }
+
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_chan(&mut self, slot: usize, client: u32, parent: u32, handle: u32, chid: u32) {
+        self.chan[slot].client = client;
+        self.chan[slot].parent = parent;
+        self.chan[slot].handle = handle;
+        self.chan[slot].chid = chid;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_count_chan(&self, client: u32, handle: u32) -> usize {
+        self.chan
+            .iter()
+            .filter(|c| c.handle == handle && c.client == client)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_count_share(&self, client: u32, handle: u32) -> usize {
+        self.share
+            .iter()
+            .filter(|s| s.handle == handle && s.client == client)
+            .count()
     }
 }
 
@@ -295,6 +380,43 @@ impl SysPool {
         self.dma = dma.map_err(|e| e.0)?;
         self.open = true;
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn chunk_of(&self, addr: u64, bytes: u64) -> Option<(usize, u64)> {
+        if !self.open || addr == 0 || bytes == 0 {
+            return None;
+        }
+        let end = addr.checked_add(bytes)?;
+        for c in 0..POOL_CHUNKS {
+            if self.chunks[c].live {
+                let base = self.chunks[c].addr();
+                if addr >= base && end <= base + POOL_CHUNK {
+                    return Some((c, addr - base));
+                }
+            }
+        }
+        None
+    }
+
+    /// Writes `src` into an allocation at device address `addr` inside the pool.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn write(&mut self, addr: u64, src: &[u8]) -> Result<(), i32> {
+        let (c, off) = self.chunk_of(addr, src.len() as u64).ok_or(EINVAL)?;
+        self.chunks[c].write(&mut self.dma, off, src)
+    }
+
+    /// Reads one 32-bit word at device address `addr` inside the pool.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn read_u32(&self, addr: u64) -> Option<u32> {
+        let (c, off) = self.chunk_of(addr, 4)?;
+        Some(self.chunks[c].rd32(&self.dma, off))
     }
 
     fn used(&self, c: usize, i: usize) -> bool {
@@ -397,15 +519,103 @@ impl SysPool {
 pub(crate) fn vas_kernel_side(
     g: &mut Ga10xGpu,
     client: u32,
+    parent: u32,
     object: u32,
     space_id: u64,
 ) -> Result<(u32, u64), i32> {
-    let slot = g
-        .objs
-        .vas
-        .iter()
-        .position(|v| v.handle == 0 && v.root == 0)
-        .ok_or(ENOSPC)?;
+    vas_kernel_side_staged(g, client, parent, object, space_id).map_err(|(e, _, _)| e)
+}
+
+/// Reconciles retained failed `Vas` entries under `(client, handle)` with GSP-RM before
+/// allocating or duplicating a replacement under the same handle.
+///
+/// When `child_only` is true (device default-VA retries), only reconciles kernel-private child
+/// entries (`v.gsp_handle != handle`) so a live `Device` handle is never passed to `rm_free`.
+/// Returns `Err(EBUSY)` without releasing if GSP-RM does not confirm the old object is absent
+/// (`Ok(0 | ST_OBJECT_NOT_FOUND)`), or if a live entry already owns `(client, handle)` when
+/// `!child_only`.
+#[inline(never)]
+fn reconcile_retained_vas_inner(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+    child_only: bool,
+) -> Result<(), i32> {
+    if handle == 0 {
+        return Err(EINVAL);
+    }
+    while let Some(i) = g.objs.vas.iter().position(|v| {
+        v.retained
+            && v.client == client
+            && if child_only {
+                v.handle == handle && v.gsp_handle != handle
+            } else {
+                v.handle == handle || v.gsp_handle == handle
+            }
+    }) {
+        let (parent, old_gsp) = (g.objs.vas[i].parent, g.objs.vas[i].gsp_handle);
+        match g.rm_free(client, parent, old_gsp) {
+            Ok(0 | ST_OBJECT_NOT_FOUND) => vas_release(g, i),
+            _ => return Err(EBUSY),
+        }
+    }
+    if !child_only && g.objs.has_vas_entry(client, handle) {
+        return Err(EBUSY);
+    }
+    Ok(())
+}
+
+/// Marks any kernel-managed `Vas` entries for `(client, handle)` as retained/recoverable after an
+/// unconfirmed teardown dropped the routing mirror, excluding them from live handle lookups while
+/// preserving their PD roots and `space_id` until confirmed free + FB flush + TLB invalidate.
+#[inline(never)]
+pub(crate) fn mark_vas_retained(g: &mut Ga10xGpu, client: u32, handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    for v in &mut g.objs.vas {
+        if !v.is_empty() && v.client == client && v.handle == handle {
+            v.retained = true;
+        }
+    }
+}
+
+/// Reconciles any retained VA entry under `(client, handle)` before GSP-RM creates a new
+/// firmware object of any class (`rm_alloc`, `rm_alloc_memory_contiguous`, `rm_dup_object`) under
+/// that key, and rejects with `EBUSY` if `handle` is still occupied by any live or retained
+/// entry's logical `handle` or firmware `gsp_handle`.
+pub(crate) fn reconcile_retained_vas(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+) -> Result<(), i32> {
+    reconcile_retained_vas_inner(g, client, handle, false)
+}
+
+/// Staged variant of [`vas_kernel_side`] returning `Err((errno, published, root))`.
+///
+/// When `COPY_SERVER_RESERVED_PDES` was published to GSP-RM before its reply failed or timed out
+/// (`published == true`), the page-directory tree is **not** freed immediately: its `Vas` entry is
+/// retained so GSP-RM cannot touch recycled PD pages, and freeing is deferred until GSP-RM
+/// confirms freeing the VA space/client (or stops) and FB flush + TLB invalidate succeed.
+#[inline(never)]
+pub(crate) fn vas_kernel_side_staged(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    space_id: u64,
+) -> Result<(u32, u64), (i32, bool, u64)> {
+    if object == 0 {
+        return Err((EINVAL, false, 0));
+    }
+    // Reject handle reuse while a live or retained-failed entry still owns `(client, object)` so
+    // a retry can never publish a second root under the same key before the prior entry is
+    // reconciled and retired.
+    if g.objs.has_vas_entry(client, object) {
+        return Err((EBUSY, false, 0));
+    }
+    let slot = g.objs.free_vas_slot().ok_or((ENOSPC, false, 0))?;
     // Pre-reserve enough quarantine slots for every live root (plus this new one) so
     // `vas_release` can always record an unretired root without risking OOM later.
     let mut live_roots = 0usize;
@@ -426,15 +636,33 @@ pub(crate) fn vas_kernel_side(
         .count();
     let needed = (live_roots + 1).saturating_sub(free_unretired);
     if needed != 0 && !g.objs.unretired_vas.reserve(needed) {
-        return Err(ENOMEM);
+        return Err((ENOMEM, false, 0));
     }
-    let mut p = crate::ga10x_mem::params(0xb8)?;
-    let root = g.mem.vas_server_pdes(&mut p.get()[..0xb8])?;
-    let st = match g.rm_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
+    let mut p = crate::ga10x_mem::params(0xb8).map_err(|e| (e, false, 0))?;
+    let root = g
+        .mem
+        .vas_server_pdes(&mut p.get()[..0xb8])
+        .map_err(|e| (e, false, 0))?;
+    let st = match g.rm_page_directory_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
-        Err(e) => {
+        Err((e, false)) => {
             free_space(g, root);
-            return Err(e);
+            return Err((e, false, 0));
+        }
+        Err((e, true)) => {
+            // Retain the PD root with `retained: true` and `space_id: 0` so it stays completely
+            // invisible to live handle lookups and `vas_dup`, while remaining allocated until
+            // confirmed object/client free (or GPU stop) + FB flush + TLB invalidate.
+            g.objs.vas[slot] = Vas {
+                client,
+                parent,
+                handle: object,
+                gsp_handle: object,
+                retained: true,
+                root,
+                space_id: 0,
+            };
+            return Err((e, true, root));
         }
     };
     if st != 0 {
@@ -443,16 +671,18 @@ pub(crate) fn vas_kernel_side(
     }
     g.objs.vas[slot] = Vas {
         client,
+        parent,
         handle: object,
         gsp_handle: object,
+        retained: false,
         root,
         space_id,
     };
     Ok((0, root))
 }
 
-/// Returns the PD3 root physical address for a kernel-managed VA space (`FERMI_VASPACE_A` handle
-/// or `Device` handle for the implicit default VA space).
+/// Returns the PD3 root physical address for a live kernel-managed VA space (`FERMI_VASPACE_A`
+/// handle or `Device` handle for the implicit default VA space).
 pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
     if handle == 0 {
         return None;
@@ -460,11 +690,11 @@ pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
     g.objs
         .vas
         .iter()
-        .find(|v| v.client == client && v.handle == handle && v.root != 0)
+        .find(|v| v.is_live() && v.client == client && v.handle == handle)
         .map(|v| v.root)
 }
 
-/// Returns `(root, space_id)` for a kernel-managed VA space (`FERMI_VASPACE_A` or `Device`).
+/// Returns `(root, space_id)` for a live kernel-managed VA space (`FERMI_VASPACE_A` or `Device`).
 pub(crate) fn vas_root_and_space_id(g: &Ga10xGpu, client: u32, handle: u32) -> Option<(u64, u64)> {
     if handle == 0 {
         return None;
@@ -472,12 +702,13 @@ pub(crate) fn vas_root_and_space_id(g: &Ga10xGpu, client: u32, handle: u32) -> O
     g.objs
         .vas
         .iter()
-        .find(|v| v.client == client && v.handle == handle && v.root != 0)
+        .find(|v| v.is_live() && v.client == client && v.handle == handle)
         .map(|v| (v.root, v.space_id))
 }
 
-/// Binds a monotonic RM `space_id` onto an existing kernel-managed `Vas` entry if it was created
-/// before its RM `space_id` was supplied (e.g. standalone channel alloc before first DMA map).
+/// Binds a monotonic RM `space_id` onto an existing live kernel-managed `Vas` entry if it was
+/// created before its RM `space_id` was supplied (e.g. standalone channel alloc before first DMA
+/// map).
 pub(crate) fn bind_vas_space_id(g: &mut Ga10xGpu, client: u32, handle: u32, space_id: u64) {
     if handle == 0 || space_id == 0 {
         return;
@@ -486,7 +717,7 @@ pub(crate) fn bind_vas_space_id(g: &mut Ga10xGpu, client: u32, handle: u32, spac
         .objs
         .vas
         .iter_mut()
-        .find(|v| v.client == client && v.handle == handle && v.root != 0)
+        .find(|v| v.is_live() && v.client == client && v.handle == handle)
     {
         if v.space_id == 0 {
             v.space_id = space_id;
@@ -496,17 +727,20 @@ pub(crate) fn bind_vas_space_id(g: &mut Ga10xGpu, client: u32, handle: u32, spac
 
 /// Returns `true` if `root` is a live kernel-managed VA-space PD3 root on `g`.
 pub(crate) fn has_vas_root(g: &Ga10xGpu, root: u64) -> bool {
-    root != 0 && g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root)
+    root != 0 && g.objs.vas.iter().any(|v| v.is_live() && v.root == root)
 }
 
-/// Returns `true` if `root` is a live kernel-managed VA-space PD3 root belonging to `space_id`
-/// (or any live VA space when `space_id == 0`).
+/// Returns `true` if `root` is a live or still-unretired kernel-managed VA-space PD3 root
+/// belonging to `space_id` (or any live VA space when `space_id == 0`).
 pub(crate) fn has_vas_root_for_space(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
     if root == 0 {
         return false;
     }
     g.objs.vas.iter().any(|v| {
-        v.handle != 0 && v.root == root && (space_id == 0 || v.space_id == space_id)
+        v.handle != 0
+            && v.root == root
+            && (!v.retained || v.space_id != 0)
+            && (space_id == 0 || v.space_id == space_id)
     })
 }
 
@@ -616,24 +850,34 @@ pub(crate) fn ensure_device_vas_kernel_side(
     device: u32,
     space_id: u64,
 ) -> Result<(u32, u32), i32> {
+    if device == 0 {
+        return Err(EINVAL);
+    }
     if let Some(v) = g
         .objs
         .vas
         .iter_mut()
-        .find(|v| v.client == client && v.handle == device && v.root != 0)
+        .find(|v| v.is_live() && v.client == client && v.handle == device)
     {
         if v.space_id == 0 && space_id != 0 {
             v.space_id = space_id;
         }
         return Ok((0, v.gsp_handle));
     }
-    let slot = g
-        .objs
-        .vas
-        .iter()
-        .position(|v| v.handle == 0 && v.root == 0)
+    // Reconcile any retained failed default-VA child associated with this `device` before
+    // reserving another slot so repeated failures cannot accumulate in the shared 256-entry
+    // table.
+    reconcile_retained_vas_inner(g, client, device, true)?;
+    let slot = g.objs.free_vas_slot().ok_or(ENOSPC)?;
+    let default_vas_handle = |idx: usize| DEV_DEFAULT_VAS_BASE | ((idx as u32) + 1);
+    let gsp_handle = Some(default_vas_handle(slot))
+        .filter(|&h| !g.objs.has_vas_entry(client, h))
+        .or_else(|| {
+            (0..MAX_VAS)
+                .map(default_vas_handle)
+                .find(|&h| !g.objs.has_vas_entry(client, h))
+        })
         .ok_or(ENOSPC)?;
-    let gsp_handle = DEV_DEFAULT_VAS_BASE | ((slot as u32) + 1);
     // Reuse the existing PD3 root when another Device shares the same default-space identity
     // (`hClientShare`), duplicating the GSP-RM `0x90f1` handle under `(client, device)` so each
     // Device retains its own reference to the shared root.
@@ -642,7 +886,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
             .objs
             .vas
             .iter()
-            .find(|v| v.handle != 0 && v.root != 0 && v.space_id == space_id)
+            .find(|v| v.is_live() && v.space_id == space_id)
             .map(|v| (v.client, v.gsp_handle, v.root))
         {
             let st = g.rm_dup_object(client, device, gsp_handle, src_client, src_gsp_handle, 0)?;
@@ -651,8 +895,10 @@ pub(crate) fn ensure_device_vas_kernel_side(
             }
             g.objs.vas[slot] = Vas {
                 client,
+                parent: device,
                 handle: device,
                 gsp_handle,
+                retained: false,
                 root: existing_root,
                 space_id,
             };
@@ -667,13 +913,13 @@ pub(crate) fn ensure_device_vas_kernel_side(
     if st != 0 {
         return Ok((st, 0));
     }
-    match vas_kernel_side(g, client, gsp_handle, space_id) {
+    match vas_kernel_side_staged(g, client, device, gsp_handle, space_id) {
         Ok((0, _root)) => {
             if let Some(v) = g
                 .objs
                 .vas
                 .iter_mut()
-                .find(|v| v.client == client && v.handle == gsp_handle)
+                .find(|v| v.is_live() && v.client == client && v.handle == gsp_handle)
             {
                 v.handle = device;
                 v.gsp_handle = gsp_handle;
@@ -685,8 +931,26 @@ pub(crate) fn ensure_device_vas_kernel_side(
             let _ = g.rm_free(client, device, gsp_handle);
             Ok((st, 0))
         }
-        Err(e) => {
-            let _ = g.rm_free(client, device, gsp_handle);
+        Err((e, published, _)) => {
+            let freed = matches!(
+                g.rm_free(client, device, gsp_handle),
+                Ok(0 | ST_OBJECT_NOT_FOUND)
+            );
+            if freed {
+                release_kernel_vas(g, client, gsp_handle);
+            } else if published {
+                if let Some(v) = g
+                    .objs
+                    .vas
+                    .iter_mut()
+                    .find(|v| v.retained && v.client == client && v.handle == gsp_handle)
+                {
+                    // Keep the parent `device` handle on the newly retained child entry so
+                    // `obj_free(g, client, device)` releases it and a retry reconciles this slot
+                    // instead of allocating another one.
+                    v.handle = device;
+                }
+            }
             Err(e)
         }
     }
@@ -736,27 +1000,31 @@ pub(crate) fn vas_dup(
     src_client: u32,
     src_object: u32,
     dst_client: u32,
+    dst_parent: u32,
     dst_object: u32,
 ) -> Result<(), i32> {
     let Some((root, space_id)) = g
         .objs
         .vas
         .iter()
-        .find(|v| v.handle == src_object && v.client == src_client)
+        .find(|v| v.is_live() && v.handle == src_object && v.client == src_client)
         .map(|v| (v.root, v.space_id))
     else {
         return Ok(());
     };
-    let slot = g
-        .objs
-        .vas
-        .iter()
-        .position(|v| v.handle == 0)
-        .ok_or(ENOSPC)?;
+    if dst_object == 0 {
+        return Err(EINVAL);
+    }
+    if g.objs.has_vas_entry(dst_client, dst_object) {
+        return Err(EBUSY);
+    }
+    let slot = g.objs.free_vas_slot().ok_or(ENOSPC)?;
     g.objs.vas[slot] = Vas {
         client: dst_client,
+        parent: dst_parent,
         handle: dst_object,
         gsp_handle: dst_object,
+        retained: false,
         root,
         space_id,
     };
@@ -779,8 +1047,10 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas {
         client: 0,
+        parent: 0,
         handle: 0,
         gsp_handle: 0,
+        retained: false,
         root: 0,
         space_id: 0,
     };
@@ -797,6 +1067,21 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
     }
 }
 
+/// Releases all kernel-managed VA space entries (live or retained) tracked under
+/// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
+/// its root on invalidation failure).
+#[inline(never)]
+pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    for i in 0..MAX_VAS {
+        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
+            vas_release(g, i);
+        }
+    }
+}
+
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
@@ -807,13 +1092,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     }
     if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
         if c.flcn_ctx_va != 0 {
-            if let Some(root) = g
-                .objs
-                .vas
-                .iter()
-                .find(|v| v.root != 0 && v.client == c.client && v.handle == c.vas)
-                .map(|v| v.root)
-            {
+            if let Some(root) = vas_root(g, c.client, c.vas) {
                 let mut off = 0u64;
                 while off < c.flcn_ctx_size {
                     g.mem.unmap4k(root, c.flcn_ctx_va + off);
@@ -1079,6 +1358,16 @@ pub(crate) fn ctxshare_alloc(
     object: u32,
     params: &mut [u8],
 ) -> Result<u32, i32> {
+    if object == 0 {
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    if g.objs
+        .share
+        .iter()
+        .any(|s| s.handle == object && s.client == client)
+    {
+        return Ok(ST_INSERT_DUPLICATE_NAME);
+    }
     let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
     let slot = g
         .objs
@@ -1141,6 +1430,12 @@ pub(crate) fn channel_alloc(
     err_mem: u32,
     dev_space_id: u64,
 ) -> Result<u32, i32> {
+    if object == 0 {
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    if g.objs.chan(client, object).is_some() {
+        return Ok(ST_INSERT_DUPLICATE_NAME);
+    }
     if err_pa != 0 && err_size < 32 {
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
     }
@@ -1458,14 +1753,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
 /// Frees a golden attempt's temporaries: the VA space's tables and the buffers. Only once GSP-RM has no golden client.
 #[inline(never)]
 fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
-    if let Some(i) = g
-        .objs
-        .vas
-        .iter()
-        .position(|v| v.handle == GOLD_VAS && v.client == GOLD_CLIENT)
-    {
-        vas_release(g, i);
-    }
+    release_kernel_vas(g, GOLD_CLIENT, GOLD_VAS);
     for (pa, sz) in t.vid.into_iter().zip(t.vid_size) {
         if pa != 0 && sz != 0 {
             g.mem.free(pa, sz);
@@ -1559,7 +1847,7 @@ fn golden_run(
             return fail(g, b"golden: device / subdevice / VA space (status)\0", st);
         }
     }
-    let (st, root) = vas_kernel_side(g, GOLD_CLIENT, GOLD_VAS, 0)?;
+    let (st, root) = vas_kernel_side(g, GOLD_CLIENT, GOLD_DEVICE, GOLD_VAS, 0)?;
     if st != 0 {
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
@@ -2028,13 +2316,7 @@ pub(crate) fn media_object_alloc(
         let Some(pa) = g.mem.alloc(sz, 0x1000) else {
             return Ok(ST_NO_MEMORY);
         };
-        let vas_root = g
-            .objs
-            .vas
-            .iter()
-            .find(|v| v.root != 0 && v.client == client && v.handle == chan_vas)
-            .map(|v| v.root)
-            .unwrap_or(0);
+        let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
         let mut va = 0u64;
         let mut pb = match crate::ga10x_mem::params(0x230) {
             Ok(b) => b,
@@ -2512,14 +2794,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     if let Some(t) = g.objs.tsg(client, object) {
         tsg_release(g, t);
     }
-    if let Some(i) = g
-        .objs
-        .vas
-        .iter()
-        .position(|v| v.handle == object && v.client == client)
-    {
-        vas_release(g, i);
-    }
+    release_kernel_vas(g, client, object);
 }
 
 /// A client went away in GSP-RM (with everything below it).
@@ -2583,4 +2858,176 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_default_va_gsp_handle_blocks_unconfirmed_reuse_and_reconciles_when_absent() {
+        let gpu_id = 0x0007_0001u32;
+        let client = 0xc1e0_0001u32;
+        let device = 0xde00_0001u32;
+        let gsp_handle = DEV_DEFAULT_VAS_BASE | 1;
+
+        // 1. Retained default-VA child whose rollback FREE cannot be confirmed:
+        //    all object creation/dup paths targeting `gsp_handle` must fail with EBUSY before
+        //    issuing the allocation/dup RPC, keeping the retained entry intact.
+        let (cmds_before_reject, still_retained) = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                g.objs.vas[0] = Vas {
+                    client,
+                    parent: device,
+                    handle: device,
+                    gsp_handle,
+                    retained: true,
+                    root: 0,
+                    space_id: 0,
+                };
+                assert!(g.objs.has_vas_entry(client, device));
+                assert!(g.objs.has_vas_entry(client, gsp_handle));
+                assert_eq!(vas_root(g, client, device), None);
+                assert_eq!(vas_root(g, client, gsp_handle), None);
+
+                let mut params = [0u8; 0x38];
+                assert_eq!(
+                    g.rm_alloc(client, device, gsp_handle, 0x90f1, &mut params),
+                    Err(EBUSY)
+                );
+                let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
+                    client,
+                    device,
+                    memory: gsp_handle,
+                    class: 0x003e,
+                    flags: 0,
+                    pte_adjust: 0,
+                    format: 0,
+                    length: 0x1000,
+                    page_count: 1,
+                };
+                assert_eq!(g.rm_alloc_memory_contiguous(&hdr, 0x10_0000), Err(EBUSY));
+                assert_eq!(
+                    g.rm_dup_object(client, device, gsp_handle, client, 0x1234, 0),
+                    Err(EBUSY)
+                );
+
+                (0u32, g.objs.vas[0].retained && g.objs.vas[0].gsp_handle == gsp_handle)
+            })
+        });
+        assert_eq!(cmds_before_reject, 0);
+        assert!(still_retained);
+
+        // 2. When GSP-RM confirms the retained child is absent (`ST_OBJECT_NOT_FOUND` = 0x57)
+        //    on the reconciliation `FREE`, `reconcile_retained_vas` retires the reservation
+        //    and lets the replacement `rm_alloc` succeed with 0x00.
+        let mut free_reply = [0u8; 16];
+        fw::wr32(&mut free_reply, 12, ST_OBJECT_NOT_FOUND).unwrap();
+        let mut alloc_reply = [0u8; 24];
+        fw::wr32(&mut alloc_reply, 16, 0).unwrap();
+
+        let (res, entry_cleared) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::FREE, &free_reply),
+                (fw::function::GSP_RM_ALLOC, &alloc_reply),
+            ],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.objs.vas[0] = Vas {
+                        client,
+                        parent: device,
+                        handle: device,
+                        gsp_handle,
+                        retained: true,
+                        root: 0,
+                        space_id: 0,
+                    };
+                    let mut params = [0u8; 0x38];
+                    let r = g.rm_alloc(client, device, gsp_handle, 0x90f1, &mut params);
+                    (r, g.objs.vas[0].is_empty())
+                })
+            },
+        );
+        assert_eq!(res, Ok(0));
+        assert!(entry_cleared);
+    }
+
+    #[test]
+    fn channel_alloc_rejects_retained_duplicate_handle_before_rm_alloc() {
+        let gpu_id = 0x0007_0002u32;
+        let client = 0xc1e0_0002u32;
+        let parent = 0xa06c_0001u32;
+        let handle = 0xc56f_0001u32;
+
+        let (st, count) = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // Simulate a channel record retained after `gsp_route::record()` failed rollback.
+                g.objs.chan[0].client = client;
+                g.objs.chan[0].handle = handle;
+                g.objs.chan[0].parent = parent;
+                g.objs.chan[0].chid = 8;
+
+                let mut user = [0u8; 0x170];
+                let st = channel_alloc(
+                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false, 0,
+                    0,
+                );
+                let count = g
+                    .objs
+                    .chan
+                    .iter()
+                    .filter(|c| c.handle == handle && c.client == client)
+                    .count();
+                (st, count)
+            })
+        });
+        assert_eq!(st, Ok(ST_INSERT_DUPLICATE_NAME));
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn retained_default_va_gsp_handle_blocks_short_free_reply() {
+        let gpu_id = 0x0007_0005u32;
+        let client = 0xc1e0_0005u32;
+        let device = 0xde00_0005u32;
+        let gsp_handle = DEV_DEFAULT_VAS_BASE | 1;
+
+        // A truncated FREE reply (`rpc_result = 0`, payload length 12 < 16 bytes, omitting the
+        // RM status word at +12) must not be treated as `Ok(0)` from the zeroed request scratch:
+        // `rm_free` returns `Err(EIO)`, `rm_alloc` rejects with `EBUSY`, and the retained entry
+        // stays intact.
+        let short_free_reply = [0u8; 12];
+        let (free_res, alloc_res, still_retained) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::FREE, &short_free_reply),
+                (fw::function::FREE, &short_free_reply),
+            ],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.objs.vas[0] = Vas {
+                        client,
+                        parent: device,
+                        handle: device,
+                        gsp_handle,
+                        retained: true,
+                        root: 0,
+                        space_id: 0,
+                    };
+                    let free_res = g.rm_free(client, device, gsp_handle);
+                    let mut params = [0u8; 0x38];
+                    let alloc_res = g.rm_alloc(client, device, gsp_handle, 0x90f1, &mut params);
+                    let still_retained =
+                        g.objs.vas[0].retained && g.objs.vas[0].gsp_handle == gsp_handle;
+                    (free_res, alloc_res, still_retained)
+                })
+            },
+        );
+        assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
+        assert_eq!(alloc_res, Err(EBUSY));
+        assert!(still_retained);
+    }
 }

@@ -1887,6 +1887,15 @@ pub fn route_control_copyback(
     route_control_reply(reply)
 }
 
+/// Returns `true` when GSP-RM populates output fields inside the control parameter struct
+/// even on a non-zero RM status (currently `NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341`,
+/// which returns `retryTimeMs` and `replyType` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`
+/// per `ctrl0073dp.h:140-149`).
+pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
+    use crate::rmapi::status::{BUSY_RETRY, TIMEOUT_RETRY};
+    cmd == 0x0073_1341 && (st == BUSY_RETRY.0 || st == TIMEOUT_RETRY.0)
+}
+
 /// The transport a large RPC runs on.
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
@@ -5586,6 +5595,31 @@ mod tests {
         assert_eq!(route_control_copyback(Ok((0, false)), 0), Some(Ok(false)));
         assert_eq!(route_control_copyback(Ok((0, true)), 16), Some(Ok(true)));
         assert_eq!(route_control_copyback(Ok((unsupported, false)), 16), None);
+    }
+
+    #[test]
+    fn ga10x_control_aux_retry_preserves_error_copyback_only_for_aux_retry() {
+        let busy = crate::rmapi::status::BUSY_RETRY.0;
+        let timeout_retry = crate::rmapi::status::TIMEOUT_RETRY.0;
+        let invalid = crate::rmapi::status::INVALID_ARGUMENT.0;
+        let unsupported = crate::rmapi::status::NOT_SUPPORTED.0;
+
+        assert!(control_copies_params_on_error(0x0073_1341, busy));
+        assert!(control_copies_params_on_error(0x0073_1341, timeout_retry));
+        assert!(!control_copies_params_on_error(0x0073_1341, 0));
+        assert!(!control_copies_params_on_error(0x0073_1341, invalid));
+        assert!(!control_copies_params_on_error(0x0073_1341, unsupported));
+        assert!(!control_copies_params_on_error(0x0073_1343, busy));
+        assert!(!control_copies_params_on_error(0x2080_0102, timeout_retry));
+        // Retry statuses must still propagate back to the caller as RM errors (no native fallback).
+        assert_eq!(
+            route_control_copyback(Ok((busy, false)), 48),
+            Some(Err(busy))
+        );
+        assert_eq!(
+            route_control_copyback(Ok((timeout_retry, false)), 48),
+            Some(Err(timeout_retry))
+        );
     }
 
     #[test]
