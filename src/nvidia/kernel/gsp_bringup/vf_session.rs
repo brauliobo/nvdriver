@@ -330,6 +330,40 @@ struct VfChannel {
     lifetime: RmObjectLifetime,
 }
 
+/// The VF channel records, one partition per VF. Every per-VF operation reaches only its own VF's partition (`of`,
+/// `of_mut`); a record's absolute index, as allocation returns it, addresses it directly.
+#[repr(transparent)]
+struct VfChannels([VfChannel; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)]);
+
+impl VfChannels {
+    fn partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize - 1) * VF_CHANNELS_PER_GFID;
+        first..first + VF_CHANNELS_PER_GFID
+    }
+
+    fn of(&self, gfid: Gfid) -> &[VfChannel] {
+        &self.0[Self::partition(gfid)]
+    }
+
+    fn of_mut(&mut self, gfid: Gfid) -> &mut [VfChannel] {
+        &mut self.0[Self::partition(gfid)]
+    }
+}
+
+impl core::ops::Index<usize> for VfChannels {
+    type Output = VfChannel;
+
+    fn index(&self, index: usize) -> &VfChannel {
+        &self.0[index]
+    }
+}
+
+impl core::ops::IndexMut<usize> for VfChannels {
+    fn index_mut(&mut self, index: usize) -> &mut VfChannel {
+        &mut self.0[index]
+    }
+}
+
 impl VfChannel {
     fn check_live(self, objects: &ga10x_objects::Objects) -> Result<(), NvStatus> {
         if self.lifetime != RmObjectLifetime::Live || objects.vf_tsg_free_pending(self.client, self.parent) {
@@ -381,7 +415,7 @@ pub(crate) struct VfSession {
     slots: PerGfid<VfVmmuSlot>,
     vmmu_ownership: VmmuOwnership,
     clients: [VfClient; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
-    channels: [VfChannel; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+    channels: VfChannels,
     va_spaces: [GspVaSpace; 32],
     device_default_vas: [GspVaSpace; 32],
     runlists: [VfRunlist; 16],
@@ -479,7 +513,7 @@ impl VfSession {
     }
 
     fn runlists_for_free(&self, client: VfClient, object: u32) -> u32 {
-        self.channels.iter().filter(|ch| client.owns_channel(object, ch))
+        self.channels.of(client.gfid).iter().filter(|ch| client.owns_channel(object, ch))
             .fold(0, |mask, ch| mask | (1 << ch.runlist))
     }
 
@@ -487,7 +521,9 @@ impl VfSession {
         let owner = self.clients[index];
         let mut channel_retry = false;
         let ambiguous = ga10x::is_ga10x_ambiguous_staged(reply);
-        if let Some(ch) = self.channels.iter_mut().find(|ch| object != 0 && ch.client == owner.handle && ch.handle == object) {
+        if let Some(ch) =
+            self.channels.of_mut(owner.gfid).iter_mut().find(|ch| object != 0 && ch.client == owner.handle && ch.handle == object)
+        {
             channel_retry = ch.lifetime.observe_free(ambiguous);
         }
         self.clients[index].free_status(object, reply, channel_retry)
@@ -537,9 +573,7 @@ impl VfSession {
 
     /// A VF's channels live only in its own partition, so a doorbell looks at those 64 records alone.
     fn channel_for_doorbell(&self, gfid: Gfid, runlist: u32, chid: u32) -> Option<&VfChannel> {
-        self.channels[Self::channel_partition(gfid)]
-            .iter()
-            .find(|ch| ch.client != 0 && ch.runlist == runlist && ch.guest_chid == chid)
+        self.channels.of(gfid).iter().find(|ch| ch.client != 0 && ch.runlist == runlist && ch.guest_chid == chid)
     }
 }
 
@@ -562,6 +596,11 @@ fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
 
 fn gfid_chid_start(gfid: Gfid) -> u32 {
     PF_CHIDS + (gfid.get() - 1) * VF_CHIDS
+}
+
+/// The VF whose CHID range holds `chid`; the PF's own CHIDs belong to none.
+fn gfid_for_chid(chid: u32) -> Option<Gfid> {
+    Gfid::new(chid.checked_sub(PF_CHIDS)? / VF_CHIDS + 1)
 }
 
 fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
@@ -764,14 +803,9 @@ impl VfSession {
         first..first + VF_CLIENTS_PER_GFID
     }
 
-    fn channel_partition(gfid: Gfid) -> core::ops::Range<usize> {
-        let first = (gfid.get() as usize - 1) * VF_CHANNELS_PER_GFID;
-        first..first + VF_CHANNELS_PER_GFID
-    }
-
     /// A free channel record in `gfid`'s own partition; a retiring or unconfirmed one keeps its record.
     fn free_channel_slot(&self, gfid: Gfid) -> Result<usize, NvStatus> {
-        Self::channel_partition(gfid).find(|&i| self.channels[i].client == 0).ok_or(status::NO_FREE_FIFOS)
+        VfChannels::partition(gfid).find(|&i| self.channels[i].client == 0).ok_or(status::NO_FREE_FIFOS)
     }
 
     pub(crate) fn has_reservations(&self) -> bool {
@@ -1048,7 +1082,7 @@ pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, objec
     let Some(owner) = gpu.vf.clients.iter().copied().find(|owner| owner.handle == client) else {
         return;
     };
-    for ch in gpu.vf.channels.iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
+    for ch in gpu.vf.channels.of_mut(owner.gfid).iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
         if ch.owned_method != 0 {
             gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
         }
@@ -1280,8 +1314,8 @@ fn forward_vf_alloc(
     class: u32,
     p: &mut [u8],
 ) -> NvStatus {
-    let client = gpu.vf.clients[i].handle;
-    if let Err(st) = check_vf_object_allocation(gpu, client, parent, object, class == 0xa06c) {
+    let (client, gfid) = (gpu.vf.clients[i].handle, gpu.vf.clients[i].gfid);
+    if let Err(st) = check_vf_object_allocation(gpu, gfid, client, parent, object, class == 0xa06c) {
         return st;
     }
     match class {
@@ -1316,7 +1350,7 @@ fn forward_vf_client_escape(
         0x2a if rd32(top, 4) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x2a => forward_vf_control(gpu, i, slot, rd32(top, 4), object, p),
         0x34 => {
-            if let Err(st) = check_vf_object_allocation(gpu, client, rd32(top, 4), object, false) {
+            if let Err(st) = check_vf_object_allocation(gpu, gfid, client, rd32(top, 4), object, false) {
                 return st;
             }
             let src_client = rd32(top, 12);
@@ -1357,13 +1391,13 @@ fn forward_vf_client_escape(
 }
 
 fn check_vf_object_allocation(
-    gpu: &Ga10xGpu, client: u32, parent: u32, object: u32, tsg_alloc: bool,
+    gpu: &Ga10xGpu, gfid: Gfid, client: u32, parent: u32, object: u32, tsg_alloc: bool,
 ) -> Result<(), NvStatus> {
     if parent == VF_TEMPORARY_VAS_HANDLE || gpu.objs.vf_tsg_free_pending(client, parent) {
         return Err(status::INVALID_STATE);
     }
     if object == VF_TEMPORARY_VAS_HANDLE || (!tsg_alloc && gpu.objs.vf_tsg_free_pending(client, object))
-        || gpu.vf.channels.iter().any(|ch| ch.client == client && ch.handle == object && ch.lifetime != RmObjectLifetime::Live)
+        || gpu.vf.channels.of(gfid).iter().any(|ch| ch.client == client && ch.handle == object && ch.lifetime != RmObjectLifetime::Live)
     {
         return Err(status::INSERT_DUPLICATE_NAME);
     }
@@ -1414,8 +1448,8 @@ fn forward_vf_control(
     cmd: u32,
     p: &mut VfParams,
 ) -> NvStatus {
-    let client = gpu.vf.clients[i].handle;
-    let channel = match live_vf_channel(gpu, client, object) {
+    let (client, gfid) = (gpu.vf.clients[i].handle, gpu.vf.clients[i].gfid);
+    let channel = match live_vf_channel(gpu, gfid, client, object) {
         Ok(channel) => channel,
         Err(st) => return st,
     };
@@ -1436,8 +1470,8 @@ fn forward_vf_control(
     // Stock `subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL` resolves the named handle with `CliGetKernelChannel`
     // and refuses one that is not a channel with NV_ERR_INVALID_CHANNEL: here, one that is not this VF's.
     if let Some((client, handle)) = named {
-        match live_vf_channel(gpu, client, handle) {
-            Ok(Some(ch)) if ch.gfid == gpu.vf.clients[i].gfid => {}
+        match live_vf_channel(gpu, gfid, client, handle) {
+            Ok(Some(_)) => {}
             Ok(_) => return status::INVALID_CHANNEL,
             Err(st) => return st,
         }
@@ -1456,7 +1490,7 @@ fn forward_vf_control(
         rm_status(gpu.rm_control(client, object, cmd, p.bytes()))
     };
     let channel = match named {
-        Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, client, handle),
+        Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, gfid, client, handle),
         _ => channel,
     };
     if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
@@ -1474,8 +1508,8 @@ fn forward_vf_control(
 
 /// The VF channel or TSG a control acts on, whether its target or the channel its parameters name: one that is still
 /// retiring, not confirmed live, or under a TSG whose free is pending refuses the control before GSP-RM sees it.
-fn live_vf_channel(gpu: &Ga10xGpu, client: u32, handle: u32) -> Result<Option<VfChannel>, NvStatus> {
-    let channel = gpu.vf.channels.iter().find(|ch| ch.client == client && ch.handle == handle).copied();
+fn live_vf_channel(gpu: &Ga10xGpu, gfid: Gfid, client: u32, handle: u32) -> Result<Option<VfChannel>, NvStatus> {
+    let channel = gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == handle).copied();
     if channel.is_some_and(|ch| ch.phase != VfChannelPhase::Allocated || ch.check_live(&gpu.objs).is_err())
         || gpu.objs.vf_tsg_free_pending(client, handle)
     {
@@ -1490,8 +1524,14 @@ fn live_vf_channel(gpu: &Ga10xGpu, client: u32, handle: u32) -> Result<Option<Vf
 /// wrote, so the runlist is patched with it. A USERD the record cannot follow (outside the VF,
 /// not in video memory, or unreadable) marks it lost: the control fails and the channel's
 /// publication stays pending until the channel is freed.
-fn follow_vf_userd_update(gpu: &mut Ga10xGpu, slot: VfVmmuSlot, client: u32, handle: u32) -> Option<VfChannel> {
-    let ch = gpu.vf.channels.iter_mut().find(|ch| ch.client == client && ch.handle == handle)?;
+fn follow_vf_userd_update(
+    gpu: &mut Ga10xGpu,
+    slot: VfVmmuSlot,
+    gfid: Gfid,
+    client: u32,
+    handle: u32,
+) -> Option<VfChannel> {
+    let ch = gpu.vf.channels.of_mut(gfid).iter_mut().find(|ch| ch.client == client && ch.handle == handle)?;
     let ramfc = ch.instance.address(RAMFC_USERD, 8).map(|addr| gpu.mem.rd64(addr));
     match ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)) {
         Some(userd) => ch.userd = userd,
@@ -1671,7 +1711,7 @@ pub(crate) fn vf_alloc_memory_gsp(
     if let Err(st) = gpu.vf.active_client(gfid, client).and_then(|_| check_new_object_name(memory, guest, client)) {
         return Some(st);
     }
-    if let Err(st) = check_vf_object_allocation(gpu, client, device, memory, false) {
+    if let Err(st) = check_vf_object_allocation(gpu, gfid, client, device, memory, false) {
         return Some(st);
     }
     let gmc = gpu.gmc();
@@ -1848,12 +1888,7 @@ fn alloc_vf_channel(
     }
     let slot = gpu.vf.slot(gfid).ok_or(status::INVALID_STATE)?;
     let client_index = gpu.vf.active_client(gfid, client)?;
-    if let Some(ch) = gpu
-        .vf
-        .channels
-        .iter()
-        .find(|ch| ch.client == client && ch.handle == channel)
-        .copied()
+    if let Some(ch) = gpu.vf.channels.of(gfid).iter().find(|ch| ch.client == client && ch.handle == channel).copied()
         && (ch.phase != VfChannelPhase::Retiring
             || free_vf_object(gpu, client_index, ch.parent, ch.handle) != NvStatus::OK)
     {
@@ -1861,7 +1896,7 @@ fn alloc_vf_channel(
     }
     let group = rd32(guest, 0x98);
     let group_or_device = if group != 0 { group } else { device };
-    check_vf_object_allocation(gpu, client, group_or_device, channel, false)?;
+    check_vf_object_allocation(gpu, gfid, client, group_or_device, channel, false)?;
     let tsg = gpu
         .objs
         .vf_tsg(client, group_or_device);
@@ -1906,7 +1941,7 @@ fn alloc_vf_channel(
     let chid = (start..end)
         .find(|chid| {
             (guest_chid != u32::MAX || gpu.vf.channel_for_doorbell(gfid, runlist, *chid - start).is_none())
-                && !gpu.vf.channels.iter().any(|ch| {
+                && !gpu.vf.channels.of(gfid).iter().any(|ch| {
                     ch.client != 0
                         && (ch.chid == *chid || (ch.chid / 8 == *chid / 8 && ch.client != client))
                 })
@@ -2082,15 +2117,18 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     if base == 0 {
         return if state.pending { Err(EIO) } else { Ok(()) };
     }
+    // A CHID names its VF, so a runlist entry is looked up in that VF's channel and client partitions alone.
+    let (channels, clients) = (&gpu.vf.channels, &gpu.vf.clients);
     let lookup = |chid| {
-        gpu.vf
-            .channels
+        let gfid = gfid_for_chid(chid)?;
+        channels
+            .of(gfid)
             .iter()
-            .find(|ch| {
-                ch.client != 0 && ch.chid == chid && ch.runlist == runlist
+            .find(|ch| ch.client != 0 && ch.chid == chid && ch.runlist == runlist)
+            .filter(|ch| {
+                ch.check_live(&gpu.objs).is_ok()
+                    && clients[VfSession::client_partition(gfid)].iter().any(|c| c.handle == ch.client && c.is_active())
             })
-            .filter(|ch| ch.check_live(&gpu.objs).is_ok()
-                && gpu.vf.clients.iter().any(|c| c.handle == ch.client && c.is_active()))
     };
     let mut changed = false;
     for i in 0..count {
@@ -2162,9 +2200,9 @@ fn complete_pending_vf_runlist(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i
 #[inline(never)]
 fn recover_failed_vf_channels(gpu: &mut Ga10xGpu, gfid: Gfid, runlist: u32) -> Result<(), NvStatus> {
     complete_pending_vf_runlist(gpu, runlist).map_err(|err| rm_status(Err(err)))?;
-    for index in 0..gpu.vf.channels.len() {
+    for index in VfChannels::partition(gfid) {
         let ch = gpu.vf.channels[index];
-        if ch.client != 0 && ch.gfid == gfid && ch.runlist == runlist && ch.phase == VfChannelPhase::Retiring {
+        if ch.client != 0 && ch.runlist == runlist && ch.phase == VfChannelPhase::Retiring {
             let client_index = gpu.vf.client(gfid, ch.client).ok_or(status::INVALID_CLIENT)?;
             let status = free_vf_object(gpu, client_index, ch.parent, ch.handle);
             if status != NvStatus::OK {
@@ -2206,9 +2244,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     let Some((client, handle)) = slot.control_publication else {
         return Ok(());
     };
-    let ch = gpu.vf.channels.iter().copied().find(|ch| {
-        ch.gfid == gfid && ch.client == client && ch.handle == handle
-    }).ok_or(ENODEV)?;
+    let ch = gpu.vf.channels.of(gfid).iter().copied().find(|ch| ch.client == client && ch.handle == handle).ok_or(ENODEV)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
     if ch.userd_lost || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
@@ -2907,6 +2943,15 @@ mod tests {
     }
 
     #[test]
+    fn a_chid_names_the_vf_whose_range_holds_it() {
+        assert_eq!(gfid_for_chid(PF_CHIDS - 1), None);
+        assert_eq!(gfid_for_chid(gfid_chid_start(G1)), Some(G1));
+        assert_eq!(gfid_for_chid(gfid_chid_start(G2) - 1), Some(G1));
+        assert_eq!(gfid_for_chid(gfid_chid_start(G2)), Some(G2));
+        assert_eq!(gfid_for_chid(PF_CHIDS + (MAX_VF_VMMU_GFIDS as u32 - 1) * VF_CHIDS), None);
+    }
+
+    #[test]
     fn doorbell_channel_keys_include_the_vf_and_runlist() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         vf.slots[G1] = ready_slot();
@@ -3420,7 +3465,7 @@ mod tests {
                 for (off, value) in [(0, ROOT), (4, DEVICE), (8, UPDATE_CHANNEL_INFO)] {
                     wr32(&mut top, off, value);
                 }
-                let channel = VfSession::channel_partition(G2).start;
+                let channel = VfChannels::partition(G2).start;
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.channels[channel] = VfChannel { gfid: G2, client: fw2, handle: 0xcaf0_0030, ..gpu.vf.channels[channel] };
                 let mut info = [0; 32];
@@ -3976,15 +4021,15 @@ mod tests {
     fn a_vf_that_fills_its_channel_partition_leaves_its_peers_theirs() {
         let mut vf = unsafe { crate::ga10x_gsp::Heap::<VfSession>::zeroed() }.unwrap();
         let vf = vf.get();
-        for i in VfSession::channel_partition(G1) {
+        for i in VfChannels::partition(G1) {
             vf.channels[i] = VfChannel { gfid: G1, client: 1, handle: 0x100 + i as u32, ..vf.channels[i] };
         }
-        vf.channels[VfSession::channel_partition(G1).start].phase = VfChannelPhase::Retiring;
+        vf.channels[VfChannels::partition(G1).start].phase = VfChannelPhase::Retiring;
         assert_eq!(vf.free_channel_slot(G1), Err(status::NO_FREE_FIFOS));
-        assert_eq!(vf.free_channel_slot(G2), Ok(VfSession::channel_partition(G2).start));
-        assert_eq!(VfSession::channel_partition(G2).len(), VF_CHANNELS_PER_GFID);
-        vf.channels[VfSession::channel_partition(G1).end - 1].client = 0;
-        assert_eq!(vf.free_channel_slot(G1), Ok(VfSession::channel_partition(G1).end - 1));
+        assert_eq!(vf.free_channel_slot(G2), Ok(VfChannels::partition(G2).start));
+        assert_eq!(VfChannels::partition(G2).len(), VF_CHANNELS_PER_GFID);
+        vf.channels[VfChannels::partition(G1).end - 1].client = 0;
+        assert_eq!(vf.free_channel_slot(G1), Ok(VfChannels::partition(G1).end - 1));
     }
 
     #[test]
