@@ -1793,6 +1793,9 @@ fn forward_vf_copy_server_reserved_pdes(
         Ok(retry) => retry,
         Err(st) => return st,
     };
+    // A retry of a recorded unconfirmed copy reports that copy's state: it stays BUSY_RETRY until the copy is
+    // settled, whatever happens to the retry itself.
+    let retrying = retry.is_some();
     let mut pre_entries = retry.unwrap_or([0; 3]);
     if retry.is_none() {
         for (entry, addr) in pre_entries.iter_mut().zip(reserved_pde_anchors(virt_lo, &levels)) {
@@ -1812,6 +1815,7 @@ fn forward_vf_copy_server_reserved_pdes(
         let target = if object == 0 {
             let handle = match alloc_vf_temporary_vas(gpu, i) {
                 Ok(handle) => handle,
+                Err(_) if retrying => return status::BUSY_RETRY,
                 Err(st) => return st,
             };
             handle
@@ -1858,7 +1862,7 @@ fn forward_vf_copy_server_reserved_pdes(
     if rewrite.is_err() {
         return status::BUSY_RETRY;
     }
-    if unconfirmed && gpu.vf.pending_pde_copies[gfid].active() {
+    if (unconfirmed || (retrying && !reconcile)) && gpu.vf.pending_pde_copies[gfid].active() {
         trace(gpu, 88, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, st.0);
         return status::BUSY_RETRY;
     }
@@ -4204,6 +4208,40 @@ mod tests {
                 let mut request = [0; COPY_PDES_BYTES];
                 let status = forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut VfParams(&mut request));
                 assert_eq!(status, status::BUSY_RETRY);
+                let pending = &gpu.vf.pending_pde_copies[gfid];
+                assert!(pending.active() && !pending.confirmed && !pending.published);
+            });
+        });
+    }
+
+    #[test]
+    fn a_retry_of_an_unconfirmed_copy_that_fails_before_dispatch_reports_busy_retry() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+
+        let (gpu_id, gfid, client) = (7, G1, 9);
+        let replies = [
+            (func::GSP_RM_ALLOC, 0, &[0; RM_ALLOC_HEADER_BYTES + 56][..]),
+            (func::GSP_RM_CONTROL, status::TIMEOUT.0, &[0; RM_CONTROL_HEADER_BYTES][..]),
+            (func::FREE, status::INVALID_STATE.0, &[][..]),
+            (func::FREE, status::INVALID_STATE.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+                gpu.vf.clients[0].device = 2;
+                let mut request = [0; COPY_PDES_BYTES];
+                assert_eq!(
+                    forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut VfParams(&mut request)),
+                    status::BUSY_RETRY
+                );
+                assert!(gpu.vf.clients[0].temporary_vas.tracked());
+                assert_eq!(
+                    forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 0, &mut VfParams(&mut request)),
+                    status::BUSY_RETRY
+                );
                 let pending = &gpu.vf.pending_pde_copies[gfid];
                 assert!(pending.active() && !pending.confirmed && !pending.published);
             });
