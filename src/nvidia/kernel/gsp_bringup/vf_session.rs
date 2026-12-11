@@ -611,7 +611,7 @@ fn gfid_for_chid(chid: u32) -> Option<Gfid> {
 fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     gpu.mem.client_last = last;
     let info = &gpu.mem.info;
-    unsafe { rmapi_node::ga10x_facts(gpu.gpu_id, info.heap_base, last, info.uuid, info.is_mobile) };
+    unsafe { rmapi_node::ga10x_facts(gpu.gpu_id, gpu.mem.client_base, last, info.uuid, info.is_mobile) };
 }
 
 fn invalidate_pf(gpu: &Ga10xGpu) -> Result<(), i32> {
@@ -3925,6 +3925,30 @@ mod tests {
 
                 let mut free = words(&[(0, ROOT), (4, ROOT), (8, ROOT)]);
                 assert_eq!(escape(0x29, &mut free[..0x10], &mut []), complete(NvStatus::OK));
+            });
+        });
+    }
+
+    #[test]
+    fn a_shrunk_video_range_keeps_the_allocator_s_lower_bound() {
+        use nv_rs_abi::{CardInfo, Wire};
+        use nv_rs_core::rmapi::{gpu::GpuFacts, memory::VideoRegion, system::Gpu};
+        const GPU: u32 = 7;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let rmapi = crate::rmapi_node::test_rmapi_node();
+                let node = unsafe { &mut *rmapi.node };
+                let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+                card.gpu_id = GPU;
+                let facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0));
+                node.gpus.add(Gpu { card, extra: 0, excluded: false, attached: None, facts, opens: 0 }).unwrap();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.mem.info.heap_base = 0x20_0000;
+                gpu.mem.client_base = 0x80_0000;
+                publish_video_last(gpu, 0x7fff_ffff);
+                let video = node.gpus.facts(GPU).unwrap().video;
+                assert_eq!(video, Some(VideoRegion { base: 0x80_0000, last: 0x7fff_ffff }));
             });
         });
     }
