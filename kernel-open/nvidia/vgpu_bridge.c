@@ -7,8 +7,6 @@
  * guest DMA/IRQ callbacks. The VFIO device serializes access to its session.
  */
 #include <linux/device.h>
-#include <linux/iommufd.h>
-#include <linux/version.h>
 #include <linux/err.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
@@ -20,6 +18,11 @@
 #include <linux/printk.h>
 #include <linux/workqueue.h>
 #include "vgpu_bridge.h"
+
+#if defined(NV_RS_HAVE_IOMMUFD_DEVICE_UNBIND) && IS_ENABLED(CONFIG_IOMMUFD)
+#define NV_RS_VGPU_IOMMUFD 1
+#include <linux/iommufd.h>
+#endif
 
 extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid,
 				    const struct nv_rs_vgpu_profile *profile,
@@ -49,14 +52,27 @@ void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector);
 void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c);
 
 /*
- * One VF lease. Once the VFIO variant hands over a VF whose PF retirement is
- * unconfirmed, the lease also owns the VF: its framebuffer reservation, its
- * suppressed resets and the retry. The variant module is then out of the loop.
+ * A VF's teardown steps, in order. Leaving PF_PENDING consumes the Rust lease: the
+ * mediator and the PF framebuffer reservation are retired together and the lease is
+ * freed, so session is NULL from then on. A retry repeats only the current step, so
+ * a freed lease is never retired again. In FENCE_PENDING only the VF's DMA fence (and
+ * its binding) is left, and the VF stays until its owner releases it.
+ */
+enum nv_rs_vgpu_step {
+	NV_RS_VGPU_PF_PENDING,
+	NV_RS_VGPU_FENCE_PENDING,
+};
+
+/*
+ * One VF. Once the VFIO variant hands it over before its teardown is done, in any
+ * step, it also owns the VF: its framebuffer reservation, its suppressed resets, its
+ * binding and the retry. The variant module is then out of the loop.
  */
 struct nv_rs_vgpu {
 	struct nv_rs_vgpu_host_callbacks ops;
 	void *opaque;
 	void *session;
+	enum nv_rs_vgpu_step step;
 	u32 pf_gpu_id;
 	u32 gfid;
 	struct list_head retained;
@@ -199,15 +215,38 @@ struct nv_rs_vgpu *nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid,
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
+/* Leaves PF_PENDING once the PF confirms the VF retired: the lease is consumed then. */
+static int nv_rs_vgpu_retire_pf(struct nv_rs_vgpu *vf)
+{
+	int ret;
+
+	if (vf->step != NV_RS_VGPU_PF_PENDING)
+		return 0;
+	ret = nv_rs_vgpu_ffi_detach_vf(vf->session);
+	if (ret)
+		return ret;
+	vf->session = NULL;
+	vf->step = NV_RS_VGPU_FENCE_PENDING;
+	return 0;
+}
+
+/* Detaches the mediator and retires the PF reservation. On success the VF is in
+ * FENCE_PENDING and stays the caller's until nv_rs_vgpu_release_vf() or a handoff. */
 int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf)
 {
-	int ret = nv_rs_vgpu_ffi_detach_vf(vf->session);
-
-	if (!ret)
-		kfree(vf);
-	return ret;
+	return nv_rs_vgpu_retire_pf(vf);
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
+
+/* Frees a VF the caller has fenced and unbound after PF retirement. */
+int nv_rs_vgpu_release_vf(struct nv_rs_vgpu *vf)
+{
+	if (vf->step != NV_RS_VGPU_FENCE_PENDING)
+		return -EBUSY;
+	kfree(vf);
+	return 0;
+}
+EXPORT_SYMBOL(nv_rs_vgpu_release_vf);
 
 /* VF requests need Bus Master Enable, so a clear BME read back fences the VF's DMA. */
 int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf)
@@ -239,7 +278,7 @@ static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu *vf)
 	list_del(&vf->retained);
 	mutex_unlock(&nv_rs_vgpu_retained_lock);
 	device_unlock(&pdev->dev);
-#if IS_ENABLED(CONFIG_IOMMUFD)
+#ifdef NV_RS_VGPU_IOMMUFD
 	if (vf->binding)
 		iommufd_device_unbind(vf->binding);
 #endif
@@ -253,7 +292,7 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 {
 	struct nv_rs_vgpu *vf = container_of(to_delayed_work(work), struct nv_rs_vgpu, retry);
 
-	if (nv_rs_vgpu_ffi_detach_vf(vf->session) ||
+	if (nv_rs_vgpu_retire_pf(vf) ||
 	    (device_is_registered(&vf->retained_vf->dev) && nv_rs_vgpu_fence_vf_dma(vf->retained_vf))) {
 		vf->retry_ms = min(2 * vf->retry_ms, (unsigned int)NV_RS_VGPU_RETRY_MAX_MS);
 		queue_delayed_work(nv_rs_vgpu_retry_wq, &vf->retry, msecs_to_jiffies(vf->retry_ms));
@@ -263,11 +302,11 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 }
 
 /*
- * Takes over a VF whose variant driver is going away before its PF retirement is
- * confirmed, with its detached IOMMUFD binding if it has one: the binding keeps the
- * VF in the IOMMU blocking domain until the VF is released. A VF that is no longer
- * registered (removed, for example by disabling SR-IOV) cannot DMA, so PF
- * confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
+ * Takes over a VF whose variant driver is going away before its teardown is done, in
+ * any step, with its detached IOMMUFD binding if it has one: the binding keeps the
+ * VF in the IOMMU blocking domain until the VF is released. The retry continues from
+ * the VF's current step. A VF that is no longer registered (removed, for example by
+ * disabling SR-IOV) cannot DMA, so PF confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
  * driver_override names only the variant, and nv_rs_vgpu_vf_retained() refuses the
  * variant, so no driver binds the VF until the PF confirms retirement; this lease
  * retries that and then restores the saved reset methods.
@@ -355,8 +394,8 @@ int nv_rs_vgpu_bar1_info(struct nv_rs_vgpu *vf, u64 *offset_out, u64 *size_out)
 }
 EXPORT_SYMBOL(nv_rs_vgpu_bar1_info);
 
-#if IS_ENABLED(CONFIG_IOMMUFD)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+#ifdef NV_RS_VGPU_IOMMUFD
+#ifdef NV_RS_HAVE_MODULE_IMPORT_NS_STR
 MODULE_IMPORT_NS("IOMMUFD");
 #else
 MODULE_IMPORT_NS(IOMMUFD);

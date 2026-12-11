@@ -12,7 +12,9 @@ if grep -nE 'pci_resource_(start|len|flags|end)\([^,()]+, *[13]\)|pci_iomap(_wc|
     exit 1
 fi
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
-cc -std=c11 -Wall -Wextra -Werror -I tests/vgpu-bridge-mock tests/vgpu-bridge-mock/bridge_fixture.c -o "$TASK_OUT/vgpu-bridge-fixture"
+cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_IOMMUFD_DEVICE_UNBIND -I tests/vgpu-bridge-mock tests/vgpu-bridge-mock/bridge_fixture.c -o "$TASK_OUT/vgpu-bridge-fixture"
+# A kernel without linux/iommufd.h (before 6.2) still builds the bridge.
+cc -std=c11 -Wall -Wextra -Werror -I tests/vgpu-bridge-mock -c kernel-open/nvidia/vgpu_bridge.c -o "$TASK_OUT/vgpu-bridge-no-iommufd.o"
 "$TASK_OUT/vgpu-bridge-fixture"
 "$TASK_OUT/c-fixture"
 python3 tests/offline/test_rmapi_workqueues.py

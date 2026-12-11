@@ -2,7 +2,7 @@
 #include "../../kernel-open/nvidia/vgpu_bridge.c"
 #include <stdio.h>
 
-static unsigned int checks, allocations, module_refs, queued, fail_workqueue;
+static unsigned int checks, allocations, module_refs, queued, fail_workqueue, detaches;
 static int unprovision_status;
 static struct workqueue_struct workqueue;
 static struct delayed_work *pending;
@@ -69,14 +69,25 @@ void kvfree(const void *ptr) { kfree(ptr); }
 void __module_get(void *module) { (void)module; module_refs++; }
 void module_put(void *module) { (void)module; assert(module_refs); module_refs--; }
 
+/* The lease models what nvidia_rs frees on a confirmed retirement: retiring it again is a use after free. */
 static int session;
+static bool lease_live;
 int nv_rs_vgpu_ffi_attach_vf(u32 pf, u32 gfid, const struct nv_rs_vgpu_profile *profile, void *ctx, void **out)
 {
 	(void)pf, (void)gfid, (void)profile, (void)ctx;
+	assert(!lease_live);
+	lease_live = true;
 	*out = &session;
 	return 0;
 }
-int nv_rs_vgpu_ffi_detach_vf(void *s) { assert(s == &session); return unprovision_status; }
+int nv_rs_vgpu_ffi_detach_vf(void *s)
+{
+	assert(s == &session && lease_live);
+	detaches++;
+	if (!unprovision_status)
+		lease_live = false;
+	return unprovision_status;
+}
 int nv_rs_vgpu_ffi_check_ioas_replacement(void *s) { (void)s; return 0; }
 int nv_rs_vgpu_ffi_bar0_read(void *s, u64 offset, u32 size, u64 *value) { (void)s, (void)offset, (void)size, (void)value; return 0; }
 int nv_rs_vgpu_ffi_bar0_write(void *s, u64 offset, u32 size, u64 value) { (void)s, (void)offset, (void)size, (void)value; return 0; }
@@ -154,6 +165,49 @@ int main(void)
 	vf.command_read_error = -ENODEV;
 	run_pending();
 	CHECK(!pending && !nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+
+	/* PF retirement confirmed, then the variant's fence failed: the VF stays in FENCE_PENDING with its lease
+	 * consumed, and a removal hands it over without one. The retry only fences. */
+	vf.dev.removed = false;
+	vf.command_read_error = 0;
+	unprovision_status = 0;
+	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
+	CHECK(lease && !pending_lease);
+	CHECK(nv_rs_vgpu_detach_vf(lease) == 0 && !lease_live && !lease->session);
+	CHECK(lease->step == NV_RS_VGPU_FENCE_PENDING && nv_rs_vgpu_detach_vf(lease) == 0);
+	detaches = 0;
+	vf.master_stuck = true;
+	binding.unbinds = 0;
+	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, &binding) == 0 && module_refs == 1);
+	run_pending();
+	run_pending();
+	CHECK(pending && detaches == 0 && nv_rs_vgpu_vf_retained(pf, gfid));
+	vf.master_stuck = false;
+	run_pending();
+	CHECK(!pending && detaches == 0 && binding.unbinds == 1 && module_refs == 0 && !nv_rs_vgpu_vf_retained(pf, gfid));
+
+	/* A PF retirement that fails and then succeeds consumes the lease once; a later fence failure retries only
+	 * the fence. */
+	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
+	CHECK(lease && !pending_lease);
+	unprovision_status = -EBUSY;
+	detaches = 0;
+	CHECK(nv_rs_vgpu_detach_vf(lease) == -EBUSY && lease_live);
+	CHECK(nv_rs_vgpu_release_vf(lease) == -EBUSY);
+	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, NULL) == 0);
+	run_pending();
+	unprovision_status = 0;
+	vf.master_stuck = true;
+	run_pending();
+	run_pending();
+	CHECK(pending && detaches == 3 && !lease_live);
+	vf.master_stuck = false;
+	run_pending();
+	CHECK(!pending && detaches == 3 && module_refs == 0);
+
+	/* The variant releases a VF it fenced itself after PF retirement. */
+	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
+	CHECK(lease && nv_rs_vgpu_detach_vf(lease) == 0 && nv_rs_vgpu_release_vf(lease) == 0 && !lease_live);
 
 	nv_rs_vgpu_bridge_exit();
 	printf("{\"production_vgpu_bridge_checks\":%u,\"workqueue_allocations_at_takeover\":0}\n", checks);

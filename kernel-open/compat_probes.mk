@@ -53,6 +53,12 @@ ifeq ($(shell grep -Fq '$(NV_RS_CLASS_DEVNODE_DECL)' $(NV_RS_CLASS_H) 2>/dev/nul
 ccflags-y += -DNV_RS_CLASS_DEVNODE_CONST_DEV
 endif
 
+# linux/iommufd.h, and iommufd_device_unbind() with it, arrived in 6.2: the vGPU bridge builds its IOMMUFD binding
+# release only where the header declares it.
+ifeq ($(shell grep -qs 'void iommufd_device_unbind' $(srctree)/include/linux/iommufd.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_IOMMUFD_DEVICE_UNBIND
+endif
+
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR
