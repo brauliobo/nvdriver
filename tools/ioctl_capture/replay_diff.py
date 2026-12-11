@@ -169,6 +169,10 @@ def cmd_controls(a):
     return 0
 
 
+def has_uvm_status(step):
+    return step.get("node") == "uvm" and step["status"] == "ok" and "rm_status" in step
+
+
 def sig(step, use_inforom_object=False):
     return key(step, use_inforom_object) + f" status={step['status']}"
 
@@ -265,6 +269,8 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         # size disappears, and must never accept an unrecorded size.
         if step["kind"] in ("control", "alloc"):
             signature += f" size={step.get('size')}"
+        if has_uvm_status(step):
+            signature += f" rm_status={step['rm_status']}"
         return signature
 
     sm = difflib.SequenceMatcher(None, gk, ck, autojunk=False)
@@ -286,8 +292,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
             for gs, cs, (label, _) in zip(gold[g0:g1], cand[c0:c1], gk[g0:g1]):
                 matched_steps += 1
                 if gs["status"] == cs["status"]:
-                    if (gs.get("node") == "uvm" and gs["status"] == "ok"
-                            and "rm_status" in gs and gs["rm_status"] != cs.get("rm_status")):
+                    if has_uvm_status(gs) and gs["rm_status"] != cs.get("rm_status"):
                         issues.append(f"{name}: {key(gs)}: stock UVM rm_status={gs['rm_status']} "
                                       f"ours rm_status={cs.get('rm_status', 'unrecorded')}")
                     else:
