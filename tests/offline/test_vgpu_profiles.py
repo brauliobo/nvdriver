@@ -52,7 +52,8 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(snapshot.rsplit(" ", 1)[0], sizes)
                 self.assertEqual(uuid.UUID(snapshot.rsplit(" ", 1)[1]).version, 4)
                 self.assertEqual([p.name for p in vf.glob("vgpu_*")], ["vgpu_profile"])
-            argv = guest_command(*configured[0], profiles[0], "stock", "true")
+            argv = guest_command(*configured[0], profiles[0], "true")
+            self.assertNotIn("--driver", argv)
             self.assertEqual(argv[argv.index("--profile-snapshot") + 1], configured[0][1])
             self.assertEqual(argv[-2:], ["--pci-device-id", "0x1234"])
             self.assertEqual(build_vfio_device_arg(bdfs[0], "rp0", pci_ids={"device-id": 0x1234}),

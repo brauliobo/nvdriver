@@ -461,6 +461,15 @@ def validate_nvidia_gpu_device(
                 )
 
 
+def guest_driver(mediated_vf: bool, requested: str | None) -> str:
+    """The guest driver: a mediated VF boots only under stock 580, which takes the guest vGPU path."""
+    if not mediated_vf:
+        return requested or "rust"
+    if requested == "rust":
+        raise ValueError("--mediated-vf needs the stock guest driver: nvidia_rs would boot the VF as a bare PF")
+    return "stock"
+
+
 def require_own_iommu_group(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
     """A mediated VF is handed to QEMU alone, so its IOMMU group must hold only that VF."""
     group = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
@@ -1546,7 +1555,16 @@ print("resumed")
             except RuntimeError:
                 pass
 
-    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
+    # 8. A mediated VF boots under the stock guest driver, and a rust guest on one is refused.
+    _check(guest_driver(False, None) == "rust" and guest_driver(False, "stock") == "stock", "bare-metal default")
+    _check(guest_driver(True, None) == "stock" and guest_driver(True, "stock") == "stock", "mediated VF default")
+    try:
+        guest_driver(True, "rust")
+        _check(False, "a rust guest on a mediated VF must be refused")
+    except ValueError:
+        pass
+
+    print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
     return 0
 
 
@@ -1563,7 +1581,8 @@ def main() -> int:
     ap.add_argument("--profile-snapshot", help="Start only with this committed VF profile and generation")
     for name in PCI_ID_PROPERTIES:
         ap.add_argument(f"--pci-{name}", type=lambda value: int(value, 0), help="Override a mediated VF's guest PCI ID")
-    ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--driver", choices=("rust", "stock"),
+                    help="Driver to load inside the VM (default: rust, or stock with --mediated-vf)")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",
@@ -1600,6 +1619,10 @@ def main() -> int:
         ap.error("--profile-snapshot requires --mediated-vf")
     if pci_ids and (not args.mediated_vf or any(not 0 < value < 0xffff for value in pci_ids.values())):
         ap.error("PCI ID overrides require --mediated-vf and IDs between 0x0001 and 0xfffe")
+    try:
+        args.driver = guest_driver(args.mediated_vf, args.driver)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:

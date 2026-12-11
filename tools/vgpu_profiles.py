@@ -86,9 +86,9 @@ def configure(pci: Path, pf_bdf: str, profiles: list[dict[str, int]]) -> list[tu
     return applied
 
 
-def guest_command(vf: str, snapshot: str, profile: dict[str, int], driver_name: str, command: str) -> list[str]:
+def guest_command(vf: str, snapshot: str, profile: dict[str, int], command: str) -> list[str]:
     argv = [sys.executable, str(RUNNER), "--mediated-vf", "--bdf", vf, "--rombar-off",
-            "--profile-snapshot", snapshot, "--driver", driver_name, "--cmd", command]
+            "--profile-snapshot", snapshot, "--cmd", command]
     for name in PCI_IDS:
         if name in profile:
             argv += [f"--pci-{name.replace('_', '-')}", f"{profile[name]:#06x}"]
@@ -99,7 +99,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pf", required=True, help="NVIDIA PF BDF (domain:bus:slot.function)")
     parser.add_argument("profiles", type=Path, help="JSON array, one profile per VF in virtfn order")
-    parser.add_argument("--driver", choices=("rust", "stock"), default="stock", help="Guest driver")
     parser.add_argument("--cmd", help="Guest workload command. If omitted, configure the VFs only")
     parser.add_argument("--logs", type=Path, default=Path("target/vgpu-profiles"), help="Guest log directory")
     args = parser.parse_args()
@@ -118,7 +117,7 @@ def main() -> int:
     guests = []
     for (vf, snapshot), profile in zip(applied, profiles, strict=True):
         with (args.logs / f"{vf}.log").open("w") as log:
-            guests.append(subprocess.Popen(guest_command(vf, snapshot, profile, args.driver, args.cmd),
+            guests.append(subprocess.Popen(guest_command(vf, snapshot, profile, args.cmd),
                                            stdout=log, stderr=subprocess.STDOUT))
     results = [guest.wait() for guest in guests]
     return int(any(results))
