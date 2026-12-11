@@ -181,14 +181,15 @@ static int nv_rs_vfio_bar3_copy(struct nv_rs_vfio_vdev *nv_vdev, u64 bar2_off, u
 		void __iomem *io = nv_vdev->bar3_io + bar2_off + done;
 
 		if (!((bar2_off + done) & 3) && len - done >= 4) {
-			u32 word;
+			u32 word = 0;
 
 			if (write) {
 				memcpy(&word, buf + done, 4);
 				ret = vfio_pci_core_iowrite32(vdev, true, word, io);
 			} else {
 				ret = vfio_pci_core_ioread32(vdev, true, &word, io);
-				memcpy(buf + done, &word, 4);
+				if (!ret)
+					memcpy(buf + done, &word, 4);
 			}
 			done += 4;
 		} else {
