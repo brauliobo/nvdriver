@@ -89,6 +89,8 @@ static inline void list_del(struct list_head *entry)
 	for (pos = container_of((head)->next, __typeof__(*pos), member); &pos->member != (head); \
 	     pos = container_of(pos->member.next, __typeof__(*pos), member))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
+#define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095)
+static inline bool list_empty(const struct list_head *head) { return head->next == head; }
 
 void *kzalloc(size_t size, int flags);
 void kfree(const void *ptr);

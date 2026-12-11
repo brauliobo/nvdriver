@@ -18,7 +18,7 @@ void mutex_unlock(struct mutex *m)
 {
 	assert(m->held);
 	m->held = false;
-	if (watching && nv_rs_vgpu_retained.next == &nv_rs_vgpu_retained)
+	if (watching && nv_rs_vgpu_records.next == &nv_rs_vgpu_records)
 		released_in_order = vf.dev.locked && !memcmp(vf.reset_methods, saved_methods, sizeof(saved_methods));
 }
 
@@ -103,23 +103,44 @@ static void finish(void *opaque, u64 gpa, void *page, const void *src, size_t le
 	(void)opaque, (void)gpa, (void)page, (void)src, (void)len;
 }
 
+static const struct nv_rs_vgpu_host_callbacks cbs = {
+	.read_guest_dma = read_dma, .write_guest_dma = write_dma,
+	.prepare_setup_response = prepare, .finish_setup_response = finish,
+};
+static const struct nv_rs_vgpu_profile profile = { .vram_bytes = 1u << 30 };
+static const u32 pf = 0x0700, gfid = 1;
+
+/* The variant's probe registers the VF's record; an open takes its lease. */
+static struct nv_rs_vgpu *bind_and_attach(void)
+{
+	struct nv_rs_vgpu *record = nv_rs_vgpu_register_vf(pf, gfid);
+	bool retire;
+
+	assert(!IS_ERR(record));
+	assert(nv_rs_vgpu_attach_vf(record, &profile, &cbs, NULL, &retire) == 0 && !retire);
+	return record;
+}
+
+static bool retained(void)
+{
+	struct nv_rs_vgpu *record;
+
+	list_for_each_entry(record, &nv_rs_vgpu_records, record)
+		if (record->retained_vf)
+			return true;
+	return false;
+}
+
 int main(void)
 {
-	const struct nv_rs_vgpu_host_callbacks cbs = {
-		.read_guest_dma = read_dma, .write_guest_dma = write_dma,
-		.prepare_setup_response = prepare, .finish_setup_response = finish,
-	};
-	const struct nv_rs_vgpu_profile profile = { .vram_bytes = 1u << 30 };
-	const u32 pf = 0x0700, gfid = 1;
-	struct nv_rs_vgpu *pending_lease, *lease;
+	struct nv_rs_vgpu *lease;
 
 	fail_workqueue = 1;
 	CHECK(nv_rs_vgpu_bridge_init() == -ENOMEM);
 	fail_workqueue = 0;
 	CHECK(nv_rs_vgpu_bridge_init() == 0);
 
-	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
-	CHECK(lease && !pending_lease);
+	lease = bind_and_attach();
 	vf.refs = 1;
 	vf.master = true;
 	vf.dev_flags = PCI_DEV_FLAGS_NO_FLR_RESET;
@@ -131,19 +152,19 @@ int main(void)
 
 	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, &binding) == 0);
 	CHECK(allocations == 0 && module_refs == 1 && vf.refs == 2 && pending);
-	CHECK(nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(retained());
 
 	/* Unconfirmed PF retirement, then an unconfirmed fence, keep the VF. */
 	run_pending();
-	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && module_refs == 1 && retained());
 	unprovision_status = 0;
 	vf.master_stuck = true;
 	run_pending();
-	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && module_refs == 1 && retained());
 	vf.master_stuck = false;
 	vf.command_read_error = -EIO;
 	run_pending();
-	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && module_refs == 1 && retained());
 	CHECK(!memcmp(vf.reset_methods, (u8[PCI_NUM_RESET_METHODS]){0}, PCI_NUM_RESET_METHODS));
 	CHECK(!binding.unbinds);
 
@@ -153,26 +174,24 @@ int main(void)
 	run_pending();
 	CHECK(!pending && released_in_order && !vf.master && !vf.dev.locked);
 	CHECK(!(vf.dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET));
-	CHECK(!nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+	CHECK(!retained() && module_refs == 0 && vf.refs == 1);
 	CHECK(binding.unbinds == 1);
 
 	/* A VF that is gone (SR-IOV disabled) cannot DMA: PF confirmation alone releases it. */
-	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
-	CHECK(lease && !pending_lease);
+	lease = bind_and_attach();
 	watching = false;
 	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, NULL) == 0 && module_refs == 1);
 	vf.dev.removed = true;
 	vf.command_read_error = -ENODEV;
 	run_pending();
-	CHECK(!pending && !nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+	CHECK(!pending && !retained() && module_refs == 0 && vf.refs == 1);
 
 	/* PF retirement confirmed, then the variant's fence failed: the VF stays in FENCE_PENDING with its lease
 	 * consumed, and a removal hands it over without one. The retry only fences. */
 	vf.dev.removed = false;
 	vf.command_read_error = 0;
 	unprovision_status = 0;
-	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
-	CHECK(lease && !pending_lease);
+	lease = bind_and_attach();
 	CHECK(nv_rs_vgpu_detach_vf(lease) == 0 && !lease_live && !lease->session);
 	CHECK(lease->step == NV_RS_VGPU_FENCE_PENDING && nv_rs_vgpu_detach_vf(lease) == 0);
 	detaches = 0;
@@ -181,19 +200,18 @@ int main(void)
 	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, &binding) == 0 && module_refs == 1);
 	run_pending();
 	run_pending();
-	CHECK(pending && detaches == 0 && nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(pending && detaches == 0 && retained());
 	vf.master_stuck = false;
 	run_pending();
-	CHECK(!pending && detaches == 0 && binding.unbinds == 1 && module_refs == 0 && !nv_rs_vgpu_vf_retained(pf, gfid));
+	CHECK(!pending && detaches == 0 && binding.unbinds == 1 && module_refs == 0 && !retained());
 
 	/* A PF retirement that fails and then succeeds consumes the lease once; a later fence failure retries only
 	 * the fence. */
-	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
-	CHECK(lease && !pending_lease);
+	lease = bind_and_attach();
 	unprovision_status = -EBUSY;
 	detaches = 0;
 	CHECK(nv_rs_vgpu_detach_vf(lease) == -EBUSY && lease_live);
-	CHECK(nv_rs_vgpu_release_vf(lease) == -EBUSY);
+	CHECK(nv_rs_vgpu_settle_vf(lease) == -EBUSY && nv_rs_vgpu_unregister_vf(lease) == -EBUSY);
 	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, NULL) == 0);
 	run_pending();
 	unprovision_status = 0;
@@ -205,9 +223,31 @@ int main(void)
 	run_pending();
 	CHECK(!pending && detaches == 3 && module_refs == 0);
 
-	/* The variant releases a VF it fenced itself after PF retirement. */
-	lease = nv_rs_vgpu_attach_vf(pf, gfid, &profile, &cbs, NULL, &pending_lease);
-	CHECK(lease && nv_rs_vgpu_detach_vf(lease) == 0 && nv_rs_vgpu_release_vf(lease) == 0 && !lease_live);
+	/* The variant settles a record it fenced itself after PF retirement, can take a lease again, and
+	 * unregisters the record only once it is IDLE. */
+	lease = bind_and_attach();
+	CHECK(nv_rs_vgpu_unregister_vf(lease) == -EBUSY);
+	CHECK(nv_rs_vgpu_register_vf(pf, gfid) == ERR_PTR(-EBUSY));
+	CHECK(nv_rs_vgpu_detach_vf(lease) == 0 && nv_rs_vgpu_settle_vf(lease) == 0 && !lease_live);
+	bool retire;
+	CHECK(nv_rs_vgpu_attach_vf(lease, &profile, &cbs, NULL, &retire) == 0 && lease_live);
+	CHECK(nv_rs_vgpu_detach_vf(lease) == 0 && nv_rs_vgpu_settle_vf(lease) == 0);
+	CHECK(nv_rs_vgpu_unregister_vf(lease) == 0 && list_empty(&nv_rs_vgpu_records));
+
+	/* A cdev detach retired the lease and the record is IDLE, but the binding's own fence then failed: the
+	 * record still exists, so removal hands the binding over and nvidia_rs fences and unbinds it. */
+	lease = bind_and_attach();
+	CHECK(nv_rs_vgpu_detach_vf(lease) == 0 && nv_rs_vgpu_settle_vf(lease) == 0);
+	detaches = 0;
+	vf.master_stuck = true;
+	binding.unbinds = 0;
+	CHECK(nv_rs_vgpu_handoff_vf(lease, &vf, saved_methods, false, &binding) == 0 && retained());
+	CHECK(lease->step == NV_RS_VGPU_FENCE_PENDING);
+	run_pending();
+	CHECK(pending && !binding.unbinds && retained());
+	vf.master_stuck = false;
+	run_pending();
+	CHECK(!pending && detaches == 0 && binding.unbinds == 1 && module_refs == 0 && list_empty(&nv_rs_vgpu_records));
 
 	nv_rs_vgpu_bridge_exit();
 	printf("{\"production_vgpu_bridge_checks\":%u,\"workqueue_allocations_at_takeover\":0}\n", checks);
