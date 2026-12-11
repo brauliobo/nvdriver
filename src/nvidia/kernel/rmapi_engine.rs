@@ -10870,7 +10870,7 @@ impl Engine for LiveEnginePool {
                     pdb_phys == 0 || crate::gsp_route::ga10x_has_vas_root(gpu, pdb_phys);
                 #[cfg(nv_rs_edu_guest)]
                 let gsp_pdb_ok = pdb_phys == 0;
-                if !gsp_pdb_ok || !matches!(pte_kind, 0 | 0x06) {
+                if !gsp_pdb_ok || !nv_rs_core::rmapi::memory::sysmem_map_kind_ok(pte_kind) {
                     return status::NOT_SUPPORTED;
                 }
                 status::OK
