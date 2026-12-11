@@ -36,7 +36,7 @@ def binding_records():
     records = {}
     legacy_nodes = {}
     for node in MISC.glob(f"{GPU_NODE_PREFIX}[0-9]*"):
-        minor = int(node.name.removeprefix(GPU_NODE_PREFIX))
+        minor = int(node.name[len(GPU_NODE_PREFIX):])
         node_id = identity(node)
         parent = node / "device"
         if parent.is_symlink():
