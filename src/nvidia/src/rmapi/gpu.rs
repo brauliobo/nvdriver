@@ -6470,6 +6470,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
     entry_ids: ObjectIdentities<A>,
+    /// Per `entries` slot, the GPU whose teardown frees the object: the nearest device on its
+    /// parent chain, else its own GPU. Stock `rmapiDelPendingDevices` frees whole device
+    /// subtrees, and a duplicate keeps its source GPU (`gpuresCopyConstruct`).
+    entry_owners: DynVec<u32, A>,
     spaces: Slab<SpaceEntry, 0, A>,
     next_space_id: u64,
     p2p: Slab<P2pEntry, 0, A>,
@@ -6540,6 +6544,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             entry_ids: ObjectIdentities::new(),
+            entry_owners: DynVec::new(),
             spaces: Slab::new(),
             next_space_id: 1,
             p2p: Slab::new(),
@@ -6826,11 +6831,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     #[inline(never)]
     fn semsurf_waiter_matches_gpu(
         bindings: &[Option<SemaphoreChannelBinding>],
-        waiter: &SemSurfWaiter,
         surface: &SemSurfEntry,
         gpu: u32,
     ) -> bool {
-        waiter.gpu == gpu
+        surface.gpu == gpu
             || bindings.iter().flatten().any(|binding| {
                 binding.gpu_id == gpu
                     && binding.num_indices != 0
@@ -8429,7 +8433,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 };
                 if gpu_filter.is_some_and(|gpu| {
-                    !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &w, &rec, gpu)
+                    !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
                 }) {
                     continue;
                 }
@@ -8574,8 +8578,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 };
                 if gpu_filter.is_some_and(|gpu| {
-                    gpu != 0
-                        && !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &w, &rec, gpu)
+                    gpu != 0 && !Self::semsurf_waiter_matches_gpu(&self.sem_chan_binds, &rec, gpu)
                 }) || filter_surface.is_some_and(|surface| {
                     !Self::semsurf_shares_backing_in(&self.memory, &rec, &surface)
                 }) {
@@ -8774,7 +8777,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .entries
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        let owner = match self.entry_slot(entry.client, entry.parent) {
+            Some(parent) if entry.kind != Kind::Device => self.entry_owners[parent],
+            _ => entry.gpu_id,
+        };
+        while self.entry_owners.len() <= slot {
+            if !self.entry_owners.try_push(0) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
         self.entry_ids.assign(slot)?;
+        self.entry_owners[slot] = owner;
         self.entries[slot] = Some(entry);
         self.entry_index.insert(entry.client, entry.handle, slot);
         Ok(())
@@ -8790,13 +8803,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_id: u32,
         mut pred: impl FnMut(u32) -> bool,
     ) -> Option<Entry> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|entry| {
-                entry.kind == Kind::Device && self.owned_by_gpu(entry, gpu_id) && pred(entry.client)
+        self.entries.iter().enumerate().find_map(|(slot, entry)| {
+            entry.filter(|entry| {
+                entry.kind == Kind::Device
+                    && self.entry_owners[slot] == gpu_id
+                    && pred(entry.client)
             })
-            .copied()
+        })
     }
     /// Whether a device bound to `gpu_id` belongs to a client `counts` accepts.
     pub fn any_device_on(&self, gpu_id: u32, mut counts: impl FnMut(u32) -> bool) -> bool {
@@ -9995,25 +10008,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.consume_dma_map(client, dma, 0, va, size)
             .map(|(r, _)| r)
     }
-    /// The depth of `entry` below its client and the GPU whose teardown frees it. Stock
-    /// `rmapiDelPendingDevices` frees whole device subtrees, and a duplicate keeps its source GPU
-    /// (`gpuresCopyConstruct`), so the nearest device on the parent chain decides; an object
-    /// outside every device belongs to its own GPU.
-    fn gpu_owner(&self, entry: &Entry) -> (u32, u32) {
-        let (mut depth, mut device, mut cur) = (0, None, *entry);
-        loop {
-            if device.is_none() && cur.kind == Kind::Device {
-                device = Some(cur.gpu_id);
-            }
-            let Some(parent) = self.find(cur.client, cur.parent) else {
-                return (depth, device.unwrap_or(entry.gpu_id));
-            };
-            depth += 1;
-            cur = parent;
-        }
+    /// The GPU whose teardown frees `(client, handle)`; see `entry_owners`.
+    pub fn gpu_owner(&self, client: u32, handle: u32) -> Option<u32> {
+        self.entry_slot(client, handle)
+            .map(|slot| self.entry_owners[slot])
     }
     fn owned_by_gpu(&self, entry: &Entry, gpu_id: u32) -> bool {
-        self.gpu_owner(entry).1 == gpu_id
+        self.gpu_owner(entry.client, entry.handle) == Some(gpu_id)
     }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
@@ -10208,20 +10209,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             },
             os,
         );
-        let deepest = self
-            .entries
-            .iter()
-            .flatten()
-            .map(|e| self.gpu_owner(e).0)
-            .max();
-        for depth in (0..=deepest.unwrap_or(0)).rev() {
-            for idx in 0..self.entries.len() {
-                if let Some(entry) = self.entries[idx] {
-                    if !should_skip_client(entry.client)
-                        && self.gpu_owner(&entry) == (depth, gpu_id)
-                    {
-                        self.remove_object_with(entry.client, entry.handle, os, engine);
-                    }
+        for slot in 0..self.entries.len() {
+            if let Some(entry) = self.entries[slot] {
+                if self.entry_owners[slot] == gpu_id && !should_skip_client(entry.client) {
+                    self.remove_object_with(entry.client, entry.handle, os, engine);
                 }
             }
         }

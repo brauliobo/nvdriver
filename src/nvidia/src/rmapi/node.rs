@@ -5262,7 +5262,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.client_owner(request.client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        let Some(entry) = self.classes.find(request.client, request.object) else {
+        let Some((entry, owner_gpu)) = self
+            .classes
+            .find(request.client, request.object)
+            .zip(self.classes.gpu_owner(request.client, request.object))
+        else {
             return status::OBJECT_NOT_FOUND;
         };
         if entry.kind != Kind::SemaphoreSurface {
@@ -5339,7 +5343,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
                 }
-                if callback_fn != 0 && !os.supports_semsurf_callbacks(entry.gpu_id) {
+                if callback_fn != 0 && !os.supports_semsurf_callbacks(owner_gpu) {
                     return status::NOT_SUPPORTED;
                 }
                 let atomic_pinned = new_val > wait_val;
@@ -5357,7 +5361,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let waiter = crate::rmapi::gpu::SemSurfWaiter {
                     semsurf_id: rec.id,
-                    gpu: entry.gpu_id,
+                    gpu: owner_gpu,
                     client: request.client,
                     handle: request.object,
                     index,
