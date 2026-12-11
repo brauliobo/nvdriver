@@ -1485,10 +1485,15 @@ fn free_vf_object_settling_copy(
         return free_vf_object(gpu, i, parent, object);
     }
     if pending.confirmed {
-        return match publish_pending_pde_copy(gpu, gfid, slot) {
-            Ok(()) => free_vf_object(gpu, i, parent, object),
-            Err(st) => st,
-        };
+        let (published, retires) = (pending.published, object == client || object == pending.handle);
+        if !published && let Err(st) = publish_pending_pde_copy(gpu, gfid, slot) {
+            return st;
+        }
+        let st = free_vf_object(gpu, i, parent, object);
+        if st == NvStatus::OK && retires {
+            gpu.vf.pending_pde_copies[gfid].clear();
+        }
+        return st;
     }
     if object != client && object != pending.handle {
         return status::INVALID_STATE;
@@ -1500,7 +1505,8 @@ fn free_vf_object_settling_copy(
     st
 }
 
-/// Publishes the reserved PDEs of a copy GSP-RM accepted, from the request the guest sent.
+/// Publishes the reserved PDEs of a copy GSP-RM accepted, from the request the guest sent. The copy stays recorded,
+/// so a retry of it is answered from its saved reply, until a FREE of its client or address space succeeds.
 #[inline(never)]
 fn publish_pending_pde_copy(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) -> Result<(), NvStatus> {
     let Ok(mut backing) = ga10x_mem::params(COPY_PDES_BYTES) else {
@@ -1514,7 +1520,7 @@ fn publish_pending_pde_copy(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) ->
     translate_reserved_pdes(slot, block, &mut levels)?;
     reconcile_vf_reserved_pdes(gpu, gfid, slot, rd64(block, 0x10), &levels, pre_entries)
         .map_err(|error| rm_status(Err(error)))?;
-    gpu.vf.pending_pde_copies[gfid].clear();
+    gpu.vf.pending_pde_copies[gfid].published = true;
     Ok(())
 }
 
@@ -4431,6 +4437,44 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn a_published_copy_whose_owner_free_is_refused_answers_its_retry_without_firmware() {
+        let (gpu_id, gfid, client) = (7, G1, 9);
+        let slot = ready_slot();
+        let pde = (slot.base >> 4) | VIDEO_APERTURE;
+        let mut pramin = ga10x_mem::PraminFixture { pde, write_error: EIO, read_error_at: u32::MAX, ..ga10x_mem::PraminFixture::default() };
+        let mut request = [0; COPY_PDES_BYTES];
+        wr32(&mut request, 0x20, 1);
+        wr64(&mut request, 0x30, 8);
+        wr32(&mut request, 0x38, 1);
+        request[0x3c] = 29;
+        let control = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        let replies = [(func::GSP_RM_CONTROL, 0, &control[..]), (func::FREE, status::INVALID_STATE.0, &[][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+                let mut first = request;
+                assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut VfParams(&mut first)), status::BUSY_RETRY);
+                unsafe { (*gpu.mem.regs.0.cast::<ga10x_mem::PraminFixture>()).write_error = 0 };
+
+                // The owner's FREE publishes the accepted copy, then firmware refuses the FREE.
+                assert_eq!(free_vf_object_settling_copy(gpu, gfid, slot, 0, client, 3), status::INVALID_STATE);
+                let pending = &gpu.vf.pending_pde_copies[gfid];
+                assert!(pending.active() && pending.confirmed && pending.published);
+                let writes = unsafe { (*gpu.mem.regs.0.cast::<ga10x_mem::PraminFixture>()).writes };
+
+                // The identical retry is answered from the saved reply: no firmware request, no second publication.
+                let mut retry = request;
+                assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut VfParams(&mut retry)), NvStatus::OK);
+                assert_eq!(unsafe { (*gpu.mem.regs.0.cast::<ga10x_mem::PraminFixture>()).writes }, writes);
+                assert!(!gpu.vf.pending_pde_copies[gfid].active());
+            });
+        });
     }
 
     #[test]
