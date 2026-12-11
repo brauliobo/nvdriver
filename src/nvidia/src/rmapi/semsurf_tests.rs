@@ -9802,6 +9802,30 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     );
     let nested_entry = node.classes.find(cl, nested).unwrap();
     assert_eq!((nested_entry.parent, nested_entry.gpu_id), (alias, gpu_b));
+    let chain = 0x4d00u32..0x4d20;
+    for handle in chain.clone() {
+        let parent = if handle == chain.start {
+            nested
+        } else {
+            handle - 1
+        };
+        let mut dup = [0u8; 28];
+        for (i, value) in [cl, parent, handle, cl, surface].into_iter().enumerate() {
+            dup[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup,
+                &mut []
+            ),
+            0
+        );
+    }
     let mut top = [0u8; 32];
     top[0..4].copy_from_slice(&cl.to_le_bytes());
     top[4..8].copy_from_slice(&alias.to_le_bytes());
@@ -9831,6 +9855,9 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
         .remove_gpu_except(gpu_a, |_| false, &mut os, &mut eng);
     assert!(node.classes.find(cl, alias).is_none());
     assert!(node.classes.find(cl, nested).is_none());
+    assert!(chain
+        .into_iter()
+        .all(|handle| node.classes.find(cl, handle).is_none()));
     assert!(node.classes.find(cl, sub_a).is_none());
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.atomic_unpins.iter().filter(|&&t| t == tok).count(), 1);
@@ -10372,7 +10399,7 @@ fn freeing_semsurf_alias_cancels_only_its_waiter() {
 }
 
 #[test]
-fn imported_semsurf_keeps_source_gpu_across_source_detach() {
+fn imported_semsurf_waiter_survives_source_detach_on_destination_callback_queue() {
     struct CallbackOs<'a> {
         inner: &'a mut TestOs,
         gpu: u32,
@@ -10476,7 +10503,7 @@ fn imported_semsurf_keeps_source_gpu_across_source_detach() {
     wait[24..32].copy_from_slice(&1u64.to_le_bytes());
     let mut callback_os = CallbackOs {
         inner: &mut os,
-        gpu: source.gpu_id,
+        gpu: destination_gpu,
     };
     assert_eq!(
         ctrl_with_flags(
@@ -10510,6 +10537,31 @@ fn imported_semsurf_keeps_source_gpu_across_source_detach() {
     assert_eq!((alias.parent, alias.gpu_id), (parent, source.gpu_id));
     assert!(node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
+
+    // The waiter's callback queue is that of the GPU owning the import, which outlives it.
+    let mut reserved = [0u32; 2];
+    let mut fired = [FiredSemWaiter::default()];
+    assert_eq!(
+        node.classes
+            .poll_ready_semsurf_waiters_with_callback_reservations(
+                None,
+                &mut os,
+                fired.len(),
+                |gpu| {
+                    reserved[0] += 1;
+                    reserved[1] = gpu;
+                    Some(())
+                },
+                |i, waiter, reservation| {
+                    assert!(reservation.is_some());
+                    fired[i] = waiter;
+                },
+            ),
+        1
+    );
+    assert_eq!(reserved, [1, destination_gpu]);
+    assert_eq!((fired[0].client, fired[0].handle), (client, imported));
+    assert!(!node.classes.has_semsurf_waiters());
 }
 
 #[test]
