@@ -4368,6 +4368,18 @@ impl Ga10xGsp {
         }
     }
 
+    /// After a verified reset of the GPU (FLR, Bus Master read back off, DMA drained), nothing can
+    /// reach this system memory any more, so it is freed and the DMA context closed rather than
+    /// abandoned. `false` keeps the context for the abandonment path.
+    pub(crate) fn reclaim_after_reset(&mut self) -> bool {
+        self.free_all();
+        if self.dma_open && self.dma.close_in_place().is_ok() {
+            self.dma_open = false;
+        }
+        self.release_os();
+        !self.dma_open
+    }
+
     /// Abandons the DMA context and the radix3 images after PCIe DMA quiescence was verified: their
     /// PCI leases are dropped, the memory stays (a leaked image, not a freed one). The radix3 handover
     /// cannot fail; `false` means the DMA context could not be abandoned, so BAR0 may stay claimed.

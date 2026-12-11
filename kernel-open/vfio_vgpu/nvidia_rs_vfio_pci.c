@@ -267,14 +267,15 @@ static int nv_rs_vfio_bar3_copy(struct nv_rs_vfio_vdev *nv_vdev, u64 bar2_off, u
 		void __iomem *io = nv_vdev->bar3_io + bar2_off + done;
 
 		if (!((bar2_off + done) & 3) && len - done >= 4) {
-			u32 word;
+			u32 word = 0;
 
 			if (write) {
 				memcpy(&word, buf + done, 4);
 				ret = vfio_pci_core_iowrite32(vdev, true, word, io);
 			} else {
 				ret = vfio_pci_core_ioread32(vdev, true, &word, io);
-				memcpy(buf + done, &word, 4);
+				if (!ret)
+					memcpy(buf + done, &word, 4);
 			}
 			done += 4;
 		} else {
@@ -736,6 +737,15 @@ static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 p
 	return 0;
 }
 
+static struct iommufd_device *nv_rs_vfio_binding(struct nv_rs_vfio_retirement *owner)
+{
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	return owner->binding;
+#else
+	return NULL;
+#endif
+}
+
 static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
@@ -744,6 +754,11 @@ static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 	lockdep_assert_held(&nv_vdev->lock);
 	if (!owner->mediator)
 		return 0;
+	/* A held binding is unbound right after PF retirement, so Bus Master must read back
+	 * off first. The mediator lease survives until both are done, so a removal in between
+	 * always hands the VF to nvidia_rs and no state is left without an owner. */
+	if (nv_rs_vfio_binding(owner) && nv_rs_vgpu_fence_vf_dma(nv_vdev->core_vdev.pdev))
+		return -EIO;
 	ret = nv_rs_vgpu_detach_vf(owner->mediator);
 	if (ret) {
 		dev_warn_ratelimited(&nv_vdev->core_vdev.pdev->dev,
@@ -776,15 +791,6 @@ static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 /* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
  * its detached binding keeps the VF in the IOMMU blocking domain for good, since
  * unbinding would return it to the DMA API domain. */
-static struct iommufd_device *nv_rs_vfio_binding(struct nv_rs_vfio_retirement *owner)
-{
-#if IS_ENABLED(CONFIG_IOMMUFD)
-	return owner->binding;
-#else
-	return NULL;
-#endif
-}
-
 /* nvidia_rs took the VF over with its binding and unbinds it once it releases the VF. */
 static void nv_rs_vfio_hand_over_binding_locked(struct nv_rs_vfio_retirement *owner)
 {
