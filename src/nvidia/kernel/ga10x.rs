@@ -2768,6 +2768,32 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RmObjectLifetime {
+    Live,
+    AllocUnconfirmed,
+    FreeUnconfirmed,
+}
+
+impl RmObjectLifetime {
+    pub(crate) fn after_alloc(reply: Result<u32, (i32, bool)>) -> Option<Self> {
+        match reply {
+            Ok(0) => Some(Self::Live),
+            reply if is_ga10x_ambiguous_staged(reply) => Some(Self::AllocUnconfirmed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe_free(&mut self, ambiguous: bool) -> bool {
+        let may_be_absent = *self != Self::Live;
+        if ambiguous {
+            *self = Self::FreeUnconfirmed;
+        }
+        may_be_absent
+    }
+}
+
 fn rm_alloc_reply(
     res: u32,
     n: usize,
