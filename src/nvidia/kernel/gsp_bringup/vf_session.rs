@@ -1487,6 +1487,13 @@ fn forward_vf_copy_server_reserved_pdes(
     } else {
         (&gpu.vf.va_spaces, object)
     };
+    let recorded = tracking.iter().find(|s| s.client == client && s.handle == handle).map_or(0, |s| s.pde3);
+    match vf_root_in_use(gpu, gfid, slot, [pde3, recorded]) {
+        Ok(false) => {}
+        Ok(true) => return status::STATE_IN_USE,
+        Err(error) => return rm_status(Err(error)),
+    }
+    let tracking = if object == 0 { &gpu.vf.device_default_vas } else { &gpu.vf.va_spaces };
     let index = if levels.iter().any(|&(addr, _, _)| addr != 0) {
         let Some(i) = VfSession::tracking_index(tracking, client, handle) else {
             return status::NO_MEMORY;
@@ -2021,6 +2028,19 @@ fn write_channel_memdesc(
     wr64(p, off + 8, bytes);
     wr32(p, off + 16, aperture);
     wr32(p, off + 20, cache);
+}
+
+/// Whether a VF channel that is not confirmed freed runs on one of the page-directory roots
+/// `roots` (framebuffer SPAs; zero names none). Its instance block holds the root as a VF GPA.
+fn vf_root_in_use(gpu: &Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot, roots: [u64; 2]) -> Result<bool, i32> {
+    for ch in gpu.vf.channels.iter().filter(|ch| ch.client != 0 && ch.gfid == gfid) {
+        let root = gpu.mem.rd64_checked(ch.instance.address(0x200, 8).ok_or(EIO)?)?;
+        let spa = (root & 3 == 0).then(|| slot.spa(root & 0xff_ffff_f000, 1)).flatten();
+        if spa.is_some_and(|spa| roots.contains(&spa)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn patch_vf_channel_pdb_gpa(gpu: &mut Ga10xGpu, ch: VfChannel) -> Result<(), i32> {
@@ -3753,6 +3773,33 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn reserved_pde_copy_refuses_an_address_space_a_channel_runs_on() {
+        let (gpu_id, client) = (7, 9);
+        let slot = ready_slot();
+        let root = slot.base + 0x1000;
+        let mut pramin = ga10x_mem::PraminFixture { pde: 0x1000, read_error_at: u32::MAX, ..ga10x_mem::PraminFixture::default() };
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                gpu.mem.regs = Regs((&raw mut pramin).cast());
+                gpu.vf.slots[G1] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, G1, client, client, Ok(0)), Ok(0));
+                gpu.vf.clients[0].device = 2;
+                let space = GspVaSpace { client, pde3: root, gfid: G1, ..gpu.vf.va_spaces[0] };
+                gpu.vf.va_spaces[0] = GspVaSpace { handle: 5, ..space };
+                gpu.vf.device_default_vas[0] = GspVaSpace { handle: 2, ..space };
+                let instance = VfChannelBacking { gpa: 0, spa: slot.base - 0x200, bytes: VF_CHANNEL_INSTANCE_BYTES };
+                gpu.vf.channels[0] = VfChannel { gfid: G1, client, handle: 4, instance, ..gpu.vf.channels[0] };
+                let mut request = [0; COPY_PDES_BYTES];
+                for object in [5, 0] {
+                    assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, object, &mut request), status::STATE_IN_USE);
+                }
+                assert!(!gpu.vf.pending_pde_copies[G1].active());
+            });
+        });
     }
 
     #[test]
