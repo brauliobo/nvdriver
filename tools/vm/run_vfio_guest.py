@@ -452,6 +452,14 @@ def validate_nvidia_gpu_device(
                 )
 
 
+def require_own_iommu_group(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
+    """A mediated VF is handed to QEMU alone, so its IOMMU group must hold only that VF."""
+    group = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+    members = {p.name for p in group.iterdir()} if group.is_dir() else set()
+    if members != {bdf}:
+        raise RuntimeError(f"{bdf} needs its own IOMMU group (members: {sorted(members)})")
+
+
 def validate_vfio_targets(
     bdfs: Sequence[str],
     *,
@@ -1171,6 +1179,20 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. A mediated VF must be alone in its IOMMU group.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        group = root / "bus/pci/devices/0000:01:00.4/iommu_group/devices"
+        group.mkdir(parents=True)
+        (group / "0000:01:00.4").touch()
+        require_own_iommu_group("0000:01:00.4", sys_root=root)
+        (group / "0000:01:00.5").touch()
+        try:
+            require_own_iommu_group("0000:01:00.4", sys_root=root)
+            _check(False, "shared VF group accepted")
+        except RuntimeError:
+            pass
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
@@ -1506,6 +1528,10 @@ def main() -> int:
         bdf = bdfs[0]
         if bound_driver(bdf) != "nvidia_rs_vfio_pci" or not (Path("/sys/bus/pci/devices") / bdf / "physfn").is_symlink():
             ap.error(f"{bdf} must be an SR-IOV VF bound to nvidia_rs_vfio_pci")
+        try:
+            require_own_iommu_group(bdf)
+        except RuntimeError as error:
+            ap.error(str(error))
     else:
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
