@@ -184,9 +184,10 @@ clean_stage1() {
 trap clean_stage1 EXIT
 RUNNING="${ROLLBACK_DIR}/running"
 if [ -d /sys/module/nvidia_rs ]; then
-    save_dma_retention_core "${RUNNING}" "${MOD_DIR}" pair "" "${MOD_DIR}/nvidia_rs.ko"
+    save_dma_retention_core "${RUNNING}" "${MOD_DIR}" pair "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko" \
+        "${MOD_DIR}/nvidia_rs.ko" "${REPO_ROOT}/kernel-open/nvidia_rs.ko"
 else
-    save_dma_retention_only "${RUNNING}" "${MOD_DIR}"
+    save_dma_retention_only "${RUNNING}" "${MOD_DIR}" "${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko"
 fi
 MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 if [ -f "${MODPROBE_MASK}" ]; then cp -- "${MODPROBE_MASK}" "${ROLLBACK_DIR}/"; fi
@@ -411,8 +412,8 @@ rollback_stage1_activation() {
     exit "${rc}"
 }
 
-recover_stage1_activation() {
-    local mod status=0
+teardown_stage1_activation() {
+    local mod
     for mod in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
         if [ -d "/sys/module/${mod}" ]; then rmmod "${mod}" || return; fi
     done
@@ -421,9 +422,17 @@ recover_stage1_activation() {
         wait_nvidia_rs_unloadable || return
     fi
     if [ -d /sys/module/nvidia_rs ]; then rmmod nvidia_rs || return; fi
+}
 
+recover_stage1_activation() {
+    local status=0 torn_down=1
+    teardown_stage1_activation || torn_down=0
     if [[ $(stat -c '%d:%i' -- "${MOD_DIR}" 2>/dev/null) = "${REPLACEMENT_ID}" ]]; then
-        exchange_module_directories "${MOD_DIR}" "${REPLACEMENT}" || return
+        exchange_module_directories "${MOD_DIR}" "${REPLACEMENT}" || status=1
+    fi
+    if [ "${torn_down}" -eq 0 ]; then
+        echo "error: cannot unload the Stage 1 modules; the previous modules were not reloaded." >&2
+        return 1
     fi
     if [ -f "${ROLLBACK_DIR}/nvidia-rs-mask.conf" ]; then
         cp -- "${ROLLBACK_DIR}/nvidia-rs-mask.conf" "${MODPROBE_MASK}" || status=1
