@@ -1818,14 +1818,21 @@ fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-pub(crate) fn prepare_vf_doorbell(gpu_id: u32, gfid: u32, guest_token: u32) -> Option<u32> {
+pub(crate) fn submit_vf_doorbell(
+    gpu_id: u32,
+    gfid: u32,
+    guest_token: u32,
+    submit: impl FnOnce(u32) -> Result<(), i32>,
+) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
-    let gpu = pf(gpu_id)?;
-    let ch = gpu.vf.channel_for_token(gfid, guest_token)?;
-    ch.check_live(&gpu.objs).ok()?;
-    recover_failed_vf_channels(gpu, gfid, ch.runlist).ok()?;
-    patch_vf_channel_hw_gfid(gpu, ch)
-        .then(|| (ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))
+    let gpu = pf(gpu_id).ok_or(EIO)?;
+    let ch = gpu.vf.channel_for_token(gfid, guest_token).ok_or(EIO)?;
+    ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+    recover_failed_vf_channels(gpu, gfid, ch.runlist).map_err(|_| EIO)?;
+    if !patch_vf_channel_hw_gfid(gpu, ch) {
+        return Err(EIO);
+    }
+    submit((ch.runlist << 16) | (ch.chid - gfid_chid_start(gfid)))
 }
 
 #[inline(never)]
@@ -2062,6 +2069,15 @@ fn encode_vf_intr_tables(table: &[u8], sd: &mut [u8], notif_count: usize) -> Opt
 
 fn encode_vf_ce_caps(reply: &[u8], sd: &mut [u8]) {
     copy(&mut sd[0xbf10..0xbf94], &reply[..0x84]);
+    let present = rd64(reply, 0x80);
+    for i in 0..20 {
+        if present & (1 << i) != 0 {
+            let off = 0xaf30 + i * 8;
+            let engine = if i < 10 { 0x09 + i } else { 0x34 + i - 10 };
+            wr32(sd, off, engine as u32);
+            copy(&mut sd[off + 4..off + 6], &reply[i * 2..i * 2 + 2]);
+        }
+    }
 }
 
 fn populate_vf_direct_gr_static(
@@ -2359,13 +2375,6 @@ pub(crate) fn populate_vgpu_static_blobs(
         wr32(sd, off + 8, 4096); // pbEntries
     }
 
-    // VGPU_CE_GET_CAPS_V2_v24_09 (off=0xaf30, 64 * 8 bytes = 512)
-    for i in 0..64usize {
-        let off = 0xaf30 + i * 8;
-        wr32(sd, off, (9 + i) as u32); // NV2080_ENGINE_TYPE_COPY0 + i
-        sd[off + 4] = 0x0f; // basic copy caps (SWIZZLE | P2P | GRCE | SYS2SYSMEM)
-    }
-
     // VGPU_FB_GET_LTC_INFO_FOR_FBP_v2D_03 (off=0xb160, 24 * 12 bytes = 288)
     // SDK 0x20801328 struct is 20 bytes (+ltsMask, +ltsCount at +0x0c/+0x10);
     // wire VGPU_FB_GET_LTC_INFO_FOR_FBP_v2D_03 uses the first 12 bytes (fbpIndex, ltcMask, ltcCount).
@@ -2482,13 +2491,17 @@ mod tests {
         let mut p = [0; 136];
         wr32(&mut p, 0, 0x0403_0201);
         wr32(&mut p, 0x7c, 0x0807_0605);
-        wr32(&mut p, 0x80, 0x5432_1000);
-        let mut sd = [0xff; 0xbf95];
+        p[20..22].copy_from_slice(&[0x10, 0x20]);
+        wr64(&mut p, 0x80, (1 << 0) | (1 << 10) | (1 << 63));
+        let mut sd = [0; 0xbf95];
         encode_vf_ce_caps(&p, &mut sd);
         assert_eq!(rd32(&sd, 0xbf10), 0x0403_0201);
         assert_eq!(rd32(&sd, 0xbf8c), 0x0807_0605);
-        assert_eq!(rd32(&sd, 0xbf90), 0x5432_1000);
-        assert_eq!(sd[0xbf94], 0xff);
+        assert_eq!(rd32(&sd, 0xbf90), (1 << 0) | (1 << 10));
+        assert_eq!(sd[0xbf94], 0);
+        assert_eq!(&sd[0xaf30..0xaf38], &[9, 0, 0, 0, 1, 2, 0, 0]);
+        assert_eq!(&sd[0xaf38..0xaf40], &[0; 8]);
+        assert_eq!(&sd[0xaf80..0xaf88], &[0x34, 0, 0, 0, 0x10, 0x20, 0, 0]);
     }
 
     #[test]

@@ -19,7 +19,8 @@ u32 nv_rs_fixture_queries(void){return lookup_calls;}
 bool nv_rs_fixture_balanced(void){return target.references==1&&lookup_gets==lookup_puts;}
 bool nv_rs_fixture_clean(void){return !allocations&&owner.references==1&&!owner.enables&&!owner.region&&!owner.mappings;}
 bool nv_rs_fixture_no_access(void){return !mmio_reads&&!mmio_writes&&!target.enables&&!target.region&&!target.mappings&&!target.master&&target.driver==&foreign_driver;}
-void nv_rs_fixture_disconnect_target(void){target.disconnected=true;}
+void nv_rs_fixture_disconnect_target(void){target.error_state=pci_channel_io_perm_failure;}
+void nv_rs_fixture_set_owner_channel_state(unsigned int state){owner.error_state=state;}
 
 void nv_rs_fixture_config(u32 offset,u32 value,int error){assert(offset<=0xffc&&!(offset&3));config_space[offset/4]=value;config_read_error=error;}
 u32 nv_rs_fixture_config_reads(void){return config_reads;}
