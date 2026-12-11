@@ -4860,7 +4860,11 @@ mod tests {
             .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, lo & !1, &mut backend)
             .unwrap();
         session
-            .bar0_write32(bar0_reg::VF_DOORBELL, doorbell_handle::VF_RPC_SETUP, &mut backend)
+            .bar0_write32(
+                bar0_reg::VF_DOORBELL,
+                doorbell_handle::VF_RPC_SETUP,
+                &mut backend,
+            )
             .unwrap();
         assert_eq!(session.ctrl_scratch_raw(), 0);
         assert_eq!(session.check_ioas_replacement(), Ok(()));
