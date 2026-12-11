@@ -9994,13 +9994,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.consume_dma_map(client, dma, 0, va, size)
             .map(|(r, _)| r)
     }
-    /// Whether the semaphore surface `entry` lies in a device subtree on `gpu_id`. Stock
-    /// `rmapiDelPendingDevices` frees exactly those subtrees, and a duplicate keeps its source
-    /// GPU (`gpuresCopyConstruct`), so the parent, not the surface's own GPU, decides.
-    fn semsurf_under_gpu(&self, entry: &Entry, gpu_id: u32) -> bool {
-        self.find(entry.client, entry.parent)
-            .and_then(|parent| self.device_of(&parent))
-            .is_some_and(|device| device.gpu_id == gpu_id)
+    /// The depth of `entry` below its client and the nearest device on its parent chain.
+    fn ancestry(&self, entry: &Entry) -> (u32, Option<Entry>) {
+        let (mut depth, mut device, mut cur) = (0, None, *entry);
+        loop {
+            if device.is_none() && cur.kind == Kind::Device {
+                device = Some(cur);
+            }
+            let Some(parent) = self.find(cur.client, cur.parent) else {
+                return (depth, device);
+            };
+            depth += 1;
+            cur = parent;
+        }
+    }
+    /// Whether GPU teardown frees `entry`. Stock `rmapiDelPendingDevices` frees whole device
+    /// subtrees, and a duplicate keeps its source GPU (`gpuresCopyConstruct`), so the owning
+    /// device decides; an object outside every device belongs to its own GPU.
+    fn owned_by_gpu(&self, entry: &Entry, gpu_id: u32) -> bool {
+        self.ancestry(entry)
+            .1
+            .map_or(entry.gpu_id, |device| device.gpu_id)
+            == gpu_id
     }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
@@ -10191,32 +10206,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 !should_skip_client(w.client)
                     && classes
                         .find(w.client, w.handle)
-                        .is_some_and(|entry| classes.semsurf_under_gpu(&entry, gpu_id))
+                        .is_some_and(|entry| classes.owned_by_gpu(&entry, gpu_id))
             },
             os,
         );
-        self.remove_entries_with(os, engine, |classes, entry| {
-            entry.kind == Kind::SemaphoreSurface
-                && !should_skip_client(entry.client)
-                && classes.semsurf_under_gpu(entry, gpu_id)
-        });
-        self.remove_entries_with(os, engine, |_, entry| {
-            entry.kind != Kind::SemaphoreSurface
-                && entry.gpu_id == gpu_id
-                && !should_skip_client(entry.client)
-        });
-    }
-
-    fn remove_entries_with(
-        &mut self,
-        os: &mut dyn OsMemory,
-        engine: &mut dyn Engine,
-        mut select: impl FnMut(&Self, &Entry) -> bool,
-    ) {
-        for idx in 0..self.entries.len() {
-            if let Some(entry) = self.entries[idx] {
-                if select(self, &entry) {
-                    self.remove_object_with(entry.client, entry.handle, os, engine);
+        let deepest = self
+            .entries
+            .iter()
+            .flatten()
+            .map(|e| self.ancestry(e).0)
+            .max();
+        for depth in (0..=deepest.unwrap_or(0)).rev() {
+            for idx in 0..self.entries.len() {
+                if let Some(entry) = self.entries[idx] {
+                    let (entry_depth, device) = self.ancestry(&entry);
+                    if entry_depth == depth
+                        && !should_skip_client(entry.client)
+                        && device.map_or(entry.gpu_id, |device| device.gpu_id) == gpu_id
+                    {
+                        self.remove_object_with(entry.client, entry.handle, os, engine);
+                    }
                 }
             }
         }
