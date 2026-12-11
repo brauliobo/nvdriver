@@ -866,7 +866,7 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 	} else {
 		ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_SET_IRQS, arg);
 		if (ret)
-			goto err_put_new;
+			goto err_core;
 	}
 
 	if (clear_all) {
@@ -884,6 +884,19 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 
 err_put_new:
 	nv_rs_vfio_put_irq_contexts(updates, count);
+	return ret;
+
+err_core:
+	nv_rs_vfio_put_irq_contexts(updates, count);
+	if (update_range) {
+		/* The core may have dropped the old hardware triggers before it failed, so the
+		 * mediated ones for this range no longer match it: drop them too. */
+		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
+		for (i = 0; i < count; i++)
+			swap(updates[i], nv_vdev->irq_triggers[hdr.start + i]);
+		spin_unlock_irqrestore(&nv_vdev->irq_lock, flags);
+		nv_rs_vfio_put_irq_contexts(updates, count);
+	}
 	return ret;
 }
 
