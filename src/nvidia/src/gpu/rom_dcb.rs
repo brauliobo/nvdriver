@@ -231,6 +231,9 @@ impl DcbConnectorEntry {
     }
 }
 
+/// Sentinel value in CCB 4.1 (`0x1f`) indicating no physical I2C or AUX port is assigned.
+pub const CCB_PORT_NONE: u8 = 0x1f;
+
 /// Unpacked DCB 4.x I2C / CCB port entry (4 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DcbI2cEntry {
@@ -239,10 +242,12 @@ pub struct DcbI2cEntry {
     pub access_type: u8,
     pub aux_channel: u8,
     pub speed_khz: u16,
+    pub ccb_v41: bool,
     pub raw: u32,
 }
 
 impl DcbI2cEntry {
+    /// Decodes a legacy DCB 4.0 / CCB 4.0 I2C entry.
     pub const fn decode(raw: u32) -> Self {
         let access_type = ((raw >> 24) & 0xff) as u8;
         let speed_code = ((raw >> 16) & 0x7) as u8;
@@ -256,18 +261,86 @@ impl DcbI2cEntry {
             6 => 300,
             _ => 100,
         };
+        let aux_channel = if access_type == 0x06 {
+            (raw & 0x1f) as u8
+        } else {
+            CCB_PORT_NONE
+        };
         Self {
             write_port: (raw & 0xff) as u8,
             read_port: ((raw >> 8) & 0xff) as u8,
             access_type,
-            aux_channel: (raw & 0x1f) as u8,
+            aux_channel,
             speed_khz,
+            ccb_v41: false,
             raw,
+        }
+    }
+
+    /// Decodes a CCB 4.1 (`version >= 0x41`) entry:
+    /// - bits `4:0`: physical PMGR I2C bus (`0x1f` = no I2C port)
+    /// - bits `9:5`: physical DP AUX port (`0x1f` = no AUX port)
+    pub const fn decode_v41(raw: u32) -> Self {
+        let i2c_port = (raw & 0x1f) as u8;
+        let aux_port = ((raw >> 5) & 0x1f) as u8;
+        let unused = i2c_port == CCB_PORT_NONE && aux_port == CCB_PORT_NONE;
+        let access_type = if unused {
+            0xff
+        } else if aux_port != CCB_PORT_NONE {
+            0x06
+        } else {
+            0x05
+        };
+        Self {
+            write_port: i2c_port,
+            read_port: i2c_port,
+            access_type,
+            aux_channel: aux_port,
+            speed_khz: 100,
+            ccb_v41: true,
+            raw,
+        }
+    }
+
+    /// Dispatches CCB entry decoding by table `version` (`>= 0x41` uses CCB 4.1 layout;
+    /// `< 0x41` retains the legacy CCB 4.0 layout).
+    pub const fn decode_for_version(version: u8, raw: u32) -> Self {
+        if version >= 0x41 {
+            Self::decode_v41(raw)
+        } else {
+            Self::decode(raw)
         }
     }
 
     pub const fn is_unused(&self) -> bool {
         self.access_type == 0xff
+    }
+
+    /// Physical DP AUX port index if this entry carries one (`!= 0x1f`).
+    pub const fn aux_port(&self) -> Option<u8> {
+        if !self.is_unused() && self.aux_channel != CCB_PORT_NONE {
+            Some(self.aux_channel)
+        } else {
+            None
+        }
+    }
+
+    /// Physical PMGR I2C bus index (`0..10`) if this entry carries one (`!= 0x1f`).
+    pub const fn pmgr_i2c_port(&self) -> Option<u8> {
+        if self.is_unused() {
+            return None;
+        }
+        if self.ccb_v41 {
+            if self.write_port != CCB_PORT_NONE && self.write_port < 10 {
+                Some(self.write_port)
+            } else {
+                None
+            }
+        } else if self.access_type != 0x06 && self.write_port < 10 {
+            Some(self.write_port)
+        } else {
+            None
+        }
     }
 }
 
@@ -427,7 +500,25 @@ mod tests {
         assert_eq!(i2c.read_port, 1);
         assert_eq!(i2c.speed_khz, 400);
         assert_eq!(i2c.access_type, 5);
+        assert_eq!(i2c.aux_port(), None);
+        assert_eq!(i2c.pmgr_i2c_port(), Some(2));
         assert!(!i2c.is_unused());
+
+        // CCB 4.1 hybrid, I2C-only, AUX-only, and unused (0x3ff) entries
+        let ccb_hybrid = DcbI2cEntry::decode_for_version(0x41, 0x1000_0066);
+        assert_eq!(ccb_hybrid.pmgr_i2c_port(), Some(6));
+        assert_eq!(ccb_hybrid.aux_port(), Some(3));
+        assert!(!ccb_hybrid.is_unused());
+        let ccb_aux4 = DcbI2cEntry::decode_for_version(0x41, 0x1000_0087);
+        assert_eq!(ccb_aux4.pmgr_i2c_port(), Some(7));
+        assert_eq!(ccb_aux4.aux_port(), Some(4));
+        let ccb_i2c_only = DcbI2cEntry::decode_for_version(0x41, 0x1000_03e0);
+        assert_eq!(ccb_i2c_only.pmgr_i2c_port(), Some(0));
+        assert_eq!(ccb_i2c_only.aux_port(), None);
+        let ccb_unused = DcbI2cEntry::decode_for_version(0x41, 0x0000_03ff);
+        assert!(ccb_unused.is_unused());
+        assert_eq!(ccb_unused.pmgr_i2c_port(), None);
+        assert_eq!(ccb_unused.aux_port(), None);
 
         // DCB 4.0 GPIO entry (_nv059910rm)
         let g40 = DcbGpioEntry::decode_v40(0xaa02_1405).unwrap();
