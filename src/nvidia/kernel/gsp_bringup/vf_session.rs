@@ -15,6 +15,7 @@ use crate::{
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::gsp_rpc::{MapMemoryDmaPayload, MAP_MEMORY_DMA_PAYLOAD_BYTES};
 use nv_rs_core::{
     gpu::{
         chip_arch::ArchFamily,
@@ -908,6 +909,34 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     gpu.vf.record_client_alloc(i, gfid, guest, client, reply)
 }
 
+/// A guest's escape parameter block. Every field access is bounds-checked, so a block shorter
+/// than what a command reads fails the escape with INVALID_PARAM_STRUCT instead of panicking.
+struct VfParams<'a>(&'a mut [u8]);
+
+impl VfParams<'_> {
+    fn field(&self, off: usize, len: usize) -> Result<&[u8], NvStatus> {
+        off.checked_add(len).and_then(|end| self.0.get(off..end)).ok_or(status::INVALID_PARAM_STRUCT)
+    }
+
+    fn u32(&self, off: usize) -> Result<u32, NvStatus> {
+        self.field(off, 4).map(|b| rd32(b, 0))
+    }
+
+    fn u64(&self, off: usize) -> Result<u64, NvStatus> {
+        self.field(off, 8).map(|b| rd64(b, 0))
+    }
+
+    fn put_u64(&mut self, off: usize, value: u64) -> Result<(), NvStatus> {
+        self.field(off, 8)?;
+        wr64(self.0, off, value);
+        Ok(())
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        self.0
+    }
+}
+
 /// Guest handles a request carries in its top-level block, resolved to firmware handles before
 /// anything is written, rewritten for the call and put back for the reply.
 struct GuestTop {
@@ -1144,7 +1173,9 @@ fn forward_guest_escape(
         settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top))
     };
     if creates_root
-        && let Err(st) = gates(gpu, top).and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
+        && let Err(st) = check_root_shape(top)
+            .and_then(|()| gates(gpu, top))
+            .and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
     {
         return st;
     }
@@ -1159,7 +1190,7 @@ fn forward_guest_escape(
     let fields = embedded_client_fields(escape, top);
     let st = match fields.rewrite(params, |handle| gpu.vf.firmware_client(gfid, handle)) {
         Ok(()) => {
-            let st = dispatch_vf_escape(gpu, gfid, slot, escape, top, params);
+            let st = dispatch_vf_escape(gpu, gfid, slot, escape, top, &mut VfParams(params));
             fields.rewrite(params, |handle| Ok(gpu.vf.guest_client(gfid, handle))).map_or_else(|err| err, |()| st)
         }
         Err(st) => st,
@@ -1170,6 +1201,11 @@ fn forward_guest_escape(
 
 fn allocates_root(top: &[u8]) -> bool {
     matches!(rd32(top, 12), 0 | 0x41)
+}
+
+/// A root allocation names its new client as the client and the new object alike.
+fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
+    if rd32(top, 8) == rd32(top, 0) { Ok(()) } else { Err(status::INVALID_OBJECT_HANDLE) }
 }
 
 /// A VF's unpublished channel control holds every later escape of that VF until it is published.
@@ -1199,13 +1235,17 @@ fn dispatch_vf_escape(
     slot: VfVmmuSlot,
     escape: u32,
     top: &mut [u8],
-    params: &mut [u8],
+    params: &mut VfParams,
 ) -> NvStatus {
     let client = rd32(top, 0);
     match escape {
-        0x2b => match gpu.vf.client(gfid, client) {
-            Some(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
+        0x2b if allocates_root(top) => match gpu.vf.client(gfid, client) {
+            Some(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params.bytes()),
             None => status::INVALID_CLIENT,
+        },
+        0x2b => match gpu.vf.active_client(gfid, client) {
+            Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params.bytes()),
+            Err(st) => st,
         },
         0x29 if rd32(top, 8) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x29 => gpu.vf.client(gfid, client).map_or(status::INVALID_CLIENT, |i| {
@@ -1250,7 +1290,7 @@ fn forward_vf_client_escape(
     slot: VfVmmuSlot,
     escape: u32,
     top: &mut [u8],
-    p: &mut [u8],
+    p: &mut VfParams,
 ) -> NvStatus {
     let VfClient {
         handle: client,
@@ -1293,7 +1333,7 @@ fn forward_vf_client_escape(
             }
             st
         }
-        0x57 => forward_vf_dma(gpu, func::MAP_MEMORY_DMA, top, 0x38),
+        0x57 => map_vf_memory_dma(gpu, top),
         0x58 => {
             let len = if gpu.gmc() { 0x30 } else { 0x28 };
             forward_vf_dma(gpu, func::UNMAP_MEMORY_DMA, top, len)
@@ -1325,18 +1365,44 @@ fn forward_vf_dma(gpu: &mut Ga10xGpu, function: u32, top: &mut [u8], len: usize)
     if function == func::UNMAP_MEMORY_DMA && len == 0x30 {
         wr32(p, 0x28, 0);
     }
-    match gpu.rpc_scratch(function, len) {
-        Ok((0, n)) if function == func::MAP_MEMORY_DMA => copy_vf_dma_reply(top, gpu.rpc_reply(n)),
-        rc => rm_status(rc.map(|(st, _)| st)),
+    rm_status(gpu.rpc_scratch(function, len).map(|(st, _)| st))
+}
+
+/// NV_ESC_RM_MAP_MEMORY_DMA arrives as the guest's NVOS46 block (`flags2` +0x24, `kindOverride`
+/// +0x28, `dmaOffset` +0x30, `status` +0x38). Stock CPU-RM sends GSP-RM a different block
+/// (`_nv054844rm`, function 0xe, 0x38 bytes: `flags` at +0x20 and `dmaOffset` at +0x28, with no
+/// `kindOverride`), and copies the reply's `dmaOffset` back. The VF request takes the same shape.
+fn vf_map_dma_payload(top: &[u8]) -> MapMemoryDmaPayload {
+    MapMemoryDmaPayload {
+        client: rd32(top, 0x00),
+        device: rd32(top, 0x04),
+        dma: rd32(top, 0x08),
+        memory: rd32(top, 0x0c),
+        offset: rd64(top, 0x10),
+        length: rd64(top, 0x18),
+        flags: rd32(top, 0x20),
+        dma_offset: rd64(top, 0x30),
     }
 }
 
-fn copy_vf_dma_reply(top: &mut [u8], reply: &[u8]) -> NvStatus {
-    if reply.len() < 0x30 {
+fn map_vf_memory_dma(gpu: &mut Ga10xGpu, top: &mut [u8]) -> NvStatus {
+    let p = match gpu.scratch(MAP_MEMORY_DMA_PAYLOAD_BYTES) {
+        Ok(p) => p,
+        Err(e) => return rm_status(Err(e)),
+    };
+    if vf_map_dma_payload(top).encode(p).is_err() {
         return status::INVALID_STATE;
     }
-    wr64(top, 0x28, rd64(reply, 0x28));
-    NvStatus::OK
+    match gpu.rpc_scratch(func::MAP_MEMORY_DMA, MAP_MEMORY_DMA_PAYLOAD_BYTES) {
+        Ok((0, n)) => match MapMemoryDmaPayload::decode(gpu.rpc_reply(n)) {
+            Ok(reply) => {
+                wr64(top, 0x30, reply.dma_offset);
+                NvStatus::OK
+            }
+            Err(_) => status::INVALID_STATE,
+        },
+        rc => rm_status(rc.map(|(st, _)| st)),
+    }
 }
 
 fn forward_vf_control(
@@ -1345,7 +1411,7 @@ fn forward_vf_control(
     slot: VfVmmuSlot,
     object: u32,
     cmd: u32,
-    p: &mut [u8],
+    p: &mut VfParams,
 ) -> NvStatus {
     let client = gpu.vf.clients[i].handle;
     let channel = gpu.vf.channels.iter().find(|ch| ch.client == client && ch.handle == object).copied();
@@ -1361,24 +1427,30 @@ fn forward_vf_control(
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
         return NvStatus::NOT_SUPPORTED;
     }
-    let named = (rd32(p, 0), rd32(p, 4));
+    let named = if cmd == FIFO_UPDATE_CHANNEL_INFO {
+        match p.u32(0).and_then(|client| Ok((client, p.u32(4)?))) {
+            Ok(named) => Some(named),
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
     let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
-        let Ok(mut translated) = ga10x_mem::params(p.len()) else {
+        let Ok(mut translated) = ga10x_mem::params(p.bytes().len()) else {
             return status::NO_MEMORY;
         };
         let q = translated.get();
-        copy(q, p);
-        if let Err(st) = translate_context_control(slot, cmd, q) {
+        copy(q, p.bytes());
+        if let Err(st) = translate_context_control(slot, cmd, &mut VfParams(q)) {
             return st;
         }
         rm_status(gpu.rm_control(client, object, cmd, q))
     } else {
-        rm_status(gpu.rm_control(client, object, cmd, p))
+        rm_status(gpu.rm_control(client, object, cmd, p.bytes()))
     };
-    let channel = if st == NvStatus::OK && cmd == FIFO_UPDATE_CHANNEL_INFO {
-        follow_vf_userd_update(gpu, slot, named.0, named.1)
-    } else {
-        channel
+    let channel = match named {
+        Some((client, handle)) if st == NvStatus::OK => follow_vf_userd_update(gpu, slot, client, handle),
+        _ => channel,
     };
     if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
         gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
@@ -1416,19 +1488,19 @@ fn ramfc_userd(slot: VfVmmuSlot, ramfc: u64) -> Option<VfChannelBacking> {
     slot.channel_backing(gpa, VF_CHANNEL_USERD_BYTES, VF_CHANNEL_USERD_BYTES)
 }
 
-fn translate_context_control(slot: VfVmmuSlot, cmd: u32, p: &mut [u8]) -> Result<(), NvStatus> {
+fn translate_context_control(slot: VfVmmuSlot, cmd: u32, p: &mut VfParams) -> Result<(), NvStatus> {
     match cmd {
-        CTRL_CMD_GPU_INITIALIZE_CTX if p.len() >= 0x38 => {
-            let (bytes, attr) = (rd64(p, 0x30), rd32(p, 0x20));
+        CTRL_CMD_GPU_INITIALIZE_CTX => {
+            let (bytes, attr) = (p.u64(0x30)?, p.u32(0x20)?);
             translate_fbmem(slot, p, 0x18, bytes, attr & 3 == 0)
         }
-        CTRL_CMD_GPU_PROMOTE_CTX if p.len() >= 0x30 => {
-            let count = rd32(p, 0x28) as usize;
-            if count > 16 || count > (p.len() - 0x30) / 32 {
+        CTRL_CMD_GPU_PROMOTE_CTX => {
+            let count = p.u32(0x28)? as usize;
+            if count > 16 {
                 return Err(status::INVALID_PARAM_STRUCT);
             }
             for off in (0..count).map(|i| 0x30 + i * 32) {
-                let (bytes, attr) = (rd64(p, off + 16), rd32(p, off + 24));
+                let (bytes, attr) = (p.u64(off + 16)?, p.u32(off + 24)?);
                 translate_fbmem(slot, p, off, bytes, attr & 3 == 0)?;
             }
             Ok(())
@@ -1439,7 +1511,7 @@ fn translate_context_control(slot: VfVmmuSlot, cmd: u32, p: &mut [u8]) -> Result
 
 fn translate_fbmem(
     slot: VfVmmuSlot,
-    p: &mut [u8],
+    p: &mut VfParams,
     off: usize,
     bytes: u64,
     framebuffer: bool,
@@ -1451,10 +1523,9 @@ fn translate_fbmem(
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let spa = slot
-        .spa(rd64(p, off), bytes)
+        .spa(p.u64(off)?, bytes)
         .ok_or(status::INVALID_ADDRESS)?;
-    wr64(p, off, spa);
-    Ok(())
+    p.put_u64(off, spa)
 }
 
 fn translate_reserved_pdes(slot: VfVmmuSlot, block: &mut [u8]) -> Result<(), NvStatus> {
@@ -1464,7 +1535,7 @@ fn translate_reserved_pdes(slot: VfVmmuSlot, block: &mut [u8]) -> Result<(), NvS
     }
     for off in (0..levels).map(|i| 0x28 + i * 24) {
         let (bytes, aperture) = (rd64(block, off + 8), rd32(block, off + 16));
-        translate_fbmem(slot, block, off, bytes, aperture == 1)?;
+        translate_fbmem(slot, &mut VfParams(block), off, bytes, aperture == 1)?;
     }
     Ok(())
 }
@@ -1475,11 +1546,12 @@ fn forward_vf_copy_server_reserved_pdes(
     i: usize,
     slot: VfVmmuSlot,
     object: u32,
-    params: &mut [u8],
+    params: &mut VfParams,
 ) -> NvStatus {
-    if params.len() < COPY_PDES_BYTES {
+    if params.field(0, COPY_PDES_BYTES).is_err() {
         return status::INVALID_PARAM_STRUCT;
     }
+    let params = params.bytes();
     let client = gpu.vf.clients[i].handle;
     let device = gpu.vf.clients[i].device;
     let Ok(mut backing) = ga10x_mem::params(COPY_PDES_BYTES) else {
@@ -3491,33 +3563,18 @@ mod tests {
     }
 
     #[test]
-    fn map_dma_requires_a_complete_address() {
-        let mut top = [0; 0x40];
-        let mut reply = [0; 0x30];
-        wr64(&mut top, 0x28, 0x2000);
-        wr64(&mut reply, 0x28, 0x3000);
-        assert_eq!(
-            copy_vf_dma_reply(&mut top, &reply[..0x2f]),
-            status::INVALID_STATE
-        );
-        assert_eq!(rd64(&top, 0x28), 0x2000);
-        assert_eq!(copy_vf_dma_reply(&mut top, &reply), NvStatus::OK);
-        assert_eq!(rd64(&top, 0x28), 0x3000);
-    }
-
-    #[test]
     fn context_and_pde_controls_require_framebuffer_backing() {
         let slot = ready_slot();
         let mut init = [0; 0x38];
         wr32(&mut init, 0x20, 1);
         wr64(&mut init, 0x30, 0x1000);
         assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut init),
+            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)),
             Err(NvStatus::NOT_SUPPORTED)
         );
         wr32(&mut init, 0x20, 4);
         assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut init),
+            translate_context_control(slot, CTRL_CMD_GPU_INITIALIZE_CTX, &mut VfParams(&mut init)),
             Ok(())
         );
         assert_eq!(rd64(&init, 0x18), slot.base);
@@ -3527,11 +3584,11 @@ mod tests {
         wr64(&mut promote, 0x30 + 32 + 16, 0x1000);
         wr32(&mut promote, 0x30 + 32 + 24, 2);
         assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut promote),
+            translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote)),
             Err(NvStatus::NOT_SUPPORTED)
         );
         assert_eq!(
-            translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut promote[..0x50]),
+            translate_context_control(slot, CTRL_CMD_GPU_PROMOTE_CTX, &mut VfParams(&mut promote[..0x50])),
             Err(status::INVALID_PARAM_STRUCT)
         );
 
@@ -3828,7 +3885,84 @@ mod tests {
                 assert_eq!(gpu.vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
                 assert!(gpu.vf.clients.iter().all(|c| c.handle == 0));
                 gpu.vf.slots[G1].control_publication = None;
+                wr32(&mut root, 8, ROOT + 1);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_OBJECT_HANDLE))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.clients.iter().all(|c| c.handle == 0));
             });
         });
+    }
+
+    #[test]
+    fn short_guest_blocks_fail_the_escape_instead_of_panicking() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+                for (escape, needed) in [(0x29, 0x10), (0x2a, 0x20), (0x2b, 0x20), (0x34, 0x1c), (0x57, 0x40), (0x58, 0x30)] {
+                    let mut top = [0; 0x40];
+                    assert_eq!(forward_escape_gfid(GPU, Some(G1), escape, &mut top[..needed - 1], &mut []), None);
+                }
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                for cmd in [
+                    FIFO_UPDATE_CHANNEL_INFO,
+                    CTRL_CMD_GPU_INITIALIZE_CTX,
+                    CTRL_CMD_GPU_PROMOTE_CTX,
+                    CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
+                ] {
+                    for len in [1, 7] {
+                        let mut top = [0; 0x20];
+                        for (off, value) in [(0, ROOT), (4, 0xcaf0_0020), (8, cmd)] {
+                            wr32(&mut top, off, value);
+                        }
+                        let mut params = [0; 8];
+                        assert_eq!(
+                            forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut params[..len]),
+                            Some(VfEscapeOutcome::Complete(status::INVALID_PARAM_STRUCT)),
+                            "{cmd:#x} {len}"
+                        );
+                    }
+                }
+                ga10x::get(GPU).unwrap().vf.clients = unsafe { core::mem::zeroed() };
+            });
+        });
+    }
+
+    #[test]
+    fn vf_map_memory_dma_takes_the_stock_gsp_payload_shape() {
+        let mut top = [0u8; 0x40];
+        for (off, value) in [(0x00, 0xc1d0_0001u32), (0x04, 0xcaf0_0001), (0x08, 0xd0a0_0001), (0x0c, 0x0e0e_0001), (0x20, 0x55)] {
+            wr32(&mut top, off, value);
+        }
+        wr64(&mut top, 0x10, 0x1000);
+        wr64(&mut top, 0x18, 0x2_0000);
+        wr32(&mut top, 0x24, 0xf1a9_0002);
+        wr32(&mut top, 0x28, 0x0000_0006);
+        wr64(&mut top, 0x30, 0x7f_0000_0000);
+        let mut wire = [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        assert_eq!(vf_map_dma_payload(&top).encode(&mut wire), Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES));
+        // `_nv054844rm`: RPC +0x20.. is payload +0x00..: handles, offset, length, flags, dmaOffset.
+        assert_eq!(
+            (rd32(&wire, 0x00), rd32(&wire, 0x04), rd32(&wire, 0x08), rd32(&wire, 0x0c)),
+            (0xc1d0_0001, 0xcaf0_0001, 0xd0a0_0001, 0x0e0e_0001)
+        );
+        assert_eq!((rd64(&wire, 0x10), rd64(&wire, 0x18), rd32(&wire, 0x20)), (0x1000, 0x2_0000, 0x55));
+        assert_eq!((rd32(&wire, 0x24), rd64(&wire, 0x28), rd32(&wire, 0x30)), (0, 0x7f_0000_0000, 0));
+        assert!(MapMemoryDmaPayload::decode(&wire[..MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]).is_err());
     }
 }
