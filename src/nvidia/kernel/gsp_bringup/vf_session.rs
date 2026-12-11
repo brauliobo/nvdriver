@@ -844,6 +844,31 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: u32, client: u32) -> Result<usize,
     gpu.vf.record_client_alloc(i, gfid, client, reply)
 }
 
+pub(crate) fn prepare_vf_subtree_free(gpu: &mut Ga10xGpu, client: u32, object: u32) -> Result<(), i32> {
+    let Some(owner) = gpu.vf.clients.iter().copied().find(|owner| owner.handle == client) else {
+        return Ok(());
+    };
+    let runlists = gpu.vf.runlists_for_free(owner, object);
+    for runlist in 0..gpu.vf.runlists.len() as u32 {
+        if runlists & (1 << runlist) != 0 {
+            complete_pending_vf_runlist(gpu, runlist)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn release_vf_subtree_channels(gpu: &mut Ga10xGpu, client: u32, object: u32) {
+    let Some(owner) = gpu.vf.clients.iter().copied().find(|owner| owner.handle == client) else {
+        return;
+    };
+    for ch in gpu.vf.channels.iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
+        if ch.owned_method != 0 {
+            gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
+        }
+        ch.client = 0;
+    }
+}
+
 fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvStatus {
     let owner = gpu.vf.clients[i];
     let client = owner.handle;
@@ -851,27 +876,19 @@ fn free_vf_object(gpu: &mut Ga10xGpu, i: usize, parent: u32, object: u32) -> NvS
     if owner.root_lifetime != RmObjectLifetime::Live && !root {
         return status::INVALID_STATE;
     }
-    let device = object != 0 && owner.device == object;
-    let runlists = gpu.vf.runlists_for_free(owner, object);
-    for runlist in 0..gpu.vf.runlists.len() as u32 {
-        if runlists & (1 << runlist) != 0
-            && let Err(err) = complete_pending_vf_runlist(gpu, runlist)
-        {
-            return rm_status(Err(err));
-        }
+    if let Some(reply) = ga10x_objects::free_tsg(gpu, client, object) {
+        return rm_status(reply);
     }
-    let reply = ga10x_objects::free_tsg(gpu, client, object)
-        .unwrap_or_else(|| gpu.rm_free_confirmed(client, parent, object));
+    let device = object != 0 && owner.device == object;
+    if let Err(error) = prepare_vf_subtree_free(gpu, client, object) {
+        return rm_status(Err(error));
+    }
+    let reply = gpu.rm_free_confirmed(client, parent, object);
     let st = gpu.vf.confirm_free(i, object, reply);
     if st != NvStatus::OK {
         return st;
     }
-    for ch in gpu.vf.channels.iter_mut().filter(|ch| owner.owns_channel(object, ch)) {
-        if ch.owned_method != 0 {
-            gpu.sys.free(ch.owned_method, ch.owned_method_bytes);
-        }
-        ch.client = 0;
-    }
+    release_vf_subtree_channels(gpu, client, object);
     for s in gpu
         .vf
         .va_spaces
@@ -2908,6 +2925,42 @@ mod tests {
         assert!(is_gpfifo_class(0xc76f));
         assert!(is_gpfifo_class(0xcb6f));
         assert!(!is_gpfifo_class(0xa06c));
+    }
+
+    #[test]
+    fn reused_tsg_handle_waits_for_its_channel_subtree_to_retire() {
+        let replies = [
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, status::STATE_IN_USE.0, &[][..]),
+            (func::FREE, status::INVALID_OBJECT_HANDLE.0, &[][..]),
+            (func::GSP_RM_CONTROL, status::NOT_SUPPORTED.0, &[][..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(7, gsp, || {
+                let gpu = ga10x::get(7).unwrap();
+                gpu.vf.slots[1] = ready_slot();
+                gpu.vf.clients[0] = VfClient { gfid: 1, handle: 1, device: 2, ..gpu.vf.clients[0] };
+                gpu.vf.channels[0] = VfChannel {
+                    gfid: 1, client: 1, handle: 4, parent: 3, ..gpu.vf.channels[0]
+                };
+                gpu.vf.channels[1] = VfChannel {
+                    gfid: 1, client: 1, handle: 5, parent: 2, guest_chid: 1, ..gpu.vf.channels[1]
+                };
+                gpu.objs.record_test_tsg(1, 2, 3);
+                assert_eq!(free_vf_object(gpu, 0, 2, 3), status::TIMEOUT);
+                assert_eq!(gpu.vf.channels[0].check_live(&gpu.objs), Err(status::INVALID_STATE));
+                assert_eq!(forward_vf_alloc(gpu, 0, 9, 3, 0xa06c, &mut []), status::INSERT_DUPLICATE_NAME);
+                assert_eq!(forward_vf_alloc(gpu, 0, 2, 3, 0xa06c, &mut []), status::STATE_IN_USE);
+                assert!(gpu.objs.vf_tsg_free_pending(1, 3));
+                assert_eq!(gpu.vf.channels[0].client, 1);
+
+                // The firmware confirms that the old subtree is absent before the next ALLOC path.
+                assert_eq!(forward_vf_alloc(gpu, 0, 2, 3, 0xa06c, &mut []), status::NOT_SUPPORTED);
+                assert!(!gpu.objs.vf_tsg_free_pending(1, 3));
+                assert_eq!(gpu.vf.channels[0].client, 0);
+                assert_eq!(gpu.vf.channels[1].client, 1);
+            });
+        });
     }
 
     #[test]
