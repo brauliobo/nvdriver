@@ -660,23 +660,17 @@ static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 	lockdep_assert_held(&nv_vdev->lock);
 	if (owner->vf_handle < 0)
 		return 0;
-	/* A held binding is unbound right after PF retirement, so Bus Master must read back
-	 * off first. The handle survives until both are done, so a removal in between
-	 * always hands the VF to nvidia_rs and no state is left without an owner. */
-	if (nv_rs_vfio_binding(owner) && nv_rs_vgpu_fence_vf_dma(nv_vdev->core_vdev.pdev))
-		return -EIO;
 	ret = nv_rs_vgpu_detach_vf(owner->vf_handle);
-	if (ret) {
+	if (ret)
 		dev_warn_ratelimited(&nv_vdev->core_vdev.pdev->dev,
 				     "VF mediator retirement is pending: %d\n", ret);
-		return ret;
-	}
-	owner->vf_handle = -1;
-	return 0;
+	return ret;
 }
 
-/* Unbinding returns the VF to the DMA API domain, so Bus Master must read back off
- * first; otherwise the binding and the retirement stay for a retry. */
+/* After PF retirement. Unbinding returns the VF to the DMA API domain, so Bus Master
+ * must read back off first; otherwise the binding and the retirement stay for a retry.
+ * The nvidia_rs slot is released last: until then a removal hands it over, whatever
+ * step is left. */
 static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
@@ -690,6 +684,11 @@ static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 		owner->binding = NULL;
 	}
 #endif
+	if (owner->vf_handle >= 0) {
+		if (nv_rs_vgpu_release_vf(owner->vf_handle))
+			return false;
+		owner->vf_handle = -1;
+	}
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
 	return true;
 }
@@ -1210,8 +1209,10 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 	cancel_delayed_work_sync(&owner->work);
 	mutex_lock(&nv_vdev->lock);
 	if (owner->action != NV_RS_VFIO_RETIRE_NONE) {
-		/* nvidia_rs keeps resets suppressed and the VF bound to nothing until the PF retires it. */
-		ret = nv_rs_vgpu_handoff_vf(owner->vf_handle, pdev, nv_vdev->reset_methods,
+		/* nvidia_rs keeps resets suppressed and the VF bound to nothing until its slot's last
+		 * teardown step is done. A VF that never had a slot has nothing to hand over. */
+		ret = owner->vf_handle < 0 ? -ENODEV :
+		      nv_rs_vgpu_handoff_vf(owner->vf_handle, pdev, nv_vdev->reset_methods,
 					    nv_vdev->no_flr_reset, nv_rs_vfio_binding(owner));
 		if (ret)
 			pci_err(pdev, "nvidia_rs_vfio_pci: VF retirement handoff failed (%d); resets stay suppressed\n",

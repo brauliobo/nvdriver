@@ -2,8 +2,9 @@
 #include "../../kernel-open/nvidia/vgpu_bridge.c"
 #include <stdio.h>
 
-static unsigned int checks, allocations, module_refs, queued, fail_workqueue;
+static unsigned int checks, allocations, module_refs, queued, fail_workqueue, unprovisions;
 static int unprovision_status;
+static bool mediator_attached[NV_RS_VGPU_MAX_SLOTS], reservation_held[NV_RS_VGPU_MAX_SLOTS];
 static struct workqueue_struct workqueue;
 static struct delayed_work *pending;
 static struct pci_dev vf;
@@ -70,22 +71,44 @@ void kvfree(const void *ptr) { kfree(ptr); }
 void __module_get(void *module) { (void)module; module_refs++; }
 void module_put(void *module) { (void)module; assert(module_refs); module_refs--; }
 
+/* The reservation and the mediator model what nvidia_rs frees: retiring either twice is a use after free. */
+static int handle_of(const u32 *reservation)
+{
+	for (int i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++)
+		if (nv_rs_vgpu_ctxs[i] && &nv_rs_vgpu_ctxs[i]->pf_reservation == reservation)
+			return i;
+	assert(0);
+	return -1;
+}
 int nv_rs_vgpu_ffi_provision_vf(u32 pf, u32 gfid, u64 bytes, const u32 *reservation)
 {
-	(void)pf, (void)gfid, (void)bytes, (void)reservation;
+	(void)pf, (void)gfid, (void)bytes;
+	reservation_held[handle_of(reservation)] = true;
 	return 0;
 }
 int nv_rs_vgpu_ffi_unprovision_vf(u32 pf, u32 gfid, const u32 *reservation)
 {
-	(void)pf, (void)gfid, (void)reservation;
+	int handle = handle_of(reservation);
+
+	(void)pf, (void)gfid;
+	assert(reservation_held[handle]);
+	unprovisions++;
+	if (!unprovision_status)
+		reservation_held[handle] = false;
 	return unprovision_status;
 }
 int nv_rs_vgpu_ffi_attach_vf(int handle, u32 pf, u32 gfid, u64 bytes, u64 bar1, u32 boot42, void *ctx)
 {
-	(void)handle, (void)pf, (void)gfid, (void)bytes, (void)bar1, (void)boot42, (void)ctx;
+	(void)pf, (void)gfid, (void)bytes, (void)bar1, (void)boot42, (void)ctx;
+	mediator_attached[handle] = true;
 	return 0;
 }
-int nv_rs_vgpu_ffi_detach_vf(int handle) { (void)handle; return 0; }
+int nv_rs_vgpu_ffi_detach_vf(int handle)
+{
+	assert(mediator_attached[handle]);
+	mediator_attached[handle] = false;
+	return 0;
+}
 int nv_rs_vgpu_ffi_check_ioas_replacement(int handle) { (void)handle; return 0; }
 int nv_rs_vgpu_ffi_bar0_read(int handle, u64 offset, u32 size, u64 *value)
 {
@@ -175,6 +198,53 @@ int main(void)
 	vf.command_read_error = -ENODEV;
 	run_pending();
 	CHECK(!pending && !nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+
+	/* PF retirement confirmed, then the variant's fence failed: the slot stays in FENCE_PENDING under the
+	 * variant's handle, and a removal hands it off with no mediator left. The retry only fences. */
+	watching = false;
+	vf.dev.removed = false;
+	vf.command_read_error = 0;
+	unprovision_status = 0;
+	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
+	CHECK(handle >= 0);
+	CHECK(nv_rs_vgpu_detach_vf(handle) == 0 && !mediator_attached[handle] && !reservation_held[handle]);
+	CHECK(nv_rs_vgpu_ctxs[handle]->step == NV_RS_VGPU_FENCE_PENDING);
+	CHECK(nv_rs_vgpu_detach_vf(handle) == 0);
+	CHECK(nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement) == -EBUSY);
+	unprovisions = 0;
+	vf.master_stuck = true;
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0 && module_refs == 1);
+	run_pending();
+	run_pending();
+	CHECK(pending && unprovisions == 0 && nv_rs_vgpu_vf_retained(pf, gfid));
+	vf.master_stuck = false;
+	binding.unbinds = 0;
+	run_pending();
+	CHECK(!pending && unprovisions == 0 && binding.unbinds == 1 && module_refs == 0 && !nv_rs_vgpu_ctxs[handle]);
+
+	/* A PF retirement that fails and then succeeds is retired once; a later fence failure retries only the fence. */
+	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
+	CHECK(handle >= 0);
+	unprovision_status = -EBUSY;
+	unprovisions = 0;
+	CHECK(nv_rs_vgpu_detach_vf(handle) == -EBUSY && !mediator_attached[handle]);
+	CHECK(nv_rs_vgpu_release_vf(handle) == -EBUSY);
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == 0);
+	run_pending();
+	unprovision_status = 0;
+	vf.master_stuck = true;
+	run_pending();
+	run_pending();
+	CHECK(pending && unprovisions == 3 && !reservation_held[handle]);
+	vf.master_stuck = false;
+	run_pending();
+	CHECK(!pending && unprovisions == 3 && module_refs == 0 && !nv_rs_vgpu_ctxs[handle]);
+
+	/* The variant releases a slot it fenced itself after PF retirement. */
+	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
+	CHECK(handle >= 0 && nv_rs_vgpu_detach_vf(handle) == 0);
+	CHECK(nv_rs_vgpu_release_vf(handle) == 0 && !nv_rs_vgpu_ctxs[handle]);
+	CHECK(nv_rs_vgpu_release_vf(handle) == -ENODEV && nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == -ENODEV);
 
 	nv_rs_vgpu_bridge_exit();
 	printf("{\"production_vgpu_bridge_checks\":%u,\"workqueue_allocations_at_takeover\":0}\n", checks);

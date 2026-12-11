@@ -7,8 +7,6 @@
  * mutex serialization and guest DMA/IRQ callbacks.
  */
 #include <linux/device.h>
-#include <linux/iommufd.h>
-#include <linux/version.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -18,6 +16,11 @@
 #include <linux/printk.h>
 #include <linux/workqueue.h>
 #include "vgpu_bridge.h"
+
+#if defined(NV_RS_HAVE_IOMMUFD_DEVICE_UNBIND) && IS_ENABLED(CONFIG_IOMMUFD)
+#define NV_RS_VGPU_IOMMUFD 1
+#include <linux/iommufd.h>
+#endif
 
 extern int nv_rs_vgpu_ffi_provision_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes, const u32 *reservation);
 extern int nv_rs_vgpu_ffi_unprovision_vf(u32 pf_gpu_id, u32 gfid, const u32 *reservation);
@@ -49,9 +52,23 @@ void nv_rs_vgpu_cb_inject_irq(void *ctx_ptr, u32 vector);
 void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c);
 
 /*
- * One VF slot. Once the VFIO variant hands over a VF whose PF retirement is
- * unconfirmed, the slot also owns the VF: its framebuffer reservation, its
- * suppressed resets and the retry. The variant module is then out of the loop.
+ * A slot's teardown steps, in order. Leaving a step consumes what it retired: the
+ * mediator on leaving ATTACHED, the PF framebuffer reservation on leaving
+ * PF_PENDING. A retry repeats only the current step, so nothing is detached or
+ * unprovisioned twice. In FENCE_PENDING only the VF's DMA fence (and its binding)
+ * is left, and the slot stays until its owner releases it.
+ */
+enum nv_rs_vgpu_step {
+	NV_RS_VGPU_ATTACHED,
+	NV_RS_VGPU_PF_PENDING,
+	NV_RS_VGPU_FENCE_PENDING,
+};
+
+/*
+ * One VF slot. Once the VFIO variant hands over a VF before its teardown is done,
+ * in any step, the slot also owns the VF: its framebuffer reservation, its
+ * suppressed resets, its binding and the retry. The variant module is then out of
+ * the loop.
  */
 struct nv_rs_vgpu_cb_ctx {
 	struct nv_rs_vgpu_host_callbacks ops;
@@ -59,7 +76,7 @@ struct nv_rs_vgpu_cb_ctx {
 	u32 pf_gpu_id;
 	u32 gfid;
 	u32 pf_reservation;
-	bool retiring;
+	enum nv_rs_vgpu_step step;
 	bool retirement_inflight;
 	int handle;
 	struct pci_dev *retained_vf;
@@ -201,7 +218,7 @@ static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 	nv_rs_vgpu_ctxs[ctx->handle] = NULL;
 	mutex_unlock(&nv_rs_vgpu_lock);
 	device_unlock(&vf->dev);
-#if IS_ENABLED(CONFIG_IOMMUFD)
+#ifdef NV_RS_VGPU_IOMMUFD
 	if (ctx->binding)
 		iommufd_device_unbind(ctx->binding);
 #endif
@@ -211,12 +228,43 @@ static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 	module_put(THIS_MODULE);
 }
 
+/* Leaves ATTACHED: the mediator is detached exactly once. */
+static int nv_rs_vgpu_detach_mediator_locked(struct nv_rs_vgpu_cb_ctx *ctx)
+{
+	int rc;
+
+	if (ctx->step != NV_RS_VGPU_ATTACHED)
+		return 0;
+	rc = nv_rs_vgpu_ffi_detach_vf(ctx->handle);
+	if (!rc)
+		ctx->step = NV_RS_VGPU_PF_PENDING;
+	return rc;
+}
+
+/* Leaves PF_PENDING once the PF confirms the reservation retired; it is never
+ * unprovisioned again. The caller is the slot's only owner: the variant with
+ * retirement_inflight set, or the retry worker after takeover. */
+static int nv_rs_vgpu_retire_pf(struct nv_rs_vgpu_cb_ctx *ctx)
+{
+	int rc;
+
+	if (ctx->step != NV_RS_VGPU_PF_PENDING)
+		return 0;
+	rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation);
+	if (rc)
+		return rc;
+	mutex_lock(&nv_rs_vgpu_lock);
+	ctx->step = NV_RS_VGPU_FENCE_PENDING;
+	mutex_unlock(&nv_rs_vgpu_lock);
+	return 0;
+}
+
 static void nv_rs_vgpu_retry_work(struct work_struct *work)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx =
 		container_of(to_delayed_work(work), struct nv_rs_vgpu_cb_ctx, retry);
 
-	if (nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation) ||
+	if (nv_rs_vgpu_retire_pf(ctx) ||
 	    (device_is_registered(&ctx->retained_vf->dev) && nv_rs_vgpu_fence_vf_dma(ctx->retained_vf))) {
 		ctx->retry_ms = min(2 * ctx->retry_ms, (unsigned int)NV_RS_VGPU_RETRY_MAX_MS);
 		queue_delayed_work(nv_rs_vgpu_retry_wq, &ctx->retry, msecs_to_jiffies(ctx->retry_ms));
@@ -226,11 +274,11 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 }
 
 /*
- * Takes over a VF whose variant driver is going away before its PF retirement is
- * confirmed, with its detached IOMMUFD binding if it has one: the binding keeps the
- * VF in the IOMMU blocking domain until the VF is released. A VF that is no longer
- * registered (removed, for example by disabling SR-IOV) cannot DMA, so PF
- * confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
+ * Takes over a VF whose variant driver is going away before its teardown is done, in
+ * any step, with its detached IOMMUFD binding if it has one: the binding keeps the
+ * VF in the IOMMU blocking domain until the VF is released. The retry continues from
+ * the slot's current step. A VF that is no longer registered (removed, for example
+ * by disabling SR-IOV) cannot DMA, so PF confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
  * driver_override names only the variant, and nv_rs_vgpu_vf_retained() refuses the
  * variant, so no driver binds the VF until the PF confirms retirement; this slot
  * retries that and then restores the saved reset methods.
@@ -249,12 +297,9 @@ int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_met
 		rc = ctx ? -EBUSY : -ENODEV;
 		goto unlock;
 	}
-	if (!ctx->retiring) {
-		rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
-		if (rc)
-			goto unlock;
-		ctx->retiring = true;
-	}
+	rc = nv_rs_vgpu_detach_mediator_locked(ctx);
+	if (rc)
+		goto unlock;
 	memset(&ctx->ops, 0, sizeof(ctx->ops));
 	ctx->opaque = NULL;
 	ctx->retained_vf = pci_dev_get(vf);
@@ -371,13 +416,15 @@ release_slot:
 
 retain_slot:
 	mutex_lock(&nv_rs_vgpu_lock);
-	ctx->retiring = true;
+	ctx->step = NV_RS_VGPU_PF_PENDING;
 	mutex_unlock(&nv_rs_vgpu_lock);
 	*pending_retirement = handle;
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
+/* Detaches the mediator and retires the PF reservation. On success the slot is in
+ * FENCE_PENDING and stays the caller's until nv_rs_vgpu_release_vf() or a handoff. */
 int nv_rs_vgpu_detach_vf(int vf_handle)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
@@ -387,38 +434,48 @@ int nv_rs_vgpu_detach_vf(int vf_handle)
 		return -ENODEV;
 	mutex_lock(&nv_rs_vgpu_lock);
 	ctx = nv_rs_vgpu_ctxs[vf_handle];
-	if (!ctx) {
-		rc = -ENODEV;
-		goto unlock;
+	if (!ctx || ctx->retirement_inflight || ctx->retained_vf) {
+		mutex_unlock(&nv_rs_vgpu_lock);
+		return ctx ? -EBUSY : -ENODEV;
 	}
-	if (ctx->retirement_inflight) {
-		rc = -EBUSY;
-		goto unlock;
-	}
-	if (!ctx->retiring) {
-		rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
-		if (rc)
-			goto unlock;
-		ctx->retiring = true;
+	rc = nv_rs_vgpu_detach_mediator_locked(ctx);
+	if (rc) {
+		mutex_unlock(&nv_rs_vgpu_lock);
+		return rc;
 	}
 	ctx->retirement_inflight = true;
 	mutex_unlock(&nv_rs_vgpu_lock);
 
-	rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation);
+	rc = nv_rs_vgpu_retire_pf(ctx);
 	mutex_lock(&nv_rs_vgpu_lock);
 	ctx->retirement_inflight = false;
-	if (rc)
-		goto unlock;
-	nv_rs_vgpu_ctxs[vf_handle] = NULL;
-	mutex_unlock(&nv_rs_vgpu_lock);
-	kfree(ctx);
-	return rc;
-
-unlock:
 	mutex_unlock(&nv_rs_vgpu_lock);
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
+
+/* Frees a slot whose VF the caller has fenced and unbound after PF retirement. */
+int nv_rs_vgpu_release_vf(int vf_handle)
+{
+	struct nv_rs_vgpu_cb_ctx *ctx;
+	int rc = 0;
+
+	if (vf_handle < 0 || vf_handle >= NV_RS_VGPU_MAX_SLOTS)
+		return -ENODEV;
+	mutex_lock(&nv_rs_vgpu_lock);
+	ctx = nv_rs_vgpu_ctxs[vf_handle];
+	if (!ctx)
+		rc = -ENODEV;
+	else if (ctx->step != NV_RS_VGPU_FENCE_PENDING || ctx->retirement_inflight || ctx->retained_vf)
+		rc = -EBUSY;
+	else
+		nv_rs_vgpu_ctxs[vf_handle] = NULL;
+	mutex_unlock(&nv_rs_vgpu_lock);
+	if (!rc)
+		kfree(ctx);
+	return rc;
+}
+EXPORT_SYMBOL(nv_rs_vgpu_release_vf);
 
 int nv_rs_vgpu_check_ioas_replacement(int vf_handle)
 {
@@ -486,8 +543,8 @@ int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out)
 }
 EXPORT_SYMBOL(nv_rs_vgpu_bar1_info);
 
-#if IS_ENABLED(CONFIG_IOMMUFD)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+#ifdef NV_RS_VGPU_IOMMUFD
+#ifdef NV_RS_HAVE_MODULE_IMPORT_NS_STR
 MODULE_IMPORT_NS("IOMMUFD");
 #else
 MODULE_IMPORT_NS(IOMMUFD);
