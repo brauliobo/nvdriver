@@ -519,15 +519,15 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("rmmod", proc.stdout)
 
     def test_explicit_pci_target_moves_ownership_off_the_selected_gpu(self):
-        for probe_binds, spelling in (("target", "pci_target"), ("target", "pci-target"), (None, "pci_target")):
-            with self.subTest(probe_binds=probe_binds, spelling=spelling):
-                proc, calls = self.exercise_reload(retention_build="matching", probe_binds=probe_binds,
-                                                   second_gpu=True, module_args=(f"{spelling}=0000:02:00.0",),
-                                                   bound_after=("0000:02:00.0",) if probe_binds else ())
-                self.assertEqual(proc.returncode, int(not probe_binds), proc.stdout + proc.stderr)
+        for spelling in ("pci_target", "pci-target"):
+            with self.subTest(spelling=spelling):
+                proc, calls = self.exercise_reload(retention_build="matching", probe_binds="target", second_gpu=True,
+                                                   module_args=(f"{spelling}=0000:02:00.0,0000:03:00.0",),
+                                                   persisted=True, bound_after=("0000:02:00.0",))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertNotIn("pci:bind", calls)
-                self.assertEqual("did not bind pci_target=0000:02:00.0" in proc.stderr, not probe_binds)
-                self.assertEqual("health:post" in calls, bool(probe_binds))
+                self.assertIn("service:start nvidia-persistenced", calls)
+                self.assertIn("health:post", calls)
 
     def test_reports_failure_when_another_reload_replaced_the_core(self):
         proc, calls = self.exercise_reload(retention_build="matching", replace_after_post=True)

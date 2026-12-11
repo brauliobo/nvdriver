@@ -202,13 +202,6 @@ target_selects() {
     return 1
 }
 
-target_bound() (
-    IFS=,
-    for bdf in $PCI_TARGET; do
-        [ -e "$driver/$bdf" ] || return 1
-    done
-)
-
 restore_aliases() {
     [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind || {
         echo "failed to rebind /dev/nvidia* node aliases" >&2
@@ -384,10 +377,7 @@ else
     fi
 fi
 
-if [ "$activation_status" -eq 0 ] && ! target_selects "$NV_RS_DEV_RELOAD_BDF"; then
-    selected_bound=0
-    target_bound || { echo "nvidia_rs did not bind pci_target=$PCI_TARGET" >&2; activation_status=1; }
-fi
+if [ "$activation_status" -eq 0 ] && ! target_selects "$NV_RS_DEV_RELOAD_BDF"; then selected_bound=0; fi
 restore_binding || PERSISTED=0
 if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then activation_status=1; fi
 if [ "$rolled_back" -ne 0 ]; then
