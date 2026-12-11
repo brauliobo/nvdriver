@@ -685,14 +685,14 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) -> bool {
     {
         return false;
     }
-    gpu.vf.slots[gfid].ready = true;
     let (client, subdevice) = (gpu.mem.info.client, gpu.mem.info.subdevice);
-    let _ = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
+    let published = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
         wr32(p, 0, gfid.get());
         wr32(p, 4, 1);
         Ok(())
     });
-    true
+    gpu.vf.slots[gfid].ready = matches!(published, Ok((0, _)));
+    gpu.vf.slots[gfid].ready
 }
 
 #[inline(never)]
