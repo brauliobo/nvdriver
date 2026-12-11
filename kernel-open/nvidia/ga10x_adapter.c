@@ -503,12 +503,30 @@ int nv_rs_ga10x_cfg_read32(struct nv_rs_pci *pci, u32 offset, u32 *value)
     return pcibios_err_to_errno(pci_read_config_dword(pdev, offset, value));
 }
 
-/* The PCIe Link Capabilities registers NVIDIA's CPU-RM (580.178.04 and 615.71.09) reads for
- * NV2080_CTRL_CMD_BUS_GET_INFO(_V2) (kbifControlGetPCIEInfo): the GPU's own (kbifGetGpuLinkCapabilities) and, for ROOT/DOWNSTREAM_LINK_CAPS without
- * a BR03/BR04, the root port's: objClFindRootPort walks the upstream bridges, skipping those without a PCIe
- * capability, until a root port. 0 for a register that cannot be read. Read-only config cycles. */
-void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root);
-void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root)
+static u32 nv_rs_read_pcie_link_ctrl_status(struct pci_dev *dev)
+{
+    u16 ctl = 0, sta = 0;
+
+    if (!dev)
+        return 0;
+    if (pcie_capability_read_word(dev, PCI_EXP_LNKCTL, &ctl) != 0)
+        return 0;
+    if (pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &sta) != 0)
+        return 0;
+    return ((u32)sta << 16) | (u32)ctl;
+}
+
+/* The PCIe Link Capabilities (`PCI_EXP_LNKCAP`) and Link Control/Status
+ * (`PCI_EXP_LNKCTL | (PCI_EXP_LNKSTA << 16)`) registers NVIDIA's CPU-RM (580.178.04
+ * and 620.73.04) reads for `NV2080_CTRL_CMD_BUS_GET_INFO(_V2)` (`kbifControlGetPCIEInfo`,
+ * `kernel_bif.c:1256-1312, 1583-1675`): the GPU's own and, for ROOT/DOWNSTREAM indices
+ * without a BR03/BR04, the root port's: `objClFindRootPort` walks the upstream bridges,
+ * skipping those without a PCIe capability, until a root port. 0 for a register that
+ * cannot be read. Read-only config cycles. */
+void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
+                           u32 *gpu_ctrl_status, u32 *root_ctrl_status);
+void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
+                           u32 *gpu_ctrl_status, u32 *root_ctrl_status)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
     struct pci_dev *up;
@@ -517,16 +535,24 @@ void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root)
         *gpu = 0;
     if (root)
         *root = 0;
+    if (gpu_ctrl_status)
+        *gpu_ctrl_status = 0;
+    if (root_ctrl_status)
+        *root_ctrl_status = 0;
     if (!pdev || nv_rs_pci_is_removed(pci))
         return;
     if (gpu && pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, gpu) != 0)
         *gpu = 0;
-    if (!root)
+    if (gpu_ctrl_status)
+        *gpu_ctrl_status = nv_rs_read_pcie_link_ctrl_status(pdev);
+    if (!root && !root_ctrl_status)
         return;
     for (up = pci_upstream_bridge(pdev); up; up = pci_upstream_bridge(up)) {
         if (pci_is_pcie(up) && pci_pcie_type(up) == PCI_EXP_TYPE_ROOT_PORT) {
-            if (pcie_capability_read_dword(up, PCI_EXP_LNKCAP, root) != 0)
+            if (root && pcie_capability_read_dword(up, PCI_EXP_LNKCAP, root) != 0)
                 *root = 0;
+            if (root_ctrl_status)
+                *root_ctrl_status = nv_rs_read_pcie_link_ctrl_status(up);
             return;
         }
     }

@@ -729,11 +729,11 @@ fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     unsafe { rmapi_node::ga10x_facts(gpu.gpu_id, gpu.mem.client_base, last, info.uuid, info.is_mobile) };
 }
 
-fn invalidate_pf(gpu: &Ga10xGpu) -> Result<(), i32> {
-    gpu.mem.fb_flush()?;
-    invalidate_tlb(&gpu.mem, 0)?;
-    if gpu.mem.info.bar1_pde != 0 {
-        invalidate_tlb(&gpu.mem, gpu.mem.info.bar1_pde)?;
+fn invalidate_pf(mem: &Ga10xMem) -> Result<(), i32> {
+    mem.fb_flush()?;
+    invalidate_tlb(mem, 0)?;
+    if mem.info.bar1_pde != 0 {
+        invalidate_tlb(mem, mem.info.bar1_pde)?;
     }
     Ok(())
 }
@@ -857,27 +857,8 @@ fn scrub_vf_framebuffer(base: u64, bytes: u64, mut zero: impl FnMut(u64, u64) ->
 
 #[inline(never)]
 fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) -> bool {
-    let mut io = bar0(gpu.pci);
-    let VfVmmuSlot { geometry, base, bytes, .. } = slot;
-    if gpu.vf.slots[gfid].complete_scrub_flush(|| gpu.mem.fb_flush()).is_err() {
-        return false;
-    }
-    gpu.vf.slots[gfid].vmmu_started = true;
-    if geometry.program(&mut io, &mut gpu.vf.vmmu_ownership, gfid, base, bytes).is_err()
-        || invalidate_pf(gpu).is_err()
-        || gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0)
-            .any(|r| program_runlist_gfid(&mut io, r, gfid).is_err())
-    {
-        return false;
-    }
-    let (client, subdevice) = (gpu.mem.info.client, gpu.mem.info.subdevice);
-    let published = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
-        wr32(p, 0, gfid.get());
-        wr32(p, 4, 1);
-        Ok(())
-    });
-    gpu.vf.slots[gfid].ready = matches!(published, Ok((0, _)));
-    gpu.vf.slots[gfid].ready
+    let mem = &gpu.mem;
+    gpu.vf.publish_vmmu(&mut bar0(gpu.pci), gfid, slot, || mem.fb_flush(), || invalidate_pf(mem))
 }
 
 #[inline(never)]
@@ -923,6 +904,30 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
 }
 
 impl VfSession {
+    /// A VF is ready once its VMMU segments, the PF TLB and every runlist's ChID range for it are in hardware.
+    fn publish_vmmu(
+        &mut self,
+        io: &mut impl RegisterIo,
+        gfid: Gfid,
+        slot: VfVmmuSlot,
+        flush: impl FnOnce() -> Result<(), i32>,
+        invalidate: impl FnOnce() -> Result<(), i32>,
+    ) -> bool {
+        let VfVmmuSlot { geometry, base, bytes, .. } = slot;
+        if self.slots[gfid].complete_scrub_flush(flush).is_err() {
+            return false;
+        }
+        self.slots[gfid].vmmu_started = true;
+        if geometry.program(io, &mut self.vmmu_ownership, gfid, base, bytes).is_err()
+            || invalidate().is_err()
+            || self.runlists.iter_mut().filter(|r| r.pri != 0).any(|r| program_runlist_gfid(io, r, gfid).is_err())
+        {
+            return false;
+        }
+        self.slots[gfid].ready = true;
+        true
+    }
+
     fn client_partition(gfid: Gfid) -> core::ops::Range<usize> {
         let first = (gfid.get() as usize - 1) * VF_CLIENTS_PER_GFID;
         first..first + VF_CLIENTS_PER_GFID
@@ -974,7 +979,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
     let mut io = bar0(gpu.pci);
     if slot.vmmu_started
         && (slot.geometry.clear(&mut io, &mut gpu.vf.vmmu_ownership, gfid, slot.base, slot.bytes).is_err()
-            || invalidate_pf(gpu).is_err())
+            || invalidate_pf(&gpu.mem).is_err())
     {
         return false;
     }
@@ -3171,37 +3176,54 @@ fn query_static_layout(
     NvStatus::OK
 }
 
-/// The GR static info and every direct GR static control, each required: a blob is never reported ready with a
-/// section left zeroed.
+/// What stock `kgraphicsLoadStaticInfo` (`_nv041042rm`) does when GSP-RM fails a GR static control.
+#[derive(Clone, Copy)]
+enum GrStatic {
+    /// The load fails: the context buffers info (its own loader), the FECS record size and the PDB properties.
+    Required,
+    /// The load goes on without the control's data, so the guest's section stays zero.
+    Optional,
+}
+
+/// The GR static info and the direct GR static controls, each failing the blob only where stock's GR load fails.
+/// A size the active firmware does not declare, or a reply this layout cannot convert, always fails the blob.
 fn populate_vf_direct_gr_static(
     gr: &mut [u8],
     gr_info: &mut [u8],
     firmware_size: impl Fn(u32) -> Option<usize>,
     mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
 ) -> Result<(), NvStatus> {
-    let required = |st: NvStatus| if st == NvStatus::OK { Ok(()) } else { Err(st) };
-    required(query(STATIC_KGR_GET_INFO, gr_info))?;
-    for (src, dst) in gr_info
-        .chunks_exact(gr_info.len() / GR_ENGINES)
-        .zip(gr[..GR_INFO_GUEST_BYTES].chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES))
-    {
-        copy(&mut dst[..src.len()], src);
-        zero(&mut dst[src.len()..]);
+    let info = &mut gr[..GR_INFO_GUEST_BYTES];
+    if query(STATIC_KGR_GET_INFO, gr_info) == NvStatus::OK {
+        let guest = info.chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES);
+        for (src, dst) in gr_info.chunks_exact(gr_info.len() / GR_ENGINES).zip(guest) {
+            copy(&mut dst[..src.len()], src);
+            zero(&mut dst[src.len()..]);
+        }
+    } else {
+        zero(info);
     }
     let direct = [
-        (0x14fe0, 0x00060, 0x2080_0a2e, StaticLayout::Same),
-        (0x15040, 0x00800, 0x2080_0a30, StaticLayout::PerEngine),
-        (0x15840, 0x00680, 0x2080_0a32, StaticLayout::Same),
-        (0x15ec0, 0x00048, 0x2080_0a34, StaticLayout::Same),
-        (0x15f08, 0x03fe0, 0x2080_0b03, StaticLayout::Same),
-        (0x1cb28, 0x00140, 0x2080_0a2c, StaticLayout::Same),
-        (0x1cc68, 0x00020, 0x2080_0a3d, StaticLayout::Same),
-        (0x1cc88, 0x00100, 0x2080_0a3f, StaticLayout::Same),
-        (0x1cd88, 0x00008, 0x2080_0a48, StaticLayout::Same),
-        (0x1cd90, 0x03fe0, 0x2080_0b05, StaticLayout::Same),
+        (0x14fe0, 0x00060, 0x2080_0a2e, StaticLayout::Same, GrStatic::Optional),
+        (0x15040, 0x00800, 0x2080_0a30, StaticLayout::PerEngine, GrStatic::Optional),
+        (0x15840, 0x00680, 0x2080_0a32, StaticLayout::Same, GrStatic::Required),
+        (0x15ec0, 0x00048, 0x2080_0a34, StaticLayout::Same, GrStatic::Optional),
+        (0x15f08, 0x03fe0, 0x2080_0b03, StaticLayout::Same, GrStatic::Optional),
+        (0x1cb28, 0x00140, 0x2080_0a2c, StaticLayout::Same, GrStatic::Optional),
+        (0x1cc68, 0x00020, 0x2080_0a3d, StaticLayout::Same, GrStatic::Required),
+        (0x1cc88, 0x00100, 0x2080_0a3f, StaticLayout::Same, GrStatic::Optional),
+        (0x1cd88, 0x00008, 0x2080_0a48, StaticLayout::Same, GrStatic::Required),
+        (0x1cd90, 0x03fe0, 0x2080_0b05, StaticLayout::Same, GrStatic::Optional),
     ];
-    for (off, size, cmd, layout) in direct {
-        required(query_static_layout(firmware_size(cmd), layout, &mut gr[off..off + size], |out| query(cmd, out)))?;
+    for (off, size, cmd, layout, rule) in direct {
+        let section = &mut gr[off..off + size];
+        let mut answered = None;
+        let st = query_static_layout(firmware_size(cmd), layout, section, |out| *answered.insert(query(cmd, out)));
+        match (st, answered, rule) {
+            (NvStatus::OK, ..) => {}
+            (_, Some(_), GrStatic::Optional) => zero(section),
+            _ => return Err(st),
+        }
     }
     Ok(())
 }
@@ -3769,24 +3791,39 @@ mod tests {
     }
 
     #[test]
-    fn gr_static_info_and_every_direct_control_must_succeed_before_the_blob_is_ready() {
+    fn gr_statics_fail_the_blob_only_where_stock_s_gr_load_fails() {
+        const OPTIONAL: [(u32, usize, usize); 7] = [
+            (0x2080_0a2e, 0x14fe0, 0x00060),
+            (0x2080_0a30, 0x15040, 0x00800),
+            (0x2080_0a34, 0x15ec0, 0x00048),
+            (0x2080_0b03, 0x15f08, 0x03fe0),
+            (0x2080_0a2c, 0x1cb28, 0x00140),
+            (0x2080_0a3f, 0x1cc88, 0x00100),
+            (0x2080_0b05, 0x1cd90, 0x03fe0),
+        ];
         let sizes = |cmd| firmware_param_size(nv_rs_core::rmapi::abi::Abi::Gmc, cmd);
         let mut gr = [0; 0x20d70];
         let mut info = [0; 0xe80];
-        assert_eq!(
-            populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, _| {
-                assert_eq!(cmd, STATIC_KGR_GET_INFO);
-                NvStatus::NOT_SUPPORTED
-            }),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
-        // One required direct control failing fails the blob, with that control's status.
-        assert_eq!(
-            populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, _| {
-                if cmd == 0x2080_0a3f { status::INVALID_STATE } else { NvStatus::OK }
-            }),
-            Err(status::INVALID_STATE)
-        );
+        let failing = |failed: u32, st: NvStatus| move |cmd: u32, out: &mut [u8]| {
+            out.fill(0x77);
+            if cmd == failed { st } else { NvStatus::OK }
+        };
+        // GSP-RM on a GA106 refuses the SM issue throttle control; stock's GR load goes on without its data, as it
+        // does for every other optional control and for any status, so the guest's section stays zero.
+        for (cmd, off, size) in OPTIONAL.into_iter().chain([(STATIC_KGR_GET_INFO, 0, GR_INFO_GUEST_BYTES)]) {
+            for st in [NvStatus::NOT_SUPPORTED, status::INVALID_STATE] {
+                gr.fill(0x55);
+                assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, failing(cmd, st)), Ok(()));
+                assert!(gr[off..off + size].iter().all(|&b| b == 0), "{cmd:#x}");
+                assert_eq!(gr[0x1cc68], 0x77);
+            }
+        }
+        // The context buffers info, the FECS record size and the PDB properties end stock's load.
+        for cmd in [0x2080_0a32, 0x2080_0a3d, 0x2080_0a48] {
+            for st in [NvStatus::NOT_SUPPORTED, status::INVALID_STATE] {
+                assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, failing(cmd, st)), Err(st));
+            }
+        }
         // Without the firmware's declared sizes no direct control can be asked.
         assert_eq!(
             populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |_, _| NvStatus::OK),
@@ -3908,6 +3945,37 @@ mod tests {
         assert!(slot.scrub_flush_pending && !slot.ready);
         assert_eq!(slot.complete_scrub_flush(|| Ok(())), Ok(()));
         assert!(!slot.scrub_flush_pending);
+    }
+
+    #[test]
+    fn a_vf_is_ready_once_its_vmmu_tlb_and_runlists_are_programmed() {
+        struct VmmuRegisters {
+            writes: usize,
+        }
+
+        impl RegisterIo for VmmuRegisters {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset < 0x2000 { 0 } else { (512 << 22) | 1 })
+            }
+
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        let geometry = ready_slot().geometry;
+        let slot = VfVmmuSlot { base: 4 * geometry.segment_bytes(), bytes: geometry.segment_bytes(), ..ready_slot() };
+        for invalidated in [Err(ETIMEDOUT), Ok(())] {
+            let mut vf: VfSession = unsafe { core::mem::zeroed() };
+            vf.slots[G1] = VfVmmuSlot { scrub_flush_pending: true, ready: false, ..slot };
+            vf.runlists[0].pri = 0x1000;
+            let mut io = VmmuRegisters { writes: 0 };
+            let published = vf.publish_vmmu(&mut io, G1, slot, || Ok(()), || invalidated);
+            assert_eq!((published, vf.slots[G1].ready), (invalidated.is_ok(), invalidated.is_ok()));
+            assert!(vf.slots[G1].vmmu_started && !vf.slots[G1].scrub_flush_pending && io.writes != 0);
+            assert_eq!(vf.runlists[0].configured_gfids != 0, invalidated.is_ok());
+        }
     }
 
     #[test]
@@ -4116,7 +4184,7 @@ mod tests {
     fn guest_retirement_completes_when_unconfirmed_root_free_already_executed() {
         let (gpu_id, gfid, client) = (7, G1, 9);
         let replies = [(0, &[][..]), (status::INVALID_CLIENT.0, &[][..])];
-        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &replies, |gsp| {
+        crate::ga10x_gsp::with_test_function_replies(func::FREE, &replies, |gsp| {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let vf = &mut ga10x::get(gpu_id).unwrap().vf;
                 vf.slots[gfid] = ready_slot();
@@ -4138,7 +4206,7 @@ mod tests {
 
     #[test]
     fn a_vf_reservation_already_cleared_can_finish_retirement() {
-        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
+        crate::ga10x_gsp::with_test_function_replies(func::FREE, &[], |gsp| {
             ga10x::with_test_control_gpu(7, gsp, || {
                 let retired = VfReservation(AtomicU32::new(VF_RESERVATION_RETIRED));
                 assert!(unprovision_vf_vmmu(7, G1, &retired));
@@ -4184,7 +4252,7 @@ mod tests {
     #[test]
     fn second_device_allocation_never_reaches_firmware() {
         let (gpu_id, gfid, client) = (7, G1, 9);
-        crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_ALLOC, &[], |gsp| {
+        crate::ga10x_gsp::with_test_function_replies(func::GSP_RM_ALLOC, &[], |gsp| {
             ga10x::with_test_control_gpu(gpu_id, gsp, || {
                 let vf = &mut ga10x::get(gpu_id).unwrap().vf;
                 vf.slots[gfid] = ready_slot();
@@ -4553,7 +4621,7 @@ mod tests {
             wr32(&mut request, 0x38, 1);
             request[0x3c] = 29;
             let replies = [(0, &[0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES][..])];
-            crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_CONTROL, &replies, |gsp| {
+            crate::ga10x_gsp::with_test_function_replies(func::GSP_RM_CONTROL, &replies, |gsp| {
                 ga10x::with_test_control_gpu(gpu_id, gsp, || {
                     let gpu = ga10x::get(gpu_id).unwrap();
                     gpu.mem.regs = Regs((&raw mut pramin).cast());

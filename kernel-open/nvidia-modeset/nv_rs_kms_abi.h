@@ -247,6 +247,10 @@ struct nv_rs_kms_ops {
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
+	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			     u32 connector_type, u32 sor_index,
+			     const struct nv_rs_kms_mode_timings *mode,
+			     u32 fb_format);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,

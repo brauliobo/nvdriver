@@ -28,6 +28,9 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation);
 void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
                             const void *handle, const u8 *version, u32 version_len);
 
+void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                         u32 source, const u8 *data, size_t size);
+
 void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
 /* Dedicated native GSP session-pool mutex, strictly below nv_rs_rmapi_lock

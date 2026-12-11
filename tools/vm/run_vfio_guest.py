@@ -122,6 +122,15 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 
 
+def host_kernel_image(kver: str, root: Path = Path("/")) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` is injectable for tests."""
+    images = (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+    image = next((image for image in images if image.exists()), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     """BDF of `bdf`'s upstream bridge/root port, resolved from the sysfs device-tree
     symlink (`/sys/bus/pci/devices/<bdf>` -> `.../devices/pci.../<parent>/<bdf>`), or None
@@ -714,7 +723,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+        sh(f"sudo -n cat {host_kernel_image(kver)} > {VMLINUZ}")
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
@@ -1144,6 +1153,21 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. The guest boots the host's kernel image, wherever the distribution installs it.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            host_kernel_image("6.1.0-1", root)
+            _check(False, "a missing kernel image must be reported")
+        except FileNotFoundError:
+            pass
+        (root / "boot").mkdir()
+        (root / "boot/vmlinuz-6.1.0-1").touch()
+        _check(host_kernel_image("6.1.0-1", root) == root / "boot/vmlinuz-6.1.0-1", "kernel image in /boot")
+        (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+        (root / "lib/modules/6.1.0-1/vmlinuz").touch()
+        _check(host_kernel_image("6.1.0-1", root) == root / "lib/modules/6.1.0-1/vmlinuz", "kernel image by module dir")
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(

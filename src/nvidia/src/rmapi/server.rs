@@ -285,7 +285,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 }
 
 /// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
-/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+/// the 580.178.04 export table (`captures/golden/controls.tsv`, `ctrl2080{gpu,fb,nvlink}.h`).
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
@@ -294,8 +294,11 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_0110 => Some(68),
         0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
+        0x2080_01a3 => Some(320),
         0x2080_121b => Some(10_264),
+        0x2080_1361 => Some(8_208),
         0x2080_3002 => Some(27_704),
+        0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
         0x2080_a612 => Some(54_352),
@@ -612,14 +615,17 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// gsp_route.rs does not forward them): v1 pointer control 0x00801401, `_nv057857rm` 0x20808165,
 /// 0x2080183c (BUS_GET_PCI_INFO_V2, newer than the 580.178.04 export table), 0x20800195
 /// GET_COMPUTE_POLICY_CONFIG, a CPU-RM control in 580.178.04 (no ROUTE_TO_PHYSICAL) that GSP-RM
-/// refuses with 0x57, and 0x00801402 HOST_GET_CAPS_V2 (flags 0x518, no ROUTE_TO_PHYSICAL), the
-/// CPU-RM's own `deviceCtrlCmdHostGetCapsV2_IMPL` -> `kbusGetDeviceCaps` in 580 and 615 alike: the
-/// host bridge and the chipset's IO coherence, which GSP-RM does not see (615 GSP-RM set
-/// EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); `providers::kernel_bus` answers it, as the v1 form.
+/// refuses with 0x57, 0x208001a3 GET_GPU_FABRIC_PROBE_INFO (flags 0x118, no ROUTE_TO_PHYSICAL in
+/// 580 or 615/620/621; `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` answers NV_OK with
+/// `state = UNSUPPORTED (0)` locally on direct-attached GPUs), and 0x00801402 HOST_GET_CAPS_V2
+/// (flags 0x518, no ROUTE_TO_PHYSICAL), the CPU-RM's own `deviceCtrlCmdHostGetCapsV2_IMPL` ->
+/// `kbusGetDeviceCaps` in 580 and 615 alike: the host bridge and the chipset's IO coherence,
+/// which GSP-RM does not see (615 GSP-RM set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9);
+/// `providers::kernel_bus` answers it, as the v1 form.
 pub fn gsp_host_side_control(cmd: u32) -> bool {
     matches!(
         cmd,
-        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195
+        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195 | 0x2080_01a3
     )
 }
 
