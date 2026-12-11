@@ -5316,20 +5316,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(_) => return status::INVALID_STATE,
                 };
                 if cur >= wait_val {
-                    if new_val != 0 && new_val > cur {
-                        if let Err(st) = self
-                            .classes
-                            .raise_semsurf_value(&rec, index, cur, new_val, os)
-                        {
-                            return if st == status::NOT_SUPPORTED
-                                || st == status::INSUFFICIENT_RESOURCES
-                                || st == status::BUSY_RETRY
-                                || st == status::NO_MEMORY
-                            {
-                                st
-                            } else {
-                                status::INVALID_STATE
-                            };
+                    if new_val != 0 {
+                        let st = self.classes.set_semsurf_value(&rec, index, new_val, os);
+                        if st != status::OK {
+                            return st;
                         }
                         if !caller.is_kernel() {
                             self.classes.service_ready_user_semsurf_waiters(

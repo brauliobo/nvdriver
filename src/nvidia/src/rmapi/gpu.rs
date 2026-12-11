@@ -6036,220 +6036,6 @@ impl<A: RmAlloc> Drop for SplitGuardScope<'_, A> {
     }
 }
 
-/// Atomically raises a 64-bit semaphore slot at `(gpu, pages, off)` to `desired` only while the
-/// live slot value is strictly below `desired`. Returns `Ok(true)` if this call raised the slot,
-/// or `Ok(false)` if a concurrent release had already raised the slot to `>= desired`.
-#[inline(never)]
-fn atomic_raise_u64(
-    os: &mut dyn OsMemory,
-    gpu: u32,
-    pages: memory::OsToken,
-    off: u64,
-    initial_hint: u64,
-    desired: u64,
-) -> Result<bool, NvStatus> {
-    let mut cur = initial_hint;
-    if cur >= desired {
-        return Ok(false);
-    }
-    match os.check_atomic_backing(gpu, pages, off, 8) {
-        Err(st) if st == status::NOT_SUPPORTED => {
-            return bounced_raise_u64(os, gpu, pages, off, desired)
-        }
-        result => result?,
-    }
-    for _ in 0..64 {
-        if cur >= desired {
-            return Ok(false);
-        }
-        match os.kernel_cmpxchg_u64(gpu, pages, off, cur, desired) {
-            Ok(prev) if prev == cur => return Ok(true),
-            Ok(prev) => cur = prev,
-            Err(st) if st == status::NOT_SUPPORTED => {
-                return bounced_raise_u64(os, gpu, pages, off, desired)
-            }
-            Err(st) => return Err(st),
-        }
-    }
-    Err(status::BUSY_RETRY)
-}
-
-/// Raises a 64-bit slot on a bounced (`needs_sync`) backing through the sync-aware
-/// `kernel_read`/`kernel_write` pair, writing only while the live value is below `desired`.
-fn bounced_raise_u64(
-    os: &mut dyn OsMemory,
-    gpu: u32,
-    pages: memory::OsToken,
-    off: u64,
-    desired: u64,
-) -> Result<bool, NvStatus> {
-    if os.kernel_read_u64_status(gpu, pages, off)? >= desired {
-        return Ok(false);
-    }
-    match os.kernel_write(gpu, pages, off, &desired.to_le_bytes()) {
-        status::OK => Ok(true),
-        st => Err(st),
-    }
-}
-
-/// Atomically raises a split 32-bit semaphore slot (`+0x00` lo32, `+0x18` 64-bit `maxSubmitted`)
-/// to `desired` only while the reconstructed live 64-bit value is strictly below `desired`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn atomic_raise_split_32<A: RmAlloc>(
-    os: &mut dyn OsMemory,
-    in_flight: &InFlightSplitGuard,
-    failures: &mut Slab<SplitSlotFailure, 0, A>,
-    sem_gpu: u32,
-    sem_pages: memory::OsToken,
-    max_gpu: u32,
-    max_pages: memory::OsToken,
-    slot_off: u64,
-    desired: u64,
-) -> Result<bool, NvStatus> {
-    let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
-    let desired_lo = desired as u32;
-    recover_pending_split_rollback(failures, in_flight, os, max_pages, slot_off)?;
-    let mut checked_atomic = false;
-    for _ in 0..64 {
-        let (cur_max, sem_lo) = match read_split_consistent(
-            in_flight,
-            |mp, off| find_split_failure(failures.as_slice(), mp, off),
-            os,
-            sem_gpu,
-            sem_pages,
-            max_gpu,
-            max_pages,
-            slot_off,
-        ) {
-            SplitReadResult::Consistent(m, lo) => (m, lo),
-            SplitReadResult::Retry | SplitReadResult::InFlightPrior(_) => {
-                return Err(status::BUSY_RETRY);
-            }
-            SplitReadResult::Poisoned => return Err(status::INVALID_STATE),
-            SplitReadResult::Error(st) => return Err(st),
-        };
-        let live = reconstruct_split_64(cur_max, sem_lo);
-        if live >= desired {
-            return Ok(false);
-        }
-        if !checked_atomic {
-            match os
-                .check_atomic_backing(sem_gpu, sem_pages, slot_off, 4)
-                .and_then(|()| os.check_atomic_backing(max_gpu, max_pages, max_off, 8))
-            {
-                Ok(()) => {}
-                Err(st) if st == status::NOT_SUPPORTED => {
-                    return match atomic_set_split_32(
-                        os, in_flight, failures, sem_gpu, sem_pages, max_gpu, max_pages, slot_off,
-                        desired,
-                    ) {
-                        status::OK => Ok(true),
-                        st => Err(st),
-                    };
-                }
-                Err(st) => return Err(st),
-            }
-            checked_atomic = true;
-        }
-        let orig_max = cur_max;
-        let mut bumped_max = false;
-        let needs_max_bump = desired > cur_max;
-        // Pre-reserve a per-backing recovery/poison tracking slot before performing any
-        // provisional `maxSubmitted` write so a failed rollback can infallibly record
-        // `PendingRollback` or `Poisoned`; reclaim recoverable `PendingRollback` entries on this
-        // backing if at capacity, and reject upfront without modifying either word if full.
-        let failure_slot = if needs_max_bump {
-            Some(try_reserve_split_failure(
-                failures, in_flight, os, max_gpu, max_pages, slot_off,
-            )?)
-        } else {
-            None
-        };
-        let mut guard =
-            in_flight.begin(sem_pages, max_pages, slot_off, live, failures, failure_slot);
-        if needs_max_bump {
-            let observed = os.kernel_cmpxchg_u64(max_gpu, max_pages, max_off, cur_max, desired)?;
-            if observed == cur_max {
-                bumped_max = true;
-            } else {
-                continue;
-            }
-        }
-        let rollback = SplitMaxRollback::atomic(orig_max, desired);
-        let mut expected_lo = sem_lo;
-        let mut retry_outer = false;
-        for _ in 0..64 {
-            match os.kernel_cmpxchg_u32(sem_gpu, sem_pages, slot_off, expected_lo, desired_lo) {
-                Ok(observed) if observed == expected_lo => return Ok(true),
-                Ok(observed) => {
-                    if !bumped_max {
-                        retry_outer = true;
-                        break;
-                    }
-                    let now_max =
-                        match GpuClasses::<0>::os_read_u64_mut(os, max_gpu, max_pages, max_off) {
-                            Ok(v) => v,
-                            Err(st) => {
-                                if rollback_split_max(
-                                    os, &mut guard, max_gpu, max_pages, slot_off, rollback,
-                                ) == Err(status::INVALID_STATE)
-                                    && is_transient_semsurf_status(st)
-                                {
-                                    return Err(status::INVALID_STATE);
-                                }
-                                return Err(st);
-                            }
-                        };
-                    if now_max > desired {
-                        bumped_max = false;
-                        retry_outer = true;
-                        break;
-                    }
-                    let observed_live = if desired.saturating_sub(live) < 0x1_0000_0000 {
-                        reconstruct_split_64(now_max, observed)
-                    } else {
-                        reconstruct_split_64(orig_max, observed)
-                    };
-                    if observed_live >= desired {
-                        if observed_live > desired
-                            && rollback_split_max(
-                                os, &mut guard, max_gpu, max_pages, slot_off, rollback,
-                            ) == Err(status::INVALID_STATE)
-                        {
-                            return Err(status::INVALID_STATE);
-                        }
-                        return Ok(false);
-                    }
-                    expected_lo = observed;
-                }
-                Err(err) => {
-                    if bumped_max
-                        && rollback_split_max(
-                            os, &mut guard, max_gpu, max_pages, slot_off, rollback,
-                        ) == Err(status::INVALID_STATE)
-                        && is_transient_semsurf_status(err)
-                    {
-                        return Err(status::INVALID_STATE);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        if retry_outer {
-            continue;
-        }
-        if bumped_max
-            && rollback_split_max(os, &mut guard, max_gpu, max_pages, slot_off, rollback)
-                == Err(status::INVALID_STATE)
-        {
-            return Err(status::INVALID_STATE);
-        }
-        return Err(status::BUSY_RETRY);
-    }
-    Err(status::BUSY_RETRY)
-}
-
 fn semsurf_set_error(st: NvStatus) -> NvStatus {
     if st == status::NOT_SUPPORTED || is_transient_semsurf_status(st) {
         st
@@ -8307,94 +8093,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self::unpin_semsurf_atomic_backing_in(&self.memory, rec, os);
     }
 
-    /// Atomically raises slot `index` of `rec` to `desired` only while the live slot value is
-    /// strictly below `desired`, so a concurrent GPU release raising the slot above `desired` is
-    /// never overwritten backwards.
-    #[inline(never)]
-    pub fn raise_semsurf_value(
-        &mut self,
-        rec: &SemSurfEntry,
-        index: u64,
-        expected_cur: u64,
-        desired: u64,
-        os: &mut dyn OsMemory,
-    ) -> Result<bool, NvStatus> {
-        Self::raise_semsurf_value_in(
-            &self.memory,
-            &self.in_flight_split,
-            &mut self.split_failures,
-            rec,
-            index,
-            expected_cur,
-            desired,
-            os,
-        )
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn raise_semsurf_value_in(
-        memory: &memory::Table<A>,
-        in_flight: &InFlightSplitGuard,
-        failures: &mut Slab<SplitSlotFailure, 0, A>,
-        rec: &SemSurfEntry,
-        index: u64,
-        expected_cur: u64,
-        desired: u64,
-        os: &mut dyn OsMemory,
-    ) -> Result<bool, NvStatus> {
-        let Some(off) = index.checked_mul(SEMSURF_STRIDE) else {
-            return Err(status::INVALID_INDEX);
-        };
-        let Some(sem_mem) = memory.find(0, rec.sem_pin) else {
-            return Err(status::OBJECT_NOT_FOUND);
-        };
-        let memory::Backing::System {
-            pages: sem_pages, ..
-        } = sem_mem.backing
-        else {
-            return Err(status::INVALID_STATE);
-        };
-        if off
-            .checked_add(SEMSURF_STRIDE)
-            .is_none_or(|end| end > sem_mem.size)
-        {
-            return Err(status::INVALID_INDEX);
-        }
-        let use_64bit = semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0);
-        if use_64bit {
-            return atomic_raise_u64(os, sem_mem.gpu, sem_pages, off, expected_cur, desired);
-        }
-        let (max_gpu, max_pages) = if rec.same_as_sem {
-            (sem_mem.gpu, sem_pages)
-        } else {
-            let Some(max_mem) = memory.find(0, rec.max_pin) else {
-                return Err(status::OBJECT_NOT_FOUND);
-            };
-            let memory::Backing::System { pages, .. } = max_mem.backing else {
-                return Err(status::INVALID_STATE);
-            };
-            if off
-                .checked_add(SEMSURF_STRIDE)
-                .is_none_or(|end| end > max_mem.size)
-            {
-                return Err(status::INVALID_INDEX);
-            }
-            (max_mem.gpu, pages)
-        };
-        atomic_raise_split_32(
-            os,
-            in_flight,
-            failures,
-            sem_mem.gpu,
-            sem_pages,
-            max_gpu,
-            max_pages,
-            off,
-            desired,
-        )
-    }
-
     /// Writes the requested host `SET_VALUE` payload.
     #[inline(never)]
     pub fn set_semsurf_value(
@@ -8660,27 +8358,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         current: Result<u64, NvStatus>,
         os: &mut dyn OsMemory,
     ) -> Result<bool, NvStatus> {
-        let current = current?;
-        if waiter.new_val <= current {
+        current?;
+        if waiter.new_val == 0 {
             return Ok(false);
         }
-        Self::raise_semsurf_value_in(
+        match Self::set_semsurf_value_in(
             memory,
             in_flight,
             failures,
             rec,
             waiter.index,
-            current,
             waiter.new_val,
             os,
-        )
-        .map(|_| true)
+        ) {
+            status::OK => Ok(true),
+            st => Err(st),
+        }
     }
 
     /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
     /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
-    /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
+    /// non-zero, as stock `_semsurfSetValue`, updates monitored-fence threshold, and appends its notification target
     /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
     /// same slot.
     pub fn poll_semsurf_waiters(
