@@ -32,6 +32,7 @@ const GA10X_RUNLIST_CFG: u32 = 0x300;
 const VF_INVALIDATE_GFID: u32 = 0x0010_0e68;
 const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
 const COPY_PDES_BYTES: usize = 184;
+const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 const GR_ENGINES: usize = 8;
 const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
 const GR_INFO_GUEST_BYTES: usize = 0xfc0;
@@ -117,17 +118,70 @@ impl VfVmmuSlot {
 }
 
 #[derive(Clone, Copy)]
+struct VfChildObject {
+    parent: u32,
+    handle: u32,
+    lifetime: RmObjectLifetime,
+}
+
+impl VfChildObject {
+    const EMPTY: Self = Self { parent: 0, handle: 0, lifetime: RmObjectLifetime::Live };
+
+    fn after_alloc(parent: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> Self {
+        match RmObjectLifetime::after_alloc(reply) {
+            Some(lifetime) => Self { parent, handle, lifetime },
+            None => Self::EMPTY,
+        }
+    }
+
+    fn tracked(self) -> bool {
+        self.handle != 0
+    }
+
+    fn matches(self, object: u32) -> bool {
+        self.tracked() && self.handle == object
+    }
+
+    fn clear_if_covered(&mut self, root: bool, object: u32) {
+        if root || self.handle == object || self.parent == object {
+            *self = Self::EMPTY;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct VfClient {
     handle: u32,
     device: u32,
     gfid: u32,
     root_lifetime: RmObjectLifetime,
     device_lifetime: RmObjectLifetime,
+    pending_device: VfChildObject,
+    temporary_vas: VfChildObject,
 }
 
 impl VfClient {
     fn is_active(self) -> bool {
         self.root_lifetime == RmObjectLifetime::Live && self.device_lifetime == RmObjectLifetime::Live
+            && !self.pending_device.tracked()
+    }
+
+    fn record_device_alloc(&mut self, parent: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> NvStatus {
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK {
+            self.device = handle;
+            self.device_lifetime = RmObjectLifetime::Live;
+        } else {
+            self.pending_device = VfChildObject::after_alloc(parent, handle, reply);
+        }
+        st
+    }
+
+    fn record_temporary_vas_alloc(&mut self, parent: u32, reply: Result<u32, (i32, bool)>) -> Result<u32, NvStatus> {
+        let handle = VF_TEMPORARY_VAS_HANDLE;
+        self.temporary_vas = VfChildObject::after_alloc(parent, handle, reply);
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK { Ok(handle) } else { Err(st) }
     }
 
     fn owns_channel(self, object: u32, ch: &VfChannel) -> bool {
@@ -143,11 +197,17 @@ impl VfClient {
             self.root_lifetime.observe_free(ambiguous)
         } else if device {
             self.device_lifetime.observe_free(ambiguous)
+        } else if self.pending_device.matches(object) {
+            self.pending_device.lifetime.observe_free(ambiguous)
+        } else if self.temporary_vas.matches(object) {
+            self.temporary_vas.lifetime.observe_free(ambiguous)
         } else {
             channel_retry
         };
         let st = rm_status(reply.map_err(|(err, _)| err));
-        if retry && (st == status::INVALID_OBJECT_HANDLE || (root && st == status::INVALID_CLIENT)) {
+        if st == NvStatus::OK || (retry && (st == status::INVALID_OBJECT_HANDLE || (root && st == status::INVALID_CLIENT))) {
+            self.pending_device.clear_if_covered(root, object);
+            self.temporary_vas.clear_if_covered(root, object);
             return NvStatus::OK;
         }
         st
@@ -299,6 +359,8 @@ impl VfSession {
                 gfid,
                 root_lifetime,
                 device_lifetime: RmObjectLifetime::Live,
+                pending_device: VfChildObject::EMPTY,
+                temporary_vas: VfChildObject::EMPTY,
             };
         }
         if status == NvStatus::OK { Ok(index) } else { Err(status) }
@@ -631,7 +693,7 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: u32, client: u32) -> Result<usize,
     if gpu.vf.client(gfid, client).is_some() {
         return gpu.vf.active_client(gfid, client);
     }
-    if client == 0 || client == gpu.mem.info.client || gpu.vf.owns_client_handle(client)
+    if client == 0 || client == VF_TEMPORARY_VAS_HANDLE || client == gpu.mem.info.client || gpu.vf.owns_client_handle(client)
         || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client)
     {
         return Err(status::INVALID_CLIENT);
@@ -757,6 +819,7 @@ pub(crate) fn forward_escape_gfid(
             Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
             Err(st) => st,
         },
+        0x29 if rd32(top, 8) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x29 => gpu.vf.client(gfid, client).map_or(status::INVALID_CLIENT, |i| {
             free_vf_object(gpu, i, rd32(top, 4), rd32(top, 8))
         }),
@@ -781,15 +844,17 @@ fn forward_vf_alloc(
     if let Err(st) = check_vf_object_allocation(gpu, client, parent, object) {
         return st;
     }
-    let st = match class {
-        0 | 0x41 => return NvStatus::OK,
+    match class {
+        0 | 0x41 => NvStatus::OK,
+        0x80 if object == 0 => status::INVALID_OBJECT_HANDLE,
+        0x80 if object == gpu.vf.clients[i].device => status::INSERT_DUPLICATE_NAME,
+        0x80 => {
+            let reply = gpu.rm_alloc_staged(client, parent, object, class, p);
+            gpu.vf.clients[i].record_device_alloc(parent, object, reply)
+        }
         0xa06c => rm_status(ga10x_objects::tsg_alloc(gpu, client, parent, object, p)),
         _ => rm_status(gpu.rm_alloc(client, parent, object, class, p)),
-    };
-    if st == NvStatus::OK && class == 0x80 {
-        gpu.vf.clients[i].device = object;
     }
-    st
 }
 
 fn forward_vf_client_escape(
@@ -807,6 +872,7 @@ fn forward_vf_client_escape(
     } = gpu.vf.clients[i];
     let object = rd32(top, 8);
     match escape {
+        0x2a if rd32(top, 4) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x2a => forward_vf_control(gpu, i, slot, rd32(top, 4), object, p),
         0x34 => {
             if let Err(st) = check_vf_object_allocation(gpu, client, rd32(top, 4), object) {
@@ -817,6 +883,9 @@ fn forward_vf_client_escape(
                 return st;
             }
             let src = rd32(top, 16);
+            if src == VF_TEMPORARY_VAS_HANDLE {
+                return status::INVALID_OBJECT_HANDLE;
+            }
             let st = rm_status(gpu.rm_dup_object(
                 client,
                 rd32(top, 4),
@@ -847,10 +916,10 @@ fn forward_vf_client_escape(
 }
 
 fn check_vf_object_allocation(gpu: &Ga10xGpu, client: u32, parent: u32, object: u32) -> Result<(), NvStatus> {
-    if gpu.objs.vf_tsg_free_pending(client, parent) {
+    if parent == VF_TEMPORARY_VAS_HANDLE || gpu.objs.vf_tsg_free_pending(client, parent) {
         return Err(status::INVALID_STATE);
     }
-    if gpu.objs.vf_tsg_free_pending(client, object)
+    if object == VF_TEMPORARY_VAS_HANDLE || gpu.objs.vf_tsg_free_pending(client, object)
         || gpu.vf.channels.iter().any(|ch| ch.client == client && ch.handle == object && ch.lifetime != RmObjectLifetime::Live)
     {
         return Err(status::INSERT_DUPLICATE_NAME);
@@ -1015,18 +1084,10 @@ fn forward_vf_copy_server_reserved_pdes(
         if device == 0 {
             return status::OBJECT_NOT_FOUND;
         }
-        let temporary = if device == 0x7f00_0001 {
-            0x7f00_0002
-        } else {
-            0x7f00_0001
-        };
-        let mut p = [0u8; 56];
-        wr32(&mut p, 0, 3);
-        let st = rm_status(gpu.rm_alloc(client, device, temporary, 0x90f1, &mut p));
-        if st != NvStatus::OK {
-            return st;
+        match alloc_vf_temporary_vas(gpu, i) {
+            Ok(handle) => handle,
+            Err(st) => return st,
         }
-        temporary
     } else {
         object
     };
@@ -1037,7 +1098,7 @@ fn forward_vf_copy_server_reserved_pdes(
         block,
     ));
     let free = if object == 0 {
-        rm_status(gpu.rm_free(client, device, target))
+        free_vf_object(gpu, i, device, target)
     } else {
         NvStatus::OK
     };
@@ -1055,6 +1116,22 @@ fn forward_vf_copy_server_reserved_pdes(
         trace(gpu, 88, CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, st.0);
         st
     }
+}
+
+#[inline(never)]
+fn alloc_vf_temporary_vas(gpu: &mut Ga10xGpu, index: usize) -> Result<u32, NvStatus> {
+    let owner = gpu.vf.clients[index];
+    let vas = owner.temporary_vas;
+    if vas.tracked() {
+        let st = free_vf_object(gpu, index, vas.parent, vas.handle);
+        if st != NvStatus::OK {
+            return Err(st);
+        }
+    }
+    let mut p = [0u8; 56];
+    wr32(&mut p, 0, 3);
+    let reply = gpu.rm_alloc_staged(owner.handle, owner.device, VF_TEMPORARY_VAS_HANDLE, 0x90f1, &mut p);
+    gpu.vf.clients[index].record_temporary_vas_alloc(owner.device, reply)
 }
 
 #[inline(never)]
@@ -2517,6 +2594,43 @@ mod tests {
         assert_eq!(vf.active_client(1, 9), Err(status::INVALID_STATE));
         assert_eq!(vf.client(2, 9), None);
         assert_eq!(vf.confirm_free(0, 9, Ok(status::INVALID_CLIENT.0)), NvStatus::OK);
+    }
+
+    #[test]
+    fn pending_device_allocation_keeps_the_active_device_until_reconciled() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        let owner = &mut vf.clients[0];
+        owner.handle = 1;
+        owner.device = 2;
+        assert_eq!(owner.record_device_alloc(1, 3, Err((ETIMEDOUT, false))), status::TIMEOUT);
+        assert!(owner.is_active());
+        assert_eq!(owner.record_device_alloc(1, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert!(!owner.is_active());
+        assert_eq!(owner.device, 2);
+        assert_eq!(owner.free_status(3, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert!(owner.is_active());
+        assert_eq!(owner.device, 2);
+    }
+
+    #[test]
+    fn temporary_vas_uncertainty_blocks_reuse_until_confirmed_free() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        let owner = &mut vf.clients[0];
+        owner.handle = 1;
+        owner.device = 2;
+        let handle = VF_TEMPORARY_VAS_HANDLE;
+        assert_eq!(owner.record_temporary_vas_alloc(2, Err((ETIMEDOUT, false))), Err(status::TIMEOUT));
+        assert!(!owner.temporary_vas.tracked());
+        assert_eq!(owner.record_temporary_vas_alloc(2, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
+        assert_eq!(owner.temporary_vas.parent, 2);
+        assert_eq!(owner.free_status(handle, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert!(!owner.temporary_vas.tracked());
+
+        assert_eq!(owner.record_temporary_vas_alloc(2, Ok(0)), Ok(handle));
+        assert_eq!(owner.free_status(handle, Ok(status::TIMEOUT.0), false), status::TIMEOUT);
+        assert!(owner.temporary_vas.tracked());
+        assert_eq!(owner.free_status(handle, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert!(!owner.temporary_vas.tracked());
     }
 
     #[test]
