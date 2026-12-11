@@ -694,6 +694,7 @@ static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 	if (nv_rs_vgpu_settle_vf(owner->vf_handle))
 		return false;
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
+	cancel_delayed_work(&owner->work);
 	return true;
 }
 
@@ -780,8 +781,11 @@ static void nv_rs_vfio_retire_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct nv_rs_vfio_retirement, work);
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
 
+	/* Only a retirement still pending is retried: one that a close or unbind already
+	 * finished leaves nothing to do, even after a reopen attached a new mediator. */
 	mutex_lock(&nv_vdev->lock);
-	if (nv_rs_vfio_retire_pf_locked(owner) || !nv_rs_vfio_finish_retirement_locked(owner))
+	if (owner->action != NV_RS_VFIO_RETIRE_NONE &&
+	    (nv_rs_vfio_retire_pf_locked(owner) || !nv_rs_vfio_finish_retirement_locked(owner)))
 		nv_rs_vfio_queue_retirement_locked(owner);
 	mutex_unlock(&nv_vdev->lock);
 }
