@@ -15,6 +15,7 @@ use crate::{
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::gsp_rpc::{MapMemoryDmaPayload, MAP_MEMORY_DMA_PAYLOAD_BYTES};
 use nv_rs_core::{
     gpu::{
         chip_arch::ArchFamily,
@@ -1332,7 +1333,7 @@ fn forward_vf_client_escape(
             }
             st
         }
-        0x57 => forward_vf_dma(gpu, func::MAP_MEMORY_DMA, top, 0x38),
+        0x57 => map_vf_memory_dma(gpu, top),
         0x58 => {
             let len = if gpu.gmc() { 0x30 } else { 0x28 };
             forward_vf_dma(gpu, func::UNMAP_MEMORY_DMA, top, len)
@@ -1364,18 +1365,44 @@ fn forward_vf_dma(gpu: &mut Ga10xGpu, function: u32, top: &mut [u8], len: usize)
     if function == func::UNMAP_MEMORY_DMA && len == 0x30 {
         wr32(p, 0x28, 0);
     }
-    match gpu.rpc_scratch(function, len) {
-        Ok((0, n)) if function == func::MAP_MEMORY_DMA => copy_vf_dma_reply(top, gpu.rpc_reply(n)),
-        rc => rm_status(rc.map(|(st, _)| st)),
+    rm_status(gpu.rpc_scratch(function, len).map(|(st, _)| st))
+}
+
+/// NV_ESC_RM_MAP_MEMORY_DMA arrives as the guest's NVOS46 block (`flags2` +0x24, `kindOverride`
+/// +0x28, `dmaOffset` +0x30, `status` +0x38). Stock CPU-RM sends GSP-RM a different block
+/// (`_nv054844rm`, function 0xe, 0x38 bytes: `flags` at +0x20 and `dmaOffset` at +0x28, with no
+/// `kindOverride`), and copies the reply's `dmaOffset` back. The VF request takes the same shape.
+fn vf_map_dma_payload(top: &[u8]) -> MapMemoryDmaPayload {
+    MapMemoryDmaPayload {
+        client: rd32(top, 0x00),
+        device: rd32(top, 0x04),
+        dma: rd32(top, 0x08),
+        memory: rd32(top, 0x0c),
+        offset: rd64(top, 0x10),
+        length: rd64(top, 0x18),
+        flags: rd32(top, 0x20),
+        dma_offset: rd64(top, 0x30),
     }
 }
 
-fn copy_vf_dma_reply(top: &mut [u8], reply: &[u8]) -> NvStatus {
-    if reply.len() < 0x30 {
+fn map_vf_memory_dma(gpu: &mut Ga10xGpu, top: &mut [u8]) -> NvStatus {
+    let p = match gpu.scratch(MAP_MEMORY_DMA_PAYLOAD_BYTES) {
+        Ok(p) => p,
+        Err(e) => return rm_status(Err(e)),
+    };
+    if vf_map_dma_payload(top).encode(p).is_err() {
         return status::INVALID_STATE;
     }
-    wr64(top, 0x28, rd64(reply, 0x28));
-    NvStatus::OK
+    match gpu.rpc_scratch(func::MAP_MEMORY_DMA, MAP_MEMORY_DMA_PAYLOAD_BYTES) {
+        Ok((0, n)) => match MapMemoryDmaPayload::decode(gpu.rpc_reply(n)) {
+            Ok(reply) => {
+                wr64(top, 0x30, reply.dma_offset);
+                NvStatus::OK
+            }
+            Err(_) => status::INVALID_STATE,
+        },
+        rc => rm_status(rc.map(|(st, _)| st)),
+    }
 }
 
 fn forward_vf_control(
@@ -3533,21 +3560,6 @@ mod tests {
     }
 
     #[test]
-    fn map_dma_requires_a_complete_address() {
-        let mut top = [0; 0x40];
-        let mut reply = [0; 0x30];
-        wr64(&mut top, 0x28, 0x2000);
-        wr64(&mut reply, 0x28, 0x3000);
-        assert_eq!(
-            copy_vf_dma_reply(&mut top, &reply[..0x2f]),
-            status::INVALID_STATE
-        );
-        assert_eq!(rd64(&top, 0x28), 0x2000);
-        assert_eq!(copy_vf_dma_reply(&mut top, &reply), NvStatus::OK);
-        assert_eq!(rd64(&top, 0x28), 0x3000);
-    }
-
-    #[test]
     fn context_and_pde_controls_require_framebuffer_backing() {
         let slot = ready_slot();
         let mut init = [0; 0x38];
@@ -3926,5 +3938,28 @@ mod tests {
                 ga10x::get(GPU).unwrap().vf.clients = unsafe { core::mem::zeroed() };
             });
         });
+    }
+
+    #[test]
+    fn vf_map_memory_dma_takes_the_stock_gsp_payload_shape() {
+        let mut top = [0u8; 0x40];
+        for (off, value) in [(0x00, 0xc1d0_0001u32), (0x04, 0xcaf0_0001), (0x08, 0xd0a0_0001), (0x0c, 0x0e0e_0001), (0x20, 0x55)] {
+            wr32(&mut top, off, value);
+        }
+        wr64(&mut top, 0x10, 0x1000);
+        wr64(&mut top, 0x18, 0x2_0000);
+        wr32(&mut top, 0x24, 0xf1a9_0002);
+        wr32(&mut top, 0x28, 0x0000_0006);
+        wr64(&mut top, 0x30, 0x7f_0000_0000);
+        let mut wire = [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        assert_eq!(vf_map_dma_payload(&top).encode(&mut wire), Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES));
+        // `_nv054844rm`: RPC +0x20.. is payload +0x00..: handles, offset, length, flags, dmaOffset.
+        assert_eq!(
+            (rd32(&wire, 0x00), rd32(&wire, 0x04), rd32(&wire, 0x08), rd32(&wire, 0x0c)),
+            (0xc1d0_0001, 0xcaf0_0001, 0xd0a0_0001, 0x0e0e_0001)
+        );
+        assert_eq!((rd64(&wire, 0x10), rd64(&wire, 0x18), rd32(&wire, 0x20)), (0x1000, 0x2_0000, 0x55));
+        assert_eq!((rd32(&wire, 0x24), rd64(&wire, 0x28), rd32(&wire, 0x30)), (0, 0x7f_0000_0000, 0));
+        assert!(MapMemoryDmaPayload::decode(&wire[..MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]).is_err());
     }
 }
