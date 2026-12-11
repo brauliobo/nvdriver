@@ -2848,6 +2848,35 @@ static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
 		nv_kms.disable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
 }
 
+static void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *mode,
+					  struct nv_rs_kms_mode_timings *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!mode)
+		return;
+	out->pixel_clock_khz = mode->clock > 0 ? (u32)mode->clock : 0U;
+	out->hdisplay = mode->hdisplay;
+	out->hsync_start = mode->hsync_start;
+	out->hsync_end = mode->hsync_end;
+	out->htotal = mode->htotal;
+	out->vdisplay = mode->vdisplay;
+	out->vsync_start = mode->vsync_start;
+	out->vsync_end = mode->vsync_end;
+	out->vtotal = mode->vtotal;
+	out->flags = mode->flags;
+}
+
+static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv_dev,
+					     int clock_khz)
+{
+	/* Pre-C97D single-head NVDISP only programs a 31-bit pixel clock (<= 2,147,483,647 Hz). */
+	return nv_dev && nv_dev->caps.display_present &&
+	       nv_dev->caps.core_channel_class != 0U &&
+	       nv_dev->caps.core_channel_class < 0xc97dU &&
+	       clock_khz > 0 &&
+	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
+}
+
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
 {
@@ -2862,8 +2891,62 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 	if (crtc_state->active &&
 	    (crtc_state->adjusted_mode.hdisplay == 0 ||
 	     crtc_state->adjusted_mode.vdisplay == 0 ||
-	     crtc_state->adjusted_mode.clock == 0))
+	     crtc_state->adjusted_mode.clock <= 0))
 		return -EINVAL;
+	if (crtc_state->active) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+
+		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
+						       crtc_state->adjusted_mode.clock))
+			return -EINVAL;
+		if (nv_dev->kms_dev && nv_kms.validate_mode) {
+			u32 fb_format = 0U, old_fb_format = 0U;
+			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
+
+			if (crtc->primary) {
+				struct drm_plane_state *ps =
+					drm_atomic_get_new_plane_state(state, crtc->primary);
+				struct drm_plane_state *old_ps =
+					drm_atomic_get_old_plane_state(state, crtc->primary);
+
+				if (!ps)
+					ps = crtc->primary->state;
+				if (!old_ps)
+					old_ps = crtc->primary->state;
+				if (ps && ps->fb && ps->fb->format)
+					fb_format = ps->fb->format->format;
+				if (old_ps && old_ps->fb && old_ps->fb->format)
+					old_fb_format = old_ps->fb->format->format;
+				if (fb_format != old_fb_format)
+					need_validate = true;
+			}
+			if (need_validate) {
+				struct nv_rs_kms_mode_timings tm;
+				u32 dpy_id = 0U, conn_type = 0U, sor_index = 0U, ci;
+
+				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+					struct nv_rs_drm_connector *nv_conn =
+						&nv_dev->connectors[ci];
+					struct drm_connector_state *cs =
+						drm_atomic_get_new_connector_state(
+							state, &nv_conn->base);
+
+					if (!cs)
+						cs = nv_conn->base.state;
+					if (cs && cs->crtc == crtc) {
+						dpy_id = nv_conn->info.dpy_id;
+						conn_type = nv_conn->info.type;
+						sor_index = nv_conn->info.sor_index;
+						break;
+					}
+				}
+				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
+				if (nv_kms.validate_mode(nv_dev->kms_dev, dpy_id, conn_type,
+							 sor_index, &tm, fb_format) != 0)
+					return -EINVAL;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -3118,8 +3201,44 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 				       : connector_status_disconnected;
 }
 
+#ifdef NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
+typedef const struct drm_display_mode nv_rs_drm_mode_valid_t;
+#elif !defined(NV_RS_KBUILD_PROBED)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+typedef const struct drm_display_mode nv_rs_drm_mode_valid_t;
+#else
+typedef struct drm_display_mode nv_rs_drm_mode_valid_t;
+#endif
+#else
+typedef struct drm_display_mode nv_rs_drm_mode_valid_t;
+#endif
+
+static enum drm_mode_status nv_rs_conn_mode_valid(
+	struct drm_connector *connector,
+	nv_rs_drm_mode_valid_t *mode)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
+	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+
+	if (!mode || mode->clock <= 0)
+		return MODE_CLOCK_LOW;
+	if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev, mode->clock))
+		return MODE_CLOCK_HIGH;
+	if (nv_dev->kms_dev && nv_kms.validate_mode) {
+		struct nv_rs_kms_mode_timings tm;
+
+		nv_rs_drm_mode_to_kms_timings(mode, &tm);
+		if (nv_kms.validate_mode(nv_dev->kms_dev, nv_conn->info.dpy_id,
+					 nv_conn->info.type, nv_conn->info.sor_index,
+					 &tm, 0U) != 0)
+			return MODE_CLOCK_HIGH;
+	}
+	return MODE_OK;
+}
+
 static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
-	.get_modes = nv_rs_conn_get_modes,
+	.get_modes  = nv_rs_conn_get_modes,
+	.mode_valid = nv_rs_conn_mode_valid,
 };
 
 static const struct drm_connector_funcs nv_rs_conn_funcs = {
