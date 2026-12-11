@@ -473,21 +473,34 @@ unsafe fn slot_mut(vf_handle: i32) -> Option<&'static mut VgpuSlot> {
     }
 }
 
+/// # Safety
+/// The bridge owns the reservation from this call through confirmed unprovision.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_vgpu_ffi_provision_vf(pf_gpu_id: u32, gfid: u32, vram_bytes: u64) -> i32 {
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_provision_vf(
+    pf_gpu_id: u32,
+    gfid: u32,
+    vram_bytes: u64,
+    reservation: *const crate::gsp_bringup::VfReservation,
+) -> i32 {
     use crate::gsp_bringup::VfProvision;
 
     let bytes = VgpuStaticProfile::ga106_vgpu(vram_bytes, None).vram_bytes;
-    match crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, bytes) {
+    match crate::gsp_bringup::provision_vf_vmmu(pf_gpu_id, gfid, bytes, unsafe { &*reservation }) {
         VfProvision::Ready => 0,
         VfProvision::Rejected => ENODEV,
         VfProvision::Retiring => EBUSY,
     }
 }
 
+/// # Safety
+/// The reservation is the one passed to provision for this VF.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id: u32, gfid: u32) -> i32 {
-    if crate::gsp_bringup::unprovision_vf_vmmu(pf_gpu_id, gfid) { 0 } else { EBUSY }
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_unprovision_vf(
+    pf_gpu_id: u32,
+    gfid: u32,
+    reservation: *const crate::gsp_bringup::VfReservation,
+) -> i32 {
+    if crate::gsp_bringup::unprovision_vf_vmmu(pf_gpu_id, gfid, unsafe { &*reservation }) { 0 } else { EBUSY }
 }
 
 /// Allocates and attaches the mediator for a provisioned VF. Returns zero or `-errno`.

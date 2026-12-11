@@ -13,8 +13,8 @@
 #include <linux/printk.h>
 #include "vgpu_bridge.h"
 
-extern int nv_rs_vgpu_ffi_provision_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes);
-extern int nv_rs_vgpu_ffi_unprovision_vf(u32 pf_gpu_id, u32 gfid);
+extern int nv_rs_vgpu_ffi_provision_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes, const u32 *reservation);
+extern int nv_rs_vgpu_ffi_unprovision_vf(u32 pf_gpu_id, u32 gfid, const u32 *reservation);
 extern int nv_rs_vgpu_ffi_attach_vf(int vf_handle, u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 				    u64 bar1_size_bytes, u32 boot42_override,
 				    void *cb_ctx);
@@ -44,6 +44,7 @@ struct nv_rs_vgpu_cb_ctx {
 	void *opaque;
 	u32 pf_gpu_id;
 	u32 gfid;
+	u32 pf_reservation;
 	bool retiring;
 	bool retirement_inflight;
 };
@@ -175,7 +176,7 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 	nv_rs_vgpu_ctxs[handle] = ctx;
 	mutex_unlock(&nv_rs_vgpu_lock);
 
-	rc = nv_rs_vgpu_ffi_provision_vf(pf_gpu_id, gfid, vram_bytes);
+	rc = nv_rs_vgpu_ffi_provision_vf(pf_gpu_id, gfid, vram_bytes, &ctx->pf_reservation);
 	if (rc == -EBUSY)
 		goto retain_slot;
 	if (rc)
@@ -188,7 +189,7 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 	if (!rc)
 		return handle;
 
-	if (nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id, gfid))
+	if (nv_rs_vgpu_ffi_unprovision_vf(pf_gpu_id, gfid, &ctx->pf_reservation))
 		goto retain_slot;
 release_slot:
 	mutex_lock(&nv_rs_vgpu_lock);
@@ -232,7 +233,7 @@ int nv_rs_vgpu_detach_vf(int vf_handle)
 	ctx->retirement_inflight = true;
 	mutex_unlock(&nv_rs_vgpu_lock);
 
-	rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid);
+	rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation);
 	mutex_lock(&nv_rs_vgpu_lock);
 	ctx->retirement_inflight = false;
 	if (rc)
