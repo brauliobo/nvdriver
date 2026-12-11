@@ -8,7 +8,8 @@ use crate::gsp_bringup::VfEscapeOutcome;
 use nv_rs_core::gpu::sriov_vgpu::Gfid;
 use core::{ffi::c_void, mem, ptr};
 use nv_rs_abi::NvStatus;
-use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u64 as rd_u64};
+use nv_rs_core::gpu::gsp_rpc::{MapMemoryDmaPayload, VfMapMemoryDma};
+use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64};
 use nv_rs_core::vgpu_mediator::{
     rpc_result, VgpuHostBackend, VgpuSession, VgpuStaticProfile, VGPU_GR_STATIC_INFO_BYTES,
     VGPU_STATIC_DATA_BYTES,
@@ -392,21 +393,15 @@ impl VgpuHostBackend for KernelVgpuBackend {
         kind_override: u32,
         dma_offset: &mut u64,
     ) -> u32 {
-        let mut top = [0u8; 0x40];
-        wr_u32(&mut top, 0x00, client);
-        wr_u32(&mut top, 0x04, device);
-        wr_u32(&mut top, 0x08, dma);
-        wr_u32(&mut top, 0x0c, memory);
-        wr_u64(&mut top, 0x10, offset);
-        wr_u64(&mut top, 0x18, length);
-        wr_u32(&mut top, 0x20, flags);
-        wr_u32(&mut top, 0x24, kind_override);
-        wr_u64(&mut top, 0x28, *dma_offset);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x57, &mut top, &mut []) {
-            *dma_offset = rd_u64(&top, 0x28);
-            return st.0;
+        let map = MapMemoryDmaPayload { client, device, dma, memory, offset, length, flags, dma_offset: *dma_offset };
+        let (pf_gpu_id, gfid) = (self.pf_gpu_id, self.gfid);
+        match (VfMapMemoryDma { map, kind_override }).exchange(dma_offset, |top| {
+            forward_pf_escape(pf_gpu_id, gfid, 0x57, top, &mut [])
+        }) {
+            Ok(Some(st)) => st.0,
+            Ok(None) => rpc_result::NOT_SUPPORTED,
+            Err(_) => rpc_result::RPC_INVALID_MESSAGE_FORMAT,
         }
-        rpc_result::NOT_SUPPORTED
     }
 
     fn rm_unmap_memory_dma(
@@ -838,3 +833,4 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar1_info(
     }
     0
 }
+
