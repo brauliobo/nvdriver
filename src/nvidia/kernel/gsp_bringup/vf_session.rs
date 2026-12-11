@@ -574,11 +574,19 @@ impl VfSession {
             .or_else(|| spaces.iter().position(|s| s.client == 0))
     }
 
-    fn duplicate_tracked_space(&mut self, client: u32, handle: u32, src_client: u32, src: u32) {
+    /// Where a DUP of the tracked VA space `src` records its duplicate: `None` when `src` is not
+    /// tracked, NO_MEMORY when the table has no room, so the DUP is refused before it runs.
+    fn dup_tracking(&self, client: u32, handle: u32, src_client: u32, src: u32)
+        -> Result<Option<(usize, usize)>, NvStatus>
+    {
         let Some(source) = self.va_spaces.iter().position(|s| s.client == src_client && s.handle == src) else {
-            return;
+            return Ok(None);
         };
-        let Some(dest) = Self::tracking_index(&self.va_spaces, client, handle) else { return };
+        let dest = Self::tracking_index(&self.va_spaces, client, handle).ok_or(status::NO_MEMORY)?;
+        Ok(Some((source, dest)))
+    }
+
+    fn duplicate_tracked_space(&mut self, client: u32, handle: u32, (source, dest): (usize, usize)) {
         self.va_spaces[dest].client = client;
         self.va_spaces[dest].handle = handle;
         self.va_spaces[dest].pde3 = self.va_spaces[source].pde3;
@@ -1423,6 +1431,10 @@ fn forward_vf_client_escape(
             if src == VF_TEMPORARY_VAS_HANDLE {
                 return status::INVALID_OBJECT_HANDLE;
             }
+            let tracking = match gpu.vf.dup_tracking(client, object, src_client, src) {
+                Ok(tracking) => tracking,
+                Err(st) => return st,
+            };
             let st = rm_status(gpu.rm_dup_object(
                 client,
                 rd32(top, 4),
@@ -1431,8 +1443,8 @@ fn forward_vf_client_escape(
                 src,
                 rd32(top, 20),
             ));
-            if st == NvStatus::OK {
-                gpu.vf.duplicate_tracked_space(client, object, src_client, src);
+            if st == NvStatus::OK && let Some(tracking) = tracking {
+                gpu.vf.duplicate_tracked_space(client, object, tracking);
             }
             st
         }
@@ -4460,5 +4472,17 @@ mod tests {
                 gpu.vf.slots[G1].control_publication = None;
             });
         });
+    }
+
+    #[test]
+    fn a_dup_of_a_tracked_space_needs_room_to_track_the_duplicate() {
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        for (i, space) in vf.va_spaces.iter_mut().enumerate() {
+            *space = GspVaSpace { client: 1, handle: 0x100 + i as u32, ..*space };
+        }
+        assert_eq!(vf.dup_tracking(1, 0x900, 1, 0x100), Err(status::NO_MEMORY));
+        assert_eq!(vf.dup_tracking(1, 0x900, 1, 0x7777), Ok(None));
+        vf.va_spaces[5].client = 0;
+        assert_eq!(vf.dup_tracking(1, 0x900, 1, 0x100), Ok(Some((0, 5))));
     }
 }
