@@ -693,7 +693,7 @@ pub(crate) struct Ga10xGsp {
     stale_next: usize,
     /// Requests a caller keeps waiting on after the transport gave up on their reply: (function, sequence,
     /// answered). Unlike the stale ring, an entry remembers that its reply came until the caller lets it go.
-    watched: [(u32, u32, bool); LATE_REPLY_WATCHES],
+    watched: [(u32, u32); LATE_REPLY_WATCHES],
     watched_next: usize,
     /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
     /// has been processed.
@@ -2176,26 +2176,21 @@ impl Ga10xGsp {
         }
         let slot = self.watched.iter().position(|w| w.0 == 0).unwrap_or(self.watched_next % self.watched.len());
         self.watched_next = slot + 1;
-        self.watched[slot] = (function, seq, false);
-        Some(StaleMark { function, seq, index })
+        self.watched[slot] = (function, seq);
+        Some(StaleMark { function, seq })
     }
 
-    /// Whether `mark`'s reply has yet to come. A watched request knows. Otherwise its stale record still held means
-    /// it has not come; a record gone (taken, or overwritten by later ones) is settled once GSP-RM has answered it or
-    /// any later request.
+    /// Whether `mark`'s reply has yet to come. GSP-RM answers its command queue in order, so a request is settled once
+    /// GSP-RM has answered it or any later request, whether its reply was dropped or its watch and stale record are
+    /// still held or not.
     pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
-        if let Some(watch) = self.watched.iter().find(|w| w.0 == mark.function && w.1 == mark.seq) {
-            return !watch.2 && !self.answered_since(mark.seq);
-        }
-        let held = self.stale_next.wrapping_sub(mark.index) <= self.stale.len()
-            && self.stale[mark.index % self.stale.len()] == (mark.function, mark.seq);
-        held || !self.answered_since(mark.seq)
+        !self.answered_since(mark.seq)
     }
 
     /// The caller no longer waits on `mark`.
     pub(crate) fn release_late_reply(&mut self, mark: StaleMark) {
         if let Some(watch) = self.watched.iter_mut().find(|w| w.0 == mark.function && w.1 == mark.seq) {
-            *watch = (0, 0, false);
+            *watch = (0, 0);
         }
     }
 
@@ -2206,11 +2201,7 @@ impl Ga10xGsp {
         if let Some(slot) = stale {
             self.stale[slot] = (0, 0);
         }
-        let watch = self.watched.iter_mut().find(|w| w.0 == function && w.0 != 0 && w.1 == seq);
-        let watched = watch.is_some();
-        if let Some(watch) = watch {
-            watch.2 = true;
-        }
+        let watched = self.watched.iter().any(|w| w.0 == function && w.0 != 0 && w.1 == seq);
         let known = stale.is_some() || watched;
         if known {
             self.note_answered(seq);
@@ -2324,12 +2315,11 @@ impl Ga10xGsp {
 /// Requests whose late reply callers can wait on at once; beyond that the oldest falls back to the stale ring.
 const LATE_REPLY_WATCHES: usize = 4;
 
-/// A request whose reply the transport gave up on: its record, and where the record went.
+/// A request whose reply the transport gave up on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StaleMark {
     function: u32,
     seq: u32,
-    index: usize,
 }
 
 impl fw::LargeRpcIo for Ga10xGsp {
@@ -5708,6 +5698,22 @@ fn a_watched_late_reply_stays_answered_after_the_stale_ring_wraps() {
     assert!(gsp.awaits_late_reply(unseen));
     gsp.note_answered(45);
     assert!(!gsp.awaits_late_reply(unseen));
+
+    // A dropped reply whose stale record is still held is settled by a later answer, and stays settled after later
+    // timed-out requests evict its watch.
+    gsp.rpc_seq = 61;
+    gsp.mark_stale(function, 60);
+    let dropped = gsp.watch_last_request().unwrap();
+    gsp.note_answered(62);
+    assert!(!gsp.awaits_late_reply(dropped));
+    for seq in 63..63 + LATE_REPLY_WATCHES as u32 {
+        gsp.rpc_seq = seq + 1;
+        gsp.mark_stale(function, seq);
+        gsp.watch_last_request().unwrap();
+    }
+    assert!(gsp.stale.contains(&(function, 60)) && !gsp.watched.contains(&(function, 60)));
+    assert!(!gsp.awaits_late_reply(dropped));
+    gsp.watched = [(0, 0); LATE_REPLY_WATCHES];
 
     // A watched reply that arrives after its stale record was overwritten is still recognized.
     gsp.rpc_seq = 71;
