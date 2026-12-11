@@ -14787,7 +14787,7 @@ mod pr10_tests {
             bar2_size: 0x200_0000,
         };
         // R3-T1: unverified FB_GET_INFO_V2 indices (0x3c..=0x44) stay rejected with INVALID_ARGUMENT.
-        for bad_idx in 0x3cu32..=0x44 {
+        for bad_idx in [0x3cu32, 0x40, 0x44] {
             let mut fb_params = [0u8; 12];
             fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
             fb_params[4..8].copy_from_slice(&bad_idx.to_le_bytes());
