@@ -91,6 +91,9 @@ int main(void){
  nv_rs_pci_revoke_bus_master_for_suspend(lease);
  CHECK(nv_rs_pci_is_suspend_dma_revoked(lease) && !p.master);
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 1);
+ nv_rs_pci_pramin_lock(lease);
+ CHECK(nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2) == -EIO);
+ nv_rs_pci_pramin_unlock(lease);
  CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES && !p.master);
  CHECK(!nv_rs_pci_bus_master(lease, false) && !p.master);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(NULL, 4, 0xdeadbeef) == -EINVAL);
@@ -111,6 +114,16 @@ int main(void){
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 2);
  CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation) == -ESTALE && slot_state == 1);
  CHECK(!nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation + 2) && slot_state == 2);
+ CHECK(!nv_rs_pci_write32(lease, 0x80, 1));
+ CHECK(!nv_rs_pci_write32(lease, 0x84, 2));
+ CHECK(!nv_rs_pci_write32(lease, 0x88, 3));
+ nv_rs_pci_pramin_lock(lease);
+ CHECK(!nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2));
+ nv_rs_pci_pramin_unlock(lease);
+ CHECK(!nv_rs_pci_read32(lease, 0x40, &v) && v == 3);
+ CHECK(!nv_rs_pci_read32(lease, 0x80, &v) && v == 0);
+ CHECK(!nv_rs_pci_read32(lease, 0x84, &v) && v == 0);
+ CHECK(!nv_rs_pci_read32(lease, 0x88, &v) && v == 3);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  unsigned int master_clears = p.master_clears;
  CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE);
