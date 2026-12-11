@@ -2316,7 +2316,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
                 let header = encode_tsg_gfid(e0, ch.gfid.get() as u8);
                 if header != e0 {
                     preempt_vf_runlist(regs, state, &mut changed)?;
-                    gpu.mem.wr32(addr, header);
+                    gpu.mem.wr32_words_confirmed(addr, &[header])?;
                 }
             }
             continue;
@@ -2340,7 +2340,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         ];
         if replacement != [e0, e1, e2, e3] {
             preempt_vf_runlist(regs, state, &mut changed)?;
-            gpu.mem.wr32_words(addr, &replacement);
+            gpu.mem.wr32_words_confirmed(addr, &replacement)?;
         }
     }
     state.complete_patch(|| {

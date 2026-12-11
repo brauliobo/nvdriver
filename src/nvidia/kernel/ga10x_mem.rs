@@ -108,6 +108,18 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
+/// Writes `words` to the registers from `base` on, then reads each back: `Err(EIO)` when one did not land.
+fn confirm_words(
+    base: u32,
+    words: &[u32],
+    wr: impl Fn(u32, u32) -> Result<(), i32>,
+    rd: impl Fn(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    let regs = || (base..).step_by(4).zip(words.iter().copied());
+    regs().try_for_each(|(r, w)| wr(r, w))?;
+    regs().try_for_each(|(r, w)| if rd(r)? == w { Ok(()) } else { Err(EIO) })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Pramin {
     regs: Regs,
@@ -306,6 +318,13 @@ impl Ga10xMem {
         for (i, &w) in words.iter().enumerate() {
             self.regs.wr(a + (i as u32) * 4, w);
         }
+    }
+
+    /// Writes `words` through the BAR0 window and reads each back, so an entry the GPU acts on is known to hold them.
+    pub fn wr32_words_confirmed(&self, fb: u64, words: &[u32]) -> Result<(), i32> {
+        let pramin = self.pramin().lock();
+        let a = pramin.window(fb);
+        confirm_words(a, words, |r, w| self.regs.wr_checked(r, w), |r| self.regs.rd_checked(r))
     }
 
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
@@ -1793,4 +1812,48 @@ impl Ga10xMem {
 /// A heap buffer for one GSP-RM parameter block (kept off the stack).
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {
     Bytes::zeroed(len.max(16))
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+
+    #[test]
+    fn a_confirmed_write_fails_unless_every_word_reads_back() {
+        let words = [0x1111_0000, 0x2222_0000, 0x3333_0000];
+        let regs = RefCell::new([0u32; 3]);
+        let (drop_at, write_error, read_error) = (Cell::new(None), Cell::new(None), Cell::new(None));
+        let run = || {
+            regs.borrow_mut().fill(0);
+            confirm_words(
+                0x70_0010,
+                &words,
+                |r, w| {
+                    let i = (r - 0x70_0010) as usize / 4;
+                    if write_error.get() == Some(i) {
+                        return Err(ETIMEDOUT);
+                    }
+                    if drop_at.get() != Some(i) {
+                        regs.borrow_mut()[i] = w;
+                    }
+                    Ok(())
+                },
+                |r| {
+                    let i = (r - 0x70_0010) as usize / 4;
+                    if read_error.get() == Some(i) { Err(EINVAL) } else { Ok(regs.borrow()[i]) }
+                },
+            )
+        };
+        assert_eq!(run(), Ok(()));
+        assert_eq!(*regs.borrow(), words);
+        drop_at.set(Some(2));
+        assert_eq!(run(), Err(EIO));
+        drop_at.set(None);
+        write_error.set(Some(1));
+        assert_eq!(run(), Err(ETIMEDOUT));
+        write_error.set(None);
+        read_error.set(Some(0));
+        assert_eq!(run(), Err(EINVAL));
+    }
 }

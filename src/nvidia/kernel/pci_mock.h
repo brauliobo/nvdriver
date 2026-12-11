@@ -67,7 +67,7 @@ static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;};
+struct device {u64 mask,stream;bool locked;const void *driver;};
 static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)
@@ -88,6 +88,10 @@ bool ignore_set_master;
 unsigned int master_clears;
 u16 device_status;
 int num_vf, flr_error;
+bool is_physfn, is_virtfn;
+struct pci_dev *physfn;
+int vfs_assigned;
+unsigned int sriov_disables;
 unsigned int flrs;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
@@ -224,6 +228,33 @@ static int pci_save_state(struct pci_dev *p)
 }
 #define PCI_RESET_DO_RESET 0
 static int pci_num_vf(struct pci_dev *p) { return p->num_vf; }
+#define PCI_ANY_ID (~0u)
+/* The devices pci_get_device() walks, NULL-terminated. */
+static struct pci_dev *pci_devices[8];
+static inline struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from)
+{
+    unsigned int i = 0;
+
+    assert(device == PCI_ANY_ID);
+    if (from) {
+        while (pci_devices[i] != from)
+            i++;
+        i++;
+        pci_dev_put(from);
+    }
+    for (; pci_devices[i]; i++)
+        if (pci_devices[i]->vendor == vendor)
+            return pci_dev_get(pci_devices[i]);
+    return NULL;
+}
+static inline struct pci_dev *pci_physfn(struct pci_dev *p) { return p->is_virtfn ? p->physfn : p; }
+static inline int pci_vfs_assigned(struct pci_dev *p) { return p->vfs_assigned; }
+static inline void pci_disable_sriov(struct pci_dev *p)
+{
+    assert(!p->dev.locked);
+    p->sriov_disables++;
+    p->num_vf = 0;
+}
 static int pcie_reset_flr(struct pci_dev *p, bool probe)
 {
     assert(!probe && p->state_saved);
