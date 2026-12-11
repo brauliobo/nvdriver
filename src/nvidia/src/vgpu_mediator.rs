@@ -4562,6 +4562,57 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_free_leaves_the_pending_publication_fenced_for_the_next_request() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        let mut frame = [0; RPC_HEADER_BYTES + 0x28 + 16];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
+            .encode(&mut frame[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut frame[RPC_HEADER_BYTES..], 8, CTRL_CMD_MC_GET_ARCH_INFO);
+        wr_u32(&mut frame[RPC_HEADER_BYTES..], 0x10, 16);
+        backend.write_guest_mem(MSG_GPA, &frame).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &27u32.to_le_bytes())
+            .unwrap();
+        backend.control_publication_error = -5;
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
+
+        let mut free = [0; RPC_HEADER_BYTES];
+        RpcHeader::request(vgpu_func::FREE, VGPU_MAX_RPC_FRAME_BYTES as u32, 2, 1)
+            .encode(&mut free)
+            .unwrap();
+        backend.write_guest_mem(MSG_GPA, &free).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &28u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(session.service_message_doorbell(&mut backend), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
+        assert_eq!(
+            rd_u32(
+                backend.guest_slice(MSG_GPA, RPC_HEADER_BYTES).unwrap(),
+                0x10
+            ),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        assert_eq!(backend.free_count, 0);
+        assert!(backend.control_publication_pending());
+
+        let mut control = frame;
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 3, 1)
+            .encode(&mut control[..RPC_HEADER_BYTES])
+            .unwrap();
+        backend.write_guest_mem(MSG_GPA, &control).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &29u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
+        assert_eq!(backend.control_count, 1);
+        assert!(backend.control_publication_pending());
+    }
+
+    #[test]
     fn a_rejected_free_leaves_the_pending_publication_fenced() {
         let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
         let mut backend = MockVgpuHostBackend::new(BASE_GPA);
