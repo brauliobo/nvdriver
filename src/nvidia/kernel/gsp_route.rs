@@ -6906,6 +6906,7 @@ fn disp_instmem_bind_raw(
     if g.disp_instmem_pa == 0 {
         return ST_NOT_SUPPORTED;
     }
+    retry_disp_bind_clears(g);
     let hi = usize::from(g.disp_binds_hi);
     if let Some(index) = g.disp_binds[..hi]
         .iter()
@@ -7018,17 +7019,30 @@ fn publish_disp_bind_slot(g: &mut Ga10xGpu, i: usize) -> u32 {
     0
 }
 
+fn zero_disp_bind_slot(g: &Ga10xGpu, i: usize) {
+    let ht_pa = g.disp_instmem_pa + u64::from(g.disp_binds[i].hash_slot) * 8;
+    g.mem.wr32_words(ht_pa, &[0, 0]);
+}
+
 fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) -> u32 {
-    let b = g.disp_binds[i];
-    if b.state == DispBindState::Free {
+    if g.disp_binds[i].state == DispBindState::Free {
         return 0;
     }
-    let ht_pa = g.disp_instmem_pa + u64::from(b.hash_slot) * 8;
-    g.mem.wr32_words(ht_pa, &[0, 0]);
+    zero_disp_bind_slot(g, i);
     g.disp_binds[i].state = DispBindState::Clearing;
     if g.mem.fb_flush().is_err() {
+        if !g.disp_clears_pending {
+            g.disp_clears_pending = true;
+            crate::gsp_bringup::rearm_ga10x_events(g.mem.regs.0);
+        }
         return ST_TIMEOUT;
     }
+    retire_disp_bind_slot(g, i);
+    0
+}
+
+fn retire_disp_bind_slot(g: &mut Ga10xGpu, i: usize) {
+    let b = g.disp_binds[i];
     let hs = usize::from(b.hash_slot);
     g.disp_hash_used[hs >> 6] &= !(1u64 << (hs & 63));
     g.disp_binds[i].state = DispBindState::Free;
@@ -7044,7 +7058,36 @@ fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) -> u32 {
         let iu = usize::from(b.inst_32b_idx);
         g.disp_inst_used[iu >> 6] &= !(1u64 << (iu & 63));
     }
-    0
+}
+
+fn retry_disp_bind_clears(g: &mut Ga10xGpu) {
+    let pci = g.mem.regs.0;
+    if !g.disp_clears_pending
+        || ga10x::pci_is_removed(pci)
+        || crate::gsp_bringup::pci_is_suspend_dma_revoked(pci)
+        || unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) }
+    {
+        return;
+    }
+    let hi = usize::from(g.disp_binds_hi);
+    let mut queued = false;
+    for i in 0..hi {
+        if g.disp_binds[i].state == DispBindState::Clearing {
+            zero_disp_bind_slot(g, i);
+            queued = true;
+        }
+    }
+    if queued {
+        if g.mem.fb_flush().is_err() {
+            return;
+        }
+        for i in 0..hi {
+            if g.disp_binds[i].state == DispBindState::Clearing {
+                retire_disp_bind_slot(g, i);
+            }
+        }
+    }
+    g.disp_clears_pending = false;
 }
 
 /// Unbinds `h_ctxdma` from `h_channel` in `disp_instmem_pa` (`0x0002_0103`).
@@ -7646,6 +7689,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     } else {
         false
     };
+    ga10x::each_active(retry_disp_bind_clears);
     let count = crate::ga10x_events::retry(
         |gpu, mask| {
             unsafe { gpu_events(node, gpu, mask, &mut remaining) };
@@ -9142,6 +9186,54 @@ mod tests {
         });
         assert_eq!(flushes(&writes), 1);
         assert!(g.disp_binds[0].state == DispBindState::Free);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn deferred_display_clear_retires_dead_client_and_context_bindings_after_flush() {
+        use crate::ga10x_gsp::{Heap, Regs};
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_register_writes_effect};
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let g = state.get();
+        g.mem.regs = Regs(pci);
+        g.disp_instmem_pa = 0x1000;
+        let flush = 0x7_0000;
+        let reads = [(0x1700, 0), (flush, 0)];
+        let effect = Some((flush, 1, flush, 0));
+        let bind = |g: &mut Ga10xGpu, client, ctx, channel| {
+            disp_instmem_bind_raw(g, client, ctx, 3, channel, 0x2000, 0xfff, 0, false, false)
+        };
+        test_with_pci_register_writes_effect(pci, reads, None, effect, || {
+            assert_eq!(bind(g, 1, 2, 4), 0);
+            assert_eq!(bind(g, 1, 2, 5), 0);
+            assert_eq!(bind(g, 2, 2, 4), 0);
+        });
+
+        unsafe { fixture_pci_set_aer_recovering(pci, true) };
+        test_with_pci_register_writes_effect(pci, reads, None, effect, || {
+            disp_instmem_unbind_client(g, 1);
+            disp_instmem_unbind_all(g, 2, 2);
+        });
+        let writes = test_with_pci_register_writes_effect(pci, reads, None, effect, || {
+            retry_disp_bind_clears(g);
+            assert_eq!(g.disp_binds_hi, 3);
+            assert_eq!(g.disp_hash_used.iter().map(|word| word.count_ones()).sum::<u32>(), 3);
+            assert_eq!(g.disp_inst_used.iter().map(|word| word.count_ones()).sum::<u32>(), 2);
+        });
+        assert!(writes.is_empty());
+
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        let writes = test_with_pci_register_writes_effect(pci, reads, None, effect, || {
+            retry_disp_bind_clears(g);
+            assert_eq!(g.disp_binds_hi, 0);
+            assert!(!g.disp_clears_pending);
+            assert!(g.disp_hash_used.iter().all(|&word| word == 0));
+            assert!(g.disp_inst_used.iter().all(|&word| word == 0));
+        });
+        assert_eq!(writes.iter().filter(|&&(reg, _)| reg == flush).count(), 1);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
