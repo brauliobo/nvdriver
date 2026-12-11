@@ -1577,7 +1577,9 @@ impl Ga10xGpu {
                 let t = fw::rd32(b, e + 8).unwrap_or(u32::MAX) as usize;
                 let rl = fw::rd32(b, e + 12).unwrap_or(0);
                 #[cfg(not(test))]
-                self.vf.record_runlist(rl, fw::rd32(b, e + 44).unwrap_or(0), fw::rd32(b, e + 56).unwrap_or(0));
+                if fw::rd32(b, e + 48).unwrap_or(0) != 0 {
+                    self.vf.record_runlist(rl, fw::rd32(b, e + 44).unwrap_or(0), fw::rd32(b, e + 56).unwrap_or(0));
+                }
                 if t < self.runlist.len() {
                     self.runlist[t] = rl as u8;
                     self.runlist_valid[t] = true;

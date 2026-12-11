@@ -445,12 +445,15 @@ fn reserve_vf_vmmu(
     }
     let mut io = bar0(gpu.pci);
     let start = gfid_chid_start(gfid);
-    if !gpu.objs.vf_can_partition_chids(PF_CHIDS as usize)
-        || !gpu.vf.runlists.iter().any(|r| r.pri != 0)
-        || gpu.vf.runlists.iter().filter(|r| r.pri != 0).any(|r| {
-            !runlist_config(&mut io, r).is_ok_and(|(_, cfg)| start < runlist_capacity(cfg))
-        })
-    {
+    let pf_chids_free = gpu.objs.vf_can_partition_chids(PF_CHIDS as usize);
+    let runlists = gpu.vf.runlists.iter().filter(|r| r.pri != 0).count();
+    let short = gpu.vf.runlists.iter().filter(|r| r.pri != 0).find(|r| {
+        !runlist_config(&mut io, r).is_ok_and(|(_, cfg)| start < runlist_capacity(cfg))
+    });
+    if !pf_chids_free || runlists == 0 || short.is_some() {
+        let short = u64::from(short.map_or(0, |r| r.pri));
+        let what = b"vgpu: VF ChIDs unavailable (gfid, PF ChIDs free, runlists, short runlist)\0";
+        crate::ga10x_gsp::note(gpu.pci, what, u64::from(gfid), u64::from(pf_chids_free), runlists as u64, short);
         return Err(ENOSPC);
     }
     let geometry = VmmuGeometry::read(&mut io, ArchFamily::Ampere).map_err(|_| EIO)?;
@@ -468,7 +471,11 @@ fn reserve_vf_vmmu(
     };
     let end = ((pf_last + 1) & !(seg - 1)).min(geometry.framebuffer_bytes());
     let first = (gpu.mem.info.heap_base + 0x20_0001).max(0x1000_0000);
-    let heap = gpu.vf.vram_span(first, end, span_bytes).ok_or(ENOSPC)?;
+    let Some(heap) = gpu.vf.vram_span(first, end, span_bytes) else {
+        let what = b"vgpu: no free VF framebuffer span (gfid, first, end, bytes)\0";
+        crate::ga10x_gsp::note(gpu.pci, what, u64::from(gfid), first, end, span_bytes);
+        return Err(ENOSPC);
+    };
     let base = heap + heap_bytes;
     if !vf_framebuffer_namespaces_disjoint(base, bytes) {
         return Err(ENOSPC);
