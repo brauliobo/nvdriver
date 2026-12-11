@@ -73,7 +73,6 @@ struct nv_rs_vgpu_cb_ctx {
 
 static DEFINE_MUTEX(nv_rs_vgpu_lock);
 static struct workqueue_struct *nv_rs_vgpu_retry_wq;
-static bool nv_rs_vgpu_exiting;
 static void nv_rs_vgpu_retry_work(struct work_struct *work);
 static struct nv_rs_vgpu_cb_ctx *nv_rs_vgpu_ctxs[NV_RS_VGPU_MAX_SLOTS];
 
@@ -169,17 +168,22 @@ void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c)
 			    tag, a, b, c);
 }
 
-/* VF requests need Bus Master Enable, so a clear BME fences the VF's DMA. */
-void nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf)
+/* VF requests need Bus Master Enable, so a clear BME read back fences the VF's DMA. */
+int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf)
 {
 	u16 cmd;
 
 	pci_clear_master(vf);
-	if (pci_read_config_word(vf, PCI_COMMAND, &cmd) || cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER))
+	if (pci_read_config_word(vf, PCI_COMMAND, &cmd) || cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER)) {
 		pci_err(vf, "nvidia_rs: could not confirm Bus Master disabled; VF DMA is not fenced\n");
+		return -EIO;
+	}
+	return 0;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_fence_vf_dma);
 
+/* Reset methods come back under the device lock while the slot still refuses the
+ * variant, so no probe can save the suppressed ones as its own. */
 static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 {
 	struct pci_dev *vf = ctx->retained_vf;
@@ -190,9 +194,14 @@ static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 		if (!ctx->no_flr_reset)
 			vf->dev_flags &= ~PCI_DEV_FLAGS_NO_FLR_RESET;
 	}
+	mutex_lock(&nv_rs_vgpu_lock);
+	nv_rs_vgpu_ctxs[ctx->handle] = NULL;
+	mutex_unlock(&nv_rs_vgpu_lock);
 	device_unlock(&vf->dev);
+	pci_info(vf, "nvidia_rs: PF confirmed VF retirement; releasing the VF\n");
 	pci_dev_put(vf);
 	kfree(ctx);
+	module_put(THIS_MODULE);
 }
 
 static void nv_rs_vgpu_retry_work(struct work_struct *work)
@@ -200,22 +209,12 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 	struct nv_rs_vgpu_cb_ctx *ctx =
 		container_of(to_delayed_work(work), struct nv_rs_vgpu_cb_ctx, retry);
 
-	int rc = nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation);
-
-	mutex_lock(&nv_rs_vgpu_lock);
-	if (nv_rs_vgpu_exiting) {
-		mutex_unlock(&nv_rs_vgpu_lock);
-		return;
-	}
-	if (rc) {
+	if (nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation) ||
+	    nv_rs_vgpu_fence_vf_dma(ctx->retained_vf)) {
 		ctx->retry_ms = min(2 * ctx->retry_ms, (unsigned int)NV_RS_VGPU_RETRY_MAX_MS);
 		queue_delayed_work(nv_rs_vgpu_retry_wq, &ctx->retry, msecs_to_jiffies(ctx->retry_ms));
-		mutex_unlock(&nv_rs_vgpu_lock);
 		return;
 	}
-	nv_rs_vgpu_ctxs[ctx->handle] = NULL;
-	mutex_unlock(&nv_rs_vgpu_lock);
-	pci_info(ctx->retained_vf, "nvidia_rs: PF confirmed VF retirement; releasing the VF\n");
 	nv_rs_vgpu_release_retained(ctx);
 }
 
@@ -239,12 +238,6 @@ int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_met
 		rc = ctx ? -EBUSY : -ENODEV;
 		goto unlock;
 	}
-	if (!nv_rs_vgpu_retry_wq)
-		nv_rs_vgpu_retry_wq = alloc_workqueue("nv_rs_vgpu_retire", WQ_UNBOUND, 0);
-	if (!nv_rs_vgpu_retry_wq) {
-		rc = -ENOMEM;
-		goto unlock;
-	}
 	if (!ctx->retiring) {
 		rc = nv_rs_vgpu_ffi_detach_vf(vf_handle);
 		if (rc)
@@ -257,11 +250,10 @@ int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_met
 	memcpy(ctx->reset_methods, reset_methods, sizeof(ctx->reset_methods));
 	ctx->no_flr_reset = no_flr_reset;
 	ctx->retry_ms = NV_RS_VGPU_RETRY_MIN_MS;
+	__module_get(THIS_MODULE);
 	queue_delayed_work(nv_rs_vgpu_retry_wq, &ctx->retry, msecs_to_jiffies(ctx->retry_ms));
 unlock:
 	mutex_unlock(&nv_rs_vgpu_lock);
-	if (!rc)
-		nv_rs_vgpu_fence_vf_dma(vf);
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_handoff_vf);
@@ -282,34 +274,18 @@ bool nv_rs_vgpu_vf_retained(u32 pf_gpu_id, u32 gfid)
 }
 EXPORT_SYMBOL(nv_rs_vgpu_vf_retained);
 
-/* Module exit: no retry outlives nvidia_rs. A VF still unconfirmed keeps its resets suppressed. */
+/* Allocated before any VF can be attached, so taking a VF over never allocates. */
+int nv_rs_vgpu_bridge_init(void)
+{
+	nv_rs_vgpu_retry_wq = alloc_workqueue("nv_rs_vgpu_retire", WQ_UNBOUND, 0);
+	return nv_rs_vgpu_retry_wq ? 0 : -ENOMEM;
+}
+
+/* A retained VF pins nvidia_rs, so none is left here; this joins the last worker
+ * after it has put its pin. */
 void nv_rs_vgpu_bridge_exit(void)
 {
-	struct nv_rs_vgpu_cb_ctx *retained[NV_RS_VGPU_MAX_SLOTS] = {};
-	int i;
-
-	mutex_lock(&nv_rs_vgpu_lock);
-	nv_rs_vgpu_exiting = true;
-	for (i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++) {
-		struct nv_rs_vgpu_cb_ctx *ctx = nv_rs_vgpu_ctxs[i];
-
-		if (ctx && ctx->retained_vf) {
-			retained[i] = ctx;
-			nv_rs_vgpu_ctxs[i] = NULL;
-		}
-	}
-	mutex_unlock(&nv_rs_vgpu_lock);
-	for (i = 0; i < NV_RS_VGPU_MAX_SLOTS; i++) {
-		if (!retained[i])
-			continue;
-		cancel_delayed_work_sync(&retained[i]->retry);
-		pci_warn(retained[i]->retained_vf,
-			 "nvidia_rs: unloading with VF retirement unconfirmed; the VF keeps its resets suppressed\n");
-		pci_dev_put(retained[i]->retained_vf);
-		kfree(retained[i]);
-	}
-	if (nv_rs_vgpu_retry_wq)
-		destroy_workqueue(nv_rs_vgpu_retry_wq);
+	destroy_workqueue(nv_rs_vgpu_retry_wq);
 }
 
 int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,

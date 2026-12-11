@@ -25,7 +25,8 @@ int nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid, u64 vram_bytes,
 int nv_rs_vgpu_detach_vf(int vf_handle);
 int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_methods, bool no_flr_reset);
 bool nv_rs_vgpu_vf_retained(u32 pf_gpu_id, u32 gfid);
-void nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf);
+int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf);
+int nv_rs_vgpu_bridge_init(void);
 void nv_rs_vgpu_bridge_exit(void);
 int nv_rs_vgpu_check_ioas_replacement(int vf_handle);
 int nv_rs_vgpu_bar0_read(int vf_handle, u64 offset, u32 size, u64 *val_out);
