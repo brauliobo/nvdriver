@@ -2720,6 +2720,54 @@ fn encode_vf_sm_order(reply: &[u8], out: &mut [u8]) {
     }
 }
 
+/// The FIFO device-info pages (`0x2080_1112`, up to 32 firmware entries of `stride` bytes each) re-laid out into the
+/// static blob's `VGPU_FIFO_GET_DEVICE_INFO_TABLE_v30_01` pages (`0x1de0 + page * 3468`), with the engine mask and
+/// the notifier table they imply. Every page an earlier page promised (`bMore`) must be read: a failed query fails
+/// the blob. Returns the notifier count.
+fn copy_vf_fifo_device_info(
+    sd: &mut [u8],
+    p: &mut [u8],
+    stride: usize,
+    eng_mask: &mut [u64; 4],
+    mut query: impl FnMut(&mut [u8]) -> NvStatus,
+) -> Result<usize, NvStatus> {
+    let mut notif_count = 0usize;
+    for iter in 0..8 {
+        let base_idx = (iter * 32) as u32;
+        let dst = 0x1de0 + iter * 3468;
+        zero(p);
+        wr32(p, 0, base_idx);
+        let st = query(p);
+        if st != NvStatus::OK {
+            return Err(st);
+        }
+        let num_entries = (rd32(p, 4) as usize).min(32);
+        let more = p[8];
+        wr32(sd, dst, base_idx);
+        for e in 0..num_entries {
+            let src = 12 + e * stride;
+            let entry = dst + 4 + e * 108;
+            copy(&mut sd[entry..entry + stride], &p[src..src + stride]);
+            let engine = rd32(p, src + 8);
+            let mc = rd32(p, src + 32);
+            if engine < 256 {
+                eng_mask[(engine as usize) >> 6] |= 1 << (engine & 63);
+            }
+            if engine != 0 && notif_count < 256 && (0..notif_count).all(|i| rd32(sd, 0x1584 + i * 8) != engine) {
+                wr32(sd, 0x1584 + notif_count * 8, engine);
+                wr32(sd, 0x1588 + notif_count * 8, mc);
+                notif_count += 1;
+            }
+        }
+        wr32(sd, dst + 0xd84, num_entries as u32);
+        sd[dst + 0xd88] = more;
+        if more == 0 || num_entries == 0 {
+            break;
+        }
+    }
+    Ok(notif_count)
+}
+
 #[inline(never)]
 pub(crate) fn populate_vgpu_static_blobs(
     gpu_id: u32,
@@ -2839,7 +2887,6 @@ pub(crate) fn populate_vgpu_static_blobs(
     // SDK 0x20801112 layout: +0x00 baseIndex, +0x04 numEntries, +0x08 bMore, +0x0c entries[32] (108B each).
     // Wire v30_01 layout:   +0x00 baseIndex, +0x04 entries[32] (0xd80B), +0xd84 numEntries, +0xd88 bMore.
     let mut eng_mask = [0u64; 4];
-    let mut notif_count = 0usize;
     let stride = if gpu.gmc() {
         nv_rs_core::gpu::gsp_gmc::rm_layout::device_info_entry_bytes()
     } else {
@@ -2848,42 +2895,10 @@ pub(crate) fn populate_vgpu_static_blobs(
     let Ok(mut entries) = ga10x_mem::params(12 + 32 * stride) else {
         return false;
     };
-    let p = entries.get();
-    for iter in 0..8 {
-        let base_idx = (iter * 32) as u32;
-        let dst = 0x1de0 + iter * 3468;
-        zero(p);
-        wr32(p, 0, base_idx);
-        if forward_pf_control(gpu, client, subdev, 0x2080_1112, p) != NvStatus::OK {
-            break;
-        }
-        let num_entries = (rd32(p, 4) as usize).min(32);
-        let more = p[8];
-        wr32(sd, dst, base_idx);
-        for e in 0..num_entries {
-            let src = 12 + e * stride;
-            let entry = dst + 4 + e * 108;
-            copy(&mut sd[entry..entry + stride], &p[src..src + stride]);
-            let engine = rd32(p, src + 8);
-            let mc = rd32(p, src + 32);
-            if engine < 256 {
-                eng_mask[(engine as usize) >> 6] |= 1 << (engine & 63);
-            }
-            if engine != 0
-                && notif_count < 256
-                && (0..notif_count).all(|i| rd32(sd, 0x1584 + i * 8) != engine)
-            {
-                wr32(sd, 0x1584 + notif_count * 8, engine);
-                wr32(sd, 0x1588 + notif_count * 8, mc);
-                notif_count += 1;
-            }
-        }
-        wr32(sd, dst + 0xd84, num_entries as u32);
-        sd[dst + 0xd88] = more;
-        if more == 0 || num_entries == 0 {
-            break;
-        }
-    }
+    let query = |p: &mut [u8]| forward_pf_control(gpu, client, subdev, 0x2080_1112, p);
+    let Ok(notif_count) = copy_vf_fifo_device_info(sd, entries.get(), stride, &mut eng_mask, query) else {
+        return false;
+    };
     if notif_count > 0 {
         wr32(sd, 0x1580, notif_count as u32);
     }
@@ -3949,6 +3964,29 @@ mod tests {
                 assert_eq!(escape(0x29, &mut free[..0x10], &mut []), complete(NvStatus::OK));
             });
         });
+    }
+
+    #[test]
+    fn a_failed_fifo_device_info_page_fails_the_static_blob() {
+        let page = |p: &mut [u8], engine: u32, more: u8| {
+            wr32(p, 4, 1);
+            p[8] = more;
+            wr32(p, 12 + 8, engine);
+            NvStatus::OK
+        };
+        let mut sd = std::vec![0u8; nv_rs_core::vgpu_mediator::VGPU_STATIC_DATA_BYTES];
+        let mut p = std::vec![0u8; 12 + 32 * 100];
+        let mut mask = [0u64; 4];
+        let first = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| page(p, 1, 0));
+        assert_eq!(first, Ok(1));
+        assert_eq!(mask[0], 1 << 1);
+        assert_eq!(copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |_| status::NOT_SUPPORTED), Err(status::NOT_SUPPORTED));
+        let mut calls = 0;
+        let promised = copy_vf_fifo_device_info(&mut sd, &mut p, 100, &mut mask, |p| {
+            calls += 1;
+            if calls == 1 { page(p, 2, 1) } else { status::TIMEOUT }
+        });
+        assert_eq!(promised, Err(status::TIMEOUT));
     }
 
     #[test]
