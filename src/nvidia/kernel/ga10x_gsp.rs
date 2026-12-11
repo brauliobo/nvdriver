@@ -4848,7 +4848,7 @@ impl Ga10xGsp {
                     return true;
                 }
                 let v = self.frd(GSP, RV + 0x388);
-                v != u32::MAX && v & 0x10 != 0
+                !nv_rs_core::gpu::gr_golden::is_pri_error(v) && v & 0x10 != 0
             });
             if self.aer_recovering() {
                 return self.confirm_stopped_without_dma();
@@ -4933,7 +4933,7 @@ impl Ga10xGsp {
         }
         if fsp::boots_through_fsp(self.fw_family) {
             let cpuctl = self.frd(GSP, RV + 0x388);
-            let halted = cpuctl != u32::MAX && cpuctl >> 20 != 0xbad && (cpuctl & 0x10) != 0;
+            let halted = !nv_rs_core::gpu::gr_golden::is_pri_error(cpuctl) && cpuctl & 0x10 != 0;
             let values = [cpuctl, self.frd(GSP, 0x040), self.frd(GSP, 0x044)];
             if halted {
                 self.note(
