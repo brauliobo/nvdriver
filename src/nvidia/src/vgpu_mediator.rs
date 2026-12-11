@@ -1662,6 +1662,10 @@ impl VgpuSession {
             self.event_buf_bar2_offset = 0;
             self.event_buf_bytes = 0;
             self.put_event_buf = 0;
+            // The guest cleared only VALID: the old address bits would refuse the next IOAS
+            // replacement although teardown is complete.
+            self.scratch[2] = 0;
+            self.scratch[3] = 0;
             if had_resp {
                 self.raise_vf_irq(VF_CPU_DOORBELL_LEAF, VF_CPU_DOORBELL_BIT, backend);
             }
@@ -4759,6 +4763,23 @@ mod tests {
                 &mut backend,
             )
             .unwrap();
+        assert_eq!(session.check_ioas_replacement(), Ok(()));
+    }
+
+    #[test]
+    fn teardown_that_clears_only_valid_leaves_no_stale_address_bits() {
+        let mut session =
+            VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        let lo = session.ctrl_scratch_raw() as u32;
+        session
+            .bar0_write32(bar0_reg::VF_SCRATCH_GUEST_RPC_LO, lo & !1, &mut backend)
+            .unwrap();
+        session
+            .bar0_write32(bar0_reg::VF_DOORBELL, doorbell_handle::VF_RPC_SETUP, &mut backend)
+            .unwrap();
+        assert_eq!(session.ctrl_scratch_raw(), 0);
         assert_eq!(session.check_ioas_replacement(), Ok(()));
     }
 
