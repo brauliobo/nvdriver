@@ -28,8 +28,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::{BootId, GspSingleMsiPolicy};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::{event, status};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -68,6 +70,7 @@ unsafe extern "C" {
 pub(crate) const SLOTS: usize = 29;
 pub(crate) const SLOT_GSP: usize = 11;
 pub(crate) const SLOT_DISP: usize = 12;
+const NONSTALL_SLOTS: u32 = ((1 << SLOTS) - 1) & !((1 << SLOT_GSP) | (1 << SLOT_DISP));
 const SLOT_NVDEC0: usize = 13;
 const SLOT_NVENC0: usize = 21;
 const SLOT_NVJPG0: usize = 25;
@@ -256,6 +259,47 @@ const PDISP_HEAD_TIMING_RG_SEM_MASK: u32 = 0x003f_0000;
 const MAX_DISP_HEADS: u32 = 4;
 
 impl Events {
+    #[inline(never)]
+    fn arm(&self) -> NvStatus {
+        let irq = self.irq.load(Ordering::Acquire);
+        if irq.is_null() {
+            return status::NOT_SUPPORTED;
+        }
+        if self.armed.load(Ordering::Acquire) {
+            return status::OK;
+        }
+        self.kcb_stopped.store(false, Ordering::Release);
+        self.on.store(true, Ordering::Release);
+        let rc = unsafe { nv_rs_irq_arm(irq) };
+        let result = if rc == 0 {
+            self.armed.store(true, Ordering::Release);
+            status::OK
+        } else {
+            self.on.store(false, Ordering::Release);
+            status::OPERATING_SYSTEM
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"events: on (rc, GPU, TOP_EN)\0",
+            rc as u64,
+            u64::from(self.gpu.load(Ordering::Relaxed)),
+            u64::from(rd(self.pci, INTR + 0x1608)),
+            0,
+        );
+        result
+    }
+
+    pub(crate) fn register_semsurf_notify(&self, index: u32) -> NvStatus {
+        let slots = nonstall_notifier_mask(index & event::NOTIFY_INDEX_MASK);
+        if self.vec.iter().enumerate().any(|(slot, &vector)| {
+            slots & (1 << slot) != 0 && vector != u32::MAX
+        }) {
+            self.arm()
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
+
     fn leaf_bits(&self, leaf: u32) -> u32 {
         let mut en = 0u32;
         for &v in self.vec.iter() {
@@ -904,28 +948,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
 /// A non-stall event was registered on a subdevice of the GPU: the interrupts go on (once).
 #[inline(never)]
 pub(crate) fn arm(g: &mut Ga10xGpu) {
-    let e = &g.ev;
-    let irq = e.irq.load(Ordering::Acquire);
-    if irq.is_null() || e.armed.load(Ordering::Acquire) {
-        return;
-    }
-    e.gpu.store(g.gpu_id, Ordering::Relaxed);
-    e.kcb_stopped.store(false, Ordering::Release);
-    e.on.store(true, Ordering::Release);
-    let rc = unsafe { nv_rs_irq_arm(irq) };
-    if rc == 0 {
-        e.armed.store(true, Ordering::Release);
-    } else {
-        e.on.store(false, Ordering::Release);
-    }
-    ga10x_gsp::note(
-        g.pci,
-        b"events: on (rc, GPU, TOP_EN)\0",
-        rc as u64,
-        u64::from(g.gpu_id),
-        u64::from(rd(g.pci, INTR + 0x1608)),
-        0,
-    );
+    let _ = g.ev.arm();
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -1183,6 +1206,29 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
 });
+
+#[cfg(test)]
+#[test]
+fn semsurf_notification_requires_a_routed_nonstall_vector() {
+    let mut events = GSP_EVENT_EMPTY.into_inner();
+    events.vec[SLOT_GSP] = 0x21;
+    events.vec[SLOT_DISP] = 0x22;
+    events.irq.store(core::ptr::dangling_mut(), Ordering::Relaxed);
+    events.armed.store(true, Ordering::Relaxed);
+    assert_eq!(events.register_semsurf_notify(0x23), status::NOT_SUPPORTED);
+
+    events.vec[0] = 0x30;
+    assert_eq!(events.register_semsurf_notify(0x0c), status::OK);
+    assert_eq!(events.register_semsurf_notify(0x3800_000c), status::OK);
+    assert_eq!(events.register_semsurf_notify(0x23), status::OK);
+    assert_eq!(events.register_semsurf_notify(0x17), status::NOT_SUPPORTED);
+    assert_eq!(events.register_semsurf_notify(0xffff), status::NOT_SUPPORTED);
+
+    events.irq.store(core::ptr::null_mut(), Ordering::Relaxed);
+    events.armed.store(false, Ordering::Relaxed);
+    assert_eq!(events.register_semsurf_notify(0x0c), status::NOT_SUPPORTED);
+}
+
 #[cfg(feature = "host")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_test_kernel_callback_reservation() {
@@ -1511,20 +1557,22 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
     }
 }
 
-/// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.
+/// Interrupt slots for a subdevice's non-stall notifier.
 /// Matches `eventGetEngineTypeFromSubNotifyIndex` (`0x329820`) in 580.196.07 `nv-kernel.o_binary`.
-pub(crate) fn slot_of_notifier(index: u32) -> Option<u32> {
-    match index {
-        0x0c => Some(0),                                        // GR0
-        0x17..=0x20 => Some(1 + index - 0x17),                  // CE0..9
-        0x0e..=0x15 => Some(SLOT_NVDEC0 as u32 + index - 0x0e), // NVDEC0..7
-        0x26..=0x28 => Some(SLOT_NVENC0 as u32 + index - 0x26), // NVENC0..2
-        0xb7 => Some(SLOT_NVENC0 as u32 + 3),                   // NVENC3
-        0x7e => Some(SLOT_NVJPG0 as u32),                       // NVJPG0
-        0x99 => Some(SLOT_OFA0 as u32),                         // OFA0
-        0x73 => Some(SLOT_SEC2 as u32),                         // SEC2
-        _ => None,
-    }
+pub(crate) fn nonstall_notifier_mask(index: u32) -> u32 {
+    let slot = match index {
+        0x23 => return NONSTALL_SLOTS,
+        0x0c => 0,                                       // GR0
+        0x17..=0x20 => 1 + index - 0x17,                 // CE0..9
+        0x0e..=0x15 => SLOT_NVDEC0 as u32 + index - 0x0e, // NVDEC0..7
+        0x26..=0x28 => SLOT_NVENC0 as u32 + index - 0x26, // NVENC0..2
+        0xb7 => SLOT_NVENC0 as u32 + 3,                  // NVENC3
+        0x7e => SLOT_NVJPG0 as u32,                      // NVJPG0
+        0x99 => SLOT_OFA0 as u32,                        // OFA0
+        0x73 => SLOT_SEC2 as u32,                        // SEC2
+        _ => return 0,
+    };
+    1 << slot
 }
 
 // ---- GV100 ----

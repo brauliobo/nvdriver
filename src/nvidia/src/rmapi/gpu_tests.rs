@@ -6811,7 +6811,7 @@ fn gsp_rm_uses_gsp_rm_arch_detection() {
 #[test]
 fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::Backing;
-    use super::semsurf_tests::assert_semsurf_notify_allocation_gate;
+    use super::semsurf_tests::assert_semsurf_allocation_without_notifications;
 
     // 1. Ampere GA102 (boot0 = 0x1720_00a1): 3D (0xc797), 2D (0x902d), I2M (0xa140),
     //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
@@ -6863,7 +6863,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
 
         // SemaphoreSurface (0x00da) under subdevice and MemoryExport (0x00e0) under client.
-        assert_semsurf_notify_allocation_gate(&mut node, who, client, device, subdevice);
+        assert_semsurf_allocation_without_notifications(&mut node, who, client, device, subdevice);
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
 
         // Hopper usermode (0xc661) maps BAR0 0xbb0000 (64 KiB, write_only) on GSP-RM.
@@ -7011,7 +7011,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
             }
         );
 
-        assert_semsurf_notify_allocation_gate(&mut node, who, client, device, subdevice);
+        assert_semsurf_allocation_without_notifications(&mut node, who, client, device, subdevice);
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
     }
 }
@@ -12468,10 +12468,6 @@ pub(in crate::rmapi) mod pr10_tests {
     }
 
     impl Engine for TestEngine {
-        fn supports_semsurf_notify(&self, _: u32) -> bool {
-            self.space_active
-        }
-
         fn present(&self, _: u32) -> bool {
             self.space_active
         }
@@ -12753,6 +12749,9 @@ pub(in crate::rmapi) mod pr10_tests {
             self.defer_dma_commit
         }
         fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> nv_rs_abi::NvStatus {
+            if !self.space_active {
+                return status::NOT_SUPPORTED;
+            }
             if self.fail_semsurf_notify_on == Some(notify_index) {
                 return status::INSUFFICIENT_RESOURCES;
             }

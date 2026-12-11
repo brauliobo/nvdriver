@@ -370,7 +370,7 @@ fn sysmem_params(size: u64) -> [u8; memory::PARAMS] {
 pub(super) fn ctrl_with_flags(
     node: &mut Node,
     os: &mut dyn OsMemory,
-    eng: &mut TestEngine,
+    eng: &mut dyn super::channel::Engine,
     who: Caller,
     client: u32,
     object: u32,
@@ -757,7 +757,7 @@ fn sem_surf_bind_unbind_channel_dup_and_fd_export_import() {
         alloc_with(
             &mut node,
             &mut os,
-            &mut eng,
+            &mut super::channel::NoEngine,
             who_a,
             cl_a,
             sub_a,
@@ -814,9 +814,30 @@ fn sem_surf_bind_unbind_channel_dup_and_fd_export_import() {
     );
 
     // Bind notify indices [12, 13] -> registers (gpu_id, 12) and (gpu_id, 13) once.
-    bind[4..8].copy_from_slice(&2u32.to_le_bytes());
     bind[8..12].copy_from_slice(&12u32.to_le_bytes());
     bind[12..16].copy_from_slice(&13u32.to_le_bytes());
+    for (cmd, count, expected) in [
+        (0x00da_0002, 1u32, status::NOT_SUPPORTED),
+        (0x00da_0002, 0, status::OK),
+        (0x00da_0006, 0, status::OK),
+    ] {
+        bind[4..8].copy_from_slice(&count.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut super::channel::NoEngine,
+                who_a,
+                cl_a,
+                0xda01,
+                cmd,
+                0,
+                &mut bind,
+            ),
+            expected.0,
+        );
+    }
+    bind[4..8].copy_from_slice(&2u32.to_le_bytes());
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -10899,7 +10920,7 @@ fn recorded_semsurf_thresholds_share_the_rescan_budget() {
     assert!(node.classes.pending_semsurf_threshold_rescan_armed());
 }
 
-pub(super) fn assert_semsurf_notify_allocation_gate(
+pub(super) fn assert_semsurf_allocation_without_notifications(
     node: &mut Node,
     who: Caller,
     client: u32,
@@ -10924,32 +10945,31 @@ pub(super) fn assert_semsurf_notify_allocation_gate(
         ),
         status::OK.0
     );
-    let mut allocate = |engine: &mut dyn super::channel::Engine| {
+    assert_eq!(
         alloc_with(
             node,
             &mut os,
-            engine,
+            &mut NoEngine,
             who,
             client,
             subdevice,
             surface,
             CLASS_SEMAPHORE_SURFACE,
             &mut surface_params(backing),
-        )
-    };
-    assert_eq!(allocate(&mut NoEngine), status::NOT_SUPPORTED.0);
-    assert_eq!(allocate(&mut TestEngine::active()), status::OK.0);
+        ),
+        status::OK.0
+    );
 }
 
 #[test]
-fn gv100_without_semsurf_notifications_rejects_allocation() {
+fn gv100_can_allocate_semsurf_without_notifications() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
     let who = caller(332, false, 1);
     let client = root(&mut node, &who);
     let (device, subdevice) = subdevice_on(&mut node, &who, client, 0);
-    assert_semsurf_notify_allocation_gate(&mut node, who, client, device, subdevice);
+    assert_semsurf_allocation_without_notifications(&mut node, who, client, device, subdevice);
 }
 
 #[test]

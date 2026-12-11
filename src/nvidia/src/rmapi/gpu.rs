@@ -11947,9 +11947,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     i += 1;
                 }
                 let gpu_id = channel.gpu_id;
-                if !self.engine.supports_semsurf_notify(gpu_id) {
-                    return status::NOT_SUPPORTED;
-                }
                 let st = self.acquire_semsurf_notifies(gpu_id, &indices[..unique_len]);
                 if st != status::OK {
                     return st;
@@ -12308,9 +12305,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .classes
             .find(object.client, object.parent)
             .map_or(0, |parent| parent.gpu_id);
-        if !self.engine.supports_semsurf_notify(gpu_id) {
-            return status::NOT_SUPPORTED;
-        }
         if params.len() >= 16 && quad(params, 8) != 0 {
             return status::INVALID_ARGUMENT;
         }

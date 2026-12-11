@@ -3556,16 +3556,6 @@ pub(crate) fn post(
                 } else if still_waiting {
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
-            } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
-                // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
-                // interrupts on the channel's GA10x GPU when notifyIndices are bound.
-                let client = rd(top, 0);
-                let h_channel = rd(params, 0);
-                if let Some(ch) = find(client, h_channel) {
-                    if let Some(g) = ga10x::get(ch.gpu) {
-                        crate::ga10x_events::arm(g);
-                    }
-                }
             }
         }
         0x2b if top.len() >= 0x20 => {
@@ -7663,8 +7653,6 @@ unsafe fn gpu_events(
                 }
             }
         }
-        let engine_nonstall_mask = mask
-            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if !e.nonstall || e.gpu_id != gpu {
@@ -7677,15 +7665,9 @@ unsafe fn gpu_events(
             // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
             // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
             // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-            let fired_bits = if nidx == 0x23 {
-                registered += 1;
-                engine_nonstall_mask
-            } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
-                registered += 1;
-                mask & (1 << slot)
-            } else {
-                0
-            };
+            let slots = crate::ga10x_events::nonstall_notifier_mask(nidx);
+            registered += u32::from(slots != 0);
+            let fired_bits = mask & slots;
             if fired_bits == 0 {
                 continue;
             }

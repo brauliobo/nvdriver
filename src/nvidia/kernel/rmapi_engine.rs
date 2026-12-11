@@ -10253,6 +10253,12 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu).is_some()
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> NvStatus {
+        crate::ga10x::callback_events(gpu)
+            .map_or(status::NOT_SUPPORTED, |events| events.register_semsurf_notify(notify_index))
+    }
+
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.kernel_ids(gpu),

@@ -66,10 +66,17 @@ After a successful userspace `SET_VALUE`, the driver scans the waiter slab under
 the RMAPI lock for waiters on the addressed slot and its backing aliases. Waiter
 admission is bounded to 128 per client and 512 globally.
 
-The allocation gate requires an engine that reports `supports_semsurf_notify`.
-The default engine hook reports no support. The kernel pool enables support for
-published GA10x devices and active GSP sessions. On pre-GSP GV100,
-`construct_semsurf` returns `NOT_SUPPORTED` pending live notification wiring.
+In 580.178.04, the constructor (`_nv056206rm`) maps the backing and initializes
+the shared callback. `BIND_CHANNEL` (`_nv056208rm`) allocates a subdevice
+`NV01_EVENT_KERNEL_CALLBACK_EX` for each new notifier and propagates the event
+status. A zero-index bind skips event allocation. The stock non-stall notifier
+lookup returns `NV_ERR_NOT_SUPPORTED` (0x56) for unmapped indices.
+`REGISTER_WAITER` (`_nv056212rm`) resolves the optional notification handle
+and registers the waiter independently of binding the source interrupt.
+
+The live GA10x backend checks the channel GPU's non-stall vectors and arms the
+IRQ before accepting a notifier binding. Devices without a usable route can
+allocate a surface, use its counters, and bind a channel without notifier indices.
 
 This report records static evidence. The work used host fixtures and emulated
 guests. Stock hardware transcripts were outside the scope of this run.

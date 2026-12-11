@@ -654,13 +654,9 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
-    fn supports_semsurf_notify(&self, _gpu: u32) -> bool {
-        false
-    }
-
     /// Called when the first surface binding references this GPU and notification index.
     fn register_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
     }
 
     /// Called when the last surface binding for this GPU and notification index is removed.
