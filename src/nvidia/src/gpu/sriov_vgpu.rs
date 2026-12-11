@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(io.writes, [(0x001f_0008, u32::MAX)]);
 
         assert_eq!(
-            config.clear(&mut io, &mut ownership, 1, 32 * config.segment_bytes()),
+            config.clear(&mut io, &mut ownership, 1, 0, 32 * config.segment_bytes()),
             Ok(())
         );
         ownership.release();
