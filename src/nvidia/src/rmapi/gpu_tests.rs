@@ -19111,3 +19111,109 @@ mod pr10_tests {
         );
     }
 }
+
+/// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
+/// the given `PMC_BOOT_0`, PCI device and parsed VBIOS clocks, before any live reading.
+fn maxwell_vp_clocks(
+    boot0: u32,
+    device_id: u16,
+    clocks: super::nvml_ctrl::VbiosP0Clocks,
+    vps: &[u32],
+) -> Vec<(u32, u32)> {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    let mut facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, 0xa2);
+    facts.vbios_clocks = Some(clocks);
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    assert!(!node.gpus.facts(gpu_id).unwrap().live_mclk_observed);
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut query_vp = |vp_id: u32| -> (u32, u32) {
+        let node = &mut *node;
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+
+    vps.iter().map(|&vp| query_vp(vp)).collect()
+}
+
+/// A Maxwell P-state 4.0 P0 memory clock is the MCLK answer on GM10x for every virtual
+/// P-state, before any live reading, as stock reports it (`MEMORY_CLOCK_RATE`; #1251, #1279):
+/// Tesla M10 2600000 kHz (was 1752000), GTX 750 Ti 2700000 kHz, GTX 850M 900000 kHz. The
+/// graphics clocks that the table does not give keep the GM10x defaults.
+#[test]
+fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
+    let vps = [0x0000_0400, 0x0000_0800, 0x0001_0000];
+    for (device_id, p0_mclk_khz) in [
+        (0x13bdu16, 2_600_000u32),
+        (0x1380, 2_700_000),
+        (0x1391, 900_000),
+    ] {
+        let clocks = super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_mclk_khz,
+        };
+        assert_eq!(
+            maxwell_vp_clocks(0x1170_00a1, device_id, clocks, &vps),
+            [
+                (1_215_000, p0_mclk_khz),
+                (1_126_500, p0_mclk_khz),
+                (1_215_000, p0_mclk_khz)
+            ]
+        );
+    }
+}
+
+/// GM20x, which the evidence does not cover, keeps its architecture default memory clock even
+/// if a P-state 4.0 value was parsed.
+#[test]
+fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
+    let clocks = super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 0,
+        boost_gpc_khz: 0,
+        cuda_max_gpc_khz: 0,
+        p0_mclk_khz: 900_000,
+    };
+    let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
+    assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+}
