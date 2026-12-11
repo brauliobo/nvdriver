@@ -1527,7 +1527,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ..
             } => {
                 if admin_only && !caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
+                    return status::PROTECTION_FAULT;
                 }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
