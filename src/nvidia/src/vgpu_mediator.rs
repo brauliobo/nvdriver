@@ -940,8 +940,10 @@ struct PendingRpcReply {
     stat_func: u32,
     stat_seq: u32,
     status: u32,
-    control_publication_pending: bool,
 }
+
+/// `NVOS00_PARAMETERS_v03_00`, a FREE's payload: hRoot, hObjectParent, hObjectOld, status.
+const FREE_PARAMS_BYTES: usize = 16;
 
 /// Per-VF vGPU-GSP mediator state machine (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
 pub struct VgpuSession {
@@ -1847,13 +1849,8 @@ impl VgpuSession {
         let Some(pending) = self.pending_rpc_reply else {
             return Ok(());
         };
-        if pending.control_publication_pending {
+        if backend.control_publication_pending() {
             backend.complete_control_publication()?;
-            let published = PendingRpcReply {
-                control_publication_pending: false,
-                ..pending
-            };
-            self.pending_rpc_reply = Some(published);
         }
         // Rewrite the authoritative saved reply frame to `msgBuf` before publishing
         // `responseId` so any intermediate mutation during a retry window is repaired.
@@ -1922,7 +1919,6 @@ impl VgpuSession {
             stat_func,
             stat_seq,
             status,
-            control_publication_pending: false,
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -1942,19 +1938,23 @@ impl VgpuSession {
     }
 
     /// A different request takes the frame only once the saved reply is no longer needed: its control publication
-    /// must have completed at the PF first, except for a FREE, which retires that publication itself. Until then the
-    /// request is refused before it touches the frame, so the saved reply's bytes and metadata stay intact for a
-    /// retry of its own request.
+    /// must have completed at the PF first, except for a well-formed FREE (judged from its header, before anything is
+    /// read), which retires that publication itself. Until then the request is refused before it touches the frame,
+    /// so the saved reply's bytes and metadata stay intact for a retry of its own request.
     fn release_saved_reply<B: VgpuHostBackend>(
         &mut self,
         hdr: &[u8],
+        msg_buf_bytes: usize,
         backend: &mut B,
     ) -> Result<(), i32> {
-        let Some(pending) = self.pending_rpc_reply else {
+        if self.pending_rpc_reply.is_none() {
             return Ok(());
-        };
-        let free = RpcHeader::decode(hdr).is_ok_and(|h| h.function == vgpu_func::FREE);
-        if pending.control_publication_pending && !free {
+        }
+        let frame =
+            RPC_HEADER_BYTES + FREE_PARAMS_BYTES..=msg_buf_bytes.min(VGPU_MAX_RPC_FRAME_BYTES);
+        let free = RpcHeader::decode(hdr)
+            .is_ok_and(|h| h.function == vgpu_func::FREE && frame.contains(&(h.length as usize)));
+        if backend.control_publication_pending() && !free {
             backend.complete_control_publication()?;
         }
         self.abandon_pending_reply();
@@ -2023,7 +2023,7 @@ impl VgpuSession {
             0,
             &mut hdr_bytes,
         )?;
-        self.release_saved_reply(&hdr_bytes, backend)?;
+        self.release_saved_reply(&hdr_bytes, msg_buf_bytes, backend)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
@@ -2153,7 +2153,6 @@ impl VgpuSession {
                 stat_func: primary_hdr.function,
                 stat_seq: primary_hdr.sequence,
                 status,
-                control_publication_pending: backend.control_publication_pending(),
             });
             return self.publish_pending_rpc_reply(
                 backend,
@@ -2332,7 +2331,6 @@ impl VgpuSession {
             stat_func: rpc.function,
             stat_seq: rpc.sequence,
             status,
-            control_publication_pending: backend.control_publication_pending(),
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -2552,7 +2550,7 @@ impl VgpuSession {
 
             vgpu_func::FREE => {
                 // `NVOS00_PARAMETERS_v03_00`: hRoot, hObjectParent, hObjectOld, status
-                if payload.len() < 16 {
+                if payload.len() < FREE_PARAMS_BYTES {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let h_root = rd_u32(payload, 0);
@@ -4701,6 +4699,14 @@ mod tests {
                 Some(&control(2, 0x2080_0101)),
                 28
             ),
+            Err(-5)
+        );
+        let mut short_free = [0xa5u8; LEN];
+        RpcHeader::request(vgpu_func::FREE, 13, 3, 1)
+            .encode(&mut short_free[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&short_free), 29),
             Err(-5)
         );
         assert!(session.has_pending_rpc_reply());
