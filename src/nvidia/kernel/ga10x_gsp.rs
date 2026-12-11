@@ -2984,6 +2984,11 @@ impl Ga10xGsp {
         self.send(function, tx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_watches(&self) -> usize {
+        self.watched.iter().filter(|w| w.0 != 0).count()
+    }
+
     /// The replies GSP-RM has posted so far, out of those the test queued.
     #[cfg(test)]
     pub(crate) fn test_post_replies(&mut self, posted: u32) {
