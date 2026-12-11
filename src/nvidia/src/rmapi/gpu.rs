@@ -8783,7 +8783,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn device_on(&self, gpu_id: u32) -> Option<Entry> {
         self.device_on_matching(gpu_id, |_| true)
     }
-    /// The first device bound to `gpu_id` whose client matches `pred`, in table order.
+    /// The first device whose subtree GPU teardown of `gpu_id` frees and whose client matches
+    /// `pred`, in table order.
     pub fn device_on_matching(
         &self,
         gpu_id: u32,
@@ -8793,7 +8794,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .iter()
             .flatten()
             .find(|entry| {
-                entry.kind == Kind::Device && entry.gpu_id == gpu_id && pred(entry.client)
+                entry.kind == Kind::Device && self.owned_by_gpu(entry, gpu_id) && pred(entry.client)
             })
             .copied()
     }
@@ -9994,28 +9995,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.consume_dma_map(client, dma, 0, va, size)
             .map(|(r, _)| r)
     }
-    /// The depth of `entry` below its client and the nearest device on its parent chain.
-    fn ancestry(&self, entry: &Entry) -> (u32, Option<Entry>) {
+    /// The depth of `entry` below its client and the GPU whose teardown frees it. Stock
+    /// `rmapiDelPendingDevices` frees whole device subtrees, and a duplicate keeps its source GPU
+    /// (`gpuresCopyConstruct`), so the nearest device on the parent chain decides; an object
+    /// outside every device belongs to its own GPU.
+    fn gpu_owner(&self, entry: &Entry) -> (u32, u32) {
         let (mut depth, mut device, mut cur) = (0, None, *entry);
         loop {
             if device.is_none() && cur.kind == Kind::Device {
-                device = Some(cur);
+                device = Some(cur.gpu_id);
             }
             let Some(parent) = self.find(cur.client, cur.parent) else {
-                return (depth, device);
+                return (depth, device.unwrap_or(entry.gpu_id));
             };
             depth += 1;
             cur = parent;
         }
     }
-    /// Whether GPU teardown frees `entry`. Stock `rmapiDelPendingDevices` frees whole device
-    /// subtrees, and a duplicate keeps its source GPU (`gpuresCopyConstruct`), so the owning
-    /// device decides; an object outside every device belongs to its own GPU.
     fn owned_by_gpu(&self, entry: &Entry, gpu_id: u32) -> bool {
-        self.ancestry(entry)
-            .1
-            .map_or(entry.gpu_id, |device| device.gpu_id)
-            == gpu_id
+        self.gpu_owner(entry).1 == gpu_id
     }
     /// The device above a device or subdevice entry.
     fn device_of(&self, entry: &Entry) -> Option<Entry> {
@@ -10214,15 +10212,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .entries
             .iter()
             .flatten()
-            .map(|e| self.ancestry(e).0)
+            .map(|e| self.gpu_owner(e).0)
             .max();
         for depth in (0..=deepest.unwrap_or(0)).rev() {
             for idx in 0..self.entries.len() {
                 if let Some(entry) = self.entries[idx] {
-                    let (entry_depth, device) = self.ancestry(&entry);
-                    if entry_depth == depth
-                        && !should_skip_client(entry.client)
-                        && device.map_or(entry.gpu_id, |device| device.gpu_id) == gpu_id
+                    if !should_skip_client(entry.client)
+                        && self.gpu_owner(&entry) == (depth, gpu_id)
                     {
                         self.remove_object_with(entry.client, entry.handle, os, engine);
                     }
