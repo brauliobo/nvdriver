@@ -15,7 +15,7 @@ const REG_PFB_PRI_MMU_VMMU_CFG0_TU102: u32 = 0x0010_0ef8;
 pub const REG_PFB_FBHUB_VMMU_CFG0_TU102: u32 = 0x0000_a0d4;
 const REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100: u32 = 0x001f_a5d0;
 const REG_PFB_PRI_MMU_VMMU_CFG0_GH100: u32 = 0x001f_a5f8;
-const VMMU_DEFAULT_SEG_BYTES: u64 = 64 * 1024 * 1024;
+const VMMU_WORDS_PER_GFID: usize = 32;
 
 /// Sets `NV_RAMRL_ENTRY_TSG_GFID` in the first word of a TSG header.
 pub const fn encode_tsg_gfid(header: u32, gfid: u8) -> u32 {
@@ -47,51 +47,100 @@ pub struct VmmuGeometry {
     turing_registers: bool,
 }
 
+#[derive(Default)]
+struct BitmapWords {
+    known: u32,
+    words: [u32; VMMU_WORDS_PER_GFID],
+}
+
+impl BitmapWords {
+    fn contains(&self, word: u32) -> bool {
+        self.known & (1 << word) != 0
+    }
+
+    fn prior(
+        &self,
+        io: &mut impl RegisterIo,
+        offset: u32,
+        word: u32,
+        mask: u32,
+    ) -> Result<u32, NvStatus> {
+        if self.contains(word) {
+            return Ok(self.words[word as usize]);
+        }
+        if mask == u32::MAX {
+            return Ok(0);
+        }
+        read_vmmu_word(io, offset)
+    }
+
+    fn record(&mut self, word: u32, value: u32) {
+        self.words[word as usize] = value;
+        self.known |= 1 << word;
+    }
+}
+
+/// Bitmap state for one PF-owned GFID, serialized through programming and retirement.
+#[derive(Default)]
+pub struct VmmuOwnership {
+    key: u32,
+    active: bool,
+    table: BitmapWords,
+    valid: BitmapWords,
+}
+
+impl VmmuOwnership {
+    pub fn release(&mut self) {
+        self.active = false;
+        self.table.known = 0;
+    }
+
+    fn bind(&mut self, gfid: u32, words: u32, turing_registers: bool) -> Result<(), NvStatus> {
+        let key = ((turing_registers as u32) << 31) | (gfid << 16) | words;
+        if self.key != key {
+            if self.active {
+                return Err(status::INVALID_STATE);
+            }
+            self.valid.known = 0;
+            self.key = key;
+        }
+        self.active = true;
+        Ok(())
+    }
+}
+
 impl VmmuGeometry {
     pub const fn segment_bytes(self) -> u64 {
         self.segment_bytes
     }
 
-    fn segment_words(self) -> u32 {
-        self.segments_per_gfid.div_ceil(32).clamp(1, 32)
-    }
-
     pub fn framebuffer_bytes(self) -> u64 {
-        u64::from(self.segments_per_gfid.min(self.segment_words() * 32)) * self.segment_bytes
+        u64::from(self.segments_per_gfid) * self.segment_bytes
     }
 
-    pub fn read(io: &mut impl RegisterIo, family: ArchFamily, static_segment_bytes: u64) -> Self {
+    pub fn read(io: &mut impl RegisterIo, family: ArchFamily) -> Result<Self, NvStatus> {
         let turing_registers = vmmu_uses_turing_regs(family);
         let reg = if turing_registers {
             REG_PFB_PRI_MMU_VMMU_CFG0_TU102
         } else {
             REG_PFB_PRI_MMU_VMMU_CFG0_GH100
         };
-        if let Ok(cfg0) = read_vmmu_word(io, reg) {
-            let code = cfg0 & 7;
-            let segments_per_gfid = if turing_registers {
-                cfg0 >> 22
-            } else {
-                cfg0 >> 16
-            };
-            if code <= 5 && segments_per_gfid != 0 {
-                return Self {
-                    segment_bytes: (32u64 << 20) << code,
-                    segments_per_gfid,
-                    turing_registers,
-                };
-            }
-        }
-        let segment_bytes = if static_segment_bytes == 0 {
-            VMMU_DEFAULT_SEG_BYTES
+        let cfg0 = read_vmmu_word(io, reg)?;
+        let code = cfg0 & 7;
+        let segments_per_gfid = if turing_registers {
+            cfg0 >> 22
         } else {
-            static_segment_bytes
+            cfg0 >> 16
         };
-        Self {
-            segment_bytes,
-            segments_per_gfid: 512,
-            turing_registers,
+        if code > 5 || segments_per_gfid == 0 || segments_per_gfid > VMMU_WORDS_PER_GFID as u32 * 32
+        {
+            return Err(status::INVALID_STATE);
         }
+        Ok(Self {
+            segment_bytes: (32u64 << 20) << code,
+            segments_per_gfid,
+            turing_registers,
+        })
     }
 
     /// Programs a segment-aligned framebuffer span already reserved by the PF for this VF.
@@ -99,33 +148,42 @@ impl VmmuGeometry {
     pub fn program(
         self,
         io: &mut impl RegisterIo,
+        ownership: &mut VmmuOwnership,
         gfid: u32,
         base: u64,
         bytes: u64,
     ) -> Result<(), NvStatus> {
         let span = self.segment_span(gfid, base, bytes)?;
-        let (ctl, enable) = if self.turing_registers {
-            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102, 0x101)
-        } else {
-            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 0x1)
-        };
+        ownership.bind(gfid, span.2, self.turing_registers)?;
+        let (ctl, enable) = self.hypervisor_ctl();
         let value = read_vmmu_word(io, ctl)?;
         if value & enable != enable {
             io.write32(ctl, value | enable)?;
         }
 
-        self.update_table(io, gfid, span, true)
+        self.update_table(io, ownership, gfid, span, true)
     }
 
     pub fn clear(
         self,
         io: &mut impl RegisterIo,
+        ownership: &mut VmmuOwnership,
         gfid: u32,
         base: u64,
         bytes: u64,
     ) -> Result<(), NvStatus> {
         let span = self.segment_span(gfid, base, bytes)?;
-        self.update_table(io, gfid, span, false)
+        ownership.bind(gfid, span.2, self.turing_registers)?;
+        read_vmmu_word(io, self.hypervisor_ctl().0)?;
+        self.update_table(io, ownership, gfid, span, false)
+    }
+
+    fn hypervisor_ctl(self) -> (u32, u32) {
+        if self.turing_registers {
+            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102, 0x101)
+        } else {
+            (REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 0x1)
+        }
     }
 
     pub fn validate_span(self, gfid: u32, base: u64, bytes: u64) -> Result<(), NvStatus> {
@@ -137,13 +195,13 @@ impl VmmuGeometry {
         let end = start
             .checked_add(bytes / self.segment_bytes)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let words = self.segment_words();
+        let words = self.segments_per_gfid.div_ceil(32);
         if gfid == 0
             || gfid as usize >= MAX_VF_VMMU_GFIDS
             || start == end
             || !base.is_multiple_of(self.segment_bytes)
             || !bytes.is_multiple_of(self.segment_bytes)
-            || end > u64::from(self.segments_per_gfid.min(words * 32))
+            || end > u64::from(self.segments_per_gfid)
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -154,33 +212,41 @@ impl VmmuGeometry {
     fn update_table(
         self,
         io: &mut impl RegisterIo,
+        ownership: &mut VmmuOwnership,
         gfid: u32,
         (start, end, words): (u32, u32, u32),
         enable: bool,
     ) -> Result<(), NvStatus> {
         for word in start / 32..=(end - 1) / 32 {
+            if !enable && !ownership.table.contains(word) {
+                continue;
+            }
             let first = word * 32;
             let lo = start.saturating_sub(first);
             let hi = (end - first).min(32);
             let mask = (u32::MAX << lo) & (u32::MAX >> (32 - hi));
             let off = (gfid * words + word) * 4;
-            let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + off;
-            let mut valid_update = None;
-            if enable && !self.turing_registers {
+            let valid = if enable && !self.turing_registers {
                 let valid = REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + off;
-                let value = read_vmmu_word(io, valid)?;
-                if value & mask != mask {
-                    valid_update = Some((valid, value | mask));
-                }
-            }
-            let value = if mask == u32::MAX {
-                0
+                Some((valid, ownership.valid.prior(io, valid, word, mask)?))
             } else {
-                read_vmmu_word(io, table)?
+                None
             };
-            io.write32(table, if enable { value | mask } else { value & !mask })?;
-            if let Some((valid, value)) = valid_update {
-                io.write32(valid, value)?;
+            let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + off;
+            let current = ownership.table.prior(io, table, word, mask)?;
+            let value = if enable {
+                current | mask
+            } else {
+                current & !mask
+            };
+            io.write32(table, value)?;
+            ownership.table.record(word, value);
+            if let Some((valid, current)) = valid {
+                let value = current | mask;
+                if current != value {
+                    io.write32(valid, value)?;
+                }
+                ownership.valid.record(word, value);
             }
         }
         Ok(())
@@ -334,14 +400,22 @@ mod tests {
     struct Registers {
         values: BTreeMap<u32, u32>,
         writes: Vec<(u32, u32)>,
+        read_failure: Option<u32>,
+        write_failure: Option<u32>,
     }
 
     impl RegisterIo for Registers {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.read_failure == Some(offset) {
+                return Err(status::INVALID_STATE);
+            }
             Ok(self.values.get(&offset).copied().unwrap_or(0))
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.write_failure == Some(offset) {
+                return Err(status::INVALID_STATE);
+            }
             self.writes.push((offset, value));
             self.values.insert(offset, value);
             Ok(())
@@ -351,12 +425,16 @@ mod tests {
     #[test]
     fn ampere_vmmu_programs_only_the_selected_gfid_segments() {
         let mut io = Registers::default();
+        let mut ownership = VmmuOwnership::default();
         io.values.insert(0x0010_0ef8, (64 << 22) | 1);
         io.values.insert(0x001f_0010, 1);
-        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere).unwrap();
         let seg = 64 << 20;
         assert_eq!(config.segment_bytes(), seg);
-        assert_eq!(config.program(&mut io, 2, 31 * seg, 3 * seg), Ok(()));
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 2, 31 * seg, 3 * seg),
+            Ok(())
+        );
         assert_eq!(
             io.writes,
             [
@@ -370,60 +448,95 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
-            config.program(&mut io, 2, 63 * seg, 2 * seg),
+            config.program(&mut io, &mut ownership, 2, 63 * seg, 2 * seg),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(io.writes.len(), 3);
         io.writes.clear();
-        assert_eq!(config.clear(&mut io, 2, 31 * seg, 3 * seg), Ok(()));
+        assert_eq!(
+            config.clear(&mut io, &mut ownership, 2, 31 * seg, 3 * seg),
+            Ok(())
+        );
         assert_eq!(io.writes, [(0x001f_0010, 1), (0x001f_0014, 0)]);
     }
 
     #[test]
-    fn vmmu_rejects_inaccessible_enable_and_table_words() {
+    fn vmmu_propagates_independent_access_failures() {
         let mut io = Registers::default();
+        let mut ownership = VmmuOwnership::default();
         let ctl = REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102;
-        let table = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 4;
+        let offset = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 4;
         io.values.insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, 32 << 22);
-        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere).unwrap();
         let seg = config.segment_bytes();
 
         for inaccessible in [u32::MAX, 0xbadf_0101, 0xbad0_0000] {
             io.values.insert(ctl, inaccessible);
             assert_eq!(
-                config.program(&mut io, 1, 0, seg),
+                config.program(&mut io, &mut ownership, 1, 0, seg),
                 Err(status::INVALID_STATE)
             );
-            assert!(io.writes.is_empty());
-
-            io.values.insert(ctl, 0x101);
-            io.values.insert(table, inaccessible);
-            assert_eq!(
-                config.program(&mut io, 1, 0, seg),
-                Err(status::INVALID_STATE)
-            );
-            assert_eq!(config.clear(&mut io, 1, 0, seg), Err(status::INVALID_STATE));
             assert!(io.writes.is_empty());
         }
+        io.values.insert(ctl, 0x101);
+        io.read_failure = Some(offset);
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 1, 0, seg),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(config.clear(&mut io, &mut ownership, 1, 0, seg), Ok(()));
+        assert!(io.writes.is_empty());
+        io.read_failure = None;
+        io.write_failure = Some(offset);
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 1, 0, seg),
+            Err(status::INVALID_STATE)
+        );
+        assert!(io.writes.is_empty());
+        io.write_failure = None;
+        assert_eq!(config.program(&mut io, &mut ownership, 1, seg, seg), Ok(()));
+        assert_eq!(io.writes, [(offset, 2)]);
+    }
 
-        io.values.insert(table, 2);
-        assert_eq!(config.program(&mut io, 1, 0, seg), Ok(()));
-        assert_eq!(io.writes, [(table, 3)]);
+    #[test]
+    fn vmmu_rejects_unverified_geometry() {
+        let mut io = Registers::default();
+        let cfg = REG_PFB_PRI_MMU_VMMU_CFG0_GH100;
+        for word in [0, u32::MAX, 0xbadf_0000, (1025 << 16) | 1, (64 << 16) | 7] {
+            io.values.insert(cfg, word);
+            assert_eq!(
+                VmmuGeometry::read(&mut io, ArchFamily::Hopper),
+                Err(status::INVALID_STATE)
+            );
+        }
+        io.values.insert(cfg, 64 << 16);
+        io.read_failure = Some(cfg);
+        assert_eq!(
+            VmmuGeometry::read(&mut io, ArchFamily::Hopper),
+            Err(status::INVALID_STATE)
+        );
+        assert!(io.writes.is_empty());
     }
 
     #[test]
     fn ampere_can_replace_and_clear_fully_owned_vmmu_words() {
         let mut io = Registers::default();
+        let mut ownership = VmmuOwnership::default();
         io.values
             .insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, (64 << 22) | 1);
-        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere, 0);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere).unwrap();
         let bytes = 64 * config.segment_bytes();
         let first = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 8;
-        assert_eq!(config.program(&mut io, 1, 0, bytes), Ok(()));
-        assert_eq!(config.program(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(config.program(&mut io, &mut ownership, 1, 0, bytes), Ok(()));
+        assert_eq!(config.program(&mut io, &mut ownership, 1, 0, bytes), Ok(()));
         assert_eq!(io.values[&first], u32::MAX);
         assert_eq!(io.values[&(first + 4)], u32::MAX);
-        assert_eq!(config.clear(&mut io, 1, 0, bytes), Ok(()));
+        assert_eq!(
+            config.clear(&mut io, &mut ownership, 1, 0, config.segment_bytes()),
+            Ok(())
+        );
+        assert_eq!(io.values[&first], u32::MAX - 1);
+        assert_eq!(config.clear(&mut io, &mut ownership, 1, 0, bytes), Ok(()));
         assert_eq!(
             &io.writes[io.writes.len() - 2..],
             &[(first, 0), (first + 4, 0)]
@@ -433,11 +546,12 @@ mod tests {
     #[test]
     fn hopper_vmmu_programs_segment_valid_bits() {
         let mut io = Registers::default();
+        let mut ownership = VmmuOwnership::default();
         io.values.insert(0x001f_a5f8, 64 << 16);
-        let config = VmmuGeometry::read(&mut io, ArchFamily::Hopper, 0);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Hopper).unwrap();
         assert_eq!(config.segment_bytes(), 32 << 20);
         assert_eq!(
-            config.program(&mut io, 1, 0, 32 * config.segment_bytes()),
+            config.program(&mut io, &mut ownership, 1, 0, 32 * config.segment_bytes()),
             Ok(())
         );
         assert_eq!(
@@ -448,17 +562,63 @@ mod tests {
                 (0x001f_4008, u32::MAX)
             ]
         );
+        io.writes.clear();
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 1, 0, 32 * config.segment_bytes()),
+            Ok(())
+        );
+        assert_eq!(io.writes, [(0x001f_0008, u32::MAX)]);
 
-        for inaccessible in [u32::MAX, 0xbadf_0000, 0xbad0_0000] {
-            io.writes.clear();
-            io.values.insert(0x001f_0008, 0);
-            io.values.insert(0x001f_4008, inaccessible);
-            assert_eq!(
-                config.program(&mut io, 1, 0, config.segment_bytes()),
-                Err(status::INVALID_STATE)
-            );
-            assert!(io.writes.is_empty());
+        assert_eq!(
+            config.clear(&mut io, &mut ownership, 1, 0, 32 * config.segment_bytes()),
+            Ok(())
+        );
+        ownership.release();
+        io.writes.clear();
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 1, 0, config.segment_bytes()),
+            Ok(())
+        );
+        assert_eq!(io.writes, [(0x001f_0008, 1)]);
+    }
+
+    #[test]
+    fn hopper_does_not_import_an_ambiguous_bitmap_word() {
+        let mut io = Registers::default();
+        let mut ownership = VmmuOwnership::default();
+        io.values.insert(REG_PFB_PRI_MMU_VMMU_CFG0_GH100, 32 << 16);
+        io.values.insert(REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 1);
+        let config = VmmuGeometry::read(&mut io, ArchFamily::Hopper).unwrap();
+        let bytes = config.segment_bytes();
+        for reg in [
+            REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 4,
+            REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + 4,
+        ] {
+            for fault in [u32::MAX, 0xbadf_0000, 0xbad0_1234] {
+                io.values.insert(reg, fault);
+                assert_eq!(
+                    config.program(&mut io, &mut ownership, 1, 0, bytes),
+                    Err(status::INVALID_STATE)
+                );
+                assert_eq!(config.clear(&mut io, &mut ownership, 1, 0, bytes), Ok(()));
+                assert!(io.writes.is_empty());
+            }
+            io.values.remove(&reg);
         }
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 1, 0, 32 * bytes),
+            Ok(())
+        );
+        assert_eq!(config.program(&mut io, &mut ownership, 1, 0, bytes), Ok(()));
+        assert_eq!(config.clear(&mut io, &mut ownership, 1, 0, bytes), Ok(()));
+        assert_eq!(
+            io.values[&(REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 4)],
+            u32::MAX - 1
+        );
+        assert_eq!(
+            io.values[&(REG_PFB_PRI_MMU_SRIOV_VMMU_SEGMENT_VALID_BASE + 4)],
+            u32::MAX
+        );
     }
 
     #[test]

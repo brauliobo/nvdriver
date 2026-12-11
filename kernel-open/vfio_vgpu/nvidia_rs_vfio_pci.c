@@ -365,7 +365,7 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 		nv_vdev->bar3_io = ioremap(pci_resource_start(pdev, 3),
 					   nv_vdev->bar3_len);
 		if (!nv_vdev->bar3_io) {
-			ret = -ENODEV;
+			ret = -ENOMEM;
 			goto unmap;
 		}
 	}
@@ -432,7 +432,13 @@ static void nv_rs_vfio_close_device(struct vfio_device *core_vdev)
 }
 
 #if IS_ENABLED(CONFIG_IOMMUFD)
-static const struct iommufd_access_ops nv_rs_vfio_access_ops;
+static void nv_rs_vfio_access_unmap(void *data, unsigned long iova, unsigned long length)
+{
+}
+
+static const struct iommufd_access_ops nv_rs_vfio_access_ops = {
+	.unmap = nv_rs_vfio_access_unmap,
+};
 
 static void nv_rs_vfio_destroy_access(struct nv_rs_vfio_vdev *nv_vdev)
 {
@@ -518,6 +524,7 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 
 	u32 max_vecs = 1;
 
+	lockdep_assert_held(&nv_vdev->lock);
 	minsz = offsetofend(struct vfio_irq_set, count);
 	if (copy_from_user(&hdr, (void __user *)arg, minsz))
 		return -EFAULT;
