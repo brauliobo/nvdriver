@@ -660,18 +660,23 @@ static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 	return 0;
 }
 
-static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
+/* Unbinding returns the VF to the DMA API domain, so Bus Master must read back off
+ * first; otherwise the binding and the retirement stay for a retry. */
+static bool nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *owner)
 {
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
 
 	lockdep_assert_held(&nv_vdev->lock);
 #if IS_ENABLED(CONFIG_IOMMUFD)
 	if (owner->binding) {
+		if (nv_rs_vgpu_fence_vf_dma(nv_vdev->core_vdev.pdev))
+			return false;
 		iommufd_device_unbind(owner->binding);
 		owner->binding = NULL;
 	}
 #endif
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
+	return true;
 }
 
 /* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
@@ -757,9 +762,7 @@ static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 			nv_rs_vfio_take_backing_locked(owner);
 	}
 	ret = nv_rs_vfio_retire_pf_locked(owner);
-	if (!ret)
-		nv_rs_vfio_finish_retirement_locked(owner);
-	else
+	if (ret || !nv_rs_vfio_finish_retirement_locked(owner))
 		nv_rs_vfio_queue_retirement_locked(owner);
 	return ret;
 }
@@ -771,10 +774,8 @@ static void nv_rs_vfio_retire_work(struct work_struct *work)
 	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
 
 	mutex_lock(&nv_vdev->lock);
-	if (nv_rs_vfio_retire_pf_locked(owner))
+	if (nv_rs_vfio_retire_pf_locked(owner) || !nv_rs_vfio_finish_retirement_locked(owner))
 		nv_rs_vfio_queue_retirement_locked(owner);
-	else
-		nv_rs_vfio_finish_retirement_locked(owner);
 	mutex_unlock(&nv_vdev->lock);
 }
 
@@ -1199,9 +1200,8 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 		owner->vf_handle = -1;
 		if (!ret)
 			nv_rs_vfio_hand_over_binding_locked(owner);
-		else if (nv_rs_vgpu_fence_vf_dma(pdev))
+		if (!nv_rs_vfio_finish_retirement_locked(owner))
 			nv_rs_vfio_keep_blocking_binding_locked(owner);
-		nv_rs_vfio_finish_retirement_locked(owner);
 	} else {
 		nv_rs_vfio_restore_hw_reset(nv_vdev);
 	}
