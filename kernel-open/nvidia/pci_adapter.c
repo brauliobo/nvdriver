@@ -1327,7 +1327,8 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 
 /* The PF is probed again while this removed binding's VF retirement is
  * unconfirmed. Stock's own FLR (os_pci_trigger_flr: save, pcie_reset_flr,
- * restore) with every VF disabled and Bus Master saved off. */
+ * restore) with every VF disabled and Bus Master saved off. Probe holds the
+ * device lock, so the removed binding's DMA drain is confirmed here. */
 int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *p, u32 *boot0)
 {
     struct pci_dev *pdev = p->pdev;
@@ -1350,6 +1351,10 @@ int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *p, u32 *boot0)
         if (!error && (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
                        command == U16_MAX || (command & PCI_COMMAND_MASTER)))
             error = -EIO;
+        if (!error)
+            error = nv_rs_pci_quiesce_dma_locked(p);
+        if (!error)
+            WRITE_ONCE(p->removed_dma_drained, true);
         WRITE_ONCE(p->pf_reset, !error);
     }
     mutex_unlock(&p->access);
