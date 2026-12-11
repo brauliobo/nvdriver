@@ -30,7 +30,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -2075,8 +2075,6 @@ impl LiveGspSession {
             if !dma_closed {
                 dma.retire();
             }
-        } else if !backing_safe {
-            GSP_DMA_QUARANTINE.record(self.gpu_id, NativeDeviceIdentity::read(self.pci));
         }
         self.clear_dma_descriptors();
         if !self.workspace.is_null() {
@@ -2107,8 +2105,6 @@ impl LiveGspSession {
         let was_active = self.is_active();
         if let Some(dma) = self.dma.take() {
             dma.retire();
-        } else {
-            GSP_DMA_QUARANTINE.record(self.gpu_id, NativeDeviceIdentity::read(self.pci));
         }
         self.clear_dma_descriptors();
         if !self.workspace.is_null() {
@@ -2406,23 +2402,60 @@ impl NativeDeviceIdentity {
     }
 }
 
-struct DmaQuarantineEntry {
+pub(crate) struct DmaQuarantineEntry {
     next: AtomicPtr<Self>,
     gpu_id: u32,
     device: NativeDeviceIdentity,
-    refused: AtomicBool,
-    pending_hbm_baseline: AtomicU32,
+    #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+    pending_hbm_baseline: u32,
 }
 
-impl DmaQuarantineEntry {
-    fn record(&self, pending_hbm: u32) -> bool {
-        let retained = pending_hbm == 0
-            || match self.pending_hbm_baseline.compare_exchange(0, pending_hbm, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => true,
-                Err(previous) => previous == pending_hbm,
-            };
-        self.refused.store(true, Ordering::Release);
-        retained
+pub(crate) struct GspStopReservation(NonNull<DmaQuarantineEntry>);
+
+impl GspStopReservation {
+    fn allocate(gpu_id: u32, device: NativeDeviceIdentity) -> Result<Self, i32> {
+        let entry = NonNull::new(unsafe { nv_rs_clock_store_alloc(mem::size_of::<DmaQuarantineEntry>()) }
+            .cast::<DmaQuarantineEntry>()).ok_or(-12)?;
+        unsafe {
+            entry.as_ptr().write(DmaQuarantineEntry {
+                next: AtomicPtr::new(ptr::null_mut()),
+                gpu_id,
+                device,
+                pending_hbm_baseline: 0,
+            });
+        }
+        Ok(Self(entry))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn new(gpu_id: u32, dsn: u64, config: u64) -> Result<Self, i32> {
+        Self::allocate(gpu_id, NativeDeviceIdentity { dsn, config })
+    }
+
+    fn into_raw(self) -> *mut DmaQuarantineEntry {
+        let entry = self.0.as_ptr();
+        mem::forget(self);
+        entry
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn park(self, slot: &AtomicPtr<DmaQuarantineEntry>) {
+        slot.store(self.into_raw(), Ordering::Relaxed);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn take(slot: &AtomicPtr<DmaQuarantineEntry>) -> Option<Self> {
+        NonNull::new(slot.swap(ptr::null_mut(), Ordering::Relaxed)).map(Self)
+    }
+
+    pub(crate) fn publish(self, pending_hbm: u32) {
+        GSP_DMA_QUARANTINE.record(self, pending_hbm);
+    }
+}
+
+impl Drop for GspStopReservation {
+    fn drop(&mut self) {
+        unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
     }
 }
 
@@ -2435,69 +2468,26 @@ impl DmaQuarantineSet {
         Self { head: AtomicPtr::new(ptr::null_mut()) }
     }
 
-    fn find(mut head: *mut DmaQuarantineEntry, gpu_id: u32, device: NativeDeviceIdentity) -> *mut DmaQuarantineEntry {
-        while let Some(entry) = unsafe { head.as_ref() } {
-            if entry.gpu_id == gpu_id && entry.device == device {
-                return head;
-            }
-            head = entry.next.load(Ordering::Relaxed);
-        }
-        ptr::null_mut()
-    }
-
     #[inline(never)]
-    fn reserve(&self, gpu_id: u32, device: NativeDeviceIdentity) -> Result<(), i32> {
+    fn record(&self, mut reservation: GspStopReservation, pending_hbm: u32) {
+        unsafe { reservation.0.as_mut() }.pending_hbm_baseline = pending_hbm;
+        let raw = reservation.into_raw();
+        let entry = unsafe { &*raw };
         let mut head = self.head.load(Ordering::Acquire);
-        if !Self::find(head, gpu_id, device).is_null() {
-            return Ok(());
-        }
-        let raw = NonNull::new(unsafe { nv_rs_clock_store_alloc(mem::size_of::<DmaQuarantineEntry>()) }
-            .cast::<DmaQuarantineEntry>()).ok_or(-12)?;
-        unsafe {
-            raw.as_ptr().write(DmaQuarantineEntry {
-                next: AtomicPtr::new(head),
-                gpu_id,
-                device,
-                refused: AtomicBool::new(false),
-                pending_hbm_baseline: AtomicU32::new(0),
-            });
-        }
         loop {
-            match self.head.compare_exchange(head, raw.as_ptr(), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(()),
-                Err(current) if Self::find(current, gpu_id, device).is_null() => {
-                    head = current;
-                    unsafe { raw.as_ref() }.next.store(head, Ordering::Relaxed);
-                }
-                Err(_) => {
-                    unsafe { nv_rs_clock_store_free(raw.as_ptr().cast()) };
-                    return Ok(());
-                }
+            entry.next.store(head, Ordering::Relaxed);
+            match self.head.compare_exchange(head, raw, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(current) => head = current,
             }
         }
-    }
-
-    fn entry(&self, gpu_id: u32, device: NativeDeviceIdentity) -> Option<&DmaQuarantineEntry> {
-        let head = self.head.load(Ordering::Acquire);
-        unsafe { Self::find(head, gpu_id, device).as_ref() }
-    }
-
-    fn record(&self, gpu_id: u32, device: NativeDeviceIdentity) {
-        self.entry(gpu_id, device).expect("native GSP boot reserved a quarantine entry").record(0);
-    }
-
-    #[cfg(not(nv_rs_edu_guest))]
-    #[inline(never)]
-    fn record_stop(&self, gpu_id: u32, device: NativeDeviceIdentity, pending_hbm: u32) -> bool {
-        self.entry(gpu_id, device).is_some_and(|entry| entry.record(pending_hbm))
     }
 
     #[inline(never)]
     fn is_quarantined(&self, gpu_id: u32, device: Option<NativeDeviceIdentity>) -> bool {
         let mut head = self.head.load(Ordering::Acquire);
         while let Some(entry) = unsafe { head.as_ref() } {
-            if entry.gpu_id == gpu_id && entry.refused.load(Ordering::Acquire)
-                && device.is_none_or(|device| entry.device.matches(device))
+            if entry.gpu_id == gpu_id && device.is_none_or(|device| entry.device.matches(device))
             {
                 return true;
             }
@@ -2604,6 +2594,7 @@ struct NativeDma {
     identity: NativeDeviceIdentity,
     gpu_id: u32,
     retirement: DmaReservation<'static, LinuxDma>,
+    stop: GspStopReservation,
 }
 
 impl NativeDma {
@@ -2616,9 +2607,9 @@ impl NativeDma {
             .find_map(|slot| slot.reserve(pci))
             .ok_or(-28)?;
         let identity = NativeDeviceIdentity::read(pci);
-        GSP_DMA_QUARANTINE.reserve(gpu_id, identity)?;
+        let stop = GspStopReservation::allocate(gpu_id, identity)?;
         let dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
-        Ok(Self { dma, identity, gpu_id, retirement })
+        Ok(Self { dma, identity, gpu_id, retirement, stop })
     }
 
     fn gpu_id(&self) -> u32 {
@@ -2627,7 +2618,7 @@ impl NativeDma {
 
     #[inline(never)]
     fn retire(self) {
-        GSP_DMA_QUARANTINE.record(self.gpu_id(), self.identity);
+        self.stop.publish(0);
         self.retirement
             .abandon_or_retain(self.dma, |dma| dma.abandon_pci().is_ok());
     }
@@ -2685,18 +2676,8 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 static GSP_DMA_QUARANTINE: DmaQuarantineSet = DmaQuarantineSet::new();
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn reserve_gsp_quarantine_entry(gpu_id: u32, dsn: u64, config: u64) -> Result<(), i32> {
-    GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity { dsn, config })
-}
-
-#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn release_gsp_quarantine_storage() {
     unsafe { GSP_DMA_QUARANTINE.release_storage() };
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn record_gsp_stop_refusal(gpu_id: u32, dsn: u64, config: u64, pending_hbm: u32) -> bool {
-    GSP_DMA_QUARANTINE.record_stop(gpu_id, NativeDeviceIdentity { dsn, config }, pending_hbm)
 }
 
 static NEXT_GSP_SESSION_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -5562,15 +5543,20 @@ pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 pub(crate) fn gsp_stop_refusal_hbm_baseline_for_test(gpu_id: u32, dsn: u64, config: u64) -> Option<u32> {
-    GSP_DMA_QUARANTINE.entry(gpu_id, NativeDeviceIdentity { dsn, config })
-        .filter(|entry| entry.refused.load(Ordering::Acquire))
-        .map(|entry| entry.pending_hbm_baseline.load(Ordering::Relaxed))
+    let device = NativeDeviceIdentity { dsn, config };
+    let mut head = GSP_DMA_QUARANTINE.head.load(Ordering::Acquire);
+    while let Some(entry) = unsafe { head.as_ref() } {
+        if entry.gpu_id == gpu_id && entry.device == device {
+            return Some(entry.pending_hbm_baseline);
+        }
+        head = entry.next.load(Ordering::Relaxed);
+    }
+    None
 }
 
 #[cfg(test)]
 pub(crate) fn mark_native_quarantine_for_test(gpu_id: u32) {
-    GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
-    GSP_DMA_QUARANTINE.record(gpu_id, NativeDeviceIdentity::default());
+    GspStopReservation::allocate(gpu_id, NativeDeviceIdentity::default()).unwrap().publish(0);
 }
 
 #[cfg(test)]
@@ -6759,9 +6745,9 @@ mod tests {
         let device = |dsn| NativeDeviceIdentity { dsn, config: 1 };
         for dsn in 1..=32 {
             let identity = device(dsn);
-            set.reserve(gpu_id, identity).unwrap();
+            let reservation = GspStopReservation::allocate(gpu_id, identity).unwrap();
             assert!(!set.is_quarantined(gpu_id, Some(identity)));
-            set.record(gpu_id, identity);
+            set.record(reservation, 0);
         }
         assert!((1..=32).all(|dsn| set.is_quarantined(gpu_id, Some(device(dsn)))));
         assert!(set.is_quarantined(gpu_id, Some(device(0))));
@@ -6773,10 +6759,10 @@ mod tests {
     fn dma_quarantine_set_tracks_gpu_zero_and_scopes_address_history() {
         let set = DmaQuarantineSet::new();
         for gpu_id in 0..32 {
-            set.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
-            set.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
+            let reserve = || GspStopReservation::allocate(gpu_id, NativeDeviceIdentity::default()).unwrap();
+            drop(reserve());
             assert!(!set.is_quarantined(gpu_id, None));
-            set.record(gpu_id, NativeDeviceIdentity::default());
+            set.record(reserve(), 0);
         }
         assert_eq!(std::iter::successors(
             unsafe { set.head.load(Ordering::Acquire).as_ref() },
@@ -6795,11 +6781,13 @@ mod tests {
 
         let gpu_a = 0x0001_0203u32;
         let gpu_b = 0x0001_0204u32;
-        GSP_DMA_QUARANTINE.reserve(gpu_a, NativeDeviceIdentity::default()).unwrap();
+        let pci = unsafe { fixture_pci_create() };
+        let dma = NativeDma::open(pci, gpu_a).unwrap();
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
             pool.sessions[0].gpu_id = gpu_a;
+            pool.sessions[0].dma = Some(dma);
             pool.sessions[0].pci = ptr::null_mut(); // forces Falcon reset to fail
             pool.sessions[0].family = ArchFamily::Turing;
         }
@@ -6820,6 +6808,7 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_b, ptr::null_mut()), 0);
         assert_eq!(nv_rs_gpu_pm_suspend_cleanup(gpu_b, false), 0);
 
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_native_quarantine_for_test();
     }
 
@@ -6838,11 +6827,13 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu, ptr::null_mut()), PM_QUARANTINE_NONE);
 
         // Active native session with skipped teardown must be invalidated and quarantined.
-        GSP_DMA_QUARANTINE.reserve(active_gpu, NativeDeviceIdentity::default()).unwrap();
+        let pci = unsafe { fixture_pci_create() };
+        let dma = NativeDma::open(pci, active_gpu).unwrap();
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
             pool.sessions[0].gpu_id = active_gpu;
+            pool.sessions[0].dma = Some(dma);
             pool.sessions[0].pci = ptr::null_mut();
             pool.sessions[0].family = ArchFamily::Ampere;
         }
@@ -6857,6 +6848,7 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu, ptr::null_mut()), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu, ptr::null_mut()), PM_QUARANTINE_NONE);
 
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_native_quarantine_for_test();
     }
 
@@ -6877,11 +6869,13 @@ mod tests {
         crate::ga10x::reset_slots_for_test();
 
         let gpu_id = 0x0002_0010u32;
-        GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
+        let pci = unsafe { fixture_pci_create() };
+        let dma = NativeDma::open(pci, gpu_id).unwrap();
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
             pool.sessions[0].gpu_id = gpu_id;
+            pool.sessions[0].dma = Some(dma);
             pool.sessions[0].pci = ptr::null_mut();
             pool.sessions[0].family = ArchFamily::Blackwell2;
         }
@@ -6894,6 +6888,7 @@ mod tests {
         );
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, ptr::null_mut()), -5);
 
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_native_quarantine_for_test();
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -7059,10 +7054,10 @@ mod tests {
             let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
             session.gpu_id = gpu_id;
             session.pci = original;
+            session.dma = Some(NativeDma::open(original, gpu_id).unwrap());
             session.family = ArchFamily::Blackwell2;
             session.active.store(1, Ordering::Release);
         }
-        GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity::read(original)).unwrap();
         test_with_pci_register_writes(original, [(0x11_1388, 0)], None, || {
             assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id, usize::MAX, false), -5);
         });
