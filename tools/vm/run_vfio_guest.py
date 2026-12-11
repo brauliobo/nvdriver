@@ -20,13 +20,13 @@ import json
 import lzma
 import os
 import re
-import select
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -1060,11 +1060,12 @@ def run_qemu_streaming(
     profile: tuple[Path, str] | None = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
-    survives a mid-VM host panic or power loss."""
+    survives a mid-VM host panic or power loss. A reader thread drains the pipe from the
+    moment QEMU starts until it exits, so QEMU never blocks on output during the QMP
+    handshake or the run."""
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
-    deadline = time.monotonic() + timeout
     with ExitStack() as stack:
         listener = None
         if profile is not None:
@@ -1075,11 +1076,8 @@ def run_qemu_streaming(
             listener.listen(1)
             cmd = [*cmd, "-S", "-qmp", f"unix:{endpoint},server=off"]
         log_f = stack.enter_context(log_out.open("wb", buffering=0))
-        proc = subprocess.Popen(
-            list(cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        proc = subprocess.Popen(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + timeout
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
 
@@ -1092,87 +1090,40 @@ def run_qemu_streaming(
                 view = view[written:]
             os.fsync(log_f.fileno())
 
-        def _drain_available(
-            wait_s: float = 0.0,
-            stop_at: Optional[float] = None,
-        ) -> bool:
-            """Read and fsync any available bytes from `fd`; return False on EOF."""
-            while True:
-                if stop_at is not None:
-                    rem = stop_at - time.monotonic()
-                    if rem <= 0.0:
-                        return True
-                    wait_s = min(wait_s, rem)
-                r, _, _ = select.select([fd], [], [], wait_s)
-                if not r:
-                    return True
-                data = os.read(fd, 4096)
-                if not data:
-                    return False
+        def _pump() -> None:
+            while data := os.read(fd, 4096):
                 chunks.append(data)
                 _write_all(data)
-                wait_s = 0.0
 
-        def _stop_and_drain(drain_output: bool) -> None:
-            if proc.poll() is None:
+        reader = threading.Thread(target=_pump, name="qemu-output", daemon=True)
+        reader.start()
+
+        def _stop() -> None:
+            for signal_proc in (proc.terminate, proc.kill):
+                if proc.poll() is not None:
+                    return
                 try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                term_deadline = time.monotonic() + 5.0
-                while proc.poll() is None and time.monotonic() < term_deadline:
-                    if drain_output:
-                        if not _drain_available(
-                            min(0.1, max(0.0, term_deadline - time.monotonic())),
-                            stop_at=term_deadline,
-                        ):
-                            break
-                    else:
-                        try:
-                            proc.wait(timeout=max(0.0, term_deadline - time.monotonic()))
-                        except subprocess.TimeoutExpired:
-                            pass
-                        break
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
+                    signal_proc()
                     proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                except (OSError, subprocess.TimeoutExpired):
                     pass
-            if drain_output:
-                _drain_available(0.0)
 
         try:
             if profile is not None and listener is not None:
                 try:
                     resume_with_profile(listener, *profile, min(timeout, 30.0))
                 except (OSError, RuntimeError, ValueError):
-                    _stop_and_drain(drain_output=True)
+                    _stop()
                     raise
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    _stop_and_drain(drain_output=True)
-                    break
-                ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
-                if ready:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        break
-                    chunks.append(data)
-                    _write_all(data)
-                elif proc.poll() is not None:
-                    _drain_available(0.0)
-                    break
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
         finally:
-            if proc.poll() is None:
-                _stop_and_drain(drain_output=False)
+            _stop()
+            reader.join(timeout=5)
             proc.stdout.close()
-        rc = None if timed_out else proc.wait(timeout=5)
+        rc = None if timed_out else proc.returncode
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
@@ -1207,6 +1158,34 @@ def run_self_check() -> int:
         except OSError:
             pass
         _check("qemu: profile refused" in log.read_text(), "QEMU diagnostics lost on handshake failure")
+    # 0c. QEMU output is drained while the runner waits for QMP: more than a pipe holds before it connects.
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "serial.log"
+        active = Path(tmp) / "active"
+        active.write_text("0 0 0 x\n", encoding="ascii")
+        flood = 1 << 20
+        fake_qemu = [sys.executable, "-c", f"""
+import json, socket, sys
+sys.stdout.buffer.write(b"q" * {flood})
+sys.stdout.flush()
+qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+qmp.connect(sys.argv[sys.argv.index("-qmp") + 1].removeprefix("unix:").split(",")[0])
+stream = qmp.makefile("rwb")
+replies = {{"qmp_capabilities": {{}}, "query-status": {{"status": "prelaunch"}}, "cont": {{}}}}
+stream.write(json.dumps({{"QMP": {{}}}}).encode() + b"\\n")
+stream.flush()
+for line in stream:
+    command = json.loads(line)["execute"]
+    stream.write(json.dumps({{"return": replies[command]}}).encode() + b"\\n")
+    stream.flush()
+    if command == "cont":
+        break
+print("resumed")
+"""]
+        started = time.monotonic()
+        out, rc, timed_out = run_qemu_streaming(fake_qemu, log, 20.0, profile=(active, "0 0 0 x"))
+        _check(rc == 0 and not timed_out and out.endswith("resumed\n"), "QMP handshake blocked on a full output pipe")
+        _check(out.count("q") == flood and time.monotonic() - started < 10.0, "QEMU output lost or drained late")
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
