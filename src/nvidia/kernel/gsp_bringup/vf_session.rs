@@ -177,6 +177,19 @@ impl VfClient {
             && !self.pending_device.tracked()
     }
 
+    fn check_device_alloc(self, handle: u32) -> Result<(), NvStatus> {
+        if handle == 0 {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        }
+        if handle == self.device {
+            return Err(status::INSERT_DUPLICATE_NAME);
+        }
+        if self.device != 0 || self.pending_device.tracked() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
     fn record_device_alloc(&mut self, parent: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> NvStatus {
         let st = rm_status(reply.map_err(|(err, _)| err));
         if st == NvStatus::OK {
@@ -612,11 +625,10 @@ pub(crate) fn provision_vf_vmmu(
     let scrubbed =
         scrub_vf_framebuffer(gpu_id, gfid, slot.scrub_id, slot.heap, slot.base + slot.bytes - slot.heap);
     let _lock = NodeLockGuard::acquire();
-    let gpu = scrubbing_pf(gpu_id, gfid, slot.scrub_id).ok_or(EIO)?;
+    let gpu = scrubbing_pf(gpu_id, gfid, slot.scrub_id).ok_or(EBUSY)?;
     gpu.vf.slots[gfid as usize].scrub_id = 0;
     if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) || !boot_vf_plugin(gpu, gfid, slot) {
-        retire_vf_vmmu(gpu, gfid);
-        return Err(EIO);
+        return Err(if retire_vf_vmmu(gpu, gfid) { EIO } else { EBUSY });
     }
     Ok(())
 }
@@ -704,7 +716,16 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
 pub(crate) fn unprovision_vf_vmmu(gpu_id: u32, gfid: u32) -> bool {
     let _lock = NodeLockGuard::acquire();
     let Some(gpu) = pf(gpu_id) else { return false };
-    retire_vf_vmmu(gpu, gfid)
+    if gfid == 0 || gfid as usize >= gpu.vf.slots.len() {
+        return false;
+    }
+    gpu.vf.slots[gfid as usize].bytes == 0 || retire_vf_vmmu(gpu, gfid)
+}
+
+/// The VF's framebuffer span is still reserved on the PF awaiting a confirmed retirement.
+pub(crate) fn vf_retirement_pending(gpu_id: u32, gfid: u32) -> bool {
+    let _lock = NodeLockGuard::acquire();
+    pf(gpu_id).is_some_and(|gpu| gpu.vf.slots.get(gfid as usize).is_some_and(|slot| slot.retirement_pending()))
 }
 
 #[inline(never)]
@@ -953,9 +974,10 @@ fn forward_vf_alloc(
     }
     match class {
         0 | 0x41 => NvStatus::OK,
-        0x80 if object == 0 => status::INVALID_OBJECT_HANDLE,
-        0x80 if object == gpu.vf.clients[i].device => status::INSERT_DUPLICATE_NAME,
         0x80 => {
+            if let Err(st) = gpu.vf.clients[i].check_device_alloc(object) {
+                return st;
+            }
             let reply = gpu.rm_alloc_staged(client, parent, object, class, p);
             gpu.vf.clients[i].record_device_alloc(parent, object, reply)
         }
@@ -2773,6 +2795,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unconfirmed_retirement_keeps_a_failed_lease() {
+        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
+            ga10x::with_test_control_gpu(7, gsp, || {
+                let vf = &mut ga10x::get(7).unwrap().vf;
+                vf.slots[1] = ready_slot();
+                assert!(!vf_retirement_pending(7, 1));
+                ga10x::get(7).unwrap().vf.slots[1].ready = false;
+                assert!(vf_retirement_pending(7, 1));
+                assert!(!vf_retirement_pending(7, 2));
+                assert!(!vf_retirement_pending(7, u32::MAX));
+                assert!(!vf_retirement_pending(8, 1));
+            });
+        });
+    }
+
+    #[test]
+    fn a_vf_reservation_already_cleared_can_finish_retirement() {
+        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
+            ga10x::with_test_control_gpu(7, gsp, || {
+                assert!(unprovision_vf_vmmu(7, 1));
+                assert!(!unprovision_vf_vmmu(7, 0));
+            });
+        });
+    }
+
+    #[test]
     fn root_allocation_lost_reply_reserves_the_handle_until_free() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         assert_eq!(vf.record_client_alloc(0, 1, 9, Err((ETIMEDOUT, false))), Err(status::TIMEOUT));
@@ -2787,19 +2835,48 @@ mod tests {
     }
 
     #[test]
-    fn pending_device_allocation_keeps_the_active_device_until_reconciled() {
+    fn vf_client_reserves_one_device_until_confirmed_free() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
         let owner = &mut vf.clients[0];
         owner.handle = 1;
-        owner.device = 2;
-        assert_eq!(owner.record_device_alloc(1, 3, Err((ETIMEDOUT, false))), status::TIMEOUT);
+        assert_eq!(owner.check_device_alloc(2), Ok(()));
+        assert_eq!(owner.record_device_alloc(1, 2, Err((ETIMEDOUT, false))), status::TIMEOUT);
         assert!(owner.is_active());
-        assert_eq!(owner.record_device_alloc(1, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert_eq!(owner.check_device_alloc(3), Ok(()));
+        assert_eq!(owner.record_device_alloc(1, 2, Err((ETIMEDOUT, true))), status::TIMEOUT);
         assert!(!owner.is_active());
-        assert_eq!(owner.device, 2);
-        assert_eq!(owner.free_status(3, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert_eq!(owner.check_device_alloc(3), Err(status::INSUFFICIENT_RESOURCES));
+        assert_eq!(owner.free_status(2, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
         assert!(owner.is_active());
+        assert_eq!(owner.check_device_alloc(2), Ok(()));
+        assert_eq!(owner.record_device_alloc(1, 2, Ok(0)), NvStatus::OK);
+        assert_eq!(owner.check_device_alloc(2), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(owner.check_device_alloc(3), Err(status::INSUFFICIENT_RESOURCES));
         assert_eq!(owner.device, 2);
+    }
+
+    #[test]
+    fn second_device_allocation_never_reaches_firmware() {
+        let (gpu_id, gfid, client) = (7, 1, 9);
+        crate::ga10x_gsp::with_test_rm_replies(func::GSP_RM_ALLOC, &[], |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let vf = &mut ga10x::get(gpu_id).unwrap().vf;
+                vf.slots[gfid as usize] = ready_slot();
+                assert_eq!(vf.record_client_alloc(0, gfid, client, Ok(0)), Ok(0));
+                assert_eq!(vf.clients[0].record_device_alloc(client, 2, Ok(0)), NvStatus::OK);
+
+                let mut request = [0; 32];
+                wr32(&mut request, 0, client);
+                wr32(&mut request, 4, client);
+                wr32(&mut request, 8, 3);
+                wr32(&mut request, 12, 0x80);
+                assert_eq!(
+                    forward_escape_gfid(gpu_id, gfid, 0x2b, &mut request, &mut []),
+                    Some(status::INSUFFICIENT_RESOURCES)
+                );
+                assert_eq!(ga10x::get(gpu_id).unwrap().vf.clients[0].device, 2);
+            });
+        });
     }
 
     #[test]

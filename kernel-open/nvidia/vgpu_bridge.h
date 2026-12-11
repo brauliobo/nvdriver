@@ -26,9 +26,8 @@ struct nv_rs_vgpu;
 struct nv_rs_vgpu *nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid,
 				       const struct nv_rs_vgpu_profile *profile,
 				       const struct nv_rs_vgpu_host_callbacks *cbs,
-				       void *opaque);
+				       void *opaque, struct nv_rs_vgpu **pending);
 int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf);
-int nv_rs_vgpu_release_vf(struct nv_rs_vgpu *vf);
 int nv_rs_vgpu_bar0_read(struct nv_rs_vgpu *vf, u64 offset, u32 size, u64 *val_out);
 int nv_rs_vgpu_bar0_write(struct nv_rs_vgpu *vf, u64 offset, u32 size, u64 val);
 int nv_rs_vgpu_handle_doorbell(struct nv_rs_vgpu *vf, u32 token);

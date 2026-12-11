@@ -448,7 +448,8 @@ impl VgpuHostBackend for KernelVgpuBackend {
     }
 }
 
-/// Allocates and attaches a VF mediator session.
+/// Allocates and attaches a VF mediator session. When provisioning fails with the VF's span still retiring on the
+/// PF, the lease is kept without a session in `lease_out` so the caller can finish that retirement with detach.
 /// # Safety
 /// The caller serializes this lease, retains `cb_ctx` until detach, and passes a readable
 /// profile and a writable `lease_out`.
@@ -514,7 +515,14 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
         profile.vram_bytes,
         requested.plugin_heap_bytes,
     ) {
-        unsafe { free_lease(lease) };
+        if crate::gsp_bringup::vf_retirement_pending(pf_gpu_id, gfid) {
+            unsafe {
+                free_session(&mut *lease);
+                lease_out.write(lease.cast());
+            }
+        } else {
+            unsafe { free_lease(lease) };
+        }
         return err;
     }
     unsafe {
@@ -563,17 +571,6 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(lease: *mut c_void) -> i32 {
     }
     unsafe { nv_rs_vgpu_kvfree(lease) };
     0
-}
-
-/// Retires and frees a lease even when the PF cannot confirm the retirement; the PF keeps that VF's span reserved
-/// and retries its retirement before reusing the GFID.
-/// # Safety
-/// The caller owns the lease and has excluded concurrent accesses.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_vgpu_ffi_release_vf(lease: *mut c_void) -> i32 {
-    let retired = unsafe { retire_lease(lease) };
-    unsafe { nv_rs_vgpu_kvfree(lease) };
-    if retired { 0 } else { EBUSY }
 }
 
 unsafe fn live_lease(lease: *mut c_void) -> Option<&'static mut VgpuLease> {

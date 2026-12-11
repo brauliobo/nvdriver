@@ -17,7 +17,6 @@ extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid,
 				    const struct nv_rs_vgpu_profile *profile,
 				    void *cb_ctx, void **session_out);
 extern int nv_rs_vgpu_ffi_detach_vf(void *session);
-extern int nv_rs_vgpu_ffi_release_vf(void *session);
 extern int nv_rs_vgpu_ffi_bar0_read(void *session, u64 offset, u32 size,
 				    u64 *val_out);
 extern int nv_rs_vgpu_ffi_bar0_write(void *session, u64 offset, u32 size,
@@ -125,11 +124,12 @@ void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c)
 struct nv_rs_vgpu *nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid,
 				       const struct nv_rs_vgpu_profile *profile,
 				       const struct nv_rs_vgpu_host_callbacks *cbs,
-				       void *opaque)
+				       void *opaque, struct nv_rs_vgpu **pending)
 {
 	struct nv_rs_vgpu *vf;
 	int ret;
 
+	*pending = NULL;
 	if (!cbs || !cbs->read_guest_dma || !cbs->write_guest_dma)
 		return ERR_PTR(-EINVAL);
 
@@ -140,11 +140,13 @@ struct nv_rs_vgpu *nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid,
 	vf->ops = *cbs;
 	vf->opaque = opaque;
 	ret = nv_rs_vgpu_ffi_attach_vf(pf_gpu_id, gfid, profile, vf, &vf->session);
-	if (ret) {
+	if (!ret)
+		return vf;
+	if (vf->session)
+		*pending = vf;
+	else
 		kfree(vf);
-		return ERR_PTR(ret);
-	}
-	return vf;
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL(nv_rs_vgpu_attach_vf);
 
@@ -157,15 +159,6 @@ int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf)
 	return ret;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
-
-int nv_rs_vgpu_release_vf(struct nv_rs_vgpu *vf)
-{
-	int ret = nv_rs_vgpu_ffi_release_vf(vf->session);
-
-	kfree(vf);
-	return ret;
-}
-EXPORT_SYMBOL(nv_rs_vgpu_release_vf);
 
 int nv_rs_vgpu_bar0_read(struct nv_rs_vgpu *vf, u64 offset, u32 size, u64 *val_out)
 {
