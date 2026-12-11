@@ -14,6 +14,9 @@ use nv_rs_core::{
         gsp_rpc::func,
         registers::RegisterIo,
         sriov_vgpu::{encode_tsg_gfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
+        vgpu_bootload::{
+            HeapRange, VgpuBootload, BOOTLOAD_PARAMS_BYTES, CTRL_CMD_BOOTLOAD_GSP_VGPU_PLUGIN_TASK, SWIZZID_NONE,
+        },
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
     rmapi::{r620_translate::is_channel_alloc_class, status},
@@ -30,6 +33,8 @@ const GA100_RUNLIST_CFG: u32 = 0x280;
 const GA10X_RUNLIST_CFG: u32 = 0x300;
 const VF_INVALIDATE_GFID: u32 = 0x0010_0e68;
 const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
+const PLUGIN_LOG_BYTES: u64 = 0x1_0000;
+const NV2080_ENGINE_TYPE_SW: usize = 0x22;
 const COPY_PDES_BYTES: usize = 184;
 const GR_ENGINES: usize = 8;
 const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
@@ -507,11 +512,48 @@ pub(crate) fn provision_vf_vmmu(
     let _lock = NodeLockGuard::acquire();
     let gpu = scrubbing_pf(gpu_id, gfid, slot.scrub_id).ok_or(EIO)?;
     gpu.vf.slots[gfid as usize].scrub_id = 0;
-    if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) {
+    if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) || !boot_vf_plugin(gpu, gfid, slot) {
         retire_vf_vmmu(gpu, gfid);
         return Err(EIO);
     }
     Ok(())
+}
+
+/// The host vGPU manager's per-guest plugin boot (`_nv040185rm`): the VF span as one FB segment, the heap below it
+/// with the init-task, vGPU-task and kernel logs and then the control buffer at its start, and the GFID's ChID base
+/// on every engine but SW (`vgpuMgrReserveSystemChannelIDs`).
+#[inline(never)]
+fn boot_vf_plugin(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
+    let mut engines = gpu.mem.info.engine_caps;
+    engines[NV2080_ENGINE_TYPE_SW / 32] &= !(1 << (NV2080_ENGINE_TYPE_SW % 32));
+    let log = |i: u64| HeapRange { offset: i * PLUGIN_LOG_BYTES, bytes: PLUGIN_LOG_BYTES };
+    let segments = [HeapRange { offset: slot.base, bytes: slot.bytes }];
+    let request = VgpuBootload {
+        gfid,
+        swizz_id: SWIZZID_NONE,
+        engines,
+        chid_base: gfid_chid_start(gfid),
+        fb_segments: &segments,
+        segment_bytes: slot.geometry.segment_bytes(),
+        heap: HeapRange { offset: slot.heap, bytes: slot.base - slot.heap },
+        ctrl_offset: 3 * PLUGIN_LOG_BYTES,
+        logs: [log(0), log(1), log(2)],
+        profiling: false,
+    };
+    let (client, subdevice) = (gpu.mem.info.client, gpu.mem.info.subdevice);
+    let result = gpu.rm_control_in_scratch(
+        client,
+        subdevice,
+        CTRL_CMD_BOOTLOAD_GSP_VGPU_PLUGIN_TASK,
+        BOOTLOAD_PARAMS_BYTES,
+        |p| request.encode(p),
+    );
+    let st = match result {
+        Ok((st, _)) => u64::from(st),
+        Err((err, _)) => err as u64,
+    };
+    crate::ga10x_gsp::note(gpu.pci, b"vgpu: plugin bootload (gfid, status)\0", u64::from(gfid), st, 0, 0);
+    st == 0
 }
 
 fn scrubbing_pf(gpu_id: u32, gfid: u32, scrub_id: u64) -> Option<&'static mut Ga10xGpu> {
