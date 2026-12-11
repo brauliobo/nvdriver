@@ -4774,6 +4774,10 @@ pub fn release_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
 /// 0x800292 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 bytes): the handler stores the
 /// capacity 200 in the count word, then `gpuGetClassList` writes the classes and the count.
 /// With more classes than the capacity the status is 0x3a and the count word keeps 200.
+pub const fn is_gpfifo_class(class: u32) -> bool {
+    super::r620_translate::is_channel_alloc_class(class) || matches!(class, 0xc76f | 0xcb6f)
+}
+
 pub fn class_list(stage: Stage, params: &mut [u8]) -> NvStatus {
     class_list_for_arch([0x140, 0, 0], stage, params)
 }
@@ -6235,12 +6239,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// GSP-RM GPFIFO placeholder `Kind::BinaryApi` with a GPFIFO class).
     pub fn is_channel(&self, client: u32, handle: u32) -> bool {
         self.find(client, handle).is_some_and(|e| {
-            e.kind == Kind::Channel
-                || (e.kind == Kind::BinaryApi
-                    && matches!(
-                        e.instance,
-                        0xc36f | 0xc46f | 0xc56f | 0xc76f | 0xc86f | 0xc96f | 0xca6f | 0xcb6f
-                    ))
+            e.kind == Kind::Channel || (e.kind == Kind::BinaryApi && is_gpfifo_class(e.instance))
         })
     }
     /// Inserts a lightweight `Kind::BinaryApi` mirror entry for an object already
