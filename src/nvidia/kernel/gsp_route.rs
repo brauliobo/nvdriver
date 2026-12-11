@@ -1370,8 +1370,9 @@ fn validate(
 
 /// An escape the native path accepts (its size, its node): only such a request may act before native execution.
 fn accepted_escape(escape: u32, top: &[u8], control_node: bool) -> bool {
+    let class = if escape == 0x2b && top.len() >= 16 { rd(top, 12) } else { 0 };
     matches!(
-        nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
+        nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, class),
         nv_rs_core::rmapi::escape::Route::Accept { .. }
     )
 }
@@ -5389,6 +5390,12 @@ fn post_alloc(
     params: &mut [u8],
     owner: u64,
 ) -> Option<u32> {
+    if let Some(device) = retiring_device(client, object) {
+        let st = retry_device_free(&mut node.gpu_nice, device);
+        if st != 0 {
+            return Some(st);
+        }
+    }
     let mirror = |gpu: u32| Mirror {
         used: true,
         gpu,
@@ -9449,6 +9456,51 @@ mod tests {
                 drop_client(gpu, client);
             });
         });
+    }
+
+    #[test]
+    fn an_assigned_handle_a_retiring_device_holds_waits_for_that_free() {
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, func};
+        use nv_rs_core::rmapi::status;
+
+        let (gpu, owner, client, device, subdevice, new_device) = (7, 1, 2, 3, 4, 5);
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 4];
+        let replies = [
+            (func::FREE, 0, &[][..]),
+            (func::FREE, status::TIMEOUT.0, &[][..]),
+            (func::FREE, 0, &[0; 16][..]),
+            (func::GSP_RM_ALLOC, 0, &alloc_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: device, class: 0x80, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: device, object: subdevice, class: 0x2080, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: new_device, class: 0x80, ..EMPTY }));
+                assert_eq!(rm_free_object(&mut node.gpu_nice, client, client, device, true), Some(Err(crate::ga10x_gsp::EIO)));
+
+                // The native path hands out the old subdevice's handle again: the device's FREE is retried first.
+                let alloc = |node: &mut Node| post_alloc(node, client, new_device, subdevice, 0x2080, &mut [0; 4], owner);
+                assert_eq!(alloc(&mut node), Some(status::TIMEOUT.0));
+                assert!(retiring_device(client, subdevice).is_some());
+                assert_eq!(alloc(&mut node), Some(0));
+                assert_eq!(find(client, subdevice).map(|m| m.parent), Some(new_device));
+                assert!(slot_of(client, device).is_none());
+                drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
+    fn the_escape_check_routes_an_allocation_by_its_class() {
+        let mut top = [0; 0x30];
+        wr(&mut top, 12, 0x79);
+        assert!(accepted_escape(0x2b, &top, false));
+        wr(&mut top, 12, 0x41);
+        assert!(!accepted_escape(0x2b, &top, false));
+        assert!(accepted_escape(0x29, &[0; 16], true));
+        assert!(!accepted_escape(0x29, &[0; 20], true));
     }
 
     #[test]
