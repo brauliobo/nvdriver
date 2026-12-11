@@ -1132,6 +1132,9 @@ impl FbLayout {
 
 /// Level 0 (one entry: the level-1 page), level 1 (the level-2 pages), level 2 (one entry per 4 KiB image page),
 /// in one buffer: `[L0 page][L1 page][L2 pages]`.
+///
+/// Geometry reference for the layout documented by the original driver; the production allocation is
+/// page-by-page in `kernel/ga10x_gsp.rs` / `gsp_dma_adapter.c`. Tests use this to assert the sizing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Radix3 {
     pub image_pages: u64,

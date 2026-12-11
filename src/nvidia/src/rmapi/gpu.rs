@@ -2786,6 +2786,10 @@ pub enum CeState {
     Unknown,
     /// The PCE-LCE words the registers held.
     Loaded(CeMapping),
+    /// A live CE topology refresh failed to read back a confirmed mapping; blocks copy-class
+    /// admission and topology-dependent CE queries (`GET_CE_PCE_MASK`, `GET_ALL_CAPS`) until
+    /// a subsequent refresh publishes a verified `Loaded` mapping.
+    Invalidated,
 }
 
 /// Bytes and words of the GPU object that no routine of this driver produces. The values a
@@ -3102,12 +3106,18 @@ impl GpuFacts {
             // With the mapping unknown the class list is taken as unaffected, which holds
             // unless every copy engine is stubbed.
             CeState::NotLoaded | CeState::Unknown => Stage::Swept(fuse),
+            // Failed post-switch snapshot: stub all 9 copy engines so copy-class admission is
+            // blocked until a subsequent refresh reads back a verified CE mapping.
+            CeState::Invalidated => Stage::Loaded(fuse, 0x1ff),
         })
     }
     /// The class database the engine table is built from; unknown on GV100 when the copy-engine
     /// registers were not read. Maxwell/Pascal fall back to `Stage::Swept(fuse)`.
     pub fn engine_stage(&self) -> Option<Stage> {
-        if self.swept && self.ce == CeState::Unknown && self.is_gv100() {
+        if self.swept
+            && matches!(self.ce, CeState::Unknown | CeState::Invalidated)
+            && self.is_gv100()
+        {
             return None;
         }
         self.class_stage()
@@ -3124,6 +3134,27 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
+    }
+    /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
+    /// live sample arrives, then the larger of that rating (or the architecture default) and
+    /// the live clock. On Maxwell the rating comes from P-state Table 4.0 clock domain 3, which
+    /// is established for GM10x (`0x110`) only, so GM20x (`0x120`) keeps the default (#1251).
+    ///
+    /// Kept out of line so the control handler's stack frame stays within the kernel object's
+    /// 1,024-byte limit (`tools/check_kernel_module.py`).
+    #[inline(never)]
+    pub fn vp_mclk_khz(&self) -> u32 {
+        let [architecture, _, _] = self.arch();
+        let rating = match self.vbios_clocks {
+            Some(c) if architecture != 0x120 => c.p0_mclk_khz,
+            _ => 0,
+        };
+        if !self.live_mclk_observed && rating != 0 {
+            return rating;
+        }
+        let (_, _, default) = Self::arch_clock_defaults(self.boot0);
+        let p0 = if rating != 0 { rating } else { default };
+        p0.max(self.live_mclk_khz)
     }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
@@ -4701,6 +4732,54 @@ pub fn ce_all_caps_for_arch(
                     2 => 0x03e4,
                     _ => 0x03e8,
                 };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
+        0x140 => {
+            // Volta (GV100): derive presentMask and per-LCE capabilities directly from the
+            // programmed `CeMapping` (`_nv018882rm` + `_nv039741rm`) so topologies with fewer
+            // than 8 LCEs (4-GPU NV2 `0x7f`, dual-V100 NV6 `0x3f`, dual-V100 NV2 `0x1f`,
+            // PCIe `0x0f`) never advertise stubbed 0-PCE LCEs (#486) and unshared 2-PCE P2P
+            // LCEs report `0x03f0` instead of `SHARED` `0x01f2`.
+            clear(params);
+            let max_mask: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
+            let mut present = (!mapping.stubbed()) & max_mask;
+            if present == 0 {
+                present = max_mask;
+            }
+            for lce in 0..8usize {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let shared = mapping.is_lce_shared(lce);
+                let pce_count = mapping.pce_mask_for_lce(lce).count_ones();
+                let bl_bits: u16 = if !shared {
+                    0x0300
+                } else {
+                    let pipelined = if pce_count <= 2 { 0x0100 } else { 0 };
+                    let nonpipelined = if pce_count == 1 { 0x0200 } else { 0 };
+                    pipelined | nonpipelined
+                };
+                let role_bits: u16 = match lce {
+                    0 | 1 => 0x0001,
+                    2 => 0x0004,
+                    3 => 0x0008,
+                    _ => {
+                        if active_nvlink_mask != 0 {
+                            0x0010
+                        } else {
+                            0
+                        }
+                    }
+                };
+                let cap: u16 = 0x00e0 | bl_bits | role_bits | if shared { 0x0002 } else { 0 };
                 if 2 * lce + 1 < params.len() {
                     params[2 * lce] = (cap & 0xff) as u8;
                     params[2 * lce + 1] = (cap >> 8) as u8;
@@ -11290,19 +11369,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) =
-                    match gpu.vbios_clocks {
-                        Some(c) => (
-                            c.base_gpc_khz,
-                            c.boost_gpc_khz,
-                            c.cuda_max_gpc_khz,
-                            c.p0_mclk_khz,
-                        ),
-                        None => {
-                            let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
-                            (base, boost, boost, mclk)
-                        }
-                    };
+
+                // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
+                // field (a Maxwell P-state 4.0 table gives only the memory clock), so each one
+                // falls back to its architecture default independently.
+                let (d_base, d_boost, _) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                let or = |v: u32, default: u32| if v != 0 { v } else { default };
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz) =
+                    gpu.vbios_clocks.map_or((d_base, d_boost, d_boost), |c| {
+                        (
+                            or(c.base_gpc_khz, d_base),
+                            or(c.boost_gpc_khz, d_boost),
+                            or(c.cuda_max_gpc_khz, d_boost),
+                        )
+                    });
                 let gpc_khz = match idx {
                     1 => cuda_max_gpc_khz,
                     3 => boost_gpc_khz,
@@ -11313,10 +11393,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // above the VBIOS/arch baseline (e.g. GV100 HBM2 at 1107 MHz vs 877.5 MHz stock).
                 // Before a live hardware sample arrives, do not let the arch seed override a lower
                 // VBIOS P0 MCLK rating.
-                let mclk_khz = match gpu.vbios_clocks {
-                    Some(c) if !gpu.live_mclk_observed => c.p0_mclk_khz,
-                    _ => p0_mclk_khz.max(gpu.live_mclk_khz),
-                };
+                let mclk_khz = gpu.vp_mclk_khz();
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
@@ -11422,6 +11499,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 reply[0x80] = topology.present;
                 status::OK
             }
+            ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
+            ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
+                if params.len() < 8 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let eng = get(params, 0);
+                if !(9..29).contains(&eng) {
+                    return status::INVALID_ARGUMENT;
+                }
+                let lce = (eng - 9) as usize;
+                let mask = mapping.pce_mask_for_lce(lce);
+                if mask == 0 {
+                    return status::NOT_SUPPORTED;
+                }
+                put(params, 4, mask);
+                status::OK
+            }
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => ce_all_caps_for_gpu(
                     gpu.arch(),
@@ -11441,6 +11535,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,
+                CeState::Invalidated => status::INVALID_STATE,
             },
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
