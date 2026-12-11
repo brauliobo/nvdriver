@@ -2772,37 +2772,54 @@ fn query_static_layout(
     NvStatus::OK
 }
 
-/// The GR static info and every direct GR static control, each required: a blob is never reported ready with a
-/// section left zeroed.
+/// What stock `kgraphicsLoadStaticInfo` (`_nv041042rm`) does when GSP-RM fails a GR static control.
+#[derive(Clone, Copy)]
+enum GrStatic {
+    /// The load fails: the context buffers info (its own loader), the FECS record size and the PDB properties.
+    Required,
+    /// The load goes on without the control's data, so the guest's section stays zero.
+    Optional,
+}
+
+/// The GR static info and the direct GR static controls, each failing the blob only where stock's GR load fails.
+/// A size the active firmware does not declare, or a reply this layout cannot convert, always fails the blob.
 fn populate_vf_direct_gr_static(
     gr: &mut [u8],
     gr_info: &mut [u8],
     firmware_size: impl Fn(u32) -> Option<usize>,
     mut query: impl FnMut(u32, &mut [u8]) -> NvStatus,
 ) -> Result<(), NvStatus> {
-    let required = |st: NvStatus| if st == NvStatus::OK { Ok(()) } else { Err(st) };
-    required(query(STATIC_KGR_GET_INFO, gr_info))?;
-    for (src, dst) in gr_info
-        .chunks_exact(gr_info.len() / GR_ENGINES)
-        .zip(gr[..GR_INFO_GUEST_BYTES].chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES))
-    {
-        copy(&mut dst[..src.len()], src);
-        zero(&mut dst[src.len()..]);
+    let info = &mut gr[..GR_INFO_GUEST_BYTES];
+    if query(STATIC_KGR_GET_INFO, gr_info) == NvStatus::OK {
+        let guest = info.chunks_exact_mut(GR_INFO_GUEST_BYTES / GR_ENGINES);
+        for (src, dst) in gr_info.chunks_exact(gr_info.len() / GR_ENGINES).zip(guest) {
+            copy(&mut dst[..src.len()], src);
+            zero(&mut dst[src.len()..]);
+        }
+    } else {
+        zero(info);
     }
     let direct = [
-        (0x14fe0, 0x00060, 0x2080_0a2e, StaticLayout::Same),
-        (0x15040, 0x00800, 0x2080_0a30, StaticLayout::PerEngine),
-        (0x15840, 0x00680, 0x2080_0a32, StaticLayout::Same),
-        (0x15ec0, 0x00048, 0x2080_0a34, StaticLayout::Same),
-        (0x15f08, 0x03fe0, 0x2080_0b03, StaticLayout::Same),
-        (0x1cb28, 0x00140, 0x2080_0a2c, StaticLayout::Same),
-        (0x1cc68, 0x00020, 0x2080_0a3d, StaticLayout::Same),
-        (0x1cc88, 0x00100, 0x2080_0a3f, StaticLayout::Same),
-        (0x1cd88, 0x00008, 0x2080_0a48, StaticLayout::Same),
-        (0x1cd90, 0x03fe0, 0x2080_0b05, StaticLayout::Same),
+        (0x14fe0, 0x00060, 0x2080_0a2e, StaticLayout::Same, GrStatic::Optional),
+        (0x15040, 0x00800, 0x2080_0a30, StaticLayout::PerEngine, GrStatic::Optional),
+        (0x15840, 0x00680, 0x2080_0a32, StaticLayout::Same, GrStatic::Required),
+        (0x15ec0, 0x00048, 0x2080_0a34, StaticLayout::Same, GrStatic::Optional),
+        (0x15f08, 0x03fe0, 0x2080_0b03, StaticLayout::Same, GrStatic::Optional),
+        (0x1cb28, 0x00140, 0x2080_0a2c, StaticLayout::Same, GrStatic::Optional),
+        (0x1cc68, 0x00020, 0x2080_0a3d, StaticLayout::Same, GrStatic::Required),
+        (0x1cc88, 0x00100, 0x2080_0a3f, StaticLayout::Same, GrStatic::Optional),
+        (0x1cd88, 0x00008, 0x2080_0a48, StaticLayout::Same, GrStatic::Required),
+        (0x1cd90, 0x03fe0, 0x2080_0b05, StaticLayout::Same, GrStatic::Optional),
     ];
-    for (off, size, cmd, layout) in direct {
-        required(query_static_layout(firmware_size(cmd), layout, &mut gr[off..off + size], |out| query(cmd, out)))?;
+    for (off, size, cmd, layout, rule) in direct {
+        let section = &mut gr[off..off + size];
+        let mut answered = None;
+        let st = query_static_layout(firmware_size(cmd), layout, section, |out| *answered.insert(query(cmd, out)));
+        match (st, answered, rule) {
+            (NvStatus::OK, ..) => {}
+            (_, Some(_), GrStatic::Optional) => zero(section),
+            _ => return Err(st),
+        }
     }
     Ok(())
 }
@@ -3268,24 +3285,39 @@ mod tests {
     }
 
     #[test]
-    fn gr_static_info_and_every_direct_control_must_succeed_before_the_blob_is_ready() {
+    fn gr_statics_fail_the_blob_only_where_stock_s_gr_load_fails() {
+        const OPTIONAL: [(u32, usize, usize); 7] = [
+            (0x2080_0a2e, 0x14fe0, 0x00060),
+            (0x2080_0a30, 0x15040, 0x00800),
+            (0x2080_0a34, 0x15ec0, 0x00048),
+            (0x2080_0b03, 0x15f08, 0x03fe0),
+            (0x2080_0a2c, 0x1cb28, 0x00140),
+            (0x2080_0a3f, 0x1cc88, 0x00100),
+            (0x2080_0b05, 0x1cd90, 0x03fe0),
+        ];
         let sizes = |cmd| firmware_param_size(nv_rs_core::rmapi::abi::Abi::Gmc, cmd);
         let mut gr = [0; 0x20d70];
         let mut info = [0; 0xe80];
-        assert_eq!(
-            populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, _| {
-                assert_eq!(cmd, STATIC_KGR_GET_INFO);
-                NvStatus::NOT_SUPPORTED
-            }),
-            Err(NvStatus::NOT_SUPPORTED)
-        );
-        // One required direct control failing fails the blob, with that control's status.
-        assert_eq!(
-            populate_vf_direct_gr_static(&mut gr, &mut info, sizes, |cmd, _| {
-                if cmd == 0x2080_0a3f { status::INVALID_STATE } else { NvStatus::OK }
-            }),
-            Err(status::INVALID_STATE)
-        );
+        let failing = |failed: u32, st: NvStatus| move |cmd: u32, out: &mut [u8]| {
+            out.fill(0x77);
+            if cmd == failed { st } else { NvStatus::OK }
+        };
+        // GSP-RM on a GA106 refuses the SM issue throttle control; stock's GR load goes on without its data, as it
+        // does for every other optional control and for any status, so the guest's section stays zero.
+        for (cmd, off, size) in OPTIONAL.into_iter().chain([(STATIC_KGR_GET_INFO, 0, GR_INFO_GUEST_BYTES)]) {
+            for st in [NvStatus::NOT_SUPPORTED, status::INVALID_STATE] {
+                gr.fill(0x55);
+                assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, failing(cmd, st)), Ok(()));
+                assert!(gr[off..off + size].iter().all(|&b| b == 0), "{cmd:#x}");
+                assert_eq!(gr[0x1cc68], 0x77);
+            }
+        }
+        // The context buffers info, the FECS record size and the PDB properties end stock's load.
+        for cmd in [0x2080_0a32, 0x2080_0a3d, 0x2080_0a48] {
+            for st in [NvStatus::NOT_SUPPORTED, status::INVALID_STATE] {
+                assert_eq!(populate_vf_direct_gr_static(&mut gr, &mut info, sizes, failing(cmd, st)), Err(st));
+            }
+        }
         // Without the firmware's declared sizes no direct control can be asked.
         assert_eq!(
             populate_vf_direct_gr_static(&mut gr, &mut info, |_| None, |_, _| NvStatus::OK),
