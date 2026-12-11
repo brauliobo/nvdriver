@@ -524,6 +524,11 @@ fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
 }
 
+/// The mirror table for reading, without a mutable borrow (all callers hold the RM API node's lock).
+fn mirrors() -> &'static [Mirror; MAX_MIRRORS] {
+    unsafe { &*core::ptr::addr_of!(MIRRORS) }
+}
+
 fn mirror_buckets() -> &'static mut [u16; MIRROR_BUCKETS_LEN] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRROR_BUCKETS) }
 }
@@ -779,9 +784,8 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Every mirror a scan may answer with. Retiring mirrors (a device whose FREE is unconfirmed, and its subtree) are
 /// kept only for that FREE's retry and its release, which walk the table themselves.
-fn live_mirrors() -> impl Iterator<Item = &'static Mirror> {
-    let mirrors: &'static [Mirror; MAX_MIRRORS] = table();
-    mirrors[..mirror_hi()].iter().filter(|m| m.used && !m.retiring)
+fn live_mirrors() -> impl Iterator<Item = &'static Mirror> + Clone {
+    mirrors()[..mirror_hi()].iter().filter(|m| m.used && !m.retiring)
 }
 
 /// Slot index of a live mirrored object (not a client root, not retiring) via O(1) hash lookup.
@@ -3312,7 +3316,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    for m in live_mirrors() {
+    let live = live_mirrors();
+    for m in live.clone() {
         if m.gpu != gpu {
             continue;
         }
@@ -3320,7 +3325,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && live_mirrors().any(|p| {
+                    && live.clone().any(|p| {
                         p.client == m.client
                             && p.object == m.parent
                             && is_gsp_channel_class(p.class)
