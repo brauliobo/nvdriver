@@ -2156,6 +2156,20 @@ impl Ga10xGsp {
         self.stale_next = self.stale_next.wrapping_add(1);
     }
 
+    /// The record of the latest request, when the transport gave up on its reply.
+    pub(crate) fn last_request_stale(&self) -> Option<StaleMark> {
+        let index = self.stale_next.checked_sub(1)?;
+        let (function, seq) = self.stale[index % self.stale.len()];
+        (function != 0 && seq == self.rpc_seq.wrapping_sub(1)).then_some(StaleMark { function, seq, index })
+    }
+
+    /// Whether `mark`'s reply has yet to come: its record is still held, or a later record took its slot first, so
+    /// its reply can no longer be recognized.
+    pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
+        self.stale_next.wrapping_sub(mark.index) > self.stale.len()
+            || self.stale[mark.index % self.stale.len()] == (mark.function, mark.seq)
+    }
+
     fn take_stale(&mut self, function: u32, seq: u32) -> bool {
         for s in self.stale.iter_mut() {
             if s.0 == function && s.0 != 0 && s.1 == seq {
@@ -2253,6 +2267,14 @@ impl Ga10xGsp {
             }
         }
     }
+}
+
+/// A request whose reply the transport gave up on: its record, and where the record went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaleMark {
+    function: u32,
+    seq: u32,
+    index: usize,
 }
 
 impl fw::LargeRpcIo for Ga10xGsp {
@@ -2895,6 +2917,17 @@ impl Ga10xGsp {
     #[allow(dead_code)]
     pub fn dma_closed(&self) -> bool {
         !self.dma_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_send(&mut self, function: u32, tx: &[u8]) -> Result<(), i32> {
+        self.send(function, tx)
+    }
+
+    /// The replies GSP-RM has posted so far, out of those the test queued.
+    #[cfg(test)]
+    pub(crate) fn test_post_replies(&mut self, posted: u32) {
+        self.shm_wr32(self.queues.msgq_write_ptr(), posted).unwrap();
     }
 
     /// A request whose reply is not waited for (it is dropped when it comes).

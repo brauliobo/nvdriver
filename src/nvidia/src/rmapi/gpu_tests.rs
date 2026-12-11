@@ -5645,6 +5645,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             instance: 0,
             cache_instance: Some(0),
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -5668,6 +5669,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             instance: 1,
             cache_instance: Some(1),
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -5706,6 +5708,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             instance: 0,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -10064,6 +10067,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             instance: 1,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -10098,6 +10102,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             instance: 0,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -21152,6 +21157,367 @@ mod pr10_tests {
         node.close_full(&mut os, &mut eng, user_b.owner);
         assert!(!node.classes.client_has_smc_monitor(cl_b));
         assert_eq!(os.released_caps, vec![tok_a_cfg, tok_a_mon, tok_b_mon]);
+    }
+
+    #[test]
+    fn pre_gsp_nvenc_resource_lock_unlock_and_destruct_reclaim() {
+        let mut node = Box::new(Node::new());
+        let g = v100(0);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who1 = caller(1, true, 1);
+        let cl1 = root(&mut node, &who1);
+        let (st, dev1) = alloc(&mut node, &who1, cl1, CLASS_DEVICE, &device_block(cl1));
+        assert_eq!(st, 0);
+        let (st, sub1) = alloc(&mut node, &who1, dev1, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let who2 = caller(2, true, 1);
+        let cl2 = root(&mut node, &who2);
+        let (st, dev2) =
+            alloc_for_client(&mut node, &who2, cl2, cl2, CLASS_DEVICE, &device_block(cl2));
+        assert_eq!(st, 0);
+        let (st, sub2) = alloc_for_client(&mut node, &who2, cl2, dev2, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut os = TestOs::default();
+        let mut eng = NoEngine;
+        let run_lock = |node: &mut Node,
+                        os: &mut TestOs,
+                        eng: &mut NoEngine,
+                        who: Caller,
+                        cl: u32,
+                        sub: u32,
+                        cmd: u32,
+                        kind: u32|
+         -> u32 {
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&sub.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&4u32.to_le_bytes());
+            let mut params = kind.to_le_bytes();
+            run_escape(
+                node,
+                os,
+                eng,
+                who,
+                escape::RM_CONTROL,
+                &mut req,
+                &mut params,
+            )
+        };
+
+        // Default (`unlock_nvenc_sessions = true`): >8 concurrent kind=0 NVENC locks succeed.
+        for _ in 0..16 {
+            assert_eq!(
+                run_lock(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who1,
+                    cl1,
+                    sub1,
+                    CMD_GPU_ACQUIRE_RESOURCE_LOCK,
+                    0,
+                ),
+                0
+            );
+        }
+        // Destroying client 1 reclaims all 16 held kind=0 locks automatically.
+        let mut free_req = [0u8; 16];
+        free_req[0..4].copy_from_slice(&cl1.to_le_bytes());
+        free_req[4..8].copy_from_slice(&cl1.to_le_bytes());
+        free_req[8..12].copy_from_slice(&cl1.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_req,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(
+            node.gpus
+                .facts(gpu_id)
+                .map(|g| g.props.resource_locks)
+                .unwrap_or([99; 3]),
+            [0, 0, 0]
+        );
+
+        // With `unlock_nvenc_sessions = false`, stock 8-session cap applies and a non-holder
+        // cannot steal locks via spurious release.
+        node.gpus
+            .facts_mut(gpu_id)
+            .unwrap()
+            .props
+            .unlock_nvenc_sessions = false;
+        let cl3 = root(&mut node, &who1);
+        let (st, dev3) =
+            alloc_for_client(&mut node, &who1, cl3, cl3, CLASS_DEVICE, &device_block(cl3));
+        assert_eq!(st, 0);
+        let (st, sub3) = alloc_for_client(&mut node, &who1, cl3, dev3, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        for _ in 0..8 {
+            assert_eq!(
+                run_lock(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who1,
+                    cl3,
+                    sub3,
+                    CMD_GPU_ACQUIRE_RESOURCE_LOCK,
+                    0,
+                ),
+                0
+            );
+        }
+        assert_eq!(
+            run_lock(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                sub2,
+                CMD_GPU_ACQUIRE_RESOURCE_LOCK,
+                0,
+            ),
+            0x69
+        );
+        // Non-holding client 2 calling release must not decrement client 3's held locks.
+        assert_eq!(
+            run_lock(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                sub2,
+                CMD_GPU_RELEASE_RESOURCE_LOCK,
+                0,
+            ),
+            0
+        );
+        assert_eq!(
+            run_lock(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                sub2,
+                CMD_GPU_ACQUIRE_RESOURCE_LOCK,
+                0,
+            ),
+            0x69
+        );
+        // Destroying subdevice 3 reclaims all 8 locks so client 2 can acquire again.
+        let mut free_sub3 = [0u8; 16];
+        free_sub3[0..4].copy_from_slice(&cl3.to_le_bytes());
+        free_sub3[4..8].copy_from_slice(&dev3.to_le_bytes());
+        free_sub3[8..12].copy_from_slice(&sub3.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_sub3,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(
+            run_lock(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who2,
+                cl2,
+                sub2,
+                CMD_GPU_ACQUIRE_RESOURCE_LOCK,
+                0,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn dup_subdevice_does_not_reclaim_source_resource_locks() {
+        let mut node = Box::new(Node::new());
+        let g = v100(0);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who1 = caller(1, true, 1);
+        let who2 = caller(2, true, 1);
+        let cl1 = root(&mut node, &who1);
+        let cl2 = root(&mut node, &who2);
+        let (st, dev1) =
+            alloc_for_client(&mut node, &who1, cl1, cl1, CLASS_DEVICE, &device_block(cl1));
+        assert_eq!(st, 0);
+        let (st, sub1) = alloc_for_client(&mut node, &who1, cl1, dev1, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let (st, dev2) =
+            alloc_for_client(&mut node, &who2, cl2, cl2, CLASS_DEVICE, &device_block(cl2));
+        assert_eq!(st, 0);
+        let (st, sub2) = alloc_for_client(&mut node, &who2, cl2, dev2, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let mut os = TestOs::default();
+        let mut eng = NoEngine;
+
+        let acquire = |node: &mut Node,
+                       os: &mut TestOs,
+                       eng: &mut NoEngine,
+                       who: Caller,
+                       cl: u32,
+                       sub: u32|
+         -> u32 {
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&sub.to_le_bytes());
+            req[8..12].copy_from_slice(&CMD_GPU_ACQUIRE_RESOURCE_LOCK.to_le_bytes());
+            req[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&4u32.to_le_bytes());
+            let mut params = 2u32.to_le_bytes(); // kind 2 (limit 1)
+            run_escape(
+                node,
+                os,
+                eng,
+                who,
+                escape::RM_CONTROL,
+                &mut req,
+                &mut params,
+            )
+        };
+
+        // Acquire the single kind-2 lock on sub1.
+        assert_eq!(acquire(&mut node, &mut os, &mut eng, who1, cl1, sub1), 0);
+        assert_eq!(node.gpus.facts(gpu_id).unwrap().props.resource_locks[2], 1);
+
+        // Duplicate sub1 into sub1_dup under dev1.
+        let sub1_dup = 0x50b2u32;
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl1.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev1.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&sub1_dup.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl1.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&sub1.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut [],
+            ),
+            0
+        );
+
+        // Freeing the duplicate must NOT decrement sub1's held kind-2 lock.
+        let mut free_dup = [0u8; 16];
+        free_dup[0..4].copy_from_slice(&cl1.to_le_bytes());
+        free_dup[4..8].copy_from_slice(&dev1.to_le_bytes());
+        free_dup[8..12].copy_from_slice(&sub1_dup.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_dup,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(node.gpus.facts(gpu_id).unwrap().props.resource_locks[2], 1);
+        assert_eq!(acquire(&mut node, &mut os, &mut eng, who2, cl2, sub2), 0x69);
+
+        // Freeing the actual holder sub1 reclaims the lock so client 2 can acquire it.
+        let mut free_sub1 = [0u8; 16];
+        free_sub1[0..4].copy_from_slice(&cl1.to_le_bytes());
+        free_sub1[4..8].copy_from_slice(&dev1.to_le_bytes());
+        free_sub1[8..12].copy_from_slice(&sub1.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who1,
+                escape::RM_FREE,
+                &mut free_sub1,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(node.gpus.facts(gpu_id).unwrap().props.resource_locks[2], 0);
+        assert_eq!(acquire(&mut node, &mut os, &mut eng, who2, cl2, sub2), 0);
+    }
+
+    #[test]
+    fn current_pstate_reports_p8_for_525mhz_idle_and_p0_for_555mhz_boot() {
+        let mut node = Box::new(Node::new());
+        let g = v100(0);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(1, true, 1);
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc_for_client(&mut node, &who, cl, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc_for_client(&mut node, &who, cl, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let mut os = TestOs::default();
+        let mut eng = NoEngine;
+
+        let read_pstate = |node: &mut Node, os: &mut TestOs, eng: &mut NoEngine| -> u32 {
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&sub.to_le_bytes());
+            req[8..12].copy_from_slice(&CMD_PERF_GET_CURRENT_PSTATE.to_le_bytes());
+            req[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&4u32.to_le_bytes());
+            let mut params = [0u8; 4];
+            assert_eq!(
+                run_escape(
+                    node,
+                    os,
+                    eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut req,
+                    &mut params
+                ),
+                0
+            );
+            u32::from_le_bytes(params)
+        };
+
+        // 525 MHz (NDIV 70) P8 idle clock -> P8 (0x100).
+        node.gpus.facts_mut(gpu_id).unwrap().live_gpc_khz = 525_000;
+        node.gpus.facts_mut(gpu_id).unwrap().live_pstate_low_power = false;
+        assert_eq!(read_pstate(&mut node, &mut os, &mut eng), 0x100);
+
+        // 555 MHz P0 boot clock (Active) -> P0 (0x1).
+        node.gpus.facts_mut(gpu_id).unwrap().live_gpc_khz = 555_000;
+        node.gpus.facts_mut(gpu_id).unwrap().live_pstate_low_power = false;
+        assert_eq!(read_pstate(&mut node, &mut os, &mut eng), 0x1);
+
+        // 555 MHz LowPower idle clock -> P8 (0x100).
+        node.gpus.facts_mut(gpu_id).unwrap().live_pstate_low_power = true;
+        assert_eq!(read_pstate(&mut node, &mut os, &mut eng), 0x100);
     }
 }
 

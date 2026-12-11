@@ -940,14 +940,22 @@ pub struct VgpuSessionStats {
 }
 
 /// The replies the mediator still owes the guest, each kept under its own request ID: the saved reply of the last
-/// dispatched request (its bytes in `frame_buf`) and a FREE executed while that reply waits for publication. A retry
-/// of either request is answered from its own entry, and neither entry's retry or refusal touches the other. An
-/// entry goes when its own acknowledgment completes, or when a newer request the mediator admits or answers shows
-/// the guest moved on from it.
+/// dispatched request (its bytes in one of the session's two frames) and a FREE executed while that reply waits for
+/// publication. A retry of either request is answered from its own entry, and neither entry's retry or refusal
+/// touches the other. A newer request is read into the frame the saved reply does not occupy, so reading it cannot
+/// disturb either entry; an entry goes only when its own acknowledgment completes, or when a newer request is
+/// admitted or answered, which shows the guest moved on from it.
 #[derive(Clone, Copy)]
 struct RpcReplies {
-    saved: Option<PendingRpcReply>,
+    saved: Option<SavedReply>,
     free: Option<ExecutedFree>,
+}
+
+/// The saved reply and the frame that holds its bytes.
+#[derive(Clone, Copy)]
+struct SavedReply {
+    reply: PendingRpcReply,
+    frame: usize,
 }
 
 impl RpcReplies {
@@ -1061,9 +1069,11 @@ pub struct VgpuSession {
     large_rpc_expected: usize,
     large_rpc_received: usize,
     large_rpc_next_seq: u32,
-    /// Single scratch frame buffer (128 KiB max) kept in the session struct so stack frames
-    /// stay far below `tools/check_kernel_module.py`'s 1,024-byte kernel limit.
-    frame_buf: [u8; VGPU_MAX_RPC_FRAME_BYTES],
+    /// Two request frames (128 KiB max each) kept in the session struct so stack frames stay far below
+    /// `tools/check_kernel_module.py`'s 1,024-byte kernel limit: requests are read into and dispatched from
+    /// `frames[staging]`, and a saved reply keeps its frame until a newer request is admitted or answered.
+    frames: [[u8; VGPU_MAX_RPC_FRAME_BYTES]; 2],
+    staging: usize,
 }
 
 impl VgpuSession {
@@ -1152,7 +1162,8 @@ impl VgpuSession {
             large_rpc_expected: 0,
             large_rpc_received: 0,
             large_rpc_next_seq: 0,
-            frame_buf: [0u8; VGPU_MAX_RPC_FRAME_BYTES],
+            frames: [[0u8; VGPU_MAX_RPC_FRAME_BYTES]; 2],
+            staging: 0,
         }
     }
 
@@ -2041,7 +2052,7 @@ impl VgpuSession {
         msg_buf_bytes: usize,
         resp_gpa: u64,
     ) -> Result<(), i32> {
-        let Some(pending) = self.replies.saved else {
+        let Some(SavedReply { reply: pending, frame }) = self.replies.saved else {
             return Ok(());
         };
         if backend.control_publication_pending() {
@@ -2053,7 +2064,7 @@ impl VgpuSession {
             msg_bar2_off,
             msg_buf_bytes,
             backend,
-            &self.frame_buf[..pending.reply_len],
+            &self.frames[frame][..pending.reply_len],
         )?;
         self.acknowledge(backend, resp_gpa, pending)?;
         self.replies.saved = None;
@@ -2205,14 +2216,17 @@ impl VgpuSession {
         err_hdr.rpc_result = status;
         err_hdr.rpc_result_private = status;
         err_hdr
-            .encode(&mut self.frame_buf[..RPC_HEADER_BYTES])
+            .encode(&mut self.frames[self.staging][..RPC_HEADER_BYTES])
             .map_err(|_| -22)?;
-        self.replies.saved = Some(PendingRpcReply {
+        self.replies.saved = Some(SavedReply {
+            reply: PendingRpcReply {
             request_id,
             reply_len: RPC_HEADER_BYTES,
             stat_func,
             stat_seq,
             status,
+        },
+            frame: self.staging,
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -2248,17 +2262,19 @@ impl VgpuSession {
             .filter(|_| self.replies.saved.is_some() && backend.control_publication_pending())
     }
 
-    /// Any other request takes the frame only once the saved reply is no longer needed: its control publication
-    /// must have completed at the PF first. Until then the request is refused before it touches the frame, so the
-    /// saved reply's bytes and metadata stay intact for a retry of its own request.
-    fn release_saved_reply<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
-        if self.replies.saved.is_none() {
+    /// Before any other request is read, the saved reply's control publication must complete at the PF; until it
+    /// does, the request is refused unread. The request is then read into the frame the saved reply does not hold,
+    /// so the reply stays intact for a retry of its own request until the new one is admitted or answered.
+    fn stage_beside_saved_reply<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
+        let Some(saved) = self.replies.saved else {
             return Ok(());
-        }
+        };
         if backend.control_publication_pending() {
             backend.complete_control_publication()?;
         }
-        self.abandon_pending_reply();
+        if saved.frame == self.staging {
+            self.staging ^= 1;
+        }
         Ok(())
     }
 
@@ -2322,8 +2338,8 @@ impl VgpuSession {
                 );
             }
         }
-        if let Some(pending) = self.replies.saved {
-            if pending.request_id == request_id {
+        if let Some(saved) = self.replies.saved {
+            if saved.reply.request_id == request_id {
                 return self.publish_pending_rpc_reply(
                     backend,
                     msg_ap,
@@ -2359,7 +2375,7 @@ impl VgpuSession {
                 backend,
             );
         }
-        self.release_saved_reply(backend)?;
+        self.stage_beside_saved_reply(backend)?;
         let mut rpc = match RpcHeader::decode(&hdr_bytes) {
             Ok(h) => h,
             Err(_) => {
@@ -2426,10 +2442,7 @@ impl VgpuSession {
                 && self
                     .large_rpc_received
                     .checked_add(chunk_len)
-                    .is_some_and(|end| end <= self.frame_buf.len());
-            if fits && chunk_len == remaining {
-                self.admit_request(self.large_rpc_hdr.function, backend)?;
-            }
+                    .is_some_and(|end| end <= VGPU_MAX_RPC_FRAME_BYTES);
             if !fits {
                 self.large_rpc_active = false;
                 return self.write_rpc_error_and_ack(
@@ -2454,9 +2467,12 @@ impl VgpuSession {
                     msg_buf_bytes,
                     backend,
                     RPC_HEADER_BYTES as u64,
-                    &mut self.frame_buf
+                    &mut self.frames[self.staging]
                         [self.large_rpc_received..self.large_rpc_received + chunk_len],
                 )?;
+            }
+            if chunk_len == remaining {
+                self.admit_request(self.large_rpc_hdr.function, backend)?;
             }
             self.large_rpc_received += chunk_len;
             self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
@@ -2480,16 +2496,19 @@ impl VgpuSession {
             // deliver output bytes past 4096 in a single guest-compatible transfer.
             let write_len = self.large_rpc_received.min(msg_buf_bytes);
             primary_hdr.length = write_len as u32;
-            let _ = primary_hdr.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
+            let _ = primary_hdr.encode(&mut self.frames[self.staging][..RPC_HEADER_BYTES]);
             // Retain the completed reply before the first write so a retry after either a
             // `msgBuf` or `responseId` I/O failure resumes publication without re-dispatching.
-            self.replies.saved = Some(PendingRpcReply {
+            self.replies.saved = Some(SavedReply {
+            reply: PendingRpcReply {
                 request_id,
                 reply_len: write_len,
                 stat_func: primary_hdr.function,
                 stat_seq: primary_hdr.sequence,
                 status,
-            });
+            },
+            frame: self.staging,
+        });
             return self.publish_pending_rpc_reply(
                 backend,
                 msg_ap,
@@ -2525,10 +2544,10 @@ impl VgpuSession {
                 msg_buf_bytes,
                 backend,
                 RPC_HEADER_BYTES as u64,
-                &mut self.frame_buf[RPC_HEADER_BYTES..frame_len],
+                &mut self.frames[self.staging][RPC_HEADER_BYTES..frame_len],
             )?;
         }
-        let _ = rpc.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
+        let _ = rpc.encode(&mut self.frames[self.staging][..RPC_HEADER_BYTES]);
 
         // Extend frame read/write length beyond fixed `rpc.length` for `RM_API_CONTROL` (204)
         // (`0x20 + paramsSize`) and `GSP_RM_ALLOC` (103) (`0x20 + paramsSize`) (`rpc.c:6019, 11773`).
@@ -2544,7 +2563,7 @@ impl VgpuSession {
         };
         let mut effective_len = frame_len;
         if let Some(params_offset) = control_offset {
-            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], params_offset) as usize;
+            let params_size = rd_u32(&self.frames[self.staging][RPC_HEADER_BYTES..], params_offset) as usize;
             let Some(full_len) = (RPC_HEADER_BYTES + 0x20)
                 .checked_add(params_size)
                 .map(|n| n.max(frame_len))
@@ -2586,7 +2605,7 @@ impl VgpuSession {
                     msg_buf_bytes,
                     backend,
                     frame_len as u64,
-                    &mut self.frame_buf[frame_len..full_len],
+                    &mut self.frames[self.staging][frame_len..full_len],
                 )?;
                 effective_len = full_len;
             }
@@ -2596,19 +2615,19 @@ impl VgpuSession {
             let expected_total = if rpc.function == vgpu_func::ALLOC_MEMORY
                 && frame_len >= RPC_HEADER_BYTES + 0x3c
             {
-                let pte_count = (rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x38) >> 16) as usize;
+                let pte_count = (rd_u32(&self.frames[self.staging][RPC_HEADER_BYTES..], 0x38) >> 16) as usize;
                 Some((RPC_HEADER_BYTES + 0x40 + pte_count.saturating_mul(8), false))
             } else if rpc.function == vgpu_func::GSP_RM_CONTROL
                 && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
                 && frame_len >= RPC_HEADER_BYTES + 0x28
             {
-                let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x10) as usize;
+                let params_size = rd_u32(&self.frames[self.staging][RPC_HEADER_BYTES..], 0x10) as usize;
                 Some(((RPC_HEADER_BYTES + 0x28).saturating_add(params_size), true))
             } else if rpc.function == vgpu_func::ALLOC_OBJECT
                 && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
                 && frame_len >= RPC_HEADER_BYTES + 0x18
             {
-                let param_len = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x10) as usize;
+                let param_len = rd_u32(&self.frames[self.staging][RPC_HEADER_BYTES..], 0x10) as usize;
                 Some(((RPC_HEADER_BYTES + 0x18).saturating_add(param_len), true))
             } else {
                 None
@@ -2622,7 +2641,6 @@ impl VgpuSession {
                         VGPU_MAX_RPC_FRAME_BYTES
                     };
                     if total <= max_allowed {
-                        self.abandon_pending_reply();
                         self.large_rpc_active = true;
                         self.large_rpc_hdr = rpc;
                         self.large_rpc_expected = total;
@@ -2655,15 +2673,18 @@ impl VgpuSession {
         if rpc.rpc_result_private == rpc_result::RPC_PENDING {
             rpc.rpc_result_private = status;
         }
-        let _ = rpc.encode(&mut self.frame_buf[..RPC_HEADER_BYTES]);
+        let _ = rpc.encode(&mut self.frames[self.staging][..RPC_HEADER_BYTES]);
         // Retain the completed reply before the first write so a retry after either a
         // `msgBuf` or `responseId` I/O failure resumes publication without re-dispatching.
-        self.replies.saved = Some(PendingRpcReply {
+        self.replies.saved = Some(SavedReply {
+            reply: PendingRpcReply {
             request_id,
             reply_len: effective_len,
             stat_func: rpc.function,
             stat_seq: rpc.sequence,
             status,
+        },
+            frame: self.staging,
         });
         self.publish_pending_rpc_reply(
             backend,
@@ -2681,7 +2702,7 @@ impl VgpuSession {
         payload_len: usize,
         backend: &mut B,
     ) -> u32 {
-        let payload = &mut self.frame_buf[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+        let payload = &mut self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
         match rpc.function {
             vgpu_func::NOP => rpc_result::SUCCESS,
 
@@ -2767,7 +2788,7 @@ impl VgpuSession {
                 }
                 let h_client = rd_u32(payload, 0);
                 let st =
-                    backend.rm_alloc(h_client, h_client, h_client, rm_class::NV01_ROOT, payload);
+                    backend.rm_alloc(h_client, 0, h_client, rm_class::NV01_ROOT, payload);
                 rpc.rpc_result_private = st;
                 st
             }
@@ -3323,6 +3344,8 @@ pub struct MockVgpuHostBackend {
     pub control_count: u32,
     pub control_publication_error: i32,
     publication_pending: bool,
+    /// The object whose FREE retires the pending publication.
+    publication_owner: u32,
     /// Status a FREE returns; a refused FREE retires nothing, so it leaves a pending publication pending.
     free_status: u32,
     /// A guest read at this address fails, as an unmapped page would.
@@ -3366,6 +3389,7 @@ impl MockVgpuHostBackend {
             control_count: 0,
             control_publication_error: 0,
             publication_pending: false,
+            publication_owner: 0,
             free_status: rpc_result::SUCCESS,
             fail_read_gpa: None,
             fail_write_gpa: None,
@@ -3519,9 +3543,9 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         rpc_result::SUCCESS
     }
 
-    fn rm_free(&mut self, _client: u32, _parent: u32, _object: u32) -> u32 {
+    fn rm_free(&mut self, _client: u32, _parent: u32, object: u32) -> u32 {
         self.free_count += 1;
-        if self.free_status == rpc_result::SUCCESS {
+        if self.free_status == rpc_result::SUCCESS && object == self.publication_owner {
             self.publication_pending = false;
         }
         self.free_status
@@ -3539,9 +3563,10 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         Ok(())
     }
 
-    fn rm_control(&mut self, _client: u32, _object: u32, cmd: u32, params: &mut [u8]) -> u32 {
+    fn rm_control(&mut self, _client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32 {
         self.control_count += 1;
         self.publication_pending = self.control_publication_error != 0;
+        self.publication_owner = object;
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
@@ -5291,6 +5316,121 @@ mod tests {
             assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
             assert_eq!(backend.control_count, 1);
         }
+    }
+
+    fn arch_info_control(seq: u32) -> [u8; RPC_HEADER_BYTES + 0x28 + 16] {
+        let mut control = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, seq, 1)
+            .encode(&mut control[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut control[RPC_HEADER_BYTES..], 8, CTRL_CMD_MC_GET_ARCH_INFO);
+        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        control
+    }
+
+    fn ring(session: &mut VgpuSession, backend: &mut MockVgpuHostBackend, frame: Option<&[u8]>, id: u32) -> Result<(), i32> {
+        if let Some(frame) = frame {
+            backend.write_guest_mem(MSG_GPA, frame).unwrap();
+        }
+        backend.write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes()).unwrap();
+        session.service_message_doorbell(backend)
+    }
+
+    #[test]
+    fn freeing_another_object_leaves_the_control_publication_pending() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        assert_eq!(ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27), Err(-5));
+
+        let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut free[RPC_HEADER_BYTES..], 8, 5);
+        assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
+        assert!(backend.control_publication_pending() && session.has_pending_rpc_reply());
+
+        // The publication still cannot complete, so request 27 is not published yet.
+        assert_eq!(ring(&mut session, &mut backend, None, 27), Err(-5));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
+        backend.control_publication_error = 0;
+        assert_eq!(ring(&mut session, &mut backend, None, 27), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
+        assert_eq!(backend.control_count, 1);
+    }
+
+    #[test]
+    fn a_new_request_that_cannot_be_read_leaves_the_saved_reply_for_its_retry() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        assert_eq!(ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27), Err(-5));
+        backend.control_publication_error = 0;
+
+        // The publication completes and request 28's header is readable, but its payload is not.
+        backend.fail_read_gpa = Some(MSG_GPA + RPC_HEADER_BYTES as u64);
+        assert_eq!(ring(&mut session, &mut backend, Some(&arch_info_control(2)), 28), Err(-14));
+        backend.fail_read_gpa = None;
+        assert!(session.has_pending_rpc_reply());
+
+        // Request 27 is still answered from its saved reply, without a second control.
+        assert_eq!(ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
+        assert_eq!(backend.control_count, 1);
+        assert_eq!(ring(&mut session, &mut backend, Some(&arch_info_control(2)), 28), Ok(()));
+        assert_eq!(backend.control_count, 2);
+    }
+
+    #[test]
+    fn a_final_continuation_that_cannot_be_read_leaves_the_free_record_for_its_retry() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.control_publication_error = -5;
+        assert_eq!(ring(&mut session, &mut backend, Some(&arch_info_control(1)), 27), Err(-5));
+
+        // FREE 28 runs behind the saved reply, but its responseId cannot be written.
+        let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Err(-14));
+        backend.fail_write_gpa = None;
+        assert_eq!(backend.free_count, 1);
+        backend.control_publication_error = 0;
+
+        // A fragmented CONTROL starts, and its final continuation cannot be read.
+        let params_size = 5000usize;
+        let first_len = VGPU_MAX_SINGLE_RPC_BYTES;
+        let cont_payload_len = RPC_HEADER_BYTES + 0x28 + params_size - first_len;
+        let mut first = [0u8; VGPU_MAX_SINGLE_RPC_BYTES];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, (first_len - RPC_HEADER_BYTES) as u32, 20, 1)
+            .encode(&mut first[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(&mut first, RPC_HEADER_BYTES + 8, CTRL_CMD_MC_GET_ARCH_INFO);
+        wr_u32(&mut first, RPC_HEADER_BYTES + 0x10, params_size as u32);
+        assert_eq!(ring(&mut session, &mut backend, Some(&first), 29), Ok(()));
+        let mut last = [0u8; 2048];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, cont_payload_len as u32, 21, 1)
+            .encode(&mut last[..RPC_HEADER_BYTES])
+            .unwrap();
+        backend.fail_read_gpa = Some(MSG_GPA + RPC_HEADER_BYTES as u64);
+        assert_eq!(
+            ring(&mut session, &mut backend, Some(&last[..RPC_HEADER_BYTES + cont_payload_len]), 30),
+            Err(-14)
+        );
+        backend.fail_read_gpa = None;
+
+        // FREE 28 is still answered from its record, without freeing again.
+        assert_eq!(ring(&mut session, &mut backend, Some(&free), 28), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
+        assert_eq!(backend.free_count, 1);
+        assert_eq!(backend.control_count, 1);
     }
 
     #[test]

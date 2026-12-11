@@ -1295,6 +1295,9 @@ pub struct Channel {
     /// Handle of the RM-allocated 0xa06c group when the channel's parent was a Device
     /// (`bAllocatedByRm`); 0 when the caller supplied a group.
     pub rm_group: u32,
+    /// Hardware TSG id of the owning group, preserved across `retire_pending` so
+    /// method buffers stay mapped until deferred channel retirement completes.
+    pub group_id: u32,
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
@@ -1614,6 +1617,11 @@ impl<A: RmAlloc> Table<A> {
                     .iter()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
+                && !self
+                    .channels
+                    .iter()
+                    .flatten()
+                    .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == *id)
         })
     }
 
@@ -1748,7 +1756,17 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
-        engine.method_buffers_free(group.gpu, group.id);
+        // Keep the group's fault method buffers mapped until every unretired
+        // member channel has confirmed retirement so CE_SHIM cannot fault or
+        // alias recycled BAR2 slots while a bound channel is still draining.
+        let has_unretired_member = self
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == group.gpu && ch.retire_pending && ch.group_id == group.id);
+        if !has_unretired_member {
+            engine.method_buffers_free(group.gpu, group.id);
+        }
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -2381,6 +2399,7 @@ impl<A: RmAlloc> Table<A> {
             enable_staged: false,
             flag_3b0,
             rm_group,
+            group_id: group.id,
             retire_pending: false,
         });
         if group.in_use && !flag_3b0 {
@@ -4327,8 +4346,8 @@ impl<A: RmAlloc> Table<A> {
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 if ch.bound {
                     if engine.unbind(ch.gpu, ch.id) != status::OK {
-                        // Keep the channel and its hardware slot reserved until CCSR unbind
-                        // succeeds.
+                        // Keep the channel, its group_id, and its BAR2 method buffers
+                        // reserved until CCSR unbind succeeds.
                         continue;
                     }
                     if let Some(slot) = self.channels[idx].as_mut() {
@@ -4336,6 +4355,20 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
                 self.free_channel_instance(engine, idx, &ch);
+                let gid = ch.group_id;
+                let group_still_owned = self
+                    .groups
+                    .iter()
+                    .flatten()
+                    .any(|g| g.gpu == ch.gpu && g.id == gid)
+                    || self
+                        .channels
+                        .iter()
+                        .flatten()
+                        .any(|other| other.gpu == ch.gpu && other.group_id == gid);
+                if !group_still_owned {
+                    engine.method_buffers_free(ch.gpu, gid);
+                }
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
@@ -5173,6 +5206,7 @@ mod unit_tests {
                 physical: 0,
                 gpu: 0,
                 group: shared_group_handle,
+                group_id: 0,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -5477,6 +5511,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -5694,6 +5729,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -5923,6 +5959,7 @@ mod unit_tests {
                 physical: 0,
                 gpu: 0,
                 group,
+                group_id: 0,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -6167,6 +6204,7 @@ mod unit_tests {
             physical: 0xc572_0001,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6244,6 +6282,7 @@ mod unit_tests {
             physical: 0xc572_0002,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6577,6 +6616,7 @@ mod unit_tests {
             physical: 0xc572_0001,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6619,6 +6659,7 @@ mod unit_tests {
             physical: 0xc572_0002,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6732,6 +6773,7 @@ mod unit_tests {
                     physical: 0xc572_0000 | id,
                     gpu: 0,
                     group,
+                    group_id: 0,
                     share: 0,
                     space: 0,
                     veid: 0,
