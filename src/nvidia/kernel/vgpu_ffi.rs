@@ -4,6 +4,7 @@
 //! dispatches trapped VF BAR0 reads/writes and doorbells through [`VgpuSession`] and
 //! the physical GPU's GSP-RM session.
 
+use crate::gsp_bringup::VfEscapeOutcome;
 use core::{ffi::c_void, mem, ptr};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u64 as rd_u64};
@@ -78,7 +79,10 @@ fn forward_pf_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
-    crate::gsp_bringup::forward_escape_gfid(pf_gpu_id, gfid, escape, top, params)
+    match crate::gsp_bringup::forward_escape_gfid(pf_gpu_id, gfid, escape, top, params)? {
+        VfEscapeOutcome::Complete(st) => Some(st),
+        VfEscapeOutcome::ControlAcceptedUnpublished => None,
+    }
 }
 
 struct KernelVgpuBackend {
@@ -88,6 +92,7 @@ struct KernelVgpuBackend {
     static_data: *mut u8,
     gr_static: *mut u8,
     blobs_ready: *mut bool,
+    control_publication_pending: bool,
 }
 
 impl KernelVgpuBackend {
@@ -99,6 +104,7 @@ impl KernelVgpuBackend {
             static_data: slot.static_data,
             gr_static: slot.gr_static,
             blobs_ready: ptr::addr_of_mut!(slot.blobs_ready),
+            control_publication_pending: false,
         }
     }
 
@@ -332,12 +338,25 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x04, object);
         wr_u32(&mut top, 0x08, cmd);
         wr_u32(&mut top, 0x18, params.len() as u32);
-        if let Some(st) = forward_pf_escape(self.pf_gpu_id, self.gfid, 0x2a, &mut top, params) {
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::gsp_bringup::log_vgpu_gsp_trace(self.pf_gpu_id, 73, cmd, st.0);
-            return st.0;
-        }
-        rpc_result::NOT_SUPPORTED
+        let st = match crate::gsp_bringup::forward_escape_gfid(self.pf_gpu_id, self.gfid, 0x2a, &mut top, params) {
+            Some(VfEscapeOutcome::Complete(st)) => st.0,
+            Some(VfEscapeOutcome::ControlAcceptedUnpublished) => {
+                self.control_publication_pending = true;
+                rpc_result::SUCCESS
+            }
+            None => rpc_result::NOT_SUPPORTED,
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_bringup::log_vgpu_gsp_trace(self.pf_gpu_id, 73, cmd, st);
+        st
+    }
+
+    fn control_publication_pending(&self) -> bool {
+        self.control_publication_pending
+    }
+
+    fn complete_control_publication(&mut self) -> Result<(), i32> {
+        crate::gsp_bringup::complete_vf_control_publication(self.pf_gpu_id, self.gfid)
     }
 
     fn rm_dup_object(
