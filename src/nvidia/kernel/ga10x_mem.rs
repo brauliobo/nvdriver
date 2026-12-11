@@ -1360,11 +1360,11 @@ impl Ga10xMem {
                 };
                 self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
                     .map_err(|e| (e, done))?;
+                done += n_big * 16;
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
                     self.zero_ptes(small_pt, pt_idx, n_big * 16).map_err(|error| (error, done))?;
                 }
-                done += n_big * 16;
                 continue;
             }
 
@@ -1770,6 +1770,7 @@ pub(crate) struct PraminFixture {
     pub read_error_at: u32,
     pub reads: u32,
     pub retirement_tree: bool,
+    pub big_pt: bool,
     pub flush_stuck: bool,
     pub invalidate_error: bool,
     pub invalidate_count: u32,
@@ -1802,6 +1803,23 @@ fn failed_parent_write_releases_the_unpublished_table() {
     assert_eq!(mem.publish_table(0x1000_0000, 0x2000, pde_vid(0x2000)), Err(EIO));
     assert_eq!(backing, 0);
     assert_eq!(pramin.writes, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn failed_small_pt_clear_reports_all_written_big_pages() {
+    let mut pramin = PraminFixture {
+        retirement_tree: true, big_pt: true, write_error: EIO, read_error_at: u32::MAX,
+        ..PraminFixture::default()
+    };
+    let mut bitmap = 1;
+    Ga10xMem::with_test_context_backing(&mut pramin, &mut bitmap, |mem| {
+        assert_eq!(
+            mem.map4k_range_vram_flags_tracked(0x1000_0000, 0, 0x200_0000, 16, 0, false, false),
+            Err((EIO, 16))
+        );
+    });
+    assert_eq!((pramin.writes, pramin.pde), (1, 0x20_0001));
 }
 
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {

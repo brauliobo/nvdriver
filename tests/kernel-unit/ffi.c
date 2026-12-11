@@ -116,6 +116,7 @@ struct pramin_fixture {
     u32 read_error_at;
     u32 reads;
     bool retirement_tree;
+    bool big_pt;
     bool flush_stuck;
     bool invalidate_error;
     u32 invalidate_count;
@@ -142,7 +143,7 @@ int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64
         return -EIO;
     if (fixture->retirement_tree) {
         if (window == 0x1003 && offset == 0x700000)
-            *value = 0;
+            *value = fixture->big_pt ? (0x10001000 >> 4) | 4 : 0;
         else if (window >= 0x1000 && window <= 0x1003 &&
                  offset == (window == 0x1003 ? 0x700008 : 0x700000))
             *value = ((u64)(window + 1) << 12) | 4;
@@ -171,7 +172,7 @@ int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 c
 {
     struct pramin_fixture *fixture = pci;
     if (!fixture || !fixture->retirement_tree || selector != 0x1700 ||
-        window != 0x1004 || offset != 0x700000 || count != 2)
+        window != 0x1004 || offset != 0x700000 || count != (fixture->big_pt ? 32 : 2))
         abort();
     if (fixture->write_error)
         return fixture->write_error;
@@ -181,7 +182,16 @@ int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 c
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
+int nv_rs_ga10x_bar0_write_vram_ptes(void *pci, u64 offset, u64 phys, u64 step, u64 flags, u32 count)
+{
+    struct pramin_fixture *fixture = pci;
+    if (!fixture || !fixture->big_pt || offset != 0x701000 ||
+        phys != 0x2000000 || step != 0x10000 || flags != 1 || count != 1)
+        abort();
+    fixture->pde = (phys >> 4) | flags;
+    fixture->writes++;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)

@@ -152,6 +152,13 @@ impl<const N: usize> ContextBacking<N> {
         Ok(())
     }
 
+    fn retire_on_error(&mut self, mem: &mut Ga10xMem, result: Result<(), i32>) -> Result<(), i32> {
+        if result.is_err() {
+            self.retire(mem)?;
+        }
+        result
+    }
+
     fn retry_promotion(&mut self, mem: &mut Ga10xMem) -> Result<(), i32> {
         if self.promotion_unconfirmed {
             return Err(ga10x_gsp::EIO);
@@ -1961,7 +1968,8 @@ pub(crate) fn gr_object_alloc(
                         context.va[id as usize] = va;
                         context.mapped[id as usize] = buf_sz;
                     }
-                    map_ctx_buf(g, root, va, buf_pa, buf_sz, sys, true, read_only)?;
+                    let mapping = map_ctx_buf(g, root, va, buf_pa, buf_sz, sys, true, read_only);
+                    g.objs.tsg[t].context.retire_on_error(&mut g.mem, mapping)?;
                 }
                 let o = 0x30 + 0x20 * n;
                 if init_buf {
@@ -1975,8 +1983,8 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            g.mem.fb_flush()?;
-            g.mem.tlb_invalidate(root)?;
+            let publication = g.mem.fb_flush().and_then(|()| g.mem.tlb_invalidate(root));
+            g.objs.tsg[t].context.retire_on_error(&mut g.mem, publication)?;
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
@@ -2129,11 +2137,12 @@ pub(crate) fn media_object_alloc(
         if vas_root != 0 {
             let mut off = 0u64;
             while off < sz {
-                g.mem.map4k(vas_root, va + off, pa + off, false)?;
+                let mapping = g.mem.map4k(vas_root, va + off, pa + off, false);
+                g.objs.chan[c].falcon_context.retire_on_error(&mut g.mem, mapping)?;
                 off += 0x1000;
             }
-            g.mem.fb_flush()?;
-            g.mem.tlb_invalidate(vas_root)?;
+            let publication = g.mem.fb_flush().and_then(|()| g.mem.tlb_invalidate(vas_root));
+            g.objs.chan[c].falcon_context.retire_on_error(&mut g.mem, publication)?;
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
         } else {
@@ -2694,6 +2703,26 @@ mod tests {
             assert!(!context.retiring);
             assert_eq!(context.pa, [0]);
             assert_eq!((bitmap, fixture.pde, fixture.invalidate_count), (0, 0, invalidates + 1));
+        }
+    }
+
+    #[test]
+    fn failed_context_mapping_retires_immediately_when_possible() {
+        use crate::ga10x_gsp::{EIO, ETIMEDOUT};
+        use crate::ga10x_mem::PraminFixture;
+
+        for flush_stuck in [false, true] {
+            let mut context = ContextBacking::new(0x1000_0000, [0x2000], [0x1000], [0], [0x1000]);
+            let mut fixture = PraminFixture {
+                pde: 1, retirement_tree: true, read_error_at: u32::MAX, flush_stuck, ..PraminFixture::default()
+            };
+            let mut bitmap = 1;
+            Ga10xMem::with_test_context_backing(&mut fixture, &mut bitmap, |mem| {
+                let expected = if flush_stuck { ETIMEDOUT } else { EIO };
+                assert_eq!(context.retire_on_error(mem, Err(EIO)), Err(expected));
+            });
+            assert_eq!(bitmap, u64::from(flush_stuck));
+            assert_eq!(fixture.pde, 0);
         }
     }
 
