@@ -81,6 +81,14 @@ impl PendingPdeCopy {
         self.client != 0
     }
 
+    fn permits_guest_free(&self, client: u32) -> bool {
+        !self.active() || self.client != client
+    }
+
+    fn should_reconcile(retry: bool, reply: Result<u32, (i32, bool)>) -> bool {
+        reply == Ok(NvStatus::OK.0) || (retry && reply.is_ok() && !ga10x::is_ga10x_ambiguous_staged(reply))
+    }
+
     fn retry_entries(&self, client: u32, object: u32, handle: u32, request: &[u8])
         -> Result<Option<[u64; 3]>, NvStatus>
     {
@@ -885,14 +893,16 @@ pub(crate) fn forward_escape_gfid(
         _ => return None,
     };
     let client = rd32(top, 0);
+    let pending = &gpu.vf.pending_pde_copies[gfid as usize];
     let st = match escape {
         0x2b if is_gpfifo_class(rd32(top, 12)) => NvStatus::NOT_SUPPORTED,
-        0x2b if gpu.vf.pending_pde_copies[gfid as usize].active() => status::INVALID_STATE,
+        0x2b | 0x34 if pending.active() => status::INVALID_STATE,
         0x2b => match ensure_vf_client(gpu, gfid, client) {
             Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
             Err(st) => st,
         },
         0x29 if rd32(top, 8) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
+        0x29 if !pending.permits_guest_free(client) => status::INVALID_STATE,
         0x29 => gpu.vf.client(gfid, client).map_or(status::INVALID_CLIENT, |i| {
             free_vf_object(gpu, i, rd32(top, 4), rd32(top, 8))
         }),
@@ -1035,8 +1045,8 @@ fn forward_vf_control(
     if cmd == CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES {
         return forward_vf_copy_server_reserved_pdes(gpu, i, slot, object, p);
     }
-    if gpu.vf.pending_pde_copies[gpu.vf.clients[i].gfid as usize].active() {
-        return status::INVALID_STATE;
+    if let Err(st) = complete_vf_pending_page_updates(gpu, gpu.vf.clients[i].gfid) {
+        return st;
     }
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
         return NvStatus::NOT_SUPPORTED;
@@ -1206,7 +1216,7 @@ fn forward_vf_copy_server_reserved_pdes(
     if unconfirmed && index.is_some() && retry.is_none() {
         gpu.vf.pending_pde_copies[slot_index].record(client, object, handle, block, pre_entries);
     }
-    let rewrite = if st == NvStatus::OK {
+    let rewrite = if PendingPdeCopy::should_reconcile(retry.is_some(), reply) {
         gpu.vf.slots[slot_index].pdb_flush_pending |= retry.is_some();
         if convert_vf_reserved_pdes_to_gpa(
             &gpu.mem,
@@ -1293,6 +1303,9 @@ pub(crate) fn vf_alloc_memory_gsp(
     let Some(slot) = gpu.vf.slot(gfid) else {
         return Some(status::INVALID_STATE);
     };
+    if gpu.vf.pending_pde_copies[gfid as usize].active() {
+        return Some(status::INVALID_STATE);
+    }
     if let Err(st) = gpu.vf.active_client(gfid, client)
         .and_then(|_| check_vf_object_allocation(gpu, client, device, memory))
     {
@@ -1466,9 +1479,7 @@ fn alloc_vf_channel(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let slot = gpu.vf.slot(gfid).ok_or(status::INVALID_STATE)?;
-    if gpu.vf.pending_pde_copies[gfid as usize].active() {
-        return Err(status::INVALID_STATE);
-    }
+    complete_vf_pending_page_updates(gpu, gfid)?;
     let client_index = gpu.vf.active_client(gfid, client)?;
     if let Some(ch) = gpu
         .vf
@@ -1843,6 +1854,13 @@ fn complete_vf_pdb_flush(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), i32> {
         mem.fb_flush()?;
         vf_tlb_invalidate(mem, gfid, 0)
     })
+}
+
+fn complete_vf_pending_page_updates(gpu: &mut Ga10xGpu, gfid: u32) -> Result<(), NvStatus> {
+    if gpu.vf.pending_pde_copies[gfid as usize].active() {
+        return Err(status::INVALID_STATE);
+    }
+    complete_vf_pdb_flush(gpu, gfid).map_err(|err| rm_status(Err(err)))
 }
 
 #[inline(never)]
@@ -3028,13 +3046,25 @@ mod tests {
 
         pending.record(1, 2, 2, &request, [0, 0, 0x201]);
         assert!(pending.active());
+        assert!(!pending.permits_guest_free(1));
+        assert!(pending.permits_guest_free(4));
         assert_eq!(pending.retry_entries(1, 2, 2, &request), Ok(Some([0, 0, 0x201])));
         assert_eq!(pending.retry_entries(1, 2, 3, &request), Err(status::INVALID_STATE));
         let mut other_request = request;
         other_request[0x18] = 1;
         assert_eq!(pending.retry_entries(1, 2, 2, &other_request), Err(status::INVALID_STATE));
         pending.clear();
+        assert!(pending.permits_guest_free(1));
         assert_eq!(pending.retry_entries(1, 2, 2, &other_request), Ok(None));
+    }
+
+    #[test]
+    fn pde_retry_reconciles_only_after_a_definite_firmware_reply() {
+        assert!(PendingPdeCopy::should_reconcile(true, Ok(status::INVALID_OBJECT_HANDLE.0)));
+        assert!(!PendingPdeCopy::should_reconcile(false, Ok(status::INVALID_OBJECT_HANDLE.0)));
+        assert!(!PendingPdeCopy::should_reconcile(true, Ok(status::TIMEOUT.0)));
+        assert!(!PendingPdeCopy::should_reconcile(true, Err((ENOMEM, false))));
+        assert!(!PendingPdeCopy::should_reconcile(true, Err((EIO, true))));
     }
 
     #[test]
