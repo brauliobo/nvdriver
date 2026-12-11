@@ -127,3 +127,12 @@ fn refuses_what_the_host_wrapper_refuses() {
         invalid
     );
 }
+
+#[test]
+fn vgpu_mgr_config_matches_the_r580_post_load_call() {
+    // _nv031219rm 0x5dbc70..0x5dbca5: byte 0x38(%rbp) = _nv042363rm(), r9 = 1, ecx = 0x2080400b
+    let mut out = [0u8; SET_VGPU_MGR_CONFIG_PARAMS_BYTES];
+    encode_set_vgpu_mgr_config(&mut out).unwrap();
+    assert_eq!((CTRL_CMD_SET_VGPU_MGR_CONFIG, out), (0x2080_400b, [1]));
+    assert!(encode_set_vgpu_mgr_config(&mut []).is_err());
+}

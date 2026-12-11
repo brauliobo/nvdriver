@@ -678,7 +678,7 @@ pub(crate) struct Ga10xGsp {
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
     /// An SR-IOV PF: GSP-RM boots with vGPU plugin offload (`RMSetSriovMode`, `gspVFInfo`, the vGPU WPR heap).
-    vgpu_host: bool,
+    pub(crate) vgpu_host: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: DmaBuf,
     ucodes: [DmaBuf; MAX_UCODE_RUNS],

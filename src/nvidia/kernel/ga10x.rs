@@ -583,6 +583,10 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
     }
 
+    fn vgpu_host(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).vgpu_host }
+    }
+
     /// The GPU's and its root port's PCIe Link Capabilities registers, read now (`cpu_rm_info`).
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         let (mut gpu, mut root) = (0u32, 0u32);
@@ -1795,11 +1799,35 @@ impl Ga10xGpu {
                 u64::from(self.mem.ce_stubbed),
             );
         }
+        if self.vgpu_host() {
+            self.set_vgpu_mgr_config()?;
+        }
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
         Ok(())
+    }
+
+    /// `_gpuSetVgpuMgrConfig`: the vGPU host's `gpuStatePostLoad` step, whose failure fails the load as on stock.
+    #[inline(never)]
+    fn set_vgpu_mgr_config(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::vgpu_bootload::{
+            encode_set_vgpu_mgr_config, CTRL_CMD_SET_VGPU_MGR_CONFIG, SET_VGPU_MGR_CONFIG_PARAMS_BYTES,
+        };
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let st = match self.rm_control_in_scratch(
+            c,
+            s,
+            CTRL_CMD_SET_VGPU_MGR_CONFIG,
+            SET_VGPU_MGR_CONFIG_PARAMS_BYTES,
+            encode_set_vgpu_mgr_config,
+        ) {
+            Ok((st, _)) => u64::from(st),
+            Err((e, _)) => e as u64,
+        };
+        ga10x_gsp::note(self.pci, b"vgpu: SET_VGPU_MGR_CONFIG (status)\0", st, 0, 0, 0);
+        if st == 0 { Ok(()) } else { Err(EIO) }
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown

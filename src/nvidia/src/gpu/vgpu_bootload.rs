@@ -6,6 +6,11 @@ use crate::le::idx::{put_u32, put_u64, zero};
 use crate::rmapi::status;
 
 pub const CTRL_CMD_BOOTLOAD_GSP_VGPU_PLUGIN_TASK: u32 = 0x2080_4001;
+/// `NV2080_CTRL_CMD_VGPU_MGR_INTERNAL_SET_VGPU_MGR_CONFIG`, which the 580.178.04 `gpuStatePostLoad` (`_nv031219rm`)
+/// sends on a vGPU host. GSP-RM's handler (ELF text 0x1459254) only records the flag in its vGPU manager.
+pub const CTRL_CMD_SET_VGPU_MGR_CONFIG: u32 = 0x2080_400b;
+/// `NV2080_CTRL_VGPU_MGR_INTERNAL_SET_VGPU_MGR_CONFIG_PARAMS`: `bSupportHeterogeneousTimeSlicedVgpuTypes` alone.
+pub const SET_VGPU_MGR_CONFIG_PARAMS_BYTES: usize = 1;
 pub const BOOTLOAD_PARAMS_BYTES: usize = 0x19d8;
 /// `NV2080_ENGINE_TYPE_LAST`: `chidOffset[]` entries, indexed by NV2080 engine type.
 pub const BOOTLOAD_ENGINES: usize = 0x54;
@@ -93,6 +98,16 @@ impl VgpuBootload<'_> {
         out[PROFILING] = u8::from(self.profiling);
         Ok(())
     }
+}
+
+/// `SET_VGPU_MGR_CONFIG` as `_gpuSetVgpuMgrConfig` fills it: `kvgpumgrIsHeterogeneousVgpuTypeSupported`
+/// (`_nv042363rm`) is true on a KVM host whose vGPU VFIO driver is present, which a VFIO-mediated PF always is.
+pub fn encode_set_vgpu_mgr_config(out: &mut [u8]) -> Result<(), u32> {
+    let [heterogeneous, ..] = out else {
+        return Err(status::INVALID_ARGUMENT.0);
+    };
+    *heterogeneous = 1;
+    Ok(())
 }
 
 #[cfg(test)]
