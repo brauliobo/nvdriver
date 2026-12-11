@@ -613,18 +613,9 @@ struct nv_rs_unix_event {
     u16 reserved;
 };
 
-#define NV_RS_SEMSURF_EVENTS_MAX 512
-#define NV_RS_SEMSURF_EVENTS_EMPTY_FILE_RESERVE 128
-#define NV_RS_SEMSURF_EVENTS_PER_FILE 128
-#define NV_RS_SEMSURF_EVENTS_PER_UID 128
-static LIST_HEAD(nv_rs_semsurf_event_credits);
-static unsigned int nv_rs_semsurf_events_outstanding;
-
 struct nv_rs_semsurf_event {
     struct nv_rs_unix_event data;
     struct list_head link;
-    struct list_head credit;
-    kuid_t uid;
     struct nv_rs_rmapi_file *context;
 };
 
@@ -745,8 +736,6 @@ static void nv_rs_rmapi_context_put(struct nv_rs_rmapi_file *context)
 static void nv_rs_semsurf_event_free(struct nv_rs_semsurf_event *event)
 {
     lockdep_assert_held(&nv_rs_rmapi_lock);
-    list_del(&event->credit);
-    nv_rs_semsurf_events_outstanding--;
     nv_rs_rmapi_context_put(event->context);
     kfree(event);
 }
@@ -9127,32 +9116,14 @@ u64 nv_rs_rmapi_semsurf_event_reserve(u64 owner)
 {
     struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_semsurf_event *event;
-    unsigned int outstanding, limit;
-    unsigned int uid_credits = 0;
-    kuid_t uid = current_uid();
 
     lockdep_assert_held(&nv_rs_rmapi_lock);
-    outstanding = refcount_read(&context->semsurf_event_refs) - 1;
-    limit       = NV_RS_SEMSURF_EVENTS_MAX;
-    if (outstanding)
-        limit -= NV_RS_SEMSURF_EVENTS_EMPTY_FILE_RESERVE;
-    if (nv_rs_semsurf_events_outstanding >= limit || outstanding >= NV_RS_SEMSURF_EVENTS_PER_FILE)
-        return 0;
-
-    list_for_each_entry(event, &nv_rs_semsurf_event_credits, credit) {
-        if (uid_eq(event->uid, uid) && ++uid_credits == NV_RS_SEMSURF_EVENTS_PER_UID)
-            return 0;
-    }
-
     event = kmalloc(sizeof(*event), GFP_KERNEL);
     if (!event)
         return 0;
 
     event->context = context;
-    event->uid     = uid;
-    list_add(&event->credit, &nv_rs_semsurf_event_credits);
     refcount_inc(&context->semsurf_event_refs);
-    nv_rs_semsurf_events_outstanding++;
     return (u64)(unsigned long)event;
 }
 

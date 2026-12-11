@@ -66,15 +66,16 @@ After a successful userspace `SET_VALUE`, the driver scans the waiter slab under
 the RMAPI lock for waiters on the addressed slot and its backing aliases. Waiter
 admission is bounded to 128 per client and 512 globally.
 
-Linux terminal-event credits use the per-UID accounting from PR #862. Pending
-and queued records share a 512-credit pool, with at most 128 charged to each
-receiving file or registering UID. The last 128 credits are reserved for files
-with nothing outstanding, subject to the UID cap.
+Stock 580.178.04 Linux `nv_post_event` appends each allocated record to the
+receiving file's FIFO. It uses an allocation-backed queue with no fixed record
+cap. On allocation failure the post function drops the record and returns
+void, so `osNotifyEvent` reports `NV_OK` for the OS-event path.
 
-Stock Linux `nv_post_event` allocates each record and drops it if allocation
-fails. Stock `REGISTER_WAITER` returns `NV_ERR_NO_MEMORY` (0x51) when listener
-allocation fails. The driver reserves event storage during waiter registration
-and returns that status when the file, UID, or shared credit limit is reached.
+Terminal records in this driver use the receiving file's FIFO as well. The
+driver reserves each record during waiter registration so it can deliver
+accepted terminal results under allocation pressure. A failed reservation
+returns `NV_ERR_NO_MEMORY` (0x51), the status stock `REGISTER_WAITER` uses
+when it cannot allocate a listener.
 
 In 580.178.04, the constructor (`_nv056206rm`) maps the backing and initializes
 the shared callback. `BIND_CHANNEL` (`_nv056208rm`) allocates a subdevice
