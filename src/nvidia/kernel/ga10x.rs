@@ -2863,6 +2863,17 @@ pub(crate) enum PfRecoveryRefusal {
     Cleanup = 3,
 }
 
+impl PfRecoveryRefusal {
+    /// What the probe reports, NUL-terminated for the C side.
+    pub(crate) fn message(self) -> &'static [u8] {
+        match self {
+            Self::Reset => b"VF reservation of an earlier binding is unconfirmed and the PF reset was refused or failed\0",
+            Self::Verification => b"VF reservation of an earlier binding is unconfirmed and the PF reset did not verify\0",
+            Self::Cleanup => b"PF reset verified and the VF reservation released; cleanup of the retained GSP-RM DMA is pending\0",
+        }
+    }
+}
+
 impl PfResetFailure {
     fn refusal(self) -> PfRecoveryRefusal {
         match self {
@@ -3510,12 +3521,12 @@ mod tests {
 
     #[test]
     fn failed_or_unverified_pf_reset_keeps_the_quarantine_and_refuses_probe() {
-        for failure in [
-            PfResetFailure::Flr(-25),
-            PfResetFailure::Unclean(PfFault::Wpr2Up(0x0ff0)),
-            PfResetFailure::Unclean(PfFault::GfwBoot(0x55)),
+        for (failure, refusal) in [
+            (PfResetFailure::Flr(-25), PfRecoveryRefusal::Reset),
+            (PfResetFailure::Unclean(PfFault::Wpr2Up(0x0ff0)), PfRecoveryRefusal::Verification),
+            (PfResetFailure::Unclean(PfFault::GfwBoot(0x55)), PfRecoveryRefusal::Verification),
         ] {
-            assert_eq!(recover_reserved_pf(0x1000, Err(failure)), (Err(failure.refusal()), 1, false, QUARANTINED));
+            assert_eq!(recover_reserved_pf(0x1000, Err(failure)), (Err(refusal), 1, false, QUARANTINED));
         }
     }
 
