@@ -609,6 +609,14 @@ unsafe fn live_lease(lease: *mut c_void) -> Option<&'static mut VgpuLeaseSession
     (!slot.session.is_null()).then_some(slot)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_vgpu_ffi_check_ioas_replacement(lease: *mut c_void) -> i32 {
+    let Some(slot) = (unsafe { live_lease(lease) }) else {
+        return ENODEV;
+    };
+    unsafe { &*slot.session }.check_ioas_replacement().err().unwrap_or(0)
+}
+
 /// Traps a VF BAR0 read of `size` bytes (`1`, `2`, `4`, or `8`) at `offset`.
 ///
 /// # Safety

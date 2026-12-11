@@ -17,6 +17,7 @@ extern int nv_rs_vgpu_ffi_attach_vf(u32 pf_gpu_id, u32 gfid,
 				    const struct nv_rs_vgpu_profile *profile,
 				    void *cb_ctx, void **session_out);
 extern int nv_rs_vgpu_ffi_detach_vf(void *session);
+extern int nv_rs_vgpu_ffi_check_ioas_replacement(void *session);
 extern int nv_rs_vgpu_ffi_bar0_read(void *session, u64 offset, u32 size,
 				    u64 *val_out);
 extern int nv_rs_vgpu_ffi_bar0_write(void *session, u64 offset, u32 size,
@@ -176,6 +177,12 @@ int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf)
 	return ret;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_detach_vf);
+
+int nv_rs_vgpu_check_ioas_replacement(struct nv_rs_vgpu *vf)
+{
+	return nv_rs_vgpu_ffi_check_ioas_replacement(vf->session);
+}
+EXPORT_SYMBOL(nv_rs_vgpu_check_ioas_replacement);
 
 int nv_rs_vgpu_bar0_read(struct nv_rs_vgpu *vf, u64 offset, u32 size, u64 *val_out)
 {

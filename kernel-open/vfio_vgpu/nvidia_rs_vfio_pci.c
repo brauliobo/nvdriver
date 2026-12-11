@@ -577,6 +577,11 @@ static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 		ret = -EBUSY;
 		goto unlock;
 	}
+	if (nv_vdev->guest_access && nv_vdev->vf) {
+		ret = nv_rs_vgpu_check_ioas_replacement(nv_vdev->vf);
+		if (ret)
+			goto unlock;
+	}
 	access = iommufd_access_create(vfio_iommufd_device_ictx(core_vdev),
 				      &nv_rs_vfio_access_ops, nv_vdev, &access_id);
 	if (IS_ERR(access)) {
