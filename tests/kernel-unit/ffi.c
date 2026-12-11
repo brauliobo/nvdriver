@@ -230,6 +230,7 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     case 0x70000: *value = fixture->flush_stuck ? 1 : 0; break;
     case 0xb830b0: *value = 0; break;
     case 0x1700: *value = 0x1000; break;
+    case 0x100cbc: *value = 0; break;
     case 0x700000: *value = (u32)fixture->pde; break;
     case 0x700004: *value = (u32)(fixture->pde >> 32); break;
     default: abort();
@@ -247,6 +248,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     }
     switch (offset) {
     case 0x70000: return value == 1 ? 0 : -EINVAL;
+    case 0x100cb8:
+    case 0x100cbc:
+    case 0x100cec:
+    case 0x100e68:
     case 0xb830a0:
     case 0xb830a4: return 0;
     case 0xb830b0:

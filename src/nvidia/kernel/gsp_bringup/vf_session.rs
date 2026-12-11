@@ -4730,6 +4730,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_vf_invalidate_keeps_the_pdb_flush_pending() {
+        use crate::ga10x_mem::{Ga10xMem, PraminFixture};
+
+        let mut fixture = PraminFixture { invalidate_error: true, ..PraminFixture::default() };
+        let mut bitmap = 0;
+        let mut slot = ready_slot();
+        slot.pdb_flush_pending = true;
+        for (invalidate_error, expected) in [(true, Err(EIO)), (false, Ok(()))] {
+            fixture.invalidate_error = invalidate_error;
+            Ga10xMem::with_test_context_backing(&mut fixture, &mut bitmap, |mem| {
+                let flushed = slot.complete_pdb_flush(|| {
+                    mem.fb_flush()?;
+                    vf_tlb_invalidate(mem, G1, 0)
+                });
+                assert_eq!(flushed, expected);
+            });
+            assert_eq!(slot.pdb_flush_pending, invalidate_error);
+        }
+        assert_eq!(fixture.invalidate_count, 2);
+    }
+
+    #[test]
     fn an_unconfirmed_pde_copy_is_retired_only_by_freeing_its_client_or_address_space() {
         let (gpu_id, gfid, client) = (7, G1, 9);
         let replies = [(func::FREE, 0, &[0; 16][..])];
