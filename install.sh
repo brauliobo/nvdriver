@@ -568,10 +568,14 @@ restore_previous_core() {
   if [ ! -d /sys/module/nvidia_rs ]; then
     local override=
     if sudo test -f "$restore_dir/parameter.activation_id"; then
-      override="activation_id=restore-$activation_id"
+      override="activation_id=$restore_activation_id"
+    else
+      sudo touch "$legacy_restore_pending" || return
     fi
     sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$override" || return
-    installation_identity /sys/module/nvidia_rs | sudo tee "$restored_core_snapshot" >/dev/null || return
+    if [ -z "$override" ]; then
+      installation_identity /sys/module/nvidia_rs | sudo tee "$restored_core_snapshot" >/dev/null || return
+    fi
   fi
   if ! previous_core_is_loaded; then
     echo "ABORT: recovery incomplete; the loaded nvidia_rs core differs from the saved activation." >&2
@@ -629,7 +633,7 @@ clean_install_stage() {
 read_installation_snapshot() {
   local journal
   journal=$(sudo cat "$installation_snapshot") || return
-  read -r stage_dir staged_identity previous_identity previous_core_instance activation_id <<< "$journal"
+  read -r stage_dir staged_identity previous_identity previous_core_instance activation_id restore_activation_id <<< "$journal"
 }
 
 finish_rollback() {
@@ -647,7 +651,8 @@ finish_rollback() {
   install_committed=1
   sudo rm -f "$activation_pending" || return
   sudo rm -rf -- "$stage_dir" || return
-  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot" "$restored_core_snapshot"
+  sudo rm -f "$installation_snapshot" "$dependency_restore_pending" "$alias_snapshot" \
+    "$restored_core_snapshot" "$legacy_restore_pending"
 }
 
 core_has_activation_id() {
@@ -661,11 +666,10 @@ previous_core_is_loaded() {
   local instance override=
   sudo cmp -s "$restore_dir/core-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id || return
   instance=$(installation_identity /sys/module/nvidia_rs) || return
-  if [[ -n $activation_id ]] && core_has_activation_id "restore-$activation_id"; then
+  if core_has_activation_id "$restore_activation_id"; then
     override=activation_id
-  elif [[ $instance != "$previous_core_instance" ]] &&
-       ! sudo grep -Fxq -- "$instance" "$restored_core_snapshot" 2>/dev/null; then
-    return 1
+  elif [[ $instance != "$previous_core_instance" ]] || sudo test -f "$legacy_restore_pending"; then
+    sudo grep -Fxq -- "$instance" "$restored_core_snapshot" 2>/dev/null || return 1
   fi
   sudo sh tools/load_nvdriver_module.sh --locked --check-saved-core-options "$restore_dir" "$override"
 }
@@ -673,6 +677,9 @@ previous_core_is_loaded() {
 remove_replacement() {
   if ! core_has_activation_id "$activation_id"; then
     echo "ABORT: the loaded nvidia_rs core was not activated by this install; unload it, then rerun the installer." >&2
+    if sudo test -f "$legacy_restore_pending"; then
+      echo "A legacy core restore was in progress. See interrupted legacy rollback in docs/INSTALL.md." >&2
+    fi
     return 1
   fi
   local mounted
@@ -713,6 +720,7 @@ alias_snapshot=$restore_dir/device-aliases
 installation_snapshot=$restore_dir/module-installation
 dependency_restore_pending=$restore_dir/depmod-pending
 restored_core_snapshot=$restore_dir/restored-core-instance
+legacy_restore_pending=$restore_dir/legacy-restore-pending
 saved_bindings=()
 saved_aliases=()
 declare -A alias_devices=()
@@ -853,9 +861,10 @@ if [ "$preflight_status" = 0 ]; then
     sudo tee "$binding_snapshot" "$alias_snapshot" </dev/null >/dev/null
   fi
   activation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-  sudo rm -f "$dependency_restore_pending" "$restored_core_snapshot"
-  printf '%s %s %s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" "$previous_core_instance" "$activation_id" |
-    sudo tee "$installation_snapshot" >/dev/null
+  restore_activation_id="restore-$activation_id"
+  sudo rm -f "$dependency_restore_pending" "$restored_core_snapshot" "$legacy_restore_pending"
+  printf '%s %s %s %s %s %s\n' "$stage_dir" "$staged_identity" "$previous_identity" \
+    "$previous_core_instance" "$activation_id" "$restore_activation_id" | sudo tee "$installation_snapshot" >/dev/null
   sudo touch "$activation_pending"
   unload_driver || rollback_activation "$?"
 fi

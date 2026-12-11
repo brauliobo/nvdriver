@@ -98,7 +98,7 @@ u32 saved_config_space[16];
 unsigned int saves, pending_timeouts, flrs;
 u32 devcap, dev_flags;
 int flr_error;
-bool flr_config_bad;
+bool flr_config_bad, flr_write_refused;
 int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
@@ -273,8 +273,10 @@ static int pcie_flr(struct pci_dev *p)
 {
     assert(p->dev.locked && !p->master && p->state_saved);
     p->flrs++;
-    if (!p->flr_error)
+    if (!p->flr_error && !p->flr_write_refused) {
         p->dev.dma_pending = false;
+        p->pending_timeout = false;
+    }
     return p->flr_error;
 }
 static bool pci_is_pcie(struct pci_dev *p)

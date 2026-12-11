@@ -73,12 +73,7 @@ case "$mode" in
         restore_saved_retention "$1" 0
         ;;
     --check-saved-core-options)
-        for parameter in "$1"/parameter.*; do
-            [ -f "$parameter" ] || continue
-            name=${parameter##*/parameter.}
-            case "$name" in sriov_reveal_armed|"${2:-}") continue ;; esac
-            cmp -s "$parameter" "/sys/module/nvidia_rs/parameters/$name" || exit 1
-        done
+        saved_module_parameters_match "$1" nvidia_rs "${2:-}"
         ;;
     --restore-desktop)
         restore_saved_desktop_modules "$1"

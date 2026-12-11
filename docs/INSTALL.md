@@ -158,7 +158,16 @@ What `./install.sh` does automatically:
 The DMA retention module releases a translated-DMA claim after confirmed PCI disconnect,
 verified DMA drain on reprobe, or verified PCIe function-level reset, while its original DMA
 configuration is available. The root-only `retained_dma_flr` parameter accepts the PCI address
-of the function that may reset during reprobe if DMA drain fails. An empty value disables resets.
+of the function that may reset during reprobe if DMA drain fails. After FLR, the driver checks
+configuration space and BAR0 and verifies DMA drain. An empty value disables resets.
+
+#### Interrupted legacy rollback
+
+A core built before `activation_id` may already be loaded if the installer stopped while restoring
+it. If the installer reports that ownership could not be verified during legacy restore, stop GPU
+clients and unload the running core using the normal driver removal procedure. Keep the rollback
+journal and staged files in place. Rerun the installer with the same options to restore the saved
+module pair, bindings, device aliases, and persistence service.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 

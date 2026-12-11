@@ -125,9 +125,10 @@ unbind() {
 }
 insmod() {
     local filename=$1 module=${1##*/}
+    shift
     module=${module%.ko}
     if [[ $module = nvidia_rs && ${FOREIGN_ACTIVATION:-} = "races staged load" &&
-          ${*:2} == *activation_id=* ]]; then
+          $* == *activation_id=* ]]; then
         insmod "$filename" pci_target=0000:02:00.0 runtime_engines=1
         mkdir -p /sys/bus/pci/drivers/nvidia_rs/0000:02:00.0
         touch /work/service-active /work/nvidiactl-mounted
@@ -142,7 +143,6 @@ insmod() {
             printf '%s\n' "${REPLACEMENT_CLAIMS:-0}" > /sys/module/nvidia_rs_dma_retention/refcnt
             return 1
         fi
-        shift
         local -a policy=()
         for option in "$@"; do
             case "$option" in
@@ -153,16 +153,6 @@ insmod() {
         printf '%s\n' "${policy[@]}" > /work/modprobe-args
         mkdir -p /sys/module/nvidia_rs/parameters
         printf '*\n' > /sys/module/nvidia_rs/parameters/pci_target
-        for option in "$@"; do
-            local name=${option%%=*}
-            printf '%s\n' "${option#*=}" > "/sys/module/nvidia_rs/parameters/${name//-/_}"
-        done
-        if [ -n "${CHECK_GPU_ALIAS:-}" ]; then
-            local gpu_b
-            read -r gpu_b < /sys/module/nvidia_rs/parameters/pci_target
-            mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
-            ln -sfn "/sys/bus/pci/drivers/nvidia_rs/$gpu_b" /sys/class/misc/nvidia-rs-rmapi-gpu0/device
-        fi
         if [ "${PIN_ON_UNBIND:-}" = 1 ]; then
             mkdir /sys/module/nvidia_rs_dma_retention/holders/nvidia_rs
             printf '2\n' > /sys/module/nvidia_rs_dma_retention/refcnt
@@ -171,9 +161,22 @@ insmod() {
     case "$module" in
         nvidia_rs_modeset|nvidia_rs_drm|nvidia_rs_uvm_bridge|nvidia_rs_modeset_bridge|nvidia_rs_peermem)
             [ "${FAIL_RESTORE_DESKTOP:-}" != "$module" ] || return 1
-            shift
             printf '%s\n' "$@" > "/work/$module-args" ;;
     esac
+    local name value
+    for option in "$@"; do
+        name=${option%%=*}
+        value=${option#*=}
+        if [[ $value == '"'*'"' ]]; then value=${value:1:-1}; fi
+        mkdir -p "/sys/module/$module/parameters"
+        printf '%s\n' "$value" > "/sys/module/$module/parameters/${name//-/_}"
+    done
+    if [[ $module = nvidia_rs && -n ${CHECK_GPU_ALIAS:-} ]]; then
+        local gpu_b
+        read -r gpu_b < /sys/module/nvidia_rs/parameters/pci_target
+        mkdir -p /sys/class/misc/nvidia-rs-rmapi-gpu0
+        ln -sfn "/sys/bus/pci/drivers/nvidia_rs/$gpu_b" /sys/class/misc/nvidia-rs-rmapi-gpu0/device
+    fi
     mkdir -p "/sys/module/$module/notes"
     if [ "$module" = nvidia_rs_dma_retention ]; then printf '0\n' > "/sys/module/$module/refcnt"; fi
     if [ "${MISSING_NOTE:-}" = kernel ] || [ "${MISSING_NOTE:-}" = "$module" ]; then return 0; fi
@@ -192,7 +195,11 @@ rmmod() {
     else
         [ "$(cat "/sys/module/$1/refcnt")" = 0 ] || return 1
     fi
-    rm -r "/sys/module/$1"
+    if [ "$1" = nvidia_rs ]; then
+        mv "/sys/module/$1" "$(mktemp -d /work/unloaded.XXXXXX)/$1"
+    else
+        rm -r "/sys/module/$1"
+    fi
     if [ "$1" = nvidia_rs ] && [ "${INTERRUPT_AFTER_CORE_UNLOAD:-}" = 1 ]; then
         kill -KILL "$$"
     fi
@@ -205,7 +212,10 @@ sudo() {
             "$@" ;;
         modprobe:-c|rmmod:*) "$@" ;;
         tee:/run/nvdriver-core-rollback/restored-core-instance)
-            if [ "${INTERRUPT_RESTORING_CORE:-}" = 1 ]; then kill -KILL "$$"; fi
+            if [ "${INTERRUPT_RESTORING_CORE:-}" = legacy ]; then
+                kill -KILL "$$"
+                return 137
+            fi
             "$@" ;;
         tee:/sys/bus/pci/drivers/nvidia_rs/unbind) unbind ;;
         tee:/sys/bus/pci/drivers/nvidia_rs/bind)
@@ -227,10 +237,19 @@ sudo() {
         python3:/lib/modules/*)
             [ "${FAIL_PAIR_SWITCH:-0}" = 0 ] || return 90
             if [[ ${FAIL_PAIR_RECOVERY:-0} = 1 && -f /work/depmod-events ]]; then return 91; fi
-            if [ "${INTERRUPT_PUBLISH:-}" = "before exchange" ]; then kill -KILL "$$"; fi
+            if [ "${INTERRUPT_PUBLISH:-}" = "before exchange" ]; then
+                kill -KILL "$$"
+                return 137
+            fi
             "$@" || return
             if [ "${INTERRUPT_PUBLISH:-}" = "after exchange" ]; then kill -KILL "$$"; fi ;;
-        sh:*) shift; bash "$@" ;;
+        sh:*)
+            shift
+            bash "$@" || return
+            if [[ ${2:-} = --locked && ${3:-} = --restore-pair &&
+                  ${INTERRUPT_RESTORING_CORE:-} = modern ]]; then
+                kill -KILL "$$"
+            fi ;;
         tee:/lib/modules/*) "$@" ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
@@ -410,6 +429,9 @@ class InstallPreGspFirmware(unittest.TestCase):
                 if missing_note != RETENTION:
                     (retention / "notes" / BUILD_ID).write_bytes(note if matching_retention else previous)
                 (retention / "refcnt").write_text(f"{retention_refs}\n")
+                if settings.get("CHECK_RETENTION_PARAMETER"):
+                    (retention / "parameters").mkdir()
+                    (retention / "parameters/retained_dma_flr").write_text("0000:02:00.0\n")
             core_note = work / "sys/module/nvidia_rs/notes" / BUILD_ID
             binding = work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0"
             if working_core:
@@ -464,8 +486,10 @@ class InstallPreGspFirmware(unittest.TestCase):
                     (params / "pci_target").write_text("0000:01:00.0\n")
                     if previous_core == "same as replacement":
                         (params / "runtime_engines").write_text("N\n")
-                    if settings.get("INTERRUPT_RESTORING_CORE"):
+                    if settings.get("INTERRUPT_RESTORING_CORE") == "modern":
                         (params / "activation_id").write_text("\n")
+                    if settings.get("CHECK_CORE_PARAMETER"):
+                        (params / "p100_hbm_ndiv_map").write_text("0000:01:00.0:9\n\n")
             for name in settings.get("LOADED_DESKTOP", "").split():
                 shutil.copyfile(previous_module, installed / f"{name}.ko")
                 module = work / "sys/module" / name
@@ -547,12 +571,27 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
                 self.assertEqual(core_note.read_bytes(), previous)
                 pending = work / "run/nvdriver-activation.pending"
+                snapshot = work / "run/nvdriver-core-rollback/module-installation"
                 self.assertTrue(pending.exists())
-                self.assertTrue((work / "activation-id").read_text().startswith("restore-"))
-                proc = subprocess.run([*sandbox, "--unsetenv", "INTERRUPT_RESTORING_CORE",
-                                       "/bin/bash", "/work/install.sh"], capture_output=True, text=True, timeout=15)
+                recovery = [*sandbox, "--unsetenv", "INTERRUPT_RESTORING_CORE", "/bin/bash", "/work/install.sh"]
+                if settings["INTERRUPT_RESTORING_CORE"] == "modern":
+                    self.assertEqual((work / "activation-id").read_text().strip(), snapshot.read_text().split()[-1])
+                else:
+                    self.assertFalse((core_note.parent.parent / "parameters/activation_id").exists())
+                    self.assertFalse(snapshot.with_name("restored-core-instance").exists())
+                    commands = (work / "module-commands").read_text()
+                    proc = subprocess.run(recovery, capture_output=True, text=True, timeout=15)
+                    self.assertIn("A legacy core restore was in progress", proc.stderr)
+                    self.assertEqual((work / "module-commands").read_text(), commands)
+                    self.assertEqual(core_note.read_bytes(), previous)
+                    self.assertTrue(pending.exists())
+                    self.assertFalse(binding.exists())
+                    shutil.rmtree(core_note.parent.parent)
+                proc = subprocess.run(recovery, capture_output=True, text=True, timeout=15)
                 self.assertIn("Previous driver activation restored", proc.stderr)
                 self.assertTrue(binding.exists())
+                self.assertTrue((work / "nvidiactl-mounted").exists())
+                self.assertTrue((work / "service-active").exists())
                 self.assertFalse(pending.exists())
                 return proc
             if settings.get("INTERRUPT_PUBLISH") or settings.get("FOREIGN_ACTIVATION") == "races staged load":
@@ -562,6 +601,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 phase = settings.get("INTERRUPT_PUBLISH")
                 if phase:
                     self.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
+                    self.assertEqual((installed / "previous-install").exists(), phase == "before exchange")
+                    self.assertEqual((work / "depmod-events").exists(), phase == "after depmod")
                     recovery = [*sandbox, "--unsetenv", "INTERRUPT_PUBLISH", "--setenv", "FAIL_BUILD", "1"]
                     if settings.get("FOREIGN_ACTIVATION"):
                         core_note.parent.mkdir(parents=True)
@@ -570,6 +611,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                         params.mkdir()
                         (params / "pci_target").write_text("0000:01:00.0\n")
                         (params / "runtime_engines").write_text("N\n")
+                        (params / "activation_id").write_text("independent-activation\n")
                         binding.with_name("0000:02:00.0").mkdir()
                         (work / "service-active").touch()
                         (work / "nvidiactl-mounted").touch()
@@ -577,7 +619,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                                           capture_output=True, text=True, timeout=15)
                 if settings.get("FOREIGN_ACTIVATION"):
                     self.assertIn("was not activated by this install", proc.stderr)
-                    self.assertRegex(snapshot.read_text().split()[-1], r"^[0-9a-f]{32}$")
+                    activation, restore = snapshot.read_text().split()[-2:]
+                    self.assertRegex(activation, r"^[0-9a-f]{32}$")
+                    self.assertEqual(restore, f"restore-{activation}")
                     self.assertTrue(pending.exists())
                     self.assertTrue(binding.with_name("0000:02:00.0").exists())
                     self.assertTrue((work / "service-active").exists())
@@ -792,6 +836,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual((retention / "notes" / BUILD_ID).read_bytes(), previous if pair_restored else note)
                 if pair_restored:
                     self.assertEqual(core_note.read_bytes(), previous)
+                    if settings.get("CHECK_CORE_PARAMETER"):
+                        self.assertEqual((core_note.parent.parent / "parameters/p100_hbm_ndiv_map").read_text(),
+                                         "0000:01:00.0:9\n\n")
+                    if settings.get("CHECK_RETENTION_PARAMETER"):
+                        self.assertEqual((retention / "parameters/retained_dma_flr").read_text(), "0000:02:00.0\n")
                 displaced = list((work / "modules").glob(".nvdriver.*"))
                 depmod = (work / "depmod-events").read_text().splitlines()
                 if disk_restore_failed:
@@ -1425,8 +1474,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                               persistenced=True, mounted_alias=True, BIND_DEV_NODES="1", FOREIGN_ACTIVATION="1")
 
     def test_recovery_resumes_after_the_saved_core_loads(self):
+        for core in ("modern", "legacy"):
+            with self.subTest(core=core):
+                self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
+                              persistenced=True, mounted_alias=True, FAIL_NEW_CORE="1", INTERRUPT_RESTORING_CORE=core)
+
+    def test_rollback_replays_core_strings_and_retention_policy(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, previous_core="matching",
-                      FAIL_NEW_CORE="1", INTERRUPT_RESTORING_CORE="1")
+                      FAIL_NEW_CORE="1", CHECK_CORE_PARAMETER="1", CHECK_RETENTION_PARAMETER="1")
 
     def test_synchronous_rollback_leaves_foreign_activation_loaded(self):
         self.exercise(PACKS, retention_refs=1, working_core=True, matching_retention=True,

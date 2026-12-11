@@ -80,6 +80,10 @@ record_dma_retention_install() (
 insmod_with_supported_nvdriver_args() (
     module=$1
     shift
+    if [ "$#" -eq 0 ]; then
+        insmod "$module"
+        return
+    fi
     parameters=$(modinfo -p "$module") || return 1
     compat=0
     if printf '%s\n' "$parameters" | grep -q '^uvm_sysfs_compat:'; then
@@ -131,7 +135,7 @@ save_dma_retention_core() (
         done
     fi
     rm -rf -- "$dir"/parameter.* "$dir/retention-build-id" "$dir/nvidia_rs_dma_retention.ko" \
-        "$dir/no-core" "$dir/no-retention" || return 1
+        "$dir/no-core" "$dir/no-retention" "$dir/retention-parameters" || return 1
     for name in $(nvdriver_companion_modules); do
         rm -rf -- "$dir/$name" || return 1
     done
@@ -158,7 +162,9 @@ save_loaded_retention() (
     if [ -d "$retention" ]; then
         require_loaded_module_build_id nvidia_rs_dma_retention || return 1
         cp -- "$retention/notes/.note.gnu.build-id" "$3/retention-build-id" || return 1
-        save_retention_image "$@"
+        save_retention_image "$@" || return 1
+        mkdir "$3/retention-parameters" || return 1
+        save_module_parameters nvidia_rs_dma_retention "$3/retention-parameters"
     else
         touch "$3/no-retention"
     fi
@@ -171,8 +177,8 @@ save_dma_retention_only() (
     trap 'rm -rf "$work"' EXIT
     save_loaded_retention "$dir" "$pair_dir" "$work" "${3:-}" || return 1
     touch "$work/no-core" || return 1
-    rm -f -- "$dir/core-build-id" "$dir/retention-build-id" "$dir/no-retention" \
-        "$dir/nvidia_rs_dma_retention.ko" || return 1
+    rm -rf -- "$dir/core-build-id" "$dir/retention-build-id" "$dir/no-retention" \
+        "$dir/nvidia_rs_dma_retention.ko" "$dir/retention-parameters" || return 1
     mv -- "$work"/* "$dir/"
 )
 
@@ -206,12 +212,17 @@ restore_saved_retention() (
             return 1
         fi
         rmmod nvidia_rs_dma_retention
-    elif ! cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
+        return
+    fi
+    if ! cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id"; then
         [ "$replace" = 1 ] || return 1
         retention=$dir/nvidia_rs_dma_retention.ko
         [ -f "$retention" ] && module_matches_build_id "$retention" "$dir/retention-build-id" || return 1
-        prepare_dma_retention load "$retention"
+        with_saved_module_parameters "$dir/retention-parameters" "" prepare_dma_retention load "$retention" || return
+        cmp -s "$dir/retention-build-id" "$sysfs/notes/.note.gnu.build-id" || return 1
     fi
+    saved_module_parameters_match "$dir/retention-parameters" nvidia_rs_dma_retention ||
+        { echo "ABORT: the loaded DMA retention policy differs from the snapshot." >&2; return 1; }
 )
 
 verify_retention_rollback_snapshot() (
@@ -243,22 +254,41 @@ restore_saved_desktop_modules() (
     done
 )
 
-restore_saved_module() (
-    dir=$1 override=$3
-    module=$dir/$2.ko
-    set --
-    for parameter in "$dir"/parameter.*; do
+saved_module_parameter_names() (
+    for parameter in "$1"/parameter.*; do
         [ -f "$parameter" ] || continue
         name=${parameter##*/parameter.}
-        case "$name" in
-            sriov_reveal_armed|"${override%%=*}") continue ;;
-        esac
-        value=$(cat "$parameter") || return 1
+        case "$name" in sriov_reveal_armed|"${2%%=*}") continue ;; esac
+        printf '%s\n' "$name"
+    done
+)
+
+saved_module_parameters_match() (
+    names=$(saved_module_parameter_names "$1" "${3:-}") || return
+    for name in $names; do
+        cmp -s "$1/parameter.$name" "/sys/module/$2/parameters/$name" || return 1
+    done
+)
+
+with_saved_module_parameters() (
+    dir=$1 override=$2
+    shift 2
+    newline='
+'
+    names=$(saved_module_parameter_names "$dir" "$override") || return
+    for name in $names; do
+        value=$(cat "$dir/parameter.$name" && printf '.') || return
+        value=${value%.}
+        value=${value%"$newline"}
         [ "$value" = '(null)' ] || set -- "$@" "$name=$value"
     done
     [ -z "$override" ] || set -- "$@" "$override"
-    insmod_with_supported_nvdriver_args "$module" "$@"
+    "$@"
 )
+
+restore_saved_module() {
+    with_saved_module_parameters "$1" "$3" insmod_with_supported_nvdriver_args "$1/$2.ko"
+}
 
 stage_dma_retention_pair() (
     source=$1 dest=$2
@@ -310,6 +340,7 @@ retention_has_refcount() (
 
 prepare_dma_retention() (
     mode=$1 staged=$2
+    shift 2
     if [ ! -f "$staged" ] || [ ! -r "$staged" ]; then
         echo "ABORT: cannot read staged nvidia_rs_dma_retention module $staged." >&2
         return 1
@@ -346,7 +377,7 @@ prepare_dma_retention() (
         rmmod nvidia_rs_dma_retention || return 1
     fi
     if [ "$mode" = load ] || [ "$mode" = preserve ]; then
-        insmod "$staged"
+        insmod_with_supported_nvdriver_args "$staged" "$@"
     fi
 )
 
