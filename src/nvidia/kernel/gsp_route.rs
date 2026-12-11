@@ -7547,6 +7547,7 @@ pub(crate) fn test_seed_client_root_and_action(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        retiring: false,
         next: 0,
     }));
     set_nonstall_action(client, source, ev_idx, action);
