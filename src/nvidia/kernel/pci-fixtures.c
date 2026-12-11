@@ -155,14 +155,17 @@ static void recover_translated_claim(enum translated_claim_trigger trigger)
         CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
         CHECK(p.flrs == 3 && retained_claims && fixture_pci_claim_refs == 1);
         p.flr_config_bad = false;
-        p.pending_timeout = true;
-        mmio[0] = U32_MAX;
-        CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
-        CHECK(p.flrs == 4 && retained_claims && fixture_pci_claim_refs == 1);
+        const u32 invalid_boot[] = { U32_MAX, 0, 0xbadf0000 };
+        for (unsigned int i = 0; i < sizeof(invalid_boot) / sizeof(invalid_boot[0]); i++) {
+            p.pending_timeout = true;
+            mmio[0] = invalid_boot[i];
+            CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+            CHECK(p.flrs == 4 + i && retained_claims && fixture_pci_claim_refs == 1);
+        }
         p.pending_timeout = true;
         mmio[0] = 0x17000000;
         CHECK(!nv_rs_pci_open(&p, &replacement));
-        CHECK(p.flrs == 5 && !p.master);
+        CHECK(p.flrs == 7 && !p.master);
         nv_rs_pci_put(replacement);
         retained_dma_flr[0] = 0;
         mmio[0] = 0;

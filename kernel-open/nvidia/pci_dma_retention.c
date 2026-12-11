@@ -174,7 +174,7 @@ static int nv_rs_pci_verify_flr(struct nv_rs_pci_claim *claim)
         nv_rs_pci_read_disabled_command(pdev, &command) || !(command & PCI_COMMAND_MEMORY))
         return -EIO;
     boot = readl(claim->bar0);
-    if (!boot || boot == U32_MAX)
+    if (!boot || boot == U32_MAX || (boot & 0xfff00000) == 0xbad00000)
         return -EIO;
     return nvdriver_pci_drain_dma(pdev);
 }
