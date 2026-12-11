@@ -24,7 +24,7 @@ use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
-use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+use nv_rs_core::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily};
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
@@ -2177,8 +2177,19 @@ impl Ga10xGsp {
                     (cmd_r << 32) | cmd_w,
                     (msg_r << 32) | msg_w,
                 );
-                self.dump(b"rpc timeout regs\0");
+                self.dump(b"rpc timeout: riscv CPUCTL, PC, PRIV_ERR, HUB_ERR\0");
                 self.mark_stale(function, seq);
+                if self.gsp_core_halted() {
+                    // kgspHealthCheck's bFatalError: no RPC is answered again, so none is sent
+                    self.error(
+                        b"GSP-RM core halted: GSP-RM transport stopped, GPU reset required (fn, seq)\0",
+                        u64::from(function),
+                        u64::from(seq),
+                        0,
+                        0,
+                    );
+                    self.running = false;
+                }
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
@@ -3980,18 +3991,17 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
-        let (status, more) = if self.tu_falcons() {
-            (0x240, 0x268)
+        if self.tu_falcons() {
+            self.error(
+                when,
+                u64::from(self.rd(GSP + RV + 0x240)),
+                u64::from(self.rd(GSP + RV + 0x268)),
+                u64::from(self.rd(GSP + 0x040)),
+                u64::from(self.rd(SEC2 + 0x040)),
+            );
         } else {
-            (0x388, 0x400)
-        };
-        self.error(
-            when,
-            u64::from(self.rd(GSP + RV + status)),
-            u64::from(self.rd(GSP + RV + more)),
-            u64::from(self.rd(GSP + 0x040)),
-            u64::from(self.rd(SEC2 + 0x040)),
-        );
+            self.dump_core_ga102(when);
+        }
         self.error(
             b"  WPR2 lo, hi; FRTS error; 0x1180f8\0",
             u64::from(self.rd(0x1f_a824)),
@@ -3999,6 +4009,36 @@ impl Ga10xGsp {
             u64::from(self.rd(0x1438)),
             u64::from(self.rd(0x11_80f8)),
         );
+    }
+
+    /// `kflcnCoreDumpNondestructive` verbosity 1 on GA102+ (`kflcnDumpCoreRegs_GA102` `_nv040454rm`, then the GSP
+    /// mailboxes): the RISC-V PC and PRIV/HUB error state locate a GSP-RM halt.
+    #[inline(never)]
+    fn dump_core_ga102(&self, when: &'static [u8]) {
+        let r = riscv_reg::CORE_DUMP_GA102.map(|o| u64::from(self.rd(GSP + RV + o)));
+        let [cpuctl, irqmask, irqdest, pc, irqdeleg, priv_stat, priv_info, priv_hi, priv_lo, hub_stat] = r;
+        self.error(when, cpuctl, pc, priv_stat, hub_stat);
+        self.error(
+            b"  riscv: PRIV_ERR info, addr; IRQMASK|IRQDEST; IRQDELEG\0",
+            priv_info,
+            priv_hi << 32 | priv_lo,
+            irqmask << 32 | irqdest,
+            irqdeleg,
+        );
+        self.error(
+            b"  mailbox: GSP 0, 1; SEC2 0, 1\0",
+            u64::from(self.rd(GSP + 0x040)),
+            u64::from(self.rd(GSP + 0x044)),
+            u64::from(self.rd(SEC2 + 0x040)),
+            u64::from(self.rd(SEC2 + 0x044)),
+        );
+    }
+
+    /// The GA102+ GSP RISC-V core has stopped (a fatal trap or ICD entry), from a register read that succeeded.
+    fn gsp_core_halted(&self) -> bool {
+        let mut v = u32::MAX;
+        let st = unsafe { nv_rs_pci_read32_irq(self.regs.0, u64::from(GSP + RV + 0x388), &mut v) };
+        !self.tu_falcons() && st == 0 && riscv_reg::riscv_core_halted(v)
     }
 
     // ---- unload ----

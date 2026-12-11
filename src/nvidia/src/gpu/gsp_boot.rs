@@ -1078,6 +1078,20 @@ mod tests {
     use std::vec;
 
     #[test]
+    fn riscv_core_halted_reads_ga102_cpuctl_fields() {
+        use riscv_reg::riscv_core_halted;
+        // GA106 GSP after the GFID 1 plugin bootload stopped answering: CPUCTL 0x10
+        assert!(riscv_core_halted(0x10));
+        // running GSP-RM: ACTIVE_STAT set
+        assert!(!riscv_core_halted(0x80));
+        assert!(!riscv_core_halted(0x90));
+        assert!(!riscv_core_halted(0));
+        // a PRI error word or a bus error confirms nothing, whatever its low bits
+        assert!(!riscv_core_halted(0xbadf_5710));
+        assert!(!riscv_core_halted(u32::MAX));
+    }
+
+    #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
         let fb = 16u64 * 1024 * 1024 * 1024; // 16 GiB
         let inp = Tu102WprInputs {
@@ -1802,6 +1816,26 @@ pub mod riscv_reg {
     pub const BCR_CTRL_RISCV_BRFETCH: u32 = 0x0000_0111;
     /// `NV_PRISCV_RISCV_CPUCTL` start bit (`STARTCPU=1`).
     pub const RISCV_CPUCTL_STARTCPU: u32 = 0x0000_0001;
+    /// `NV_PRISCV_RISCV_CPUCTL_HALTED` (4:4), GA102 and later.
+    pub const RISCV_CPUCTL_HALTED: u32 = 1 << 4;
+    /// `NV_PRISCV_RISCV_CPUCTL_ACTIVE_STAT` (7:7), GA102 and later.
+    pub const RISCV_CPUCTL_ACTIVE_STAT: u32 = 1 << 7;
+    /// The RISC-V core registers `kflcnDumpCoreRegs_GA102` (`_nv040454rm` `[A]`) reads on a GSP RPC timeout, in its
+    /// order, as offsets from the RISC-V base: CPUCTL, IRQMASK, IRQDEST, RPC (the PC), IRQDELEG, PRIV_ERR_STAT,
+    /// PRIV_ERR_INFO, PRIV_ERR_ADDR_HI, PRIV_ERR_ADDR, HUB_ERR_STAT.
+    pub const CORE_DUMP_GA102: [u32; 10] = [
+        0x388, 0x528, 0x52c, 0x3ec, 0x534, 0x500, 0x504, 0x50c, 0x508, 0x510,
+    ];
+
+    /// A GA102+ RISC-V core that stopped executing: `CPUCTL` read back as a register value (not a PRI error
+    /// `0xbadfxxxx` or an all-ones bus error) with `HALTED` set and `ACTIVE_STAT` clear. GSP-RM halts its core when it
+    /// takes a fatal trap or enters ICD; it then answers nothing until the GPU is reset.
+    pub const fn riscv_core_halted(cpuctl: u32) -> bool {
+        cpuctl != u32::MAX
+            && cpuctl >> 16 != 0xbadf
+            && cpuctl & RISCV_CPUCTL_HALTED != 0
+            && cpuctl & RISCV_CPUCTL_ACTIVE_STAT == 0
+    }
     pub const NV_PGSP_FALCON_DMACTL: u32 = 0x0011_010c;
 
     /// `NV_PGSP_FALCON_HWCFG2` bit 13: `RISCV_BR_PRIV_LOCKDOWN`, which `_nv013979rm` tests
