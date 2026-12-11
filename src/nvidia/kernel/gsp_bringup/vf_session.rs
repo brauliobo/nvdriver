@@ -1852,22 +1852,20 @@ fn invalidate_tlb(mem: &Ga10xMem, pdb: u64) -> Result<(), i32> {
     };
     wait()?;
     if pdb == 0 {
-        mem.regs.wr(MMU_INVALIDATE, 0x8000_00c3);
+        mem.regs.wr_checked(MMU_INVALIDATE, 0x8000_00c3)?;
     } else {
-        mem.regs
-            .wr(0x0010_0cb8, (((pdb >> 12) as u32) & 0x0fff_ffff) << 4);
-        mem.regs.wr(0x0010_0cec, ((pdb >> 40) & 0xf_ffff) as u32);
-        mem.regs.wr(MMU_INVALIDATE, 0x8000_00c1);
+        mem.regs.wr_checked(0x0010_0cb8, (((pdb >> 12) as u32) & 0x0fff_ffff) << 4)?;
+        mem.regs.wr_checked(0x0010_0cec, ((pdb >> 40) & 0xf_ffff) as u32)?;
+        mem.regs.wr_checked(MMU_INVALIDATE, 0x8000_00c1)?;
     }
     wait()?;
     mem.tlb_invalidate(pdb)
 }
 
 fn vf_tlb_invalidate(mem: &Ga10xMem, gfid: Gfid, pdb: u64) -> Result<(), i32> {
-    mem.regs.wr(VF_INVALIDATE_GFID, gfid.get() << 26);
+    mem.regs.wr_checked(VF_INVALIDATE_GFID, gfid.get() << 26)?;
     let result = invalidate_tlb(mem, pdb);
-    mem.regs.wr(VF_INVALIDATE_GFID, 0);
-    result
+    mem.regs.wr_checked(VF_INVALIDATE_GFID, 0).and(result)
 }
 
 #[inline(never)]
