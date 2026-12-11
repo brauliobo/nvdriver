@@ -108,6 +108,7 @@ struct Slot {
     dsn: AtomicU64,
     pci_identity: AtomicU64,
     pending_hbm_baseline: AtomicU32,
+    hbm_recovery: AtomicUsize,
     detached_unconfirmed_stop: AtomicBool,
     boot_teardown_skipped: AtomicBool,
 }
@@ -122,6 +123,7 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     pci_identity: AtomicU64::new(0),
     pending_hbm_baseline: AtomicU32::new(0),
+    hbm_recovery: AtomicUsize::new(0),
     detached_unconfirmed_stop: AtomicBool::new(false),
     boot_teardown_skipped: AtomicBool::new(false),
 };
@@ -139,11 +141,12 @@ struct DetachedQuarantine {
 // The RM API node lock serializes access to detached records. Key zero means empty.
 static DETACHED_QUARANTINES: [DetachedQuarantine; MAX_DETACHED_QUARANTINES] =
     [const { DetachedQuarantine::new() }; MAX_DETACHED_QUARANTINES];
-static DETACHED_HBM_OVERFLOW: [DetachedQuarantine; MAX_DETACHED_QUARANTINES] =
+static DETACHED_HBM_BASELINES: [DetachedQuarantine; MAX_DETACHED_QUARANTINES] =
     [const { DetachedQuarantine::new() }; MAX_DETACHED_QUARANTINES];
+const RESERVED_HBM_RECORD: u64 = u64::MAX;
 
 fn detached_records() -> impl Iterator<Item = &'static DetachedQuarantine> {
-    DETACHED_QUARANTINES.iter().chain(&DETACHED_HBM_OVERFLOW)
+    DETACHED_QUARANTINES.iter().chain(&DETACHED_HBM_BASELINES)
 }
 
 pub(crate) fn is_different_device(previous_dsn: u64, previous_identity: u64, dsn: u64, identity: u64) -> bool {
@@ -233,6 +236,24 @@ impl Slot {
         self.finish_teardown(0, false, 0);
     }
 
+    fn reserve_hbm_recovery(&self) -> bool {
+        if self.hbm_recovery.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        let available = DETACHED_HBM_BASELINES.iter().position(|record| {
+            record.key.compare_exchange(0, RESERVED_HBM_RECORD, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        });
+        if let Some(index) = available {
+            self.hbm_recovery.store(index + 1, Ordering::Relaxed);
+        }
+        available.is_some()
+    }
+
+    fn take_hbm_recovery(&self) -> Option<&'static DetachedQuarantine> {
+        let index = self.hbm_recovery.swap(0, Ordering::Relaxed);
+        DETACHED_HBM_BASELINES.get(index.wrapping_sub(1))
+    }
+
     fn finish_teardown(&self, gpu_id: u32, dma_leaked: bool, pending_hbm: u32) {
         let next = if dma_leaked {
             QUARANTINED_PERMANENT
@@ -245,6 +266,9 @@ impl Slot {
             drop(GspStopReservation::take(&self.stop));
         }
         if next == FREE {
+            if let Some(record) = self.take_hbm_recovery() {
+                record.key.store(0, Ordering::Relaxed);
+            }
             self.boot_teardown_skipped.store(false, Ordering::Relaxed);
             self.detached_unconfirmed_stop.store(false, Ordering::Relaxed);
             self.pci_token.store(0, Ordering::Relaxed);
@@ -418,11 +442,11 @@ impl Slot {
         }
         let identity = self.pci_identity.load(Ordering::Relaxed);
         let dsn = self.dsn.load(Ordering::Relaxed);
-        let overflow = if unconfirmed_stop { &[][..] } else { &DETACHED_HBM_OVERFLOW };
-        let record = DETACHED_QUARANTINES
-            .iter()
-            .chain(overflow)
-            .find(|record| record.key.load(Ordering::Relaxed) == 0);
+        let record = if unconfirmed_stop {
+            DETACHED_QUARANTINES.iter().find(|record| record.key.load(Ordering::Relaxed) == 0)
+        } else {
+            self.take_hbm_recovery()
+        };
         if let Some(record) = record {
             record.dsn.store(dsn, Ordering::Relaxed);
             record.pci_identity.store(identity, Ordering::Relaxed);
@@ -2553,9 +2577,7 @@ impl Ga10xGpu {
                 gsp.fini_without_dma()
             };
             if fini.dma_closed && events_closed {
-                if !allow_dma {
-                    self.objs.unretired_vas.clear_and_free();
-                }
+                self.objs.unretired_vas.clear_and_free();
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 dma_leaked = !self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
@@ -2582,8 +2604,6 @@ impl Ga10xGpu {
                     0,
                 );
             }
-        } else if allow_dma {
-            let _ = self.sys.close();
         } else if events_closed {
             self.objs.unretired_vas.clear_and_free();
             dma_leaked = !self.sys.close();
@@ -3135,6 +3155,15 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
     }
 }
 
+pub(crate) fn reserve_hbm_recovery(gpu_id: u32, generation: u64) -> bool {
+    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    SLOTS.iter().any(|slot| {
+        slot.snapshot().0 == pack_slot_state(BOOTING, gpu_id)
+            && slot.boot_generation.load(Ordering::Relaxed) == generation
+            && slot.reserve_hbm_recovery()
+    })
+}
+
 fn active_slot(pci: *mut c_void, gpu_id: u32) -> Option<&'static Slot> {
     SLOTS.iter().find(|slot| {
         slot.snapshot().0 == pack_slot_state(ACTIVE, gpu_id)
@@ -3578,7 +3607,7 @@ pub(crate) fn end_all() {
         }
         drop(GspStopReservation::take(&s.stop));
     }
-    for record in &DETACHED_HBM_OVERFLOW {
+    for record in &DETACHED_HBM_BASELINES {
         record.key.store(0, Ordering::Relaxed);
     }
 }
@@ -3887,6 +3916,7 @@ mod tests {
         let token = 1;
         let baseline = 0x0001_003c;
         slot.pci_token.store(token, Ordering::Relaxed);
+        assert!(slot.reserve_hbm_recovery());
         slot.finish_teardown(gpu_id, false, baseline);
 
         assert_eq!(
@@ -3907,6 +3937,7 @@ mod tests {
         assert_eq!(slot.snapshot().kind(), FREE);
 
         slot.pci_token.store(token, Ordering::Relaxed);
+        assert!(slot.reserve_hbm_recovery());
         slot.finish_teardown(gpu_id, false, baseline);
         assert_eq!(
             end_with_restore(gpu_id, None, true, |pci, value| {
@@ -3920,7 +3951,7 @@ mod tests {
         assert_eq!(slot.pci_token.load(Ordering::Relaxed), 0);
         finish_remove(gpu_id);
         assert_slot_released(slot);
-        let record = DETACHED_QUARANTINES
+        let record = DETACHED_HBM_BASELINES
             .iter()
             .find(|record| record.matches(gpu_id, 0, 0))
             .unwrap();
@@ -4083,6 +4114,7 @@ mod tests {
                 active.publish(active_id, ACTIVE);
             }
             slot.reserve(pci, gpu_id, dsn, 1);
+            assert!(slot.reserve_hbm_recovery());
             slot.finish_teardown(gpu_id, false, baseline);
             assert_eq!(
                 end_with_restore(gpu_id, None, true, |_, _| false).result(),
@@ -4126,6 +4158,28 @@ mod tests {
     }
 
     #[test]
+    fn framebuffer_flush_stops_when_aer_starts_at_the_register_write() {
+        use crate::gsp_bringup::{test_with_pci_before_write_hook, test_with_pci_register_writes};
+
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let mut gpu = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        gpu.get().mem.regs = ga10x_gsp::Regs(pci);
+        let flush = 0x7_0000;
+        let writes = test_with_pci_register_writes(pci, [(flush, 0)], None, || {
+            test_with_pci_before_write_hook(
+                pci,
+                flush,
+                0,
+                move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
+                || assert_eq!(gpu.get().mem.fb_flush(), Err(EIO)),
+            );
+        });
+        assert!(writes.is_empty());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
     fn full_detached_hbm_tables_bound_retention_and_preserve_baselines() {
         use crate::gsp_bringup::test_with_pci_register_writes;
         use nv_rs_core::gpu::hbm_clock::PROFILE_GA100;
@@ -4135,36 +4189,39 @@ mod tests {
         let gpu_id = 0x104;
         let pci = unsafe { fixture_pci_create() };
         let baseline = 0x0001_3c01;
-        let capacity = (DETACHED_QUARANTINES.len() + DETACHED_HBM_OVERFLOW.len()) as u64;
+        let capacity = DETACHED_HBM_BASELINES.len() as u64;
+        for (index, record) in DETACHED_QUARANTINES.iter().enumerate() {
+            record.key.store(0x1000 + index as u64, Ordering::Relaxed);
+        }
 
-        for dsn in 1..=capacity {
+        for dsn in 1..capacity {
             let (slot, _) = reserve_boot_slot(pci, gpu_id, dsn, 1).unwrap();
+            assert!(slot.reserve_hbm_recovery());
             slot.finish_teardown(gpu_id, false, baseline);
             finish_remove(gpu_id);
             assert_slot_released(slot);
         }
-        let (slot, _) = reserve_boot_slot(pci, gpu_id, capacity + 1, 1).unwrap();
+        for (index, active) in SLOTS.iter().enumerate().skip(1) {
+            active.reserve(pci, gpu_id + index as u32, 1, 1);
+            active.publish(gpu_id + index as u32, ACTIVE);
+        }
+        let (slot, _) = reserve_boot_slot(pci, gpu_id, capacity, 1).unwrap();
+        assert!(slot.reserve_hbm_recovery());
         slot.finish_teardown(gpu_id, false, baseline);
         finish_remove(gpu_id);
-
-        assert_eq!(slot.snapshot().kind(), QUARANTINED_DETACHED);
-        assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
-        let (replacement, _) = reserve_boot_slot(pci, gpu_id, capacity + 2, 1).unwrap();
-        assert!(!ptr::eq(replacement, slot));
-        replacement.release();
-        assert_eq!(detached_records().filter(|r| r.key.load(Ordering::Relaxed) != 0).count(), capacity as usize);
-        reserve_boot_slot(pci, gpu_id + 1, 1, 1).unwrap().0.release();
+        assert_slot_released(slot);
+        let (replacement, _) = reserve_boot_slot(pci, gpu_id, capacity + 1, 1).unwrap();
+        assert!(ptr::eq(replacement, slot));
+        assert!(!replacement.reserve_hbm_recovery());
+        replacement.finish_teardown(gpu_id, false, 0);
 
         let writes = test_with_pci_register_writes(pci, ga100_hbm_registers(baseline), None, || {
             let (recovered, _) = reserve_boot_slot(pci, gpu_id, capacity, 1).unwrap();
+            assert!(recovered.reserve_hbm_recovery());
             recovered.release();
         });
         assert_eq!(writes, vec![(PROFILE_GA100.coeff_write_reg, baseline)]);
         assert_slot_released(slot);
-        let writes = test_with_pci_register_writes(pci, [], None, || {
-            assert_eq!(reserve_boot_slot(pci, gpu_id, capacity + 1, 1).err(), Some(EBUSY));
-        });
-        assert!(writes.is_empty());
         reset_slots_for_test();
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
@@ -4173,6 +4230,7 @@ mod tests {
         assert_eq!(slot.snapshot().kind(), FREE);
         assert!(slot.gpu.load(Ordering::Relaxed).is_null());
         assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), 0);
+        assert_eq!(slot.hbm_recovery.load(Ordering::Relaxed), 0);
         assert_eq!(slot.dsn.load(Ordering::Relaxed), 0);
         assert_eq!(slot.pci_identity.load(Ordering::Relaxed), 0);
         assert_eq!(slot.boot_generation.load(Ordering::Relaxed), 0);
@@ -4427,6 +4485,7 @@ mod tests {
             active.publish(other_id, ACTIVE);
         }
         slot.reserve(pci, gpu_id, 11, 1);
+        assert!(slot.reserve_hbm_recovery());
         slot.finish_teardown(gpu_id, false, baseline);
         finish_remove(gpu_id);
 

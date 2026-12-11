@@ -1588,6 +1588,7 @@ mod tests {
 
         struct GhMock {
             engine: u32,
+            dmactl: u32,
             scrub: u32,
             fuse: u32,
             mbox0: u32,
@@ -1597,7 +1598,7 @@ mod tests {
                 Ok(match offset {
                     riscv_reg::NV_PGSP_FALCON_HWCFG2 => riscv_reg::FALCON_HWCFG2_RESET_READY,
                     riscv_reg::NV_PGSP_FALCON_ENGINE => self.engine,
-                    riscv_reg::NV_PGSP_FALCON_DMACTL => 0,
+                    riscv_reg::NV_PGSP_FALCON_DMACTL => self.dmactl,
                     0x0011_80fc => self.scrub,
                     0x0002_174c => self.fuse,
                     riscv_reg::NV_PGSP_FALCON_MAILBOX0 => self.mbox0,
@@ -1620,6 +1621,7 @@ mod tests {
         }
         let mut gh = GhMock {
             engine: 2 << 8,
+            dmactl: 0,
             scrub: 0x5fff_ffff,
             fuse: 0,
             mbox0: GSP_CC_HANDSHAKE_READY,
@@ -1628,6 +1630,11 @@ mod tests {
             reset_gsp_falcon_for_family(&mut gh, ArchFamily::Hopper),
             Ok(())
         );
+        for fault in [0xbadf_0000, u32::MAX] {
+            gh.dmactl = fault;
+            assert_eq!(reset_gsp_falcon_gh100(&mut gh), Err(NV_ERR_TIMEOUT));
+        }
+        gh.dmactl = 0;
         assert_eq!(ad102_scrubber_needed(&mut gh), Ok(true));
         gh.scrub = 0x6000_0000;
         assert_eq!(ad102_scrubber_needed(&mut gh), Ok(false));
@@ -1919,20 +1926,28 @@ pub fn reset_gsp_falcon_for_family(
 pub fn reset_gsp_falcon_gh100(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    fn read(
+        io: &mut impl super::registers::RegisterIo,
+        reg: u32,
+    ) -> Result<u32, nv_rs_abi::NvStatus> {
+        let value = io.read32(reg)?;
+        if super::gr_golden::is_pri_error(value) {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        Ok(value)
+    }
+
     for _ in 0..GSP_PRE_RESET_POLL_ITERS {
-        let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        if hwcfg2 == u32::MAX || (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0 {
+        let hwcfg2 = read(io, riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
+        if (hwcfg2 & riscv_reg::FALCON_HWCFG2_RESET_READY) != 0 {
             break;
         }
     }
-    let v = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+    let v = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
     let mut asserted = false;
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let cur = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-        if cur == u32::MAX {
-            return Err(NV_ERR_TIMEOUT);
-        }
+        let cur = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
         if ((cur >> 8) & 7) == 0 {
             asserted = true;
             break;
@@ -1941,14 +1956,11 @@ pub fn reset_gsp_falcon_gh100(
     if !asserted {
         return Err(NV_ERR_TIMEOUT);
     }
-    let v2 = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+    let v2 = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
     let mut deasserted = false;
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let cur = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-        if cur == u32::MAX {
-            return Err(NV_ERR_TIMEOUT);
-        }
+        let cur = read(io, riscv_reg::NV_PGSP_FALCON_ENGINE)?;
         if ((cur >> 8) & 7) == 2 {
             deasserted = true;
             break;
@@ -1958,10 +1970,7 @@ pub fn reset_gsp_falcon_gh100(
         return Err(NV_ERR_TIMEOUT);
     }
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let dmactl = io.read32(riscv_reg::NV_PGSP_FALCON_DMACTL)?;
-        if dmactl == u32::MAX {
-            break;
-        }
+        let dmactl = read(io, riscv_reg::NV_PGSP_FALCON_DMACTL)?;
         let scrubbing =
             riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
         if dmactl & scrubbing == 0 {

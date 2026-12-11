@@ -614,7 +614,7 @@ impl VfTlbInvalidate {
     pub fn issue<E>(
         self,
         wait: impl Fn() -> core::result::Result<(), E>,
-        mut write: impl FnMut(u32, u32),
+        mut write: impl FnMut(u32, u32) -> core::result::Result<(), E>,
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
@@ -629,10 +629,10 @@ impl VfTlbInvalidate {
         wait()?;
         if let Some(pdb) = pdb {
             // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
-            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
+            write(PDB, ((pdb >> 12) as u32) << 4)?;
+            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff)?;
         }
-        write(VF_MMU_INVALIDATE, command);
+        write(VF_MMU_INVALIDATE, command)?;
         wait()
     }
 }
@@ -4262,7 +4262,10 @@ mod tests {
                     trace.borrow_mut().push((0xb8_30b0, None));
                     Ok::<(), ()>(())
                 },
-                |reg, value| trace.borrow_mut().push((reg, Some(value))),
+                |reg, value| {
+                    trace.borrow_mut().push((reg, Some(value)));
+                    Ok(())
+                },
             )
             .unwrap();
         assert_eq!(
@@ -4283,7 +4286,13 @@ mod tests {
 
         let mut writes = std::vec::Vec::new();
         VfTlbInvalidate::AllPdbs
-            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .issue(
+                || Ok::<(), ()>(()),
+                |reg, value| {
+                    writes.push((reg, value));
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
@@ -4299,10 +4308,25 @@ mod tests {
                         Err(-110)
                     }
                 },
-                |reg, value| writes.push((reg, value)),
+                |reg, value| {
+                    writes.push((reg, value));
+                    Ok(())
+                },
             ),
             Err(-110)
         );
+        let mut refused = std::vec::Vec::new();
+        assert_eq!(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+                || Ok(()),
+                |reg, _| {
+                    refused.push(reg);
+                    Err(-5)
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!(refused, [0xb8_30a0]);
         assert_eq!(
             writes,
             [

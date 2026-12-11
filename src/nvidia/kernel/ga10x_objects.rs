@@ -2570,16 +2570,6 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
             vas_release(g, i);
         }
     }
-    let unretired_n = g.objs.unretired_vas.len();
-    for i in 0..unretired_n {
-        let r = g.objs.unretired_vas.as_slice()[i].0;
-        if r != 0 {
-            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
-            free_space(g, r);
-        }
-    }
-    g.objs.unretired_vas.clear_and_free();
-    g.objs.unretired_vas_oom = false;
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
