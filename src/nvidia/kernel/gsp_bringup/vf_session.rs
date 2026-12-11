@@ -564,6 +564,11 @@ fn gfid_chid_start(gfid: Gfid) -> u32 {
     PF_CHIDS + (gfid.get() - 1) * VF_CHIDS
 }
 
+/// The VF whose CHID range holds `chid`; the PF's own CHIDs belong to none.
+fn gfid_for_chid(chid: u32) -> Option<Gfid> {
+    Gfid::new(chid.checked_sub(PF_CHIDS)? / VF_CHIDS + 1)
+}
+
 fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     gpu.mem.client_last = last;
     let info = &gpu.mem.info;
@@ -2082,15 +2087,17 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     if base == 0 {
         return if state.pending { Err(EIO) } else { Ok(()) };
     }
+    // A CHID names its VF, so a runlist entry is looked up in that VF's channel and client partitions alone.
+    let (channels, clients) = (&gpu.vf.channels, &gpu.vf.clients);
     let lookup = |chid| {
-        gpu.vf
-            .channels
+        let gfid = gfid_for_chid(chid)?;
+        channels[VfSession::channel_partition(gfid)]
             .iter()
-            .find(|ch| {
-                ch.client != 0 && ch.chid == chid && ch.runlist == runlist
+            .find(|ch| ch.client != 0 && ch.chid == chid && ch.runlist == runlist)
+            .filter(|ch| {
+                ch.check_live(&gpu.objs).is_ok()
+                    && clients[VfSession::client_partition(gfid)].iter().any(|c| c.handle == ch.client && c.is_active())
             })
-            .filter(|ch| ch.check_live(&gpu.objs).is_ok()
-                && gpu.vf.clients.iter().any(|c| c.handle == ch.client && c.is_active()))
     };
     let mut changed = false;
     for i in 0..count {
@@ -2885,6 +2892,15 @@ mod tests {
         assert!(slot.channel_backing(slot.bytes - 0x100, 0x100, VF_CHANNEL_INSTANCE_BYTES).is_none());
         assert!(slot.channel_backing(slot.bytes - 0x80, 0x80, VF_CHANNEL_USERD_BYTES).is_none());
         assert_eq!(VfChannelBacking::EMPTY.address(0, 8), None);
+    }
+
+    #[test]
+    fn a_chid_names_the_vf_whose_range_holds_it() {
+        assert_eq!(gfid_for_chid(PF_CHIDS - 1), None);
+        assert_eq!(gfid_for_chid(gfid_chid_start(G1)), Some(G1));
+        assert_eq!(gfid_for_chid(gfid_chid_start(G2) - 1), Some(G1));
+        assert_eq!(gfid_for_chid(gfid_chid_start(G2)), Some(G2));
+        assert_eq!(gfid_for_chid(PF_CHIDS + (MAX_VF_VMMU_GFIDS as u32 - 1) * VF_CHIDS), None);
     }
 
     #[test]
