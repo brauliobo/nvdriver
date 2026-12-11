@@ -75,7 +75,9 @@ modprobe() {
             fi
             /work/host-tools/modprobe -C /etc/modprobe.d -c ;;
         hwmon) printf 'modprobe hwmon\n' >> /work/module-commands ;;
-        nvidia|nvidia_uvm|nvidia_modeset|nvidia_drm)
+        --ignore-install)
+            shift
+            case "$1" in nvidia|nvidia_uvm|nvidia_modeset|nvidia_drm) ;; *) return 98 ;; esac
             printf 'modprobe %s\n' "$1" >> /work/module-commands
             [ "${FAIL_STOCK_RELOAD:-}" != "$1" ] || return 1
             mkdir "/sys/module/$1"
@@ -463,7 +465,11 @@ class InstallPreGspFirmware(unittest.TestCase):
                 shutil.copyfile(core, work / "kernel-open/nvidia_rs.ko")
                 shutil.copyfile(dependency, work / f"kernel-open/{RETENTION}.ko")
             if settings.get("CHECK_STOCK_ROLLBACK"):
-                for name in ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm"):
+                stock_modules = ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm")
+                (modprobe_config / "nvdriver.conf").write_text(
+                    "# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)\n"
+                    + "".join(f"install {name} /bin/false\n" for name in stock_modules))
+                for name in stock_modules:
                     stock = work / "sys/module" / name
                     stock.mkdir()
                     (stock / "refcnt").write_text("0\n")
@@ -668,12 +674,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                                                 ("nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia")])
                 restored = [line for line in commands if line.startswith("modprobe nvidia")]
                 failed = settings.get("FAIL_STOCK_RELOAD")
+                stock_order = ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm")
+                planned = stock_order[:1] if failed == "nvidia" else (
+                    stock_order[:3] if failed == "nvidia_modeset" else stock_order)
+                self.assertEqual(restored, [f"modprobe {name}" for name in planned])
                 if failed:
-                    self.assertEqual(restored, ["modprobe nvidia", "modprobe nvidia_uvm"])
                     self.assertIn(f"could not restore stock module {failed}", proc.stderr)
-                else:
-                    self.assertEqual(restored, [f"modprobe {name}" for name in
-                                                ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm")])
+                for name in stock_order:
+                    self.assertEqual((work / "sys/module" / name).exists(), name in planned and name != failed)
                 self.assertFalse((work / "sys/module/nvidia_rs").exists())
                 self.assertEqual((work / "service-events").read_text().splitlines(),
                                  ["stop"] if failed else ["stop", "start"])
@@ -1599,10 +1607,39 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.exercise(PACKS, CONFIGURE_UDEV="1", LOAD_DESKTOP_KMS="1", CHECK_DRM_UDEV="1")
 
     def test_failed_first_stock_migration_restores_modules_before_persistence(self):
-        for failed in (None, "nvidia_uvm"):
+        for failed in (None, "nvidia_uvm", "nvidia", "nvidia_modeset"):
             with self.subTest(failed=failed):
                 self.exercise(PACKS, UNLOAD_STOCK="1", CONFIGURE_UDEV="1", persistenced=True,
                               CHECK_STOCK_ROLLBACK="1", FAIL_STOCK_RELOAD=failed)
+
+    def test_real_kmod_can_bypass_stock_refusal_without_skipping_dependencies(self):
+        depmod = shutil.which("depmod")
+        if not depmod:
+            self.skipTest("requires installed depmod")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            release = "9.9.9-fixture"
+            modules = root / "lib/modules" / release
+            modules.mkdir(parents=True)
+            for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+                (modules / name).touch()
+            core, _ = self.module_with_build_id(
+                root, "nvidia", extra_assembly=".text\n.quad stock_fixture_dependency\n",
+            )
+            dep, _ = self.module_with_build_id(
+                root, "stock_dep", extra_assembly='.section __ksymtab_strings,"a"\n.asciz "stock_fixture_dependency"\n',
+            )
+            for image in (core, dep):
+                shutil.move(image, modules / image.name)
+            subprocess.run([depmod, "-b", str(root), release], check=True)
+            config = root / "modprobe.conf"
+            config.write_text("install nvidia /bin/false\n")
+            args = [self.modprobe, "-d", str(root), "-S", release, "-C", str(config), "--show-depends"]
+            blocked = subprocess.check_output([*args, "nvidia"], text=True)
+            self.assertIn("install /bin/false", blocked)
+            restored = subprocess.check_output([*args, "--ignore-install", "nvidia"], text=True)
+            self.assertEqual([Path(line.split()[1]).name for line in restored.splitlines()],
+                             ["stock_dep.ko", "nvidia.ko"])
 
     def test_managed_retention_rejects_a_soft_dependency_before_teardown(self):
         result = self.exercise(

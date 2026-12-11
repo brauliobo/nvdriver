@@ -932,22 +932,32 @@ activation_unload_stock() (
 )
 
 activation_restore_stock() (
-    local module modules loaded
+    local module modules loaded dependency probe_status status=0
     activation_root test -f "$stock_modules_snapshot" || return 0
     modules=$(activation_root cat "$stock_modules_snapshot") || return
-    for module in $modules; do
-        loaded=$(lsmod) || return
+    loaded=$(lsmod) || return
+    for module in $(activation_stock_module_order); do
+        printf '%s\n' "$modules" | grep -Fxq "$module" || continue
         if printf '%s\n' "$loaded" | grep -q "^$module "; then continue; fi
-        activation_root modprobe "$module" || {
-            echo "ABORT: recovery could not restore stock module $module." >&2
-            return 1
-        }
+        dependency=
+        case "$module" in
+            nvidia_uvm|nvidia_modeset) dependency=nvidia ;;
+            nvidia_drm) dependency=nvidia_modeset ;;
+        esac
+        if [ -n "$dependency" ] && ! printf '%s\n' "$loaded" | grep -q "^$dependency "; then
+            echo "ABORT: recovery could not restore stock module $module without $dependency." >&2
+            status=1
+            continue
+        fi
+        probe_status=0
+        activation_root modprobe --ignore-install "$module" || probe_status=$?
         loaded=$(lsmod) || return
-        if ! printf '%s\n' "$loaded" | grep -q "^$module "; then
-            echo "ABORT: stock module $module did not load during recovery." >&2
-            return 1
+        if [ "$probe_status" -ne 0 ] || ! printf '%s\n' "$loaded" | grep -q "^$module "; then
+            echo "ABORT: recovery could not restore stock module $module (modprobe status $probe_status)." >&2
+            status=1
         fi
     done
+    return "$status"
 )
 
 activation_save_configuration() {
