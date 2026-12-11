@@ -8565,7 +8565,7 @@ static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top,
 
         memcpy(&address, top, sizeof(address));
         if (copy_to_user(u64_to_user_ptr(address), &data, sizeof(data)))
-            return -EFAULT;
+            status = NV_RS_STATUS_INVALID_ADDRESS;
     }
     memcpy(top + 8, &more, sizeof(more));
     memcpy(top + 12, &status, sizeof(status));
