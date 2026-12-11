@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "linux/types.h"
+#include <string.h>
 
 struct nv_rs_irq_ops;
 struct nv_rs_pci;
@@ -72,7 +73,14 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
-void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
+static u64 ga100_hbm_skip_count;
+u64 fixture_ga100_hbm_skip_count(void) { return ga100_hbm_skip_count; }
+void nv_rs_ga10x_note(void *pci, const uint8_t *text, u64 a, u64 b, u64 c, u64 d)
+{
+    (void)pci; (void)a; (void)b; (void)c; (void)d;
+    if (strcmp((const char *)text, "GA100 HBM tuning skipped: recovery record unavailable (gpu, NDIV)") == 0)
+        ga100_hbm_skip_count++;
+}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}

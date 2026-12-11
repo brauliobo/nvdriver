@@ -789,7 +789,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.mem.publish_va_edits(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);

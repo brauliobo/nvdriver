@@ -1877,8 +1877,10 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
         raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (p->suspend_dma_revoked || (boot && nv_rs_pci_is_aer_recovering(p)))
+    else if (p->suspend_dma_revoked)
         error = -EIO;
+    else if (boot && nv_rs_pci_is_aer_recovering(p))
+        error = -EAGAIN;
     else if (p->length < 4 || offset > p->length - 4 ||
              (first_offset && *first_offset > p->length - 4))
         error = -ERANGE;

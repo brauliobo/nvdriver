@@ -290,6 +290,11 @@ impl Ga10xMem {
         Err(ETIMEDOUT)
     }
 
+    pub fn publish_va_edits(&self, root: u64) -> Result<(), i32> {
+        self.fb_flush()?;
+        self.tlb_invalidate(root)
+    }
+
     pub fn rd64(&self, fb: u64) -> u64 {
         if (fb & 7) == 0 {
             if let Some(rel) = self.pt_wc_off(fb, 8) {

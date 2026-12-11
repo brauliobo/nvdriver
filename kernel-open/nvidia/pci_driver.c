@@ -1187,6 +1187,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
          * and retired while the PCIe slot was being reset. */
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        nv_rs_rmapi_engine_events_later();
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }

@@ -37,7 +37,7 @@ fn boot_write_checks_removal_and_alignment_before_aer() {
     assert_eq!(write(core::ptr::null_mut(), 0x50), -22);
     assert_eq!(write(pci, 0x50), 0);
     unsafe { fixture_pci_set_aer_recovering(pci, true) };
-    assert_eq!(write(pci, 0x50), -5);
+    assert_eq!(write(pci, 0x50), -11);
     assert_eq!(write(pci, 0x51), -22);
     unsafe { fixture_pci_remove(pci) };
     assert_eq!(write(pci, 0x50), -19);

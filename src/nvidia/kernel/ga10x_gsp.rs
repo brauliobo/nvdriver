@@ -155,8 +155,11 @@ impl BootTransport<'_> {
         let mut admitted = false;
         let result = crate::ga10x::launch_while_boot_live(self.gpu_id, self.generation, || {
             admitted = true;
-            if self.pci_invalidated() || record_boot_aer_abort(self.pci, self.aer_aborted) {
+            if self.pci_invalidated() {
                 return Err(EIO);
+            }
+            if record_boot_aer_abort(self.pci, self.aer_aborted) {
+                return Err(EAGAIN);
             }
             commit()
         });
@@ -207,9 +210,8 @@ impl<'a> RevocationCheckedPciRegIo<'a> {
     }
 
     fn record_write_failure(&mut self, rc: i32) {
-        self.last_err = rc;
-        let aer_refused = rc == EIO && !crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci)
-            && unsafe { nv_rs_pci_is_aer_recovering(self.pci) };
+        let aer_refused = rc == EAGAIN;
+        self.last_err = if aer_refused { EIO } else { rc };
         if aer_refused && let Some(aborted) = self.boot_aer_aborted {
             aborted.set(true);
         }
@@ -258,7 +260,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedPciRegIo<'_> {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
         let result = if self.boot_aer_aborted.is_some() {
-            crate::gsp_bringup::pci_write32_boot(self.pci, offset, value)
+            crate::gsp_bringup::pci_write32_checked(self.pci, offset, value, None, ptr::null_mut(), true, u64::MAX)
         } else {
             Regs(self.pci).wr_unless_revoked(offset, value)
         };
@@ -272,6 +274,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedPciRegIo<'_> {
 }
 
 pub(crate) const EIO: i32 = -5;
+pub(crate) const EAGAIN: i32 = -11;
 pub(crate) const E2BIG: i32 = -7;
 pub(crate) const EFAULT: i32 = -14;
 pub(crate) const ENOMEM: i32 = -12;
@@ -464,6 +467,10 @@ impl Regs {
     }
 
     pub fn wr(&self, a: u32, v: u32) {
+        #[cfg(test)]
+        if crate::gsp_bringup::test_pci_write(self.0, a, v, || {}) {
+            return;
+        }
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
 
@@ -1053,7 +1060,7 @@ impl Ga10xGsp {
         if self.boot_aer_cancelled() {
             return Err(EIO);
         }
-        self.boot_transport().commit(launch)
+        self.boot_transport().commit(launch).map_err(crate::gsp_bringup::pci_write_errno)
     }
 
     fn launch_write(&self, addr: u32, value: u32) -> Result<(), i32> {
@@ -2328,7 +2335,7 @@ impl Ga10xGsp {
         };
         boot.commit(|| {
             tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0))
-        })?;
+        }).map_err(crate::gsp_bringup::pci_write_errno)?;
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         let a = gsp_gmc::RmArgs {
@@ -3120,7 +3127,7 @@ impl Ga10xGsp {
     /// suspend-DMA-revoked. On the 615 path the status queue is the MCTP/NVDM one (`self.mq`);
     /// the 580 queue layout (`self.queues`) is never set up there.
     pub(crate) fn has_pending_msgq(&self) -> bool {
-        if !self.running || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
+        if !self.running || self.aer_recovering() || crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
             return false;
         }
         if self.gmc {
@@ -3206,9 +3213,10 @@ impl Ga10xGsp {
         let mut records = 0usize;
         while records < 64 && (self.posted_count as usize) < POSTED_EVENT_RING {
             records += 1;
-            let t = match self.recv_gmc(None) {
+            let t = match self.recv_gmc(Some(Self::aer_recovering)) {
                 Ok(GmcRx::Record(t)) => t,
-                Ok(GmcRx::Empty | GmcRx::Incomplete | GmcRx::Aborted) | Err(_) => break,
+                Ok(GmcRx::Aborted) | Err(EAGAIN) => return drained,
+                Ok(GmcRx::Empty | GmcRx::Incomplete) | Err(_) => break,
             };
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), 0, u32::MAX) {
@@ -3418,7 +3426,7 @@ impl Ga10xGsp {
                 Ok(false) => {}
                 Err(e) => {
                     self.mark_stale(function, seq);
-                    return Err(e);
+                    return Err(if e == EAGAIN { EIO } else { e });
                 }
             }
             let now = now_ns();
@@ -3518,7 +3526,7 @@ impl Ga10xGsp {
         }
         // before the request is staged: the drain below uses the same element scratch
         let boot = self.boot_rm_rpc(function);
-        let abort = (boot || self.tearing_down).then_some(Self::hs_poll_aborted as fn(&Self) -> bool);
+        let abort = if boot || self.tearing_down { Self::hs_poll_aborted } else { Self::aer_recovering };
         self.gmc_head_settled(abort).map_err(|e| (e, false))?;
         if tx_len > max_payload {
             return self.rpc_gmc_large(function, buf, tx_len, max, max_payload, boot);
@@ -4618,6 +4626,21 @@ impl Ga10xGsp {
         Ok(())
     }
     #[inline(never)]
+    fn reserve_ga100_hbm_override(&self, target: u8) -> bool {
+        if target == 0 {
+            return false;
+        }
+        if crate::ga10x::reserve_hbm_recovery(self.gpu_id, self.boot_generation) {
+            return true;
+        }
+        self.note(
+            b"GA100 HBM tuning skipped: recovery record unavailable (gpu, NDIV)\0",
+            u64::from(self.gpu_id), u64::from(target), 0, 0,
+        );
+        false
+    }
+
+    #[inline(never)]
     fn apply_opt_in_ga100_hbm(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::hbm_clock::{
             effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus,
@@ -4643,7 +4666,7 @@ impl Ga10xGsp {
         } else {
             global_ndiv as u8
         };
-        if target == 0 || !crate::ga10x::reserve_hbm_recovery(self.gpu_id, self.boot_generation) {
+        if !self.reserve_ga100_hbm_override(target) {
             return Ok(());
         }
         let mut io = RevocationCheckedPciRegIo::new(self.pci);
@@ -5540,6 +5563,9 @@ impl Ga10xGsp {
             }
         });
         if let Err(e) = r {
+            if e == msgq_gmc::QueueError::Register(EAGAIN) {
+                return Err(EIO);
+            }
             if e == msgq_gmc::QueueError::Memory {
                 self.error(
                     b"gmc: command queue: shared memory write failed (nvdm type, bytes)\0",
@@ -5612,6 +5638,9 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn recv_gmc(&mut self, abort: Option<fn(&Self) -> bool>) -> Result<GmcRx, i32> {
+        if abort.is_some_and(|check| check(self)) {
+            return Ok(GmcRx::Aborted);
+        }
         if crate::gsp_bringup::pci_is_suspend_dma_revoked(self.pci) {
             return Err(EIO);
         }
@@ -5691,8 +5720,8 @@ impl Ga10xGsp {
     /// callers do not publish behind it and wait out their RPC deadline one after another under the RM lock.
     #[cold]
     #[inline(never)]
-    fn gmc_head_settled(&mut self, abort: Option<fn(&Self) -> bool>) -> Result<(), i32> {
-        if abort.is_some_and(|check| check(self)) {
+    fn gmc_head_settled(&mut self, abort: fn(&Self) -> bool) -> Result<(), i32> {
+        if abort(self) {
             return Err(EIO);
         }
         if self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
@@ -5702,8 +5731,8 @@ impl Ga10xGsp {
         let mut read_failures = 0u32;
         loop {
             let mut out = DrainOut::default();
-            let r = self.drain_gmc(u32::MAX, 0, end, &mut out, abort);
-            if r.is_ok() && abort.is_some_and(|check| check(self)) {
+            let r = self.drain_gmc(u32::MAX, 0, end, &mut out, Some(abort));
+            if r == Err(EAGAIN) || abort(self) {
                 return Err(EIO);
             }
             if r.is_ok() && (out.records > 0 || out.empty) {
@@ -5748,7 +5777,7 @@ impl Ga10xGsp {
             if abort.is_some_and(|check| check(self)) || ((abort.is_some() || out.records > 0) && now_ns() > end) {
                 return Ok(false);
             }
-            let t = match self.recv_gmc(abort).inspect_err(|_| out.rx_failed = true)? {
+            let t = match self.recv_gmc(abort).inspect_err(|&error| out.rx_failed = error != EAGAIN)? {
                 GmcRx::Record(t) if !abort.is_some_and(|check| check(self)) => t,
                 GmcRx::Empty => {
                     out.empty = true;
@@ -6400,6 +6429,7 @@ impl Ga10xGsp {
                     return Ok(());
                 }
                 Ok(false) => {}
+                Err(EAGAIN) => return Err(EIO),
                 Err(e) => {
                     self.running = false;
                     self.dump(b"gmc: status queue failed during GSP_INIT\0");
@@ -6464,6 +6494,7 @@ impl Ga10xGsp {
             let mut out = DrainOut::default();
             match self.drain_gmc(u32::MAX, 0, end, &mut out, Some(Self::aer_recovering)) {
                 Ok(_) => {}
+                Err(EAGAIN) => break,
                 Err(e) => {
                     self.error(
                         b"gmc: status queue failed while unloading (error)\0",
@@ -6764,6 +6795,28 @@ mod tests {
         pub(super) fn fixture_pci_create() -> *mut c_void;
         pub(super) fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+        fn fixture_ga100_hbm_skip_count() -> u64;
+    }
+
+    #[test]
+    fn hbm_override_reports_exhausted_recovery_capacity() {
+        use crate::ga10x::{reset_slots_for_test, test_fill_hbm_recovery, test_reserve_boot_slot};
+
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        reset_slots_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        Ga10xGsp::new_into(gsp, pci, 1);
+        gsp.boot_generation = test_reserve_boot_slot(pci, gsp.gpu_id);
+        test_fill_hbm_recovery();
+        let before = unsafe { fixture_ga100_hbm_skip_count() };
+        assert!(!gsp.reserve_ga100_hbm_override(0));
+        assert_eq!(unsafe { fixture_ga100_hbm_skip_count() }, before);
+        assert!(!gsp.reserve_ga100_hbm_override(60));
+        assert_eq!(unsafe { fixture_ga100_hbm_skip_count() }, before + 1);
+        reset_slots_for_test();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]
@@ -9879,7 +9932,7 @@ mod tests {
                     stat_head,
                     0,
                     move || unsafe { fixture_pci_set_aer_recovering(pci, true) },
-                    || assert_eq!(drain(gsp, &mut DrainOut::default()), Err(EIO)),
+                    || assert_eq!(drain(gsp, &mut DrainOut::default()), Err(EAGAIN)),
                 );
             });
             assert!(writes.is_empty());
@@ -9901,6 +9954,39 @@ mod tests {
             assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             reset_slots_for_test();
         }
+    }
+
+    #[test]
+    fn gmc_runtime_keeps_a_stalled_head_and_stops_rearming_during_aer() {
+        use crate::gsp_bringup::{test_quarantine_lock, test_with_pci_read_hook, test_with_pci_register_writes};
+        let _guard = test_quarantine_lock();
+        let pci = unsafe { fixture_pci_create() };
+        let (mut state, _elem, _shm) = setup_gmc_init_reply(pci, 1, 0);
+        let gsp = state.get();
+        (gsp.shm_cpu, gsp.shm_bytes) =
+            unsafe { gsp.dma.shared_cpu_ptr(&gsp.shm.backing, &gsp.shm.mapping) }.unwrap();
+        gsp.gmc_rx_stalls = GMC_RX_STALL_RETRIES;
+        let head = msgq_gmc::gsp_msgq_head(0);
+        let writes = test_with_pci_register_writes(pci, [(head, 1)], None, || {
+            test_with_pci_read_hook(pci, head, 0, move || unsafe {
+                fixture_pci_set_aer_recovering(pci, true);
+            }, || {
+                assert_eq!(gsp.gmc_head_settled(Ga10xGsp::aer_recovering), Err(EIO));
+            });
+            assert!(gsp.running);
+            assert_eq!(gsp.gmc_rx_stalls, GMC_RX_STALL_RETRIES);
+            assert_eq!(gsp.drain_events_gmc(|| panic!("rearmed while AER blocks retirement")), 0);
+        });
+        assert!(writes.is_empty());
+        unsafe { fixture_pci_set_aer_recovering(pci, false) };
+        let writes = test_with_pci_register_writes(pci, [(head, 1)], None, || {
+            assert_eq!(gsp.gmc_head_settled(Ga10xGsp::aer_recovering), Ok(()));
+        });
+        assert_eq!(writes, [(msgq_gmc::gsp_msgq_tail(0), 1)]);
+        gsp.shm.free(&mut gsp.dma);
+        gsp.sysmem_flush.free(&mut gsp.dma);
+        gsp.dma.close_in_place().unwrap();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]

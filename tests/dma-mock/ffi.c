@@ -211,7 +211,8 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
 {
  if(!p || (offset & 3))return -EINVAL;
  if(p->removed)return -ENODEV;
- if(nv_rs_pci_is_suspend_dma_revoked(p) || (boot && nv_rs_pci_is_aer_recovering(p)))return -EIO;
+ if(nv_rs_pci_is_suspend_dma_revoked(p))return -EIO;
+ if(boot && nv_rs_pci_is_aer_recovering(p))return -EAGAIN;
  if (deadline_ns != UINT64_MAX) {
   struct timespec now;
   if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();

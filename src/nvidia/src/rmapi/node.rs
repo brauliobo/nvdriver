@@ -1056,6 +1056,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     pub fn drop_failed_alloc(
         &mut self,
         os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
         owner: u64,
         client: u32,
         object: u32,
@@ -1067,12 +1068,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pid: 0,
             pinned: false,
         };
-        let mut engine = NoEngine;
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
             os,
-            engine: &mut engine,
+            engine,
             nested: &mut [],
         };
         let _ = self.server.free(&caller, client, object, &mut bound);

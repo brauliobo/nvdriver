@@ -575,9 +575,19 @@ fn gmc_rearm(gpu_id: u32, dsn: u64, identity: u64) {
 pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 
 /// One bound Display Context DMA hash-table entry in `disp_instmem_pa`.
+#[repr(u8)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DispBindState {
+    #[default]
+    Free,
+    Publishing,
+    Published,
+    Clearing,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DispInstBind {
-    pub used: bool,
+    pub state: DispBindState,
     pub client: u32,
     pub ctxdma: u32,
     pub chn_num: u32,
@@ -3701,6 +3711,13 @@ pub(crate) fn reset_slots_for_test() {
     }
     for record in detached_records() {
         record.key.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_fill_hbm_recovery() {
+    for record in &DETACHED_HBM_BASELINES {
+        record.key.store(RESERVED_HBM_RECORD, Ordering::Relaxed);
     }
 }
 

@@ -30,7 +30,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr,
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -3649,7 +3649,7 @@ pub(crate) fn test_pci_read(pci: *mut c_void, offset: u32) -> Option<Result<u32,
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
-fn test_pci_write(pci: *mut c_void, offset: u32, value: u32, before_write: impl FnOnce()) -> bool {
+pub(crate) fn test_pci_write(pci: *mut c_void, offset: u32, value: u32, before_write: impl FnOnce()) -> bool {
     TEST_REGISTERS.with(|registers| {
         let mut registers = registers.borrow_mut();
         if let Some((_, reads, _, writes, effect)) =
@@ -3755,6 +3755,12 @@ pub(crate) fn pci_write32_unless_revoked(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pci_write32_boot(pci: *mut c_void, offset: u32, value: u32) -> Result<(), i32> {
     pci_write32_checked(pci, offset, value, None, ptr::null_mut(), true, u64::MAX)
+        .map_err(pci_write_errno)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_write_errno(error: i32) -> i32 {
+    if error == crate::ga10x_gsp::EAGAIN { -5 } else { error }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3772,8 +3778,11 @@ pub(crate) fn pci_write32_pair_boot(
         if crate::ga10x::pci_is_removed(pci) {
             return Err(-19);
         }
-        if pci_is_suspend_dma_revoked(pci) || unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
+        if pci_is_suspend_dma_revoked(pci) {
             return Err(-5);
+        }
+        if unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
+            return Err(crate::ga10x_gsp::EAGAIN);
         }
         if test_pci_write(pci, first, first_value, || {}) {
             assert!(test_pci_write(pci, second, second_value, || {}));
@@ -3807,6 +3816,7 @@ pub(crate) fn pci_write32_after_unless_revoked<F: FnOnce()>(
     boot: bool,
 ) -> Result<(), i32> {
     pci_write32_after_unless_revoked_until(pci, offset, value, before_write, boot, None)
+        .map_err(pci_write_errno)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3831,7 +3841,7 @@ pub(crate) fn pci_write32_after_unless_revoked_until<F: FnOnce()>(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn pci_write32_checked(
+pub(crate) fn pci_write32_checked(
     pci: *mut c_void,
     offset: u32,
     value: u32,
@@ -3873,7 +3883,7 @@ fn pci_write32_checked(
             return Err(-5);
         }
         if boot && unsafe { crate::pci::nv_rs_pci_is_aer_recovering(pci) } {
-            return Err(-5);
+            return Err(crate::ga10x_gsp::EAGAIN);
         }
         if deadline_ns != u64::MAX && crate::ga10x_gsp::now_ns() > deadline_ns {
             return Err(-110);
