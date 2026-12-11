@@ -2187,7 +2187,7 @@ impl Ga10xGsp {
     /// any later request.
     pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
         if let Some(watch) = self.watched.iter().find(|w| w.0 == mark.function && w.1 == mark.seq) {
-            return !watch.2;
+            return !watch.2 && !self.answered_since(mark.seq);
         }
         let held = self.stale_next.wrapping_sub(mark.index) <= self.stale.len()
             && self.stale[mark.index % self.stale.len()] == (mark.function, mark.seq);
@@ -2201,16 +2201,23 @@ impl Ga10xGsp {
         }
     }
 
+    /// A reply to a request given up on: its stale record goes, and a caller watching it learns that it came. A
+    /// watched request is recognized even after later records overwrote its stale one.
     fn take_stale(&mut self, function: u32, seq: u32) -> bool {
-        let Some(slot) = self.stale.iter().position(|&s| s.0 == function && s.0 != 0 && s.1 == seq) else {
-            return false;
-        };
-        self.stale[slot] = (0, 0);
-        if let Some(watch) = self.watched.iter_mut().find(|w| w.0 == function && w.1 == seq) {
+        let stale = self.stale.iter().position(|&s| s.0 == function && s.0 != 0 && s.1 == seq);
+        if let Some(slot) = stale {
+            self.stale[slot] = (0, 0);
+        }
+        let watch = self.watched.iter_mut().find(|w| w.0 == function && w.0 != 0 && w.1 == seq);
+        let watched = watch.is_some();
+        if let Some(watch) = watch {
             watch.2 = true;
         }
-        self.note_answered(seq);
-        true
+        let known = stale.is_some() || watched;
+        if known {
+            self.note_answered(seq);
+        }
+        known
     }
 
     fn note_answered(&mut self, seq: u32) {
@@ -5698,4 +5705,16 @@ fn a_watched_late_reply_stays_answered_after_the_stale_ring_wraps() {
     assert!(gsp.awaits_late_reply(unseen));
     gsp.note_answered(45);
     assert!(!gsp.awaits_late_reply(unseen));
+
+    // A watched reply that arrives after its stale record was overwritten is still recognized.
+    gsp.rpc_seq = 71;
+    gsp.mark_stale(function, 70);
+    let late = gsp.watch_last_request().unwrap();
+    for seq in 80..80 + fw::RPC_STALE_SLOTS as u32 {
+        gsp.mark_stale(function, seq);
+    }
+    assert!(gsp.awaits_late_reply(late));
+    assert!(gsp.take_stale(function, 70));
+    assert!(!gsp.awaits_late_reply(late));
+    gsp.release_late_reply(late);
 }
