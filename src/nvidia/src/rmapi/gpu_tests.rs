@@ -586,7 +586,7 @@ fn peek(node: &mut Node, target: &str, offset: u64) -> u64 {
         return match node.gpus.facts_mut(0xb300).unwrap().ce {
             CeState::Loaded(mapping) => u64::from(mapping.stubbed() >> index & 1),
             CeState::NotLoaded => 0,
-            CeState::Unknown => panic!("copy-engine state unknown"),
+            CeState::Unknown | CeState::Invalidated => panic!("copy-engine state unknown"),
         };
     }
     let chipset = node.gpus.props.chipset;
@@ -709,6 +709,8 @@ fn original_gpu_object_record() {
         if fields[0] == "case" {
             case = fields[1].into();
             *node = Node::new();
+            // Stock 580.178.04 uses a fixed version string (strict mode) for 0x101 size queries.
+            node.configure_version_for_test(true, false, &[]);
             (admin, access) = (false, 1);
             roles = [FileRole::default(); 6];
             // The RM's internal client: consume its handle index.
@@ -2202,6 +2204,65 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
 
     assert_eq!(ce_all_caps(0x3f, &mut params), status::OK);
     assert_eq!(params[0x80], 0xff);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x01f2);
+    assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
+}
+
+#[test]
+fn ce_all_caps_volta_derives_from_programmed_mapping() {
+    use crate::gpu::nvlink_gv100::{
+        GV100_PCE2LCE_TOPOLOGY_TABLE, GV100_TOPO_4GPU_NV2_IDX, GV100_TOPO_DEFAULT_NVLINK_IDX,
+    };
+
+    let to_mapping = |idx: usize| -> CeMapping {
+        let e = &GV100_PCE2LCE_TOPOLOGY_TABLE[idx];
+        CeMapping {
+            pce2lce: e.pce2lce,
+            grce: e.grce_config,
+        }
+    };
+
+    // 4-GPU NV2 mesh (stock entry 11): present=0x7f, LCE 4/5/6 unshared 2-PCE (0x03f0), LCE 7 stubbed.
+    let m4 = to_mapping(GV100_TOPO_4GPU_NV2_IDX);
+    let mut params = [0xa5u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch([0x140, 0, 0xa1], 0x3f, &m4, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x7f);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[12], params[13]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x0000);
+    assert_eq!(m4.pce_mask_for_lce(4), 0x0c);
+    assert_eq!(m4.pce_mask_for_lce(5), 0x30);
+    assert_eq!(m4.pce_mask_for_lce(6), 0xc0);
+    assert_eq!(m4.pce_mask_for_lce(7), 0x00);
+
+    // Dual-V100 NV6 (stock entry 8): present=0x3f, LCE 6/7 stubbed (never advertised, #486).
+    let m_nv6 = to_mapping(8);
+    assert_eq!(
+        ce_all_caps_for_arch([0x140, 0, 0xa1], 0x3f, &m_nv6, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x3f);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x01f2);
+    assert_eq!(u16::from_le_bytes([params[12], params[13]]), 0x0000);
+    assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x0000);
+
+    // 8-GPU DGX-1 cube (stock entry 13): present=0xff, GRCE0/1 share LCE 4/5 (0x01e3 / 0x01f2).
+    let m8 = to_mapping(GV100_TOPO_DEFAULT_NVLINK_IDX);
+    assert_eq!(
+        ce_all_caps_for_arch([0x140, 0, 0xa1], 0x3f, &m8, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0xff);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x01f2);
     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
 }
@@ -18977,6 +19038,76 @@ mod pr10_tests {
             "DMA_MAP through promoted 0x70 handle must target source SplitVAS PDB {:#x}, got {:?}",
             split_pdb.address,
             eng.sysmem_maps
+        );
+    }
+
+    #[test]
+    fn invalidated_ce_state_blocks_pce_mask_caps_and_copy_classes() {
+        let mut node = Box::new(Node::new());
+        let g = v100(0);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        {
+            let f = node.gpus.facts_mut(gpu_id).unwrap();
+            f.swept = true;
+            f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 1 });
+            f.ce = CeState::Invalidated;
+            // `engine_stage` must return None on invalidated GV100 CE state.
+            assert_eq!(f.engine_stage(), None);
+            // `class_stage` must stub all 9 copy engines (removing 0xc3b5).
+            let stage = f.class_stage().expect("class_stage present");
+            let mut list = [0u8; 800];
+            let count =
+                class_db::class_list_for_arch(f.arch(), stage, 200, &mut list).expect("class list");
+            let classes: Vec<u32> = (0..count as usize)
+                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                .collect();
+            assert!(
+                !classes.contains(&0xc3b5),
+                "0xc3b5 must be blocked when CE is Invalidated"
+            );
+        }
+        let who = caller(1, true, 1);
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut os = TestOs::default();
+        let mut eng = NoEngine;
+        let run_ctrl = |node: &mut Node,
+                        os: &mut TestOs,
+                        eng: &mut NoEngine,
+                        cmd: u32,
+                        params: &mut [u8]|
+         -> u32 {
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&sub.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            run_escape(node, os, eng, who, escape::RM_CONTROL, &mut req, params)
+        };
+
+        let mut pce_mask = [0u8; 8];
+        pce_mask[0..4].copy_from_slice(&9u32.to_le_bytes()); // LCE0
+        assert_eq!(
+            run_ctrl(
+                &mut node,
+                &mut os,
+                &mut eng,
+                crate::rmapi::ctrl_ext3::CMD_CE_2A02,
+                &mut pce_mask,
+            ),
+            status::INVALID_STATE.0
+        );
+        let mut all_caps = [0u8; 136];
+        assert_eq!(
+            run_ctrl(&mut node, &mut os, &mut eng, CMD_CE_ALL_CAPS, &mut all_caps),
+            status::INVALID_STATE.0
         );
     }
 }
