@@ -94,7 +94,6 @@ struct KernelVgpuBackend {
     static_data: *mut u8,
     gr_static: *mut u8,
     blobs_ready: *mut bool,
-    control_publication_pending: bool,
 }
 
 impl KernelVgpuBackend {
@@ -106,7 +105,6 @@ impl KernelVgpuBackend {
             static_data: slot.static_data,
             gr_static: slot.gr_static,
             blobs_ready: ptr::addr_of_mut!(slot.blobs_ready),
-            control_publication_pending: false,
         })
     }
 
@@ -340,10 +338,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
         wr_u32(&mut top, 0x18, params.len() as u32);
         let st = match crate::gsp_bringup::forward_escape_gfid(self.pf_gpu_id, Some(self.gfid), 0x2a, &mut top, params) {
             Some(VfEscapeOutcome::Complete(st)) => st.0,
-            Some(VfEscapeOutcome::ControlAcceptedUnpublished) => {
-                self.control_publication_pending = true;
-                rpc_result::SUCCESS
-            }
+            Some(VfEscapeOutcome::ControlAcceptedUnpublished) => rpc_result::SUCCESS,
             None => rpc_result::NOT_SUPPORTED,
         };
         #[cfg(not(nv_rs_edu_guest))]
@@ -352,7 +347,7 @@ impl VgpuHostBackend for KernelVgpuBackend {
     }
 
     fn control_publication_pending(&self) -> bool {
-        self.control_publication_pending
+        crate::gsp_bringup::vf_control_publication_pending(self.pf_gpu_id, self.gfid)
     }
 
     fn complete_control_publication(&mut self) -> Result<(), i32> {

@@ -2190,6 +2190,13 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
     Ok(())
 }
 
+/// Whether the VF has a control publication pending: the PF slot's latch is its only record, read by the VF
+/// mediator's gate on every request. A PF or slot that is gone reports pending, so completion reports why.
+pub(crate) fn vf_control_publication_pending(gpu_id: u32, gfid: Gfid) -> bool {
+    let _lock = NodeLockGuard::acquire();
+    pf(gpu_id).and_then(|gpu| gpu.vf.slot(gfid)).is_none_or(|slot| slot.control_publication.is_some())
+}
+
 pub(crate) fn complete_vf_control_publication(gpu_id: u32, gfid: Gfid) -> Result<(), i32> {
     let _lock = NodeLockGuard::acquire();
     complete_vf_control_publication_locked(pf(gpu_id).ok_or(ENODEV)?, gfid)
@@ -3492,6 +3499,10 @@ mod tests {
                 assert_eq!(complete_vf_control_publication(GPU, GFID), Err(ENODEV));
                 let slot = ga10x::get(GPU).unwrap().vf.slots[GFID];
                 assert_eq!(slot.control_publication, Some((1, 4)));
+                assert!(vf_control_publication_pending(GPU, GFID));
+                ga10x::get(GPU).unwrap().vf.slots[GFID].control_publication = None;
+                assert!(!vf_control_publication_pending(GPU, GFID));
+                assert!(vf_control_publication_pending(GPU + 1, GFID));
             });
         });
     }
