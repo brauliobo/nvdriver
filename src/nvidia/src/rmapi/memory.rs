@@ -2394,6 +2394,8 @@ pub enum Backing {
         write_only: bool,
         /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
         bar1: bool,
+        /// `ADDR_REGMEM` without `MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK`: `memMap_IMPL` refuses a
+        /// non-admin CPU map with `PROTECTION_FAULT` after the range checks, whatever the range.
         admin_only: bool,
     },
     /// Pages of the operating system.
