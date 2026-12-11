@@ -677,6 +677,24 @@ static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 /* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
  * its detached binding keeps the VF in the IOMMU blocking domain for good, since
  * unbinding would return it to the DMA API domain. */
+static struct iommufd_device *nv_rs_vfio_binding(struct nv_rs_vfio_retirement *owner)
+{
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	return owner->binding;
+#else
+	return NULL;
+#endif
+}
+
+/* nvidia_rs took the VF over with its binding and unbinds it once it releases the VF. */
+static void nv_rs_vfio_hand_over_binding_locked(struct nv_rs_vfio_retirement *owner)
+{
+	lockdep_assert_held(&owner->vf->lock);
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	owner->binding = NULL;
+#endif
+}
+
 static void nv_rs_vfio_keep_blocking_binding_locked(struct nv_rs_vfio_retirement *owner)
 {
 	lockdep_assert_held(&owner->vf->lock);
@@ -1174,12 +1192,14 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 	if (owner->action != NV_RS_VFIO_RETIRE_NONE) {
 		/* nvidia_rs keeps resets suppressed and the VF bound to nothing until the PF retires it. */
 		ret = nv_rs_vgpu_handoff_vf(owner->vf_handle, pdev, nv_vdev->reset_methods,
-					    nv_vdev->no_flr_reset);
+					    nv_vdev->no_flr_reset, nv_rs_vfio_binding(owner));
 		if (ret)
 			pci_err(pdev, "nvidia_rs_vfio_pci: VF retirement handoff failed (%d); resets stay suppressed\n",
 				ret);
 		owner->vf_handle = -1;
-		if (nv_rs_vgpu_fence_vf_dma(pdev))
+		if (!ret)
+			nv_rs_vfio_hand_over_binding_locked(owner);
+		else if (nv_rs_vgpu_fence_vf_dma(pdev))
 			nv_rs_vfio_keep_blocking_binding_locked(owner);
 		nv_rs_vfio_finish_retirement_locked(owner);
 	} else {

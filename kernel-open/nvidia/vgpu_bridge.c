@@ -7,6 +7,8 @@
  * mutex serialization and guest DMA/IRQ callbacks.
  */
 #include <linux/device.h>
+#include <linux/iommufd.h>
+#include <linux/version.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -61,6 +63,7 @@ struct nv_rs_vgpu_cb_ctx {
 	bool retirement_inflight;
 	int handle;
 	struct pci_dev *retained_vf;
+	struct iommufd_device *binding;
 	u8 reset_methods[PCI_NUM_RESET_METHODS];
 	bool no_flr_reset;
 	unsigned int retry_ms;
@@ -198,6 +201,10 @@ static void nv_rs_vgpu_release_retained(struct nv_rs_vgpu_cb_ctx *ctx)
 	nv_rs_vgpu_ctxs[ctx->handle] = NULL;
 	mutex_unlock(&nv_rs_vgpu_lock);
 	device_unlock(&vf->dev);
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	if (ctx->binding)
+		iommufd_device_unbind(ctx->binding);
+#endif
 	pci_info(vf, "nvidia_rs: PF confirmed VF retirement; releasing the VF\n");
 	pci_dev_put(vf);
 	kfree(ctx);
@@ -210,7 +217,7 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct nv_rs_vgpu_cb_ctx, retry);
 
 	if (nv_rs_vgpu_ffi_unprovision_vf(ctx->pf_gpu_id, ctx->gfid, &ctx->pf_reservation) ||
-	    nv_rs_vgpu_fence_vf_dma(ctx->retained_vf)) {
+	    (device_is_registered(&ctx->retained_vf->dev) && nv_rs_vgpu_fence_vf_dma(ctx->retained_vf))) {
 		ctx->retry_ms = min(2 * ctx->retry_ms, (unsigned int)NV_RS_VGPU_RETRY_MAX_MS);
 		queue_delayed_work(nv_rs_vgpu_retry_wq, &ctx->retry, msecs_to_jiffies(ctx->retry_ms));
 		return;
@@ -220,12 +227,16 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 
 /*
  * Takes over a VF whose variant driver is going away before its PF retirement is
- * confirmed. The VF keeps its resets suppressed and its DMA fenced. Its
+ * confirmed, with its detached IOMMUFD binding if it has one: the binding keeps the
+ * VF in the IOMMU blocking domain until the VF is released. A VF that is no longer
+ * registered (removed, for example by disabling SR-IOV) cannot DMA, so PF
+ * confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
  * driver_override names only the variant, and nv_rs_vgpu_vf_retained() refuses the
  * variant, so no driver binds the VF until the PF confirms retirement; this slot
  * retries that and then restores the saved reset methods.
  */
-int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_methods, bool no_flr_reset)
+int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_methods, bool no_flr_reset,
+			  struct iommufd_device *binding)
 {
 	struct nv_rs_vgpu_cb_ctx *ctx;
 	int rc = 0;
@@ -247,6 +258,7 @@ int nv_rs_vgpu_handoff_vf(int vf_handle, struct pci_dev *vf, const u8 *reset_met
 	memset(&ctx->ops, 0, sizeof(ctx->ops));
 	ctx->opaque = NULL;
 	ctx->retained_vf = pci_dev_get(vf);
+	ctx->binding = binding;
 	memcpy(ctx->reset_methods, reset_methods, sizeof(ctx->reset_methods));
 	ctx->no_flr_reset = no_flr_reset;
 	ctx->retry_ms = NV_RS_VGPU_RETRY_MIN_MS;
@@ -473,3 +485,11 @@ int nv_rs_vgpu_bar1_info(int vf_handle, u64 *offset_out, u64 *size_out)
 	return rc;
 }
 EXPORT_SYMBOL(nv_rs_vgpu_bar1_info);
+
+#if IS_ENABLED(CONFIG_IOMMUFD)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("IOMMUFD");
+#else
+MODULE_IMPORT_NS(IOMMUFD);
+#endif
+#endif

@@ -8,6 +8,7 @@ static struct workqueue_struct workqueue;
 static struct delayed_work *pending;
 static struct pci_dev vf;
 static int watched_handle = -1;
+static bool watching = true;
 static bool released_in_order;
 static const u8 saved_methods[PCI_NUM_RESET_METHODS] = {1, 2, 3};
 #define CHECK(v) do { assert(v); checks++; } while (0)
@@ -18,9 +19,11 @@ void mutex_unlock(struct mutex *m)
 {
 	assert(m->held);
 	m->held = false;
-	if (watched_handle >= 0 && !nv_rs_vgpu_ctxs[watched_handle])
+	if (watching && watched_handle >= 0 && !nv_rs_vgpu_ctxs[watched_handle])
 		released_in_order = vf.dev.locked && !memcmp(vf.reset_methods, saved_methods, sizeof(saved_methods));
 }
+
+void iommufd_device_unbind(struct iommufd_device *idev) { assert(!idev->unbinds); idev->unbinds++; }
 
 void device_lock(struct device *dev) { assert(!dev->locked); dev->locked = true; }
 void device_unlock(struct device *dev) { assert(dev->locked); dev->locked = false; }
@@ -133,10 +136,12 @@ int main(void)
 	/* Takeover allocates nothing and pins nvidia_rs while it holds the VF. */
 	allocations = 0;
 	unprovision_status = -EBUSY;
-	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false) == 0);
+	struct iommufd_device binding = {0};
+
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0);
 	CHECK(allocations == 0 && module_refs == 1 && vf.refs == 2 && pending);
 	CHECK(nv_rs_vgpu_vf_retained(pf, gfid));
-	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false) == -EBUSY);
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == -EBUSY);
 
 	/* Unconfirmed PF retirement, then an unconfirmed fence, keep the VF. */
 	run_pending();
@@ -150,6 +155,7 @@ int main(void)
 	run_pending();
 	CHECK(pending && module_refs == 1 && nv_rs_vgpu_vf_retained(pf, gfid));
 	CHECK(!memcmp(vf.reset_methods, (u8[PCI_NUM_RESET_METHODS]){0}, PCI_NUM_RESET_METHODS));
+	CHECK(!binding.unbinds);
 
 	/* Both confirmed: reset methods return under the device lock before the slot clears. */
 	vf.command_read_error = 0;
@@ -158,6 +164,17 @@ int main(void)
 	CHECK(!pending && released_in_order && !vf.master && !vf.dev.locked);
 	CHECK(!(vf.dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET));
 	CHECK(!nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
+	CHECK(binding.unbinds == 1);
+
+	/* A VF that is gone (SR-IOV disabled) cannot DMA: PF confirmation alone releases it. */
+	handle = nv_rs_vgpu_attach_vf(pf, gfid, 1u << 30, 0, 0, &cbs, NULL, &pending_retirement);
+	CHECK(handle >= 0);
+	watching = false;
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == 0 && module_refs == 1);
+	vf.dev.removed = true;
+	vf.command_read_error = -ENODEV;
+	run_pending();
+	CHECK(!pending && !nv_rs_vgpu_vf_retained(pf, gfid) && module_refs == 0 && vf.refs == 1);
 
 	nv_rs_vgpu_bridge_exit();
 	printf("{\"production_vgpu_bridge_checks\":%u,\"workqueue_allocations_at_takeover\":0}\n", checks);
