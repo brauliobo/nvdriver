@@ -952,7 +952,8 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
 }
 
 /// Guest handles a request carries in its top-level block, rewritten to firmware handles for
-/// the call and put back for the reply.
+/// the call and put back for the reply. Whether a handle names the client is decided on the
+/// guest side, before anything is written.
 struct GuestTop {
     fields: [(usize, u32); 4],
     count: usize,
@@ -962,34 +963,37 @@ impl GuestTop {
     fn translate(vf: &VfSession, gfid: Gfid, escape: u32, top: &mut [u8]) -> Result<Self, NvStatus> {
         let guest = rd32(top, 0);
         let client = vf.firmware_client(gfid, guest)?;
-        let mut this = Self { fields: [(0, 0); 4], count: 0 };
-        this.rewrite(top, 0, guest, client);
-        let roots: &[usize] = match escape {
+        let mut staged = [(0, 0, 0); 4];
+        let mut count = 0;
+        let mut stage = |off: usize, guest: u32, client: u32| {
+            staged[count] = (off, guest, client);
+            count += 1;
+        };
+        stage(0, guest, client);
+        let handles: &[usize] = match escape {
             0x29 | 0x2b => &[4, 8],
-            0x2a => &[4],
-            0x34 => &[4],
+            0x2a | 0x34 => &[4],
             _ => &[],
         };
-        for &off in roots {
-            if rd32(top, off) == guest {
-                this.rewrite(top, off, guest, client);
+        for &off in handles {
+            if names_client(rd32(top, off), guest, client)? {
+                stage(off, guest, client);
             }
         }
         if escape == 0x34 {
             let source = rd32(top, 12);
             let source_client = vf.firmware_client(gfid, source)?;
-            this.rewrite(top, 12, source, source_client);
-            if rd32(top, 16) == source {
-                this.rewrite(top, 16, source, source_client);
+            stage(12, source, source_client);
+            if names_client(rd32(top, 16), source, source_client)? {
+                stage(16, source, source_client);
             }
         }
+        let mut this = Self { fields: [(0, 0); 4], count };
+        for (field, &(off, guest, client)) in this.fields.iter_mut().zip(&staged[..count]) {
+            *field = (off, guest);
+            wr32(top, off, client);
+        }
         Ok(this)
-    }
-
-    fn rewrite(&mut self, top: &mut [u8], off: usize, guest: u32, client: u32) {
-        self.fields[self.count] = (off, guest);
-        self.count += 1;
-        wr32(top, off, client);
     }
 
     fn restore(&self, top: &mut [u8]) {
@@ -999,11 +1003,24 @@ impl GuestTop {
     }
 }
 
+/// Whether a guest object or parent handle names the guest client `guest`. Any other handle
+/// that equals the client's firmware handle cannot exist in the firmware namespace, where it
+/// would name the client itself.
+fn names_client(handle: u32, guest: u32, client: u32) -> Result<bool, NvStatus> {
+    if handle == guest {
+        Ok(true)
+    } else if handle == client {
+        Err(status::INVALID_OBJECT_HANDLE)
+    } else {
+        Ok(false)
+    }
+}
+
 fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
     match escape {
         0x2a => vf_client_fields::control_fields(rd32(top, 8)),
         0x2b => vf_client_fields::alloc_fields(rd32(top, 12)),
-        _ => ClientFields::None,
+        _ => ClientFields(&[]),
     }
 }
 
@@ -1171,6 +1188,10 @@ fn forward_guest_escape(
 ) -> NvStatus {
     if matches!(escape, 0x2b | 0x34) && gpu.vf.pending_pde_copies[gfid].active() {
         return status::INVALID_STATE;
+    }
+    let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
+    if escape == 0x2a && !nv_rs_core::gpu::gsp_pointer_controls::forwards_flat(abi, rd32(top, 8)) {
+        return NvStatus::NOT_SUPPORTED;
     }
     if escape == 0x2b && let Err(st) = ensure_vf_client(gpu, gfid, rd32(top, 0)) {
         return st;
@@ -1355,14 +1376,6 @@ fn forward_vf_control(
         return st;
     }
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
-        return NvStatus::NOT_SUPPORTED;
-    }
-    let abi = if gpu.gmc() {
-        super::GspAbiVersion::R620
-    } else {
-        super::GspAbiVersion::R580
-    };
-    if !nv_rs_core::gpu::gsp_pointer_controls::forwards_flat(abi, cmd) {
         return NvStatus::NOT_SUPPORTED;
     }
     let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
@@ -1700,26 +1713,21 @@ pub(crate) fn vf_idle_channels_gsp(gpu_id: u32, gfid: Gfid, payload: &[u8]) -> O
         return Some(NvStatus::INVALID_ARGUMENT);
     }
     let total = 12 + count * 12;
-    let Ok(mut request) = ga10x_mem::params(total) else {
-        return Some(status::NO_MEMORY);
+    let (p, vf) = match gpu.scratch_with_vf(total) {
+        Ok(request) => request,
+        Err(e) => return Some(rm_status(Err(e))),
     };
-    let q = request.get();
-    copy(q, &payload[..total]);
+    copy(p, &payload[..total]);
     for off in (0..count).map(|i| 12 + i * 12) {
-        let client = match gpu.vf.firmware_client(gfid, rd32(q, off)) {
+        let client = match vf.firmware_client(gfid, rd32(p, off)) {
             Ok(client) => client,
             Err(st) => return Some(st),
         };
-        if let Err(st) = gpu.vf.active_client(gfid, client) {
+        if let Err(st) = vf.active_client(gfid, client) {
             return Some(st);
         }
-        wr32(q, off, client);
+        wr32(p, off, client);
     }
-    let p = match gpu.scratch(total) {
-        Ok(p) => p,
-        Err(e) => return Some(rm_status(Err(e))),
-    };
-    copy(p, &q[..total]);
     Some(rm_status(
         gpu.rpc_scratch(func::IDLE_CHANNELS, total)
             .map(|(st, _)| st),
@@ -3470,7 +3478,7 @@ mod tests {
         use crate::ga10x_gsp::test_sent_payload_word as sent;
         use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
         const GPU: u32 = 7;
-        const ROOT: u32 = 0xc1d0_0001;
+        const ROOT: u32 = 0x1234_0001;
         const DEVICE: u32 = 0xcaf0_0001;
         const UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
         let (fw1, fw2) = (0xc1d0_0000, 0xc1d0_0001);
@@ -3492,7 +3500,6 @@ mod tests {
             (func::DUP_OBJECT, 0, &[0; 0x1c][..]),
             (func::FREE, 0, &[0; 16][..]),
         ];
-        let rmapi = crate::rmapi_node::test_rmapi_node();
         let escape = |gfid, code, top: &mut [u8], params: &mut [u8]| {
             forward_escape_gfid(GPU, Some(gfid), code, top, params)
         };
@@ -3505,6 +3512,8 @@ mod tests {
         };
         crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let rmapi = crate::rmapi_node::test_rmapi_node();
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.slots[G1] = ready_slot();
                 gpu.vf.slots[G2] = ready_slot();
@@ -3551,6 +3560,8 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 assert_eq!(gpu.vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
                 assert_eq!(gpu.vf.firmware_client(G2, ROOT), Ok(fw2));
+                let node = unsafe { &*rmapi.node };
+                assert!(!node.server.client_exists(fw1) && node.server.client_exists(fw2));
             });
             for (index, client) in [(0, fw1), (1, fw2), (2, fw2)] {
                 assert_eq!(sent(gsp, index, 0), client);
@@ -3560,8 +3571,57 @@ mod tests {
             assert_eq!((sent(gsp, 4, 0), sent(gsp, 4, 12)), (fw2, fw2));
             assert_eq!((sent(gsp, 5, 0), sent(gsp, 5, 8)), (fw1, fw1));
         });
-        let node = unsafe { &*rmapi.node };
-        assert!(!node.server.client_exists(fw1) && node.server.client_exists(fw2));
+    }
+
+    #[test]
+    fn guest_handle_translation_covers_initialize_ctx_and_never_leaves_partial_rewrites() {
+        use crate::ga10x_gsp::test_sent_payload_word as sent;
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES};
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0002;
+        let fw = 0xc1d0_0000;
+        let alloc_reply = [0; RM_ALLOC_HEADER_BYTES + 120];
+        let mut control_reply = [0; RM_CONTROL_HEADER_BYTES + 0x38];
+        wr32(&mut control_reply, 0x10, 0x38);
+        wr32(&mut control_reply, RM_CONTROL_HEADER_BYTES + 4, fw);
+        wr32(&mut control_reply, RM_CONTROL_HEADER_BYTES + 0x0c, fw);
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..]), (func::GSP_RM_CONTROL, 0, &control_reply[..])];
+        let top = |words: &[(usize, u32)]| {
+            let mut top = [0; 0x30];
+            for &(off, value) in words {
+                wr32(&mut top, off, value);
+            }
+            top
+        };
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                ga10x::get(GPU).unwrap().vf.slots[G1] = ready_slot();
+                let mut root = top(&[(0, ROOT), (4, ROOT), (8, ROOT), (12, 0x41)]);
+                assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+
+                let mut control = top(&[(0, ROOT), (4, SUBDEVICE), (8, CTRL_CMD_GPU_INITIALIZE_CTX)]);
+                let mut params = [0; 0x38];
+                wr32(&mut params, 4, ROOT);
+                wr32(&mut params, 0x0c, ROOT);
+                assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x2a, &mut control, &mut params), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                assert_eq!((rd32(&control, 0), rd32(&params, 4), rd32(&params, 0x0c)), (ROOT, ROOT, ROOT));
+
+                let mut dup = top(&[(0, ROOT), (4, ROOT), (8, 0xcaf0_0010), (12, 0x9999), (16, SUBDEVICE)]);
+                let before = dup;
+                assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x34, &mut dup, &mut []), Some(VfEscapeOutcome::Complete(status::INVALID_CLIENT)));
+                assert_eq!(dup[..0x18], before[..0x18]);
+
+                let mut free = top(&[(0, ROOT), (4, ROOT), (8, fw)]);
+                assert_eq!(forward_escape_gfid(GPU, Some(G1), 0x29, &mut free, &mut []), Some(VfEscapeOutcome::Complete(status::INVALID_OBJECT_HANDLE)));
+                assert_eq!((rd32(&free, 0), rd32(&free, 8)), (ROOT, fw));
+                assert_eq!(ga10x::get(GPU).unwrap().vf.firmware_client(G1, ROOT), Ok(fw));
+            });
+            assert_eq!((sent(gsp, 0, 0), sent(gsp, 1, 0)), (fw, fw));
+            assert_eq!((sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 4), sent(gsp, 1, RM_CONTROL_HEADER_BYTES + 0x0c)), (fw, fw));
+        });
     }
 
     #[test]
