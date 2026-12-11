@@ -871,9 +871,16 @@ impl Ga10xGpu {
         unsafe { &mut *self.gsp }
     }
 
-    /// The transport's record of the latest request, when it gave up on that request's reply.
-    pub(crate) fn last_rpc_stale(&self) -> Option<ga10x_gsp::StaleMark> {
-        if self.gsp.is_null() { None } else { unsafe { (&*self.gsp).last_request_stale() } }
+    /// The transport's record of the latest request, when it gave up on that request's reply; the caller now waits
+    /// on it until [`Self::release_late_reply`].
+    pub(crate) fn watch_last_rpc(&mut self) -> Option<ga10x_gsp::StaleMark> {
+        if self.gsp.is_null() { None } else { unsafe { (&mut *self.gsp).watch_last_request() } }
+    }
+
+    pub(crate) fn release_late_reply(&mut self, mark: ga10x_gsp::StaleMark) {
+        if !self.gsp.is_null() {
+            unsafe { (&mut *self.gsp).release_late_reply(mark) }
+        }
     }
 
     /// Whether `mark`'s reply has yet to come, after taking any reply GSP-RM has posted meanwhile. Without a
