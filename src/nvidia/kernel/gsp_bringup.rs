@@ -30,7 +30,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -85,7 +85,7 @@ const MAX_GSP_SESSIONS: usize = 8;
 const ACCESS_BITS_OWNER_SLOTS: usize = u32::BITS as usize;
 #[cfg(not(nv_rs_edu_guest))]
 const ACCESS_BITS_RETRY_ATTEMPTS: usize = 1;
-const MAX_QUARANTINED_GPUS: usize = 16;
+const MAX_NATIVE_DMA_RETIREMENTS: usize = 16;
 
 /// PM/AER DMA quarantine levels shared with `kernel-open/nvidia/pci_driver.c`.
 pub(crate) const PM_QUARANTINE_NONE: u32 = 0;
@@ -2406,165 +2406,122 @@ impl NativeDeviceIdentity {
     }
 }
 
-const QUARANTINE_ADDRESS_WIDE: u64 = 1 << 63;
-const QUARANTINE_EMPTY: u32 = 0;
-const QUARANTINE_PUBLISHING: u32 = 1;
-const QUARANTINE_PUBLISHED: u32 = 2;
-const MAX_QUARANTINED_IDENTITIES_PER_ADDRESS: usize = 16;
-
-struct DmaQuarantineIdentity {
-    state: AtomicU32,
+struct DmaQuarantineEntry {
+    next: AtomicPtr<Self>,
+    gpu_id: u32,
+    device: NativeDeviceIdentity,
+    refused: AtomicBool,
     pending_hbm_baseline: AtomicU32,
-    dsn: AtomicU64,
-    config: AtomicU64,
 }
 
-impl DmaQuarantineIdentity {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU32::new(QUARANTINE_EMPTY),
-            pending_hbm_baseline: AtomicU32::new(0),
-            dsn: AtomicU64::new(0),
-            config: AtomicU64::new(0),
-        }
-    }
-
-    fn identity(&self) -> NativeDeviceIdentity {
-        NativeDeviceIdentity {
-            dsn: self.dsn.load(Ordering::Relaxed),
-            config: self.config.load(Ordering::Relaxed),
-        }
-    }
-
-    fn retain_hbm_baseline(&self, baseline: u32) -> bool {
-        baseline == 0
-            || match self.pending_hbm_baseline.compare_exchange(0, baseline, Ordering::Relaxed, Ordering::Relaxed) {
+impl DmaQuarantineEntry {
+    fn record(&self, pending_hbm: u32) -> bool {
+        let retained = pending_hbm == 0
+            || match self.pending_hbm_baseline.compare_exchange(0, pending_hbm, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => true,
-                Err(previous) => previous == baseline,
-            }
-    }
-}
-
-struct DmaQuarantineAddress {
-    key: AtomicU64,
-    identities: [DmaQuarantineIdentity; MAX_QUARANTINED_IDENTITIES_PER_ADDRESS],
-}
-
-impl DmaQuarantineAddress {
-    const fn new() -> Self {
-        Self {
-            key: AtomicU64::new(0),
-            identities: [const { DmaQuarantineIdentity::new() }; MAX_QUARANTINED_IDENTITIES_PER_ADDRESS],
-        }
-    }
-
-    fn record(&self, device: NativeDeviceIdentity, pending_hbm: u32) -> bool {
-        for entry in &self.identities {
-            match entry.state.compare_exchange(
-                QUARANTINE_EMPTY,
-                QUARANTINE_PUBLISHING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    entry.pending_hbm_baseline.store(pending_hbm, Ordering::Relaxed);
-                    entry.dsn.store(device.dsn, Ordering::Relaxed);
-                    entry.config.store(device.config, Ordering::Relaxed);
-                    entry.state.store(QUARANTINE_PUBLISHED, Ordering::Release);
-                    return true;
-                }
-                Err(QUARANTINE_PUBLISHED) => {
-                    let previous = entry.identity();
-                    if previous == device {
-                        return entry.retain_hbm_baseline(pending_hbm);
-                    }
-                    if previous.matches(device) {
-                        if previous.dsn == 0 || previous.dsn != device.dsn {
-                            self.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
-                        }
-                        if pending_hbm == 0 {
-                            return true;
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        self.key.fetch_or(QUARANTINE_ADDRESS_WIDE, Ordering::Release);
-        pending_hbm == 0
-    }
-
-    fn blocks_identity(&self, device: NativeDeviceIdentity) -> bool {
-        let mut published = false;
-        for entry in &self.identities {
-            match entry.state.load(Ordering::Acquire) {
-                QUARANTINE_PUBLISHING => return true,
-                QUARANTINE_PUBLISHED if entry.identity().matches(device) => return true,
-                QUARANTINE_PUBLISHED => published = true,
-                _ => {}
-            }
-        }
-        !published
+                Err(previous) => previous == pending_hbm,
+            };
+        self.refused.store(true, Ordering::Release);
+        retained
     }
 }
 
 struct DmaQuarantineSet {
-    addresses: [DmaQuarantineAddress; MAX_QUARANTINED_GPUS],
-    overflow: AtomicBool,
+    head: AtomicPtr<DmaQuarantineEntry>,
 }
 
 impl DmaQuarantineSet {
     const fn new() -> Self {
-        Self {
-            addresses: [const { DmaQuarantineAddress::new() }; MAX_QUARANTINED_GPUS],
-            overflow: AtomicBool::new(false),
-        }
+        Self { head: AtomicPtr::new(ptr::null_mut()) }
     }
 
-    fn record(&self, gpu_id: u32, device: NativeDeviceIdentity) {
-        self.record_stop(gpu_id, device, 0);
+    fn find(mut head: *mut DmaQuarantineEntry, gpu_id: u32, device: NativeDeviceIdentity) -> *mut DmaQuarantineEntry {
+        while let Some(entry) = unsafe { head.as_ref() } {
+            if entry.gpu_id == gpu_id && entry.device == device {
+                return head;
+            }
+            head = entry.next.load(Ordering::Relaxed);
+        }
+        ptr::null_mut()
     }
 
     #[inline(never)]
-    fn record_stop(&self, gpu_id: u32, device: NativeDeviceIdentity, pending_hbm: u32) -> bool {
-        let key = u64::from(gpu_id) + 1;
-        for address in &self.addresses {
-            let state = address.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-                .unwrap_or_else(|state| state);
-            if state == 0 || state == key {
-                return address.record(device, pending_hbm);
-            }
-            if state & !QUARANTINE_ADDRESS_WIDE == key {
-                return pending_hbm == 0 || address.record(device, pending_hbm);
+    fn reserve(&self, gpu_id: u32, device: NativeDeviceIdentity) -> Result<(), i32> {
+        let mut head = self.head.load(Ordering::Acquire);
+        if !Self::find(head, gpu_id, device).is_null() {
+            return Ok(());
+        }
+        let raw = NonNull::new(unsafe { nv_rs_clock_store_alloc(mem::size_of::<DmaQuarantineEntry>()) }
+            .cast::<DmaQuarantineEntry>()).ok_or(-12)?;
+        unsafe {
+            raw.as_ptr().write(DmaQuarantineEntry {
+                next: AtomicPtr::new(head),
+                gpu_id,
+                device,
+                refused: AtomicBool::new(false),
+                pending_hbm_baseline: AtomicU32::new(0),
+            });
+        }
+        loop {
+            match self.head.compare_exchange(head, raw.as_ptr(), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(current) if Self::find(current, gpu_id, device).is_null() => {
+                    head = current;
+                    unsafe { raw.as_ref() }.next.store(head, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    unsafe { nv_rs_clock_store_free(raw.as_ptr().cast()) };
+                    return Ok(());
+                }
             }
         }
-        self.overflow.store(true, Ordering::Release);
-        pending_hbm == 0
+    }
+
+    fn entry(&self, gpu_id: u32, device: NativeDeviceIdentity) -> Option<&DmaQuarantineEntry> {
+        let head = self.head.load(Ordering::Acquire);
+        unsafe { Self::find(head, gpu_id, device).as_ref() }
+    }
+
+    fn record(&self, gpu_id: u32, device: NativeDeviceIdentity) {
+        self.entry(gpu_id, device).expect("native GSP boot reserved a quarantine entry").record(0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn record_stop(&self, gpu_id: u32, device: NativeDeviceIdentity, pending_hbm: u32) -> bool {
+        self.entry(gpu_id, device).is_some_and(|entry| entry.record(pending_hbm))
     }
 
     #[inline(never)]
     fn is_quarantined(&self, gpu_id: u32, device: Option<NativeDeviceIdentity>) -> bool {
-        if self.overflow.load(Ordering::Acquire) {
-            return true;
+        let mut head = self.head.load(Ordering::Acquire);
+        while let Some(entry) = unsafe { head.as_ref() } {
+            if entry.gpu_id == gpu_id && entry.refused.load(Ordering::Acquire)
+                && device.is_none_or(|device| entry.device.matches(device))
+            {
+                return true;
+            }
+            head = entry.next.load(Ordering::Relaxed);
         }
-        let key = u64::from(gpu_id) + 1;
-        self.addresses.iter().any(|address| {
-            let state = address.key.load(Ordering::Acquire);
-            state & !QUARANTINE_ADDRESS_WIDE == key
-                && (state != key || device.is_none_or(|device| address.blocks_identity(device)))
-        })
+        false
     }
 
-    #[cfg(test)]
-    fn reset_for_test(&self) {
-        self.overflow.store(false, Ordering::Release);
-        for address in &self.addresses {
-            address.key.store(0, Ordering::Release);
-            for entry in &address.identities {
-                entry.pending_hbm_baseline.store(0, Ordering::Relaxed);
-                entry.state.store(QUARANTINE_EMPTY, Ordering::Release);
-            }
+    // Only module shutdown or the exclusive test fixture may remove published entries.
+    #[cfg(any(test, not(nv_rs_edu_guest)))]
+    unsafe fn release_storage(&self) {
+        let mut head = self.head.swap(ptr::null_mut(), Ordering::AcqRel);
+        while let Some(entry) = unsafe { head.as_ref() } {
+            let next = entry.next.load(Ordering::Relaxed);
+            unsafe { nv_rs_clock_store_free(head.cast()) };
+            head = next;
         }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DmaQuarantineSet {
+    fn drop(&mut self) {
+        unsafe { self.release_storage() };
     }
 }
 
@@ -2639,8 +2596,8 @@ impl<T> Drop for DmaReservation<'_, T> {
     }
 }
 
-static NATIVE_DMA_RETIREMENTS: [DmaRetirementSlot<LinuxDma>; MAX_QUARANTINED_GPUS] =
-    [const { DmaRetirementSlot::new() }; MAX_QUARANTINED_GPUS];
+static NATIVE_DMA_RETIREMENTS: [DmaRetirementSlot<LinuxDma>; MAX_NATIVE_DMA_RETIREMENTS] =
+    [const { DmaRetirementSlot::new() }; MAX_NATIVE_DMA_RETIREMENTS];
 
 struct NativeDma {
     dma: LinuxDma,
@@ -2658,8 +2615,10 @@ impl NativeDma {
             .iter()
             .find_map(|slot| slot.reserve(pci))
             .ok_or(-28)?;
+        let identity = NativeDeviceIdentity::read(pci);
+        GSP_DMA_QUARANTINE.reserve(gpu_id, identity)?;
         let dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
-        Ok(Self { dma, identity: NativeDeviceIdentity::read(pci), gpu_id, retirement })
+        Ok(Self { dma, identity, gpu_id, retirement })
     }
 
     fn gpu_id(&self) -> u32 {
@@ -2726,6 +2685,16 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 static GSP_DMA_QUARANTINE: DmaQuarantineSet = DmaQuarantineSet::new();
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn reserve_gsp_quarantine_entry(gpu_id: u32, dsn: u64, config: u64) -> Result<(), i32> {
+    GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity { dsn, config })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_gsp_quarantine_storage() {
+    unsafe { GSP_DMA_QUARANTINE.release_storage() };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn record_gsp_stop_refusal(gpu_id: u32, dsn: u64, config: u64, pending_hbm: u32) -> bool {
     GSP_DMA_QUARANTINE.record_stop(gpu_id, NativeDeviceIdentity { dsn, config }, pending_hbm)
 }
@@ -2741,8 +2710,7 @@ fn next_gsp_session_gen() -> u64 {
     }
 }
 
-/// Returns `true` if `gpu_id` (or the fail-closed overflow latch) has unresolved native/skipped
-/// GSP DMA quarantine.
+/// Returns `true` if `gpu_id` has unresolved native or detached GSP DMA quarantine.
 #[inline(never)]
 pub(crate) fn gsp_dma_quarantined(gpu_id: u32, dsn: u64, config: u64) -> bool {
     GSP_DMA_QUARANTINE.is_quarantined(gpu_id, Some(NativeDeviceIdentity { dsn, config }))
@@ -3355,7 +3323,7 @@ pub(crate) fn gsp_stop_refused(gpu_id: u32, pci: *mut c_void) -> bool {
 
 /// Reports attached PM/AER state and shared GSP stop refusals, matching the PCI identity when available.
 /// - `PM_QUARANTINE_PERMANENT` (`2`) when either native GSP-RM or GA10x split-RM has unresolved
-///   DMA quarantine (failed teardown, skipped lost-GPU suspend teardown, or tracker overflow).
+///   DMA quarantine (failed teardown or skipped lost-GPU suspend teardown).
 /// - `PM_QUARANTINE_NONE` (`0`) only when neither subsystem has unresolved DMA quarantine.
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -5593,33 +5561,21 @@ pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-pub(crate) fn fill_gsp_dma_quarantine_for_test() {
-    for gpu_id in 0..MAX_QUARANTINED_GPUS as u32 {
-        GSP_DMA_QUARANTINE.record(gpu_id, NativeDeviceIdentity::default());
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn gsp_stop_refusal_hbm_baseline_for_test(gpu_id: u32, dsn: u64, config: u64) -> Option<u32> {
-    let key = u64::from(gpu_id) + 1;
-    let address = GSP_DMA_QUARANTINE.addresses.iter().find(|address| {
-        address.key.load(Ordering::Acquire) & !QUARANTINE_ADDRESS_WIDE == key
-    })?;
-    address.identities.iter().find_map(|entry| {
-        (entry.state.load(Ordering::Acquire) == QUARANTINE_PUBLISHED
-            && entry.identity() == NativeDeviceIdentity { dsn, config })
-            .then(|| entry.pending_hbm_baseline.load(Ordering::Relaxed))
-    })
+    GSP_DMA_QUARANTINE.entry(gpu_id, NativeDeviceIdentity { dsn, config })
+        .filter(|entry| entry.refused.load(Ordering::Acquire))
+        .map(|entry| entry.pending_hbm_baseline.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
 pub(crate) fn mark_native_quarantine_for_test(gpu_id: u32) {
+    GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
     GSP_DMA_QUARANTINE.record(gpu_id, NativeDeviceIdentity::default());
 }
 
 #[cfg(test)]
 pub(crate) fn reset_native_quarantine_for_test() {
-    GSP_DMA_QUARANTINE.reset_for_test();
+    unsafe { GSP_DMA_QUARANTINE.release_storage() };
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for s in pool.sessions.iter_mut() {
         s.active.store(0, Ordering::Relaxed);
@@ -6797,61 +6753,37 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn native_dma_quarantine_preserves_distinct_serials_and_bounds_each_address() {
+    fn native_dma_quarantine_preserves_distinct_serials_at_the_same_address() {
         let set = DmaQuarantineSet::new();
-        let address = 0x100;
-        let device = |dsn| NativeDeviceIdentity { dsn, config: 0 };
-        set.record(address, device(1));
-        set.record(address, device(1));
-        set.record(address, NativeDeviceIdentity { dsn: 1, config: 1 });
-        set.record(address, device(2));
-        assert!(set.is_quarantined(address, Some(device(1))));
-        assert!(set.is_quarantined(address, Some(device(2))));
-        assert!(!set.is_quarantined(address, Some(device(3))));
-
-        let capacity = MAX_QUARANTINED_IDENTITIES_PER_ADDRESS as u64;
-        for dsn in 3..=capacity {
-            assert!(!set.is_quarantined(address, Some(device(dsn))));
-            set.record(address, device(dsn));
-            assert!(set.is_quarantined(address, Some(device(dsn))));
+        let gpu_id = 0x100;
+        let device = |dsn| NativeDeviceIdentity { dsn, config: 1 };
+        for dsn in 1..=32 {
+            let identity = device(dsn);
+            set.reserve(gpu_id, identity).unwrap();
+            assert!(!set.is_quarantined(gpu_id, Some(identity)));
+            set.record(gpu_id, identity);
         }
-        let replacement = device(capacity + 2);
-        assert!(!set.is_quarantined(address, Some(replacement)));
-        set.record(address, device(capacity + 1));
-        assert!(set.is_quarantined(address, Some(replacement)));
-        for dsn in capacity + 2..=capacity * 2 {
-            set.record(address, device(dsn));
-        }
-        for offset in 1..MAX_QUARANTINED_GPUS as u32 {
-            set.record(address + offset, device(1));
-            assert!(set.is_quarantined(address + offset, Some(device(1))));
-            assert!(!set.is_quarantined(address + offset, Some(device(2))));
-        }
-        assert!(!set.is_quarantined(address + MAX_QUARANTINED_GPUS as u32, None));
+        assert!((1..=32).all(|dsn| set.is_quarantined(gpu_id, Some(device(dsn)))));
+        assert!(set.is_quarantined(gpu_id, Some(device(0))));
+        assert!(!set.is_quarantined(gpu_id, Some(device(33))));
+        assert!(!set.is_quarantined(gpu_id + 1, Some(device(1))));
     }
 
     #[test]
-    fn dma_quarantine_set_tracks_gpu_zero_and_fails_closed_on_overflow() {
+    fn dma_quarantine_set_tracks_gpu_zero_and_scopes_address_history() {
         let set = DmaQuarantineSet::new();
-        assert!(!set.is_quarantined(0, None));
-        assert!(!set.is_quarantined(0x100, None));
-
-        set.record(0, NativeDeviceIdentity::default());
-        set.record(0, NativeDeviceIdentity::default()); // duplicate must not consume a second slot
-        assert!(set.is_quarantined(0, None));
-        assert!(!set.is_quarantined(1, None));
-
-        for i in 1..MAX_QUARANTINED_GPUS as u32 {
-            set.record(i, NativeDeviceIdentity::default());
-            assert!(set.is_quarantined(i, None));
+        for gpu_id in 0..32 {
+            set.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
+            set.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
+            assert!(!set.is_quarantined(gpu_id, None));
+            set.record(gpu_id, NativeDeviceIdentity::default());
         }
-        // Full without overflow: untracked GPU is still clean.
+        assert_eq!(std::iter::successors(
+            unsafe { set.head.load(Ordering::Acquire).as_ref() },
+            |address| unsafe { address.next.load(Ordering::Relaxed).as_ref() },
+        ).count(), 32);
+        assert!((0..32).all(|gpu_id| set.is_quarantined(gpu_id, None)));
         assert!(!set.is_quarantined(0xdead_beef, None));
-
-        // Recording a (MAX_QUARANTINED_GPUS + 1)-th distinct GPU latches fail-closed overflow.
-        set.record(0x1234_5678, NativeDeviceIdentity::default());
-        assert!(set.is_quarantined(0x1234_5678, None));
-        assert!(set.is_quarantined(0xdead_beef, None));
     }
 
     #[test]
@@ -6863,6 +6795,7 @@ mod tests {
 
         let gpu_a = 0x0001_0203u32;
         let gpu_b = 0x0001_0204u32;
+        GSP_DMA_QUARANTINE.reserve(gpu_a, NativeDeviceIdentity::default()).unwrap();
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
@@ -6905,6 +6838,7 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu, ptr::null_mut()), PM_QUARANTINE_NONE);
 
         // Active native session with skipped teardown must be invalidated and quarantined.
+        GSP_DMA_QUARANTINE.reserve(active_gpu, NativeDeviceIdentity::default()).unwrap();
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
@@ -6943,6 +6877,7 @@ mod tests {
         crate::ga10x::reset_slots_for_test();
 
         let gpu_id = 0x0002_0010u32;
+        GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity::default()).unwrap();
         unsafe {
             let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
             pool.sessions[0].active.store(1, Ordering::Relaxed);
@@ -7127,6 +7062,7 @@ mod tests {
             session.family = ArchFamily::Blackwell2;
             session.active.store(1, Ordering::Release);
         }
+        GSP_DMA_QUARANTINE.reserve(gpu_id, NativeDeviceIdentity::read(original)).unwrap();
         test_with_pci_register_writes(original, [(0x11_1388, 0)], None, || {
             assert_eq!(nv_rs_gpu_pm_aer_quiesce(gpu_id, usize::MAX, false), -5);
         });

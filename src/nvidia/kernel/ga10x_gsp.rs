@@ -6556,13 +6556,12 @@ pub(crate) fn finish_boot_failure(
         || unsafe { boot_dma_invalidated_for(pci, suspend_gen) };
     let cancelled_cleanly = (cancellation_requested || aer_aborted)
         && fini.dma_closed
-        && fini.pending_hbm_baseline == 0
         && !g.is_boot_teardown_skipped()
         && !pci_invalidated;
     // EIO marks orderly cancellation, and PCI invalidation/revocation can also abort
     // a boot with EIO while retaining exposed DMA (such as AD10x pre-launch flush).
     // Report ENODEV unless teardown confirmed a clean stop.
-    let reported = if (cancellation_requested && !cancelled_cleanly)
+    let reported = if (cancellation_requested && (!cancelled_cleanly || fini.pending_hbm_baseline != 0))
         || (dma_leaked && pci_invalidated)
     {
         ENODEV

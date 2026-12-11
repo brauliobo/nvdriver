@@ -5516,6 +5516,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 }
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
+                crate::gsp_bringup::release_gsp_quarantine_storage();
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
                 build_versions::clear();
                 RMAPI_NODE_PTR = ptr::null_mut();

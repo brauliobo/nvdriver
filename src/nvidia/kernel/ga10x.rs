@@ -333,7 +333,7 @@ impl Slot {
         if pending_hbm != 0 && ga10x_gsp::retry_ga100_hbm_baseline_restore(pci, pending_hbm) {
             pending_hbm = 0;
         }
-        if gmc && pending_hbm == 0 && !matches!(rm, Err(BootRmError::Setup(_))) {
+        if gmc && !matches!(rm, Err(BootRmError::Setup(_))) {
             gmc_rearm(
                 gpu_id,
                 self.dsn.load(Ordering::Relaxed),
@@ -2861,6 +2861,7 @@ fn reserve_boot_slot(
         .iter()
         .find(|s| s.snapshot().kind() == FREE)
         .ok_or(-28)?;
+    crate::gsp_bringup::reserve_gsp_quarantine_entry(gpu_id, dsn, identity)?;
     if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, dsn, identity) {
         ga10x_gsp::note(
             pci,
@@ -2892,11 +2893,11 @@ fn finish_boot_failure(
     let cancelled_cleanly = cancelled_cleanly
         && !slot.boot_teardown_skipped.load(Ordering::Relaxed)
         && !pci_invalidated;
-    if (!firmware_started || cancelled_cleanly) && !dma_leaked && pending_hbm == 0 {
+    if (!firmware_started || cancelled_cleanly) && !dma_leaked {
         gmc_rearm(gpu_id, cur_dsn, cur_identity);
     }
     slot.finish_teardown(gpu_id, dma_leaked, pending_hbm);
-    if (cancellation_requested && !cancelled_cleanly)
+    if (cancellation_requested && (!cancelled_cleanly || pending_hbm != 0))
         || (dma_leaked && pci_invalidated && e == EIO)
     {
         ENODEV
@@ -2933,7 +2934,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<u64, i32> {
             Ok(gsp) => gsp.into_raw(),
             Err(failed) => {
                 firmware_started =
-                    failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
+                    failed.launch_reached || failed.dma_leaked;
                 ga10x_gsp::free(g.scratch);
                 g.scratch = ptr::null_mut();
                 if let Some(gsp) = failed.retained {
@@ -3596,6 +3597,7 @@ mod tests {
     };
 
     unsafe extern "C" {
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
         fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
     }
 
@@ -3610,7 +3612,7 @@ mod tests {
         reset_slots_for_test();
         let gpu_id = 0x20042;
         let quarantined = gpu_id + 1;
-        assert!(crate::gsp_bringup::record_gsp_stop_refusal(quarantined, 0, 0, 0));
+        crate::gsp_bringup::mark_native_quarantine_for_test(quarantined);
         {
             let _node_guard = NodeLockGuard::acquire();
             for id in [gpu_id, quarantined] {
@@ -4733,7 +4735,7 @@ mod tests {
         assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
 
         let firmware_started =
-            failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
+            failed.launch_reached || failed.dma_leaked;
         assert_eq!(
             finish_boot_failure(
                 slot,
@@ -4836,7 +4838,7 @@ mod tests {
             assert!(failed.cancelled_cleanly);
 
             let firmware_started =
-                failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
+                failed.launch_reached || failed.dma_leaked;
             assert_eq!(
                 finish_boot_failure(
                     slot,
@@ -4918,7 +4920,7 @@ mod tests {
                 }
 
                 let firmware_started =
-                    failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
+                    failed.launch_reached || failed.dma_leaked;
                 assert_eq!(
                     finish_boot_failure(
                         slot,
@@ -5049,10 +5051,9 @@ mod tests {
     }
 
     #[test]
-    fn tracker_overflow_refuses_new_boots_but_retires_launched_boots() {
+    fn quarantine_refuses_new_boots_but_retires_launched_boots() {
         use crate::gsp_bringup::{
-            fill_gsp_dma_quarantine_for_test, gsp_dma_quarantined, record_gsp_stop_refusal,
-            test_with_pci_register_writes,
+            gsp_dma_quarantined, record_gsp_stop_refusal, test_with_pci_register_writes,
         };
 
         let _guard = test_quarantine_lock();
@@ -5069,11 +5070,10 @@ mod tests {
                 Ga10xGsp::test_booted_state_for_unload(pci, gpu_id, generation, false, 0, true)
                     .into_raw();
 
-            fill_gsp_dma_quarantine_for_test();
             assert!(!gsp_dma_quarantined(gpu_id, 1, 1));
-            assert!(record_gsp_stop_refusal(0x111, 1, 1, 0));
+            assert!(record_gsp_stop_refusal(gpu_id, 1, 1, 0));
             assert!(gsp_dma_quarantined(gpu_id, 1, 1));
-            assert_eq!(reserve_boot_slot(pci, gpu_id + 1, 1, 1).err(), Some(EBUSY));
+            assert_eq!(reserve_boot_slot(pci, gpu_id, 1, 1).err(), Some(EBUSY));
 
             let regs = [
                 (0, 0x1700_00a1),
@@ -5153,6 +5153,7 @@ mod tests {
         let pci = unsafe { fixture_pci_create() };
         let slot = &SLOTS[0];
         let generation = slot.reserve(pci, gpu_id, dsn_hbm, 1);
+        assert!(!gmc_tried_before(gpu_id, dsn_hbm, 1));
         assert_eq!(end(gpu_id, true), Err(EIO));
         assert_eq!(slot.snapshot().kind(), BOOTING_LOST);
 
@@ -5178,7 +5179,15 @@ mod tests {
         assert_eq!(ret, ENODEV);
         assert_eq!(slot.snapshot().kind(), QUARANTINED);
         assert_eq!(slot.pending_hbm_baseline.load(Ordering::Relaxed), baseline);
-        finish_remove(gpu_id);
+        test_with_pci_register_writes(pci, [], None, || {
+            assert_eq!(reserve_boot_slot(pci, gpu_id, dsn_hbm, 1).err(), Some(EBUSY));
+        });
+        test_with_pci_register_writes(pci, ga100_hbm_registers(baseline), None, || {
+            let (recovered, _) = reserve_boot_slot(pci, gpu_id, dsn_hbm, 1).unwrap();
+            assert!(ptr::eq(recovered, slot));
+            assert!(!gmc_tried_before(gpu_id, dsn_hbm, 1));
+            recovered.release();
+        });
         assert_slot_released(slot);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         reset_slots_for_test();
@@ -5527,8 +5536,7 @@ mod tests {
                 .store(u64::from(0x3000 + i as u32) + 1, Ordering::Relaxed);
         }
 
-        let slot0 = &SLOTS[0];
-        slot0.reserve(ptr::null_mut(), gpu_a, dsn_a, id_a);
+        let (slot0, _) = reserve_boot_slot(ptr::null_mut(), gpu_a, dsn_a, id_a).unwrap();
         slot0.finish_teardown(gpu_a, true, baseline_a);
         finish_remove(gpu_a);
         assert_slot_released(slot0);
@@ -5572,21 +5580,70 @@ mod tests {
     }
 
     #[test]
-    fn full_stop_refusal_tracker_keeps_the_baseline_in_the_detached_slot() {
-        use crate::gsp_bringup::{fill_gsp_dma_quarantine_for_test, gsp_dma_quarantined};
+    fn quarantine_allocation_failure_leaves_gmc_boot_available() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+        let gpu_id = 0x1000;
+        let pci = unsafe { fixture_pci_create() };
+
+        nv_rs_core::profile::select(Some(0));
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        let failed = reserve_boot_slot(pci, gpu_id, 1, 1).err();
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+        let retry = reserve_boot_slot(pci, gpu_id, 1, 1);
+        nv_rs_core::profile::select(None);
+        assert_eq!(failed, Some(ENOMEM));
+        retry.unwrap().0.release();
+
+        gmc_rearm(gpu_id, 1, 1);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn repeated_unconfirmed_stops_keep_admission_device_scoped() {
+        use crate::gsp_bringup::gsp_dma_quarantined;
 
         let _guard = test_quarantine_lock();
         reset_native_quarantine_for_test();
         reset_slots_for_test();
-        fill_gsp_dma_quarantine_for_test();
+        let pci = unsafe { fixture_pci_create() };
+        let addresses = (1..=64).map(|bus| bus << 8);
+        for gpu_id in addresses.clone() {
+            let (slot, _) = reserve_boot_slot(pci, gpu_id, 1, 1).unwrap();
+            slot.finish_teardown(gpu_id, true, 0);
+            finish_remove(gpu_id);
+            assert_slot_released(slot);
+        }
+        for gpu_id in addresses {
+            assert_eq!(reserve_boot_slot(pci, gpu_id, 1, 1).err(), Some(EBUSY));
+            assert!(!gsp_dma_quarantined(gpu_id, 2, 1));
+            let (replacement, _) = reserve_boot_slot(pci, gpu_id, 2, 1).unwrap();
+            replacement.release();
+        }
+        let (healthy, _) = reserve_boot_slot(pci, 0x4100, 1, 1).unwrap();
+        healthy.release();
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn conflicting_stop_baseline_stays_in_the_detached_slot() {
+        use crate::gsp_bringup::{gsp_dma_quarantined, record_gsp_stop_refusal};
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
         for (idx, record) in DETACHED_QUARANTINES.iter().enumerate() {
             record.key.store(idx as u64 + 1, Ordering::Relaxed);
         }
 
         let gpu_id = 0x1001;
         let baseline = 0x0001_3c01;
-        let slot = &SLOTS[0];
-        slot.reserve(ptr::null_mut(), gpu_id, 1, 1);
+        let (slot, _) = reserve_boot_slot(ptr::null_mut(), gpu_id, 1, 1).unwrap();
+        assert!(record_gsp_stop_refusal(gpu_id, 1, 1, baseline + 1));
         slot.finish_teardown(gpu_id, true, baseline);
         finish_remove(gpu_id);
 
@@ -5659,7 +5716,7 @@ mod tests {
         for (interrupted, boot0, baseline, retryable) in [
             (true, 0x1900_00a1, 0, true),
             (true, u32::MAX, 0, false),
-            (true, 0x1900_00a1, 0x123, false),
+            (true, 0x1900_00a1, 0x123, true),
             (false, 0x1900_00a1, 0, false),
         ] {
             let pci = unsafe { fixture_pci_create() };
