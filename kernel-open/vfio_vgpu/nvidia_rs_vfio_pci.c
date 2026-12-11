@@ -252,6 +252,40 @@ static void nv_rs_vfio_finish_setup_response(void *opaque, u64 gpa, void *cookie
 #endif
 }
 
+/* BAR3 copies go through VFIO's own accessors, as BAR0 does: each access holds
+ * memory_lock and is refused while the VF is in D3hot or has memory decode off. */
+static int nv_rs_vfio_bar3_copy(struct nv_rs_vfio_vdev *nv_vdev, u64 bar2_off, u8 *buf, size_t len,
+				bool write)
+{
+	struct vfio_pci_core_device *vdev = &nv_vdev->core_vdev;
+	size_t done = 0;
+	int ret = 0;
+
+	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off || bar2_off + len > (u64)nv_vdev->bar3_len)
+		return -EFAULT;
+	while (!ret && done < len) {
+		void __iomem *io = nv_vdev->bar3_io + bar2_off + done;
+
+		if (!((bar2_off + done) & 3) && len - done >= 4) {
+			u32 word;
+
+			if (write) {
+				memcpy(&word, buf + done, 4);
+				ret = vfio_pci_core_iowrite32(vdev, true, word, io);
+			} else {
+				ret = vfio_pci_core_ioread32(vdev, true, &word, io);
+				memcpy(buf + done, &word, 4);
+			}
+			done += 4;
+		} else {
+			ret = write ? vfio_pci_core_iowrite8(vdev, true, buf[done], io)
+				    : vfio_pci_core_ioread8(vdev, true, &buf[done], io);
+			done += 1;
+		}
+	}
+	return ret;
+}
+
 static int nv_rs_vfio_fbmem_read(void *opaque, u64 bar2_off, void *dst,
 				 size_t len)
 {
@@ -259,11 +293,7 @@ static int nv_rs_vfio_fbmem_read(void *opaque, u64 bar2_off, void *dst,
 
 	if (!nv_vdev || !dst)
 		return -EINVAL;
-	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off ||
-	    bar2_off + len > (u64)nv_vdev->bar3_len)
-		return -EFAULT;
-	memcpy_fromio(dst, nv_vdev->bar3_io + bar2_off, len);
-	return 0;
+	return nv_rs_vfio_bar3_copy(nv_vdev, bar2_off, dst, len, false);
 }
 
 static int nv_rs_vfio_fbmem_write(void *opaque, u64 bar2_off, const void *src,
@@ -273,11 +303,7 @@ static int nv_rs_vfio_fbmem_write(void *opaque, u64 bar2_off, const void *src,
 
 	if (!nv_vdev || !src)
 		return -EINVAL;
-	if (!nv_vdev->bar3_io || bar2_off + len < bar2_off ||
-	    bar2_off + len > (u64)nv_vdev->bar3_len)
-		return -EFAULT;
-	memcpy_toio(nv_vdev->bar3_io + bar2_off, src, len);
-	return 0;
+	return nv_rs_vfio_bar3_copy(nv_vdev, bar2_off, (u8 *)src, len, true);
 }
 
 static int nv_rs_vfio_hw_bar0_read32(void *opaque, u64 offset, u32 *val_out)
@@ -745,6 +771,24 @@ static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 /* PF retirement is unconfirmed and the VF's Bus Master could not be confirmed off:
  * its detached binding keeps the VF in the IOMMU blocking domain for good, since
  * unbinding would return it to the DMA API domain. */
+static struct iommufd_device *nv_rs_vfio_binding(struct nv_rs_vfio_retirement *owner)
+{
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	return owner->binding;
+#else
+	return NULL;
+#endif
+}
+
+/* nvidia_rs took the VF over with its binding and unbinds it once it releases the VF. */
+static void nv_rs_vfio_hand_over_binding_locked(struct nv_rs_vfio_retirement *owner)
+{
+	lockdep_assert_held(&owner->vf->lock);
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	owner->binding = NULL;
+#endif
+}
+
 static void nv_rs_vfio_keep_blocking_binding_locked(struct nv_rs_vfio_retirement *owner)
 {
 	lockdep_assert_held(&owner->vf->lock);
@@ -1324,12 +1368,14 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 	if (owner->action != NV_RS_VFIO_RETIRE_NONE) {
 		/* nvidia_rs keeps resets suppressed and the VF bound to nothing until the PF retires it. */
 		ret = nv_rs_vgpu_handoff_vf(owner->mediator, pdev, nv_vdev->reset_methods,
-					    nv_vdev->no_flr_reset);
+					    nv_vdev->no_flr_reset, nv_rs_vfio_binding(owner));
 		if (ret)
 			pci_err(pdev, "nvidia_rs_vfio_pci: VF retirement handoff failed (%d); resets stay suppressed\n",
 				ret);
 		owner->mediator = NULL;
-		if (nv_rs_vgpu_fence_vf_dma(pdev))
+		if (!ret)
+			nv_rs_vfio_hand_over_binding_locked(owner);
+		else if (nv_rs_vgpu_fence_vf_dma(pdev))
 			nv_rs_vfio_keep_blocking_binding_locked(owner);
 		nv_rs_vfio_finish_retirement_locked(owner);
 	} else {

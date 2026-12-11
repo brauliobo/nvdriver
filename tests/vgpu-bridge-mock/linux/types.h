@@ -33,7 +33,16 @@ struct mutex { bool held; };
 void mutex_lock(struct mutex *m);
 void mutex_unlock(struct mutex *m);
 
-struct device { void *driver; bool locked; };
+#define CONFIG_IOMMUFD 1
+#define IS_ENABLED(option) (option)
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(7, 3, 0)
+#define MODULE_IMPORT_NS(ns) extern int nv_rs_mock_import_ns
+struct iommufd_device { int unbinds; };
+void iommufd_device_unbind(struct iommufd_device *idev);
+
+struct device { void *driver; bool locked, removed; };
+static inline bool device_is_registered(struct device *dev) { return !dev->removed; }
 struct pci_dev {
 	struct device dev;
 	u8 reset_methods[PCI_NUM_RESET_METHODS];

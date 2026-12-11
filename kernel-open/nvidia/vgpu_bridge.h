@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct pci_dev;
+struct iommufd_device;
 
 struct nv_rs_vgpu_host_callbacks {
 	int (*read_guest_dma)(void *opaque, u64 gpa, void *dst, size_t len);
@@ -32,7 +33,8 @@ struct nv_rs_vgpu *nv_rs_vgpu_attach_vf(u32 pf_gpu_id, u32 gfid,
 				       const struct nv_rs_vgpu_host_callbacks *cbs,
 				       void *opaque, struct nv_rs_vgpu **pending);
 int nv_rs_vgpu_detach_vf(struct nv_rs_vgpu *vf);
-int nv_rs_vgpu_handoff_vf(struct nv_rs_vgpu *vf, struct pci_dev *pdev, const u8 *reset_methods, bool no_flr_reset);
+int nv_rs_vgpu_handoff_vf(struct nv_rs_vgpu *vf, struct pci_dev *pdev, const u8 *reset_methods, bool no_flr_reset,
+			  struct iommufd_device *binding);
 bool nv_rs_vgpu_vf_retained(u32 pf_gpu_id, u32 gfid);
 int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf);
 int nv_rs_vgpu_bridge_init(void);

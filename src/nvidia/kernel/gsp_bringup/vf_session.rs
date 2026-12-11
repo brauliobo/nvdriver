@@ -1,3 +1,10 @@
+//! The per-VF GSP-RM session: VMMU provisioning, guest RM escapes, channel setup and doorbells
+//! for SR-IOV VFs of a GA10x PF.
+//!
+//! Nothing calls it in production at this layer. The VFIO-PCI mediator (#1281) wires VF attach,
+//! dispatch and detach to it. Until then no VF session exists, and every entry point fails
+//! closed: escapes return `None` or `INVALID_STATE`, and doorbells `EIO`.
+
 use super::{nv_rs_os_busy_us, GspPciHost, NodeLockGuard};
 use crate::{
     ga10x::{self, Ga10xGpu, RmObjectLifetime},
@@ -13,7 +20,7 @@ use nv_rs_core::{
         chip_arch::ArchFamily,
         gsp_rpc::func,
         registers::RegisterIo,
-        sriov_vgpu::{encode_tsg_gfid, Gfid, PerGfid, VmmuGeometry, VmmuOwnership},
+        sriov_vgpu::{encode_tsg_gfid, Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
         vf_client_fields::{self, ClientFields},
     },
     le::idx::{copy, put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64, zero},
@@ -25,6 +32,8 @@ use nv_rs_core::{
 };
 
 const PF_CHIDS: u32 = 128;
+/// Each VF's own share of the VF client table: a VF can exhaust only its own partition.
+const VF_CLIENTS_PER_GFID: usize = 16;
 const VF_CHIDS: u32 = 256;
 const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
@@ -40,6 +49,9 @@ const COPY_PDES_BYTES: usize = 184;
 const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
 const GR_ENGINES: usize = 8;
 const STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+const STATIC_KGR_GET_FLOORSWEEPING_MASKS: u32 = 0x2080_0a26;
+/// The guest's `NV2080_CTRL_INTERNAL_STATIC_GR_FLOORSWEEPING_MASKS`: 64 GPCs, no gfx fields.
+const FLOORSWEEPING_GUEST_STRIDE: usize = 1416;
 const GR_INFO_GUEST_BYTES: usize = 0xfc0;
 const SM_ORDER_580_ENTRIES: usize = 240;
 const SM_ORDER_580_ENTRY_BYTES: usize = 18;
@@ -367,7 +379,7 @@ impl VfRunlist {
 pub(crate) struct VfSession {
     slots: PerGfid<VfVmmuSlot>,
     vmmu_ownership: VmmuOwnership,
-    clients: [VfClient; 64],
+    clients: [VfClient; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
     channels: [VfChannel; 64],
     va_spaces: [GspVaSpace; 32],
     device_default_vas: [GspVaSpace; 32],
@@ -779,6 +791,11 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
 }
 
 impl VfSession {
+    fn client_partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize - 1) * VF_CLIENTS_PER_GFID;
+        first..first + VF_CLIENTS_PER_GFID
+    }
+
     pub(crate) fn has_reservations(&self) -> bool {
         self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
     }
@@ -904,7 +921,9 @@ fn ensure_vf_client(gpu: &mut Ga10xGpu, gfid: Gfid, guest: u32) -> Result<usize,
     if guest == 0 {
         return Err(status::INVALID_CLIENT);
     }
-    let i = gpu.vf.clients.iter().position(|c| c.handle == 0).ok_or(status::NO_MEMORY)?;
+    let i = VfSession::client_partition(gfid)
+        .find(|&i| gpu.vf.clients[i].handle == 0)
+        .ok_or(status::NO_MEMORY)?;
     let client = unsafe { rmapi_node::reserve_vf_firmware_client() }?;
     if client == gpu.mem.info.client || crate::gsp_route::mirrored_client_exists(gpu.gpu_id, client) {
         unsafe { rmapi_node::release_vf_firmware_client(client) };
@@ -1141,7 +1160,8 @@ pub(crate) fn forward_escape_gfid(
 /// Runs a VF escape in stock's order (`_rmapiRmControl`: the client, then what the command needs):
 /// the guest client is resolved, the VF's pending publication is settled, the escape is admitted,
 /// and only then are its client handles replaced by firmware handles and put back for the reply.
-/// Only an explicit root allocation creates the firmware client.
+/// Only an explicit root allocation creates the firmware client, and only after every gate, so a
+/// refused root has no side effect.
 fn forward_guest_escape(
     gpu: &mut Ga10xGpu,
     gfid: Gfid,
@@ -1150,14 +1170,20 @@ fn forward_guest_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> NvStatus {
-    if escape == 0x2b && allocates_root(top) && let Err(st) = ensure_vf_client(gpu, gfid, rd32(top, 0)) {
+    let creates_root = escape == 0x2b && allocates_root(top);
+    let gates = |gpu: &mut Ga10xGpu, top: &[u8]| {
+        settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top))
+    };
+    if creates_root
+        && let Err(st) = gates(gpu, top).and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
+    {
         return st;
     }
     let guest = match GuestTop::resolve(&gpu.vf, gfid, escape, top) {
         Ok(guest) => guest,
         Err(st) => return st,
     };
-    if let Err(st) = settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top)) {
+    if !creates_root && let Err(st) = gates(gpu, top) {
         return st;
     }
     guest.apply(top);
@@ -2038,7 +2064,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
             continue;
         };
         if ch.userd_lost {
-            return Err(EIO);
+            continue;
         }
         let (Some(userd), Some(inst)) = (ch.userd.guest_address(), ch.instance.guest_address()) else {
             continue;
@@ -2129,7 +2155,7 @@ fn complete_vf_control_publication_locked(gpu: &mut Ga10xGpu, gfid: Gfid) -> Res
         ch.gfid == gfid && ch.client == client && ch.handle == handle
     }).ok_or(ENODEV)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
-    if !patch_vf_channel_hw_gfid(gpu, ch) {
+    if ch.userd_lost || !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
     }
     gpu.vf.slots[gfid].control_publication = None;
@@ -2153,6 +2179,9 @@ pub(crate) fn submit_vf_doorbell(
     complete_vf_control_publication_locked(gpu, gfid)?;
     let ch = gpu.vf.channel_for_token(gfid, guest_token).ok_or(EIO)?;
     ch.check_live(&gpu.objs).map_err(|_| EIO)?;
+    if ch.userd_lost {
+        return Err(EIO);
+    }
     recover_failed_vf_channels(gpu, gfid, ch.runlist).map_err(|_| EIO)?;
     if !patch_vf_channel_hw_gfid(gpu, ch) {
         return Err(EIO);
@@ -2249,17 +2278,12 @@ fn populate_vgpu_intr_tables_from_kernel(
     notif_count: usize,
 ) {
     let len = nv_rs_core::gpu::ga10x_gsp::intr_kernel_table_param_size(gpu.gmc());
-    let mut p = match ga10x_mem::params(len) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let table = p.get();
+    let mut p = ga10x_mem::params(len).ok();
     let mut max_notif_vec = 0u32;
-    let table_info = if query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a5c, table) == NvStatus::OK {
-        encode_vf_intr_tables(table, sd, notif_count)
-    } else {
-        None
-    };
+    let table_info = p.as_mut().map(|p| p.get()).and_then(|table| {
+        let answered = query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a5c, table) == NvStatus::OK;
+        answered.then(|| encode_vf_intr_tables(table, sd, notif_count)).flatten()
+    });
     if let Some((static_cnt, table_len, max_static_vec, safe_gin, max_notif)) = table_info {
         max_notif_vec = max_notif;
         trace(
@@ -2405,6 +2429,30 @@ fn encode_vf_ce_caps(reply: &[u8], sd: &mut [u8]) {
     }
 }
 
+/// The GPC count of a firmware's per-engine floorsweeping block, from its stride. The fields are
+/// gpcMask, tpcMask[G], tpcCount[G], physGpcMask, mmuPerGpc[G], tpcToPesMap[32], numPesPerGpc[G],
+/// zcullMask[G], then on 620 physGfxGpcMask and numGfxTpc (620 `ctrl2080internal.h`): 376 bytes
+/// is the R580 table's 12 GPCs (3008 / 8), 1424 the 620 SDK's 64. Any other layout is unknown.
+fn floorsweeping_gpcs(stride: usize) -> Option<usize> {
+    match stride {
+        376 => Some(12),
+        1424 => Some(64),
+        _ => None,
+    }
+}
+
+/// Re-lays one engine's floorsweeping block from `gpcs` GPCs to the guest's 64, zero-filling.
+fn encode_floorsweeping(src: &[u8], gpcs: usize, dst: &mut [u8]) {
+    const TPC_PER_GPC: usize = 32;
+    zero(dst);
+    let (mut from, mut to) = (0, 0);
+    for (count, guest) in [(1, 1), (gpcs, 64), (gpcs, 64), (1, 1), (gpcs, 64), (TPC_PER_GPC, TPC_PER_GPC), (gpcs, 64), (gpcs, 64)] {
+        copy(&mut dst[to..to + count * 4], &src[from..from + count * 4]);
+        from += count * 4;
+        to += guest * 4;
+    }
+}
+
 fn populate_vf_direct_gr_static(
     gr: &mut [u8],
     gr_info: &mut [u8],
@@ -2514,18 +2562,24 @@ pub(crate) fn populate_vgpu_static_blobs(
     if !populate_vf_direct_gr_static(gr, gr_info.get(), |cmd, out| query_pf_ctrl_into(gpu, client, subdev, cmd, out)) {
         return false;
     }
-    // STATIC_KGR_GET_FLOORSWEEPING_MASKS: SDK stride 1424 -> wire v30_00 stride 1416 (8 engines)
+    // STATIC_KGR_GET_FLOORSWEEPING_MASKS at the active firmware's size, re-laid out per engine
     {
-        let Ok(mut p) = ga10x_mem::params(11_392) else {
+        let Some(info) = nv_rs_core::rmapi::server::control_info_in(abi, STATIC_KGR_GET_FLOORSWEEPING_MASKS) else {
+            return false;
+        };
+        let Some(gpcs) = floorsweeping_gpcs(info.param_size as usize / GR_ENGINES) else {
+            return false;
+        };
+        let Ok(mut p) = ga10x_mem::params(info.param_size as usize) else {
             return false;
         };
         let p = p.get();
-        if query_pf_ctrl_into(gpu, client, subdev, 0x2080_0a26, p) == NvStatus::OK {
-            for e in 0..8 {
-                let src = e * 1424;
-                let dst = 0x19ee8 + e * 1416;
-                copy(&mut gr[dst..dst + 1416], &p[src..src + 1416]);
-            }
+        if query_pf_ctrl_into(gpu, client, subdev, STATIC_KGR_GET_FLOORSWEEPING_MASKS, p) != NvStatus::OK {
+            return false;
+        }
+        let guest = &mut gr[0x19ee8..0x19ee8 + GR_ENGINES * FLOORSWEEPING_GUEST_STRIDE];
+        for (src, dst) in p.chunks_exact(p.len() / GR_ENGINES).zip(guest.chunks_exact_mut(FLOORSWEEPING_GUEST_STRIDE)) {
+            encode_floorsweeping(src, gpcs, dst);
         }
     }
 
@@ -3761,7 +3815,82 @@ mod tests {
                 let gpu = ga10x::get(GPU).unwrap();
                 assert!(gpu.vf.channels[0].userd_lost);
                 assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
+                assert_eq!(complete_vf_control_publication_locked(gpu, G1), Err(EIO));
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.slots[G1].control_publication = None;
+            });
+        });
+    }
+
+    #[test]
+    fn floorsweeping_masks_are_re_laid_out_from_the_firmware_gpc_count() {
+        assert_eq!((floorsweeping_gpcs(376), floorsweeping_gpcs(1424), floorsweeping_gpcs(1356)), (Some(12), Some(64), None));
+        let mut r580 = [0u8; 376];
+        for (i, word) in r580.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        }
+        let mut guest = [0xffu8; FLOORSWEEPING_GUEST_STRIDE];
+        encode_floorsweeping(&r580, 12, &mut guest);
+        let word = |off: usize| rd32(&guest, off);
+        assert_eq!(word(0), 1);
+        assert_eq!((word(4), word(4 + 11 * 4), word(4 + 12 * 4)), (2, 13, 0));
+        assert_eq!(word(260), 14);
+        assert_eq!(word(516), 26);
+        assert_eq!(word(520), 27);
+        assert_eq!((word(776), word(776 + 31 * 4)), (39, 70));
+        assert_eq!(word(904), 71);
+        assert_eq!((word(1160), word(1160 + 11 * 4), word(1412)), (83, 94, 0));
+        let sdk = [7u8; 1424];
+        encode_floorsweeping(&sdk, 64, &mut guest);
+        assert_eq!(&guest[..], &sdk[..FLOORSWEEPING_GUEST_STRIDE]);
+    }
+
+    #[test]
+    fn a_vf_that_fills_its_client_partition_leaves_its_peers_theirs() {
+        const GPU: u32 = 7;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                for i in VfSession::client_partition(G1) {
+                    gpu.vf.clients[i] = VfClient { gfid: G1, handle: 0x100 + i as u32, guest: 0x100 + i as u32, ..gpu.vf.clients[i] };
+                }
+                assert_eq!(ensure_vf_client(gpu, G1, 0x1234_0001), Err(status::NO_MEMORY));
+                let peer = ensure_vf_client(gpu, G2, 0x1234_0001).unwrap();
+                assert!(VfSession::client_partition(G2).contains(&peer));
+                assert!(VfSession::client_partition(G1).all(|i| gpu.vf.clients[i].gfid == G1));
+                gpu.vf.clients = unsafe { core::mem::zeroed() };
+            });
+        });
+    }
+
+    #[test]
+    fn a_root_allocation_refused_by_a_gate_creates_no_firmware_root() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                gpu.vf.slots[G1].control_publication = Some((1, 4));
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(rm_status(Err(ENODEV))))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert_eq!(gpu.vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
+                assert!(gpu.vf.clients.iter().all(|c| c.handle == 0));
                 gpu.vf.slots[G1].control_publication = None;
             });
         });

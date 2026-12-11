@@ -37,12 +37,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install host tools used by the gates
         run: |
           set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential binutils \
@@ -57,7 +58,7 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
           cargo --version
           rustfmt --version
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: make check
@@ -75,10 +76,10 @@ jobs:
       matrix:
         python: ['3.12']
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       # Some offline checks compile Rust fixtures, so the matrix needs the
@@ -94,49 +95,20 @@ jobs:
       - name: Install python dependencies of the offline checks
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       - name: unittest discover tests/offline
-        # test_mmio_accesses already fails on master: its fixture still splices
-        # the pre-split impl blocks of rmapi_engine.rs. Tracked in #1293; every
-        # other offline test runs, and the exclusion aborts if it ever stops
-        # matching a test.
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import sys
-          import unittest
-
-          KNOWN_BROKEN = {
-              "test_rmapi_gr_interrupt.GrInterruptServiceTests.test_mmio_accesses",
-          }
-
-          def flatten(suite):
-              for item in suite:
-                  if isinstance(item, unittest.TestSuite):
-                      yield from flatten(item)
-                  else:
-                      yield item
-
-          suite = unittest.defaultTestLoader.discover("tests/offline", pattern="test_*.py")
-          selected = [t for t in flatten(suite) if t.id() not in KNOWN_BROKEN]
-          skipped = sorted(t.id() for t in flatten(suite) if t.id() in KNOWN_BROKEN)
-          for name in KNOWN_BROKEN - set(skipped):
-              print(f"error: exclusion {name} matched no test", file=sys.stderr)
-              sys.exit(2)
-          print(f"running {len(selected)} tests, excluding {len(skipped)} known-broken (#1293)")
-          result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(selected))
-          sys.exit(0 if result.wasSuccessful() else 1)
-          PY
+        run: python3 -m unittest discover -s tests/offline -v
 
   kernel-modules:
     name: kernel module build (nvidia_rs)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build deps and kernel headers
         run: |
           set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential binutils bc bison flex libelf-dev dwarves \
@@ -184,10 +156,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install the pinned linters
