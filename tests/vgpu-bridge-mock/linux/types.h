@@ -77,4 +77,5 @@ void *kvzalloc(size_t size, int flags);
 void kvfree(const void *ptr);
 void __module_get(void *module);
 void module_put(void *module);
+struct list_head { struct list_head *next, *prev; };
 #endif

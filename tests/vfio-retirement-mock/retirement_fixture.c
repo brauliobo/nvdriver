@@ -1,0 +1,84 @@
+/* Host fixture for the VFIO variant's VF retirement owner (kernel-open/vfio_vgpu/nv_rs_vfio_retirement.h). */
+#include "linux/types.h"
+#include <stdio.h>
+
+#define lockdep_assert_held(lock) assert((lock)->held)
+#define dev_warn_ratelimited(dev, ...) ((void)(dev))
+static bool schedule_delayed_work(struct delayed_work *dw, unsigned long delay)
+{
+	(void)delay;
+	dw->queued = true;
+	return true;
+}
+static bool cancel_delayed_work(struct delayed_work *dw)
+{
+	bool queued = dw->queued;
+
+	dw->queued = false;
+	return queued;
+}
+
+#include "../../kernel-open/vfio_vgpu/nv_rs_vfio_retirement.h"
+
+static unsigned int checks, detaches, settles;
+static bool detach_fails, mediator_attached;
+#define CHECK(v) do { assert(v); checks++; } while (0)
+
+void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+void iommufd_device_unbind(struct iommufd_device *idev) { idev->unbinds++; }
+
+int nv_rs_vgpu_detach_vf(int vf_handle)
+{
+	assert(vf_handle == 3);
+	if (detach_fails)
+		return -EBUSY;
+	detaches++;
+	mediator_attached = false;
+	return 0;
+}
+int nv_rs_vgpu_settle_vf(int vf_handle) { assert(vf_handle == 3); settles++; return 0; }
+int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf) { (void)vf; return 0; }
+
+int main(void)
+{
+	struct mutex lock = {0};
+	struct pci_dev vf = {0};
+	struct nv_rs_vfio_retirement owner = {
+		.lock = &lock, .pdev = &vf, .vf_handle = 3, .action = NV_RS_VFIO_RETIRE_MEDIATOR,
+	};
+
+	INIT_DELAYED_WORK(&owner.work, nv_rs_vfio_retire_work);
+	mediator_attached = true;
+
+	/* PF retirement fails: the retry is queued and the retirement stays pending. */
+	detach_fails = true;
+	mutex_lock(&lock);
+	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == -EBUSY);
+	mutex_unlock(&lock);
+	CHECK(owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_MEDIATOR && mediator_attached);
+
+	/* A synchronous close then finishes it, which cancels the queued retry. */
+	detach_fails = false;
+	mutex_lock(&lock);
+	CHECK(nv_rs_vfio_retire_steps_locked(&owner) == 0);
+	mutex_unlock(&lock);
+	CHECK(!owner.work.queued && owner.action == NV_RS_VFIO_RETIRE_NONE && detaches == 1 && settles == 1);
+
+	/* A reopen attaches a new mediator; a worker already past the cancel then runs and does nothing. */
+	mediator_attached = true;
+	owner.work.fn(&owner.work.work);
+	CHECK(mediator_attached && detaches == 1 && settles == 1 && !owner.work.queued && !lock.held);
+
+	/* A retirement still pending is retried by the worker until it finishes. */
+	owner.action = NV_RS_VFIO_RETIRE_MEDIATOR;
+	detach_fails = true;
+	owner.work.fn(&owner.work.work);
+	CHECK(owner.work.queued && mediator_attached && detaches == 1);
+	detach_fails = false;
+	owner.work.fn(&owner.work.work);
+	CHECK(!owner.work.queued && !mediator_attached && detaches == 2 && owner.action == NV_RS_VFIO_RETIRE_NONE);
+
+	printf("{\"vfio_retirement_checks\":%u}\n", checks);
+	return 0;
+}
