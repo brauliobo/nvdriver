@@ -627,11 +627,11 @@ fn publish_video_last(gpu: &mut Ga10xGpu, last: u64) {
     unsafe { rmapi_node::ga10x_facts(gpu.gpu_id, gpu.mem.client_base, last, info.uuid, info.is_mobile) };
 }
 
-fn invalidate_pf(gpu: &Ga10xGpu) -> Result<(), i32> {
-    gpu.mem.fb_flush()?;
-    invalidate_tlb(&gpu.mem, 0)?;
-    if gpu.mem.info.bar1_pde != 0 {
-        invalidate_tlb(&gpu.mem, gpu.mem.info.bar1_pde)?;
+fn invalidate_pf(mem: &Ga10xMem) -> Result<(), i32> {
+    mem.fb_flush()?;
+    invalidate_tlb(mem, 0)?;
+    if mem.info.bar1_pde != 0 {
+        invalidate_tlb(mem, mem.info.bar1_pde)?;
     }
     Ok(())
 }
@@ -755,27 +755,8 @@ fn scrub_vf_framebuffer(base: u64, bytes: u64, mut zero: impl FnMut(u64, u64) ->
 
 #[inline(never)]
 fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) -> bool {
-    let mut io = bar0(gpu.pci);
-    let VfVmmuSlot { geometry, base, bytes, .. } = slot;
-    if gpu.vf.slots[gfid].complete_scrub_flush(|| gpu.mem.fb_flush()).is_err() {
-        return false;
-    }
-    gpu.vf.slots[gfid].vmmu_started = true;
-    if geometry.program(&mut io, &mut gpu.vf.vmmu_ownership, gfid, base, bytes).is_err()
-        || invalidate_pf(gpu).is_err()
-        || gpu.vf.runlists.iter_mut().filter(|r| r.pri != 0)
-            .any(|r| program_runlist_gfid(&mut io, r, gfid).is_err())
-    {
-        return false;
-    }
-    let (client, subdevice) = (gpu.mem.info.client, gpu.mem.info.subdevice);
-    let published = gpu.rm_control_in_scratch(client, subdevice, 0x2080_0a57, 2056, |p| {
-        wr32(p, 0, gfid.get());
-        wr32(p, 4, 1);
-        Ok(())
-    });
-    gpu.vf.slots[gfid].ready = matches!(published, Ok((0, _)));
-    gpu.vf.slots[gfid].ready
+    let mem = &gpu.mem;
+    gpu.vf.publish_vmmu(&mut bar0(gpu.pci), gfid, slot, || mem.fb_flush(), || invalidate_pf(mem))
 }
 
 #[inline(never)]
@@ -820,6 +801,30 @@ pub(crate) fn confirm_pf_vfs_reset(vf: &mut VfSession) {
 }
 
 impl VfSession {
+    /// A VF is ready once its VMMU segments, the PF TLB and every runlist's ChID range for it are in hardware.
+    fn publish_vmmu(
+        &mut self,
+        io: &mut impl RegisterIo,
+        gfid: Gfid,
+        slot: VfVmmuSlot,
+        flush: impl FnOnce() -> Result<(), i32>,
+        invalidate: impl FnOnce() -> Result<(), i32>,
+    ) -> bool {
+        let VfVmmuSlot { geometry, base, bytes, .. } = slot;
+        if self.slots[gfid].complete_scrub_flush(flush).is_err() {
+            return false;
+        }
+        self.slots[gfid].vmmu_started = true;
+        if geometry.program(io, &mut self.vmmu_ownership, gfid, base, bytes).is_err()
+            || invalidate().is_err()
+            || self.runlists.iter_mut().filter(|r| r.pri != 0).any(|r| program_runlist_gfid(io, r, gfid).is_err())
+        {
+            return false;
+        }
+        self.slots[gfid].ready = true;
+        true
+    }
+
     fn client_partition(gfid: Gfid) -> core::ops::Range<usize> {
         let first = (gfid.get() as usize - 1) * VF_CLIENTS_PER_GFID;
         first..first + VF_CLIENTS_PER_GFID
@@ -871,7 +876,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
     let mut io = bar0(gpu.pci);
     if slot.vmmu_started
         && (slot.geometry.clear(&mut io, &mut gpu.vf.vmmu_ownership, gfid, slot.base, slot.bytes).is_err()
-            || invalidate_pf(gpu).is_err())
+            || invalidate_pf(&gpu.mem).is_err())
     {
         return false;
     }
@@ -3402,6 +3407,37 @@ mod tests {
         assert!(slot.scrub_flush_pending && !slot.ready);
         assert_eq!(slot.complete_scrub_flush(|| Ok(())), Ok(()));
         assert!(!slot.scrub_flush_pending);
+    }
+
+    #[test]
+    fn a_vf_is_ready_once_its_vmmu_tlb_and_runlists_are_programmed() {
+        struct VmmuRegisters {
+            writes: usize,
+        }
+
+        impl RegisterIo for VmmuRegisters {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset < 0x2000 { 0 } else { (512 << 22) | 1 })
+            }
+
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        let geometry = ready_slot().geometry;
+        let slot = VfVmmuSlot { base: 4 * geometry.segment_bytes(), bytes: geometry.segment_bytes(), ..ready_slot() };
+        for invalidated in [Err(ETIMEDOUT), Ok(())] {
+            let mut vf: VfSession = unsafe { core::mem::zeroed() };
+            vf.slots[G1] = VfVmmuSlot { scrub_flush_pending: true, ready: false, ..slot };
+            vf.runlists[0].pri = 0x1000;
+            let mut io = VmmuRegisters { writes: 0 };
+            let published = vf.publish_vmmu(&mut io, G1, slot, || Ok(()), || invalidated);
+            assert_eq!((published, vf.slots[G1].ready), (invalidated.is_ok(), invalidated.is_ok()));
+            assert!(vf.slots[G1].vmmu_started && !vf.slots[G1].scrub_flush_pending && io.writes != 0);
+            assert_eq!(vf.runlists[0].configured_gfids != 0, invalidated.is_ok());
+        }
     }
 
     #[test]
