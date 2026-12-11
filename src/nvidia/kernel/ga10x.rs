@@ -862,8 +862,25 @@ impl Ga10xGpu {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
-        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Optional)
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Required)
             .map(|(st, _)| st)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_gsp(&mut self) -> &mut ga10x_gsp::Ga10xGsp {
+        unsafe { &mut *self.gsp }
+    }
+
+    /// The transport's record of the latest request, when it gave up on that request's reply.
+    pub(crate) fn last_rpc_stale(&self) -> Option<ga10x_gsp::StaleMark> {
+        if self.gsp.is_null() { None } else { unsafe { (&*self.gsp).last_request_stale() } }
+    }
+
+    /// Whether `mark`'s reply has yet to come, after taking any reply GSP-RM has posted meanwhile. Without a
+    /// transport it can never come.
+    pub(crate) fn awaits_late_reply(&mut self, mark: ga10x_gsp::StaleMark) -> bool {
+        self.drain_gsp_msgq();
+        self.gsp.is_null() || unsafe { (&*self.gsp).awaits_late_reply(mark) }
     }
 
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
