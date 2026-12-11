@@ -1070,6 +1070,17 @@ pub struct MapMemoryDmaPayload {
 }
 
 impl MapMemoryDmaPayload {
+    /// `NVOS46_PARAMETERS_v2C_05.kindOverride`: RPC versions from 0x2C05 (620's GSP-RM) use the v03_00 padding at
+    /// +0x24 for it (`rpcMapMemoryDma_v2C_05`); R580 (`_nv054844rm`, v03_00) has no such field.
+    pub const KIND_OVERRIDE: usize = 0x24;
+
+    /// The v2C_05 payload: the v03_00 one with `kind_override` in its padding.
+    pub fn encode_v2c05(&self, kind_override: u32, out: &mut [u8]) -> Result<usize, Error> {
+        let len = self.encode(out)?;
+        idx::put_u32(out, Self::KIND_OVERRIDE, kind_override);
+        Ok(len)
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);

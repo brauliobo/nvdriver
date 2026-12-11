@@ -45,6 +45,8 @@ const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
 /// `NV_RAMFC_USERD` and `NV_RAMFC_USERD_HI` (RAMFC words 2 and 3 of the instance block, published `dev_ram.h`).
 const RAMFC_USERD: u64 = 0x08;
 const FIFO_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
+/// `NVOS46_FLAGS_PAGE_KIND_OVERRIDE` (bit 19) `_YES`.
+const NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES: u32 = 1 << 19;
 const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
 const GA100_RUNLIST_CFG: u32 = 0x280;
 const GA10X_RUNLIST_CFG: u32 = 0x300;
@@ -1427,11 +1429,20 @@ fn map_vf_memory_dma(gpu: &mut Ga10xGpu, top: &mut [u8]) -> NvStatus {
     let Ok(block) = VfMapMemoryDma::decode(top) else {
         return status::INVALID_ARGUMENT;
     };
+    // `NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES`: stock passes the kind only then (`virtual_mem.c`). 620's GSP-RM takes it
+    // in the v2C_05 payload; R580's has no field for it, so the request is refused rather than mapped without it.
+    let kind_override = block.map.flags & NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES != 0;
+    let gmc = gpu.gmc();
+    if kind_override && !gmc {
+        return NvStatus::NOT_SUPPORTED;
+    }
     let p = match gpu.scratch(MAP_MEMORY_DMA_PAYLOAD_BYTES) {
         Ok(p) => p,
         Err(e) => return rm_status(Err(e)),
     };
-    if block.map.encode(p).is_err() {
+    let kind = if kind_override { block.kind_override } else { 0 };
+    let encoded = if gmc { block.map.encode_v2c05(kind, p) } else { block.map.encode(p) };
+    if encoded.is_err() {
         return status::INVALID_STATE;
     }
     match gpu.rpc_scratch(func::MAP_MEMORY_DMA, MAP_MEMORY_DMA_PAYLOAD_BYTES) {
@@ -4280,6 +4291,34 @@ mod tests {
                 ga10x::get(GPU).unwrap().vf.clients = unsafe { core::mem::zeroed() };
             });
         });
+    }
+
+    #[test]
+    fn a_kind_override_r580_cannot_carry_is_refused_instead_of_dropped() {
+        const GPU: u32 = 7;
+        let map = MapMemoryDmaPayload {
+            client: 1,
+            device: 2,
+            dma: 3,
+            memory: 4,
+            offset: 0,
+            length: 0x1000,
+            flags: NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES,
+            dma_offset: 0,
+        };
+        let mut top = [0u8; VF_MAP_MEMORY_DMA_BYTES];
+        VfMapMemoryDma { map, kind_override: 0xfe }.encode(&mut top).unwrap();
+        crate::ga10x_gsp::with_test_rpc_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let gpu = ga10x::get(GPU).unwrap();
+                assert!(!gpu.gmc());
+                assert_eq!(map_vf_memory_dma(gpu, &mut top), NvStatus::NOT_SUPPORTED);
+            });
+        });
+        // 620's v2C_05 payload carries it in the v03_00 padding.
+        let mut wire = [0u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        assert_eq!(map.encode_v2c05(0xfe, &mut wire), Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES));
+        assert_eq!((rd32(&wire, 0x20), rd32(&wire, 0x24)), (NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES, 0xfe));
     }
 
     #[test]
