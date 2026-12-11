@@ -375,7 +375,7 @@ else
     echo "insmod failed" >&2
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
     if [ -f "$restore_dir/core-build-id" ]; then
-        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir" "$NV_RS_DEV_RELOAD_BDF"; then
+        if ! sudo sh tools/load_nvdriver_module.sh --locked --restore-pair "$restore_dir"; then
             preserve_reload_snapshot "could not restore the saved core"
             exit 1
         fi
@@ -405,6 +405,13 @@ if [ "$rolled_back" -ne 0 ] && [ "$selected_bound" -eq 0 ] && [ -e "$binding" ];
         echo "failed to release $NV_RS_DEV_RELOAD_BDF, which the previous core did not own" >&2
         PERSISTED=0
     fi
+fi
+if [ "$rolled_back" -ne 0 ]; then
+    for d in "$driver"/*:*:*.*; do
+        [ -e "$d" ] && [ "${d##*/}" != "$NV_RS_DEV_RELOAD_BDF" ] || continue
+        echo "rollback incomplete: the restored core also owns ${d##*/}" >&2
+        PERSISTED=0
+    done
 fi
 
 restore_persistence_on_exit() {

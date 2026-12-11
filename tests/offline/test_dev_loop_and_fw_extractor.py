@@ -67,6 +67,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
                         corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False,
                         module_args=(), probe_binds=False, replace_after_post=False, rollback_claims=None,
+                        saved_target="*",
                         keeps_snapshot=False,
                         loaded_companions=None,
                         load_state="loaded", activity=None, stop_status=0):
@@ -111,7 +112,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 note = params.parent / "notes/.note.gnu.build-id"
                 note.parent.mkdir()
                 read_module_build_id(prior, note)
-                (params / "pci_target").write_text("*\n")
+                (params / "pci_target").write_text(saved_target + "\n")
                 for name, value in (("sriov_reveal_armed", "N"), ("sriov_bdfs", "0000:01:00.0"),
                                     ("sriov_vfs", "4"), ("sriov_unhide_msix", "N")):
                     parameter = params / name
@@ -485,8 +486,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 if previous_core:
                     core, = (line for line in proc.stdout.splitlines() if line.startswith("insmod "))
                     self.assertTrue(core.split()[1].endswith("/nvidia_rs.ko"))
-                    self.assertIn("pci_target=0000:01:00.0", core)
-                    self.assertNotIn("pci_target=*", core)
+                    self.assertIn("pci_target=*", core.split())
+                    self.assertNotIn("pci_target=0000:01:00.0", core.split())
                     self.assertFalse(any(arg.startswith("sriov_reveal_armed=") for arg in core.split()))
                     self.assertIn("sriov_bdfs=0000:01:00.0", core.split())
                     self.assertIn("sriov_vfs=4", core.split())
@@ -576,13 +577,23 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(len({Path(name).parent for name in actions}), 1)
         self.assertIn("--bind", proc.stdout)
 
-    def test_rollback_releases_the_gpu_the_previous_core_did_not_own(self):
-        proc, calls = self.exercise_reload(retention_build="matching", selected_bound=False, insmod_status=1,
-                                           rollback_claims="0000:01:00.0")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("previous nvidia_rs core restored", proc.stderr)
-        self.assertEqual([line for line in calls.splitlines() if line.startswith("pci:")],
-                         ["pci:unbind 0000:01:00.0"])
+    def test_rollback_restores_the_previous_ownership(self):
+        for saved_target, claims, released in (("", None, False), ("*", "0000:01:00.0", True),
+                                               ("*", "0000:02:00.0", False)):
+            with self.subTest(saved_target=saved_target, claims=claims):
+                proc, calls = self.exercise_reload(retention_build="matching", selected_bound=False, insmod_status=1,
+                                                   saved_target=saved_target, rollback_claims=claims, persisted=True)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("previous nvidia_rs core restored", proc.stderr)
+                restore, = (line.split()[2:] for line in proc.stdout.splitlines()
+                            if line.startswith("insmod ") and line.split()[1].endswith("/nvidia_rs.ko"))
+                targets = [arg for arg in restore if arg.startswith("pci_target=")]
+                self.assertEqual(targets, [f"pci_target={saved_target}"])
+                self.assertEqual([line for line in calls.splitlines() if line.startswith("pci:")],
+                                 ["pci:unbind 0000:01:00.0"] if released else [])
+                foreign = claims == "0000:02:00.0"
+                self.assertEqual("the restored core also owns 0000:02:00.0" in proc.stderr, foreign)
+                self.assertEqual("start nvidia-persistenced" in calls, not foreign)
 
     def test_rollback_cleans_up_when_persistence_start_times_out(self):
         proc, calls = self.exercise_reload(retention_build="pins on unbind", previous_core=True,
