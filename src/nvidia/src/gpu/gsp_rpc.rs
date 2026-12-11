@@ -1103,6 +1103,71 @@ impl MapMemoryDmaPayload {
     }
 }
 
+/// Bytes of the VF's `MAP_MEMORY_DMA` escape block (`0x57`).
+pub const VF_MAP_MEMORY_DMA_BYTES: usize = 0x40;
+
+/// The VF's `MAP_MEMORY_DMA` escape block (`0x57`), the one layout its producer (the VF mediator backend) and its
+/// consumer (the PF) share: `NVOS46_PARAMETERS` with hClient +0x00, hDevice +0x04, hDma +0x08, hMemory +0x0c,
+/// offset +0x10, length +0x18, flags +0x20, flags2 +0x24, kindOverride +0x28, dmaOffset +0x30 (in/out) and
+/// status +0x38. The PF forwards it as [`MapMemoryDmaPayload`], which carries no kindOverride (`_nv054844rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfMapMemoryDma {
+    pub map: MapMemoryDmaPayload,
+    pub kind_override: u32,
+}
+
+impl VfMapMemoryDma {
+    const DMA_OFFSET: usize = 0x30;
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        idx::zero(out);
+        idx::put_u32(out, 0x00, self.map.client);
+        idx::put_u32(out, 0x04, self.map.device);
+        idx::put_u32(out, 0x08, self.map.dma);
+        idx::put_u32(out, 0x0c, self.map.memory);
+        idx::put_u64(out, 0x10, self.map.offset);
+        idx::put_u64(out, 0x18, self.map.length);
+        idx::put_u32(out, 0x20, self.map.flags);
+        idx::put_u32(out, 0x28, self.kind_override);
+        idx::put_u64(out, Self::DMA_OFFSET, self.map.dma_offset);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = bytes
+            .get(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        Ok(Self {
+            map: MapMemoryDmaPayload {
+                client: idx::u32(bytes, 0x00),
+                device: idx::u32(bytes, 0x04),
+                dma: idx::u32(bytes, 0x08),
+                memory: idx::u32(bytes, 0x0c),
+                offset: idx::u64(bytes, 0x10),
+                length: idx::u64(bytes, 0x18),
+                flags: idx::u32(bytes, 0x20),
+                dma_offset: idx::u64(bytes, Self::DMA_OFFSET),
+            },
+            kind_override: idx::u32(bytes, 0x28),
+        })
+    }
+
+    pub fn dma_offset(bytes: &[u8]) -> Result<u64, Error> {
+        Self::decode(bytes).map(|block| block.map.dma_offset)
+    }
+
+    pub fn set_dma_offset(out: &mut [u8], dma_offset: u64) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        idx::put_u64(out, Self::DMA_OFFSET, dma_offset);
+        Ok(())
+    }
+}
+
 /// Exact `UNLOADING_GUEST_DRIVER` payload (`func::UNLOADING_GUEST_DRIVER = 0x2f`):
 /// - v0 (`_nv054923rm`): 0 bytes
 /// - v1 (`_nv054924rm`): 8 bytes (`in_pm_transition`, `gc6_entering`, `new_level`).
