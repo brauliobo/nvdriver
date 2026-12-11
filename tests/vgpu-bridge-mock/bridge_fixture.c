@@ -7,7 +7,10 @@ static int unprovision_status;
 static bool mediator_attached[NV_RS_VGPU_MAX_SLOTS], reservation_held[NV_RS_VGPU_MAX_SLOTS];
 static struct workqueue_struct workqueue;
 static struct delayed_work *pending;
-static struct pci_dev vf;
+static struct pci_dev pf_dev = {.vfs_enabled = true};
+static struct pci_dev vf = {.physfn = &pf_dev};
+static bool pf_gone;
+#define SRIOV_POS 0x100
 static int watched_handle = -1;
 static bool watching = true;
 static bool released_in_order;
@@ -34,9 +37,20 @@ struct pci_dev *pci_dev_get(struct pci_dev *pdev) { pdev->refs++; return pdev; }
 void pci_dev_put(struct pci_dev *pdev) { assert(pdev->refs > 0); pdev->refs--; }
 void pci_clear_master(struct pci_dev *pdev) { pdev->master = pdev->master_stuck; }
 
+int pci_find_ext_capability(struct pci_dev *dev, int cap)
+{
+	assert(dev == &pf_dev && cap == PCI_EXT_CAP_ID_SRIOV);
+	return SRIOV_POS;
+}
+
 int pci_read_config_word(struct pci_dev *pdev, int where, u16 *value)
 {
-	assert(where == PCI_COMMAND);
+	if (pdev == &pf_dev) {
+		assert(where == SRIOV_POS + PCI_SRIOV_CTRL);
+		*value = pf_gone ? U16_MAX : pdev->vfs_enabled ? PCI_SRIOV_CTRL_VFE : 0;
+		return 0;
+	}
+	assert(pdev == &vf && where == PCI_COMMAND);
 	*value = pdev->master ? PCI_COMMAND_MASTER : 0;
 	return pdev->command_read_error;
 }
@@ -212,19 +226,45 @@ int main(void)
 	CHECK(!retained() && module_refs == 0 && vf.refs == 1);
 	CHECK(binding.unbinds == 1);
 
-	/* A VF that is gone (SR-IOV disabled) cannot DMA: PF confirmation alone releases it. */
+	/* A removed VF whose PF still has VF Enable set can master DMA: its binding stays until its own BME reads
+	 * back clear, and a PF whose VF Enable cannot be read does not count as having disabled it. */
 	handle = bind_and_attach();
 	watching = false;
-	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, NULL) == 0 && module_refs == 1);
-	vf.dev.removed = true;
+	binding.unbinds = 0;
+	vf.master = true;
+	vf.master_stuck = true;
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0 && module_refs == 1);
+	run_pending();
+	CHECK(pending && retained() && !binding.unbinds);
+	pf_gone = true;
+	vf.master_stuck = false;
 	vf.command_read_error = -ENODEV;
 	run_pending();
-	CHECK(!pending && !retained() && module_refs == 0 && vf.refs == 1);
+	CHECK(pending && retained() && !binding.unbinds);
+	pf_gone = false;
+	vf.command_read_error = 0;
+	run_pending();
+	CHECK(!pending && !retained() && binding.unbinds == 1 && module_refs == 0 && vf.refs == 1);
+
+	/* A VF whose PF has VF Enable clear (SR-IOV disabled) no longer exists: its config space does not answer,
+	 * and the PF's VF Enable read back clear is what releases it. */
+	handle = bind_and_attach();
+	binding.unbinds = 0;
+	vf.master = true;
+	vf.master_stuck = true;
+	vf.command_read_error = -ENODEV;
+	CHECK(nv_rs_vgpu_handoff_vf(handle, &vf, saved_methods, false, &binding) == 0 && module_refs == 1);
+	run_pending();
+	CHECK(pending && retained() && !binding.unbinds);
+	pf_dev.vfs_enabled = false;
+	run_pending();
+	CHECK(!pending && !retained() && binding.unbinds == 1 && module_refs == 0 && vf.refs == 1);
 
 	/* PF retirement confirmed, then the variant's fence failed: the slot stays in FENCE_PENDING under the
 	 * variant's handle, and a removal hands it off with no mediator left. The retry only fences. */
 	watching = false;
-	vf.dev.removed = false;
+	pf_dev.vfs_enabled = true;
+	vf.master_stuck = false;
 	vf.command_read_error = 0;
 	unprovision_status = 0;
 	handle = bind_and_attach();

@@ -21,6 +21,9 @@ typedef uint64_t u64;
 #define PCI_DEV_FLAGS_NO_FLR_RESET (1u << 10)
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_EXT_CAP_ID_SRIOV 0x10
+#define PCI_SRIOV_CTRL 0x08
+#define PCI_SRIOV_CTRL_VFE 0x01
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 static inline void pr_info_ratelimited(const char *fmt, ...) { (void)fmt; }
@@ -41,16 +44,18 @@ void mutex_unlock(struct mutex *m);
 struct iommufd_device { int unbinds; };
 void iommufd_device_unbind(struct iommufd_device *idev);
 
-struct device { void *driver; bool locked, removed; };
-static inline bool device_is_registered(struct device *dev) { return !dev->removed; }
+struct device { void *driver; bool locked; };
 struct pci_dev {
 	struct device dev;
+	struct pci_dev *physfn;
 	u8 reset_methods[PCI_NUM_RESET_METHODS];
 	u32 dev_flags;
 	int refs;
-	bool master, master_stuck;
+	bool master, master_stuck, vfs_enabled;
 	int command_read_error;
 };
+static inline struct pci_dev *pci_physfn(struct pci_dev *dev) { return dev->physfn; }
+int pci_find_ext_capability(struct pci_dev *dev, int cap);
 void device_lock(struct device *dev);
 void device_unlock(struct device *dev);
 struct pci_dev *pci_dev_get(struct pci_dev *pdev);

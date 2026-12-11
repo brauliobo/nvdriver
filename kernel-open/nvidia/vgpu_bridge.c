@@ -205,6 +205,21 @@ int nv_rs_vgpu_fence_vf_dma(struct pci_dev *vf)
 }
 EXPORT_SYMBOL(nv_rs_vgpu_fence_vf_dma);
 
+/* A VF exists only while its PF's VF Enable is set, so a clear VF Enable read back from the PF
+ * contains it (an all-ones read from a PF that is gone keeps it set); otherwise the VF's own
+ * Bus Master Enable must read back clear. Removing the VF's pci_dev changes neither, so both
+ * are read from the hardware, through the pci_dev and bus the retained reference keeps alive. */
+static int nv_rs_vgpu_contain_vf_dma(struct pci_dev *vf)
+{
+	struct pci_dev *pf = pci_physfn(vf);
+	int pos = pci_find_ext_capability(pf, PCI_EXT_CAP_ID_SRIOV);
+	u16 ctrl;
+
+	if (pos && !pci_read_config_word(pf, pos + PCI_SRIOV_CTRL, &ctrl) && !(ctrl & PCI_SRIOV_CTRL_VFE))
+		return 0;
+	return nv_rs_vgpu_fence_vf_dma(vf);
+}
+
 /* Reset methods come back, and the old binding releases the VF's DMA ownership, under the
  * device lock while the slot still refuses the variant, so no probe can save the suppressed
  * reset methods as its own or take the VF before that binding is gone. */
@@ -268,8 +283,7 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
 	struct nv_rs_vgpu_cb_ctx *ctx =
 		container_of(to_delayed_work(work), struct nv_rs_vgpu_cb_ctx, retry);
 
-	if (nv_rs_vgpu_retire_pf(ctx) ||
-	    (device_is_registered(&ctx->retained_vf->dev) && nv_rs_vgpu_fence_vf_dma(ctx->retained_vf))) {
+	if (nv_rs_vgpu_retire_pf(ctx) || nv_rs_vgpu_contain_vf_dma(ctx->retained_vf)) {
 		ctx->retry_ms = min(2 * ctx->retry_ms, (unsigned int)NV_RS_VGPU_RETRY_MAX_MS);
 		queue_delayed_work(nv_rs_vgpu_retry_wq, &ctx->retry, msecs_to_jiffies(ctx->retry_ms));
 		return;
@@ -281,8 +295,9 @@ static void nv_rs_vgpu_retry_work(struct work_struct *work)
  * Takes over a VF whose variant driver is going away before its teardown is done, in
  * any step, with its detached IOMMUFD binding if it has one: the binding keeps the
  * VF in the IOMMU blocking domain until the VF is released. The retry continues from
- * the slot's current step. A VF that is no longer registered (removed, for example
- * by disabling SR-IOV) cannot DMA, so PF confirmation alone releases it. The VF keeps its resets suppressed and its DMA fenced. Its
+ * the slot's current step, and the binding goes only once the VF's DMA is confirmed
+ * contained in hardware, whether or not the VF is still registered; until then the
+ * retry continues at its longest interval. The VF keeps its resets suppressed. Its
  * driver_override names only the variant, and the VF's record refuses a new
  * registration, so no driver binds the VF until the PF confirms retirement; this slot
  * retries that and then restores the saved reset methods.
