@@ -112,6 +112,11 @@ macro_rules! forward_memory {
             self.inner.post_os_event_file(file);
         }
     };
+    (@method post_semsurf_error) => {
+        fn post_semsurf_error(&mut self, r: u64, h: u32, st: NvStatus) {
+            self.inner.post_semsurf_error(r, h, st);
+        }
+    };
     (@method register_user_pages) => {
         fn register_user_pages(&mut self, g: u32, l: OsToken, s: u64, w: bool) -> Result<OsToken, NvStatus> {
             self.inner.register_user_pages(g, l, s, w)
@@ -252,6 +257,7 @@ impl OsMemory for ThresholdWriteFault<'_> {
         kernel_read_u32_status,
         pin_atomic_backing,
         post_os_event_file,
+        post_semsurf_error,
         unpin_atomic_backing
     );
 
@@ -3194,6 +3200,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         0
     );
     assert_eq!(os.atomic_pins, vec![tok_64]);
+    assert_eq!(os.semsurf_event_reservations.len(), 1);
     os.write_u64(tok_64, 0, 20);
     os.non_atomic_tokens.push(tok_64);
     let mut fault = ThresholdWriteFault {
@@ -3208,6 +3215,11 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
     assert!(os.posted_event_files.is_empty());
+    assert_eq!(
+        os.posted_semsurf_errors.pop().unwrap().3,
+        status::INVALID_STATE
+    );
+    assert!(os.semsurf_event_reservations.is_empty());
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
     // Also verify poll_semsurf_waiters defense-in-depth retirement.
@@ -3245,6 +3257,11 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         1
     );
     assert_eq!(fired[0].status, status::INVALID_STATE);
+    assert_eq!(
+        os.posted_semsurf_errors.pop().unwrap().3,
+        status::INVALID_STATE
+    );
+    assert!(os.semsurf_event_reservations.is_empty());
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
