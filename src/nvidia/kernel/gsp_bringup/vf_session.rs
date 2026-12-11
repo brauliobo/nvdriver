@@ -1432,10 +1432,14 @@ fn forward_vf_control(
     } else {
         None
     };
-    if let Some((client, handle)) = named
-        && let Err(st) = live_vf_channel(gpu, client, handle)
-    {
-        return st;
+    // Stock `subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL` resolves the named handle with `CliGetKernelChannel`
+    // and refuses one that is not a channel with NV_ERR_INVALID_CHANNEL: here, one that is not this VF's.
+    if let Some((client, handle)) = named {
+        match live_vf_channel(gpu, client, handle) {
+            Ok(Some(ch)) if ch.gfid == gpu.vf.clients[i].gfid => {}
+            Ok(_) => return status::INVALID_CHANNEL,
+            Err(st) => return st,
+        }
     }
     let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
         let Ok(mut translated) = ga10x_mem::params(p.bytes().len()) else {
@@ -3396,10 +3400,20 @@ mod tests {
                 for (off, value) in [(0, ROOT), (4, DEVICE), (8, UPDATE_CHANNEL_INFO)] {
                     wr32(&mut top, off, value);
                 }
+                let channel = VfSession::channel_partition(G2).start;
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.channels[channel] = VfChannel { gfid: G2, client: fw2, handle: 0xcaf0_0030, ..gpu.vf.channels[channel] };
                 let mut info = [0; 32];
                 wr32(&mut info, 0, ROOT);
-                assert_eq!(escape(G2, 0x2a, &mut top, &mut info), Some(VfEscapeOutcome::Complete(NvStatus::OK)));
+                wr32(&mut info, 4, 0xcaf0_0030);
+                assert_eq!(
+                    escape(G2, 0x2a, &mut top, &mut info),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_ADDRESS))
+                );
                 assert_eq!((rd32(&top, 0), rd32(&info, 0)), (ROOT, ROOT));
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.channels[channel].client = 0;
+                gpu.vf.slots[G2].control_publication = None;
 
                 let mut dup = [0; 0x1c];
                 for (off, value) in [(0, ROOT), (4, DEVICE), (8, 0xcaf0_0010), (12, ROOT), (16, DEVICE)] {
@@ -3872,6 +3886,19 @@ mod tests {
                 }
                 let gpu = ga10x::get(GPU).unwrap();
                 gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                for named in [CHANNEL, CHANNEL + 1] {
+                    let mut top = [0; 0x20];
+                    for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, FIFO_UPDATE_CHANNEL_INFO)] {
+                        wr32(&mut top, off, value);
+                    }
+                    let mut info = [0; 32];
+                    wr32(&mut info, 0, ROOT);
+                    wr32(&mut info, 4, named);
+                    assert_eq!(
+                        forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
+                        Some(VfEscapeOutcome::Complete(status::INVALID_CHANNEL))
+                    );
+                }
             });
         });
     }
