@@ -7789,7 +7789,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         bytes: u64,
         write_only: bool,
         bar1: bool,
-        admin_only: bool,
+        compat_window: bool,
     ) -> NvStatus {
         let Some(device) = self
             .device_above(object)
@@ -7820,7 +7820,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     bytes,
                     write_only,
                     bar1,
-                    admin_only,
+                    compat_window,
                 },
                 p2p: 0,
                 duped: false,
