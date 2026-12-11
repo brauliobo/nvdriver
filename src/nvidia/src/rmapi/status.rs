@@ -17,6 +17,7 @@ pub const INVALID_CLASS: NvStatus = NvStatus(0x22);
 pub const INVALID_CLIENT: NvStatus = NvStatus(0x23);
 pub const INVALID_DATA: NvStatus = NvStatus(0x25);
 pub const INVALID_DEVICE: NvStatus = NvStatus(0x26);
+pub const INVALID_INDEX: NvStatus = NvStatus(0x2c);
 pub const INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x33);
 pub const INVALID_OBJECT_PARENT: NvStatus = NvStatus(0x36);
 pub const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);

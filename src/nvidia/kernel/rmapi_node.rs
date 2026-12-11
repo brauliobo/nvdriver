@@ -194,7 +194,6 @@ unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
         .refresh_invalidated_ce(|gid| engines.ce_snapshot_for_gpu(gid));
     unsafe { ANY_CE_INVALIDATED = still_invalidated || engines.any_ce_topology_pending() };
 }
-
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_engine_pool() -> *mut LiveEnginePool {
     ptr::addr_of_mut!(LIVE_ENGINES)
@@ -256,6 +255,10 @@ unsafe extern "C" {
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -331,6 +334,87 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         }
         if let Some(pct) = mem_util_pct {
             f.live_mem_util_pct = pct;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct LivePstateLowPowerSlot {
+    gpu_id: core::sync::atomic::AtomicU32,
+    low_power: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl LivePstateLowPowerSlot {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: core::sync::atomic::AtomicU32::new(u32::MAX),
+            low_power: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_PSTATE_LOW_POWER_SLOTS: [LivePstateLowPowerSlot; 32] =
+    [const { LivePstateLowPowerSlot::empty() }; 32];
+
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state
+/// without blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the
+/// runtime worker to service a GR reset).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
+    use core::sync::atomic::Ordering;
+    if gpu_id == u32::MAX {
+        return;
+    }
+    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
+        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
+            slot.low_power.store(low_power, Ordering::Release);
+            LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
+            return;
+        }
+    }
+    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
+        match slot.gpu_id.compare_exchange(
+            u32::MAX,
+            gpu_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                slot.low_power.store(low_power, Ordering::Release);
+                LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
+                return;
+            }
+            Err(existing) if existing == gpu_id => {
+                slot.low_power.store(low_power, Ordering::Release);
+                LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Applies any nonblocking runtime-worker P8 low-power state updates into `node.gpus` while the
+/// caller already holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+fn sync_live_pstate_low_power(node: &mut Node) {
+    use core::sync::atomic::Ordering;
+    if !LIVE_PSTATE_LOW_POWER_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
+        let gpu_id = slot.gpu_id.load(Ordering::Acquire);
+        if gpu_id == u32::MAX {
+            continue;
+        }
+        if let Some(f) = node.gpus.facts_mut(gpu_id) {
+            f.live_pstate_low_power = slot.low_power.load(Ordering::Acquire);
         }
     }
 }
@@ -1397,6 +1481,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             instance,
             cache_instance: None,
             watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -2173,6 +2258,7 @@ pub(crate) unsafe fn activate_runtime(
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+    bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2202,6 +2288,7 @@ pub(crate) unsafe fn activate_runtime(
             use_dynamic_bar1,
             clamped_vram,
             golden,
+            bar2_plan,
             &node.classes.channels,
         )?;
         let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
@@ -2741,8 +2828,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_rm_api_lock();
             fn nv_rs_rm_api_unlock();
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
@@ -4298,6 +4383,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 );
                 facts.primary_device = gpu.reserved & 1 != 0;
                 facts.pci_class = gpu.pci_class;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    facts.props.unlock_nvenc_sessions = crate::gsp_route::unlock_nvenc_sessions();
+                }
                 facts.bars = Some(PciBars {
                     bar0: gpu.bar0,
                     bar0_size: gpu.bar0_size,
@@ -4376,6 +4465,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
+            set_live_pstate_low_power(gpu_id, false);
             let _ = crate::ga10x::end(gpu_id, true);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
@@ -5477,6 +5567,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         if ANY_CE_INVALIDATED {
             refresh_invalidated_ce_states(&mut *node);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_live_pstate_low_power(&mut *node);
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]

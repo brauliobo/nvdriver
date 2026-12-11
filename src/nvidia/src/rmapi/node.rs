@@ -1198,6 +1198,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
+        dup_entry.resource_locks = [0; 3];
         if dup_entry.kind == Kind::SemaphoreSurface {
             dup_entry.gpu_id = self
                 .classes
@@ -5142,6 +5143,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             instance: 0,
             cache_instance: None,
             watchdog: Default::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -5197,6 +5199,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -5295,7 +5298,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let new_val = rd64(params, 16);
                 let notify_handle = rd64(params, 24);
                 if index >= slot_count {
-                    return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
+                    return status::INVALID_INDEX;
                 }
                 if new_val != 0 && new_val <= wait_val {
                     return status::INVALID_ARGUMENT;
@@ -5419,7 +5422,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let index = rd64(params, 0);
                 let new_val = rd64(params, 8);
                 if index >= slot_count {
-                    return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
+                    return status::INVALID_INDEX;
                 }
                 let st = self.classes.set_semsurf_value(&rec, index, new_val, os);
                 if st != status::OK {
@@ -5447,7 +5450,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let wait_val = rd64(params, 8);
                 let notify_handle = rd64(params, 16);
                 if index >= slot_count {
-                    return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
+                    return status::INVALID_INDEX;
                 }
                 let os_record = self.semsurf_event_record(caller, request.client, notify_handle);
                 if self.classes.remove_semsurf_waiter(
@@ -5786,6 +5789,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -6022,6 +6026,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
+        dup_entry.resource_locks = [0; 3];
         if dup_entry.kind == Kind::SemaphoreSurface {
             dup_entry.gpu_id = self
                 .classes
@@ -7907,6 +7912,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8300,6 +8306,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8357,6 +8364,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8380,6 +8388,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8551,6 +8560,7 @@ mod version_negotiation_tests {
                 instance: 0,
                 cache_instance: None,
                 watchdog: Default::default(),
+                resource_locks: [0; 3],
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
@@ -8629,6 +8639,7 @@ mod version_negotiation_tests {
                     instance: 0,
                     cache_instance: None,
                     watchdog: Default::default(),
+                    resource_locks: [0; 3],
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
@@ -8652,6 +8663,7 @@ mod version_negotiation_tests {
                     instance: 0,
                     cache_instance: None,
                     watchdog: Default::default(),
+                    resource_locks: [0; 3],
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,

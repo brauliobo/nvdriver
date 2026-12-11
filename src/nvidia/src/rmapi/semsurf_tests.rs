@@ -666,6 +666,49 @@ fn sem_surf_construct_validation_pin_lifecycle_and_serialized_ref_memory_guard()
     );
     assert!(node.classes.sem_surf(cl, 0xda01).is_some());
 
+    let entry = node.classes.find(cl, 0xda01).unwrap();
+    let surface = node.classes.find_semsurf(entry.instance).unwrap();
+    let slot_count = node.classes.semsurf_slot_count(&surface).unwrap();
+    for index in [slot_count, u64::MAX] {
+        let expected = status::INVALID_INDEX;
+        assert_eq!(
+            node.classes.set_semsurf_value(&surface, index, 1, &mut os),
+            expected
+        );
+        assert_eq!(
+            node.classes
+                .raise_semsurf_value(&surface, index, 0, 1, &mut os),
+            Err(expected)
+        );
+        assert_eq!(
+            node.classes
+                .pin_semsurf_atomic_backing(&surface, index, &mut os),
+            Err(expected)
+        );
+        assert_eq!(
+            node.classes.read_semsurf_value(&surface, index, &mut os),
+            Err(expected)
+        );
+        for (cmd, size) in [(0x00da_0003, 32), (0x00da_0004, 16), (0x00da_0005, 24)] {
+            let mut params = [0; 32];
+            params[..8].copy_from_slice(&index.to_le_bytes());
+            assert_eq!(
+                ctrl_with_flags(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    0xda01,
+                    cmd,
+                    0,
+                    &mut params[..size]
+                ),
+                expected.0
+            );
+        }
+    }
+
     // 0x00da_0001 REF_MEMORY rejects CONTROL_FLAG_SERIALIZED with LIB_RM_VERSION_MISMATCH.
     let mut ref_p = [0u8; 8];
     assert_eq!(

@@ -60,6 +60,10 @@ struct LiveEngine {
     pci: *mut Pci,
 }
 
+fn clear_pgraph_exceptions(_: &mut LiveEngine, _: bool) -> Result<(), NvStatus> {
+    panic!("fixture has no PGRAPH exception interrupt");
+}
+
 impl LiveEngine {
     fn clear_pfifo_pbdma_intrs(&mut self) {
         panic!("fixture has no PFIFO interrupt");
