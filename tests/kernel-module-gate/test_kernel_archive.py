@@ -94,10 +94,7 @@ class KernelArchiveTest(unittest.TestCase):
         archive = self.root / "libnv_rs_kernel.kernel.a"
         self.source.rename(archive)
         product = self.root / "nv-rust.o_binary"
-        compiler = self.root / "rustc"
-        compiler.write_text('#!/bin/sh\n[ "$1" = -vV ]\n')
-        compiler.chmod(0o755)
-        make = ["make", "-C", str(build), "-o", str(archive), f"OUT={self.root}", f"RUSTC={compiler}",
+        make = ["make", "-C", str(build), "-o", str(archive), f"OUT={self.root}", f"RUSTC={shutil.which('false')}",
                 "LD=ld", str(product)]
         failed = subprocess.run([*make, "OBJCOPY=false"], capture_output=True, text=True)
         self.assertNotEqual(failed.returncode, 0)
