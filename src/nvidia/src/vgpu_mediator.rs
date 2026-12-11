@@ -1818,41 +1818,70 @@ impl VgpuSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_buf_matches_saved_reply<B: VgpuHostBackend>(
-        &self,
+    /// Whether `msgBuf` already holds exactly `expected`, read back in bounded chunks.
+    fn buf_holds<B: VgpuHostBackend>(
         msg_ap: VgpuBufAperture,
         msg_gpa: Option<u64>,
         msg_bar2_off: u64,
         msg_buf_bytes: usize,
         backend: &mut B,
-        reply_len: usize,
+        expected: &[u8],
     ) -> bool {
-        if reply_len == 0 || reply_len > self.frame_buf.len() || reply_len > msg_buf_bytes {
+        if expected.is_empty() || expected.len() > msg_buf_bytes {
             return false;
         }
         let mut chunk = [0u8; 64];
-        let mut off = 0usize;
-        while off < reply_len {
-            let n = (reply_len - off).min(chunk.len());
-            if Self::read_buf_at(
+        expected.chunks(chunk.len()).enumerate().all(|(i, want)| {
+            let got = &mut chunk[..want.len()];
+            let off = (i * 64) as u64;
+            Self::read_buf_at(
                 msg_ap,
                 msg_gpa,
                 msg_bar2_off,
                 msg_buf_bytes,
                 backend,
-                off as u64,
-                &mut chunk[..n],
+                off,
+                got,
             )
-            .is_err()
+            .is_ok()
+                && crate::le::idx::eq(got, want)
+        })
+    }
+
+    /// Puts a reply into `msgBuf` for every request kind alike: the reply is rewritten so a mutation during a retry
+    /// window is repaired, and if `msgBuf` can no longer be written the reply still counts as placed only when a
+    /// bounded readback finds it intact there.
+    fn place_reply<B: VgpuHostBackend>(
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        backend: &mut B,
+        reply: &[u8],
+    ) -> Result<(), i32> {
+        match Self::write_buf_at(
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            backend,
+            0,
+            reply,
+        ) {
+            Err(_)
+                if Self::buf_holds(
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    backend,
+                    reply,
+                ) =>
             {
-                return false;
+                Ok(())
             }
-            if chunk[..n] != self.frame_buf[off..off + n] {
-                return false;
-            }
-            off += n;
+            placed => placed,
         }
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1871,30 +1900,14 @@ impl VgpuSession {
         if backend.control_publication_pending() {
             backend.complete_control_publication()?;
         }
-        // Rewrite the authoritative saved reply frame to `msgBuf` before publishing
-        // `responseId` so any intermediate mutation during a retry window is repaired.
-        // If `msgBuf` is no longer writable, allow publishing `responseId` ONLY when a
-        // bounded readback confirms the entire saved reply is already intact in `msgBuf`.
-        if let Err(write_err) = Self::write_buf_at(
+        Self::place_reply(
             msg_ap,
             msg_gpa,
             msg_bar2_off,
             msg_buf_bytes,
             backend,
-            0,
             &self.frame_buf[..pending.reply_len],
-        ) {
-            if !self.verify_buf_matches_saved_reply(
-                msg_ap,
-                msg_gpa,
-                msg_bar2_off,
-                msg_buf_bytes,
-                backend,
-                pending.reply_len,
-            ) {
-                return Err(write_err);
-            }
-        }
+        )?;
         self.acknowledge(backend, resp_gpa, pending)?;
         self.pending_rpc_reply = None;
         Ok(())
@@ -1993,13 +2006,12 @@ impl VgpuSession {
         let Some(free) = self.executed_free else {
             return Ok(());
         };
-        Self::write_buf_at(
+        Self::place_reply(
             msg_ap,
             msg_gpa,
             msg_bar2_off,
             msg_buf_bytes,
             backend,
-            0,
             &free.frame,
         )?;
         self.acknowledge(backend, resp_gpa, free.reply)?;
@@ -5026,6 +5038,61 @@ mod tests {
             assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
             assert_eq!(backend.control_count, 1);
         }
+    }
+
+    #[test]
+    fn a_free_whose_reply_is_intact_in_an_unwritable_msgbuf_completes_with_its_response_id() {
+        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
+        let mut control = [0u8; LEN];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
+            .encode(&mut control[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut control[RPC_HEADER_BYTES..],
+            8,
+            CTRL_CMD_MC_GET_ARCH_INFO,
+        );
+        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        let ring = |session: &mut VgpuSession, backend: &mut MockVgpuHostBackend, id: u32| {
+            backend
+                .write_guest_mem(CTRL_GPA + 4, &id.to_le_bytes())
+                .unwrap();
+            session.service_message_doorbell(backend)
+        };
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.write_guest_mem(MSG_GPA, &control).unwrap();
+        backend.control_publication_error = -5;
+        assert_eq!(ring(&mut session, &mut backend, 27), Err(-5));
+
+        backend.write_guest_mem(MSG_GPA, &free).unwrap();
+        backend.free_status = rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(ring(&mut session, &mut backend, 28), Err(-14));
+        backend.fail_write_gpa = Some(MSG_GPA);
+        assert_eq!(ring(&mut session, &mut backend, 28), Ok(()));
+        assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 28);
+        assert_eq!(backend.free_count, 1);
+
+        // A FREE reply that is not intact in msgBuf is not acknowledged.
+        let mut other = free;
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 3, 1)
+            .encode(&mut other[..RPC_HEADER_BYTES])
+            .unwrap();
+        backend.fail_write_gpa = None;
+        backend.write_guest_mem(MSG_GPA, &other).unwrap();
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(ring(&mut session, &mut backend, 29), Err(-14));
+        backend.fail_write_gpa = None;
+        backend.write_guest_mem(MSG_GPA, &[0xee; 8]).unwrap();
+        backend.fail_write_gpa = Some(MSG_GPA);
+        assert_eq!(ring(&mut session, &mut backend, 29), Err(-14));
+        assert_eq!(backend.free_count, 2);
     }
 
     #[test]
