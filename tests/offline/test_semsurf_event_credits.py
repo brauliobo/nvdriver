@@ -21,6 +21,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint16_t u16;
 typedef unsigned int refcount_t;
+typedef unsigned int kuid_t;
+static kuid_t test_uid;
 struct list_head { struct list_head *next, *prev; };
 
 #define GFP_KERNEL 0
@@ -31,6 +33,14 @@ struct list_head { struct list_head *next, *prev; };
 #define refcount_read(refs) (*(refs))
 #define refcount_inc(refs) (++*(refs))
 #define refcount_dec_and_test(refs) (--*(refs) == 0)
+#define current_uid() test_uid
+#define uid_eq(a, b) ((a) == (b))
+#define LIST_HEAD(name) struct list_head name = { &name, &name }
+#define list_add(entry, head) list_add_tail(entry, (head)->next)
+#define list_for_each_entry(pos, head, member) \
+    for (struct list_head *node = (head)->next; \
+         node != (head) && ((pos) = (void *)((char *)node - offsetof(__typeof__(*(pos)), member))); \
+         node = node->next)
 #define ERESTARTSYS 512
 #define mutex_lock_interruptible(lock) 0
 #define mutex_unlock(lock) ((void)0)
@@ -132,9 +142,36 @@ static void check_event_data_copy_fault(void)
     assert(nv_rs_semsurf_events_outstanding == 0);
 }
 
+static void check_uid_quota(void)
+{
+    struct nv_rs_rmapi_file full, independent;
+    init(&full);
+    init(&independent);
+    test_uid = 1000;
+    fill(&full, 128);
+    assert(!reserve(&full));
+    assert(!reserve(&independent));
+
+    test_uid = 1001;
+    assert(!reserve(&full));
+    u64 pending = reserve(&independent);
+    assert(pending);
+    nv_rs_rmapi_semsurf_event_release(pending);
+
+    drain_one(&full);
+    test_uid = 1000;
+    fill(&independent, 1);
+    assert(!reserve(&independent));
+    while (!list_empty(&full.semsurf_events))
+        drain_one(&full);
+    drain_one(&independent);
+    assert(nv_rs_semsurf_events_outstanding == 0);
+}
+
 int main(void)
 {
     check_event_data_copy_fault();
+    check_uid_quota();
     struct nv_rs_rmapi_file backlog[4], new_files[128], overflow;
     for (unsigned int i = 0; i < 4; i++)
         init(&backlog[i]);
@@ -142,23 +179,31 @@ int main(void)
         init(&new_files[i]);
     init(&overflow);
 
+    test_uid = 1000;
     fill(&backlog[0], 128);
     assert(!reserve(&backlog[0]));
+    test_uid = 1001;
     fill(&backlog[1], 128);
+    test_uid = 1002;
     fill(&backlog[2], 127);
+    test_uid = 1003;
     fill(&backlog[3], 1);
     assert(!reserve(&backlog[3]));
 
+    test_uid = 1004;
     for (unsigned int i = 0; i < 127; i++) {
         fill(&new_files[i], 1);
         assert(!reserve(&new_files[i]));
     }
     u64 pending = reserve(&new_files[127]);
-    assert(pending && !reserve(&overflow));
+    assert(pending);
+    test_uid = 1005;
+    assert(!reserve(&overflow));
     nv_rs_rmapi_semsurf_event_release(pending);
     fill(&overflow, 1);
     assert(!reserve(&new_files[127]));
     drain_one(&overflow);
+    test_uid = 1004;
     fill(&new_files[127], 1);
     assert(!reserve(&overflow));
 
@@ -168,6 +213,7 @@ int main(void)
     for (unsigned int i = 0; i < 128; i++)
         drain_one(&new_files[i]);
     assert(nv_rs_semsurf_events_outstanding == 0);
+    assert(list_empty(&nv_rs_semsurf_event_credits));
 }
 """
 
@@ -198,7 +244,7 @@ def main():
             check=True,
         )
         subprocess.run([binary], check=True)
-    print("Semaphore event credit reserve, per-file cap, drain and payload-copy fault passed")
+    print("Semaphore event credit reserve, per-file and per-UID limits, drain and payload-copy fault passed")
 
 
 if __name__ == "__main__":
