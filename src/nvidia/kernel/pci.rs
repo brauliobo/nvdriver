@@ -742,12 +742,15 @@ impl LinuxPci {
         unsafe { status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value)) }
     }
     pub fn try_lease(&self) -> Result<Self, i32> {
-        if unsafe { nv_rs_pci_get(self.raw.as_ptr()) } {
-            Ok(Self { raw: self.raw })
-        } else {
-            Err(-19)
-        }
+        unsafe { Self::lease_raw(self.raw.as_ptr()) }.ok_or(-19)
     }
+
+    /// The caller keeps the original PCI lease alive during this acquisition.
+    pub(crate) unsafe fn lease_raw(raw: *mut c_void) -> Option<Self> {
+        let raw = NonNull::new(raw)?;
+        unsafe { nv_rs_pci_get(raw.as_ptr()) }.then(|| Self { raw })
+    }
+
     pub fn read(&mut self, offset: u64) -> Result<u32, i32> {
         let mut value = 0;
         status(unsafe { nv_rs_pci_read32(self.raw.as_ptr(), offset, &mut value) })?;

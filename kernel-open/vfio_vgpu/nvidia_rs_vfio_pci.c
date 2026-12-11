@@ -64,14 +64,15 @@ enum nv_rs_vfio_retire_action {
 struct nv_rs_vfio_retirement {
 	struct list_head entry;
 	struct delayed_work work;
-	struct completion pf_retired;
+	struct completion retired;
+	struct iommufd_access *guest_access;
+	struct iommufd_device *binding;
 	struct nv_rs_vfio_vdev *vf;
 	u32 pf_gpu_id;
 	u32 gfid;
 	struct nv_rs_vgpu *mediator;
 	enum nv_rs_vfio_retire_action action;
 	bool worker_armed;
-	bool removed;
 };
 
 static DEFINE_MUTEX(nv_rs_vfio_retirement_lock);
@@ -393,8 +394,11 @@ static int nv_rs_vfio_open_device(struct vfio_device *core_vdev)
 	int ret;
 
 	lockdep_assert_held(&core_vdev->dev_set->lock);
-	if (nv_vdev->retirement->action != NV_RS_VFIO_RETIRE_NONE)
-		return -EBUSY;
+	mutex_lock(&nv_vdev->lock);
+	ret = nv_vdev->retirement->action != NV_RS_VFIO_RETIRE_NONE ? -EBUSY : 0;
+	mutex_unlock(&nv_vdev->lock);
+	if (ret)
+		return ret;
 	ret = vfio_pci_core_enable(&nv_vdev->core_vdev);
 	if (ret)
 		return ret;
@@ -490,14 +494,6 @@ static void nv_rs_vfio_access_unmap(void *data, unsigned long iova, unsigned lon
 static const struct iommufd_access_ops nv_rs_vfio_access_ops = {
 	.unmap = nv_rs_vfio_access_unmap,
 };
-
-static void nv_rs_vfio_destroy_access(struct nv_rs_vfio_vdev *nv_vdev)
-{
-	if (nv_vdev->guest_access) {
-		iommufd_access_destroy(nv_vdev->guest_access);
-		nv_vdev->guest_access = NULL;
-	}
-}
 
 static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 {
@@ -604,7 +600,7 @@ static int nv_rs_vfio_register_retirement(struct nv_rs_vfio_vdev *nv_vdev, u32 p
 	owner->vf = nv_vdev;
 	owner->pf_gpu_id = pf_gpu_id;
 	owner->gfid = gfid;
-	init_completion(&owner->pf_retired);
+	init_completion(&owner->retired);
 	INIT_DELAYED_WORK(&owner->work, nv_rs_vfio_retire_work);
 
 	mutex_lock(&nv_rs_vfio_retirement_lock);
@@ -636,7 +632,6 @@ static int nv_rs_vfio_retire_pf_locked(struct nv_rs_vfio_retirement *owner)
 		return ret;
 	}
 	owner->mediator = NULL;
-	complete_all(&owner->pf_retired);
 	return 0;
 }
 
@@ -646,12 +641,17 @@ static void nv_rs_vfio_finish_retirement_locked(struct nv_rs_vfio_retirement *ow
 
 	lockdep_assert_held(&nv_vdev->lock);
 #if IS_ENABLED(CONFIG_IOMMUFD)
-	if (owner->action == NV_RS_VFIO_UNBIND_IOMMUFD)
-		vfio_iommufd_physical_unbind(&nv_vdev->core_vdev.vdev);
-	if (owner->action >= NV_RS_VFIO_DETACH_IOAS)
-		nv_rs_vfio_destroy_access(nv_vdev);
+	if (owner->guest_access) {
+		iommufd_access_destroy(owner->guest_access);
+		owner->guest_access = NULL;
+	}
+	if (owner->binding) {
+		iommufd_device_unbind(owner->binding);
+		owner->binding = NULL;
+	}
 #endif
 	owner->action = NV_RS_VFIO_RETIRE_NONE;
+	complete_all(&owner->retired);
 }
 
 static void nv_rs_vfio_queue_retirement_locked(struct nv_rs_vfio_retirement *owner)
@@ -668,21 +668,43 @@ static void nv_rs_vfio_queue_retirement_locked(struct nv_rs_vfio_retirement *own
 	schedule_delayed_work(&owner->work, msecs_to_jiffies(NV_RS_VFIO_RETIRE_RETRY_MS));
 }
 
+/* VFIO callbacks take dev_set->lock before nv_vdev->lock. The worker takes
+ * only nv_vdev->lock. Move backing out of VFIO before handing it to the worker.
+ */
+static void nv_rs_vfio_take_backing_locked(struct nv_rs_vfio_retirement *owner)
+{
+#if IS_ENABLED(CONFIG_IOMMUFD)
+	struct nv_rs_vfio_vdev *nv_vdev = owner->vf;
+	struct vfio_device *core_vdev = &nv_vdev->core_vdev.vdev;
+
+	lockdep_assert_held(&core_vdev->dev_set->lock);
+	lockdep_assert_held(&nv_vdev->lock);
+	if (core_vdev->iommufd_attached)
+		vfio_iommufd_physical_detach_ioas(core_vdev);
+	if (nv_vdev->guest_access) {
+		owner->guest_access = nv_vdev->guest_access;
+		nv_vdev->guest_access = NULL;
+	}
+	if (owner->action == NV_RS_VFIO_UNBIND_IOMMUFD && core_vdev->iommufd_device) {
+		owner->binding = core_vdev->iommufd_device;
+		core_vdev->iommufd_device = NULL;
+		ida_destroy(&core_vdev->pasids);
+	}
+#endif
+}
+
 static int nv_rs_vfio_wait_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev)
 {
 	struct nv_rs_vfio_retirement *owner = nv_vdev->retirement;
 	int ret;
 
 	lockdep_assert_held(&nv_vdev->lock);
-	if (owner->mediator) {
-		mutex_unlock(&nv_vdev->lock);
-		ret = wait_for_completion_killable(&owner->pf_retired);
-		mutex_lock(&nv_vdev->lock);
-		if (ret)
-			return ret;
-	}
-	nv_rs_vfio_finish_retirement_locked(owner);
-	return 0;
+	if (owner->action == NV_RS_VFIO_RETIRE_NONE)
+		return 0;
+	mutex_unlock(&nv_vdev->lock);
+	ret = wait_for_completion_killable(&owner->retired);
+	mutex_lock(&nv_vdev->lock);
+	return ret;
 }
 
 static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
@@ -693,16 +715,15 @@ static int nv_rs_vfio_request_retirement_locked(struct nv_rs_vfio_vdev *nv_vdev,
 
 	lockdep_assert_held(&nv_vdev->lock);
 	if (owner->action == NV_RS_VFIO_RETIRE_NONE) {
-		reinit_completion(&owner->pf_retired);
+		reinit_completion(&owner->retired);
 		owner->mediator = nv_vdev->vf;
 		nv_vdev->vf = NULL;
 	}
-	if (action > owner->action)
+	if (action > owner->action) {
 		owner->action = action;
-#if IS_ENABLED(CONFIG_IOMMUFD)
-	if (action >= NV_RS_VFIO_DETACH_IOAS)
-		vfio_iommufd_physical_detach_ioas(&nv_vdev->core_vdev.vdev);
-#endif
+		if (action >= NV_RS_VFIO_DETACH_IOAS)
+			nv_rs_vfio_take_backing_locked(owner);
+	}
 	ret = nv_rs_vfio_retire_pf_locked(owner);
 	if (!ret)
 		nv_rs_vfio_finish_retirement_locked(owner);
@@ -721,31 +742,17 @@ static void nv_rs_vfio_retire_work(struct work_struct *work)
 	struct vfio_device *core_vdev = &nv_vdev->core_vdev.vdev;
 	struct pci_dev *pdev = nv_vdev->core_vdev.pdev;
 	bool keep_reference;
-	int ret;
 
 	mutex_lock(&nv_vdev->lock);
-	ret = nv_rs_vfio_retire_pf_locked(owner);
-	if (ret)
-		nv_rs_vfio_queue_retirement_locked(owner);
-	mutex_unlock(&nv_vdev->lock);
-	if (ret)
-		return;
-
-	mutex_lock(&core_vdev->dev_set->lock);
-	mutex_lock(&nv_vdev->lock);
-	if (owner->mediator) {
+	if (nv_rs_vfio_retire_pf_locked(owner)) {
 		nv_rs_vfio_queue_retirement_locked(owner);
 		mutex_unlock(&nv_vdev->lock);
-		mutex_unlock(&core_vdev->dev_set->lock);
 		return;
 	}
 	nv_rs_vfio_finish_retirement_locked(owner);
 	keep_reference = delayed_work_pending(&owner->work);
 	owner->worker_armed = keep_reference;
-	if (owner->removed)
-		nv_rs_vfio_unregister_retirement(owner);
 	mutex_unlock(&nv_vdev->lock);
-	mutex_unlock(&core_vdev->dev_set->lock);
 
 	if (keep_reference)
 		return;
@@ -1212,19 +1219,12 @@ static void nv_rs_vfio_pci_remove(struct pci_dev *pdev)
 	owner = nv_vdev->retirement;
 	mutex_lock(&core_vdev->dev_set->lock);
 	mutex_lock(&nv_vdev->lock);
-#if IS_ENABLED(CONFIG_IOMMUFD)
-	if (core_vdev->iommufd_device) {
-		vfio_iommufd_physical_unbind(core_vdev);
-		nv_rs_vfio_destroy_access(nv_vdev);
-	}
-#endif
-	owner->removed = true;
-	if (owner->action == NV_RS_VFIO_RETIRE_NONE)
-		nv_rs_vfio_unregister_retirement(owner);
-	else
-		owner->action = NV_RS_VFIO_RETIRE_MEDIATOR;
+	nv_rs_vfio_request_retirement_locked(nv_vdev, NV_RS_VFIO_UNBIND_IOMMUFD, false);
 	mutex_unlock(&nv_vdev->lock);
 	mutex_unlock(&core_vdev->dev_set->lock);
+
+	wait_for_completion(&owner->retired);
+	nv_rs_vfio_unregister_retirement(owner);
 	nv_rs_vfio_restore_hw_reset(nv_vdev);
 	vfio_put_device(core_vdev);
 }

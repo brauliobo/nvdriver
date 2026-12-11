@@ -4,6 +4,7 @@
 //! dispatches trapped VF BAR0 reads/writes and doorbells through [`VgpuSession`] and
 //! the physical GPU's GSP-RM session.
 
+use crate::gsp_bringup::VfReservation;
 use core::{ffi::c_void, mem, ptr};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u64 as rd_u64};
@@ -44,6 +45,11 @@ pub struct VgpuLeaseProfile {
 }
 
 struct VgpuLease {
+    reservation: VfReservation,
+    mediator: VgpuLeaseSession,
+}
+
+struct VgpuLeaseSession {
     blobs_ready: bool,
     pf_gpu_id: u32,
     gfid: u32,
@@ -73,7 +79,7 @@ struct KernelVgpuBackend {
 }
 
 impl KernelVgpuBackend {
-    fn new(slot: &mut VgpuLease) -> Self {
+    fn new(slot: &mut VgpuLeaseSession) -> Self {
         Self {
             pf_gpu_id: slot.pf_gpu_id,
             gfid: slot.gfid,
@@ -500,28 +506,33 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     .with_bar1_size(requested.bar1_bytes);
     unsafe {
         lease.write(VgpuLease {
-            blobs_ready: false,
-            pf_gpu_id,
-            gfid,
-            cb_ctx,
-            session: session_ptr,
-            static_data: sd_ptr,
-            gr_static: gr_ptr,
+            reservation: VfReservation::new(),
+            mediator: VgpuLeaseSession {
+                blobs_ready: false,
+                pf_gpu_id,
+                gfid,
+                cb_ctx,
+                session: session_ptr,
+                static_data: sd_ptr,
+                gr_static: gr_ptr,
+            },
         });
     }
+    let reservation = unsafe { &*ptr::addr_of!((*lease).reservation) };
     if let Err(err) = crate::gsp_bringup::provision_vf_vmmu(
         pf_gpu_id,
         gfid,
         profile.vram_bytes,
         requested.plugin_heap_bytes,
+        reservation,
     ) {
-        if crate::gsp_bringup::vf_retirement_pending(pf_gpu_id, gfid) {
-            unsafe {
-                free_session(&mut *lease);
+        unsafe {
+            free_session(&mut (*lease).mediator);
+            if reservation.released() {
+                nv_rs_vgpu_kvfree(lease.cast());
+            } else {
                 lease_out.write(lease.cast());
             }
-        } else {
-            unsafe { free_lease(lease) };
         }
         return err;
     }
@@ -532,7 +543,7 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_attach_vf(
     0
 }
 
-unsafe fn free_session(slot: &mut VgpuLease) {
+unsafe fn free_session(slot: &mut VgpuLeaseSession) {
     unsafe {
         nv_rs_vgpu_kvfree(slot.static_data.cast());
         nv_rs_vgpu_kvfree(slot.gr_static.cast());
@@ -543,21 +554,11 @@ unsafe fn free_session(slot: &mut VgpuLease) {
     slot.session = ptr::null_mut();
 }
 
-unsafe fn free_lease(lease: *mut VgpuLease) {
-    unsafe {
-        free_session(&mut *lease);
-        nv_rs_vgpu_kvfree(lease.cast());
-    }
-}
-
-/// Ends the lease's mediator session and unprovisions its VF; true once the PF confirms the retirement.
-unsafe fn retire_lease(lease: *mut c_void) -> bool {
-    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
+unsafe fn retire_lease(lease: *mut VgpuLease) -> bool {
+    let slot = unsafe { &mut (*lease).mediator };
     unsafe { free_session(slot) };
-    #[cfg(not(nv_rs_edu_guest))]
-    return crate::gsp_bringup::unprovision_vf_vmmu(slot.pf_gpu_id, slot.gfid);
-    #[cfg(nv_rs_edu_guest)]
-    false
+    let reservation = unsafe { &*ptr::addr_of!((*lease).reservation) };
+    crate::gsp_bringup::unprovision_vf_vmmu(slot.pf_gpu_id, slot.gfid, reservation)
 }
 
 /// Retires a lease and frees it, or keeps it without a session for a later retry when the PF cannot yet confirm
@@ -566,15 +567,15 @@ unsafe fn retire_lease(lease: *mut c_void) -> bool {
 /// The caller owns the lease and has excluded concurrent accesses.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_vgpu_ffi_detach_vf(lease: *mut c_void) -> i32 {
-    if !unsafe { retire_lease(lease) } {
+    if !unsafe { retire_lease(lease.cast()) } {
         return EBUSY;
     }
     unsafe { nv_rs_vgpu_kvfree(lease) };
     0
 }
 
-unsafe fn live_lease(lease: *mut c_void) -> Option<&'static mut VgpuLease> {
-    let slot = unsafe { &mut *lease.cast::<VgpuLease>() };
+unsafe fn live_lease(lease: *mut c_void) -> Option<&'static mut VgpuLeaseSession> {
+    let slot = unsafe { &mut (*lease.cast::<VgpuLease>()).mediator };
     (!slot.session.is_null()).then_some(slot)
 }
 

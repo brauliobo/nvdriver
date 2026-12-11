@@ -171,6 +171,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    struct mutex pramin;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -264,6 +265,10 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
+}
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
+{
+    return pci_dev_is_disconnected(p->pdev);
 }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
@@ -989,6 +994,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
+    mutex_init(&p->pramin);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -1881,6 +1887,45 @@ int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *p, u64 offset, u32 count, bool *a
     mutex_unlock(&p->access);
     return error;
 }
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->pramin);
+}
+
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    mutex_unlock(&p->pramin);
+}
+
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+{
+    int error = 0;
+    u32 i;
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    lockdep_assert_held(&p->pramin);
+#endif
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (p->suspend_dma_revoked)
+        error = -EIO;
+    else if (selector > p->length || p->length - selector < 4 ||
+             offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = p->bar0 + offset;
+        if (readl(p->bar0 + selector) != window) {
+            writel(window, p->bar0 + selector);
+            readl(p->bar0 + selector);
+        }
+        for (i = 0; i < count; i++)
+            writel(0, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
 {
     u32 i;

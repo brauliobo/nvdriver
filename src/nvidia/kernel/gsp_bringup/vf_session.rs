@@ -3,10 +3,10 @@ use crate::{
     ga10x::{self, Ga10xGpu, RmObjectLifetime},
     ga10x_gsp::{Regs, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ENOSPC, ETIMEDOUT},
     ga10x_mem::{self, Ga10xMem},
-    ga10x_objects, rmapi_node,
+    ga10x_objects, pci::LinuxPci, rmapi_node,
 };
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
@@ -49,7 +49,31 @@ const SM_ORDER_GUEST_STRIDE: usize = 512 * SM_ORDER_GUEST_ENTRY_BYTES + 4;
 const SM_ORDER_GUEST_ENTRY_BYTES: usize = 20;
 const SM_ORDER_GUEST_BYTES: usize = GR_ENGINES * SM_ORDER_GUEST_STRIDE;
 const GET_GLOBAL_SM_ORDER: u32 = 0x2080_0a22;
-static NEXT_VF_SCRUB: AtomicU64 = AtomicU64::new(1);
+const VF_RESERVATION_NEW: u32 = 0;
+const VF_RESERVATION_SCRUBBING: u32 = 1;
+const VF_RESERVATION_OWNED: u32 = 2;
+const VF_RESERVATION_RETIRED: u32 = 3;
+
+#[repr(transparent)]
+pub(crate) struct VfReservation(AtomicU32);
+
+impl VfReservation {
+    pub(crate) fn new() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_NEW))
+    }
+
+    fn state(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set_state(&self, state: u32) {
+        self.0.store(state, Ordering::Release);
+    }
+
+    pub(crate) fn released(&self) -> bool {
+        matches!(self.state(), VF_RESERVATION_NEW | VF_RESERVATION_RETIRED)
+    }
+}
 
 unsafe extern "C" {
     fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
@@ -69,7 +93,7 @@ struct VfVmmuSlot {
     base: u64,
     bytes: u64,
     heap: u64,
-    scrub_id: u64,
+    reservation: Option<&'static VfReservation>,
     scrub_flush_pending: bool,
     vmmu_started: bool,
     ready: bool,
@@ -83,7 +107,7 @@ impl VfVmmuSlot {
             base: 0,
             bytes: 0,
             heap: 0,
-            scrub_id: 0,
+            reservation: None,
             scrub_flush_pending: false,
             vmmu_started: false,
             ready: false,
@@ -107,8 +131,16 @@ impl VfVmmuSlot {
         Some(VfChannelBacking { gpa, spa: self.spa(gpa, bytes)?, bytes })
     }
 
-    fn retirement_pending(self) -> bool {
-        self.bytes != 0 && self.scrub_id == 0 && !self.ready
+    fn scrubbing(self) -> bool {
+        self.reservation.is_some_and(|r| r.state() == VF_RESERVATION_SCRUBBING)
+    }
+
+    fn finish_retirement(&mut self) {
+        let reservation = self.reservation;
+        *self = Self::empty(self.geometry);
+        if let Some(reservation) = reservation {
+            reservation.set_state(VF_RESERVATION_RETIRED);
+        }
     }
 
     fn complete_scrub_flush(&mut self, flush: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
@@ -368,11 +400,19 @@ impl VfSession {
             .filter(|slot| slot.ready)
     }
 
+    fn cancel_scrubs(&self) {
+        for slot in self.slots.iter().filter(|slot| slot.scrubbing()) {
+            if let Some(reservation) = slot.reservation {
+                reservation.set_state(VF_RESERVATION_OWNED);
+            }
+        }
+    }
+
     fn start_retiring(&mut self, gfid: u32) -> Option<VfVmmuSlot> {
         let slot = self
             .slots
             .get_mut(gfid as usize)
-            .filter(|slot| slot.bytes != 0 && slot.scrub_id == 0)?;
+            .filter(|slot| slot.bytes != 0 && !slot.scrubbing())?;
         slot.ready = false;
         Some(*slot)
     }
@@ -543,12 +583,13 @@ fn reserve_vf_vmmu(
     gfid: u32,
     vram_bytes: u64,
     plugin_heap_bytes: u64,
+    reservation: &'static VfReservation,
 ) -> Result<(), i32> {
     if gfid == 0 || gfid as usize >= gpu.vf.slots.len() || vram_bytes == 0 {
         return Err(EINVAL);
     }
     let slot = gpu.vf.slots[gfid as usize];
-    if slot.bytes != 0 && (!slot.retirement_pending() || !retire_vf_vmmu(gpu, gfid)) {
+    if slot.bytes != 0 {
         return Err(EBUSY);
     }
     let mut io = bar0(gpu.pci);
@@ -598,11 +639,12 @@ fn reserve_vf_vmmu(
     if heap <= gpu.mem.client_last {
         publish_video_last(gpu, heap - 1);
     }
+    reservation.set_state(VF_RESERVATION_SCRUBBING);
     gpu.vf.slots[gfid as usize] = VfVmmuSlot {
         base,
         bytes,
         heap,
-        scrub_id: NEXT_VF_SCRUB.fetch_add(1, Ordering::Relaxed),
+        reservation: Some(reservation),
         scrub_flush_pending: true,
         ..VfVmmuSlot::empty(geometry)
     };
@@ -615,18 +657,26 @@ pub(crate) fn provision_vf_vmmu(
     gfid: u32,
     vram_bytes: u64,
     plugin_heap_bytes: u64,
+    reservation: &'static VfReservation,
 ) -> Result<(), i32> {
-    let slot = {
+    let (slot, pci, pramin) = {
         let _lock = NodeLockGuard::acquire();
         let gpu = pf(gpu_id).ok_or(ENODEV)?;
-        reserve_vf_vmmu(gpu, gfid, vram_bytes, plugin_heap_bytes)?;
-        gpu.vf.slots[gfid as usize]
+        let pci = unsafe { LinuxPci::lease_raw(gpu.pci) }.ok_or(ENODEV)?;
+        reserve_vf_vmmu(gpu, gfid, vram_bytes, plugin_heap_bytes, reservation)?;
+        (gpu.vf.slots[gfid as usize], pci, gpu.mem.pramin())
     };
-    let scrubbed =
-        scrub_vf_framebuffer(gpu_id, gfid, slot.scrub_id, slot.heap, slot.base + slot.bytes - slot.heap);
+    let scrubbed = scrub_vf_framebuffer(slot.heap, slot.base + slot.bytes - slot.heap, |offset, size| {
+        let aperture = pramin.lock();
+        slot.scrubbing() && aperture.zero(offset, size)
+    });
+    drop(pci);
+
     let _lock = NodeLockGuard::acquire();
-    let gpu = scrubbing_pf(gpu_id, gfid, slot.scrub_id).ok_or(EBUSY)?;
-    gpu.vf.slots[gfid as usize].scrub_id = 0;
+    let gpu = pf(gpu_id)
+        .filter(|gpu| matches_reservation(&gpu.vf, gfid, reservation))
+        .ok_or(if reservation.released() { ENODEV } else { EBUSY })?;
+    reservation.set_state(VF_RESERVATION_OWNED);
     if !scrubbed || !publish_vf_vmmu(gpu, gfid, slot) || !boot_vf_plugin(gpu, gfid, slot) {
         return Err(if retire_vf_vmmu(gpu, gfid) { EIO } else { EBUSY });
     }
@@ -670,21 +720,16 @@ fn boot_vf_plugin(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
     st == 0
 }
 
-fn scrubbing_pf(gpu_id: u32, gfid: u32, scrub_id: u64) -> Option<&'static mut Ga10xGpu> {
-    pf(gpu_id).filter(|gpu| gpu.vf.slots[gfid as usize].scrub_id == scrub_id)
+fn matches_reservation(vf: &VfSession, gfid: u32, reservation: &VfReservation) -> bool {
+    vf.slots.get(gfid as usize).and_then(|slot| slot.reservation)
+        .is_some_and(|owner| core::ptr::eq(owner, reservation))
 }
 
 #[inline(never)]
-fn scrub_vf_framebuffer(gpu_id: u32, gfid: u32, scrub_id: u64, base: u64, bytes: u64) -> bool {
+fn scrub_vf_framebuffer(base: u64, bytes: u64, mut zero: impl FnMut(u64, u64) -> bool) -> bool {
     const WINDOW_BYTES: u64 = 0x1_0000;
-    for offset in (0..bytes).step_by(WINDOW_BYTES as usize) {
-        let _lock = NodeLockGuard::acquire();
-        let Some(gpu) = scrubbing_pf(gpu_id, gfid, scrub_id) else { return false };
-        if gpu.mem.fill(base + offset, 0, WINDOW_BYTES).is_err() {
-            return false;
-        }
-    }
-    true
+    (0..bytes).step_by(WINDOW_BYTES as usize)
+        .all(|offset| zero(base + offset, (bytes - offset).min(WINDOW_BYTES)))
 }
 
 #[inline(never)]
@@ -713,19 +758,51 @@ fn publish_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32, slot: VfVmmuSlot) -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn unprovision_vf_vmmu(gpu_id: u32, gfid: u32) -> bool {
-    let _lock = NodeLockGuard::acquire();
-    let Some(gpu) = pf(gpu_id) else { return false };
-    if gfid == 0 || gfid as usize >= gpu.vf.slots.len() {
+pub(crate) fn unprovision_vf_vmmu(gpu_id: u32, gfid: u32, reservation: &VfReservation) -> bool {
+    if gfid == 0 || gfid as usize >= MAX_VF_VMMU_GFIDS {
         return false;
     }
-    gpu.vf.slots[gfid as usize].bytes == 0 || retire_vf_vmmu(gpu, gfid)
+    let _lock = NodeLockGuard::acquire();
+    if reservation.released() {
+        return true;
+    }
+    if let Some(gpu) = pf(gpu_id).filter(|gpu| matches_reservation(&gpu.vf, gfid, reservation)) {
+        return retire_vf_vmmu(gpu, gfid);
+    }
+    ga10x::retry_retained_dma(gpu_id);
+    reservation.released()
 }
 
-/// The VF's framebuffer span is still reserved on the PF awaiting a confirmed retirement.
-pub(crate) fn vf_retirement_pending(gpu_id: u32, gfid: u32) -> bool {
-    let _lock = NodeLockGuard::acquire();
-    pf(gpu_id).is_some_and(|gpu| gpu.vf.slots.get(gfid as usize).is_some_and(|slot| slot.retirement_pending()))
+pub(crate) fn cancel_vf_scrubs(gpu: &Ga10xGpu) {
+    if !gpu.vf.slots.iter().any(|slot| slot.scrubbing()) {
+        return;
+    }
+    let _aperture = gpu.mem.pramin().lock();
+    gpu.vf.cancel_scrubs();
+}
+
+#[inline(never)]
+pub(crate) fn retire_pf_vfs(gpu: &mut Ga10xGpu) {
+    cancel_vf_scrubs(gpu);
+    for gfid in 1..MAX_VF_VMMU_GFIDS as u32 {
+        if gpu.vf.slots[gfid as usize].bytes != 0 {
+            retire_vf_vmmu(gpu, gfid);
+        }
+    }
+}
+
+pub(crate) fn confirm_pf_vfs_stopped(vf: &mut VfSession) {
+    for slot in &mut vf.slots {
+        if slot.reservation.is_some() {
+            slot.finish_retirement();
+        }
+    }
+}
+
+impl VfSession {
+    pub(crate) fn has_reservations(&self) -> bool {
+        self.slots.iter().any(|slot| slot.reservation.is_some())
+    }
 }
 
 #[inline(never)]
@@ -751,7 +828,7 @@ fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: u32) -> bool {
         return false;
     }
     gpu.vf.vmmu_ownership[gfid as usize].release();
-    gpu.vf.slots[gfid as usize] = VfVmmuSlot::empty(slot.geometry);
+    gpu.vf.slots[gfid as usize].finish_retirement();
     let last = vf_limit.unwrap_or(gpu.vf.pf_video_last);
     if vf_limit.is_none() {
         gpu.vf.pf_video_last = 0;
@@ -2582,9 +2659,7 @@ mod tests {
         assert!(vf.channel_for_token(1, 0).is_some());
 
         let slot = vf.start_retiring(1).unwrap();
-        assert!(slot.retirement_pending());
-        assert!(!ready_slot().retirement_pending());
-        assert!(!VfVmmuSlot::empty(slot.geometry).retirement_pending());
+        assert!(!slot.ready && !slot.scrubbing());
         assert_eq!(vf.start_retiring(1).unwrap().bytes, slot.bytes);
         assert_eq!(vf.pf_chid_limit(), PF_CHIDS as usize);
         assert!(vf.slot(1).is_none());
@@ -2595,18 +2670,51 @@ mod tests {
     #[test]
     fn scrubbing_reservation_is_invisible_and_cannot_be_retired() {
         let mut vf: VfSession = unsafe { core::mem::zeroed() };
-        vf.slots[1] = VfVmmuSlot { ready: false, scrub_id: 1, ..ready_slot() };
+        static RESERVATION: VfReservation = VfReservation(AtomicU32::new(VF_RESERVATION_SCRUBBING));
+        vf.slots[1] = VfVmmuSlot { ready: false, reservation: Some(&RESERVATION), ..ready_slot() };
         assert!(vf.slot(1).is_none());
         assert!(vf.start_retiring(1).is_none());
-        assert!(!vf.slots[1].retirement_pending());
+        assert!(!RESERVATION.released());
         assert_eq!(vf.pf_chid_limit(), PF_CHIDS as usize);
+    }
+
+    #[test]
+    fn pf_teardown_cancels_scrub_before_releasing_the_old_reservation() {
+        static OLD: VfReservation = VfReservation(AtomicU32::new(VF_RESERVATION_SCRUBBING));
+        static NEW: VfReservation = VfReservation(AtomicU32::new(VF_RESERVATION_SCRUBBING));
+        let mut vf: VfSession = unsafe { core::mem::zeroed() };
+        vf.slots[1] = VfVmmuSlot {
+            reservation: Some(&OLD),
+            ready: false,
+            scrub_flush_pending: true,
+            ..ready_slot()
+        };
+        let scrubbing = vf.slots[1];
+        let mut writes = 0;
+        assert!(!scrub_vf_framebuffer(scrubbing.base, 0x2_0000, |_, _| {
+            if !scrubbing.scrubbing() {
+                return false;
+            }
+            writes += 1;
+            vf.cancel_scrubs();
+            true
+        }));
+        assert_eq!(writes, 1);
+        assert!(vf.start_retiring(1).unwrap().scrub_flush_pending);
+        assert!(!OLD.released());
+        confirm_pf_vfs_stopped(&mut vf);
+        assert!(unprovision_vf_vmmu(7, 1, &OLD));
+        vf.slots[1] = VfVmmuSlot { reservation: Some(&NEW), ready: false, ..ready_slot() };
+        assert!(!matches_reservation(&vf, 1, &OLD));
+        assert!(matches_reservation(&vf, 1, &NEW));
+        assert!(!NEW.released());
     }
 
     #[test]
     fn failed_scrub_flush_stays_pending_for_retirement() {
         let mut slot = VfVmmuSlot { scrub_flush_pending: true, ready: false, ..ready_slot() };
         assert_eq!(slot.complete_scrub_flush(|| Err(ETIMEDOUT)), Err(ETIMEDOUT));
-        assert!(slot.scrub_flush_pending && slot.retirement_pending());
+        assert!(slot.scrub_flush_pending && !slot.ready);
         assert_eq!(slot.complete_scrub_flush(|| Ok(())), Ok(()));
         assert!(!slot.scrub_flush_pending);
     }
@@ -2795,27 +2903,12 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unconfirmed_retirement_keeps_a_failed_lease() {
-        crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
-            ga10x::with_test_control_gpu(7, gsp, || {
-                let vf = &mut ga10x::get(7).unwrap().vf;
-                vf.slots[1] = ready_slot();
-                assert!(!vf_retirement_pending(7, 1));
-                ga10x::get(7).unwrap().vf.slots[1].ready = false;
-                assert!(vf_retirement_pending(7, 1));
-                assert!(!vf_retirement_pending(7, 2));
-                assert!(!vf_retirement_pending(7, u32::MAX));
-                assert!(!vf_retirement_pending(8, 1));
-            });
-        });
-    }
-
-    #[test]
     fn a_vf_reservation_already_cleared_can_finish_retirement() {
         crate::ga10x_gsp::with_test_rm_replies(func::FREE, &[], |gsp| {
             ga10x::with_test_control_gpu(7, gsp, || {
-                assert!(unprovision_vf_vmmu(7, 1));
-                assert!(!unprovision_vf_vmmu(7, 0));
+                let retired = VfReservation(AtomicU32::new(VF_RESERVATION_RETIRED));
+                assert!(unprovision_vf_vmmu(7, 1, &retired));
+                assert!(!unprovision_vf_vmmu(7, 0, &retired));
             });
         });
     }
