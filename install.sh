@@ -854,21 +854,23 @@ exchange_module_directories "$stage_dir" "$INSTALL_DIR" sudo || rollback_activat
 sudo depmod -a "$KREL" || rollback_activation "$?"
 
 activate_staged_install() {
+  local -a rollback_args=()
   echo "== reload =="
   if [ "$saved_running_state" = 1 ]; then
     sudo objcopy --only-section=.note.gnu.build-id -O binary "$INSTALL_DIR/nvidia_rs.ko" "$replacement_build_id" ||
       rollback_activation "$?"
     sudo test -s "$replacement_build_id" || rollback_activation "$?"
+    rollback_args=(--rollback-snapshot "$restore_dir")
   fi
   activation_attempted=1
   if [[ $CONFIGURE_MODPROBE = 0 && $override_managed_compat = 0 &&
         ${ALLOW_MODPROBE_INSTALL_BYPASS:-0} != 1 ]]; then
-    if [ "$saved_install_rule" = 0 ]; then
-      sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention || rollback_activation "$?"
+    if [ "$saved_install_rule" = 0 ] || [ "$saved_running_state" = 1 ]; then
+      sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --retention "${rollback_args[@]}" || rollback_activation "$?"
     fi
     sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --modprobe "${modprobe_args[@]}" || rollback_activation "$?"
   else
-    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${boot_args[@]}" || rollback_activation "$?"
+    sudo sh "$INSTALL_DIR/load_nvdriver_module.sh" --locked --staged "${rollback_args[@]}" "${boot_args[@]}" || rollback_activation "$?"
   fi
   echo "== verify =="
   loaded=$(modinfo -n nvidia_rs) || rollback_activation "$?"

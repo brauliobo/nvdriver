@@ -214,6 +214,17 @@ restore_saved_retention() (
     fi
 )
 
+verify_retention_rollback_snapshot() (
+    dir=$1
+    if restore_saved_retention "$dir" 0 &&
+        { [ -f "$dir/no-retention" ] ||
+            module_matches_build_id "$dir/nvidia_rs_dma_retention.ko" "$dir/retention-build-id"; }; then
+        return 0
+    fi
+    echo "ABORT: cannot verify the saved DMA retention state and rollback image." >&2
+    return 1
+)
+
 restore_dma_retention_core() (
     dir=$1 target=${2:-} restore_pair=${3:-0}
     module=$dir/nvidia_rs.ko
@@ -312,10 +323,6 @@ prepare_dma_retention() (
             echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2
             return 1
         fi
-        if [ "$mode" = preserve ]; then
-            echo "ABORT: use tools/dev_reload.sh to replace the loaded DMA retention module with rollback." >&2
-            return 1
-        fi
         replaceable_refs=0
         if [ "$mode" = preflight ] && [ -e "$sysfs/holders/nvidia_rs" ]; then
             replaceable_refs=1
@@ -331,6 +338,10 @@ prepare_dma_retention() (
                 echo "ABORT: nvidia_rs_dma_retention is pinned and cannot be replaced." >&2
             fi
             return 2
+        fi
+        if [ "$mode" = preserve ]; then
+            echo "ABORT: use tools/dev_reload.sh to replace the loaded DMA retention module with rollback." >&2
+            return 1
         fi
         [ "$mode" = preflight ] && return 0
         rmmod nvidia_rs_dma_retention || return 1

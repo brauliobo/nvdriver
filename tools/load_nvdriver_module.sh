@@ -86,11 +86,19 @@ case "$mode" in
     --replace-retention)
         snapshot=$1 module=$2
         shift 2
-        restore_saved_retention "$snapshot" 0
+        verify_retention_rollback_snapshot "$snapshot"
         retention_ko="$(dirname "$module")/nvidia_rs_dma_retention.ko"
         activate_dma_retention_pair "$retention_ko" insmod "$module" "$@"
         ;;
     --staged|--retention)
+        retention_mode=preserve
+        activate=activate_dma_retention_pair_preserving
+        if [ "${1:-}" = --rollback-snapshot ]; then
+            verify_retention_rollback_snapshot "$2"
+            shift 2
+            retention_mode=load
+            activate=activate_dma_retention_pair
+        fi
         module=$(dma_retention_pair_member "$tool_dir" nvidia_rs)
         retention_ko=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention)
         pair_dir=$(mktemp -d "${TMPDIR:-/tmp}/nvdriver-pair.XXXXXX")
@@ -99,10 +107,10 @@ case "$mode" in
         module=$pair_dir/${module##*/}
         retention_ko=$pair_dir/${retention_ko##*/}
         if [ "$mode" = --retention ]; then
-            prepare_dma_retention load "$retention_ko"
+            prepare_dma_retention "$retention_mode" "$retention_ko"
         else
             load_core_dependencies "$module"
-            activate_dma_retention_pair "$retention_ko" insmod_with_supported_nvdriver_args "$module" "$@"
+            "$activate" "$retention_ko" insmod_with_supported_nvdriver_args "$module" "$@"
         fi
         ;;
     *)

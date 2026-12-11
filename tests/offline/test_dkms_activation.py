@@ -29,6 +29,9 @@ class DkmsActivation(unittest.TestCase):
             insmod = bin_dir / "insmod"
             insmod.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\n')
             insmod.chmod(0o755)
+            rmmod = bin_dir / "rmmod"
+            rmmod.write_text('#!/bin/sh\nprintf "rmmod %s\\n" "$*"\n')
+            rmmod.chmod(0o755)
             modinfo = shutil.which("modinfo")
             if modinfo is None:
                 self.skipTest("requires installed modinfo")
@@ -69,6 +72,8 @@ class DkmsActivation(unittest.TestCase):
                             content = fixture.read_bytes()
                             file.write_bytes(gzip.compress(content) if compress else content)
                             files.append(file)
+                        if version == "original":
+                            previous_retention, previous_id = content, note
                         result = installer.run_dkms_hook(install_tree, kernel, f"/{directory}", "POST_INSTALL")
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(record.read_text().splitlines(), [
@@ -97,4 +102,28 @@ class DkmsActivation(unittest.TestCase):
                         expected_loads[-1] += " runtime_engines=1"
                         self.assertEqual(lines, [f"{pair_dir}/{load}" for load in expected_loads])
                         if version == "replacement":
+                            old_id = previous_id
+                            (retention / installer.BUILD_ID).write_bytes(old_id)
+                            (retention.parent / "refcnt").write_text("0\n")
+                            for mode in ("--staged", "--retention"):
+                                refused = subprocess.run(
+                                    [*sandbox_base, "/bin/sh", entry, mode],
+                                    capture_output=True, text=True, timeout=15,
+                                )
+                                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                                self.assertEqual(refused.stdout, "")
+                                self.assertEqual((retention / installer.BUILD_ID).read_bytes(), old_id)
+                            snapshot = work / "snapshot"
+                            snapshot.mkdir(exist_ok=True)
+                            (snapshot / "retention-build-id").write_bytes(old_id)
+                            (snapshot / "nvidia_rs_dma_retention.ko").write_bytes(previous_retention)
+                            transaction = subprocess.run(
+                                [*sandbox_base, "/bin/sh", entry, "--retention", "--rollback-snapshot", "/work/snapshot"],
+                                capture_output=True, text=True, timeout=15,
+                            )
+                            self.assertEqual(transaction.returncode, 0, transaction.stdout + transaction.stderr)
+                            calls = transaction.stdout.splitlines()
+                            self.assertEqual(calls[0], "rmmod nvidia_rs_dma_retention")
+                            self.assertEqual(Path(calls[1]).name, files[1].name)
+                            self.assertFalse(list(scratch.iterdir()))
                             shutil.rmtree(fake_sys / "module")
