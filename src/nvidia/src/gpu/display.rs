@@ -369,6 +369,43 @@ impl DisplayProfile {
         }
         display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
+
+    /// Returns true if `rm_class` is supported by this GPU's display profile
+    /// (`NV04_DISPLAY_COMMON`, `NVC372_DISPLAY_SW` on NvDisplay, or one of this profile's
+    /// display/channel classes).
+    pub const fn supports_rm_class(&self, rm_class: u32) -> bool {
+        if rm_class == 0 {
+            return false;
+        }
+        rm_class == 0x0073
+            || (self.is_nvdisplay && rm_class == 0xc372)
+            || rm_class == self.disp_class
+            || rm_class == self.sf_user_class
+            || rm_class == self.capabilities_class
+            || rm_class == self.core_channel_class
+            || rm_class == self.window_channel_class
+            || rm_class == self.window_imm_channel_class
+            || rm_class == self.cursor_channel_class
+            || rm_class == self.overlay_channel_class
+    }
+
+    const fn low_bits_mask(count: u8) -> u32 {
+        if count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        }
+    }
+
+    /// Bitmask of valid display head indices (`0..max_heads`).
+    pub const fn head_mask(&self) -> u32 {
+        Self::low_bits_mask(self.max_heads)
+    }
+
+    /// Bitmask of valid NvDisplay window indices (`0..max_windows`).
+    pub const fn window_mask(&self) -> u32 {
+        Self::low_bits_mask(self.max_windows)
+    }
 }
 
 /// Multi-architecture Media Engine (`NVDEC` / `NVENC` / `NVJPG` / `OFA`) class IDs in 580.178.04,
