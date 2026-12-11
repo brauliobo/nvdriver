@@ -13,6 +13,7 @@
 #include <linux/string.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
+#include <linux/iommu.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
@@ -1042,7 +1043,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     memcpy(p->claim->name, "nvidia_rs", sizeof(p->claim->name));
     p->pdev = pci_dev_get(pdev);
     p->claim->pdev = p->pdev;
-    p->claim->direct_dma = nv_rs_pci_dma_is_direct(pdev);
+    nv_rs_pci_capture_claim_dma(p->claim);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
     error = pci_request_region(pdev, 0, p->claim->name);
@@ -1341,17 +1342,7 @@ int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p, u64 expected_gen)
 }
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
 {
-    u16 command;
-    int error = -EIO;
-
-    if (!pci_read_config_word(pdev, PCI_COMMAND, &command) &&
-        command != U16_MAX && !(command & PCI_COMMAND_MASTER))
-        error = pci_save_state(pdev);
-    if (!error && (pdev->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER))
-        error = -EIO;
-    if (error)
-        pdev->state_saved = false;
-    return error;
+    return nv_rs_pci_save_disabled_state(pdev);
 }
 
 static int nv_rs_pci_quiesce_dma_context(struct nv_rs_pci *p, bool retained)

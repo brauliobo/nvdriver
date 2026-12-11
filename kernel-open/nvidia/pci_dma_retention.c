@@ -4,7 +4,9 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
@@ -53,6 +55,22 @@ unsigned int nvdriver_pci_dma_reserved_count(void)
 static DEFINE_MUTEX(claim_lock);
 static struct nv_rs_pci_claim *retained_claims;
 
+static char retained_dma_flr[sizeof("0000:00:00.0")];
+#ifndef NV_RS_PCI_HOST_FIXTURE
+module_param_string(retained_dma_flr, retained_dma_flr, sizeof(retained_dma_flr), 0600);
+MODULE_PARM_DESC(retained_dma_flr, "PCI address eligible for FLR on reopen when retained DMA cannot be drained");
+#endif
+
+static bool nv_rs_pci_flr_requested(struct pci_dev *pdev)
+{
+    bool enabled;
+
+    kernel_param_lock(THIS_MODULE);
+    enabled = retained_dma_flr[0] && !strcmp(retained_dma_flr, pci_name(pdev));
+    kernel_param_unlock(THIS_MODULE);
+    return enabled;
+}
+
 int nvdriver_pci_drain_dma(struct pci_dev *pdev)
 {
     u16 command, status;
@@ -60,8 +78,7 @@ int nvdriver_pci_drain_dma(struct pci_dev *pdev)
     if (!pci_is_pcie(pdev))
         return -ENODEV;
     pci_clear_master(pdev);
-    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
-        command == U16_MAX || (command & PCI_COMMAND_MASTER))
+    if (nv_rs_pci_read_disabled_command(pdev, &command))
         return -EIO;
     if (!pci_wait_for_pending_transaction(pdev))
         return -ETIMEDOUT;
@@ -128,7 +145,64 @@ void nvdriver_pci_release_claim(struct nv_rs_pci_claim *claim)
     mutex_unlock(&claim_lock);
 }
 
-int nvdriver_pci_recover_claim(struct pci_dev *pdev)
+static int nv_rs_pci_verify_flr(struct nv_rs_pci_claim *claim)
+{
+    struct pci_dev *pdev = claim->pdev;
+    u32 id, boot;
+    u16 command;
+    int error;
+
+    if (!pci_is_pcie(pdev) || !(pdev->devcap & PCI_EXP_DEVCAP_FLR) ||
+        (pdev->dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET))
+        return -EOPNOTSUPP;
+    if (nv_rs_pci_read_disabled_command(pdev, &command) || !(command & PCI_COMMAND_MEMORY))
+        return -EIO;
+#ifdef CONFIG_PCI_IOV
+    if (pdev->is_physfn && pci_num_vf(pdev))
+        return -EBUSY;
+#endif
+    error = nv_rs_pci_save_disabled_state(pdev);
+    if (error)
+        return error;
+    error = pcie_flr(pdev);
+    pci_restore_state(pdev);
+    if (error)
+        return error;
+
+    if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
+        id != ((u32)pdev->device << 16 | pdev->vendor) ||
+        nv_rs_pci_read_disabled_command(pdev, &command) || !(command & PCI_COMMAND_MEMORY))
+        return -EIO;
+    boot = readl(claim->bar0);
+    return boot && boot != U32_MAX ? 0 : -EIO;
+}
+
+enum nv_rs_pci_claim_event {
+    NV_RS_CLAIM_REOPEN,
+    NV_RS_CLAIM_UNBOUND,
+    NV_RS_CLAIM_DELETE,
+};
+
+static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim, enum nv_rs_pci_claim_event event)
+{
+    struct pci_dev *pdev = claim->pdev;
+    struct device *dev = &pdev->dev;
+    int error;
+
+    if (claim->dma_ops != get_dma_ops(dev) || claim->dma_domain != iommu_get_domain_for_dev(dev) ||
+        claim->dma_ranges != dev->dma_range_map)
+        return -EBUSY;
+    if (pci_dev_is_disconnected(pdev))
+        return 0;
+    if (event != NV_RS_CLAIM_REOPEN && !(event == NV_RS_CLAIM_UNBOUND && claim->direct_dma))
+        return -EBUSY;
+    error = nvdriver_pci_drain_dma(pdev);
+    if (error && event == NV_RS_CLAIM_REOPEN && nv_rs_pci_flr_requested(pdev))
+        error = nv_rs_pci_verify_flr(claim);
+    return error;
+}
+
+static int nv_rs_pci_recover_claim(struct pci_dev *pdev, enum nv_rs_pci_claim_event event)
 {
     struct nv_rs_pci_claim **link, *claim;
     int error = 0;
@@ -137,10 +211,7 @@ int nvdriver_pci_recover_claim(struct pci_dev *pdev)
     for (link = &retained_claims; (claim = *link); link = &claim->next) {
         if (claim->pdev != pdev)
             continue;
-        if (!claim->direct_dma || !nv_rs_pci_dma_is_direct(pdev))
-            error = -EBUSY;
-        else if (!pci_dev_is_disconnected(pdev))
-            error = nvdriver_pci_drain_dma(pdev);
+        error = nv_rs_pci_confirm_claim_idle(claim, event);
         if (!error) {
             *link = claim->next;
             nvdriver_pci_reap_claim_dma(claim);
@@ -154,11 +225,17 @@ int nvdriver_pci_recover_claim(struct pci_dev *pdev)
     return error;
 }
 
+int nvdriver_pci_recover_claim(struct pci_dev *pdev)
+{
+    return nv_rs_pci_recover_claim(pdev, NV_RS_CLAIM_REOPEN);
+}
+
 static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long event)
 {
-    if (event == BUS_NOTIFY_UNBOUND_DRIVER ||
-        (event == BUS_NOTIFY_DEL_DEVICE && pci_dev_is_disconnected(pdev)))
-        nvdriver_pci_recover_claim(pdev);
+    if (event == BUS_NOTIFY_UNBOUND_DRIVER)
+        nv_rs_pci_recover_claim(pdev, NV_RS_CLAIM_UNBOUND);
+    else if (event == BUS_NOTIFY_DEL_DEVICE)
+        nv_rs_pci_recover_claim(pdev, NV_RS_CLAIM_DELETE);
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)

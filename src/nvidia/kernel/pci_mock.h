@@ -17,9 +17,12 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_MEM_64 0x00100000UL
 #define IORESOURCE_UNSET 0x20000000UL
 #define IORESOURCE_BUSY 0x80000000UL
+#define PCI_VENDOR_ID 0x00
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_EXP_DEVCAP_FLR (1U << 28)
+#define PCI_DEV_FLAGS_NO_FLR_RESET 1
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x20
 #define U16_MAX UINT16_MAX
@@ -78,6 +81,7 @@ static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count
 struct device {u64 mask,stream;bool locked;const void *dma_ops,*dma_range_map;bool iommu,dma_pending;};
 static inline const void *get_dma_ops(struct device *d) { return d->dma_ops; }
 static inline bool device_iommu_mapped(struct device *d) { return d->iommu; }
+static inline const void *iommu_get_domain_for_dev(struct device *d) { return d->iommu ? d : NULL; }
 static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)
@@ -88,10 +92,13 @@ struct resource {struct resource *child; resource_size_t start,end; unsigned lon
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+struct pci_dev {struct pci_driver *driver;const char *name;unsigned int vendor,device,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
-unsigned int saves, pending_timeouts;
+unsigned int saves, pending_timeouts, flrs;
+u32 devcap, dev_flags;
+int flr_error;
+bool flr_config_bad;
 int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
@@ -128,10 +135,17 @@ static unsigned int fixture_pci_claim_refs;
 enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
 static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
 {
+    struct pci_dev *p = container_of(dev, struct pci_dev, dev);
+
     (void)len;
-    assert(!address || ((dev->dma_ops || dev->iommu) && !dev->dma_pending));
+    assert(p->region && p->mappings);
+    assert(!address || ((dev->dma_ops || dev->iommu) && (!dev->dma_pending || p->disconnected)));
     kfree(cpu);
 }
+static DEFINE_MUTEX(fixture_pci_param_lock);
+static inline void kernel_param_lock(void *module) { (void)module; mutex_lock(&fixture_pci_param_lock); }
+static inline void kernel_param_unlock(void *module) { (void)module; mutex_unlock(&fixture_pci_param_lock); }
+static inline const char *pci_name(struct pci_dev *p) { return p->name; }
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){
@@ -140,6 +154,10 @@ static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,un
  lookup_gets++;return pci_dev_get(lookup_device);
 }
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
+ if (offset == PCI_VENDOR_ID && p->flrs) {
+     *value = p->flr_config_bad ? UINT32_MAX : (p->device << 16 | p->vendor);
+     return 0;
+ }
  assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
@@ -245,6 +263,20 @@ static int pci_save_state(struct pci_dev *p)
     p->saves++;
     return 0;
 }
+static void pci_restore_state(struct pci_dev *p)
+{
+    assert(p->state_saved);
+    p->master = p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER;
+    p->state_saved = false;
+}
+static int pcie_flr(struct pci_dev *p)
+{
+    assert(p->dev.locked && !p->master && p->state_saved);
+    p->flrs++;
+    if (!p->flr_error)
+        p->dev.dma_pending = false;
+    return p->flr_error;
+}
 static bool pci_is_pcie(struct pci_dev *p)
 {
     return p->pcie;
@@ -253,7 +285,7 @@ static bool pci_is_pcie(struct pci_dev *p)
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
     assert(where == PCI_COMMAND);
-    *value = p->master ? PCI_COMMAND_MASTER : 0;
+    *value = (p->master ? PCI_COMMAND_MASTER : 0) | (p->enables ? PCI_COMMAND_MEMORY : 0);
     return p->command_read_error;
 }
 #endif

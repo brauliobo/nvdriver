@@ -2,6 +2,9 @@
 #ifndef NV_RS_PCI_DMA_RETENTION_H
 #define NV_RS_PCI_DMA_RETENTION_H
 
+struct bus_dma_region;
+struct dma_map_ops;
+struct iommu_domain;
 struct nv_rs_dma_context;
 struct pci_dev;
 
@@ -10,6 +13,9 @@ struct nv_rs_pci_claim {
     struct nv_rs_pci_claim *next;
     struct nv_rs_dma_context *dma;
     void __iomem *bar0, *bar1, *bar1_wc, *bar2;
+    const struct dma_map_ops *dma_ops;
+    const struct iommu_domain *dma_domain;
+    const struct bus_dma_region *dma_ranges;
     char name[sizeof("nvidia_rs")];
     bool direct_dma;
     bool devinit_dma_retained;
@@ -20,11 +26,36 @@ void nvdriver_pci_reap_claim_dma(struct nv_rs_pci_claim *claim);
 void nvdriver_pci_release_claim(struct nv_rs_pci_claim *claim);
 int nvdriver_pci_recover_claim(struct pci_dev *pdev);
 
-static inline bool nv_rs_pci_dma_is_direct(struct pci_dev *pdev)
+static inline int nv_rs_pci_read_disabled_command(struct pci_dev *pdev, u16 *command)
 {
-    struct device *dev = &pdev->dev;
+    if (pci_read_config_word(pdev, PCI_COMMAND, command) ||
+        *command == U16_MAX || (*command & PCI_COMMAND_MASTER))
+        return -EIO;
+    return 0;
+}
 
-    return !get_dma_ops(dev) && !device_iommu_mapped(dev) && !dev->dma_range_map;
+static inline int nv_rs_pci_save_disabled_state(struct pci_dev *pdev)
+{
+    u16 command;
+    int error = nv_rs_pci_read_disabled_command(pdev, &command);
+
+    if (!error)
+        error = pci_save_state(pdev);
+    if (!error && (pdev->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER))
+        error = -EIO;
+    if (error)
+        pdev->state_saved = false;
+    return error;
+}
+
+static inline void nv_rs_pci_capture_claim_dma(struct nv_rs_pci_claim *claim)
+{
+    struct device *dev = &claim->pdev->dev;
+
+    claim->dma_ops = get_dma_ops(dev);
+    claim->dma_domain = iommu_get_domain_for_dev(dev);
+    claim->dma_ranges = dev->dma_range_map;
+    claim->direct_dma = !claim->dma_ops && !device_iommu_mapped(dev) && !claim->dma_ranges;
 }
 
 #endif

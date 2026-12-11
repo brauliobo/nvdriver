@@ -86,19 +86,21 @@ static void reclaim_iommu_dma_during_unbind(void)
     clean(&p);
 }
 
-static void quarantine_iommu_dma_after_failed_unbind_drain(void)
+enum translated_claim_trigger { DISCONNECT, REOPEN_DRAIN, VERIFIED_FLR };
+
+static void recover_translated_claim(enum translated_claim_trigger trigger)
 {
-    static struct pci_dev p;
+    struct pci_dev p = initial();
+    struct nv_rs_pci *replacement;
     struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
     unsigned int master_clears;
 
-    p = initial();
     p.pcie = true;
     p.dev.iommu = true;
     CHECK(!nv_rs_pci_open(&p, &owner.pci));
     abandon_gsp_dma(&p, owner.pci);
     p.dev.dma_pending = true;
-    p.pending_timeouts = 2;
+    p.pending_timeout = true;
     p.dev.locked = true;
     master_clears = p.master_clears;
     nv_rs_gpu_owner_remove(&owner);
@@ -106,18 +108,63 @@ static void quarantine_iommu_dma_after_failed_unbind_drain(void)
     CHECK(owner.base_released && allocations == 3 && fixture_pci_claim_refs == 1);
 
     p.driver = NULL;
-    p.dev.iommu = false;
     nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
-    CHECK(nvdriver_pci_recover_claim(&p) == -EBUSY);
-    CHECK(p.master_clears == master_clears + 2 && retained_claims && retained_claims->dma);
-    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
-
-    p.disconnected = true;
-    p.dev.dma_pending = false;
     nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
-    CHECK(nvdriver_pci_dma_reserved_count() == 1);
     CHECK(p.master_clears == master_clears + 2 && retained_claims && retained_claims->dma);
+
+    p.driver = &own;
+    p.dev.iommu = false;
+    CHECK(nv_rs_pci_open(&p, &replacement) == -EBUSY && !replacement);
+    p.dev.iommu = true;
+    CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
     CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+    CHECK(nvdriver_pci_dma_reserved_count() == 1);
+
+    switch (trigger) {
+    case DISCONNECT:
+        p.driver = NULL;
+        p.disconnected = true;
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        break;
+    case REOPEN_DRAIN:
+        p.pending_timeout = false;
+        CHECK(!nv_rs_pci_open(&p, &replacement));
+        nv_rs_pci_put(replacement);
+        break;
+    case VERIFIED_FLR:
+        p.devcap = PCI_EXP_DEVCAP_FLR;
+        mmio[0] = 0x17000000;
+        p.name = "0000:01:00.0";
+        strcpy(retained_dma_flr, "0000:02:00.0");
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(!p.flrs && retained_claims && fixture_pci_claim_refs == 1);
+        strcpy(retained_dma_flr, p.name);
+        p.save_corrupts_command = true;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+        CHECK(!p.flrs && !p.state_saved && retained_claims && fixture_pci_claim_refs == 1);
+        p.save_corrupts_command = false;
+        p.flr_error = -ETIMEDOUT;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(p.flrs == 1 && retained_claims && fixture_pci_claim_refs == 1);
+        p.flr_error = 0;
+        p.flr_config_bad = true;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+        CHECK(p.flrs == 2 && retained_claims && fixture_pci_claim_refs == 1);
+        p.flr_config_bad = false;
+        mmio[0] = U32_MAX;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+        CHECK(p.flrs == 3 && retained_claims && fixture_pci_claim_refs == 1);
+        mmio[0] = 0x17000000;
+        CHECK(!nv_rs_pci_open(&p, &replacement));
+        CHECK(p.flrs == 4 && !p.master);
+        nv_rs_pci_put(replacement);
+        retained_dma_flr[0] = 0;
+        mmio[0] = 0;
+        break;
+    }
+    CHECK(!retained_pci && !retained_claims && !fixture_pci_claim_refs);
+    CHECK(!nvdriver_pci_dma_reserved_count());
+    clean(&p);
 }
 
 static void retain_gsp_dma_through_failed_removal(bool disconnect, bool exiting)
@@ -529,6 +576,8 @@ int main(void){
  retain_gsp_dma_through_failed_removal(false, true);
  retain_gsp_dma_through_failed_removal(false, false);
  retain_gsp_dma_through_failed_removal(true, false);
- quarantine_iommu_dma_after_failed_unbind_drain();
+ recover_translated_claim(DISCONNECT);
+ recover_translated_claim(REOPEN_DRAIN);
+ recover_translated_claim(VERIFIED_FLR);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }
