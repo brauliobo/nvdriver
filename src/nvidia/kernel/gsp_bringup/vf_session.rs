@@ -1144,7 +1144,9 @@ fn forward_guest_escape(
         settle_vf_publication(gpu, gfid, escape).and_then(|()| admit_vf_escape(gpu, escape, top))
     };
     if creates_root
-        && let Err(st) = gates(gpu, top).and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
+        && let Err(st) = check_root_shape(top)
+            .and_then(|()| gates(gpu, top))
+            .and_then(|()| ensure_vf_client(gpu, gfid, rd32(top, 0)).map(|_| ()))
     {
         return st;
     }
@@ -1170,6 +1172,11 @@ fn forward_guest_escape(
 
 fn allocates_root(top: &[u8]) -> bool {
     matches!(rd32(top, 12), 0 | 0x41)
+}
+
+/// A root allocation names its new client as the client and the new object alike.
+fn check_root_shape(top: &[u8]) -> Result<(), NvStatus> {
+    if rd32(top, 8) == rd32(top, 0) { Ok(()) } else { Err(status::INVALID_OBJECT_HANDLE) }
 }
 
 /// A VF's unpublished channel control holds every later escape of that VF until it is published.
@@ -1203,9 +1210,13 @@ fn dispatch_vf_escape(
 ) -> NvStatus {
     let client = rd32(top, 0);
     match escape {
-        0x2b => match gpu.vf.client(gfid, client) {
+        0x2b if allocates_root(top) => match gpu.vf.client(gfid, client) {
             Some(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
             None => status::INVALID_CLIENT,
+        },
+        0x2b => match gpu.vf.active_client(gfid, client) {
+            Ok(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
+            Err(st) => st,
         },
         0x29 if rd32(top, 8) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
         0x29 => gpu.vf.client(gfid, client).map_or(status::INVALID_CLIENT, |i| {
@@ -3825,6 +3836,12 @@ mod tests {
                 assert_eq!(gpu.vf.firmware_client(G1, ROOT), Err(status::INVALID_CLIENT));
                 assert!(gpu.vf.clients.iter().all(|c| c.handle == 0));
                 gpu.vf.slots[G1].control_publication = None;
+                wr32(&mut root, 8, ROOT + 1);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_OBJECT_HANDLE))
+                );
+                assert!(ga10x::get(GPU).unwrap().vf.clients.iter().all(|c| c.handle == 0));
             });
         });
     }
