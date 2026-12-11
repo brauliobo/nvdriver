@@ -707,13 +707,13 @@ recover_pending_activation() {
 }
 
 if [ -e "$activation_pending" ]; then
-  acquire_sudo_dma_retention_lock
+  acquire_sudo_dma_retention_lock --recovery
   recover_pending_activation
   release_sudo_dma_retention_lock
 fi
 check_saved_module_policy
 build_modules
-acquire_sudo_dma_retention_lock
+acquire_sudo_dma_retention_lock --recovery
 recover_pending_activation
 check_saved_module_policy
 require_kernel_module_build_ids

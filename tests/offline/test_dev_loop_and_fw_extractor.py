@@ -414,6 +414,12 @@ class TestDevLoopScripts(unittest.TestCase):
                                                   "insmod driver.ko uvm_sysfs_compat=0",
                                                   "rmmod nvidia_rs_dma_retention"])
 
+    def test_staged_loader_refuses_while_an_install_activation_is_pending(self):
+        proc, _ = self.exercise_reload(fresh=True, quick_load=True, install_pending=True)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("interrupted ./install.sh activation is pending", proc.stderr)
+        self.assertNotIn("insmod ", proc.stdout)
+
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         for retention_build in (None, "matching"):
             with self.subTest(retention_build=retention_build):

@@ -352,12 +352,6 @@ prepare_dma_retention() (
 
 nvdriver_activation_pending=/run/nvdriver-activation.pending
 
-refuse_pending_installation() {
-    [ -e "$nvdriver_activation_pending" ] || return 0
-    echo "ABORT: an interrupted ./install.sh activation is pending; rerun ./install.sh to recover it first." >&2
-    return 1
-}
-
 acquire_dma_retention_lock() {
     lock=/run/nvdriver-dma-retention.lock
     (umask 077; : >> "$lock") && chmod 0600 "$lock" || return 1
@@ -372,6 +366,11 @@ acquire_dma_retention_lock() {
         attempts=$((attempts - 1))
         sleep 1
     done
+    if [ "${1:-}" != --recovery ] && [ -e "$nvdriver_activation_pending" ]; then
+        echo "ABORT: an interrupted ./install.sh activation is pending; rerun ./install.sh to recover it first." >&2
+        exec 8<&-
+        return 1
+    fi
 }
 
 acquire_sudo_dma_retention_lock() {
@@ -385,10 +384,10 @@ acquire_sudo_dma_retention_lock() {
     (
         sudo -n sh -c '
             . "$1"
-            acquire_dma_retention_lock || exit 1
+            acquire_dma_retention_lock "$2" || exit 1
             printf "locked\n"
             cat >/dev/null
-        ' sh "$PWD/tools/dma_retention_module.sh"
+        ' sh "$PWD/tools/dma_retention_module.sh" "${1:-}"
     ) < "$lock_channels/hold" > "$lock_channels/ready" 8>&- &
     lock_holder_pid=$!
     exec 9< "$lock_channels/ready"
