@@ -2752,6 +2752,8 @@ pub struct GpuFacts {
     /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
     /// the `GpuFacts::new` architecture seed.
     pub live_mclk_observed: bool,
+    /// True while the idle P-state governor is holding a P8 low-power state (`<= 555 MHz`).
+    pub live_pstate_low_power: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     /// Board power policy envelope `(min, default, max)` parsed from VBIOS `PWR_POLICY`
@@ -2833,6 +2835,9 @@ pub struct GpuProps {
     pub perf_boost_count: u32,
     /// `_nv029075rm+0x16c[0..3]`: resource lock counts (`0x20808163`/`0x20808164`).
     pub resource_locks: [u32; 3],
+    /// Remove artificial 8-session concurrent NVENC limit (`0x20808163`, kind 0) on Pre-GSP GPUs
+    /// when `unlock_nvenc_sessions=1` (matching GSP-RM `gsp_route::try_unlock_nvenc_acquire`).
+    pub unlock_nvenc_sessions: bool,
     /// `rc+0x128`/`+0x129`: clean error history flags (`0x20802211`/`0x20802212`).
     pub rc_clean_err_hist: [u8; 2],
     /// `perf+0x337`: stateful perf flag (`0x2080a030` `_nv058385rm` / `0x2080a031` `_nv058522rm`).
@@ -2880,6 +2885,7 @@ impl GpuProps {
             cuda_limit_refs: 0,
             perf_boost_count: 0,
             resource_locks: [0; 3],
+            unlock_nvenc_sessions: true,
             rc_clean_err_hist: [0; 2],
             perf_flag_337: false,
             last_mmu_fault_valid: false,
@@ -3031,6 +3037,7 @@ impl GpuFacts {
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
+            live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             vbios_pwr_limits: None,
@@ -5042,6 +5049,8 @@ pub struct Entry {
     pub cache_instance: Option<u8>,
     /// RC watchdog requests of a subdevice (Subdevice +0x689..+0x68b).
     pub watchdog: Requests,
+    /// Per-subdevice held counts for `0x20808163`/`0x20808164` resource locks (reclaimed on destruct).
+    pub resource_locks: [u32; 3],
     /// VA mode of a device (`NV_DEVICE_ALLOCATION_VAMODE_*`).
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
@@ -6498,6 +6507,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             instance: class,
             cache_instance: None,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -7773,6 +7783,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             instance,
             cache_instance: self.gpus.instance_of(gpu_id).map(|instance| instance as u8),
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: get(params, 48),
             va_plain,
             default_va_geometry,
@@ -7814,6 +7825,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             instance,
             cache_instance: device.cache_instance,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -9074,6 +9086,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// Controls of the channel classes and the two device and subdevice commands that
     /// read channel state.
+    #[inline(never)]
     fn channel_control(
         &mut self,
         object: &ObjectRef,
@@ -9398,6 +9411,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
             cache_instance: None,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -9605,6 +9619,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             instance: semsurf_id,
             cache_instance: None,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -10610,6 +10625,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
                 if gpu.props.compute_reservation == object.client {
                     gpu.props.compute_reservation = 0;
+                }
+                // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
+                // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
+                for kind in 0..entry.resource_locks.len() {
+                    gpu.props.resource_locks[kind] =
+                        gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
                 }
                 // subdeviceDestruct: its watchdog requests are released.
                 let mut requests = entry.watchdog;
@@ -11628,14 +11649,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, 0);
                 status::OK
             }
-            // 0x20802068 `_nv058388rm` [A][O]: NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE (4 bytes; 1 = P0).
-            CMD_PERF_GET_CURRENT_PSTATE => {
-                if params.len() < 4 {
-                    return NvStatus(0x3a);
-                }
-                put(params, 0, 0x1);
-                status::OK
-            }
+            // 0x20802068 `_nv058388rm` [A][O]: NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE
+            // (4 bytes; 0x1 = P0, 0x100 = P8 when the idle P8 governor is in LowPower or live
+            // GPC clock is strictly below the 555 MHz GV100 P0 boot floor).
+            CMD_PERF_GET_CURRENT_PSTATE => perf_get_current_pstate(gpu, params),
             // 0x20802069 `_nv058425rm` [A]: GPU (1) or FB (2) utilization %.
             CMD_PERF_GET_UTILIZATION => {
                 if params.len() < 8 {
@@ -12418,38 +12435,40 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, u32::from(gpu.props.rc_clean_err_hist[1] != 0));
                 status::OK
             }
-            // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8, 1=>2, 2=>1`, else 0x69).
-            CMD_GPU_ACQUIRE_RESOURCE_LOCK => {
-                if params.len() < 4 {
-                    return NvStatus(0x3a);
-                }
-                let kind = get(params, 0) as usize;
-                if kind > 2 {
-                    return status::INVALID_ARGUMENT;
-                }
-                let limit = match kind {
-                    0 => 8,
-                    1 => 2,
-                    _ => 1,
-                };
-                if gpu.props.resource_locks[kind] >= limit {
-                    return NvStatus(0x69);
-                }
-                gpu.props.resource_locks[kind] += 1;
-                status::OK
-            }
-            // `_nv057887rm` (`0x20808164`, 4 bytes): resource lock release (`kind <= 2`, else 0x1f).
-            CMD_GPU_RELEASE_RESOURCE_LOCK => {
-                if params.len() < 4 {
-                    return NvStatus(0x3a);
-                }
-                let kind = get(params, 0) as usize;
-                if kind > 2 {
-                    return status::INVALID_ARGUMENT;
-                }
-                gpu.props.resource_locks[kind] = gpu.props.resource_locks[kind].saturating_sub(1);
-                status::OK
-            }
+            // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8` or unlimited
+            // when `unlock_nvenc_sessions` is enabled, `1=>2`, `2=>1`, else 0x69).
+            _ => self.subdevice_control_tail(object, &entry, method.id, params),
+        }
+    }
+}
+
+impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    #[inline(never)]
+    fn subdevice_control_tail(
+        &mut self,
+        object: &ObjectRef,
+        entry: &Entry,
+        method_id: u32,
+        params: &mut [u8],
+    ) -> NvStatus {
+        let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
+            return super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED);
+        };
+        match method_id {
+            // `_nv057886rm` (`0x20808163`, 4 bytes) / `_nv057887rm` (`0x20808164`, 4 bytes):
+            // resource lock acquire/release (`kind <= 2`, else 0x1f).
+            CMD_GPU_ACQUIRE_RESOURCE_LOCK => resource_lock_control(
+                gpu,
+                self.classes.find_mut(object.client, object.handle),
+                params,
+                true,
+            ),
+            CMD_GPU_RELEASE_RESOURCE_LOCK => resource_lock_control(
+                gpu,
+                self.classes.find_mut(object.client, object.handle),
+                params,
+                false,
+            ),
             // `_nv057857rm` (`0x20808165`, 1 byte): `params[0] = *(u8*)(gpu + 0x6d65)` (0 on GV100).
             CMD_GPU_GET_BYTE_6D65 => {
                 if params.is_empty() {
@@ -12679,7 +12698,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_RC_DISABLE_WATCHDOG
             | CMD_RC_RELEASE_WATCHDOG_REQUESTS
             | CMD_RC_SOFT_DISABLE_WATCHDOG => {
-                let operation = match method.id {
+                let operation = match method_id {
                     CMD_RC_ENABLE_WATCHDOG => kernel_rc::OP_ENABLE,
                     CMD_RC_DISABLE_WATCHDOG => kernel_rc::OP_DISABLE,
                     CMD_RC_SOFT_DISABLE_WATCHDOG => kernel_rc::OP_SOFT_DISABLE,
@@ -12731,9 +12750,61 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            _ => super::dispatch_extended(method.id, params).unwrap_or(status::NOT_SUPPORTED),
+            _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
+}
+
+#[inline(never)]
+fn perf_get_current_pstate(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return NvStatus(0x3a);
+    }
+    let pstate =
+        if gpu.live_pstate_low_power || (gpu.live_gpc_khz > 0 && gpu.live_gpc_khz < 555_000) {
+            0x100 // NV2080_CTRL_PERF_PSTATES_P8
+        } else {
+            0x1 // NV2080_CTRL_PERF_PSTATES_P0
+        };
+    put(params, 0, pstate);
+    status::OK
+}
+
+#[inline(never)]
+fn resource_lock_control(
+    gpu: &mut GpuFacts,
+    holder: Option<&mut Entry>,
+    params: &mut [u8],
+    acquire: bool,
+) -> NvStatus {
+    if params.len() < 4 {
+        return NvStatus(0x3a);
+    }
+    let kind = get(params, 0) as usize;
+    if kind > 2 {
+        return status::INVALID_ARGUMENT;
+    }
+    if acquire {
+        let limit = match kind {
+            0 if gpu.props.unlock_nvenc_sessions => u32::MAX,
+            0 => 8,
+            1 => 2,
+            _ => 1,
+        };
+        if gpu.props.resource_locks[kind] >= limit {
+            return NvStatus(0x69);
+        }
+        gpu.props.resource_locks[kind] = gpu.props.resource_locks[kind].saturating_add(1);
+        if let Some(holder) = holder {
+            holder.resource_locks[kind] = holder.resource_locks[kind].saturating_add(1);
+        }
+    } else if let Some(holder) = holder {
+        if holder.resource_locks[kind] > 0 {
+            holder.resource_locks[kind] -= 1;
+            gpu.props.resource_locks[kind] = gpu.props.resource_locks[kind].saturating_sub(1);
+        }
+    }
+    status::OK
 }
 
 #[cfg(test)]
@@ -12792,6 +12863,7 @@ mod lowest_indexed_slot_tests {
             instance: 0,
             cache_instance: None,
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,

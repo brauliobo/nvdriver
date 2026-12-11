@@ -1243,6 +1243,7 @@ pub(crate) fn run_runtime_hold(
                 computed.usable,
                 nvlink_ready,
                 golden,
+                plan,
             )
         };
         let startup = startup.and_then(|()| unsafe {
