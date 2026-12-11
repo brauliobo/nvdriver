@@ -953,7 +953,7 @@ fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
     match escape {
         0x2a => vf_client_fields::control_fields(rd32(top, 8)),
         0x2b => vf_client_fields::alloc_fields(rd32(top, 12)),
-        _ => ClientFields(&[]),
+        _ => ClientFields::EMPTY,
     }
 }
 
