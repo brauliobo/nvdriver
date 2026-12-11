@@ -388,17 +388,26 @@ int nv_rs_vgpu_cb_dma_write(void *ctx, u64 gpa, const unsigned char *src, size_t
     memcpy(dst, src, len);
     return 0;
 }
+/* As production (nvidia_rs_vfio_pci.c): the response is a 4-byte aligned GPA range within one page, written with
+ * its leading responseId last (release), and a cancelled response (src NULL) leaves the guest unwritten. */
 int nv_rs_vgpu_cb_prepare_setup_response(void *ctx, u64 gpa, size_t len, void **page)
 {
+    if (gpa % sizeof(u32) || len < sizeof(u32) || len > 4096 - (gpa & 4095))
+        return -EINVAL;
     *page = nv_rs_test_guest_at(ctx, gpa, len);
     return *page ? 0 : -EFAULT;
 }
-/* As production: a cancelled response (src NULL) releases the page without writing the guest. */
 void nv_rs_vgpu_cb_finish_setup_response(void *ctx, u64 gpa, void *page, const void *src, size_t len)
 {
+    u32 response_id;
+
     (void)ctx, (void)gpa;
-    if (src)
-        memcpy(page, src, len);
+    if (!src)
+        return;
+    memcpy(&response_id, src, sizeof(response_id));
+    memcpy((unsigned char *)page + sizeof(response_id), (const unsigned char *)src + sizeof(response_id),
+           len - sizeof(response_id));
+    __atomic_store_n((u32 *)page, response_id, __ATOMIC_RELEASE);
 }
 int nv_rs_vgpu_cb_fbmem_read(void *ctx, u64 off, unsigned char *dst, size_t len) { (void)ctx, (void)off, (void)dst, (void)len; return -ENODEV; }
 int nv_rs_vgpu_cb_fbmem_write(void *ctx, u64 off, const unsigned char *src, size_t len) { (void)ctx, (void)off, (void)src, (void)len; return -ENODEV; }

@@ -35,6 +35,7 @@
 #include <linux/workqueue.h>
 
 #include "nv_rs_vgpu_bridge.h"
+#include "nv_rs_vfio_irqs.h"
 #include "nv_rs_vfio_retirement.h"
 
 #define NV_RS_VFIO_DEFAULT_BOOT42 0x196000a1U /* AD106 A1 */
@@ -877,6 +878,8 @@ static int nv_rs_vfio_handle_set_irqs(struct nv_rs_vfio_vdev *nv_vdev,
 		ret = 0;
 	} else {
 		ret = vfio_pci_core_ioctl(&nv_vdev->core_vdev.vdev, VFIO_DEVICE_SET_IRQS, arg);
+		if (nv_rs_vfio_core_irqs_unchanged(ret))
+			goto err_put_new;
 		if (ret)
 			goto err_core;
 	}
@@ -901,8 +904,8 @@ err_put_new:
 err_core:
 	nv_rs_vfio_put_irq_contexts(updates, count);
 	if (update_range) {
-		/* The core may have dropped the old hardware triggers before it failed, so the
-		 * mediated ones for this range no longer match it: drop them too. */
+		/* The core may have dropped some of the old hardware triggers before it failed,
+		 * so the mediated ones for this range no longer match it: drop them too. */
 		spin_lock_irqsave(&nv_vdev->irq_lock, flags);
 		for (i = 0; i < count; i++)
 			swap(updates[i], nv_vdev->irq_triggers[hdr.start + i]);
