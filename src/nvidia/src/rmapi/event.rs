@@ -261,7 +261,7 @@ impl<A: RmAlloc> Table<A> {
         file: u64,
         admin: bool,
         top: &mut [u8],
-    ) -> Result<Option<OsEvent>, NvStatus> {
+    ) -> Result<(), NvStatus> {
         if top.len() != ESCAPE_BYTES {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -271,26 +271,21 @@ impl<A: RmAlloc> Table<A> {
                 record.client == client && record.fd == fd && (admin || record.file == file)
             })
         });
-        let removed = idx.and_then(|i| self.os.clear_slot(i));
-        let result = if removed.is_some() {
+        let result = if idx.and_then(|i| self.os.clear_slot(i)).is_some() {
             self.generation = self.generation.wrapping_add(1);
             status::OK
         } else {
             status::INVALID_EVENT
         };
         put(top, 12, result.0);
-        Ok(removed)
+        Ok(())
     }
 
-    pub(super) fn purge_os_events(
-        &mut self,
-        mut matches: impl FnMut(OsEvent) -> bool,
-        mut on_remove: impl FnMut(OsEvent),
-    ) {
+    pub(super) fn purge_os_events(&mut self, mut matches: impl FnMut(OsEvent) -> bool) {
         let mut purged = false;
         for idx in 0..self.os.len() {
             if self.os[idx].is_some_and(&mut matches) {
-                on_remove(self.os.clear_slot(idx).unwrap());
+                let _ = self.os.clear_slot(idx);
                 purged = true;
             }
         }

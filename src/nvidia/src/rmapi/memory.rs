@@ -2396,12 +2396,6 @@ pub trait OsMemory {
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
     fn post_os_event_file(&mut self, _file: u64) {}
-
-    fn reserve_semsurf_event(&mut self, _file: u64) -> Result<u64, NvStatus> {
-        Ok(0)
-    }
-    fn release_semsurf_event(&mut self, _reservation: u64) {}
-    fn post_semsurf_error(&mut self, _reservation: u64, _notify_handle: u32, _status: NvStatus) {}
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

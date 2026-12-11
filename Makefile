@@ -70,7 +70,6 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
-	cd $(ROOT) && python3 tests/offline/test_semsurf_event_credits.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench

@@ -299,9 +299,6 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     return 0;
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_semsurf_event_reserve, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_semsurf_event_release, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_semsurf_event_post, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)

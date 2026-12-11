@@ -4517,7 +4517,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 return match self
                     .classes
-                    .free_os_event(caller.owner, caller.admin, top, os)
+                    .events
+                    .free_os_event(caller.owner, caller.admin, top)
                 {
                     Ok(()) => 0,
                     Err(_) => EINVAL,
@@ -4645,7 +4646,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // A freed client's OS events are purged (`_nv054153rm`).
                 if freed.client && freed.status == status::OK {
                     self.gpu_nice.remove_client(client_h);
-                    self.classes.purge_client_os_events(os, client_h);
+                    self.classes
+                        .events
+                        .purge_os_events(|record| record.client == client_h);
                 }
                 freed.status
             }
@@ -5377,11 +5380,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
-                    event_reservation: 0,
                     atomic_pinned,
                     order: 0,
                 };
-                let waiter_idx = match self.classes.add_semsurf_waiter(waiter, os) {
+                let waiter_idx = match self.classes.add_semsurf_waiter(waiter) {
                     Ok(idx) => idx,
                     Err(st) => {
                         if atomic_pinned {
@@ -6425,7 +6427,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         owner: u64,
     ) -> usize {
-        self.classes.purge_os_events(os, |record| {
+        self.classes.events.purge_os_events(|record| {
             record.file == owner
                 || record.client == 0
                 || self.server.client_owner(record.client) == Some(owner)
@@ -6465,13 +6467,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
     /// OS event records so memory objects and DMA mappings stay pinned across close.
-    pub fn retain_client_owner(
-        &mut self,
-        os: &mut dyn OsMemory,
-        client: u32,
-        retained_owner: u64,
-    ) -> bool {
-        self.classes.purge_client_os_events(os, client);
+    pub fn retain_client_owner(&mut self, client: u32, retained_owner: u64) -> bool {
+        self.classes
+            .events
+            .purge_os_events(|record| record.client == client);
         self.server.set_client_owner(client, retained_owner)
     }
 
@@ -6483,7 +6482,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
     ) -> bool {
         self.gpu_nice.remove_client(client);
-        self.classes.purge_client_os_events(os, client);
+        self.classes
+            .events
+            .purge_os_events(|record| record.client == client);
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,

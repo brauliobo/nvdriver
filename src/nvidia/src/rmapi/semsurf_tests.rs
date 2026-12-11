@@ -112,11 +112,6 @@ macro_rules! forward_memory {
             self.inner.post_os_event_file(file);
         }
     };
-    (@method post_semsurf_error) => {
-        fn post_semsurf_error(&mut self, r: u64, h: u32, st: NvStatus) {
-            self.inner.post_semsurf_error(r, h, st);
-        }
-    };
     (@method register_user_pages) => {
         fn register_user_pages(&mut self, g: u32, l: OsToken, s: u64, w: bool) -> Result<OsToken, NvStatus> {
             self.inner.register_user_pages(g, l, s, w)
@@ -257,7 +252,6 @@ impl OsMemory for ThresholdWriteFault<'_> {
         kernel_read_u32_status,
         pin_atomic_backing,
         post_os_event_file,
-        post_semsurf_error,
         unpin_atomic_backing
     );
 
@@ -3202,7 +3196,6 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         0
     );
     assert_eq!(os.atomic_pins, vec![tok_64]);
-    assert_eq!(os.semsurf_event_reservations.len(), 1);
     os.write_u64(tok_64, 0, 20);
     os.non_atomic_tokens.push(tok_64);
     let mut fault = ThresholdWriteFault {
@@ -3216,12 +3209,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         .service_user_semsurf_waiters(None, None, None, &mut fault);
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
-    assert!(os.posted_event_files.is_empty());
-    assert_eq!(
-        os.posted_semsurf_errors.pop().unwrap().3,
-        status::INVALID_STATE
-    );
-    assert!(os.semsurf_event_reservations.is_empty());
+    assert_eq!(os.posted_event_files, [who.owner]);
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
     // Also verify poll_semsurf_waiters defense-in-depth retirement.
@@ -3259,11 +3247,7 @@ fn sem_surf_round3_atomic_backing_split_epochs_reader_isolation_batch_and_max_al
         1
     );
     assert_eq!(fired[0].status, status::INVALID_STATE);
-    assert_eq!(
-        os.posted_semsurf_errors.pop().unwrap().3,
-        status::INVALID_STATE
-    );
-    assert!(os.semsurf_event_reservations.is_empty());
+    assert_eq!(os.posted_event_files, [who.owner, who.owner]);
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.read_u64(tok_64, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
@@ -3761,11 +3745,11 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
         node.classes.read_semsurf_value(&rec_raise, 0, &mut os),
         Err(status::INVALID_STATE)
     );
-    // Waiter for 15 MUST NOT be woken by servicing or polling.
+    // The poisoned slot retires the waiter for 15 once, through the file's dataless event.
     os.posted_event_files.clear();
     node.classes
         .service_user_semsurf_waiters(Some(rec_raise.id), Some(0), None, &mut os);
-    assert!(os.posted_event_files.is_empty());
+    assert_eq!(os.posted_event_files.len(), 1);
     let mut fired = [FiredSemWaiter::default(); 4];
     assert_eq!(
         node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
@@ -5203,26 +5187,6 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     reg[8..16].copy_from_slice(&10u64.to_le_bytes());
     reg[16..24].copy_from_slice(&20u64.to_le_bytes());
     reg[24..32].copy_from_slice(&event_fd.to_le_bytes());
-    os.refuse_semsurf_reservation = true;
-    assert_eq!(
-        ctrl_with_flags(
-            &mut node,
-            &mut os,
-            &mut eng,
-            who,
-            cl,
-            0xdaa0,
-            0x00da_0003,
-            0,
-            &mut reg
-        ),
-        status::NO_MEMORY.0
-    );
-    assert!(!node.classes.has_semsurf_waiters());
-    assert!(os.semsurf_event_reservations.is_empty());
-    assert_eq!(os.atomic_unpins, [tok_64]);
-    os.refuse_semsurf_reservation = false;
-
     assert_eq!(
         ctrl_with_flags(
             &mut node,
@@ -5238,7 +5202,6 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         0
     );
     assert!(node.classes.has_semsurf_waiters());
-    assert_eq!(os.semsurf_event_reservations, [(1, who.owner)].into());
     os.atomic_unpins.clear();
     os.signaled_events.clear();
     os.posted_event_files.clear();
@@ -5272,8 +5235,6 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     assert_eq!(fired[0].status, status::OK);
     assert_eq!(os.signaled_events, [event_fd]);
     assert_eq!(os.posted_event_files, [who.owner]);
-    assert!(os.posted_semsurf_errors.is_empty());
-    assert!(os.semsurf_event_reservations.is_empty());
     assert_eq!(os.read_u64(tok_64, 0), 20);
     assert_eq!(os.atomic_unpins, vec![tok_64]);
     assert!(!node.classes.has_semsurf_waiters());
@@ -5358,25 +5319,21 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
             .pin_semsurf_atomic_backing(&rec_split, index, &mut os)
             .unwrap();
         node.classes
-            .add_semsurf_waiter(
-                SemSurfWaiter {
-                    semsurf_id: rec_split.id,
-                    gpu: node.classes.find(cl, callback_handle).unwrap().gpu_id,
-                    client: cl,
-                    handle: callback_handle,
-                    index,
-                    wait_val,
-                    new_val,
-                    notify_handle: 0,
-                    callback_fn,
-                    callback_arg,
-                    os_record: 0,
-                    event_reservation: 0,
-                    atomic_pinned: true,
-                    order: 0,
-                },
-                &mut os,
-            )
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: rec_split.id,
+                gpu: node.classes.find(cl, callback_handle).unwrap().gpu_id,
+                client: cl,
+                handle: callback_handle,
+                index,
+                wait_val,
+                new_val,
+                notify_handle: 0,
+                callback_fn,
+                callback_arg,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+            })
             .unwrap();
     }
 
@@ -5390,23 +5347,14 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         );
     }
 
-    let event_handle = event_fd as u32;
     // First retire slot 1's poisoned waiter via `service_user_semsurf_waiters(index=1)`.
     os.atomic_unpins.clear();
     os.signaled_events.clear();
     os.posted_event_files.clear();
     node.classes
         .service_user_semsurf_waiters(Some(rec_split.id), Some(1), None, &mut os);
-    assert!(os.signaled_events.is_empty());
-    assert!(os.posted_event_files.is_empty());
-    assert_eq!(
-        os.posted_semsurf_errors,
-        [(3, who.owner, event_handle, status::INVALID_STATE)]
-    );
-    assert_eq!(
-        os.semsurf_event_reservations,
-        [(2, who.owner), (4, who.owner)].into()
-    );
+    assert_eq!(os.signaled_events, [event_fd]);
+    assert_eq!(os.posted_event_files, [who.owner]);
     assert_eq!(os.atomic_unpins, vec![tok_sem, tok_max]);
     assert_eq!(
         os.read_u64(tok_sem, SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF),
@@ -5419,7 +5367,8 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     os.write_u64(tok_sem, slot8_off, 20);
     os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 20);
     os.atomic_unpins.clear();
-    os.posted_semsurf_errors.clear();
+    os.signaled_events.clear();
+    os.posted_event_files.clear();
     let mut reservations = 0;
     assert_eq!(
         node.classes
@@ -5450,16 +5399,8 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         assert_eq!(completion.callback_fn, callback_fn);
         assert_eq!(completion.callback_arg, callback_arg);
     }
-    assert_eq!(
-        os.posted_semsurf_errors,
-        [
-            (2, who.owner, event_handle, status::INVALID_STATE),
-            (4, who.owner, event_handle, status::INSUFFICIENT_RESOURCES),
-        ]
-    );
-    assert!(os.semsurf_event_reservations.is_empty());
-    assert!(os.signaled_events.is_empty());
-    assert!(os.posted_event_files.is_empty());
+    assert_eq!(os.signaled_events, [event_fd, event_fd]);
+    assert_eq!(os.posted_event_files, [who.owner, who.owner]);
     assert!(!node.classes.has_semsurf_waiters());
     assert_eq!(os.atomic_unpins.len(), 8);
     assert_eq!(os.read_u64(tok_sem, SEMSURF_MONITORED_FENCE_OFF), u64::MAX);
@@ -5495,19 +5436,13 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     os.write_u64(tok_sem, slot8_off, 20);
     os.write_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF, 20);
     os.atomic_unpins.clear();
-    os.posted_semsurf_errors.clear();
     os.signaled_events.clear();
     os.posted_event_files.clear();
     node.classes
         .service_user_semsurf_waiters(Some(rec_split.id), Some(8), None, &mut os);
     assert!(!node.classes.has_semsurf_waiters());
-    assert!(os.signaled_events.is_empty());
-    assert!(os.posted_event_files.is_empty());
-    assert_eq!(
-        os.posted_semsurf_errors,
-        [(5, who.owner, event_handle, status::INSUFFICIENT_RESOURCES)]
-    );
-    assert!(os.semsurf_event_reservations.is_empty());
+    assert_eq!(os.signaled_events, [event_fd]);
+    assert_eq!(os.posted_event_files, [who.owner]);
     assert_eq!(
         os.read_u64(tok_max, slot8_off + SEMSURF_MAX_SUBMITTED_OFF),
         20
@@ -10178,7 +10113,7 @@ fn register_waiter_services_release_during_threshold_write() {
 }
 
 #[test]
-fn semsurf_event_file_close_releases_reservation_and_preserves_waiter_update() {
+fn semsurf_event_file_close_preserves_waiter_update() {
     let mut node = Box::new(Node::new());
     let mut os = TestOs::default();
     let mut eng = TestEngine::active();
@@ -10215,13 +10150,8 @@ fn semsurf_event_file_close_releases_reservation_and_preserves_waiter_update() {
         ),
         status::OK.0
     );
-    assert_eq!(
-        os.semsurf_event_reservations,
-        [(1, event_file.owner)].into()
-    );
 
     assert_eq!(node.close_full(&mut os, &mut eng, event_file.owner), 0);
-    assert!(os.semsurf_event_reservations.is_empty());
     assert!(node.classes.has_semsurf_waiters());
     assert!(os.atomic_unpins.is_empty());
     assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
@@ -10238,7 +10168,6 @@ fn semsurf_event_file_close_releases_reservation_and_preserves_waiter_update() {
     assert_eq!(os.atomic_unpins, [pages]);
     assert!(os.signaled_events.is_empty());
     assert!(os.posted_event_files.is_empty());
-    assert!(os.posted_semsurf_errors.is_empty());
 }
 
 #[test]
@@ -10266,9 +10195,7 @@ fn unregister_waiter_releases_backing_after_os_event_free() {
         );
         assert_eq!(os.atomic_pins, [pages]);
         assert_eq!(os.read_u64(pages, SEMSURF_MONITORED_FENCE_OFF), 10);
-        assert_eq!(os.semsurf_event_reservations, [(1, who.owner)].into());
         free_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
-        assert!(os.semsurf_event_reservations.is_empty());
         if reallocate_fd {
             alloc_os_event_for(&mut node, &mut os, &mut eng, who, client, fd);
         }
@@ -10797,25 +10724,21 @@ fn semsurf_gpu_completion_services_alias_waiters_with_destination_reservations()
             .unwrap();
         assert!(node
             .classes
-            .add_semsurf_waiter(
-                SemSurfWaiter {
-                    semsurf_id,
-                    gpu: alias_gpu,
-                    client,
-                    handle: alias,
-                    index: 0,
-                    wait_val,
-                    new_val: wait_val + 1,
-                    notify_handle: 1,
-                    callback_fn: 1,
-                    callback_arg: wait_val,
-                    os_record: 0,
-                    event_reservation: 0,
-                    atomic_pinned: true,
-                    order: 0,
-                },
-                &mut os,
-            )
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id,
+                gpu: alias_gpu,
+                client,
+                handle: alias,
+                index: 0,
+                wait_val,
+                new_val: wait_val + 1,
+                notify_handle: 1,
+                callback_fn: 1,
+                callback_arg: wait_val,
+                os_record: 0,
+                atomic_pinned: true,
+                order: 0,
+            })
             .is_ok());
     }
     node.classes
@@ -11330,12 +11253,11 @@ fn sparse_recorded_semsurf_threshold_retries_on_the_next_flush() {
         callback_fn: 0,
         callback_arg: 0,
         os_record: 0,
-        event_reservation: 0,
         atomic_pinned: false,
         order: 0,
     };
     for _ in 0..super::gpu::SEMSURF_WAITERS_PER_CLIENT {
-        assert!(node.classes.add_semsurf_waiter(waiter, &mut os).is_ok());
+        assert!(node.classes.add_semsurf_waiter(waiter).is_ok());
     }
     let offset = SEMSURF_MONITORED_FENCE_OFF;
     os.write_u64(pages, offset, 17);
