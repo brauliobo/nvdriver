@@ -4014,6 +4014,7 @@ unsafe extern "C" {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
+    let _mirrors = crate::gsp_bringup::test_quarantine_lock();
     use core::sync::atomic::{AtomicU32, Ordering};
     use nv_rs_core::gpu::chip_arch::{
         execute_ga10x_top, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
