@@ -195,6 +195,14 @@ restore_companions() {
     fi
 }
 
+unbind_selected() {
+    printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
+    child_rc=0
+    wait_for_child "$!" || child_rc=$?
+    [ "$child_rc" -ne 0 ] || [ ! -e "$binding" ] || child_rc=1
+    return "$child_rc"
+}
+
 restore_binding() {
     if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then
         if ! printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/bind" >/dev/null ||
@@ -335,15 +343,14 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     if [ "$selected_bound" -ne 0 ]; then
-        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee "$driver/unbind" >/dev/null &
         unbind_rc=0
-        wait_for_child "$!" || unbind_rc=$?
+        unbind_selected || unbind_rc=$?
         if [ "$unbind_rc" -eq 124 ]; then
             echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-        if [ "$unbind_rc" -ne 0 ] || [ -e "$binding" ]; then
+        if [ "$unbind_rc" -ne 0 ]; then
             echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             recover_loaded_core
@@ -360,8 +367,11 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 activation_status=0
+rolled_back=0
 sudo sh tools/load_nvdriver_module.sh --locked --replace-retention "$restore_dir" "$KO" "$@" || activation_status=$?
-if [ "$activation_status" -ne 0 ]; then
+if [ "$activation_status" -eq 0 ]; then
+    cp /sys/module/nvidia_rs/notes/.note.gnu.build-id "$restore_dir/activated-build-id" || activation_status=1
+else
     echo "insmod failed" >&2
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
     if [ -f "$restore_dir/core-build-id" ]; then
@@ -369,6 +379,7 @@ if [ "$activation_status" -ne 0 ]; then
             preserve_reload_snapshot "could not restore the saved core"
             exit 1
         fi
+        rolled_back=1
         MODESET_KO="$restore_dir/nvidia_rs_modeset.ko"
         DRM_KO="$restore_dir/nvidia_rs_drm.ko"
     else
@@ -386,6 +397,15 @@ if [ "$activation_status" -eq 0 ] && [ "$TARGET_SELECTED" -eq 0 ]; then
 fi
 restore_binding || PERSISTED=0
 if [ "$selected_bound" -ne 0 ] && [ ! -e "$binding" ]; then activation_status=1; fi
+if [ "$rolled_back" -ne 0 ] && [ "$selected_bound" -eq 0 ] && [ -e "$binding" ]; then
+    release_rc=0
+    unbind_selected || release_rc=$?
+    [ "$release_rc" -ne 124 ] || exit 1
+    if [ "$release_rc" -ne 0 ]; then
+        echo "failed to release $NV_RS_DEV_RELOAD_BDF, which the previous core did not own" >&2
+        PERSISTED=0
+    fi
+fi
 
 restore_persistence_on_exit() {
     reload_rc=$?
@@ -421,4 +441,7 @@ else
 fi
 sh tools/dev_health.sh post || exit
 # The retention lock was released for udev, so another reload may have replaced the core since.
-running_module_matches_build nvidia_rs "$KO" || { echo "the loaded nvidia_rs is no longer $KO" >&2; exit 1; }
+if ! cmp -s "$restore_dir/activated-build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id; then
+    echo "the loaded nvidia_rs is no longer the core this reload activated" >&2
+    exit 1
+fi

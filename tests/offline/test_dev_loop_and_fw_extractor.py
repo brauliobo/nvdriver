@@ -66,7 +66,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         drm_status=None, selected_bound=True, previous_explicit=False,
                         lose_binding_under_lock=False, other_binding_during_unbind=False,
                         corrupt_installed_companion=False, pci_rebind_status=0, quick_load=False,
-                        module_args=(), probe_binds=False, replace_after_post=False, keeps_snapshot=False,
+                        module_args=(), probe_binds=False, replace_after_post=False, rollback_claims=None,
+                        keeps_snapshot=False,
                         loaded_companions=None,
                         load_state="loaded", activity=None, stop_status=0):
         if display_failure:
@@ -233,6 +234,8 @@ class TestDevLoopScripts(unittest.TestCase):
                           '*/nvidia_rs.ko)\n'
                           '  retention="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
                           '  mkdir "$TEST_ROOT/sys/module/nvidia_rs" || exit\n'
+                          '  [ -z "$TEST_ROLLBACK_CLAIMS" ] ||\n'
+                          '    mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_ROLLBACK_CLAIMS"\n'
                           '  if [ -d "$retention" ]; then\n'
                           '    mkdir "$retention/holders/nvidia_rs"; echo 2 > "$retention/refcnt"\n'
                           '  fi; touch "$TEST_ROOT/inserted" ;;\n'
@@ -314,7 +317,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_PIN_ON_UNBIND=str(int(retention_build == "pins on unbind")),
                        TEST_LOSE_BINDING=str(int(lose_binding_under_lock)),
                        TEST_OTHER_BINDING=str(int(other_binding_during_unbind)),
-                       TEST_PROBE_BINDS=str(int(probe_binds)),
+                       TEST_PROBE_BINDS=str(int(probe_binds)), TEST_ROLLBACK_CLAIMS=rollback_claims or "",
                        TEST_REPLACE_AFTER_POST=str(int(replace_after_post)),
                        NV_RS_DEV_RELOAD_PREVIOUS_KO=str(root / "saved/nvidia_rs.ko") if previous_explicit else "",
                        TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
@@ -516,7 +519,7 @@ class TestDevLoopScripts(unittest.TestCase):
         proc, calls = self.exercise_reload(retention_build="matching", replace_after_post=True)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("health:post", calls)
-        self.assertIn("the loaded nvidia_rs is no longer driver.ko", proc.stderr)
+        self.assertIn("the loaded nvidia_rs is no longer the core this reload activated", proc.stderr)
 
     def test_reloads_an_already_unbound_core_without_a_pci_write(self):
         proc, calls = self.exercise_reload(retention_build="matching", selected_bound=False)
@@ -572,6 +575,14 @@ class TestDevLoopScripts(unittest.TestCase):
                          ["nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"])
         self.assertEqual(len({Path(name).parent for name in actions}), 1)
         self.assertIn("--bind", proc.stdout)
+
+    def test_rollback_releases_the_gpu_the_previous_core_did_not_own(self):
+        proc, calls = self.exercise_reload(retention_build="matching", selected_bound=False, insmod_status=1,
+                                           rollback_claims="0000:01:00.0")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("previous nvidia_rs core restored", proc.stderr)
+        self.assertEqual([line for line in calls.splitlines() if line.startswith("pci:")],
+                         ["pci:unbind 0000:01:00.0"])
 
     def test_rollback_cleans_up_when_persistence_start_times_out(self):
         proc, calls = self.exercise_reload(retention_build="pins on unbind", previous_core=True,
