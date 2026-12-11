@@ -1531,7 +1531,7 @@ impl Ga10xMem {
             if (cur_va & 0x1fff_ffff) == 0 && rem >= 0x2000_0000 {
                 let pd1 = self.ensure_pd1(root, cur_va)?;
                 let idx = (cur_va >> 29) & 0x1ff;
-                let e = self.rd64(pd1 + idx * 8);
+                let e = self.rd64_checked(pd1 + idx * 8)?;
                 if e == 0 {
                     self.wr64(pd1 + idx * 8, SPARSE_PDE)?;
                     cur_va += 0x2000_0000;
@@ -1583,7 +1583,7 @@ impl Ga10xMem {
                     p
                 };
                 for bi in big_idx..big_idx + n_big {
-                    if self.rd64(big_pt + bi * 8) == 0 {
+                    if self.rd64_checked(big_pt + bi * 8)? == 0 {
                         self.wr64(big_pt + bi * 8, SPARSE_PTE)?;
                     }
                 }
@@ -1607,7 +1607,7 @@ impl Ga10xMem {
             };
             let small_pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
             for i in pt_idx..pt_idx + chunk {
-                if self.rd64(small_pt + i * 8) == 0 {
+                if self.rd64_checked(small_pt + i * 8)? == 0 {
                     self.wr64(small_pt + i * 8, SPARSE_PTE)?;
                 }
             }
@@ -1830,6 +1830,9 @@ pub(crate) struct PraminFixture {
     pub flush_stuck: bool,
     pub invalidate_error: bool,
     pub invalidate_count: u32,
+    /// Plain framebuffer memory (a `*mut u64`, 0 for none): when set, PRAMIN reads and writes land there.
+    pub memory: usize,
+    pub memory_bytes: u64,
 }
 
 #[cfg(test)]
@@ -1876,6 +1879,35 @@ fn failed_small_pt_clear_reports_all_written_big_pages() {
         );
     });
     assert_eq!((pramin.writes, pramin.pde), (1, 0x20_0001));
+}
+
+#[cfg(test)]
+#[test]
+fn a_page_table_entry_that_cannot_be_read_fails_the_sparse_range() {
+    const ROOT: u64 = 0x1000;
+    const VA: u64 = 0x1_0000;
+    let sparsify = |read_error_at: u32| {
+        let mut memory = std::vec![0u64; 0x8_0000 / 8];
+        let mut pramin = PraminFixture {
+            read_error_at,
+            memory: memory.as_mut_ptr() as usize,
+            memory_bytes: 0x8_0000,
+            ..PraminFixture::default()
+        };
+        let mut bitmap = [0u64; 2];
+        let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+        mem.regs = Regs((&raw mut pramin).cast());
+        mem.map = bitmap.as_mut_ptr();
+        mem.int_floor = 0x1_0000;
+        mem.int_top = 0x8_0000;
+        mem.int_pages = 0x70;
+        let result = mem.sparsify_range(ROOT, VA, 0x1_0000);
+        let sparse = memory.iter().filter(|&&word| word == SPARSE_PTE).count();
+        (result, pramin.reads, sparse)
+    };
+    let (result, reads, sparse) = sparsify(u32::MAX);
+    assert_eq!((result, sparse), (Ok(()), 1));
+    assert_eq!(sparsify(reads - 1), (Err(EIO), reads, 0));
 }
 
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {

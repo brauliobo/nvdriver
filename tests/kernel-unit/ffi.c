@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -285,7 +286,19 @@ struct pramin_fixture {
     bool flush_stuck;
     bool invalidate_error;
     u32 invalidate_count;
+    /* Plain framebuffer memory: when set, PRAMIN reads and writes land here. */
+    u64 *memory;
+    u64 memory_bytes;
+    u32 window;
 };
+
+static u64 *pramin_word(struct pramin_fixture *fixture, u32 window, u32 offset, u32 words)
+{
+    u64 addr = ((u64)window << 16) + offset - 0x700000;
+    if (offset < 0x700000 || (addr & 7) || addr + (u64)words * 4 > fixture->memory_bytes)
+        abort();
+    return &fixture->memory[addr / 8];
+}
 
 void nv_rs_pci_pramin_lock(void *pci)
 {
@@ -306,6 +319,10 @@ int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64
         abort();
     if (fixture->reads++ == fixture->read_error_at)
         return -EIO;
+    if (fixture->memory) {
+        *value = *pramin_word(fixture, window, offset, 2);
+        return 0;
+    }
     if (fixture->retirement_tree) {
         if (window == 0x1003 && offset == 0x700000)
             *value = fixture->big_pt ? (0x10001000 >> 4) | 4 : 0;
@@ -328,6 +345,13 @@ int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64
 int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u64 value)
 {
     struct pramin_fixture *fixture = pci;
+    if (fixture && selector == 0x1700 && fixture->memory) {
+        if (fixture->write_error)
+            return fixture->write_error;
+        *pramin_word(fixture, window, offset, 2) = value;
+        fixture->writes++;
+        return 0;
+    }
     if (!fixture || selector != 0x1700 || window != 0x1000 || offset != 0x700000)
         abort();
     if (fixture->write_error)
@@ -339,6 +363,13 @@ int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u6
 int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
 {
     struct pramin_fixture *fixture = pci;
+    if (fixture && selector == 0x1700 && fixture->memory) {
+        if (fixture->write_error)
+            return fixture->write_error;
+        memset(pramin_word(fixture, window, offset, count), 0, (size_t)count * 4);
+        fixture->writes++;
+        return 0;
+    }
     if (!fixture || !fixture->retirement_tree || selector != 0x1700 ||
         window != 0x1004 || offset != 0x700000 || count != (fixture->big_pt ? 32 : 2))
         abort();
@@ -348,7 +379,18 @@ int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 c
     fixture->writes++;
     return 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    struct pramin_fixture *fixture = pci;
+    u32 *words;
+    if (!fixture || !fixture->memory || offset > 0xffffffffu)
+        abort();
+    words = (u32 *)pramin_word(fixture, fixture->window, (u32)offset, count);
+    for (u32 i = 0; i < count; i++)
+        words[i] = value;
+    fixture->writes++;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
@@ -389,6 +431,10 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     struct pramin_fixture *fixture = pci;
     if (!fixture)
         abort();
+    if (fixture->memory && offset == 0x1700) {
+        *value = fixture->window;
+        return 0;
+    }
     switch (offset) {
     case 0x70000: *value = fixture->flush_stuck ? 1 : 0; break;
     case 0xb830b0: *value = 0; break;
@@ -407,6 +453,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (!fixture) {
         if (offset != 0x110c00 || value)
             abort();
+        return 0;
+    }
+    if (fixture->memory && offset == 0x1700) {
+        fixture->window = value;
         return 0;
     }
     switch (offset) {
