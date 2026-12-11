@@ -742,6 +742,28 @@ impl VfSession {
     }
 }
 
+#[cfg(test)]
+impl VfSession {
+    pub(crate) fn reserve_for_test(&mut self, gfid: Gfid, reservation: &'static VfReservation) {
+        self.slots[gfid].reservation = Some(reservation);
+    }
+}
+
+#[cfg(test)]
+impl VfReservation {
+    pub(crate) const fn owned_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_OWNED))
+    }
+
+    pub(crate) fn own_for_test(&self) {
+        self.0.store(VF_RESERVATION_OWNED, Ordering::Relaxed);
+    }
+
+    pub(crate) fn released_for_test(&self) -> bool {
+        self.released()
+    }
+}
+
 #[inline(never)]
 fn retire_vf_vmmu(gpu: &mut Ga10xGpu, gfid: Gfid) -> bool {
     let Some(slot) = gpu.vf.start_retiring(gfid) else {

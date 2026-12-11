@@ -186,6 +186,7 @@ struct nv_rs_pci {
     bool dma_module_pin;
     bool devinit_dma_retained;
     bool removed_dma_drained;
+    bool pf_reset;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -1321,6 +1322,54 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
         }
         device_unlock(&p->pdev->dev);
     }
+    return error;
+}
+
+/* The PF is probed again while this removed binding's VF retirement is
+ * unconfirmed. Stock's own FLR (os_pci_trigger_flr: save, pcie_reset_flr,
+ * restore) with every VF disabled and Bus Master saved off. */
+int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *p, u32 *boot0)
+{
+    struct pci_dev *pdev = p->pdev;
+    u16 command;
+    int error;
+
+    mutex_lock(&p->access);
+    if (!p->removed || pci_dev_is_disconnected(pdev)) {
+        error = -ENODEV;
+    } else if (pci_num_vf(pdev) > 0) {
+        error = -EBUSY;
+    } else {
+        *boot0 = readl(p->bar0);
+        pci_clear_master(pdev);
+        error = nv_rs_pci_save_state_master_disabled(pdev);
+        if (!error) {
+            error = pcie_reset_flr(pdev, PCI_RESET_DO_RESET);
+            pci_restore_state(pdev);
+        }
+        if (!error && (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+                       command == U16_MAX || (command & PCI_COMMAND_MASTER)))
+            error = -EIO;
+        WRITE_ONCE(p->pf_reset, !error);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
+int nv_rs_pci_reset_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    int error = 0;
+
+    if (offset & 3)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (!READ_ONCE(p->pf_reset) || pci_dev_is_disconnected(p->pdev))
+        error = -ENODEV;
+    else if (p->length < 4 || offset > p->length - 4)
+        error = -ERANGE;
+    else
+        *value = readl(p->bar0 + offset);
+    mutex_unlock(&p->access);
     return error;
 }
 
