@@ -2471,10 +2471,10 @@ pub extern "C" fn nv_rs_gpu_pm_confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u3
 
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_pm_recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> u32 {
+pub extern "C" fn nv_rs_gpu_pm_recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> *const u8 {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
-    crate::ga10x::recover_pf_reservation(pdev, gpu_id).err().map_or(0, |refusal| refusal as u32)
+    crate::ga10x::recover_pf_reservation(pdev, gpu_id).err().map_or(core::ptr::null(), |refusal| refusal.message().as_ptr())
 }
 
 #[unsafe(no_mangle)]

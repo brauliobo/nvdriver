@@ -41,18 +41,8 @@ extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_gpu_pm_confirm_aer_vf_reset(struct nv_rs_pci *pci, u32 gpu_id);
-/* The PF recovery step that refused a probe (ga10x::PfRecoveryRefusal), 0 when none did. */
-extern u32 nv_rs_gpu_pm_recover_pf_reservation(struct pci_dev *pdev, u32 gpu_id);
-
-static const char *nv_rs_pf_recovery_refusal(u32 step)
-{
-    switch (step) {
-    case 1: return "the PF reset was refused or failed";
-    case 2: return "the PF reset did not verify";
-    case 3: return "the PF reset verified, but the retained GSP-RM DMA is not released yet";
-    default: return "an unknown PF recovery step failed";
-    }
-}
+/* Why PF recovery refused a probe (ga10x::PfRecoveryRefusal::message), NULL when nothing did. */
+extern const char *nv_rs_gpu_pm_recover_pf_reservation(struct pci_dev *pdev, u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -171,7 +161,7 @@ static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *i
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
-    u32 refusal;
+    const char *refusal;
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
@@ -194,8 +184,7 @@ static int nv_rs_probe_owner(struct pci_dev *pdev, const struct pci_device_id *i
     }
     refusal = nv_rs_gpu_pm_recover_pf_reservation(pdev, nv_rs_pdev_gpu_id(pdev));
     if (refusal) {
-        dev_err(&pdev->dev, "VF reservation of an earlier binding is unconfirmed: %s; probe refused\n",
-                nv_rs_pf_recovery_refusal(refusal));
+        dev_err(&pdev->dev, "%s; probe refused\n", refusal);
         return -EBUSY;
     }
     error = nv_rs_pci_open(pdev, &lease);
