@@ -800,13 +800,11 @@ pub trait VgpuHostBackend {
 
     fn rm_control(&mut self, client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32;
 
-    fn control_publication_pending(&self) -> bool {
-        false
-    }
+    /// Whether the PF still holds a control publication for this VF; its own latch is the only record.
+    fn control_publication_pending(&self) -> bool;
 
-    fn complete_control_publication(&mut self) -> Result<(), i32> {
-        Ok(())
-    }
+    /// Completes the PF's pending control publication. Success means the PF cleared its latch.
+    fn complete_control_publication(&mut self) -> Result<(), i32>;
 
     fn rm_dup_object(
         &mut self,
@@ -1109,7 +1107,7 @@ impl VgpuSession {
 
     /// Returns `true` if a completed RPC reply is still awaiting guest acknowledgement.
     pub const fn has_pending_rpc_reply(&self) -> bool {
-        self.pending_rpc_reply.is_some()
+        self.pending_rpc_reply.is_some() || self.executed_free.is_some()
     }
 
     const fn has_unpublished_reply(&self) -> bool {
@@ -1972,6 +1970,7 @@ impl VgpuSession {
             rpc.rpc_result_private = status;
         }
         rpc.encode(header).map_err(|_| -22)?;
+        self.supersede_executed_free();
         self.executed_free = Some(ExecutedFree {
             reply: PendingRpcReply {
                 request_id,
@@ -2035,6 +2034,7 @@ impl VgpuSession {
         status: u32,
     ) -> Result<(), i32> {
         self.abandon_pending_reply();
+        self.supersede_executed_free();
         err_hdr.length = RPC_HEADER_BYTES as u32;
         err_hdr.rpc_result = status;
         err_hdr.rpc_result_private = status;
@@ -2108,7 +2108,16 @@ impl VgpuSession {
             backend.complete_control_publication()?;
         }
         self.abandon_pending_reply();
+        self.supersede_executed_free();
         Ok(())
+    }
+
+    /// A newer request the mediator admits or answers supersedes a recorded FREE whose response never arrived; a
+    /// request refused before that leaves it for a retry of the FREE.
+    fn supersede_executed_free(&mut self) {
+        if self.executed_free.take().is_some() {
+            self.had_abandoned_rpc_reply = true;
+        }
     }
 
     fn service_message_doorbell<B: VgpuHostBackend>(&mut self, backend: &mut B) -> Result<(), i32> {
@@ -2146,7 +2155,6 @@ impl VgpuSession {
                     resp_gpa,
                 );
             }
-            self.executed_free = None;
         }
         if let Some(pending) = self.pending_rpc_reply {
             if pending.request_id == request_id {
@@ -5020,6 +5028,17 @@ mod tests {
             backend.fail_write_gpa = Some(failing);
             assert_eq!(ring(&mut session, &mut backend, None, 28), Err(-14));
             backend.fail_write_gpa = None;
+            assert!(session.has_pending_rpc_reply());
+            // A CONTROL the publication fence refuses in between leaves the FREE's record for its retry.
+            let mut refused = control;
+            RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 3, 1)
+                .encode(&mut refused[..RPC_HEADER_BYTES])
+                .unwrap();
+            assert_eq!(
+                ring(&mut session, &mut backend, Some(&refused), 29),
+                Err(-5)
+            );
+            backend.write_guest_mem(MSG_GPA, &free).unwrap();
             backend.free_status = rpc_result::SUCCESS;
             assert_eq!(ring(&mut session, &mut backend, None, 28), Ok(()));
             assert_eq!(backend.free_count, 1);
@@ -5038,6 +5057,48 @@ mod tests {
             assert_eq!(rd_u32(backend.guest_slice(RESP_GPA, 4).unwrap(), 0), 27);
             assert_eq!(backend.control_count, 1);
         }
+    }
+
+    #[test]
+    fn a_recorded_free_awaiting_its_response_id_is_a_pending_reply() {
+        const LEN: usize = RPC_HEADER_BYTES + 0x28 + 16;
+        let mut control = [0u8; LEN];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 1, 1)
+            .encode(&mut control[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut control[RPC_HEADER_BYTES..],
+            8,
+            CTRL_CMD_MC_GET_ARCH_INFO,
+        );
+        wr_u32(&mut control[RPC_HEADER_BYTES..], 0x10, 16);
+        let mut free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
+        RpcHeader::request(vgpu_func::FREE, FREE_PARAMS_BYTES as u32, 2, 1)
+            .encode(&mut free[..RPC_HEADER_BYTES])
+            .unwrap();
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut backend);
+        backend.write_guest_mem(MSG_GPA, &control).unwrap();
+        backend.control_publication_error = -5;
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &27u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-5));
+
+        // The FREE retires the publication, so the CONTROL reply goes; only the FREE's record is left.
+        backend.write_guest_mem(MSG_GPA, &free).unwrap();
+        backend
+            .write_guest_mem(CTRL_GPA + 4, &28u32.to_le_bytes())
+            .unwrap();
+        backend.fail_write_gpa = Some(RESP_GPA);
+        assert_eq!(session.service_message_doorbell(&mut backend), Err(-14));
+        assert!(!backend.control_publication_pending());
+        assert!(session.has_pending_rpc_reply());
+        backend.fail_write_gpa = None;
+        assert_eq!(session.service_message_doorbell(&mut backend), Ok(()));
+        assert!(!session.has_pending_rpc_reply());
+        assert_eq!(backend.free_count, 1);
     }
 
     #[test]
@@ -5196,6 +5257,12 @@ mod tests {
             }
             fn rm_control(&mut self, c: u32, o: u32, cmd: u32, params: &mut [u8]) -> u32 {
                 self.inner.rm_control(c, o, cmd, params)
+            }
+            fn control_publication_pending(&self) -> bool {
+                self.inner.control_publication_pending()
+            }
+            fn complete_control_publication(&mut self) -> Result<(), i32> {
+                self.inner.complete_control_publication()
             }
             fn rm_dup_object(&mut self, c: u32, p: u32, o: u32, cs: u32, os: u32, f: u32) -> u32 {
                 self.inner.rm_dup_object(c, p, o, cs, os, f)
@@ -5462,6 +5529,12 @@ mod tests {
             fn rm_control(&mut self, c: u32, o: u32, cmd: u32, params: &mut [u8]) -> u32 {
                 self.inner.rm_control(c, o, cmd, params)
             }
+            fn control_publication_pending(&self) -> bool {
+                self.inner.control_publication_pending()
+            }
+            fn complete_control_publication(&mut self) -> Result<(), i32> {
+                self.inner.complete_control_publication()
+            }
             fn rm_dup_object(&mut self, c: u32, p: u32, o: u32, cs: u32, os: u32, f: u32) -> u32 {
                 self.inner.rm_dup_object(c, p, o, cs, os, f)
             }
@@ -5652,6 +5725,12 @@ mod tests {
                     // Any duplicate dispatch fails, matching non-idempotent RM FREE.
                     rpc_result::INVALID_STATE
                 }
+            }
+            fn control_publication_pending(&self) -> bool {
+                false
+            }
+            fn complete_control_publication(&mut self) -> Result<(), i32> {
+                Ok(())
             }
             fn rm_control(&mut self, _c: u32, _o: u32, _cmd: u32, params: &mut [u8]) -> u32 {
                 self.ctrl_calls += 1;
