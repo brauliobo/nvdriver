@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include "vgpu_bridge.h"
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
@@ -272,6 +273,7 @@ static void __exit nvidia_rs_exit(void)
      * Join a last worker that has put its pin but has not returned yet. */
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);
     drain_software_manager();
+    nv_rs_vgpu_bridge_exit();
     kfree(nv_rs_device_state);
     /* Read after teardown: healthy contexts have closed and returned their
      * tokens, so a non-zero count is exactly what no longer has an owner. */
