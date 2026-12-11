@@ -522,6 +522,8 @@ static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     assert_mirror_table_serialized();
+    #[cfg(test)]
+    TABLE_MUT_BORROWS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
 }
 
@@ -530,6 +532,9 @@ fn mirrors() -> &'static [Mirror; MAX_MIRRORS] {
     assert_mirror_table_serialized();
     unsafe { &*core::ptr::addr_of!(MIRRORS) }
 }
+
+#[cfg(test)]
+static TABLE_MUT_BORROWS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Tests reach the global mirror table only while they hold the lock every such test shares.
 #[inline(always)]
@@ -540,6 +545,11 @@ fn assert_mirror_table_serialized() {
 
 fn mirror_buckets() -> &'static mut [u16; MIRROR_BUCKETS_LEN] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRROR_BUCKETS) }
+}
+
+/// The hash buckets for reading, without a mutable borrow.
+fn mirror_bucket_heads() -> &'static [u16; MIRROR_BUCKETS_LEN] {
+    unsafe { &*core::ptr::addr_of!(MIRROR_BUCKETS) }
 }
 
 #[inline]
@@ -799,13 +809,13 @@ fn live_mirrors() -> impl Iterator<Item = &'static Mirror> + Clone {
 
 /// Slot index of a live mirrored object (not a client root, not retiring) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    slot_of(client, object).filter(|&idx| !table()[idx].retiring)
+    slot_of(client, object).filter(|&idx| !mirrors()[idx].retiring)
 }
 
 /// Slot index of a mirrored object (not a client root), retiring or not.
 fn slot_of(client: u32, object: u32) -> Option<usize> {
-    let t = table();
-    let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
+    let t = mirrors();
+    let mut cur = mirror_bucket_heads()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
@@ -819,12 +829,12 @@ fn slot_of(client: u32, object: u32) -> Option<usize> {
 
 /// A mirrored object (not a client root) via O(1) hash lookup.
 fn find(client: u32, object: u32) -> Option<Mirror> {
-    find_slot(client, object).map(|idx| table()[idx])
+    find_slot(client, object).map(|idx| mirrors()[idx])
 }
 
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     let hi = mirror_hi();
-    table()[..hi]
+    mirrors()[..hi]
         .iter()
         .find(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client)
         .copied()
@@ -9641,6 +9651,26 @@ mod tests {
                 drop_client(gpu, client);
             });
         });
+    }
+
+    #[test]
+    fn mirror_lookups_read_the_table_without_a_mutable_borrow() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let _mirrors = crate::gsp_bringup::test_quarantine_lock();
+        let (gpu, owner, client) = (0xd02, 1, 0xc1d0_0032);
+        drop_client(gpu, client);
+        assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+        assert!(add(Mirror { gpu, owner, client, parent: client, object: 3, class: 0x80, ..EMPTY }));
+        assert!(add(Mirror { gpu, owner, client, parent: 3, object: 4, class: 0x2080, ..EMPTY }));
+        assert!(add(Mirror { gpu, owner, client, parent: 4, object: 5, class: 0xa06c, ..EMPTY }));
+        let before = TABLE_MUT_BORROWS.load(Relaxed);
+        let channel = find(client, 5).unwrap();
+        assert_eq!(depth_below(client, 3, &channel), Some(2));
+        assert_eq!(depth_below(client, 7, &channel), None);
+        assert!(slot_of(client, 4).is_some() && find_slot(client, 3).is_some());
+        assert!(find_root(gpu, client).is_some());
+        assert_eq!(TABLE_MUT_BORROWS.load(Relaxed), before);
+        drop_client(gpu, client);
     }
 
     #[test]

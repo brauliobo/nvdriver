@@ -370,6 +370,12 @@ impl Ga10xMem {
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
+    /// Writes `v` and reads it back, so an entry the GPU acts on is known to hold it.
+    pub fn wr64_confirmed(&self, fb: u64, v: u64) -> Result<(), i32> {
+        self.wr64(fb, v)?;
+        if self.rd64_checked(fb)? == v { Ok(()) } else { Err(EIO) }
+    }
+
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
     pub fn fill(&self, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
@@ -1838,6 +1844,8 @@ pub(crate) struct PraminFixture {
     pub chram_reg: u32,
     pub chram_state: u32,
     pub chram_writes: u32,
+    /// Memory-mode writes that report success but do not land.
+    pub drop_writes: bool,
 }
 
 #[cfg(test)]
@@ -1913,6 +1921,30 @@ fn a_page_table_entry_that_cannot_be_read_fails_the_sparse_range() {
     let (result, reads, sparse) = sparsify(u32::MAX);
     assert_eq!((result, sparse), (Ok(()), 1));
     assert_eq!(sparsify(reads - 1), (Err(EIO), reads, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn a_confirmed_write_fails_unless_it_reads_back() {
+    let mut memory = [0u64; 4];
+    let mut pramin = PraminFixture {
+        read_error_at: u32::MAX,
+        memory: memory.as_mut_ptr() as usize,
+        memory_bytes: 32,
+        ..PraminFixture::default()
+    };
+    let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+    mem.regs = Regs((&raw mut pramin).cast());
+    assert_eq!(mem.wr64_confirmed(8, 0x1111_2222_3333_4444), Ok(()));
+    pramin.drop_writes = true;
+    assert_eq!(mem.wr64_confirmed(16, 5), Err(EIO));
+    pramin.drop_writes = false;
+    pramin.write_error = ETIMEDOUT;
+    assert_eq!(mem.wr64_confirmed(16, 5), Err(ETIMEDOUT));
+    pramin.write_error = 0;
+    pramin.read_error_at = pramin.reads;
+    assert_eq!(mem.wr64_confirmed(16, 5), Err(EIO));
+    assert_eq!(memory, [0, 0x1111_2222_3333_4444, 5, 0]);
 }
 
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {

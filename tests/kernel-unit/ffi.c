@@ -294,6 +294,8 @@ struct pramin_fixture {
     u32 chram_reg;
     u32 chram_state;
     u32 chram_writes;
+    /* Memory-mode writes that report success but do not land. */
+    bool drop_writes;
 };
 
 static u64 *pramin_word(struct pramin_fixture *fixture, u32 window, u32 offset, u32 words)
@@ -352,7 +354,8 @@ int nv_rs_pci_pramin_write64(void *pci, u32 selector, u32 window, u32 offset, u6
     if (fixture && selector == 0x1700 && fixture->memory) {
         if (fixture->write_error)
             return fixture->write_error;
-        *pramin_word(fixture, window, offset, 2) = value;
+        if (!fixture->drop_writes)
+            *pramin_word(fixture, window, offset, 2) = value;
         fixture->writes++;
         return 0;
     }
