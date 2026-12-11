@@ -160,6 +160,27 @@ mod kernel_alloc {
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
+/// Set under the RMAPI mutex whenever a post-switch CE register snapshot fails and marks a GPU
+/// `CeState::Invalidated`, enabling zero-overhead on-demand recovery on subsequent RMAPI calls.
+#[cfg(not(nv_rs_edu_guest))]
+static mut ANY_CE_INVALIDATED: bool = false;
+
+/// Attempts to refresh any GPU currently in `CeState::Invalidated` from live BAR0 CE registers
+/// (called under the RMAPI mutex). Copy-class admission and CE topology controls stay blocked
+/// until a verified `CeMapping` is read back; keeps `ANY_CE_INVALIDATED` true while any active
+/// or parked GPU remains `Invalidated`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    engines.retry_pending_ce_topology(&node.classes.channels, |gid| {
+        node.gpus.invalidate_ce_for_gpu(gid);
+    });
+    let still_invalidated = node
+        .gpus
+        .refresh_invalidated_ce(|gid| engines.ce_snapshot_for_gpu(gid));
+    unsafe { ANY_CE_INVALIDATED = still_invalidated || engines.any_ce_topology_pending() };
+}
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_engine_pool() -> *mut LiveEnginePool {
@@ -1380,14 +1401,11 @@ pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_client(client);
-            (&mut *ptr).classes.remove_client(
-                client,
-                &mut KernelOs,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            );
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            if !node.close_client_full(&mut KernelOs, engine, client) {
+                node.classes.remove_client(client, &mut KernelOs, engine);
+            }
         }
     }
 }
@@ -2093,14 +2111,41 @@ pub(crate) unsafe fn activate_runtime(
         }
         if nvlink_ready {
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
-            engines.for_each_nvlink_state(|gid, mask, links| {
+            engines.for_each_nvlink_state(|gid, mask, links, ce_words| {
                 if let Some(f) = node.gpus.facts_mut(gid) {
                     f.active_nvlink_mask = mask;
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
                     }
+                    // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
+                    // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
+                    if f.arch()[0] == 0x140 {
+                        if let Some(mapping) = ce_words.and_then(|words| {
+                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                                f.arch(),
+                                &words,
+                            )
+                        }) {
+                            f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                        } else {
+                            // Post-switch snapshot failed: invalidate any stale pre-switch mapping
+                            // and block topology-dependent CE queries / copy-class admission until
+                            // a subsequent on-demand refresh publishes a verified mapping.
+                            f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                        }
+                    }
                 }
             });
+            ANY_CE_INVALIDATED =
+                node.gpus.any_ce_invalidated() || engines.any_ce_topology_pending();
+        } else if node
+            .gpus
+            .facts(gpu_id)
+            .is_some_and(|f| f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated)
+        {
+            // A GPU parked while `Invalidated` reactivated without `nvlink_ready`: retry its
+            // live CE register snapshot immediately now that its engine is active again.
+            refresh_invalidated_ce_states(node);
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -4602,7 +4647,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            let host_watchdog_ctrl = escape == 0x2a
+                && top.len() >= 12
+                && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
             if !local_mem_free
+                && !host_watchdog_ctrl
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -4719,6 +4768,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             crate::uvm_interface_ffi::notify_backing_retirement();
         }
         ptr::write(write_count, 0);
+        #[cfg(not(nv_rs_edu_guest))]
+        if ANY_CE_INVALIDATED {
+            refresh_invalidated_ce_states(&mut *node);
+        }
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
@@ -4817,7 +4870,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            let host_watchdog_ctrl = escape == 0x2a
+                && top.len() >= 12
+                && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
             if !local_mem_free
+                && !host_watchdog_ctrl
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -4940,7 +4997,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     has_nice_cap,
                 )
                 .unwrap_or(req_level);
-                if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                    nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd),
+                    req_level,
+                    eff_level,
+                    has_nice_cap,
+                    can_unpriv_high,
+                ) {
                     let b = nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                         .0
                         .to_le_bytes();

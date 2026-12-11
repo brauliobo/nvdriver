@@ -22,9 +22,9 @@
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
  * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
- * 580.178.04 TU10x container and the 30,469,792-byte `.fwimage` is requested in
- * 2 MiB runs whose addresses fill the level-2 PTEs, so the largest single request
- * on that path is one 2 MiB run. The cap is kept as a general upper sanity bound
+ * 580.178.04 TU10x container and the 30,469,792-byte `.fwimage` is requested page
+ * by page, the 4 KiB addresses filling the level-2 PTEs, so the largest single
+ * request on that path is one page. The cap is kept as a general upper sanity bound
  * for every caller of this adapter; the real limits remain the device DMA mask and
  * host fragmentation, which can still fail a request with -ENOMEM.
  */

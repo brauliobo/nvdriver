@@ -319,6 +319,19 @@ pub(crate) struct Ga10xGpu {
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
     boot_clk_offsets_applied: bool,
+    /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
+    ce_mthd_buf_size: u32,
+    /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
+    pub compute_mode_rules: u32,
+    pub compute_mode_res_client: u32,
+    /// Cached default `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`0x2080_121b`) reply.
+    pub gr_sm_order_cached: bool,
+    pub gr_sm_order_len: u16,
+    pub gr_sm_order_buf: [u8; 10_264],
+    /// True once any ZBC table write (`0x9096_0101/0102/0104/0105`) ran on this GPU session.
+    pub zbc_mutated: bool,
+    /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
+    pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,6 +346,26 @@ enum SubdevCtrlErr {
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Returns the cached CE fault method buffer size (`0x2080_2a08`), querying GSP-RM at most once.
+    #[inline(never)]
+    pub(crate) fn ce_mthd_buf_size_status(&mut self) -> Result<Result<u32, u32>, i32> {
+        if self.ce_mthd_buf_size != 0 {
+            return Ok(Ok(self.ce_mthd_buf_size));
+        }
+        let mut size = [0u8; 4];
+        let (ic, is) = (self.mem.info.client, self.mem.info.subdevice);
+        let st = self.rm_control(ic, is, 0x2080_2a08, &mut size)?;
+        let sz = fw::rd32(&size, 0).unwrap_or(0);
+        if st != 0 {
+            return Ok(Err(st));
+        }
+        if sz == 0 || sz > 0x4_0000 {
+            return Ok(Err(0x40)); // NV_ERR_INVALID_STATE
+        }
+        self.ce_mthd_buf_size = sz;
+        Ok(Ok(sz))
+    }
+
     pub(crate) fn acquire_nvenc_overflow(&mut self, client: u32, object: u32) -> bool {
         let mut free_idx: Option<usize> = None;
         for (i, slot) in self.nvenc_overflow.iter_mut().enumerate() {
@@ -583,10 +616,14 @@ impl Ga10xGpu {
     }
 
     /// The GPU's and its root port's PCIe Link Capabilities registers, read now (`cpu_rm_info`).
-    pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+    pub(crate) fn link_caps_for_pci(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         let (mut gpu, mut root) = (0u32, 0u32);
-        unsafe { nv_rs_ga10x_link_caps(self.pci, &mut gpu, &mut root) };
+        unsafe { nv_rs_ga10x_link_caps(pci, &mut gpu, &mut root) };
         nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
+    }
+
+    pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+        Self::link_caps_for_pci(self.pci)
     }
 
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
@@ -3022,6 +3059,41 @@ mod tests {
         assert!(!dma_quarantined(gpu_id));
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_id), PM_QUARANTINE_NONE);
         assert_eq!(end(gpu_id, false), Err(EIO));
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn ga10x_repeated_failed_stop_replacements_and_logical_replug_bounded() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        // Fill all MAX_GPUS runtime slots with distinguishable failed-stop devices (distinct gpu_id & DSN).
+        for i in 0..MAX_GPUS {
+            let gpu_id = 0x0004_0000u32 + (i as u32);
+            let dsn = 0x1000_0000_0000_0001u64 + (i as u64);
+            let slot = &SLOTS[i];
+            slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+            slot.finish_teardown(0, dsn, true, 0);
+            assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+            assert!(dma_quarantined(gpu_id));
+            assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+            assert_eq!(end(gpu_id, true), Err(EIO));
+        }
+
+        // No free slots remain: a 9th distinguishable device is bounded by MAX_GPUS.
+        assert!(SLOTS.iter().all(|s| s.state.load(Ordering::Acquire) != FREE));
+
+        // Logical replug at an existing quarantined BDF with the same DSN remains quarantined
+        // and reports permanent quarantine; a different non-quarantined BDF without free slots
+        // still reports NONE for its own quarantine state.
+        let replug_gpu = 0x0004_0000u32;
+        assert!(SLOTS[0].same_device(0, 0x1000_0000_0000_0001u64));
+        assert!(!SLOTS[0].same_device(0, 0x2000_0000_0000_0001u64));
+        assert!(dma_quarantined(replug_gpu));
+        assert_eq!(quarantine_state(0x0004_00ffu32), PM_QUARANTINE_NONE);
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();

@@ -353,7 +353,8 @@ impl OsMemory for SplitCasFault<'_> {
         if self.fail_payload_cas {
             return Err(status::INVALID_STATE);
         }
-        self.inner.kernel_cmpxchg_u32(gpu, pages, offset, expected, desired)
+        self.inner
+            .kernel_cmpxchg_u32(gpu, pages, offset, expected, desired)
     }
 }
 
@@ -3606,11 +3607,15 @@ fn sem_surf_round4_poisoned_split_rollback_pin_guard_and_advance_before_notify()
     let mut fault = SplitCasFault::new(&mut os);
     fault.fail_payload_cas = false;
     assert_eq!(
-        node.classes.raise_semsurf_value(&rec_raise, 2, 10, 20, &mut fault),
+        node.classes
+            .raise_semsurf_value(&rec_raise, 2, 10, 20, &mut fault),
         Err(status::INVALID_STATE)
     );
     assert_eq!(fault.u64_cas_calls, 2);
-    assert_eq!(node.classes.peek_semsurf_value(&rec_raise, 2, &fault), Err(status::INVALID_STATE));
+    assert_eq!(
+        node.classes.peek_semsurf_value(&rec_raise, 2, &fault),
+        Err(status::INVALID_STATE)
+    );
 
     // 1b) `atomic_set_split_32`: if a concurrent writer already raised
     // maxSubmitted past desired (`prev > desired`), rollback sees `Ok(prev > desired)`
@@ -5168,8 +5173,8 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     );
 
     let callback_handle = 0xdaa1;
-    let callback_fn     = 1;
-    let callback_arg    = 42;
+    let callback_fn = 1;
+    let callback_arg = 42;
     for (index, wait_val, new_val) in [(0, 50, 60), (8, 20, 0x1_0000_0050)] {
         node.classes
             .pin_semsurf_atomic_backing(&rec_split, index, &mut os)
@@ -5177,20 +5182,20 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
         node.classes
             .add_semsurf_waiter(
                 SemSurfWaiter {
-                    semsurf_id:        rec_split.id,
-                    gpu:               node.classes.find(cl, callback_handle).unwrap().gpu_id,
-                    client:            cl,
-                    handle:            callback_handle,
+                    semsurf_id: rec_split.id,
+                    gpu: node.classes.find(cl, callback_handle).unwrap().gpu_id,
+                    client: cl,
+                    handle: callback_handle,
                     index,
                     wait_val,
                     new_val,
-                    notify_handle:     0,
+                    notify_handle: 0,
                     callback_fn,
                     callback_arg,
-                    os_record:         0,
+                    os_record: 0,
                     event_reservation: 0,
-                    atomic_pinned:     true,
-                    order:             0,
+                    atomic_pinned: true,
+                    order: 0,
                 },
                 &mut os,
             )
@@ -5239,19 +5244,20 @@ fn sem_surf_round6_waiter_busy_retry_retains_and_permanent_errors_retire() {
     os.posted_semsurf_errors.clear();
     let mut reservations = 0;
     assert_eq!(
-        node.classes.poll_ready_semsurf_waiters_with_callback_reservations(
-            None,
-            &mut os,
-            fired.len(),
-            |_| {
-                reservations += 1;
-                Some(reservations)
-            },
-            |i, completion, reservation| {
-                assert_eq!(reservation.is_some(), completion.callback_fn != 0);
-                fired[i] = completion;
-            },
-        ),
+        node.classes
+            .poll_ready_semsurf_waiters_with_callback_reservations(
+                None,
+                &mut os,
+                fired.len(),
+                |_| {
+                    reservations += 1;
+                    Some(reservations)
+                },
+                |i, completion, reservation| {
+                    assert_eq!(reservation.is_some(), completion.callback_fn != 0);
+                    fired[i] = completion;
+                },
+            ),
         4
     );
     assert_eq!(reservations, 2);
