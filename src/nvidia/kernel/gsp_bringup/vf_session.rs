@@ -2266,7 +2266,7 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
     let hi = regs.rd(r + 0x84);
     let submit = regs.rd(r + 0x88);
     let base = (u64::from(hi & 0xff) << 32) | u64::from(lo & !0xfff);
-    let count = u64::from((submit & 0xffff).min(256));
+    let count = u64::from(submit & 0xffff);
     if base == 0 {
         return if state.pending { Err(EIO) } else { Ok(()) };
     }
