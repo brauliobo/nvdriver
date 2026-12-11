@@ -376,6 +376,8 @@ struct VfChannel {
     runlist: u32,
     instance: VfChannelBacking,
     userd: VfChannelBacking,
+    /// A FIFO_UPDATE_CHANNEL_INFO moved the USERD where the VF record cannot follow it.
+    userd_lost: bool,
     owned_method: u64,
     owned_method_bytes: u64,
     pdb_scan_on_submit: bool,
@@ -1479,6 +1481,7 @@ fn forward_vf_control(
     if cmd == CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB {
         return NvStatus::NOT_SUPPORTED;
     }
+    let named = (rd32(p, 0), rd32(p, 4));
     let st = if matches!(cmd, CTRL_CMD_GPU_PROMOTE_CTX | CTRL_CMD_GPU_INITIALIZE_CTX) {
         let Ok(mut translated) = ga10x_mem::params(p.len()) else {
             return status::NO_MEMORY;
@@ -1493,10 +1496,14 @@ fn forward_vf_control(
         rm_status(gpu.rm_control(client, object, cmd, p))
     };
     let channel = if st == NvStatus::OK && cmd == FIFO_UPDATE_CHANNEL_INFO {
-        follow_vf_userd_update(gpu, slot, rd32(p, 0), rd32(p, 4))
+        follow_vf_userd_update(gpu, slot, named.0, named.1)
     } else {
         channel
     };
+    if let Some(ch) = channel.filter(|ch| ch.userd_lost) {
+        gpu.vf.slots[ch.gfid].control_publication = Some((ch.client, ch.handle));
+        return status::INVALID_ADDRESS;
+    }
     if st == NvStatus::OK
         && let Some(ch) = channel
         && !patch_vf_channel_hw_gfid(gpu, ch)
@@ -1509,12 +1516,16 @@ fn forward_vf_control(
 /// FIFO_UPDATE_CHANNEL_INFO moves the USERD of the channel its parameters name. Stock CPU-RM
 /// rebuilds that channel's USERD descriptor once GSP-RM accepts the control
 /// (`subdeviceCtrlCmdFifoUpdateChannelInfo_IMPL`); the VF record follows the RAMFC USERD GSP-RM
-/// wrote, so the runlist is patched with it. A USERD outside the VF leaves none, and the runlist
-/// patch stays pending.
+/// wrote, so the runlist is patched with it. A USERD the record cannot follow (outside the VF,
+/// not in video memory, or unreadable) marks it lost: the control fails and the channel's
+/// publication stays pending until the channel is freed.
 fn follow_vf_userd_update(gpu: &mut Ga10xGpu, slot: VfVmmuSlot, client: u32, handle: u32) -> Option<VfChannel> {
     let ch = gpu.vf.channels.iter_mut().find(|ch| ch.client == client && ch.handle == handle)?;
     let ramfc = ch.instance.address(RAMFC_USERD, 8).map(|addr| gpu.mem.rd64(addr));
-    ch.userd = ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)).unwrap_or(VfChannelBacking::EMPTY);
+    match ramfc.and_then(|ramfc| ramfc_userd(slot, ramfc)) {
+        Some(userd) => ch.userd = userd,
+        None => ch.userd_lost = true,
+    }
     Some(*ch)
 }
 
@@ -2040,6 +2051,7 @@ fn alloc_vf_channel(
         runlist,
         instance: VfChannelBacking::EMPTY,
         userd: VfChannelBacking::EMPTY,
+        userd_lost: false,
         owned_method: 0,
         owned_method_bytes: 0,
         pdb_scan_on_submit: true,
@@ -2284,6 +2296,9 @@ fn patch_vf_runlist_gfids(gpu: &mut Ga10xGpu, runlist: u32) -> Result<(), i32> {
         let Some(ch) = lookup(e2 & 0xfff) else {
             continue;
         };
+        if ch.userd_lost {
+            return Err(EIO);
+        }
         let Some((userd, inst)) = ch.runlist_addresses() else {
             continue;
         };
@@ -4260,6 +4275,53 @@ mod tests {
                 assert!(gpu.vf.pending_pde_copies[gfid].active());
                 assert_eq!(free_vf_object_settling_copy(gpu, gfid, slot, 0, client, 3), NvStatus::OK);
                 assert!(!gpu.vf.pending_pde_copies[gfid].active());
+            });
+        });
+    }
+
+    #[test]
+    fn a_userd_move_the_record_cannot_follow_fails_and_holds_the_channel() {
+        const GPU: u32 = 7;
+        const ROOT: u32 = 0x1234_0001;
+        const SUBDEVICE: u32 = 0xcaf0_0020;
+        const CHANNEL: u32 = 0xcaf0_0030;
+        let alloc_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 120];
+        let control_reply = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 32];
+        let replies = [(func::GSP_RM_ALLOC, 0, &alloc_reply[..]), (func::GSP_RM_CONTROL, 0, &control_reply[..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let _pool = crate::rmapi_node::lock_test_engine_pool();
+                let _rmapi = crate::rmapi_node::test_rmapi_node();
+                let gpu = ga10x::get(GPU).unwrap();
+                gpu.vf.slots[G1] = ready_slot();
+                let mut root = [0; 0x30];
+                for off in [0, 4, 8] {
+                    wr32(&mut root, off, ROOT);
+                }
+                wr32(&mut root, 12, 0x41);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2b, &mut root, &mut []),
+                    Some(VfEscapeOutcome::Complete(NvStatus::OK))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                let firmware = gpu.vf.firmware_client(G1, ROOT).unwrap();
+                gpu.vf.channels[0] = VfChannel { gfid: G1, client: firmware, handle: CHANNEL, ..gpu.vf.channels[0] };
+                let mut top = [0; 0x20];
+                for (off, value) in [(0, ROOT), (4, SUBDEVICE), (8, FIFO_UPDATE_CHANNEL_INFO)] {
+                    wr32(&mut top, off, value);
+                }
+                let mut info = [0; 32];
+                wr32(&mut info, 0, ROOT);
+                wr32(&mut info, 4, CHANNEL);
+                assert_eq!(
+                    forward_escape_gfid(GPU, Some(G1), 0x2a, &mut top, &mut info),
+                    Some(VfEscapeOutcome::Complete(status::INVALID_ADDRESS))
+                );
+                let gpu = ga10x::get(GPU).unwrap();
+                assert!(gpu.vf.channels[0].userd_lost);
+                assert_eq!(gpu.vf.slots[G1].control_publication, Some((firmware, CHANNEL)));
+                gpu.vf.channels[0] = VfChannel { client: 0, ..gpu.vf.channels[0] };
+                gpu.vf.slots[G1].control_publication = None;
             });
         });
     }
