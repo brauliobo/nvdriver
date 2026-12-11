@@ -84,23 +84,27 @@ impl BitmapWords {
 #[derive(Default)]
 pub struct VmmuOwnership {
     key: u32,
+    active: bool,
     table: BitmapWords,
     valid: BitmapWords,
 }
 
 impl VmmuOwnership {
     pub fn release(&mut self) {
-        self.key = 0;
+        self.active = false;
         self.table.known = 0;
-        self.valid.known = 0;
     }
 
     fn bind(&mut self, gfid: u32, words: u32, turing_registers: bool) -> Result<(), NvStatus> {
         let key = ((turing_registers as u32) << 31) | (gfid << 16) | words;
-        if self.key != 0 && self.key != key {
-            return Err(status::INVALID_STATE);
+        if self.key != key {
+            if self.active {
+                return Err(status::INVALID_STATE);
+            }
+            self.valid.known = 0;
+            self.key = key;
         }
-        self.key = key;
+        self.active = true;
         Ok(())
     }
 }
@@ -560,6 +564,18 @@ mod tests {
             Ok(())
         );
         assert_eq!(io.writes, [(0x001f_0008, u32::MAX)]);
+
+        assert_eq!(
+            config.clear(&mut io, &mut ownership, 1, 32 * config.segment_bytes()),
+            Ok(())
+        );
+        ownership.release();
+        io.writes.clear();
+        assert_eq!(
+            config.program(&mut io, &mut ownership, 1, 0, config.segment_bytes()),
+            Ok(())
+        );
+        assert_eq!(io.writes, [(0x001f_0008, 1)]);
     }
 
     #[test]
