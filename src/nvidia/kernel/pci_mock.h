@@ -78,7 +78,8 @@ struct resource {struct resource *child; resource_size_t start,end; unsigned lon
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+enum pci_channel_state { pci_channel_io_normal, pci_channel_io_frozen, pci_channel_io_perm_failure };
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;enum pci_channel_state error_state;bool master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
 unsigned int saves;
@@ -207,8 +208,8 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 /* The device's max DMA segment size (the mock maps no scatterlists). */
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
-static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
-static bool pci_channel_offline(struct pci_dev *p){return p->disconnected;}
+static bool pci_dev_is_disconnected(struct pci_dev*p){return p->error_state == pci_channel_io_perm_failure;}
+static bool pci_channel_offline(struct pci_dev *p){return p->error_state != pci_channel_io_normal;}
 static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}
 static int pci_save_state(struct pci_dev *p)

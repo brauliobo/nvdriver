@@ -2,6 +2,8 @@
 
 Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.3+.
 
+The optional `make vfio-vgpu` target requires configured Linux 6.17 or newer headers with `CONFIG_PCI_IOV=y` and `CONFIG_VFIO_PCI_CORE=y` or `m`. It uses the VFIO PCI core device-token API introduced in 6.17. For VFIO cdev use, also enable `CONFIG_IOMMUFD` and `CONFIG_VFIO_DEVICE_CDEV`. For legacy VFIO groups, enable `CONFIG_VFIO_GROUP` and `CONFIG_VFIO_IOMMU_TYPE1`.
+
 ## Stock-parity version-independent patterns
 
 Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogether, we mirror stock directly:

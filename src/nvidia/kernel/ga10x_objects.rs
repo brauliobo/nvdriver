@@ -1008,17 +1008,16 @@ pub(crate) fn tsg_alloc(
         let _ = fw::wr32(params, 0, 0);
         let _ = fw::wr32(params, 4, 0);
     }
-    let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
+    let reply = g.rm_alloc_staged(client, parent, object, 0xa06c, params);
+    let result = reply.map_err(|(error, _)| error);
     crate::gsp_route::trace(
         b"tsg: GSP-RM alloc (object, status, params bytes, engineType)\0",
         object,
-        st,
+        result.unwrap_or(0),
         params.len() as u32,
         fw::rd32(params, 12).unwrap_or(0),
     );
-    if st != 0 {
-        return Ok(st);
-    }
+    let Some(lifetime) = RmObjectLifetime::after_alloc(reply) else { return result };
     let vas = if params.len() >= 12 {
         fw::rd32(params, 8).unwrap_or(0)
     } else {
@@ -1035,7 +1034,7 @@ pub(crate) fn tsg_alloc(
         t.client = client;
         t.handle = object;
         t.parent = parent;
-        t.lifetime = RmObjectLifetime::Live;
+        t.lifetime = lifetime;
         t.implicit = false;
         t.privileged = admin;
         t.engine = engine;
@@ -1045,6 +1044,9 @@ pub(crate) fn tsg_alloc(
         t.ctx_promoted = false;
         t.ctx = [0; 3];
         t.subctx = 0;
+    }
+    if lifetime != RmObjectLifetime::Live {
+        return result;
     }
     let mut p = [0u8; 0x58];
     let mut r = Ok(0u32);
@@ -1079,7 +1081,9 @@ pub(crate) fn tsg_alloc(
         Ok(0) => Ok(0),
         other => {
             // undo: GSP-RM's group goes, and its kernel-side memory only once GSP-RM freed it
-            let freed = g.rm_free(client, parent, object);
+            let freed = g.rm_free_confirmed(client, parent, object);
+            let t = &mut g.objs.tsg[slot];
+            t.lifetime.observe_free(crate::ga10x::is_ga10x_ambiguous_staged(freed));
             if freed == Ok(0) {
                 tsg_release(g, slot);
             }

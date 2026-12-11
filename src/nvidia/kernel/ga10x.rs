@@ -2129,6 +2129,7 @@ impl Ga10xGpu {
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
         if !crate::gsp_bringup::retire_pf_vfs(self) {
+            crate::ga10x_events::stop(self, true);
             return (true, 0);
         }
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are

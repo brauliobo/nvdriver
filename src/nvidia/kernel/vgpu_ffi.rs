@@ -219,23 +219,23 @@ impl VgpuHostBackend for KernelVgpuBackend {
         }
     }
 
-    fn hw_bar0_read32(&mut self, offset: u64) -> Option<u32> {
+    fn hw_bar0_read32(&mut self, offset: u64) -> Result<Option<u32>, i32> {
         let mut val = 0u32;
         let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_read32(self.cb_ctx, offset, &mut val) };
         if rc == 0 {
-            Some(val)
+            Ok(Some(val))
         } else {
-            None
+            Err(rc)
         }
     }
 
     fn hw_bar0_write32(&mut self, offset: u64, val: u32) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
         if offset == nv_rs_core::vgpu_mediator::bar0_reg::VF_USERMODE_DOORBELL {
-            let tok = crate::gsp_bringup::prepare_vf_doorbell(self.pf_gpu_id, self.gfid, val)
-                .ok_or(EBUSY)?;
-            let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, tok) };
-            return if rc < 0 { Err(rc) } else { Ok(()) };
+            return crate::gsp_bringup::submit_vf_doorbell(self.pf_gpu_id, self.gfid, val, |token| {
+                let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, token) };
+                if rc < 0 { Err(rc) } else { Ok(()) }
+            });
         }
         let rc = unsafe { nv_rs_vgpu_cb_hw_bar0_write32(self.cb_ctx, offset, val) };
         if rc < 0 {
@@ -628,24 +628,19 @@ pub unsafe extern "C" fn nv_rs_vgpu_ffi_bar0_read(
     };
     let session = unsafe { &mut *slot.session };
     let mut backend = KernelVgpuBackend::new(slot);
+    let mut read = |addr| session.bar0_read32_with_backend(addr, &mut backend).map(u64::from);
     let val = match size {
         1 | 2 | 4 => {
-            let aligned = offset & !3u64;
-            let shift = ((offset & 3) * 8) as u32;
-            let w = session.bar0_read32_with_backend(aligned, &mut backend);
-            let mask = match size {
-                1 => 0xffu64,
-                2 => 0xffffu64,
-                _ => 0xffff_ffffu64,
-            };
-            ((w as u64) >> shift) & mask
+            let shift = (offset & 3) * 8;
+            let mask = (1u64 << (size * 8)) - 1;
+            read(offset & !3).map(|word| (word >> shift) & mask)
         }
-        8 => {
-            let lo = session.bar0_read32_with_backend(offset, &mut backend) as u64;
-            let hi = session.bar0_read32_with_backend(offset + 4, &mut backend) as u64;
-            lo | (hi << 32)
-        }
+        8 => read(offset).and_then(|lo| read(offset + 4).map(|hi| lo | (hi << 32))),
         _ => return EINVAL,
+    };
+    let val = match val {
+        Ok(val) => val,
+        Err(rc) => return rc,
     };
     unsafe { ptr::write(val_out, val) };
     0

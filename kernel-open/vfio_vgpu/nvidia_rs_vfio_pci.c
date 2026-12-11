@@ -277,8 +277,7 @@ static int nv_rs_vfio_hw_bar0_read32(void *opaque, u64 offset, u32 *val_out)
 		return -EINVAL;
 	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
 		return -ENODEV;
-	*val_out = ioread32(nv_vdev->bar0_io + offset);
-	return 0;
+	return vfio_pci_core_ioread32(&nv_vdev->core_vdev, true, val_out, nv_vdev->bar0_io + offset);
 }
 
 static int nv_rs_vfio_hw_bar0_write32(void *opaque, u64 offset, u32 val)
@@ -289,8 +288,7 @@ static int nv_rs_vfio_hw_bar0_write32(void *opaque, u64 offset, u32 val)
 		return -EINVAL;
 	if (!nv_vdev->bar0_io || offset + 4 > (u64)nv_vdev->bar0_len)
 		return -ENODEV;
-	iowrite32(val, nv_vdev->bar0_io + offset);
-	return 0;
+	return vfio_pci_core_iowrite32(&nv_vdev->core_vdev, true, val, nv_vdev->bar0_io + offset);
 }
 
 static void nv_rs_vfio_inject_irq(void *opaque, u32 vector)
@@ -575,7 +573,7 @@ static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 		if (ret)
 			goto unlock;
 	}
-	if (nv_vdev->retirement->action != NV_RS_VFIO_RETIRE_NONE || nv_vdev->guest_access) {
+	if (nv_vdev->retirement->action != NV_RS_VFIO_RETIRE_NONE) {
 		ret = -EBUSY;
 		goto unlock;
 	}
@@ -600,6 +598,8 @@ static int nv_rs_vfio_attach_ioas(struct vfio_device *core_vdev, u32 *pt_id)
 			nv_rs_vfio_request_retirement_locked(nv_vdev, NV_RS_VFIO_RETIRE_MEDIATOR, false);
 		goto destroy_access;
 	}
+	if (nv_vdev->guest_access)
+		iommufd_access_destroy(nv_vdev->guest_access);
 	nv_vdev->guest_access = access;
 	goto unlock;
 
