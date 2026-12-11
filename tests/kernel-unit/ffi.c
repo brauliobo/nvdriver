@@ -149,6 +149,9 @@ int nv_rs_pci_pramin_read64(void *pci, u32 selector, u32 window, u32 offset, u64
             *value = ((u64)(window + 1) << 12) | 4;
         else
             abort();
+    } else if (window == 0x1000 && offset == 0x700098) {
+        /* NV_RAMIN_SC_PDB_VALID of an instance block at base - 0x200: no subcontext */
+        *value = 0;
     } else {
         if (window != 0x1000 || offset != 0x700000)
             abort();

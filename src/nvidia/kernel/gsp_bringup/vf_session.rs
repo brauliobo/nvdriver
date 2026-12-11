@@ -1273,22 +1273,71 @@ fn dispatch_vf_escape(
     params: &mut [u8],
 ) -> NvStatus {
     let client = rd32(top, 0);
-    let pending = &gpu.vf.pending_pde_copies[gfid];
     match escape {
         0x2b => match gpu.vf.client(gfid, client) {
             Some(i) => forward_vf_alloc(gpu, i, rd32(top, 4), rd32(top, 8), rd32(top, 12), params),
             None => status::INVALID_CLIENT,
         },
         0x29 if rd32(top, 8) == VF_TEMPORARY_VAS_HANDLE => status::INVALID_OBJECT_HANDLE,
-        0x29 if !pending.permits_guest_free(client) => status::INVALID_STATE,
         0x29 => gpu.vf.client(gfid, client).map_or(status::INVALID_CLIENT, |i| {
-            free_vf_object(gpu, i, rd32(top, 4), rd32(top, 8))
+            free_vf_object_settling_copy(gpu, gfid, slot, i, rd32(top, 4), rd32(top, 8))
         }),
         _ => match gpu.vf.active_client(gfid, client) {
             Ok(i) => forward_vf_client_escape(gpu, i, slot, escape, top, params),
             Err(st) => st,
         },
     }
+}
+
+/// A free by the client of an unfinished reserved-PDE copy first publishes a copy GSP-RM
+/// accepted. A copy whose outcome GSP-RM never confirmed is retired by a successful free of that
+/// client or of the copy's address space, which takes the copied directories with it.
+#[inline(never)]
+fn free_vf_object_settling_copy(
+    gpu: &mut Ga10xGpu,
+    gfid: Gfid,
+    slot: VfVmmuSlot,
+    i: usize,
+    parent: u32,
+    object: u32,
+) -> NvStatus {
+    let client = gpu.vf.clients[i].handle;
+    let pending = &gpu.vf.pending_pde_copies[gfid];
+    if pending.permits_guest_free(client) {
+        return free_vf_object(gpu, i, parent, object);
+    }
+    if pending.confirmed {
+        return match publish_pending_pde_copy(gpu, gfid, slot) {
+            Ok(()) => free_vf_object(gpu, i, parent, object),
+            Err(st) => st,
+        };
+    }
+    if object != client && object != pending.handle {
+        return status::INVALID_STATE;
+    }
+    let st = free_vf_object(gpu, i, parent, object);
+    if st == NvStatus::OK {
+        gpu.vf.pending_pde_copies[gfid].clear();
+    }
+    st
+}
+
+/// Publishes the reserved PDEs of a copy GSP-RM accepted, from the request the guest sent.
+#[inline(never)]
+fn publish_pending_pde_copy(gpu: &mut Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot) -> Result<(), NvStatus> {
+    let Ok(mut backing) = ga10x_mem::params(COPY_PDES_BYTES) else {
+        return Err(status::NO_MEMORY);
+    };
+    let block = backing.get();
+    let pending = &gpu.vf.pending_pde_copies[gfid];
+    copy(block, &pending.request);
+    let pre_entries = pending.pre_entries;
+    let mut levels = [(0, 0, 0); COPY_PDE_LEVELS];
+    translate_reserved_pdes(slot, block, &mut levels)?;
+    reconcile_vf_reserved_pdes(gpu, gfid, slot, rd64(block, 0x10), &levels, pre_entries)
+        .map_err(|error| rm_status(Err(error)))?;
+    gpu.vf.pending_pde_copies[gfid].clear();
+    Ok(())
 }
 
 fn forward_vf_alloc(
@@ -1658,8 +1707,8 @@ fn forward_vf_copy_server_reserved_pdes(
         space.reserved_va_lo = virt_lo;
         store_reserved_pde_levels(&mut space.reserved_levels, &levels);
     }
-    if let Err(error) = rewrite {
-        return rm_status(Err(error));
+    if rewrite.is_err() {
+        return status::BUSY_RETRY;
     }
     if free != NvStatus::OK {
         return free;
@@ -2118,10 +2167,29 @@ fn write_channel_memdesc(
 }
 
 /// Whether a VF channel that is not confirmed freed runs on one of the page-directory roots
-/// `roots` (framebuffer SPAs; zero names none). Its instance block holds the root as a VF GPA.
+/// `roots` (framebuffer SPAs; zero names none). Its instance block holds the roots as VF GPAs.
 fn vf_root_in_use(gpu: &Ga10xGpu, gfid: Gfid, slot: VfVmmuSlot, roots: [u64; 2]) -> Result<bool, i32> {
     for ch in gpu.vf.channels.iter().filter(|ch| ch.client != 0 && ch.gfid == gfid) {
-        let root = gpu.mem.rd64_checked(ch.instance.address(0x200, 8).ok_or(EIO)?)?;
+        let read = |off| gpu.mem.rd64_checked(ch.instance.address(off, 8).ok_or(EIO)?);
+        if instance_uses_root(read, slot, roots)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The main page directory (`NV_RAMIN_PAGE_DIR_BASE`, +0x200) and every subcontext one whose
+/// `NV_RAMIN_SC_PDB_VALID` bit (+0x298) is set (`NV_RAMIN_SC_PAGE_DIR_BASE`, +0x2a0 + 16 * sc),
+/// as laid out in the published `dev_ram.h`, each a video-memory (target 0) VF GPA.
+fn instance_uses_root(
+    mut read: impl FnMut(u64) -> Result<u64, i32>,
+    slot: VfVmmuSlot,
+    roots: [u64; 2],
+) -> Result<bool, i32> {
+    let valid = read(0x298)?;
+    let subcontexts = (0..64).filter(|sc| valid >> sc & 1 != 0).map(|sc| 0x2a0 + sc * 16);
+    for off in core::iter::once(0x200).chain(subcontexts) {
+        let root = read(off)?;
         let spa = (root & 3 == 0).then(|| slot.spa(root & 0xff_ffff_f000, 1)).flatten();
         if spa.is_some_and(|spa| roots.contains(&spa)) {
             return Ok(true);
@@ -3907,13 +3975,14 @@ mod tests {
                     gpu.mem.regs = Regs((&raw mut pramin).cast());
                     gpu.vf.slots[gfid] = slot;
                     assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
-                    assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut request), status::INVALID_STATE);
+                    assert_eq!(forward_vf_copy_server_reserved_pdes(gpu, 0, slot, 3, &mut request), status::BUSY_RETRY);
                     let pending = &gpu.vf.pending_pde_copies[gfid];
                     assert!(pending.active() && pending.confirmed && !pending.published);
                     assert_eq!(gpu.vf.slots[gfid].pdb_flush_pending, write_error != 0);
                     assert_eq!(pramin.pde, pde);
                     assert_eq!(pramin.writes, 0);
                     assert_eq!(complete_vf_pending_page_updates(gpu, gfid), Err(status::INVALID_STATE));
+
                 });
             });
         }
@@ -4158,5 +4227,43 @@ mod tests {
         assert!(ramfc_userd(slot, slot.base + gpa + 2).is_none());
         assert!(ramfc_userd(slot, slot.base - 0x200).is_none());
         assert!(ramfc_userd(slot, slot.base + slot.bytes).is_none());
+    }
+
+    #[test]
+    fn a_root_named_only_by_a_valid_subcontext_is_in_use() {
+        let slot = ready_slot();
+        let roots = [slot.base + 0x1000, 0];
+        let instance = |valid: u64, subcontext: u64| {
+            move |off: u64| -> Result<u64, i32> {
+                Ok(match off {
+                    0x298 => valid,
+                    0x2f0 => subcontext,
+                    _ => 0x2,
+                })
+            }
+        };
+        assert_eq!(instance_uses_root(instance(1 << 5, 0x1000), slot, roots), Ok(true));
+        assert_eq!(instance_uses_root(instance(0, 0x1000), slot, roots), Ok(false));
+        assert_eq!(instance_uses_root(instance(1 << 5, 0x1002), slot, roots), Ok(false));
+        assert_eq!(instance_uses_root(|_| Err(EIO), slot, roots), Err(EIO));
+    }
+
+    #[test]
+    fn an_unconfirmed_pde_copy_is_retired_only_by_freeing_its_client_or_address_space() {
+        let (gpu_id, gfid, client) = (7, G1, 9);
+        let replies = [(func::FREE, 0, &[0; 16][..])];
+        crate::ga10x_gsp::with_test_rpc_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let gpu = ga10x::get(gpu_id).unwrap();
+                let slot = ready_slot();
+                gpu.vf.slots[gfid] = slot;
+                assert_eq!(gpu.vf.record_client_alloc(0, gfid, client, client, Ok(0)), Ok(0));
+                gpu.vf.pending_pde_copies[gfid].record(client, 3, 3, &[0; COPY_PDES_BYTES], [0; 3]);
+                assert_eq!(free_vf_object_settling_copy(gpu, gfid, slot, 0, client, 7), status::INVALID_STATE);
+                assert!(gpu.vf.pending_pde_copies[gfid].active());
+                assert_eq!(free_vf_object_settling_copy(gpu, gfid, slot, 0, client, 3), NvStatus::OK);
+                assert!(!gpu.vf.pending_pde_copies[gfid].active());
+            });
+        });
     }
 }
