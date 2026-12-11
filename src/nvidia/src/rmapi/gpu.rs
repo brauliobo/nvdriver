@@ -6470,10 +6470,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
     entry_ids: ObjectIdentities<A>,
-    /// Per `entries` slot, the GPU whose teardown frees the object: the nearest device on its
-    /// parent chain, else its own GPU. Stock `rmapiDelPendingDevices` frees whole device
-    /// subtrees, and a duplicate keeps its source GPU (`gpuresCopyConstruct`).
-    entry_owners: DynVec<u32, A>,
+    /// Per `entries` slot, the GPU of the device whose subtree holds the object, if any. Stock
+    /// `rmapiDelPendingDevices` frees whole device subtrees, and a duplicate keeps its source GPU
+    /// (`gpuresCopyConstruct`); an object outside every device belongs to its own GPU.
+    entry_devices: DynVec<Option<u32>, A>,
     spaces: Slab<SpaceEntry, 0, A>,
     next_space_id: u64,
     p2p: Slab<P2pEntry, 0, A>,
@@ -6544,7 +6544,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             entry_ids: ObjectIdentities::new(),
-            entry_owners: DynVec::new(),
+            entry_devices: DynVec::new(),
             spaces: Slab::new(),
             next_space_id: 1,
             p2p: Slab::new(),
@@ -8777,17 +8777,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .entries
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
-        let owner = match self.entry_slot(entry.client, entry.parent) {
-            Some(parent) if entry.kind != Kind::Device => self.entry_owners[parent],
-            _ => entry.gpu_id,
+        let device = match entry.kind {
+            Kind::Device => Some(entry.gpu_id),
+            _ => self
+                .entry_slot(entry.client, entry.parent)
+                .and_then(|parent| self.entry_devices[parent]),
         };
-        while self.entry_owners.len() <= slot {
-            if !self.entry_owners.try_push(0) {
+        while self.entry_devices.len() <= slot {
+            if !self.entry_devices.try_push(None) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
         self.entry_ids.assign(slot)?;
-        self.entry_owners[slot] = owner;
+        self.entry_devices[slot] = device;
         self.entries[slot] = Some(entry);
         self.entry_index.insert(entry.client, entry.handle, slot);
         Ok(())
@@ -8806,7 +8808,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.entries.iter().enumerate().find_map(|(slot, entry)| {
             entry.filter(|entry| {
                 entry.kind == Kind::Device
-                    && self.entry_owners[slot] == gpu_id
+                    && self.slot_owner(slot, entry) == gpu_id
                     && pred(entry.client)
             })
         })
@@ -10008,10 +10010,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.consume_dma_map(client, dma, 0, va, size)
             .map(|(r, _)| r)
     }
-    /// The GPU whose teardown frees `(client, handle)`; see `entry_owners`.
+    /// The GPU whose teardown frees the object in `slot`, and whose ring queues its callbacks.
+    fn slot_owner(&self, slot: usize, entry: &Entry) -> u32 {
+        self.entry_devices[slot].unwrap_or(entry.gpu_id)
+    }
+    /// The GPU whose teardown frees `(client, handle)`; see [`Self::slot_owner`].
     pub fn gpu_owner(&self, client: u32, handle: u32) -> Option<u32> {
-        self.entry_slot(client, handle)
-            .map(|slot| self.entry_owners[slot])
+        let slot = self.entry_slot(client, handle)?;
+        Some(self.slot_owner(slot, self.entries[slot].as_ref()?))
     }
     fn owned_by_gpu(&self, entry: &Entry, gpu_id: u32) -> bool {
         self.gpu_owner(entry.client, entry.handle) == Some(gpu_id)
@@ -10050,17 +10056,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.remove_semsurf_bindings(engine, |b| {
             b.client == client && (b.sem_surf == handle || b.channel == handle)
         });
+        let owner = self.gpu_owner(client, handle)?;
         let entry = self.remove(client, handle)?;
         if entry.kind == Kind::SemaphoreSurface {
-            self.release_semsurf_object(&entry, os, engine);
+            self.release_semsurf_object(&entry, owner, os, engine);
         }
         Some(entry)
     }
 
+    /// Releases a removed semaphore surface; `owner` is the GPU whose ring queued its callbacks.
     #[inline(never)]
     fn release_semsurf_object(
         &mut self,
         entry: &Entry,
+        owner: u32,
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
     ) {
@@ -10085,7 +10094,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         if entry.instance != 0 {
             self.remove_semsurf_handle_waiters(entry.client, entry.handle, entry.instance, os);
-            os.cancel_kernel_event(entry.gpu_id, entry.client, entry.handle);
+            os.cancel_kernel_event(owner, entry.client, entry.handle);
             self.release_semsurf_ref(entry.instance, os, engine);
         }
     }
@@ -10133,10 +10142,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.client == client {
+                    let owner = self.slot_owner(idx, &entry);
                     let _ = self.entries.clear_slot(idx);
                     self.entry_index.remove(entry.client, entry.handle, idx);
                     if entry.kind == Kind::SemaphoreSurface {
-                        self.release_semsurf_object(&entry, os, engine);
+                        self.release_semsurf_object(&entry, owner, os, engine);
                     }
                 }
             }
@@ -10211,7 +10221,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         );
         for slot in 0..self.entries.len() {
             if let Some(entry) = self.entries[slot] {
-                if self.entry_owners[slot] == gpu_id && !should_skip_client(entry.client) {
+                if self.slot_owner(slot, &entry) == gpu_id && !should_skip_client(entry.client) {
                     self.remove_object_with(entry.client, entry.handle, os, engine);
                 }
             }

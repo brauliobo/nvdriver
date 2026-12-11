@@ -9864,6 +9864,129 @@ fn gsp_gpu_teardown_frees_duplicates_parented_under_the_gpu_whatever_their_sourc
     assert_eq!(node.classes.find(cl, surface).unwrap().gpu_id, gpu_b);
 }
 
+fn dup_semsurf(
+    node: &mut Node,
+    os: &mut dyn OsMemory,
+    who: Caller,
+    cl: u32,
+    parent: u32,
+    handle: u32,
+    src: u32,
+) {
+    let mut dup = [0u8; 28];
+    for (i, value) in [cl, parent, handle, cl, src].into_iter().enumerate() {
+        dup[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut eng = TestEngine::active();
+    assert_eq!(
+        run_escape(
+            node,
+            os,
+            &mut eng,
+            who,
+            escape::RM_DUP_OBJECT,
+            &mut dup,
+            &mut []
+        ),
+        0
+    );
+}
+
+#[test]
+fn semsurf_ownership_comes_only_from_a_device_and_cancels_on_the_owner_ring() {
+    struct CancelOs<'a> {
+        inner: &'a mut TestOs,
+        canceled: Vec<(u32, u32, u32)>,
+    }
+    impl OsMemory for CancelOs<'_> {
+        forward_page_memory!();
+        forward_memory!(kernel_read_u64_status, kernel_write);
+
+        fn cancel_kernel_event(&mut self, gpu: u32, client: u32, handle: u32) {
+            self.canceled.push((gpu, client, handle));
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    let g_a = ga106(0, 0x131d);
+    let g_b = ga106(1, 0x232d);
+    let (gpu_a, gpu_b) = (g_a.card.gpu_id, g_b.card.gpu_id);
+    node.gpus.add(g_a).unwrap();
+    node.gpus.add(g_b).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(329, true, 3);
+    let mut os = TestOs::default();
+    let mut eng = TestEngine::active();
+    let cl = root(&mut node, &who);
+    let (dev_a, sub_a) = subdevice_on(&mut node, &who, cl, 0);
+    let (dev_b, sub_b) = subdevice_on(&mut node, &who, cl, 1);
+    let (surface_a, surface_b) = (0x4e01u32, 0x4e02u32);
+    for (device, sub, backing, surface) in [
+        (dev_a, sub_a, 0x3e01u32, surface_a),
+        (dev_b, sub_b, 0x3e02, surface_b),
+    ] {
+        let class_params = [
+            (
+                device,
+                backing,
+                memory::CLASS_SYSTEM,
+                sysmem_params(0x1000).to_vec(),
+            ),
+            (
+                sub,
+                surface,
+                CLASS_SEMAPHORE_SURFACE,
+                surface_params(backing).to_vec(),
+            ),
+        ];
+        for (parent, handle, class, mut params) in class_params {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    parent,
+                    handle,
+                    class,
+                    &mut params
+                ),
+                0
+            );
+        }
+    }
+
+    // An alias parented by the client sits outside every device and belongs to its source GPU A;
+    // a duplicate of B's surface under that alias inherits no device and stays on its own GPU B.
+    let (outside, child, under_a) = (0x4e03u32, 0x4e04u32, 0x4e05u32);
+    dup_semsurf(&mut node, &mut os, who, cl, cl, outside, surface_a);
+    dup_semsurf(&mut node, &mut os, who, cl, outside, child, surface_b);
+    dup_semsurf(&mut node, &mut os, who, cl, sub_a, under_a, surface_b);
+    assert_eq!(node.classes.gpu_owner(cl, outside), Some(gpu_a));
+    assert_eq!(node.classes.gpu_owner(cl, child), Some(gpu_b));
+    assert_eq!(node.classes.find(cl, under_a).unwrap().gpu_id, gpu_b);
+    assert_eq!(node.classes.gpu_owner(cl, under_a), Some(gpu_a));
+
+    // Freeing a duplicate cancels its callbacks on the ring of the GPU that queued them.
+    let mut cancel_os = CancelOs {
+        inner: &mut os,
+        canceled: Vec::new(),
+    };
+    assert_eq!(
+        free_handle(&mut node, &mut cancel_os, &mut eng, who, cl, sub_a, under_a),
+        0
+    );
+    assert_eq!(cancel_os.canceled, [(gpu_a, cl, under_a)]);
+
+    node.classes
+        .remove_gpu_except(gpu_b, |_| false, &mut cancel_os, &mut eng);
+    assert!(node.classes.find(cl, child).is_none());
+    assert!(node.classes.find(cl, outside).is_some());
+    assert!(cancel_os.canceled.contains(&(gpu_b, cl, child)));
+}
+
 #[test]
 fn split_set_overwrites_a_payload_advanced_between_read_and_store() {
     use super::gpu::SEMSURF_MAX_SUBMITTED_OFF;
